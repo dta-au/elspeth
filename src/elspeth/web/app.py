@@ -146,6 +146,7 @@ from elspeth.web.execution.validation import validate_pipeline
 from elspeth.web.execution.websocket_ticket import WebSocketTicketStore
 from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
 from elspeth.web.external_state_startup import _CONNECT_TIMEOUT_SECONDS
+from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
 from elspeth.web.key_derivation import (
     derive_binding_generation_key,
     derive_rate_limit_key,
@@ -2960,6 +2961,15 @@ def _create_app(
         if isinstance(selected, StarletteHTTPException):
             return await handle_http_exception(request, selected)
         return JSONResponse(status_code=projected.http_status, content=projected.body)
+
+    @app.exception_handler(UnregisteredStoredDecisionReviewError)
+    async def handle_unregistered_stored_decision_review(request: Request, exc: UnregisteredStoredDecisionReviewError) -> Response:
+        # Any route that loads such a stored review (resolve, proposal accept,
+        # run start, or a head write whose sweep meets the pending event)
+        # answers the earlier-release conversation refusal: the same 409 code
+        # and message, rendered through the one structured-envelope boundary
+        # so the body also carries the request id.
+        return await handle_http_exception(request, HTTPException(status_code=409, detail=exc.http_detail()))
 
     @app.get("/api/health")
     async def health() -> dict[str, str]:

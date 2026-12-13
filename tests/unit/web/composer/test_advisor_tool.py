@@ -64,6 +64,7 @@ from elspeth.web.required_work import (
     RequiredWorkRole,
 )
 from tests.helpers.session_fences import ensure_session_fence
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import (
     _composer_service_with_session,
     _persisted_tool_responses,
@@ -583,7 +584,14 @@ async def test_advisor_typed_public_request_preserves_shared_formatter(trigger: 
     }
     if excerpt is not None:
         arguments["schema_excerpt"] = excerpt
-    expected = build_advisor_user_message({key: value for key, value in arguments.items() if key != "schema_excerpt"})
+    expected = build_advisor_user_message(
+        advisor_request(
+            trigger=trigger,
+            problem_summary=f"PROBLEM_MARKER value={sample_value}",
+            recent_errors=["ERROR_MARKER"],
+            attempted_actions=["ACTION_MARKER"],
+        )
+    )
     with (
         patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
         patch("litellm.acompletion", new_callable=AsyncMock) as mock_provider,
@@ -682,12 +690,7 @@ async def test_advisor_call_includes_core_and_deployment_skill_context(tmp_path:
     catalog = _mock_catalog()
     service, session_id = _composer_service_with_session(catalog=catalog, settings=_make_settings(data_dir=tmp_path))
     recorder = BufferingRecorder()
-    args = {
-        "trigger": "proactive_security_safety",
-        "problem_summary": "stuck",
-        "recent_errors": ["validator rejected provider"],
-        "attempted_actions": ["set_pipeline once"],
-    }
+    args = advisor_request(problem_summary="stuck", recent_errors=["validator rejected provider"], attempted_actions=["set_pipeline once"])
 
     with patch(
         "litellm.acompletion",
@@ -724,12 +727,11 @@ async def test_advisor_omits_seed_when_advisor_model_does_not_support_it(monkeyp
     catalog = _mock_catalog()
     service, session_id = _composer_service_with_session(catalog=catalog, settings=_make_settings())
     recorder = BufferingRecorder()
-    args = {
-        "trigger": "proactive_security_safety",
-        "problem_summary": "stuck",
-        "recent_errors": ["validator rejected provider", "validator rejected provider"],
-        "attempted_actions": ["set_pipeline once", "checked schema"],
-    }
+    args = advisor_request(
+        problem_summary="stuck",
+        recent_errors=["validator rejected provider", "validator rejected provider"],
+        attempted_actions=["set_pipeline once", "checked schema"],
+    )
 
     with patch(
         "litellm.acompletion",
@@ -1647,7 +1649,10 @@ async def test_f3b_advisor_rejects_oversized_prompt() -> None:
         "attempted_actions": ["x"],
     }
     RequestAdvisorHintArgumentsModel.model_validate(big_args)
-    assert len(build_advisor_user_message(big_args)) > settings.composer_advisor_max_prompt_tokens * 4
+    assert (
+        len(build_advisor_user_message(advisor_request(problem_summary="stuck", recent_errors=[huge_string] * 3, attempted_actions=["x"])))
+        > settings.composer_advisor_max_prompt_tokens * 4
+    )
     huge_response = _FakeLLMResponse(
         choices=[
             _FakeChoice(
@@ -1720,7 +1725,7 @@ async def test_f3c_advisor_prompt_size_counts_formatting_overhead(prompt_tokens:
     RequestAdvisorHintArgumentsModel.model_validate(overhead_args)
     # Pin the real formatted baseline: 77 tokens admits exactly 308 chars;
     # 76 tokens rejects it despite the raw supplied text being just one char.
-    assert len(build_advisor_user_message(overhead_args)) == 308
+    assert len(build_advisor_user_message(advisor_request(problem_summary="x", recent_errors=[""] * 5, attempted_actions=[""] * 8))) == 308
     overhead_response = _FakeLLMResponse(
         choices=[
             _FakeChoice(
@@ -1762,7 +1767,9 @@ async def test_f3c_advisor_prompt_size_counts_formatting_overhead(prompt_tokens:
     else:
         assert mock_acompletion.await_count == 1
         assert invs[0].status.name == "SUCCESS"
-        assert len(build_advisor_user_message(overhead_args)) == 308
+        assert (
+            len(build_advisor_user_message(advisor_request(problem_summary="x", recent_errors=[""] * 5, attempted_actions=[""] * 8))) == 308
+        )
         prepared = mock_acompletion.call_args.kwargs["messages"][1]["content"]
         assert len(prepared) > 308
         assert "Complete available same-session visible transcript" in prepared
@@ -1796,12 +1803,7 @@ async def test_advisor_cancelled_error_carries_buffered_llm_calls() -> None:
     catalog = _mock_catalog()
     service, session_id = _composer_service_with_session(catalog=catalog, settings=_make_settings(budget=3))
     recorder = BufferingRecorder()
-    args = {
-        "trigger": "proactive_security_safety",
-        "problem_summary": "stuck",
-        "recent_errors": ["error A"],
-        "attempted_actions": ["set_pipeline once"],
-    }
+    args = advisor_request(problem_summary="stuck", recent_errors=["error A"], attempted_actions=["set_pipeline once"])
 
     with (
         patch(

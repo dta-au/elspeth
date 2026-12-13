@@ -1169,8 +1169,15 @@ _EXPECTED_SUBORDINATE_EDGE_SHA256 = "93fdb50f664aef4267e29a3d7d14608fade4408c954
 # each departing the follower: depart_worker ordinals 2 and 3 in join_run arrive.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # 398655945: 44/a980dd0f… -> 46/d7f7be08…; arrived 2, departed 0, moved 0.
+# Payload purge refusal: PurgeManager.purge_payloads now refuses and then calls the
+# private PurgeManager._purge_payloads_body, which holds the deletion logic unchanged
+# and is reached only after the refusal. Its two release_seat(coordination) calls,
+# ordinals 1 and 2, move from symbol purge_payloads to _purge_payloads_body; method,
+# receiver and ordinals are unchanged. 30/20ced1bf… -> 30/1c27e480…; nothing arrived
+# or departed. Measured by the gate's scanner against git archives of 7ae29fc119
+# (which reproduced the old pin) and the change.
 _EXPECTED_COORDINATION_CALL_COUNT = 30
-_EXPECTED_COORDINATION_CALL_SHA256 = "20ced1bf7499fd641911a51393772b9e1f2d908988ae75a046182ee05d844dfb"
+_EXPECTED_COORDINATION_CALL_SHA256 = "1c27e480b5144e9ad1774c75e8b1d4c9a27d666fa1731ca63b9808bd31ad0210"
 _EXPECTED_INTERNAL_EDGE_COUNT = 93
 # QR (lane 5887): d1af3e66… -> the value below, 92 -> 93: the internal
 # insert_row_with_token_on edge moves from DataFlowRepository.create_quarantine_row_with_token
@@ -10032,7 +10039,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/executors/sink_effects.py",
             "SinkEffectCoordinator",
-            "03e6c08d10fa6695d945c57407647d12a6149e3bc4b82336eda289d9bd9fad67",
+            "a21e39f922d826c7fc4b14ba431b2f3036bafb92dfa969e39d2341e40b72d8e6",
         ),
     )
     indexed = {unit.path: unit for unit in units}

@@ -32,6 +32,7 @@ from sqlalchemy import delete, select, update
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
+from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.core.checkpoint import CheckpointManager
@@ -48,6 +49,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
 )
 from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
     assemble_and_validate_pipeline_config,
@@ -628,6 +630,70 @@ def test_a_failure_three_levels_deep_in_the_row_released_last_fails_only_that_ro
     assert _record(env, tmp_path, shape)[-1] == verdicts
     written = [json.loads(line) for line in (tmp_path / "out.jsonl").read_text().splitlines()]
     assert [row["outer_b"]["id"] for row in written] == [1]
+
+
+@pytest.mark.parametrize("trigger", [1, 100], ids=["released-per-row", "released-at-end-of-input"])
+@pytest.mark.parametrize("outer_b", ["arrives", "lost"])
+@pytest.mark.parametrize("policy", ["best_effort", "first"])
+def test_an_inner_group_that_merges_early_and_loses_every_branch_settles_its_enclosing_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, outer_b: str, trigger: int
+) -> None:
+    """When an inner group that can merge early loses every branch, its failure is adopted as a member loss
+    at the enclosing require_all closer.
+
+    This holds whether the batch releases the row immediately or at end of input.
+    """
+    trigger_anchor = "trigger: {{count: 100}}"
+    assert _HEAD.count(trigger_anchor) == 1, "Expected exactly one batch trigger in the template"
+    head = _HEAD.replace(trigger_anchor, f"trigger: {{{{count: {trigger}}}}}")
+    assert (head != _HEAD) == (trigger != 100)
+
+    policy_anchor = "policy: require_all"
+    assert _INNER_COALESCE.count(policy_anchor) == 1, "Expected exactly one inner coalesce policy in the template"
+    inner = _INNER_COALESCE.replace(policy_anchor, f"policy: {policy}\n    timeout_seconds: 30")
+    assert inner != _INNER_COALESCE
+    settings = (
+        head.rstrip("\n")
+        + _INNER_FORK
+        + _mark("mark_a1", "inner_a1", "in_a1", "a1")
+        + _mark("mark_a2", "inner_a2", "in_a2", "a2")
+        + _PROMPT_BRANCH
+        + inner
+        + _OUTER_COALESCE.replace("INNER", "merge_inner")
+    )
+    lost = frozenset({"'a1'", "'a2'"} | ({"'b'"} if outer_b == "lost" else set()))
+    loses = _loses_in_row(lost, 1)
+    shape = f"{policy}-coalesce-in-coalesce-losing-both"
+    monkeypatch.setitem(_SHAPES, shape, (settings, loses))
+    monkeypatch.setattr(ValueTransform, "process", _lose(loses, ValueTransform.process))
+    forced: list[str | None] = []
+    flush_pending = CoalesceExecutor.flush_pending
+
+    def recording_flush_pending(self: CoalesceExecutor, *, coordination_token: CoordinationToken) -> list[CoalesceOutcome]:
+        outcomes = flush_pending(self, coordination_token=coordination_token)
+        forced.extend(outcome.failure_reason for outcome in outcomes)
+        return outcomes
+
+    monkeypatch.setattr(CoalesceExecutor, "flush_pending", recording_flush_pending)
+    env = _build(tmp_path, shape)
+
+    _run(env, threading.Event())
+
+    assert _status(env) == "completed_with_failures"
+    assert _undecided_tokens(env) == []
+    with env["db"].connection() as conn:
+        escalated = conn.execute(
+            select(group_losses_table.c.closer_name, group_losses_table.c.member_key, group_losses_table.c.adopted_epoch).where(
+                group_losses_table.c.reason == "group_failed"
+            )
+        ).all()
+    # The ledger records one adopted loss against outer_a at merge_outer.
+    assert [(closer, member) for closer, member, _epoch in escalated] == [("merge_outer", "outer_a")]
+    assert None not in [epoch for _closer, _member, epoch in escalated]
+    # The end of input did not force the enclosing group closed as incomplete.
+    assert "incomplete_branches" not in forced
+    verdicts = ((("branch_lost:outer_a", ("outer_b",)), 1),) if outer_b == "arrives" else ()
+    assert _record(env, tmp_path, shape)[-1] == verdicts
 
 
 @pytest.mark.parametrize("shape", [*_SETTLED_AT_ONCE, _HELD_NOTHING])

@@ -6,16 +6,10 @@ closers still receive the loss.
 Harness built directly on real Landscape audit tables (real fork_token/
 create_token/record_token_outcome writes via `_make_factory`'s in-memory DB)
 rather than the full Orchestrator: escalation reads durable group_records /
-token_lineage_frames / token_outcomes state. The parking/staging tests
-never need a functioning CoalesceExecutor.notify_branch_lost (see
-`_UnusedCoalesceExecutor`'s docstring for the ones that drive a SECOND
-pass over a newly staged escalated loss). The final
-composition test (`test_staged_escalation_replays_and_settles_the_enclosing_
-closer_on_next_pass`) is the deliberate exception: it wires a REAL
-CoalesceExecutor for the enclosing closer and drives two passes, proving the
-staged row is actually replayed and the enclosing closer genuinely settles —
-not just that the row's fields are correct in isolation (review round 1,
-finding 3).
+token_lineage_frames / token_outcomes state. The parking, staging, and
+owed-work tests use `_UnusedCoalesceExecutor` to inspect ledger state.
+The composition test wires a real `CoalesceExecutor` and drives two passes
+to check that replay settles the enclosing closer.
 """
 
 from __future__ import annotations
@@ -68,24 +62,13 @@ def _fork_tokens(factory: Any, parent: Token, branches: list[str], *, coordinati
 
 
 class _UnusedCoalesceExecutor:
-    """Non-None coalesce-executor stand-in, needed only to satisfy
-    `BarrierIntakeCoordinator.run_intake_pass`'s early-return guard (`not
-    aggregation_settings and coalesce_executor is None and
-    row_union_executor is None`). Most tests that use it never drive
-    a SECOND intake pass over a newly-staged escalated loss (that would be
-    `_replay_group_losses` calling into the executor), so both methods raise
-    if actually invoked there — a silent no-op double would hide the day
-    this stops being true. `notify_branch_lost` always returns None (no
-    consequence yet) rather than raising: the tests that DO redrive a
-    second pass (`test_escalation_staging_is_idempotent_across_redrive`,
-    `test_nothing_parked_and_nothing_unreplayed_is_not_owed`) need replay
-    to drain the already-staged loss without crashing, but test the
-    ledger's natural-key idempotence and what is still owed, not this
-    executor's own group-failure semantics (covered elsewhere, e.g.
-    test_coalesce_sweep_escalation_durability.py). `has_recorded_branch_loss`
-    always returns False so replay genuinely calls `notify_branch_lost`
-    every pass — idempotency is proven by the natural key, never by this
-    double silently skipping."""
+    """Coalesce executor stand-in for intake tests that inspect the ledger.
+
+    Its presence enables intake. During replay, `has_recorded_branch_loss`
+    returns `False`, letting replay call `notify_branch_lost`, which returns
+    `None` without producing a verdict. The tests that replay losses check
+    ledger idempotence and what work is still owed.
+    """
 
     def has_recorded_branch_loss(self, *args: Any, **kwargs: Any) -> bool:
         return False

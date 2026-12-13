@@ -9,17 +9,22 @@ name: CodeQL
 
 on:
   push:
-    branches: [main, master, "RC*", "release/**"]
+    branches: [main, master, "RC*"]
   pull_request:
     branches: [main, master, "RC*", "release/**"]
+    types: [opened, synchronize, reopened, edited, labeled, ready_for_review]
   schedule:
     - cron: "23 4 * * 1"
 
-# Mirrors ci.yaml: never cancel an in-progress run on a release/** ref
-# (elspeth-d8749aeaa3); tests/unit/cicd pins the three workflows identical.
+# Let a release PR update cancel qualification for the previous head.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
+  group: >-
+    ${{ format('{0}-{1}{2}', github.workflow, github.ref,
+    github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') && github.base_ref == 'main' &&
+    (github.event.action == 'synchronize' || github.event.action == 'ready_for_review' ||
+    (github.event.action == 'labeled' && github.event.label.name == 'ci:run-release')) &&
+    '-release-run' || '') }}
+  cancel-in-progress: true
 
 permissions:
   actions: read
@@ -29,7 +34,10 @@ permissions:
 jobs:
   analyze:
     name: Analyze Python
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main' ||
+       github.event.action == 'ready_for_review' || (github.event.action == 'labeled' && github.event.label.name == 'ci:run-release'))
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-codeql
@@ -38,6 +46,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@78ed0c7291d93e40c51b085850dc669a4c3ab73b

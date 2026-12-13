@@ -52,6 +52,7 @@ from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.url import SanitizedDatabaseUrl
 from elspeth.contracts.wire_visible_identity import reject_operator_required_placeholder_value
 from elspeth.core.canonical import canonical_json
+from elspeth.core.secrets import is_deferred_secret_value
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
@@ -276,7 +277,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5d5567f4cf51a1b8"
+    source_file_hash: str | None = "sha256:60b571281f29b6ef"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -288,8 +289,8 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     supports_resume: bool = True
 
     usage_when_to_use: str = (
-        "Use for transactional append to an operator-provisioned SQLite or PostgreSQL table when the target also provides "
-        "the declared exactly-once effect ledger."
+        "Use for transactional append to an operator-provisioned PostgreSQL table (or SQLite, for command-line runs only) "
+        "when the target also provides the declared exactly-once effect ledger."
     )
     usage_when_not_to_use: str = (
         "Do not use when ELSPETH would need to perform DDL, replace or drop a table, use an unsupported dialect, embed "
@@ -330,6 +331,8 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     def _validate_effect_config(cls, cfg: DatabaseSinkConfig) -> None:
         if cfg.effect_ledger is None:
             raise SinkEffectCapabilityError("Database sink recoverable publication requires an operator-declared target-side effect ledger")
+        if is_deferred_secret_value(cfg.url):
+            return
         dialect = make_url(cfg.url).get_backend_name()
         if dialect not in _DATABASE_EFFECT_SUPPORTED_DIALECTS:
             raise SinkEffectCapabilityError(
@@ -1180,9 +1183,9 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
             return PluginAssistance(
                 plugin_name="database",
                 issue_code=None,
-                summary="Append rows to an operator-provisioned SQLite or PostgreSQL table via SQLAlchemy, exactly once through a required target-side effect_ledger.",
+                summary="Append rows to an operator-provisioned PostgreSQL table (SQLite also for command-line runs) via SQLAlchemy, exactly once through a required target-side effect_ledger.",
                 composer_hints=(
-                    "Only SQLite and PostgreSQL URLs are accepted; any other dialect fails validation.",
+                    "Web runs accept only PostgreSQL URLs, and composer preview refuses any SQLite URL it can read; command-line runs accept SQLite or PostgreSQL. Any other dialect fails validation.",
                     "The target table must already exist with compatible columns: the sink performs no DDL and refuses a missing table. Ask the operator for a provisioned table name.",
                     "effect_ledger is REQUIRED: declare the operator-provisioned ledger (table, schema_version, permissions insert/select) on the same database, or validation fails.",
                     "if_exists accepts only 'append' (the default); there is no insert/upsert mode.",

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from elspeth.web.audit_readiness.explain import build_narrative
+from elspeth.web.audit_readiness.explain import RETENTION_NARRATIVE_LINE, build_narrative
 from elspeth.web.composer.state import (
     CompositionState,
     PipelineMetadata,
@@ -49,25 +49,24 @@ def _state(*, source_plugin="csv", transforms=(), sinks=(("out", "csv"),)):
 
 
 def test_opens_with_recorded_promise():
-    text = build_narrative(_state(), retention_days=90)
+    text = build_narrative(_state())
     assert text.startswith("When you run this pipeline, ELSPETH will record:")
 
 
 def test_names_source_plugin():
-    text = build_narrative(_state(source_plugin="csv"), retention_days=90)
+    text = build_narrative(_state(source_plugin="csv"))
     assert "csv" in text.lower()
 
 
 def test_walks_transforms_in_order():
     text = build_narrative(
         _state(transforms=(("t1", "passthrough"), ("t2", "llm"))),
-        retention_days=90,
     )
     assert text.index("t1") < text.index("t2")
 
 
 def test_calls_out_llm_recording_details():
-    text = build_narrative(_state(transforms=(("judge", "llm"),)), retention_days=90)
+    text = build_narrative(_state(transforms=(("judge", "llm"),)))
     assert "prompt" in text.lower()
     assert "response" in text.lower() or "model" in text.lower()
 
@@ -96,7 +95,7 @@ def test_calls_out_source_native_llm_recording_details_without_values():
         version=state.version,
     )
 
-    text = build_narrative(state, retention_days=90)
+    text = build_narrative(state)
 
     assert "one authored prompt" in text
     assert "one generated row" in text
@@ -114,14 +113,27 @@ def test_calls_out_source_native_llm_recording_details_without_values():
 def test_includes_each_sink():
     text = build_narrative(
         _state(sinks=(("primary", "csv"), ("backup", "json"))),
-        retention_days=90,
     )
     assert "primary" in text and "backup" in text
 
 
-def test_mentions_retention():
-    text = build_narrative(_state(), retention_days=42)
-    assert "42" in text
+def test_retention_line_states_that_payload_purge_is_unavailable():
+    """Payload purge is not available in this release, so the narrative must
+    not quote a retention period. Its one ``Retention:`` line is the owned
+    statement that stored payloads are kept, for any composition."""
+    for state in (_state(), _state(transforms=(("t", "web_scrape"),)), _state(source_plugin="llm")):
+        retention_lines = [line for line in build_narrative(state).splitlines() if line.startswith("Retention:")]
+        assert retention_lines == [RETENTION_NARRATIVE_LINE]
+    assert not any(character.isdigit() for character in RETENTION_NARRATIVE_LINE)
+
+
+def test_no_narrative_line_cites_the_payload_retention_policy():
+    """The per-plugin lines once said bytes were stored "under the payload
+    retention policy"; with purge unavailable that policy deletes nothing."""
+    state = _state(source_plugin="llm", transforms=(("scrape", "web_scrape"),))
+    text = build_narrative(state)
+    assert "retention policy" not in text
+    assert "days by default" not in text
 
 
 def test_includes_sanitized_plugin_policy_readiness_rows():
@@ -129,7 +141,6 @@ def test_includes_sanitized_plugin_policy_readiness_rows():
 
     text = build_narrative(
         _state(),
-        retention_days=42,
         plugin_policy_readiness=readiness,
     )
 
@@ -139,16 +150,16 @@ def test_includes_sanitized_plugin_policy_readiness_rows():
 
 def test_is_deterministic():
     s = _state(transforms=(("t", "passthrough"),))
-    assert build_narrative(s, retention_days=90) == build_narrative(s, retention_days=90)
+    assert build_narrative(s) == build_narrative(s)
 
 
 def test_no_source_explains_incomplete():
-    text = build_narrative(_state(source_plugin=None), retention_days=90)
+    text = build_narrative(_state(source_plugin=None))
     assert "no source" in text.lower() or "incomplete" in text.lower()
 
 
 def test_closes_with_evidence_promise():
-    text = build_narrative(_state(), retention_days=90)
+    text = build_narrative(_state())
     assert "evidence" in text.lower() or "answer" in text.lower()
 
 
@@ -166,7 +177,7 @@ def test_calls_out_dataverse_sink_as_boundary():
     the (kind, determinism) predicate there independently confirms that
     every Sink is a boundary plugin.
     """
-    text = build_narrative(_state(sinks=(("primary", "dataverse"),)), retention_days=90)
+    text = build_narrative(_state(sinks=(("primary", "dataverse"),)))
     assert "Dataverse" in text
     assert "external boundary" in text.lower()
     assert "Dataverse instance" in text
@@ -176,7 +187,7 @@ def test_transform_node_with_none_plugin_raises_runtime_error():
     state = _state(transforms=(("bad_transform", None),))
 
     with pytest.raises(RuntimeError, match=r"bad_transform.*plugin=None"):
-        build_narrative(state, retention_days=90)
+        build_narrative(state)
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +217,7 @@ def _node_kind_state(node_type):
 
 @pytest.mark.parametrize("node_type", ["collector", "aggregation"])
 def test_narrative_describes_plugin_hosting_node_kinds(node_type):
-    text = build_narrative(_node_kind_state(node_type), retention_days=90)
+    text = build_narrative(_node_kind_state(node_type))
 
     assert "n1" in text
     assert "web scrape" in text  # the plugin-specific boundary prose, not the fallback
@@ -228,7 +239,7 @@ def test_generic_narrative_line_is_node_kind_aware(node_type):
         version=1,
     )
 
-    line = next(ln for ln in build_narrative(state, retention_days=90).splitlines() if ln.startswith("- n1 "))
+    line = next(ln for ln in build_narrative(state).splitlines() if ln.startswith("- n1 "))
 
     assert line.startswith(f"- n1 (batch_stats {node_type}) — ")
     assert "per-row outcome" not in line
@@ -247,7 +258,7 @@ def test_transform_narrative_line_is_unchanged_by_the_widening():
         version=1,
     )
 
-    text = build_narrative(state, retention_days=90)
+    text = build_narrative(state)
 
     assert "- n1 (batch_stats transform) — input row hash, output row hash, and per-row outcome recorded." in text
 
@@ -268,4 +279,4 @@ def test_plugin_hosting_node_with_none_plugin_raises_runtime_error(node_type):
     )
 
     with pytest.raises(RuntimeError, match=rf"{node_type} node 'bad_node' has plugin=None"):
-        build_narrative(state, retention_days=90)
+        build_narrative(state)

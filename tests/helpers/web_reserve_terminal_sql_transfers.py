@@ -23,10 +23,9 @@ GRAMMARS = {
     FAIL: "722ac4ab6f9aee7a02e7750b20ca7fe9ef5e2113799beb1891fbeac045dc2644",
 }
 # Binds every SessionServiceImpl declaration header, with function bodies inert.
-# It last moved when reject_composition_proposal gained its closed
-# ``refusal: ProposalAcceptanceRefusal | None`` parameter; the three terminal
-# SQL bodies and supplier grammars are unchanged.
-NAMESPACE_GRAMMAR = "d6797160da0d279a78c0748bcf719484b12058ad5aa366cfc881f921b444c094"
+# Re-measured when the pending decision event preflight and component
+# recovery reader added three method declarations.
+NAMESPACE_GRAMMAR = "240958d87305ae7b9f2b572588e0646eddbb4381f6eaaea8494b7df05e93a82a"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

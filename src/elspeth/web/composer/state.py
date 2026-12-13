@@ -51,6 +51,7 @@ from elspeth.contracts.field_spelling import (
 )
 from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw, freeze_fields
 from elspeth.contracts.guarantee_propagation import compose_propagation
+from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.plugin_protocols import SourceProtocol, TransformProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
 from elspeth.contracts.schema import (
@@ -1760,6 +1761,42 @@ class CandidateReviewReferenceFacts:
     valid_requirement_ids: tuple[str, ...]
 
 
+class MissingRequiredControlDict(TypedDict):
+    """JSON representation of :class:`MissingRequiredControl`."""
+
+    control_capability: str
+    control_role: str
+    control_plugin: str
+    uncovered_llm_steps: int
+
+
+@dataclass(frozen=True, slots=True)
+class MissingRequiredControl:
+    """One required control an edit would leave missing, as the refusal names it.
+
+    ``control_plugin`` is the deployment's selected plugin for the capability,
+    the thing to add; ``uncovered_llm_steps`` counts the LLM steps the edit
+    leaves without it. Built only by the required-control admission authority.
+    """
+
+    capability: PluginCapability
+    role: ControlRole
+    plugin: str
+    uncovered_llm_steps: int
+
+    def __post_init__(self) -> None:
+        if type(self.uncovered_llm_steps) is not int or self.uncovered_llm_steps < 1:
+            raise ValueError("A missing required control leaves at least one LLM step uncovered")
+
+    def to_dict(self) -> MissingRequiredControlDict:
+        return MissingRequiredControlDict(
+            control_capability=self.capability.value,
+            control_role=self.role.value,
+            control_plugin=self.plugin,
+            uncovered_llm_steps=self.uncovered_llm_steps,
+        )
+
+
 class ValidationEntryDict(TypedDict):
     """JSON representation of :class:`ValidationEntry`."""
 
@@ -1771,6 +1808,7 @@ class ValidationEntryDict(TypedDict):
     row_union_schema: NotRequired[RowUnionSchemaDetailDict]
     coalesce_union_type: NotRequired[CoalesceUnionTypeDetailDict]
     rejected_component: NotRequired[str]
+    missing_controls: NotRequired[list[MissingRequiredControlDict]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1822,6 +1860,10 @@ class ValidationEntry:
     # read it.
     rejected_component: str | None = None
     review_reference: CandidateReviewReferenceFacts | None = None
+    # The required controls a ``required_control_coverage`` refusal names, as
+    # typed entries; empty on every other entry. Wire-carried so the model and
+    # the accept surfaces read the controls to add without parsing ``message``.
+    missing_controls: tuple[MissingRequiredControl, ...] = ()
 
     def to_dict(self) -> ValidationEntryDict:
         """Serialize to a plain dict for JSON responses."""
@@ -1836,6 +1878,8 @@ class ValidationEntry:
             result["coalesce_union_type"] = self.coalesce_union_type.to_dict()
         if self.rejected_component is not None:
             result["rejected_component"] = self.rejected_component
+        if self.missing_controls:
+            result["missing_controls"] = [control.to_dict() for control in self.missing_controls]
         return result
 
 
@@ -2195,9 +2239,8 @@ _SOURCE_CONFIG_ERROR_PREFIX = "Invalid configuration for source "
 # the authored mapping, which a code-keyed catalogue cannot hold. So each text
 # must stand alone on the path that reads it. In particular this catalogue text
 # must never say "see the message" — the repair turn is the only reader of it
-# and receives no message. That exact shape is a known live failure: the
-# ``_WITHHELD_VALIDATION_GUIDANCE`` docstring below records
-# ``plugin_options_invalid``'s fix opening with "Apply exactly what 'detail'
+# and receives no message. That exact shape is a known live failure:
+# ``plugin_options_invalid``'s fix once opened with "Apply exactly what 'detail'
 # names" when no detail was present, which sent live planners chasing a field
 # that did not exist and burned the repair budget.
 #
@@ -2339,13 +2382,19 @@ def _is_plugin_config_probe_exception(exc: Exception, *, config_error_prefix: st
     The typed exceptions are shared across plugin kinds — a missing plugin or a
     bad template is the same draft-config event whichever factory raised it.
     Only the untyped ``ValueError`` needs the per-kind prefix.
+    A missing fingerprint key is a deployment setting the probe cannot supply,
+    so it abstains.
     """
+    from elspeth.contracts.security import SecretFingerprintError
     from elspeth.plugins.infrastructure.config_base import PluginConfigError
     from elspeth.plugins.infrastructure.manager import PluginNotFoundError
     from elspeth.plugins.infrastructure.templates import TemplateError
     from elspeth.plugins.infrastructure.validation import UnknownPluginTypeError
 
-    if isinstance(exc, (DeferredBlobContractProbe, PluginConfigError, PluginNotFoundError, TemplateError, UnknownPluginTypeError)):
+    if isinstance(
+        exc,
+        (DeferredBlobContractProbe, PluginConfigError, PluginNotFoundError, SecretFingerprintError, TemplateError, UnknownPluginTypeError),
+    ):
         return True
     return type(exc) is ValueError and str(exc).startswith(config_error_prefix)
 

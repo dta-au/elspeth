@@ -69,8 +69,8 @@ For an existing transform's routing edit, send `upsert_node` with
 `routing_only=true`, `id`, `node_type`, `input` (the current one when it does
 not change) and only the routes that change; its plugin, options, description
 and every route you leave out stay as stored, and a null route is refused. A
-review of what feeds the step (prompt shield), of where an auto-wired control
-sits, or of a gate's routes re-opens when the rewire changes that fact; the
+review of what feeds the step (prompt shield) or of a gate's routes
+re-opens when the rewire changes that fact; the
 result names each in `reopened_reviews`, and each must be approved again
 before a run. Any other change to a step re-sends it whole. `upsert_node`
 replaces the whole node: an omitted `description` is dropped and the supplied

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import inspect
 import json
 import os
 import re
@@ -11,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -59,16 +59,20 @@ def _tree(tmp_path: Path, test_body: str) -> Path:
     return root
 
 
-def _gate(root: Path, log_dir: Path, *extra: str) -> tuple[subprocess.CompletedProcess[str], Path]:
+def _invoke_gate(root: Path, log_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if k not in ("ELSPETH_JUDGE_METADATA_HMAC_KEY", "PYTHONPATH")}
-    result = subprocess.run(
-        [str(SCRIPT), "--execute", "--stages", "pytest", "--workers", "0", "--root", str(root), "--log-dir", str(log_dir), *extra],
+    return subprocess.run(
+        [str(SCRIPT), "--workers", "0", "--root", str(root), "--log-dir", str(log_dir), *args],
         capture_output=True,
         text=True,
         check=False,
         env=env,
         timeout=300,
     )
+
+
+def _gate(root: Path, log_dir: Path, *extra: str, stages: str = "pytest") -> tuple[subprocess.CompletedProcess[str], Path]:
+    result = _invoke_gate(root, log_dir, "--execute", "--stages", stages, *extra)
     runs = sorted(log_dir.iterdir())
     assert len(runs) == 1, result.stdout + result.stderr
     return result, runs[0]
@@ -76,6 +80,66 @@ def _gate(root: Path, log_dir: Path, *extra: str) -> tuple[subprocess.CompletedP
 
 PASSING = "def test_ok(tmp_path):\n    (tmp_path / 'x').write_text('x')\n"
 FAILING = "def test_bad(tmp_path):\n    (tmp_path / 'x').write_text('x')\n    assert False\n"
+
+
+def test_contracts_dry_run_shows_the_census_base_flag(tmp_path: Path) -> None:
+    root = _tree(tmp_path, PASSING)
+    result = _invoke_gate(root, tmp_path / "logs", "--stages", "contracts")
+    assert result.returncode == 0, result.stdout + result.stderr
+    contracts_line = next(line for line in result.stdout.splitlines() if line.startswith("  [contracts] "))
+    assert "--census-base" in contracts_line
+
+
+def test_contracts_stage_fails_before_checking_when_merge_base_is_missing(tmp_path: Path) -> None:
+    root = _tree(tmp_path, PASSING)
+    scripts = root / "scripts"
+    scripts.mkdir()
+    invoked = tmp_path / "contracts-invoked"
+    (scripts / "check_contracts.py").write_text(f"from pathlib import Path\nPath({str(invoked)!r}).touch()\n", encoding="utf-8")
+
+    result, run = _gate(root, tmp_path / "logs", stages="contracts")
+    assert not invoked.exists(), "check_contracts.py ran without a resolved census base"
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "stage=contracts exit=1 " in (run / "summary.txt").read_text(encoding="utf-8")
+    assert (run / "contracts.log").read_text(encoding="utf-8").splitlines() == [
+        "Cannot resolve census base with git merge-base HEAD refs/remotes/origin/main"
+    ]
+
+
+def test_contracts_stage_passes_the_merge_base_to_the_checker(tmp_path: Path) -> None:
+    root = _tree(tmp_path, PASSING)
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    _git(root, "switch", "--quiet", "--detach", base)
+    _git(root, "commit", "--quiet", "--allow-empty", "-m", "advance remote")
+    remote_tip = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    _git(root, "update-ref", "refs/remotes/origin/main", remote_tip)
+
+    _git(root, "switch", "--quiet", "task")
+    _git(root, "commit", "--quiet", "--allow-empty", "-m", "advance task")
+    task_tip = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    _git(root, "update-ref", "refs/heads/origin/main", task_tip)
+    assert base != remote_tip
+    assert base != task_tip
+
+    scripts = root / "scripts"
+    (scripts / "cicd").mkdir(parents=True)
+    argv = tmp_path / "contracts-argv.json"
+    (scripts / "check_contracts.py").write_text(
+        f"""\
+import json
+import sys
+from pathlib import Path
+
+Path({str(argv)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    (scripts / "cicd" / "generate_skill_inventory.py").write_text("", encoding="utf-8")
+
+    result, run = _gate(root, tmp_path / "logs", stages="contracts")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "stage=contracts exit=0" in (run / "summary.txt").read_text(encoding="utf-8")
+    assert json.loads(argv.read_text(encoding="utf-8")) == ["--census-base", base]
 
 
 def test_passing_run_cleans_its_temp_and_writes_a_quiet_log(tmp_path: Path) -> None:
@@ -140,19 +204,29 @@ def _ancestors(pid: int) -> list[int]:
     return chain
 
 
-# The stage's own test. It stamps when it started, then probes the lock without blocking: the gate's
-# flock must still hold it when the stage's test runs (BlockingIOError). It also records its ancestor chain,
-# which must contain the process that waited for the lock, and the cpus it was allowed to run on.
+def _seen_within(find_waiters: Callable[[], set[int]], attempts: int = 50, pause: float = 0.01) -> bool:
+    """True if any of `attempts` reads of /proc/locks lists a waiter.
+
+    A single read of /proc/locks can omit a live record while other locks on the host change
+    (measured under lock churn), so absence counts only when it persists across reads.
+    """
+    for _ in range(attempts):
+        if find_waiters():
+            return True
+        time.sleep(pause)
+    return False
+
+
+# The stage's own test records when it started, whether the lock was held when it
+# tried to acquire it, and which CPUs it could run on.
 _STAGE_BODY = """\
 import fcntl
 import json
 import os
 import time
 
-{ancestors}
-
 def test_ok(tmp_path):
-    started = time.time()
+    started = time.monotonic_ns()
     fd = os.open({lock!r}, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -166,7 +240,6 @@ def test_ok(tmp_path):
     record = {{
         "started": started,
         "held": held,
-        "ancestors": _ancestors(os.getpid()),
         "cpus": sorted(os.sched_getaffinity(0)),
     }}
     open({record!r}, "w", encoding="utf-8").write(json.dumps(record))
@@ -176,58 +249,63 @@ def test_ok(tmp_path):
 def test_lock_queues_the_stage(tmp_path: Path) -> None:
     if not Path("/proc/locks").exists():
         pytest.skip("requires Linux /proc/locks waiter visibility")
+    available_cpus = sorted(os.sched_getaffinity(0))
+    # Two CPUs above the caller's lowest show that the gate passes the whole --cores list. A host with
+    # fewer usable CPUs requests its lowest one: the lock checks still run in full, and the exact-affinity
+    # check then covers only that one CPU.
+    expected_cpus = available_cpus[1:3] if len(available_cpus) >= 3 else available_cpus[:1]
+    cores = ",".join(map(str, expected_cpus))
     lock = tmp_path / "box.lock"
     lock.touch()
     record = tmp_path / "stage-command.json"
-    root = _tree(
-        tmp_path,
-        _STAGE_BODY.format(ancestors="from pathlib import Path\n\n\n" + inspect.getsource(_ancestors), lock=str(lock), record=str(record)),
-    )
-    # Pin the stage to a cpu this test may already use, so it stays inside the caller's own pinning.
-    core = str(min(os.sched_getaffinity(0)))
+    root = _tree(tmp_path, _STAGE_BODY.format(lock=str(lock), record=str(record)))
     fd = os.open(lock, os.O_RDONLY)
     fcntl.flock(fd, fcntl.LOCK_EX)
     gate_waiters: set[int] = set()
     gate_done = threading.Event()
-    unlocked_at: list[float] = []
+    queued_until_release = False
+    unlocked_at: list[int] = []
+
+    def find_gate_waiters() -> set[int]:
+        return {pid for pid in _blocked_flock_waiters(lock) if os.getpid() in _ancestors(pid)}
 
     def release_once_the_gate_waits() -> None:
+        nonlocal queued_until_release
         # Hold the lock until the kernel shows a process of this test's own tree (the gate) blocked
         # on it, so the stage has to queue. A fixed delay raced the gate's own preflight.
         deadline = time.monotonic() + 120
         try:
             while not gate_done.is_set() and time.monotonic() < deadline:
-                ours = {pid for pid in _blocked_flock_waiters(lock) if os.getpid() in _ancestors(pid)}
+                ours = find_gate_waiters()
                 if ours:
                     gate_waiters.update(ours)
+                    # Measure the hold from the actual wait, not from process launch.
+                    # Check that the gate is still queued even if stage startup is slow.
+                    if not gate_done.wait(5):
+                        queued_until_release = _seen_within(find_gate_waiters)
                     break
                 gate_done.wait(0.02)
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             # Stamped after the unlock: a stage that started before this instant ran while this
             # test's own holder still had the lock, so its probe proves nothing about the gate.
-            unlocked_at.append(time.time())
+            unlocked_at.append(time.monotonic_ns())
             os.close(fd)
 
     releaser = threading.Thread(target=release_once_the_gate_waits)
     releaser.start()
     try:
-        result, run = _gate(root, tmp_path / "logs", "--lock", str(lock), "--cores", core)
+        result, _ = _gate(root, tmp_path / "logs", "--lock", str(lock), "--cores", cores)
     finally:
         gate_done.set()
         releaser.join()
     assert result.returncode == 0, result.stdout + result.stderr
-    preflight = (run / "preflight.txt").read_text(encoding="utf-8")
-    assert f"lock        : {lock}" in preflight
-    assert f"cores       : {core}" in preflight
     assert gate_waiters, "the gate never blocked on the held lock"
+    assert queued_until_release, "the gate stopped waiting before the holder released the lock"
     stage = json.loads(record.read_text(encoding="utf-8"))
     assert stage["started"] >= unlocked_at[0], "the stage started before the holder released the lock"
     assert stage["held"], "the lock was free while the stage ran: the gate did not run the stage under it"
-    assert stage["cpus"] == [int(core)], f"the stage ran on cpus {stage['cpus']}, not on the --cores value {core}"
-    assert gate_waiters & set(stage["ancestors"]), (
-        f"no process that waited for the lock ({sorted(gate_waiters)}) is an ancestor of the stage ({stage['ancestors']})"
-    )
+    assert stage["cpus"] == expected_cpus, f"the stage ran on CPUs {stage['cpus']}, not the requested CPUs {expected_cpus}"
 
 
 def test_no_lock_or_pinning_by_default(tmp_path: Path) -> None:

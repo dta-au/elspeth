@@ -109,6 +109,7 @@ from elspeth.web.execution.validation import validate_pipeline as _real_validate
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
+    UnregisteredStoredDecisionReviewError,
     approved_prompt_artifact_hash_from_options,
     prompt_review_anchor_hash_from_options,
 )
@@ -124,6 +125,7 @@ from elspeth.web.sessions.protocol import (
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token, make_landscape_db
 from tests.helpers import execution_custody
+from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM, earlier_release_state_dict
 from tests.helpers.execution_custody import CanonicalExecutionAuthorityObservation, ExecutionTestCustody
 from tests.helpers.session_fences import (
     adopt_execute_lease,
@@ -2812,6 +2814,7 @@ class TestBlobRowsDiscoveryReadsFrozenConfig:
             plugin_snapshot=PluginAvailabilitySnapshot.for_trained_operator(create_catalog_service()),
             executable_config=config,
             audit_safe_config={},
+            admitted_secret_sites=None,
         )
         frozen = settings.executable_config
         # The producer really did freeze: without this the pin degrades to
@@ -6127,6 +6130,35 @@ class TestExecuteUnresolvedInterpretationPlaceholderGate:
             await _execute(service, session_id=uuid4(), execution_fixture=execution_fixture)
 
         assert excinfo.value.placeholders == (("rate_node", "cool"),)
+        mock_session_service.create_run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["pending", "resolved"])
+    async def test_execute_refuses_an_earlier_release_review_before_creating_run(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        execution_fixture: ExecutionTestCustody,
+        status: str,
+    ) -> None:
+        # The stored head is the shape an earlier release wrote: a decision
+        # review whose term this release does not register. Pending or
+        # resolved, the run start refuses the session as an earlier release's.
+        data = earlier_release_state_dict()
+        for node in data["nodes"]:
+            for row in node["options"][INTERPRETATION_REQUIREMENTS_KEY]:
+                if row["kind"] == "pipeline_decision" and status == "resolved":
+                    row.update(status="resolved", event_id="earlier-accept", accepted_value=row["draft"])
+        state = mock_session_service.get_current_state.return_value
+        state.sources = data["sources"]
+        state.nodes = data["nodes"]
+        state.edges = data["edges"]
+        state.outputs = data["outputs"]
+
+        with patch.object(service, "_run_pipeline"), pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
+            await _execute(service, session_id=uuid4(), execution_fixture=execution_fixture)
+
+        assert (raised.value.component_id, raised.value.user_term) == (EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM)
         mock_session_service.create_run.assert_not_awaited()
 
     @staticmethod

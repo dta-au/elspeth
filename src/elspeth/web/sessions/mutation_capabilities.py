@@ -48,6 +48,8 @@ from elspeth.web.sessions.protocol import (
     CompositionProposalRecord,
     CompositionStateData,
     ProposalAcceptanceRefusal,
+    ProposalEffectRequiresAcceptanceError,
+    ProposalStateConflictError,
     StaleComposeStateError,
     ordinary_proposal_rejected_payload,
 )
@@ -377,7 +379,7 @@ class _SessionComposerMutations:
         if proposal_row is None:
             raise KeyError(proposal_id)
         if self._validated_blob_effect_receipt(proposal_row) is not None:
-            raise ValueError(f"Proposal {proposal_id} has an applied blob effect and must complete acceptance")
+            raise ProposalEffectRequiresAcceptanceError(f"Proposal {proposal_id} has an applied blob effect and must complete acceptance")
         if ordinary_proposal_rejected_payload(refusal) not in ordinary_rejection_payloads_for_tool(proposal_row.tool_name):
             raise AuditIntegrityError(f"Proposal {proposal_id} cannot record refusal {refusal} for tool {proposal_row.tool_name!r}")
         connection.execute(
@@ -403,7 +405,7 @@ class _SessionComposerMutations:
             )
         )
         if updated.rowcount != 1:
-            raise ValueError(f"Proposal {proposal_id} must be pending to reject")
+            raise ProposalStateConflictError(f"Proposal {proposal_id} must be pending to reject")
 
     def accept_pending_ordinary_proposal(
         self,
@@ -445,7 +447,7 @@ class _SessionComposerMutations:
         if authority.pipeline is not None:
             raise ValueError("Canonical pipeline proposals require the pipeline settlement authority")
         if authority.row.status != "pending":
-            raise ValueError(f"Proposal {proposal_id} must be pending to commit; got {authority.row.status!r}")
+            raise ProposalStateConflictError(f"Proposal {proposal_id} must be pending to commit; got {authority.row.status!r}")
         blob_effect_receipt = self._validated_blob_effect_receipt(proposal_row)
         terminal_rows = connection.execute(
             select(proposal_events_table.c.id)
@@ -543,7 +545,7 @@ class _SessionComposerMutations:
             )
         )
         if updated.rowcount != 1:
-            raise ValueError(f"Proposal {proposal_id} must be pending to commit")
+            raise ProposalStateConflictError(f"Proposal {proposal_id} must be pending to commit")
         updated_row = connection.execute(
             select(composition_proposals_table)
             .where(composition_proposals_table.c.id == proposal_id)

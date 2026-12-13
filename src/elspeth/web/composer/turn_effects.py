@@ -89,15 +89,8 @@ def _abandonment_decision_projection(
 
 def _changed_fields(before: CompositionState, after: CompositionState) -> tuple[str, ...]:
     """Compare owned states without exposing intermediate dynamic projections."""
-    projections: list[dict[str, Any]] = [dict(state.to_dict()) for state in (before, after)]
-    # Stable component names make changed fields meaningful across removals
-    # and replacement. Preserve ordering separately instead of losing it.
-    for payload in projections:
-        del payload["version"]
-        for key, identity in (("nodes", "id"), ("edges", "id"), ("outputs", "name")):
-            entries = payload[key]
-            payload[f"{key}_order"] = [item[identity] for item in entries]
-            payload[key] = {item[identity]: item for item in entries}
+    old = before.to_dict()
+    new = after.to_dict()
 
     def compare(old: object, new: object, prefix: str = "") -> tuple[str, ...]:
         if old == new:
@@ -113,7 +106,18 @@ def _changed_fields(before: CompositionState, after: CompositionState) -> tuple[
             return tuple(fields)
         return (prefix,)
 
-    return compare(projections[0], projections[1])
+    # Stable identities expose component edits separately from list order.
+    # Walk sections in the same sorted top-level order as the prior projection.
+    return (
+        *compare({edge["id"]: edge for edge in old["edges"]}, {edge["id"]: edge for edge in new["edges"]}, "edges"),
+        *compare([edge["id"] for edge in old["edges"]], [edge["id"] for edge in new["edges"]], "edges_order"),
+        *compare(old["metadata"], new["metadata"], "metadata"),
+        *compare({node["id"]: node for node in old["nodes"]}, {node["id"]: node for node in new["nodes"]}, "nodes"),
+        *compare([node["id"] for node in old["nodes"]], [node["id"] for node in new["nodes"]], "nodes_order"),
+        *compare({output["name"]: output for output in old["outputs"]}, {output["name"]: output for output in new["outputs"]}, "outputs"),
+        *compare([output["name"] for output in old["outputs"]], [output["name"] for output in new["outputs"]], "outputs_order"),
+        *compare(old["sources"], new["sources"], "sources"),
+    )
 
 
 type DeliveryScope = Literal["primary", "planner"]
@@ -202,6 +206,11 @@ class AdvisorPublicationReview:
     transcript: AdvisorVisibleTranscript | None = field(default=None, repr=False)
     candidate_event_id: str | None = None
     capability_record: AdvisorEvidenceRecord | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        # Checked here so every construction path, ``replace`` included, refuses an unowned transcript.
+        if self.transcript is not None and type(self.transcript) is not AdvisorVisibleTranscript:
+            raise TypeError("Publication review transcript must be an owned visible snapshot")
 
     def current_request_text(self) -> str:
         """The complete centrally redacted request owned by this snapshot."""

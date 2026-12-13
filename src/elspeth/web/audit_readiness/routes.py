@@ -38,9 +38,9 @@ from elspeth.web.audit_readiness.service import (
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.telemetry_phase8 import record_audit_fetch_failure
-from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
 from elspeth.web.middleware.rate_limit import (
     WebRateLimiter,
     get_audit_readiness_rate_limiter,
@@ -98,6 +98,10 @@ def create_audit_readiness_router() -> APIRouter:
                 )
             except CompositionStateNotFoundError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from None
+            except UnregisteredStoredDecisionReviewError:
+                # A deliberate answer about the session (earlier release), not
+                # a read-path failure: it reaches the app's 409 uncounted.
+                raise
             except Exception:
                 telemetry: _SessionsTelemetry = request.app.state.sessions_telemetry
                 record_audit_fetch_failure(telemetry)
@@ -128,7 +132,6 @@ def create_audit_readiness_router() -> APIRouter:
         """
         await verify_session_ownership(session_id, user, request)
         session_service: SessionServiceProtocol = request.app.state.session_service
-        settings: WebSettings = request.app.state.settings
         # Phase 8 Sub-task 7f. Emit on any read-path failure other
         # than the explicit "no composition state" 404 (which is
         # not-found, not fetch-failed). The 404 is raised after the
@@ -151,7 +154,6 @@ def create_audit_readiness_router() -> APIRouter:
                 composition_version=state.version,
                 narrative=build_narrative(
                     state,
-                    retention_days=settings.payload_store_retention_days,
                     plugin_policy_readiness=build_boot_plugin_policy_readiness(
                         policy=request.app.state.web_plugin_policy,
                         settings=request.app.state.runtime_web_plugin_config,

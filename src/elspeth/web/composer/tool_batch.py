@@ -79,7 +79,6 @@ from elspeth.web.composer.batch_dependencies import Resource, has_unavailable_pr
 from elspeth.web.composer.bounded_json import (
     JsonBoundaryError,
     _validate_decoded_json,
-    _validate_json_structure,
     bounded_json_loads,
 )
 from elspeth.web.composer.composer_preflight import ComposerPreflight
@@ -127,8 +126,6 @@ from elspeth.web.composer.pipeline_proposal import (
     PipelineProposal,
     PresentBase,
     composition_content_hash,
-    owned_composition_state_authority,
-    owned_composition_state_review_arguments,
 )
 from elspeth.web.composer.progress import (
     emit_progress,
@@ -145,11 +142,7 @@ from elspeth.web.composer.protocol import (
     ComposerRuntimePreflightError,
     ToolArgumentError,
 )
-from elspeth.web.composer.required_controls import (
-    merge_required_control_affected_components,
-    wire_required_controls,
-    wire_required_controls_state,
-)
+from elspeth.web.composer.required_controls import required_control_refusal
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
 from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.composer.tool_error_payloads import (
@@ -180,8 +173,9 @@ from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.composer.tools.declarations import EffectDomain
 from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, _admit_source_proof_claims
-from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_CANNOT_COMPLETE, RequestAdvisorHintArgumentsModel
+from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_CANNOT_COMPLETE, RequestAdvisorHintArgumentsModel, SetPipelineCandidate
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, decode_wire_arguments, encode_semantic_arguments
+from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.credential_guard import (
     CredentialMaterialRefused,
     require_no_credential_material,
@@ -191,7 +185,6 @@ from elspeth.web.credential_guard import (
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
-    ServerStagedRequiredControlUserTerm,
     interpretation_sites,
     server_staged_review_preservation_error,
 )
@@ -716,8 +709,9 @@ class _SetPipelineFinalization:
 
     arguments: Mapping[str, Any]
     context: ToolContext
-    candidate: Any
+    candidate: SetPipelineCandidate
     changed: bool
+    coverage_refused: bool = False
 
 
 def _parse_review_json_object(value: object) -> dict[str, JsonValue]:
@@ -728,23 +722,6 @@ def _parse_review_json_object(value: object) -> dict[str, JsonValue]:
     return cast(dict[str, JsonValue], value)
 
 
-def _parse_server_staged_review_json_object(value: object) -> dict[str, JsonValue]:
-    """Retain exact owned disclosure authority before compact admission.
-
-    Only required-control finalization and accepted candidate review copying
-    use this boundary. Public provider decoding and canonical review rows use
-    the strict JSON parser; an ordinary reserved string gains no authority.
-    """
-    if type(value) is not dict:
-        raise AuditIntegrityError("Accepted review arguments must contain exact JSON objects")
-    _validate_json_structure(
-        value,
-        label="server-staged review arguments",
-        owned_string_type=ServerStagedRequiredControlUserTerm,
-    )
-    return cast(dict[str, JsonValue], value)
-
-
 @dataclass(slots=True)
 class _ValidatedReviewComponent:
     authored: dict[str, JsonValue]
@@ -752,8 +729,8 @@ class _ValidatedReviewComponent:
 
     @classmethod
     def parse(cls, value: object) -> _ValidatedReviewComponent:
-        authored = _parse_server_staged_review_json_object(value)
-        options = _parse_server_staged_review_json_object(authored["options"]) if "options" in authored else {}
+        authored = _parse_review_json_object(value)
+        options = _parse_review_json_object(authored["options"]) if "options" in authored else {}
         return cls(authored, options)
 
 
@@ -767,7 +744,7 @@ def _preserve_candidate_review_requirements(
     must match the supplied graph; only canonical review roots are copied from
     that owned candidate. Provider input never grants internal authority.
     """
-    authored = _parse_server_staged_review_json_object(arguments)
+    authored = _parse_review_json_object(arguments)
 
     def with_reviews(component: _ValidatedReviewComponent, canonical_options: object) -> dict[str, JsonValue]:
         options = _parse_review_json_object(deep_thaw(canonical_options))
@@ -825,49 +802,29 @@ async def _finalize_complete_set_pipeline_candidate(
     plugin_snapshot: PluginAvailabilitySnapshot,
     policy_catalog: PolicyCatalogView,
 ) -> _SetPipelineFinalization:
-    """Validate public input, wire required controls, and retain review authority."""
-    candidate = await run_sync_in_worker(
-        build_set_pipeline_candidate,
-        arguments,
-        state,
-        context,
-    )
+    """Admit coverage before retaining canonical review authority."""
+    candidate = await run_sync_in_worker(build_set_pipeline_candidate, arguments, state, context)
+    if not candidate.result.success:
+        return _SetPipelineFinalization(arguments, context, candidate, False)
+
+    # Coverage is checked before acceptability here, unlike the planner: an
+    # incomplete freeform candidate can still be committed, so a new gap must
+    # be refused before it lands. The planner discards any unacceptable
+    # candidate, so it reports validation errors first.
+    refusal = await run_sync_in_worker(required_control_refusal, state, candidate.result.updated_state, plugin_snapshot, policy_catalog)
+    if refusal is not None:
+        return _SetPipelineFinalization(
+            arguments,
+            context,
+            SetPipelineCandidate(result=refusal.tool_result(state), prepared_inline_blob=None),
+            False,
+            coverage_refused=True,
+        )
     if not candidate.acceptable:
         return _SetPipelineFinalization(arguments, context, candidate, False)
 
-    finalized = await run_sync_in_worker(
-        wire_required_controls,
-        arguments,
-        plugin_snapshot,
-        policy_catalog,
-    )
-    controls_changed = finalized is not arguments
-    compact_arguments: Mapping[str, JsonValue]
-    if controls_changed:
-        detached = deep_thaw(finalized)
-        if type(detached) is not dict:
-            raise AuditIntegrityError("Required-control finalization must return an exact argument mapping")
-        compact_arguments = _parse_server_staged_review_json_object(detached)
-
-        # Admit nominal server-staged control disclosure before copying any
-        # canonical rows. A provider-authored reserved string remains refused.
-        compact_candidate = await run_sync_in_worker(
-            build_set_pipeline_candidate,
-            compact_arguments,
-            state,
-            context,
-        )
-        if not compact_candidate.acceptable:
-            raise AuditIntegrityError("Required-control finalization produced an unacceptable compact candidate")
-    else:
-        compact_arguments = arguments
-        compact_candidate = candidate
-
-    canonical_arguments = _preserve_candidate_review_requirements(
-        compact_arguments,
-        compact_candidate.result.updated_state,
-    )
-    if not controls_changed and canonical_arguments is arguments:
+    canonical_arguments = _preserve_candidate_review_requirements(arguments, candidate.result.updated_state)
+    if canonical_arguments is arguments:
         return _SetPipelineFinalization(arguments, context, candidate, False)
 
     audit_arguments = inline_custody_audit_projection(canonical_arguments)
@@ -899,39 +856,11 @@ async def _finalize_completed_incremental_mutation(
     plugin_snapshot: PluginAvailabilitySnapshot,
     policy_catalog: PolicyCatalogView,
 ) -> ToolResult:
-    """Wire controls when one incremental mutation makes the graph valid.
-
-    The mutation has already completed in memory, but its audit success and P4
-    state publication have not happened yet. Invalid/half-built results remain
-    untouched; owned state is finalized directly so public set_pipeline schema
-    limitations cannot become a fail-open path.
-    """
-    if not result.success or result.updated_state.version <= prior_state.version or not result.validation.is_valid:
+    """Refuse newly uncovered sites before successful audit or state publication."""
+    if not result.success or result.updated_state.version <= prior_state.version:
         return result
-    finalized_state = await run_sync_in_worker(
-        wire_required_controls_state,
-        result.updated_state,
-        plugin_snapshot,
-        policy_catalog,
-    )
-    if finalized_state is result.updated_state:
-        return result
-    finalized_validation = await run_sync_in_worker(
-        policy_catalog.validate_composition_state,
-        finalized_state,
-    )
-    if not finalized_validation.validation.is_valid:
-        raise AuditIntegrityError("Required-control state finalization produced an invalid composition")
-    return replace(
-        result,
-        updated_state=finalized_validation.authored_state,
-        validation=finalized_validation.validation,
-        affected_nodes=merge_required_control_affected_components(
-            result.affected_nodes,
-            result.updated_state,
-            finalized_validation.authored_state,
-        ),
-    )
+    refusal = await run_sync_in_worker(required_control_refusal, prior_state, result.updated_state, plugin_snapshot, policy_catalog)
+    return result if refusal is None else refusal.tool_result(prior_state)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -1879,11 +1808,8 @@ async def run_tool_batch(
         # The freeform compose loop is a second authoring surface beside the
         # shared planner. Its atomic set_pipeline call is the equivalent
         # terminal candidate seam: validate the provider draft first, then
-        # splice deployment-REQUIRED controls exactly once before proposal
-        # custody or auto-commit. Incomplete/invalid drafts remain byte-exact
-        # and continue through the ordinary repair path; in particular, the
-        # server never launders a provider-authored reserved disclosure into
-        # an internal one merely by attempting finalization.
+        # refuse new required-control gaps before custody or auto-commit.
+        # Review canonicalization keeps the admitted graph structure intact.
         if tool_name == "set_pipeline" and not explicit_approval_required:
             try:
                 candidate_prior_validation = (
@@ -1921,6 +1847,20 @@ async def run_tool_batch(
                 arguments = cast(dict[str, Any], finalization.arguments)
                 candidate_context = finalization.context
                 candidate = finalization.candidate
+                if finalization.coverage_refused:
+                    unapplied_admission = _unapplied_admission(
+                        finalize_tool_result(
+                            candidate.result,
+                            tool_name=tool_name,
+                            catalog=ctx.policy_catalog,
+                            context=candidate_context,
+                            prior_validation=candidate_prior_validation,
+                        ),
+                        "refused",
+                        state=state,
+                        validation=candidate_prior_validation,
+                        runtime_preflight=last_runtime_preflight,
+                    )
                 if finalization.changed:
                     audit_arguments = cast(dict[str, Any], inline_custody_audit_projection(arguments))
                     audit = rebind_dispatch_arguments(audit, audit_arguments)
@@ -1995,11 +1935,6 @@ async def run_tool_batch(
                 )
             except PydanticValidationError:
                 redacted_arguments = None
-
-            proposal_tool_name = tool_name
-            proposal_arguments: Mapping[str, Any] = arguments
-            proposal_summary_arguments: Mapping[str, Any] = arguments
-            proposal_redacted_arguments = redacted_arguments
 
             if redacted_arguments is not None and tool_name == "set_pipeline":
                 if preproposal_exception is not None:
@@ -2322,33 +2257,12 @@ async def run_tool_batch(
                         require_data_dir_for_paths=True,
                         raise_schema_argument_errors=True,
                     )
-                    if (
-                        preview_result.success
-                        and preview_result.updated_state.version > state.version
-                        and preview_result.validation.is_valid
-                    ):
-                        finalized_state = await run_sync_in_worker(
-                            wire_required_controls_state,
-                            preview_result.updated_state,
-                            ctx.plugin_snapshot,
-                            ctx.policy_catalog,
-                        )
-                        if finalized_state is not preview_result.updated_state:
-                            finalized_validation = await run_sync_in_worker(
-                                ctx.policy_catalog.validate_composition_state,
-                                finalized_state,
-                            )
-                            if not finalized_validation.validation.is_valid:
-                                raise AuditIntegrityError("Required-control proposal finalization produced an invalid composition")
-                            proposal_arguments = owned_composition_state_authority(finalized_validation.authored_state)
-                            proposal_summary_arguments = owned_composition_state_review_arguments(proposal_arguments)
-                            proposal_tool_name = "set_pipeline"
-                            proposal_redacted_arguments = redact_tool_call_arguments(
-                                proposal_tool_name,
-                                cast(dict[str, Any], proposal_summary_arguments),
-                                telemetry=ctx.redaction_telemetry,
-                            )
-                            preview_result = replace(preview_result, updated_state=finalized_validation.authored_state)
+                    preview_result = await _finalize_completed_incremental_mutation(
+                        preview_result,
+                        state,
+                        plugin_snapshot=ctx.plugin_snapshot,
+                        policy_catalog=ctx.policy_catalog,
+                    )
                     if not preview_result.success or composition_content_hash(preview_result.updated_state) == composition_content_hash(
                         state
                     ):
@@ -2368,10 +2282,6 @@ async def run_tool_batch(
                     preproposal_exception = exc
                     proposal_redacted_arguments = None
 
-            if proposal_redacted_arguments is not None and proposal_tool_name == tool_name:
-                proposal_arguments = arguments
-                proposal_summary_arguments = arguments
-
             if proposal_redacted_arguments is not None:
                 if proposals_this_turn >= _MAX_PENDING_PROPOSALS_PER_TURN:
                     raise _pending_proposal_cap_error(
@@ -2381,12 +2291,12 @@ async def run_tool_batch(
                         invocation_start=batch_invocation_start,
                     )
                 proposal_summary = build_tool_proposal_summary(
-                    tool_name=proposal_tool_name,
-                    arguments=proposal_summary_arguments,
+                    tool_name=tool_name,
+                    arguments=arguments,
                     redacted_arguments=proposal_redacted_arguments,
                 )
                 try:
-                    if proposal_tool_name == "set_pipeline":
+                    if tool_name == "set_pipeline":
                         proposal_base = (
                             PresentBase(
                                 state_id=UUID(current_state_id),
@@ -2396,7 +2306,7 @@ async def run_tool_batch(
                             else AbsentBase()
                         )
                         pipeline_proposal = PipelineProposal.create(
-                            pipeline=proposal_arguments,
+                            pipeline=arguments,
                             base=proposal_base,
                             repair_count=0,
                             skill_hash=ctx.provenance.skill_hash,
@@ -2436,11 +2346,11 @@ async def run_tool_batch(
                                 session_id=turn_session_uuid,
                                 session_operation_context=ctx.session_operation_context,
                                 tool_call_id=tool_call.id,
-                                tool_name=proposal_tool_name,
+                                tool_name=tool_name,
                                 summary=proposal_summary.summary,
                                 rationale=proposal_summary.rationale,
                                 affects=proposal_summary.affects,
-                                arguments_json=proposal_arguments,
+                                arguments_json=arguments,
                                 arguments_redacted_json=proposal_summary.arguments_redacted_json,
                                 base_state_id=UUID(current_state_id) if current_state_id is not None else None,
                                 actor=f"composer-web:user:{user_id}" if user_id is not None else "composer-web:anonymous",
@@ -2498,7 +2408,7 @@ async def run_tool_batch(
                     data=_ProposalPayload(
                         status="APPROVAL_REQUIRED",
                         proposal_id=str(proposal.id),
-                        tool_name=proposal_tool_name,
+                        tool_name=tool_name,
                         summary=proposal.summary,
                         message=(
                             "The proposal is recorded and awaits human approval; it has not been applied. This result's "
@@ -3387,7 +3297,6 @@ async def run_tool_batch(
                 and is_mutation_tool(_tool_name)
                 and dispatched_result.success
                 and dispatched_result.updated_state.version > _state.version
-                and dispatched_result.validation.is_valid
             ):
                 dispatched_result = await _finalize_completed_incremental_mutation(
                     dispatched_result,
@@ -3566,6 +3475,11 @@ async def run_tool_batch(
         except AuditIntegrityError:
             # Tier-1 audit invariant. Do not let the plugin-bug
             # catch-all below launder it into ComposerPluginCrashError.
+            raise
+        except SessionOperationFenceLost:
+            # The turn no longer holds its session (for example, file custody
+            # proved the fence lost). That is the turn's lapsed-lease outcome,
+            # not a tool bug, so it must not become a plugin crash either.
             raise
         except CredentialMaterialRefused as refused:
             # The dispatch-time argument scan refused the model's tool

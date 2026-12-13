@@ -1995,13 +1995,13 @@ def validate_transform_string_typed_input_fields(graph: ExecutionGraph) -> None:
     100% of rows, first row onward — a pipeline *configuration* error whose
     fatality is knowable statically, so it belongs on the build-time surface
     both ``elspeth run`` and the web ``POST /validate`` reach. At HEAD the
-    round-5 g11 shape — an auto-wired ``aws_bedrock_prompt_shield`` on a
+    round-5 g11 shape — a required ``aws_bedrock_prompt_shield`` on a
     fixed-mode ``int`` seed column — passed every validation check and then
     quarantined all six rows at runtime (elspeth-b19dfe41fb).
 
     Why Phase 2 of ``validate_single_edge`` cannot catch this: the consumer's
-    generated ``input_schema`` comes from its ``schema:`` block, which the
-    composer's required-control auto-wire hard-codes to observed-mode — and an
+    generated ``input_schema`` comes from its ``schema:`` block, which may be
+    observed-mode — and an
     observed consumer bypasses type validation entirely. The scan-field
     options never fold into that block, so the type claim must travel on its
     own declaration surface.

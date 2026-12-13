@@ -64,7 +64,7 @@ These examples run locally with no credentials or external services.
 | [`file_inject`](file_inject/) | Write the whole content of files bound as configuration into row fields; three configs — `select` one file per row by its `type` (a text, a JSON and a CSV file, so all three value shapes appear), `all` files on every row, and the default `on_miss: fail` routing a row whose type has no entry (exit 1 by design) |
 | [`database_sink`](database_sink/) | Write pipeline output to SQLite via `./examples/database_sink/run.sh`, which provisions the operator-owned target and effect ledger |
 | [`checkpoint_resume`](checkpoint_resume/) | Crash recovery via checkpointing and `elspeth resume` |
-| [`retention_purge`](retention_purge/) | Payload retention lifecycle and `elspeth purge` |
+| [`retention_purge`](retention_purge/) | Payload store configuration and retention; payload purge is not available in this release |
 | [`blob_transforms`](blob_transforms/) | Blob-backed ingestion: offline CSV expansion via `run.sh`, plus opt-in hosted tutorial HTML fetch via `run_hosted_fetch.sh` |
 | [`pdf_rasterize`](pdf_rasterize/) | Multipage PDF to PNG page rows via `run.sh`, with a malformed-document quarantine |
 | [`audit_export`](audit_export/) | Export the Landscape audit trail to JSON |
@@ -234,7 +234,7 @@ A fresh checkout has no such artifacts and needs no reset.
 | **Replaying or re-verifying a recorded run** | [`replay_verify`](replay_verify/) — `run_mode: replay` / `verify` with `replay_from`, verdicts in `call_verifications` |
 | **Crash recovery / resume** | [`checkpoint_resume`](checkpoint_resume/) — checkpoint + Ctrl-C + `elspeth resume` |
 | **Graceful shutdown** | [`checkpoint_resume`](checkpoint_resume/) — covers Ctrl-C shutdown behaviour |
-| **Payload retention / blob refs** | [`retention_purge`](retention_purge/) — payload lifecycle and `elspeth purge`; [`blob_transforms`](blob_transforms/) — fetch/store blobs and expand CSV blobs |
+| **Payload retention / blob refs** | [`retention_purge`](retention_purge/) — payload store configuration and retention (purge not available in this release); [`blob_transforms`](blob_transforms/) — fetch/store blobs and expand CSV blobs |
 | **Audit trail export** | [`audit_export`](audit_export/) — JSON export with optional signing |
 | **Event journaling** | [`landscape_journal`](landscape_journal/) — real-time audit event stream |
 | **Azure integration** | [`azure_openai_sentiment`](azure_openai_sentiment/), [`azure_blob_sentiment`](azure_blob_sentiment/), [`azure_keyvault_secrets`](azure_keyvault_secrets/) |

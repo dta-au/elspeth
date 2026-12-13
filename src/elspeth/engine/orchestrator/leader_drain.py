@@ -505,11 +505,11 @@ def run_end_of_input_barrier_flush(
     coalesce, coalesce merges feeding an aggregation), so one pass is not
     exhaustive. While a failure is owed, the round runs its intake and skips
     the forced coalesce and row_union flush. Late-branch rejections are
-    journal-released INSIDE the loop by the intake's §E.3a arm. Terminates
-    because step 2 guarantees nothing outside the loop can newly
-    ``mark_blocked``, and because at N=1 each intake pass consumes what is
-    owed: it stages every parked failure whose roster has settled and
-    replays every staged loss.
+    journal-released INSIDE the loop by the intake's §E.3a arm. In a solo
+    drain (N=1), intake makes progress by consuming eligible owed work:
+    replaying losses and resolving settled failure notes. A loss staged in
+    one pass can be replayed in a later pass. ``escalation_fixpoint_bound``
+    caps the number of rounds, and exhausting it raises an invariant error.
     """
     row_union_executor = processor.row_union_executor
     collector_executor = processor.collector_executor
@@ -569,11 +569,10 @@ def run_end_of_input_barrier_flush(
                         f"These tokens would never reach a terminal state."
                     )
 
-        # A forced close must not run ahead of a group failure that has not
-        # yet reached its enclosing closer. The intake passes at the top of
-        # the loop stage the parked verdict and then tell the closer, one pass
-        # each per nesting level. Forcing the closer first would close its
-        # group as incomplete and leave the lost member with no loss record.
+        # Defer forced closes while escalation is owed. Intake replays losses
+        # before staging new ones, so a newly staged loss can be replayed on
+        # a later pass. Forcing the enclosing group first can give it an
+        # incomplete verdict before it accounts for the lost member.
         if processor.owes_escalation():
             continue
 

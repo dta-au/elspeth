@@ -19,6 +19,7 @@ from litellm.types.utils import ModelResponse, Usage
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.composer import advisor_context, provider_gateway
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
+from elspeth.web.composer.advisor_context import AdvisorContextRequest
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
 from elspeth.web.composer.pipeline_planner import PlannerBudgetPolicy, PlannerContinuationBudget
@@ -28,6 +29,7 @@ from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.web.coordination.quota_authority import ProviderAttempt
 from elspeth.web.sessions.protocol import SessionServiceProtocol
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 
 _SKILL = "Stable composer skill prefix.\n" * 80
 
@@ -62,8 +64,10 @@ def _owner(tmp_path: Path, model: str, *, skill: str = _SKILL) -> AdvisorCheckpo
     )
 
 
-def _arguments(trigger: str) -> dict[str, Any]:
-    return {"trigger": trigger, "problem_summary": "Inspect the actual candidate.", "recent_errors": [], "attempted_actions": []}
+def _arguments(trigger: str) -> AdvisorContextRequest:
+    return advisor_request(
+        trigger="proactive_security_safety" if trigger == "reactive" else trigger, problem_summary="Inspect the actual candidate."
+    )
 
 
 def _transport(monkeypatch: pytest.MonkeyPatch, *, creation: int = 0, read: int = 0) -> list[dict[str, Any]]:

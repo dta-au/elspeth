@@ -2300,7 +2300,7 @@ def _repin_ratchet_head(repo: Path, base: str, *, allow_added: bool = False) -> 
     pin = _ratchet_cli(repo, "--write-census")
     assert pin.returncode == 0, pin.stdout + pin.stderr
     head = _ratchet_commit(repo, "fixture head", base)
-    exact = _ratchet_cli(repo)
+    exact = _ratchet_cli(repo, "--no-census-base")
     assert exact.returncode == 0, exact.stdout + exact.stderr
     return head
 
@@ -2312,9 +2312,44 @@ def reasoned_ratchet_base(tmp_path: Path, ratchet_base: str) -> str:
     return _repin_ratchet_head(tmp_path, ratchet_base, allow_added=True)
 
 
+def test_census_requires_a_base_choice_before_scanning(tmp_path: Path, ratchet_base: str) -> None:
+    result = _ratchet_cli(tmp_path)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == [
+        "Pass --census-base REF or --no-census-base. CI uses git merge-base HEAD refs/remotes/origin/main for branch pushes."
+    ]
+
+
+@pytest.mark.parametrize("census_drift", [False, True], ids=["clean", "drift"])
+def test_census_opt_out_reports_skipped_ratchet(tmp_path: Path, ratchet_base: str, census_drift: bool) -> None:
+    if census_drift:
+        _write_ratchet_probe(tmp_path, _BASE_PROBE.replace(_SOFT_LOCAL, ""))
+    result = _ratchet_cli(tmp_path, "--no-census-base")
+    assert result.returncode == (1 if census_drift else 0), result.stdout + result.stderr
+    assert result.stdout.splitlines().count("census increase-reason ratchet NOT run (--no-census-base)") == 1
+
+
+def test_census_rejects_both_base_choices(tmp_path: Path, ratchet_base: str) -> None:
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base, "--no-census-base")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "argument --no-census-base: not allowed with argument --census-base" in result.stderr
+
+
+def test_write_census_is_accepted_without_a_base_choice(tmp_path: Path, ratchet_base: str) -> None:
+    pin = tmp_path / _RATCHET_PIN
+    original = pin.read_bytes()
+    pin.unlink()
+
+    result = _ratchet_cli(tmp_path, "--write-census")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert pin.read_bytes() == original
+    assert "ratchet" not in result.stdout
+
+
 def test_census_without_a_base_does_not_read_ratchet_policy(tmp_path: Path, ratchet_base: str) -> None:
     (tmp_path / _RATCHET_CONFIG).write_text("not a policy")
-    exact = _ratchet_cli(tmp_path)
+    exact = _ratchet_cli(tmp_path, "--no-census-base")
     assert exact.returncode == 0, exact.stdout + exact.stderr
     assert "Soft-mapping census matches" in exact.stdout
 
@@ -2481,6 +2516,12 @@ def test_census_ratchet_reports_form_swap_using_base_alias_index(tmp_path: Path,
     result = _ratchet_cli(tmp_path, "--census-base", alias_base)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "Form swap" in result.stdout and "dict[str, Any] -> Mapping[str, Any]" in result.stdout
+
+
+def test_census_ratchet_rejects_empty_base(tmp_path: Path, ratchet_base: str) -> None:
+    result = _ratchet_cli(tmp_path, "--census-base", "")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Cannot resolve census base" in result.stdout
 
 
 def test_census_ratchet_rejects_missing_base_history(tmp_path: Path, ratchet_base: str) -> None:

@@ -629,6 +629,10 @@ def test_retry_after_blob_effect_before_proposal_settlement_does_not_reexecute(
     )
 
     assert reject_response.status_code == 409, reject_response.text
+    # The applied effect is not a lost race: the proposal is still pending and
+    # must complete acceptance, so the refusal names that and changes nothing.
+    assert reject_response.json() == {"detail": f"Proposal {proposal.id} has an applied blob effect and must complete acceptance"}
+    assert asyncio.run(service.list_composition_proposals(session_id))[0].status == "pending"
 
     retry_response = client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
 

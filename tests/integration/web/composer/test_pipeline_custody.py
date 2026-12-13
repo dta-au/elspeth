@@ -4,35 +4,44 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
+from typing import Any, Literal
+from uuid import UUID, uuid4
 
 import pytest
 import structlog
-from sqlalchemy import select
+from sqlalchemy import Engine, select, update
+from sqlalchemy.exc import OperationalError
 
-from elspeth.contracts.blobs import BlobRecord
+from elspeth.contracts.blobs import BlobRecord, InlineCustodyRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.core.canonical import stable_hash
 from elspeth.web.async_workers import run_sync_in_worker
-from elspeth.web.blobs.service import content_hash
+from elspeth.web.blobs.service import BlobServiceImpl, content_hash
+from elspeth.web.composer import pipeline_custody
 from elspeth.web.composer.pipeline_custody import (
     PipelineCustodyPreparation,
     finalize_pipeline_custody,
+    finalize_pipeline_custody_sync,
     inline_custody_audit_projection,
     prepare_pipeline_custody,
     verify_finalized_pipeline_custody,
 )
 from elspeth.web.composer.tools.blobs import _PreparedBlobCreate
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
+from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.locking import sqlite_process_session_lock
-from elspeth.web.sessions.models import blobs_table
+from elspeth.web.sessions.models import blobs_table, session_operation_fences_table
 from elspeth.web.sessions.schema import initialize_session_schema
+from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -84,6 +93,288 @@ def _arguments(content: str = "private-inline-value\n42\n") -> dict[str, object]
         "outputs": [],
         "metadata": {"name": "custody proposal"},
     }
+
+
+def _assert_custody_fence_loss(error: BaseException) -> None:
+    assert type(error) is SessionOperationFenceLost
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        assert not isinstance(current, AuditIntegrityError)
+        for chained in (current.__cause__, current.__context__):
+            if chained is not None:
+                pending.append(chained)
+
+
+@pytest.mark.asyncio
+async def test_finalize_reports_fence_loss_after_sqlite_lease_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with ExitStack() as cleanup:
+        engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+        cleanup.callback(engine.dispose)
+        initialize_session_schema(engine)
+        with engine.begin() as conn:
+            ensure_test_identity(conn, identity_id="custody-owner")
+        sessions = SessionServiceImpl(engine, tmp_path, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
+        session = await sessions.create_session("custody-owner", "Inline custody", "local")
+        authority = sessions.session_operation_authority
+        context = authority.acquire(
+            session_id=session.id,
+            operation_kind=SessionOperationKind.COMPOSE,
+            owner_instance_id=sessions.session_operation_owner_instance_id,
+            lease_seconds=120,
+        )
+        message = await sessions.add_message(
+            session.id,
+            "user",
+            "Create the inline source.",
+            writer_principal="route_user_message",
+            session_operation_context=context,
+        )
+        session_id = str(session.id)
+        ceiling = 500 * 1024 * 1024
+        prepared = _prepared(tmp_path, session_id=session_id, created_from_message_id=str(message.id))
+        custody = prepare_pipeline_custody(_arguments(), prepared, session_id=session_id, max_storage_per_session=ceiling)
+        real_reserve = BlobServiceImpl.reserve_inline_custody
+        recovered = False
+
+        async def reserve_then_recover(
+            self: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext
+        ) -> BlobRecord:
+            nonlocal recovered
+            record = await real_reserve(self, request, session_operation_context=session_operation_context)
+            assert record.status == "ready"
+            assert Path(record.storage_path).read_bytes() == request.content
+            with engine.begin() as conn:
+                conn.execute(
+                    update(session_operation_fences_table)
+                    .where(session_operation_fences_table.c.session_id == session_id)
+                    .values(lease_expires_at=datetime(2000, 1, 1, tzinfo=UTC))
+                )
+            successor = authority.acquire(
+                session_id=session.id,
+                operation_kind=SessionOperationKind.ARCHIVE,
+                owner_instance_id="custody-successor",
+                lease_seconds=120,
+            )
+            cleanup.callback(authority.release, successor)
+            assert successor.fence.operation_epoch == context.fence.operation_epoch + 1
+            recovered = True
+            return record
+
+        monkeypatch.setattr(BlobServiceImpl, "reserve_inline_custody", reserve_then_recover)
+        with pytest.raises(SessionOperationFenceLost) as raised:
+            await finalize_pipeline_custody(
+                custody,
+                engine=engine,
+                data_dir=tmp_path,
+                max_storage_per_session=ceiling,
+                session_operation_context=context,
+                session_operation_authority=authority,
+            )
+        assert recovered
+        _assert_custody_fence_loss(raised.value)
+
+
+_SQLITE_CEILING = 500 * 1024 * 1024
+# Renewed every lease / 3 = 1 s on the event loop.
+_CONTROL_LEASE_SECONDS = 3
+
+
+async def _sqlite_custody_session(tmp_path: Path, cleanup: ExitStack) -> tuple[Engine, SessionServiceImpl, UUID]:
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    cleanup.callback(engine.dispose)
+    initialize_session_schema(engine)
+    with engine.begin() as conn:
+        ensure_test_identity(conn, identity_id="custody-owner")
+    sessions = SessionServiceImpl(engine, tmp_path, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
+    session = await sessions.create_session("custody-owner", "Inline custody", "local")
+    return engine, sessions, session.id
+
+
+async def _sqlite_custody(
+    tmp_path: Path, sessions: SessionServiceImpl, session_id: UUID, context: SessionOperationContext
+) -> PipelineCustodyPreparation:
+    message = await sessions.add_message(
+        session_id,
+        "user",
+        "Create the inline source.",
+        writer_principal="route_user_message",
+        session_operation_context=context,
+    )
+    prepared = _prepared(tmp_path, session_id=str(session_id), created_from_message_id=str(message.id))
+    return prepare_pipeline_custody(_arguments(), prepared, session_id=str(session_id), max_storage_per_session=_SQLITE_CEILING)
+
+
+def _after_verify_read(monkeypatch: pytest.MonkeyPatch, *, sync_finalizer: bool, action: Callable[[Path], None]) -> list[Path]:
+    """Run ``action`` once, right after the first read of the settled file.
+
+    The hook arms only when persistence returns, so the reads that publication
+    makes itself do not trigger it. After that, only verification reads the
+    file, so ``action`` runs in verification's thread between its byte read
+    and its fence proof.
+    """
+    armed: list[Path] = []
+    fired: list[Path] = []
+    real_read = Path.read_bytes
+
+    def read_then_act(self: Path) -> bytes:
+        content = real_read(self)
+        if armed and not fired and self == armed[0]:
+            fired.append(self)
+            action(self)
+        return content
+
+    if sync_finalizer:
+        real_persist = pipeline_custody._persist_blob_content
+
+        def persist_then_arm(**kwargs: Any) -> BlobRecord:
+            record = real_persist(**kwargs)
+            assert type(record) is BlobRecord
+            armed.append(Path(record.storage_path))
+            return record
+
+        monkeypatch.setattr(pipeline_custody, "_persist_blob_content", persist_then_arm)
+    else:
+        real_reserve = BlobServiceImpl.reserve_inline_custody
+
+        async def reserve_then_arm(
+            self: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext
+        ) -> BlobRecord:
+            record = await real_reserve(self, request, session_operation_context=session_operation_context)
+            armed.append(Path(record.storage_path))
+            return record
+
+        monkeypatch.setattr(BlobServiceImpl, "reserve_inline_custody", reserve_then_arm)
+    monkeypatch.setattr(Path, "read_bytes", read_then_act)
+    return fired
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_finalizer", [pytest.param(False, id="async"), pytest.param(True, id="sync")])
+async def test_finalize_reports_fence_loss_for_a_takeover_during_the_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sync_finalizer: bool
+) -> None:
+    """A successor takes the session after verification read the file and before its fence proof.
+
+    The file still holds exactly the authorized bytes, so only a fence proof
+    taken after the read can see the takeover. A proof taken before the read
+    passes, and the matching bytes would then report the custody as settled.
+    """
+    with ExitStack() as cleanup:
+        engine, sessions, session_id = await _sqlite_custody_session(tmp_path, cleanup)
+        authority = sessions.session_operation_authority
+        context = authority.acquire(
+            session_id=session_id,
+            operation_kind=SessionOperationKind.COMPOSE,
+            owner_instance_id=sessions.session_operation_owner_instance_id,
+            lease_seconds=120,
+        )
+        custody = await _sqlite_custody(tmp_path, sessions, session_id, context)
+        successors: list[SessionOperationContext] = []
+
+        def take_over(_storage: Path) -> None:
+            with engine.begin() as conn:
+                conn.execute(
+                    update(session_operation_fences_table)
+                    .where(session_operation_fences_table.c.session_id == str(session_id))
+                    .values(lease_expires_at=datetime(2000, 1, 1, tzinfo=UTC))
+                )
+            successor = authority.acquire(
+                session_id=session_id,
+                operation_kind=SessionOperationKind.ARCHIVE,
+                owner_instance_id="custody-successor",
+                lease_seconds=120,
+            )
+            cleanup.callback(authority.release, successor)
+            successors.append(successor)
+
+        fired = _after_verify_read(monkeypatch, sync_finalizer=sync_finalizer, action=take_over)
+        with pytest.raises(SessionOperationFenceLost) as raised:
+            if sync_finalizer:
+                await asyncio.to_thread(
+                    finalize_pipeline_custody_sync,
+                    custody,
+                    engine=engine,
+                    data_dir=tmp_path,
+                    max_storage_per_session=_SQLITE_CEILING,
+                    session_operation_context=context,
+                    session_operation_authority=authority,
+                )
+            else:
+                await finalize_pipeline_custody(
+                    custody,
+                    engine=engine,
+                    data_dir=tmp_path,
+                    max_storage_per_session=_SQLITE_CEILING,
+                    session_operation_context=context,
+                    session_operation_authority=authority,
+                )
+        assert len(fired) == 1
+        assert [successor.fence.operation_epoch for successor in successors] == [context.fence.operation_epoch + 1]
+        assert raised.value.reason is FenceLossReason.STALE_EPOCH
+        _assert_custody_fence_loss(raised.value)
+        assert fired[0].read_bytes() == custody.request.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.timing_sensitive
+@pytest.mark.timeout(60, method="thread")
+@pytest.mark.parametrize(
+    "stall_seconds",
+    [
+        pytest.param(2.0, id="stall-past-one-renewal"),
+        pytest.param(2.5 * _CONTROL_LEASE_SECONDS, id="stall-past-the-whole-lease"),
+    ],
+)
+async def test_finalize_settles_after_a_slow_read_while_the_lease_renews(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stall_seconds: float
+) -> None:
+    """No takeover: verification's read stalls in its worker thread while the lease renews.
+
+    The owner holds a real renewing lease, as a composer turn does. The stall
+    runs inside the read, in the worker, so the event loop stays free to renew.
+    The first arm stalls past one renewal; it would pass without renewal too.
+    The second stalls past the whole lease, so it settles only because renewal
+    kept the lease alive: with renewal stopped it reports the expired lease.
+    """
+    with ExitStack() as cleanup:
+        engine, sessions, session_id = await _sqlite_custody_session(tmp_path, cleanup)
+        authority = sessions.session_operation_authority
+        lease = await SessionOperationLease.acquire(
+            authority,
+            session_id=session_id,
+            operation_kind=SessionOperationKind.COMPOSE,
+            owner_instance_id=sessions.session_operation_owner_instance_id,
+            lease_seconds=_CONTROL_LEASE_SECONDS,
+        )
+        try:
+            custody = await _sqlite_custody(tmp_path, sessions, session_id, lease.context)
+            loop_thread = threading.current_thread()
+            stalled_off_loop: list[bool] = []
+
+            def stall(_storage: Path) -> None:
+                stalled_off_loop.append(threading.current_thread() is not loop_thread)
+                time.sleep(stall_seconds)
+
+            _after_verify_read(monkeypatch, sync_finalizer=False, action=stall)
+            record = await finalize_pipeline_custody(
+                custody,
+                engine=engine,
+                data_dir=tmp_path,
+                max_storage_per_session=_SQLITE_CEILING,
+                session_operation_context=lease.context,
+                session_operation_authority=authority,
+            )
+            assert stalled_off_loop == [True]
+            assert record.id == custody.blob_id
+            assert record.status == "ready"
+            assert lease.renewal_error is None
+        finally:
+            await lease.close()
 
 
 def test_prepare_pipeline_custody_is_pure_and_hashes_only_safe_arguments(tmp_path: Path) -> None:
@@ -408,10 +699,189 @@ def _settled(tmp_path: Path) -> tuple[PipelineCustodyPreparation, BlobRecord]:
     return custody, record
 
 
+class _FenceProbe:
+    """Stands in for the session operation authority: records each fence proof.
+
+    ``lost`` makes every proof raise, as a successor's takeover would.
+    """
+
+    def __init__(self, lost: BaseException | None = None) -> None:
+        self.proofs: list[SessionOperationContext] = []
+        self._lost = lost
+
+    def compare_and_swap(self, context: SessionOperationContext) -> None:
+        self.proofs.append(context)
+        if self._lost is not None:
+            raise self._lost
+
+
+def _custody_context(custody: PipelineCustodyPreparation) -> SessionOperationContext:
+    return SessionOperationContext(
+        fence=SessionOperationFence(
+            session_id=str(custody.request.session_id),
+            operation_id="custody-verify",
+            lease_token="custody-verify-token",
+            operation_epoch=1,
+        ),
+        operation_kind=SessionOperationKind.COMPOSE,
+    )
+
+
+def _verify(custody: PipelineCustodyPreparation, record: BlobRecord, data_dir: Path, fence: _FenceProbe | None = None) -> None:
+    verify_finalized_pipeline_custody(
+        custody,
+        record,
+        data_dir=data_dir,
+        session_operation_context=_custody_context(custody),
+        session_operation_authority=fence if fence is not None else _FenceProbe(),
+    )
+
+
+type _Outcome = Literal["match", "field", "missing", "changed", "vanished"]
+_HELD_OUTCOMES: tuple[tuple[_Outcome, type[BaseException] | None, str | None], ...] = (
+    ("match", None, None),
+    ("field", AuditIntegrityError, "mismatched filename"),
+    ("missing", AuditIntegrityError, "missing storage file"),
+    ("changed", AuditIntegrityError, "mismatched storage bytes"),
+    ("vanished", FileNotFoundError, None),
+)
+
+
+def _apply_outcome(outcome: _Outcome, record: BlobRecord, monkeypatch: pytest.MonkeyPatch) -> BlobRecord:
+    storage = Path(record.storage_path)
+    if outcome == "field":
+        return replace(record, filename="attacker.csv")
+    if outcome == "missing":
+        storage.unlink()
+    elif outcome == "changed":
+        storage.write_bytes(b"substituted-after-the-row-was-written\n")
+    elif outcome == "vanished":
+        # Present for the existence check, gone by the read: a delete racing it.
+        real_read = Path.read_bytes
+
+        def vanish_then_read(self: Path) -> bytes:
+            if self == storage:
+                storage.unlink()
+            return real_read(self)
+
+        monkeypatch.setattr(Path, "read_bytes", vanish_then_read)
+    return record
+
+
+@pytest.mark.parametrize(("outcome", "raised", "message"), _HELD_OUTCOMES, ids=[row[0] for row in _HELD_OUTCOMES])
+def test_verify_proves_the_held_fence_once_on_every_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: _Outcome,
+    raised: type[BaseException] | None,
+    message: str | None,
+) -> None:
+    """With the fence held, each outcome is unchanged and the fence was still proven."""
+    custody, record = _settled(tmp_path)
+    record = _apply_outcome(outcome, record, monkeypatch)
+    fence = _FenceProbe()
+
+    if raised is None:
+        _verify(custody, record, tmp_path, fence)
+    else:
+        with pytest.raises(raised, match=message) as caught:
+            _verify(custody, record, tmp_path, fence)
+        assert type(caught.value) is raised
+
+    assert fence.proofs == [_custody_context(custody)]
+
+
+@pytest.mark.parametrize("outcome", [row[0] for row in _HELD_OUTCOMES])
+def test_verify_reports_a_lost_fence_in_place_of_every_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: _Outcome) -> None:
+    """A lost fence never settles, even on matching custody, and replaces any discrepancy unchained."""
+    custody, record = _settled(tmp_path)
+    record = _apply_outcome(outcome, record, monkeypatch)
+    lost = SessionOperationFenceLost(FenceLossReason.STALE_EPOCH)
+    fence = _FenceProbe(lost)
+
+    with pytest.raises(SessionOperationFenceLost) as caught:
+        _verify(custody, record, tmp_path, fence)
+
+    assert caught.value is lost
+    assert caught.value.__context__ is None
+    assert caught.value.__cause__ is None
+    assert len(fence.proofs) == 1
+
+
+def test_verify_reports_an_expired_lease_as_fence_loss_without_a_successor(tmp_path: Path) -> None:
+    """An owner whose lease lapsed must not settle custody, even with no successor."""
+    custody, record = _settled(tmp_path)
+    expired = SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)
+
+    with pytest.raises(SessionOperationFenceLost) as caught:
+        _verify(custody, record, tmp_path, _FenceProbe(expired))
+
+    assert caught.value is expired
+
+
+@pytest.mark.parametrize("outcome", [row[0] for row in _HELD_OUTCOMES if row[1] is not None])
+def test_verify_raises_the_fence_proof_failure_in_place_of_a_discrepancy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: _Outcome
+) -> None:
+    """With the fence unknown, the retryable proof failure wins over the discrepancy and is not chained to it."""
+    custody, record = _settled(tmp_path)
+    record = _apply_outcome(outcome, record, monkeypatch)
+    failure = OperationalError("fence proof", {}, RuntimeError("database unavailable"))
+    fence = _FenceProbe(failure)
+
+    with pytest.raises(OperationalError) as caught:
+        _verify(custody, record, tmp_path, fence)
+
+    assert caught.value is failure
+    assert caught.value.__context__ is None
+    assert len(fence.proofs) == 1
+
+
+def test_verify_raises_the_fence_proof_failure_when_custody_matched(tmp_path: Path) -> None:
+    custody, record = _settled(tmp_path)
+    failure = OperationalError("fence proof", {}, RuntimeError("database unavailable"))
+
+    with pytest.raises(OperationalError) as caught:
+        _verify(custody, record, tmp_path, _FenceProbe(failure))
+
+    assert caught.value is failure
+
+
+def test_verify_refuses_a_fence_for_another_session_before_any_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    custody, record = _settled(tmp_path)
+    storage = Path(record.storage_path)
+    accesses: list[str] = []
+
+    def watch_storage[T](operation: Callable[[Path], T]) -> Callable[[Path], T]:
+        def observe(path: Path) -> T:
+            if path == storage:
+                accesses.append(operation.__name__)
+            return operation(path)
+
+        return observe
+
+    monkeypatch.setattr(Path, "is_symlink", watch_storage(Path.is_symlink))
+    monkeypatch.setattr(Path, "is_file", watch_storage(Path.is_file))
+    monkeypatch.setattr(Path, "read_bytes", watch_storage(Path.read_bytes))
+    other = SessionOperationContext(
+        fence=replace(_custody_context(custody).fence, session_id=str(uuid4())),
+        operation_kind=SessionOperationKind.COMPOSE,
+    )
+    fence = _FenceProbe()
+
+    with pytest.raises(AuditIntegrityError, match="targets a different session"):
+        verify_finalized_pipeline_custody(
+            custody, record, data_dir=tmp_path, session_operation_context=other, session_operation_authority=fence
+        )
+
+    assert accesses == []
+    assert fence.proofs == []
+
+
 def test_verify_accepts_the_row_the_preparation_promised(tmp_path: Path) -> None:
     custody, record = _settled(tmp_path)
 
-    verify_finalized_pipeline_custody(custody, record, data_dir=tmp_path)
+    _verify(custody, record, tmp_path)
 
 
 def test_verify_accepts_a_naive_created_at(tmp_path: Path) -> None:
@@ -424,7 +894,7 @@ def test_verify_accepts_a_naive_created_at(tmp_path: Path) -> None:
     """
     custody, record = _settled(tmp_path)
 
-    verify_finalized_pipeline_custody(custody, replace(record, created_at=datetime.now()), data_dir=tmp_path)  # noqa: DTZ005
+    _verify(custody, replace(record, created_at=datetime.now()), tmp_path)  # noqa: DTZ005
 
 
 def test_verify_rejects_a_value_equal_but_differently_typed_size(tmp_path: Path) -> None:
@@ -434,7 +904,7 @@ def test_verify_rejects_a_value_equal_but_differently_typed_size(tmp_path: Path)
 
     assert widened.size_bytes == record.size_bytes
     with pytest.raises(AuditIntegrityError, match="mismatched size_bytes"):
-        verify_finalized_pipeline_custody(custody, widened, data_dir=tmp_path)
+        _verify(custody, widened, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -457,7 +927,7 @@ def test_verify_rejects_every_tampered_provenance_field(tmp_path: Path, field_na
     custody, record = _settled(tmp_path)
 
     with pytest.raises(AuditIntegrityError, match=f"mismatched {field_name}"):
-        verify_finalized_pipeline_custody(custody, replace(record, **{field_name: tampered_value}), data_dir=tmp_path)
+        _verify(custody, replace(record, **{field_name: tampered_value}), tmp_path)
 
 
 def test_verify_rejects_a_row_pointing_at_another_blobs_storage(tmp_path: Path) -> None:
@@ -467,7 +937,7 @@ def test_verify_rejects_a_row_pointing_at_another_blobs_storage(tmp_path: Path) 
     elsewhere.write_bytes(_CUSTODY_CONTENT)
 
     with pytest.raises(AuditIntegrityError, match="mismatched storage_path"):
-        verify_finalized_pipeline_custody(custody, replace(record, storage_path=str(elsewhere)), data_dir=tmp_path)
+        _verify(custody, replace(record, storage_path=str(elsewhere)), tmp_path)
 
 
 def test_verify_rejects_a_missing_storage_file(tmp_path: Path) -> None:
@@ -475,7 +945,7 @@ def test_verify_rejects_a_missing_storage_file(tmp_path: Path) -> None:
     Path(record.storage_path).unlink()
 
     with pytest.raises(AuditIntegrityError, match="missing storage file"):
-        verify_finalized_pipeline_custody(custody, record, data_dir=tmp_path)
+        _verify(custody, record, tmp_path)
 
 
 def test_verify_rejects_storage_bytes_that_drifted_from_the_authorized_content(tmp_path: Path) -> None:
@@ -483,7 +953,7 @@ def test_verify_rejects_storage_bytes_that_drifted_from_the_authorized_content(t
     Path(record.storage_path).write_bytes(b"substituted-after-the-row-was-written\n")
 
     with pytest.raises(AuditIntegrityError, match="mismatched storage bytes"):
-        verify_finalized_pipeline_custody(custody, record, data_dir=tmp_path)
+        _verify(custody, record, tmp_path)
 
 
 def test_verify_rejects_a_symbolic_link_planted_at_the_storage_path(tmp_path: Path) -> None:
@@ -495,4 +965,4 @@ def test_verify_rejects_a_symbolic_link_planted_at_the_storage_path(tmp_path: Pa
     settled_path.symlink_to(target)
 
     with pytest.raises(AuditIntegrityError, match="symbolic-link storage path"):
-        verify_finalized_pipeline_custody(custody, record, data_dir=tmp_path)
+        _verify(custody, record, tmp_path)

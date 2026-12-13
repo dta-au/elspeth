@@ -22,7 +22,15 @@ from tests.unit.cicd.test_ci_sharding import LANE, _init_checkout, _long_run_art
 
 @pytest.fixture(autouse=True)
 def _local_producer_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("GITHUB_ACTIONS", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"):
+    for name in (
+        "CI_CHECKOUT_SHA",
+        "GITHUB_ACTIONS",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_SHA",
+        "GITHUB_RUN_ID",
+        "GITHUB_RUN_ATTEMPT",
+        "GITHUB_JOB",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 

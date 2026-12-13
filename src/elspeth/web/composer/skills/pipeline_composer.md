@@ -504,7 +504,10 @@ component it is about in `rejected_component` (`source`, `source:<name>`,
 `node:<id>`, or `output:<name>`) — repair that component; when that key is
 ABSENT the rejection is about the whole candidate rather than any one
 component, so repair from its `message`. A single-component tool's rejection
-is about the component you called it with.
+is about the component you called it with. A `required_control_coverage`
+rejection lists `missing_controls`, one entry per control: `control_capability`,
+`control_role`, `control_plugin` and `uncovered_llm_steps` (uncovered LLM steps
+where the edit opens or widens a gap).
 <!-- taught:end -->
 
 <!-- taught:begin validation * validation.semantic_contracts; validation * validation.semantic_contracts[].* -->
@@ -579,11 +582,19 @@ they clear with the last call. Where changes need approval, send these calls one
 per response, each after the one before is accepted.
 <!-- taught:end -->
 
-A rewire can re-open a review. A review of what feeds a step (prompt shield),
-of where an auto-wired control sits, or of a gate's routes re-opens when the
-rewire changes that fact. A routing-only result names each one in
-`reopened_reviews`; the user must approve it again before a run, so tell them
-which.
+A rewire can re-open a review. A review of what feeds a step (prompt shield)
+or of a gate's routes re-opens when the rewire changes that fact. A
+routing-only result names each one in `reopened_reviews`; the user must
+approve it again before a run, so tell them which.
+
+Add deployment-required controls yourself, in the first candidate, as
+`authoring_aids.<capability>` describes: it names the selected plugin,
+placement and configuration. An edit that would leave an LLM step without a
+required control is refused and changes nothing; add each control the
+refusal names first, or in the same edit as the LLM step. A step that already
+lacked a control does not block other edits unless the edit widens that gap;
+its `required_control_coverage` finding names the step, and the run is refused
+until you fix it.
 
 <!-- taught:begin failure-data * data.repair.post_hoc_form.tool_sequence -->
 Under a credential failure's `repair` → `post_hoc_form`, `tool_sequence` is
@@ -625,6 +636,12 @@ component to repair, from its `message`. `web_config_authority` tells you whethe
 author `options.profile` instead and leave the plugin's own options alone
 (`operator_profiled`).
 <!-- taught:end -->
+
+A secret goes only into a plugin's credential field, through
+`wire_secret_ref`. A secret reference anywhere else (a gate condition, a
+route, metadata, an edge) is plain text that is never resolved, and validation
+refuses it with `secret_ref_outside_credential_option`, naming the field:
+remove the reference from that field.
 
 <!-- taught:begin failure-data * data.credential_fields; failure-data * data.components; failure-data * data.components[].*; failure-data * data.components_withheld; failure-data * data.repair; failure-data * data.repair.* -->
 A credential failure carries `credential_fields`, `components`
@@ -1693,6 +1710,8 @@ These are common one-shot mappings:
 | `field_name_header_spelling` | A declaration on the named consumer spells a field by its source HEADER (`Name`) instead of the normalized name rows carry (`name`). Rewrite each name in `missing_fields` to the name the message says to declare on that consumer (its normalized form, the source `field_mapping` target that renames it, or the name an upstream rename gave it) (`patch_node_options` / `patch_output_options`) — schema fields, `required_input_fields`, column-naming options, custom output-header keys. For a created name the normalized form overwrites the arriving field; for a new field pick a name no arriving field normalizes to. Do not insert a renaming node to restore the header spelling. |
 | `field_name_lookup_unreachable` | A template reads a declared field by a spelling other than its name (`row['Score_Text']` under `required_input_fields: [score_text]`), and no row reaching the node carries that spelling as the field's source header: on every path the field comes from a headerless source, a source `field_mapping` or rename target, a node that creates it, or a statistics-style aggregation or collector (each records the field under its own name only), or a transform renames the field that header names away. Rewrite the lookup to the declared name the message gives (`row['score_text']` / `row.score_text`) with `patch_node_options`; do not add a node to recreate the header spelling. |
 | `union_field_collision` (runtime reason) | A union merge received two values for the same field and the externally configured collision policy failed that merge group. Inspect the contributing branches and their field names in the run diagnostics; give branch results distinct names or change the external runtime policy outside Composer. Composer cannot author that policy. |
+| `runtime_plugin_instantiation_failed` | Runtime validation could not construct a step; the message names none. Check each `database` output first: it needs a PostgreSQL URL and the operator-provisioned `effect_ledger` its plugin assistance describes (ask the user for it; never invent one). If those fit, the fault is in a value you cannot see: a stored secret (such as a database URL wired as a `secret_ref`) or a deployment setting. Tell the user it must be corrected where that secret or setting is managed; keep the `secret_ref`, never ask for its value, and stop repairing. |
+| `runtime_plugin_placement_invalid` | The named step's plugin cannot run in its node kind, or with its `trigger` or `output_mode`; the message states what the placement requires. Change that step as it says: a section it names is the step's `node_type` (`transforms:` is `transform`, `aggregations:` is `aggregation`, `collectors:` is `collector`). To choose another plugin, check its `get_plugin_schema` and `get_plugin_assistance`; a plugin the message names as an example may not be offered. A change it puts on the plugin's class (`is_batch_aware`, `flush_emits_one_row_per_buffered_row`) is plugin code, not an option: never add it to `options`. |
 | Joined or enriched field disagrees with a consumer's required type | Consult the producer's `get_plugin_schema` and `get_plugin_assistance` to establish actual output types. Preserve supplied reference data. Keep the consumer's contract aligned with those types when that meets the request; otherwise discover and configure an explicit conversion before the consumer. A type declaration alone is not proof of conversion. Any format change must be permitted by the user's data requirements. |
 | Producer guarantees are empty and producer is source | For rows you generated, or when the required fields are known, declare them in the source `schema` (`mode: flexible` with `fields`). Never author `schema.guaranteed_fields` for uploaded or path-bound data; that promise is the user's, through the `source_data_contract` review. |
 | Consumer requires a generated or inspected source field but source guarantees are empty | Declare that known field through the selected source's schema-defined contract mechanism, then retry; do not ask the user to confirm a field you authored or inspected. |

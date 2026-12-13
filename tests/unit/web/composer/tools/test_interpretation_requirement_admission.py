@@ -40,7 +40,6 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
-    ServerStagedRequiredControlUserTerm,
     parse_interpretation_requirements,
     project_planner_context_interpretation_requirement,
 )
@@ -1030,12 +1029,16 @@ def test_runtime_guard_rejects_unregistered_pipeline_decision_with_bounded_repai
         tool_name="upsert_node",
     )
 
+    from elspeth.web.interpretation_state import RAW_HTML_CLEANUP_USER_TERM, composer_pipeline_decision_user_term_error
+
+    # The guard returns the registry authority's own guidance for this site,
+    # and a registered term at the same site passes.
     assert error is not None
-    assert "pipeline_decision user_term is not registered" in error
-    assert "closest registered term: 'drop_raw_html_fields'" in error
-    assert "prompt_injection_shield_recommendation" in error
-    assert "web_scrape_http_identity" in error
-    assert "required_control_auto_wired" not in error
+    assert error == composer_pipeline_decision_user_term_error(
+        user_term="drop_raw_extracted_fields", context=f"upsert_node options.{INTERPRETATION_REQUIREMENTS_KEY}[0]"
+    )
+    registered = {"kind": "pipeline_decision", "user_term": RAW_HTML_CLEANUP_USER_TERM, "draft": "Drop extracted document fields."}
+    assert _runtime_owned_llm_option_error("passthrough", {INTERPRETATION_REQUIREMENTS_KEY: [registered]}, tool_name="upsert_node") is None
 
 
 def test_runtime_guard_keeps_non_pipeline_user_terms_open() -> None:
@@ -1054,43 +1057,6 @@ def test_runtime_guard_keeps_non_pipeline_user_terms_open() -> None:
     )
 
     assert error is None
-
-
-def test_runtime_guard_preserves_nominal_server_staged_required_control_authority() -> None:
-    error = _runtime_owned_llm_option_error(
-        "passthrough",
-        {
-            INTERPRETATION_REQUIREMENTS_KEY: [
-                {
-                    "kind": "pipeline_decision",
-                    "user_term": ServerStagedRequiredControlUserTerm("required_control_auto_wired"),
-                    "draft": "The server inserted the required control.",
-                }
-            ]
-        },
-        tool_name="required_control_finalizer",
-    )
-
-    assert error is None
-
-
-def test_runtime_guard_rejects_plain_required_control_term_as_server_owned() -> None:
-    error = _runtime_owned_llm_option_error(
-        "passthrough",
-        {
-            INTERPRETATION_REQUIREMENTS_KEY: [
-                {
-                    "kind": "pipeline_decision",
-                    "user_term": "required_control_auto_wired",
-                    "draft": "The model claims it inserted the required control.",
-                }
-            ]
-        },
-        tool_name="upsert_node",
-    )
-
-    assert error is not None
-    assert "server-owned user_term 'required_control_auto_wired'" in error
 
 
 @pytest.mark.parametrize(
@@ -1116,10 +1082,17 @@ def test_every_node_writer_rejects_unregistered_pipeline_decision_before_publica
 
     assert result.success is False, (writer, result.to_dict())
     assert result.updated_state is state
-    assert "pipeline_decision user_term is not registered" in result.validation.errors[0].message
-    assert "closest registered term: 'drop_raw_html_fields'" in result.validation.errors[0].message
-    assert "required_control_auto_wired" not in result.validation.errors[0].message
+    rejected = result.validation.errors[0]
+    assert (rejected.error_code, rejected.component) == ("interpretation_requirements_invalid", "rejected_mutation")
     assert state.nodes == result.updated_state.nodes
+
+    # Control: the same call with a registered term is not refused for its requirements.
+    from elspeth.web.interpretation_state import RAW_HTML_CLEANUP_USER_TERM
+
+    registered, _ = _node_writer_result(
+        writer, "passthrough", [{**requirements[0], "user_term": RAW_HTML_CLEANUP_USER_TERM}], catalog=catalog
+    )
+    assert "interpretation_requirements_invalid" not in {entry.error_code for entry in registered.validation.errors}
 
 
 @pytest.mark.parametrize(

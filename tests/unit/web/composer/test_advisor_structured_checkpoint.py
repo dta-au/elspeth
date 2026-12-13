@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace as dataclass_replace
 from types import SimpleNamespace
 
 import pytest
@@ -274,7 +275,7 @@ async def test_retry_wording_distinguishes_schema_from_contract_violation(make_s
         "Return only the required JSON object, following the output contract in the system instructions."
     )
     expected = contract_reprompt if schema_valid else schema_reprompt
-    assert retry.args[0] == {**first.args[0], "problem_summary": f"{first.args[0]['problem_summary']} {expected}"}
+    assert retry.args[0] == dataclass_replace(first.args[0], problem_summary=f"{first.args[0].problem_summary} {expected}")
     assert "PROVIDER_REJECTION_CANARY" not in repr(retry.args[0])
     record = service._sessions_service.add_message.calls[0].kwargs["tool_calls"][0]["pass"]
     assert record["provider_attempts"] == 2
@@ -391,8 +392,8 @@ async def test_every_invalid_contract_uses_format_retry_then_malformed(make_serv
     from elspeth.web.composer import advisor_policy
 
     reprompts = (advisor_policy._ADVISOR_VERDICT_FORMAT_REPROMPT, advisor_policy._ADVISOR_VERDICT_CONTRACT_REPROMPT)
-    assert all(reprompt not in first.args[0]["problem_summary"] for reprompt in reprompts)
-    assert sum(reprompt in retry.args[0]["problem_summary"] for reprompt in reprompts) == 1
+    assert all(reprompt not in first.args[0].problem_summary for reprompt in reprompts)
+    assert sum(reprompt in retry.args[0].problem_summary for reprompt in reprompts) == 1
 
 
 @pytest.mark.asyncio

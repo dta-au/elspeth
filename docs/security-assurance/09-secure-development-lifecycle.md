@@ -45,13 +45,11 @@ Existing material:
 | `v*` tags | Pushing a version tag is the operator action that publishes a release image (§ 6.2) [EV-625] [EV-626] |
 | `dependabot/*` | Automated dependency-update branches, opened as pull requests (§ 2.2) [EV-616] |
 
-CI, CodeQL and an additional judge lint and quality workflow are triggered by
-pushes and pull requests to `main`, `master`, `RC*` and `release/**`. CI and
-CodeQL checkout and analysis jobs run for protected-branch pushes and
-same-repository pull requests; fork pull requests skip those jobs and fail the
-applicable aggregate. The judge workflow is advisory by design and is not part
-of the standard enforcement package. The redaction gate runs on pull requests
-to the same branches [EV-604] [EV-611] [EV-612] [EV-613].
+CI, CodeQL and the advisory judge workflow handle pushes to `main`, `master`
+and `RC*`, and pull requests targeting those branches or `release/**`. A
+same-repository release PR to `main` starts full CI when marked ready for
+review or when `ci:run-release` is added. Fork pull requests skip checkout
+and analysis jobs and fail the applicable aggregate [EV-604] [EV-611] [EV-612].
 
 ### 1.2 Who may change code
 
@@ -85,14 +83,13 @@ Measured from the repository ruleset `main` (id 12348893, enforcement
 | Branch deletion | Blocked |
 | Non-fast-forward (force) pushes | Blocked |
 | Pull request before merge | Required; 0 approving reviews; extra approval required for unattributed changes (`require_extra_approval_for_unattributed_changes: true`); merge, squash and rebase allowed |
-| Required status checks | `CI Success`, `Integration Tests`, `Combined coverage`, `Testcontainer (PostgreSQL contention proofs)`, `Static analysis`, `State-engine catalog and selector validation`. CodeQL and the composer redaction gate run but are not required status checks (ruleset updated 2026-11-24) |
+| Required status checks | `CI Success`, `Integration Tests`, `Combined coverage`, `Testcontainer (PostgreSQL contention proofs)`, `Static analysis`, `State-engine catalog and selector validation`. CodeQL runs but is not a required status check (ruleset updated 2026-11-24) |
 | Branch up to date before merge | Required (`strict_required_status_checks_policy: true`) |
 | Automated code review | Copilot code review requested on each push to a pull request (advisory, not a required check) |
 | Bypass actors | None; the ruleset reports `current_user_can_bypass: never` for an admin account |
 
-`CI Success` is an aggregate job. It fails unless every one of thirteen CI job IDs
-succeeded (§ 2.1), so one required check covers all of them and a renamed job
-cannot silently drop out of protection [EV-604]. The ruleset also requires
+`CI Success` is a required aggregate across the CI job graph. Section 2.1
+describes how it evaluates each dependency [EV-604]. The ruleset also requires
 five `ci.yaml` jobs directly by name: `Integration Tests`, `Combined coverage`,
 `Testcontainer (PostgreSQL contention proofs)`, `Static analysis` and
 `State-engine catalog and selector validation` [EV-601].
@@ -126,12 +123,13 @@ corresponding governance and repository-setting risks are handled through the
 - **Repository Actions settings** (measured): SHA pinning of actions is
   required; the default workflow token is read-only; workflows cannot approve
   pull requests [EV-602].
-- **Pinned actions.** Recursive YAML parsing found 107 `uses:` references in
-  nine workflow files. All 107 are third-party actions pinned to a full
-  40-character commit SHA, representing 19 distinct actions; there are no
-  local or `docker://` references. Before use, the classifier accepted a
-  40-character SHA, rejected a tag and a short SHA, and classified local and
-  `docker://` samples outside the third-party count [EV-605].
+- **Pinned actions.** On 2026-12-07, recursive YAML parsing found 115 `uses:`
+  references in eight workflow files. All 114 third-party references are
+  pinned to a full 40-character commit SHA, covering 19 distinct actions.
+  The remaining reference calls a local reusable workflow. There are no
+  local composite or `docker://` action references. The classifier accepted
+  a full SHA, rejected a tag and a short SHA, and distinguished reusable
+  workflows and local and `docker://` actions from third-party actions [EV-605].
 - **Pinned tool downloads.** actionlint, Terraform and Bicep are downloaded by
   fixed version and checked against a SHA-256 before use. Python dependencies
   install with `uv sync --frozen` (the lockfile), frontend dependencies with
@@ -203,11 +201,12 @@ that it operates.
 
 ### 2.1 What `CI Success` aggregates
 
-`CI Success` (`ci.yaml`) runs with `if: always()` and fails unless each of
-these jobs reports `success` [EV-604]:
+`CI Success` (`ci.yaml`) runs with `if: always()` and checks the results of
+the following jobs [EV-604].
 
 | Job | Content |
 |---|---|
+| `Release CI gate` | Selects the events that run full CI without checking out code |
 | `Static analysis` | actionlint, ruff, mypy, contract checks, elspeth-lints rules (§ 2.3) |
 | `Test (Python 3.14, shard 0–7)` | Eight deterministic shards over the default pytest selection on the single supported interpreter; every shard emits coverage data |
 | `Combined coverage` | Requires ordinary, proof and timing-sensitive jobs; validates disjoint manifests, combines 3.14 coverage and enforces every coverage floor |
@@ -221,18 +220,20 @@ these jobs reports `success` [EV-604]:
 | `Gateway (locked tests and image)` | Frozen gateway tests and conformance; real-image build; zero High/Critical Trivy admission; exact revision and UID/GID; read-only external conformance |
 | `Frontend E2E (Playwright)` | Browser journeys against a real backend and Chromium |
 | `Frontend unit (vitest + typecheck)` | TypeScript type check and vitest |
+| `Integration Tests` | Default integration selection without provider credentials, with engine sweeps covered by the ordinary shards |
 
-A source check at `487ac85a3` proves that the aggregate names all eleven job IDs,
-including the gateway job. No GitHub CI run for this commit was examined, so
-successful execution remains release evidence to capture. The aggregate's
-check name is `CI Success`; the live ruleset, re-measured on 2026-12-07,
-requires it alongside the checks listed in § 1.3 [EV-601].
+The ruleset requires the aggregate alongside the checks listed in § 1.3.
+The workflow tests verify that the aggregate reads every producer result and
+enforces the Integration result table [EV-601] [EV-604].
 
-A skipped or cancelled job counts as a failure. The `Integration Tests` job
-(tests that may call a live model) runs only on pushes to protected
-branches, after `Test`. It is not part of `CI Success`, but it fails the CI
-workflow run, and the `main` ruleset requires it by name (§ 1.3) [EV-601]
-[EV-604] [EV-617]. Automatic image publication after main CI is
+The aggregate requires the release gate to select full CI and every dependency
+to succeed. It also accepts a skipped `Integration Tests` result for
+same-repository PRs targeting a branch outside `main` and `master`. For PRs
+targeting `main` or `master`, the exception requires a Dependabot-authored PR
+with a `dependabot/` head and a workflow triggered when the PR was
+opened or synchronized by Dependabot. Integration runs after the ordinary test shards
+when required [EV-601] [EV-604] [EV-617]. See the [branch protection runbook](../runbooks/ci-branch-protection.md#qualify-a-release-pull-request).
+Automatic image publication after main CI is
 currently held; the admitted tag/manual publication paths and their required
 checks are described in § 6.2 [EV-625].
 
@@ -255,7 +256,7 @@ checks are described in § 6.2 [EV-625].
 | Python tests (default selection) | Unit, integration, property, invariant and end-to-end tests (§ 3), on Python 3.14 | CI `Test` | Yes (`CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml) [EV-604] [EV-618] |
 | Coverage floors | Branch-enabled coverage ≥ 85 % overall; `core/landscape` ≥ 92 %, `core/canonical.py` ≥ 99 %, `engine/orchestrator` ≥ 90 %, `contracts` ≥ 62 % | CI `Combined coverage`, after the eight Python 3.14 test shards, the proof job and the timing-sensitive job | Yes (`Combined coverage`, `CI Success`) | as above [EV-621] |
 | PostgreSQL testcontainer suite | Schema, SQL, locking and deployment acceptance against real PostgreSQL (660 tests, § 3.2) | CI `Testcontainer` | Yes (`Testcontainer (PostgreSQL contention proofs)`, `CI Success`) | as above [EV-604] [EV-619] |
-| Live-provider integration tests | Integration tests with a model API key | CI `Integration Tests`, push only | Yes (`Integration Tests`). The job runs only on pushes to `main`, `master`, `RC*` and `release/**`, by design; the ruleset reads the check from the push-event run on the pull request's head commit, so that commit is also pushed to a `release/**` branch before merge. It also gates image publication (§ 6.2) | as above [EV-601] [EV-604] [EV-617] [EV-625] |
+| Integration tests | Default integration selection without provider credentials, with engine sweeps covered by the ordinary shards | CI `Integration Tests` on eligible pushes and PRs (§ 2.1) | Yes (`Integration Tests`, `CI Success`). It also gates image publication (§ 6.2) | as above [EV-601] [EV-604] [EV-617] [EV-625] |
 | Frontend unit and types | `tsc` over two projects; 238 vitest files | CI `Frontend unit` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
 | Frontend end-to-end | Playwright browser journeys | CI `Frontend E2E` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
 | Dependency audit (`pip-audit`) | Known vulnerabilities in the separately locked root and standalone gateway Python graphs, `--strict`, with each root exception justified in the workflow | CI `Dependency and License Audit` | Yes (`CI Success`) | as above; detail in [10](10-vulnerability-and-supply-chain.md) [EV-604] [EV-707] |
@@ -263,7 +264,6 @@ checks are described in § 6.2 [EV-625].
 | Licence check | Fails on GPL or AGPL dependencies in both locked Python graphs and retains both reports | CI `Dependency and License Audit` | Yes (`CI Success`) | as above [EV-604] [EV-707] |
 | Assembled gateway image qualification | Frozen tests and conformance; built-image High/Critical Trivy refusal, exact-revision and fixed UID/GID checks, and read-only external conformance | CI `Gateway (locked tests and image)` | Yes (`CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml), `tests/unit/cicd/test_gateway_supply_chain.py` [EV-604] [EV-617] [EV-722] |
 | CodeQL | Python, `security-extended` query suite; tests and lint fixtures excluded; also weekly on schedule | CI `Analyze Python`, protected-branch push, same-repository pull request and Monday schedule; fork pull requests skip the job | No; not a required status check (ruleset updated 2026-11-24) | [codeql.yaml](../../.github/workflows/codeql.yaml), [codeql-config.yml](../../.github/codeql/codeql-config.yml) [EV-612] |
-| Composer redaction gate | A change to the redaction snapshot is classified as weakening or strengthening; the matching label, and a rationale for a weakening, are required | Pull request (also re-runs on label and description edits) | No; not a required status check (ruleset updated 2026-11-24) | [composer-redaction-gate.yml](../../.github/workflows/composer-redaction-gate.yml), [policy guide](../guides/redaction-policy-changes.md) [EV-613] |
 | Telemetry backfill trailer (retired) | Retired in 0.8.21: the cohort backfill it attributed is complete | — | No | [EV-614] |
 | Additional judge lint diagnostics | Deterministic rolling 30-day operator-override signal for judged suppressions; live judge-quality validation is operator opt-in through the CLI | Push and pull request for C3 only | No — advisory by design and outside the standard enforcement package | [enforce-allowlist-judge-gates.yaml](../../.github/workflows/enforce-allowlist-judge-gates.yaml), [manual corpus guide](../../config/cicd/judge-quality-corpus/README.md) [EV-611] |
 | Trust-tier model | Defensive patterns and upward imports that hide bugs; signed suppressions (§ 2.4) | Pre-commit ratchet; operator verification | Not a CI gate by design ([AGENTS.md](../../AGENTS.md#operator-signature-verification-tier-model-allowlist-signing)); track resulting risk in [15](15-risk-register.md) | `scripts/trust_tier_ratchet.py` [EV-610] |
@@ -271,7 +271,7 @@ checks are described in § 6.2 [EV-625].
 | File hygiene hooks | Trailing whitespace, final newline, YAML and TOML syntax, files over 1,000 KB, merge-conflict markers, debug statements | Pre-commit | Local only | [.pre-commit-config.yaml](../../.pre-commit-config.yaml) [EV-606] |
 | Mutation testing | Whether tests kill injected faults in `core/canonical.py` and `core/landscape/` | Weekly schedule and manual | No — advisory by design; scores are not thresholds ([GOVERNANCE.md](../../GOVERNANCE.md#maintainer-continuity)) | [mutation-testing.yaml](../../.github/workflows/mutation-testing.yaml) [EV-615] |
 | Dependabot version updates | Seven weekly update entries: both `uv` trees, both `npm` trees, GitHub Actions and both Docker contexts | Monday schedule | Not a gate; its pull requests pass the gates above | [dependabot.yml](../../.github/dependabot.yml) [EV-616] |
-| Release required-checks verification | Every `main` ruleset context succeeds on the image commit or, only for missing PR-only contexts, its verified identical-tree merged PR head | `build-push.yaml`, before any build | Blocks image publication (§ 6.2) | `scripts/cicd/check_release_required_checks.py` [EV-625] |
+| Release required-checks verification | Every required `main` ruleset context succeeds on the exact image commit | `build-push.yaml`, before any build | Blocks image publication (§ 6.2) | `scripts/cicd/check_release_required_checks.py` [EV-625] |
 
 ### 2.3 `elspeth-lints` rule families
 
@@ -347,7 +347,6 @@ editing YAML without a test failing [EV-617]:
 | `tests/unit/cicd/test_workflow_supply_chain_closure.py` | Main-image scans precede signing; scan evidence retention; job-container digest pins; one exact `uv` version; locked audit tools; frozen mutation installs, each with a mutation control that must fail |
 | `tests/unit/elspeth_lints/test_meta_ci_never_signs.py` | CI never signs judge metadata |
 | `tests/unit/cicd/` | Trust-tier ratchet, state-engine CI selection, live-provider workflow |
-| `tests/unit/web/composer/test_label_gate_direction.py` | The four label and direction combinations of the redaction gate, through the real scripts |
 
 ## 3. Test estate
 
@@ -399,9 +398,10 @@ Counts are from one controlled collection that enumerated every collected
 item's markers before applying the default expression. The same collection
 computed the 802-item distinct union; marker populations overlap. A separate
 default `pytest tests/ --collect-only -q -n 0` collection confirmed 802
-deselected items. `strict_markers` and `strict_config` are set as ini options
-in `pyproject.toml`, so an unknown marker or setting fails collection
-(`tests/unit/cicd/test_pytest_strictness.py`) [EV-619].
+deselected items [EV-619]. The repository sets `strict_markers` and
+`strict_config` as ini options in `pyproject.toml`. The tests in
+`tests/unit/cicd/test_pytest_strictness.py` verify that an unregistered marker
+fails collection and an unknown configuration option is rejected.
 
 ### 3.3 Frontend tests
 
@@ -428,11 +428,10 @@ and a known negative before its result is trusted [EV-622].
 [GOVERNANCE.md § Security governance](../../GOVERNANCE.md#security-governance)
 lists authentication, authorisation, audit integrity, redaction, secret
 resolution, CI/CD gates, dependency management, container artefacts and
-assurance documentation. Changes to the composer's redaction policy carry an
-extra, blocking label gate (§ 2.2). Composer changes are also bound by two
+assurance documentation. Composer changes are also bound by two
 invariants that no latency or cost argument overrides
 ([AGENTS.md § Composer invariants](../../AGENTS.md#composer-invariants-non-negotiable))
-[EV-603] [EV-613].
+[EV-603].
 
 ### 4.2 Review records
 
@@ -495,7 +494,7 @@ independent human review and testing ([14](14-security-testing.md)).
 | A change that is green locally but breaks a whole-tree property | Whole-tree gates pin exact site sets, output bytes and plugin source hashes ([CONTRIBUTING.md](../../CONTRIBUTING.md#whole-tree-gates-and-conventions-you-will-hit)) |
 | Tests that pass for the wrong reason | Red-team agent charter (§ 4.3); anti-inert gate design (§ 2.3); positive and negative controls required for every measurement (§ 3.4) [EV-609] [EV-622] [EV-624] |
 | A fix silently reverted | Reverted-guard detector (§ 4.3) [EV-624] |
-| A gate weakened or a suppression approved by the agent itself | Tests that pin workflows (§ 2.5); redaction direction label gate; signing key never held by CI or agents (§ 2.4) [EV-610] [EV-613] [EV-617] |
+| A gate weakened or a suppression approved by the agent itself | Tests that pin workflows (§ 2.5); signing key never held by CI or agents (§ 2.4) [EV-610] [EV-617] |
 | Overclaimed results in reports or commits | Exit-code-only reporting rule; claims must show the measuring command's output ([AGENTS.md § Claims must be measured](../../AGENTS.md#claims-must-be-measured)) [EV-622] |
 | The LLM path in the product being replaced by server-side shortcuts | Composer invariants (§ 4.1) |
 | Unreviewed agent tooling changing behaviour | Adding or removing a tool with standing agent instructions is a recorded decision ([ADR-043](../architecture/adr/043-project-tooling.md), [ADR-046](../architecture/adr/046-audit-grade-is-a-product-characteristic.md)) |
@@ -548,14 +547,10 @@ workflow [EV-625] [EV-626].
 For admitted version-tag or manual publication, the required-check gate,
 `scripts/cicd/check_release_required_checks.py`, reads the live `main`
 ruleset, takes its required status checks, and refuses to publish unless the
-image commit has successful evidence for every one. Only a missing context
-from a known pull-request-only workflow (the redaction gate, when the ruleset
-requires it) may use the verified merged PR's exact source head, with an
-identical tree and trusted workflow provenance. Every other required context,
-known or unknown, remains an exact-image requirement; direct pending or failed
-checks cannot be replaced. Unproven evidence stops the job [EV-625].
+exact image commit has successful evidence for every one. Missing, pending or
+failed required checks stop the job [EV-625].
 The [publication proof guide](../maintainer/release-check-evidence.md) describes
-the accepted lineage, event binding and conservative refusal cases.
+the accepted evidence, event binding and refusal cases.
 
 The workflow then performs the following sequence [EV-626]:
 

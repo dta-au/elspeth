@@ -24,7 +24,7 @@ from uuid import UUID
 import structlog
 from opentelemetry import metrics
 from pydantic import ValidationError
-from sqlalchemy import ColumnElement, Connection, Engine, and_, case, delete, desc, exists, func, insert, or_, select, update
+from sqlalchemy import Column, ColumnElement, Connection, Engine, and_, case, delete, desc, exists, func, insert, or_, select, update
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
@@ -143,6 +143,7 @@ from elspeth.web.coordination.run_cancellation_authority import RepositoryRunCan
 from elspeth.web.coordination.run_diagnostics_authority import RepositoryRunDiagnosticsAuditAuthority
 from elspeth.web.coordination.run_recovery_authority import RepositoryGlobalRunRecoveryAuthority
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
+from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_pipeline, refuse_unregistered_stored_decision_review
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.required_sql_outcomes import RequiredSQLFinishOnce, RequiredSQLRaised, RequiredSQLReturned
 from elspeth.web.required_work import (
@@ -182,7 +183,12 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationRecord,
     ComposerOperationRunning,
 )
-from elspeth.web.sessions.converters import require_copyable_state, state_from_committed_record, state_from_record
+from elspeth.web.sessions.converters import (
+    refuse_unregistered_stored_decision_record,
+    require_copyable_state,
+    state_from_committed_record,
+    state_from_record,
+)
 from elspeth.web.sessions.dead_site_supersession import supersede_dead_site_pending_interpretation_events
 from elspeth.web.sessions.fork_custody import (
     _fork_blob_plan_content,
@@ -813,6 +819,14 @@ class _PendingInterpretationPublication:
         if type(validator) is not _SessionPendingInterpretationValidator or self._validator is not None:
             raise AuditIntegrityError("pending interpretation publication validator is prepared exactly once")
         self._validator = validator
+
+
+@dataclass(frozen=True, slots=True)
+class _RecoveryComponentRead:
+    """One component column read, distinguishing damage from a null payload."""
+
+    payload: object
+    damaged: bool
 
 
 class SessionServiceImpl:
@@ -3834,7 +3848,7 @@ class SessionServiceImpl:
                         False,
                     )
                 if authority.row.status != "pending":
-                    raise ValueError(f"Proposal {pid} must be pending to commit; got {authority.row.status!r}")
+                    raise ProposalStateConflictError(f"Proposal {pid} must be pending to commit; got {authority.row.status!r}")
                 if terminal_rows:
                     raise AuditIntegrityError("pending pipeline proposal already has a terminal event")
                 if required_trust_mode is not None:
@@ -4748,7 +4762,7 @@ class SessionServiceImpl:
                     record = replace(authority.row, pipeline_metadata=_pipeline_public_metadata(authority))
                     return PipelineRejectionWriteResult(record, _proposal_event_record_from_row(terminal_rows[0]), False)
                 if authority.row.status != "pending":
-                    raise ValueError(f"Proposal {pid} must be pending to reject; got {authority.row.status!r}")
+                    raise ProposalStateConflictError(f"Proposal {pid} must be pending to reject; got {authority.row.status!r}")
                 if terminal_rows:
                     raise AuditIntegrityError("pending pipeline proposal already has a terminal event")
                 event_id = str(uuid.uuid4())
@@ -5461,6 +5475,17 @@ class SessionServiceImpl:
                     )
 
                 kind = InterpretationKind(event_row.kind)
+                # A stored decision review whose term this release does not
+                # register cannot be resolved: refuse the session, typed,
+                # before any other check reads the event. A pending event
+                # without a text term is corrupt stored data and fails closed.
+                if type(event_row.user_term) is not str:
+                    raise AuditIntegrityError(
+                        f"resolve_interpretation_event: pending event {eid!r} violates the row-shape contract: it has no user term"
+                    )
+                refuse_unregistered_stored_decision_review(
+                    kind=kind, user_term=event_row.user_term, component_id=event_row.affected_node_id
+                )
                 if choice is InterpretationChoice.AMENDED and kind in {
                     InterpretationKind.INVENTED_SOURCE,
                     InterpretationKind.LLM_PROMPT_TEMPLATE,
@@ -5527,6 +5552,12 @@ class SessionServiceImpl:
                 if live_state_row is None:
                     raise AuditIntegrityError(f"resolve_interpretation_event: session {sid!r} has no composition state to patch")
                 state_record = self._effective_state_record_on_connection(conn, live_state_row)
+                # The head this resolve would patch and carry forward is stored
+                # too; any review in it with an unregistered decision term
+                # refuses the session the same way. The raw components are
+                # read, so a malformed sibling this resolve leaves untouched
+                # stays its own reader's concern.
+                refuse_unregistered_stored_decision_record(state_record)
                 surfacing_state_record: CompositionStateRecord | None = None
                 if event_row.composition_state_id is not None:
                     surfacing_state_row = conn.execute(
@@ -7036,6 +7067,51 @@ class SessionServiceImpl:
             else cast(CompositionGraphRead, await self._run_sync(_sync))
         )
 
+    @staticmethod
+    def _refuse_unregistered_pending_decision_events_on_connection(conn: Connection, session_id: str) -> None:
+        # A head write can sweep pending events even after their review rows
+        # disappear from the graph. Inspect the session-wide pending set.
+        events = conn.execute(
+            select(interpretation_events_table.c.affected_node_id, interpretation_events_table.c.user_term).where(
+                interpretation_events_table.c.session_id == session_id,
+                interpretation_events_table.c.choice == InterpretationChoice.PENDING.value,
+                interpretation_events_table.c.kind == InterpretationKind.PIPELINE_DECISION.value,
+            )
+        ).all()
+        # A readable earlier-release review takes precedence over a corrupt
+        # term, regardless of the order in which the database returns rows.
+        has_corrupt_term = False
+        for event in events:
+            if type(event.user_term) is not str:
+                has_corrupt_term = True
+                continue
+            refuse_unregistered_stored_decision_review(
+                kind=InterpretationKind.PIPELINE_DECISION, user_term=event.user_term, component_id=event.affected_node_id
+            )
+        if has_corrupt_term:
+            raise AuditIntegrityError("Saved pending decision event has no text user term")
+
+    async def refuse_unregistered_pending_decision_events(self, session_id: UUID) -> None:
+        """Preflight pending decision events before reserving a state-write receipt."""
+
+        def _sync() -> None:
+            with self._engine.connect() as conn:
+                self._refuse_unregistered_pending_decision_events_on_connection(conn, str(session_id))
+
+        await self._run_sync(_sync)
+
+    @staticmethod
+    def _read_recovery_component(conn: Connection, column: Column[object], head_filter: ColumnElement[bool]) -> _RecoveryComponentRead:
+        # Each projection has its own JSON result processor. Decoding a
+        # sibling or an unrelated column cannot prevent observing this one.
+        try:
+            value = conn.execute(select(column).where(head_filter)).scalar_one()
+            return _RecoveryComponentRead(payload=unwrap_state_column(value), damaged=False)
+        except (ValueError, TypeError, RecursionError, AuditIntegrityError):
+            # A column with invalid JSON or an invalid envelope is damaged.
+            # Its sibling still has to be checked for an earlier-release row.
+            return _RecoveryComponentRead(payload=None, damaged=True)
+
     async def load_graph_recovery_context(
         self,
         session_id: UUID,
@@ -7070,6 +7146,7 @@ class SessionServiceImpl:
                     raise AuditIntegrityError("Recovery admission head differs from the bound base verified under this COMPOSE lease")
                 if type(version) is not int or version < (1 if head is not None else 0):
                     raise AuditIntegrityError("Recovery admission has invalid head version")
+                self._refuse_unregistered_pending_decision_events_on_connection(conn, sid)
                 parks = []
                 for row in conn.execute(
                     select(composition_graph_parks_table.c.id, composition_graph_parks_table.c.state_id, composition_states_table.c.version)
@@ -7092,13 +7169,19 @@ class SessionServiceImpl:
                 record = None
                 malformed = False
                 if current_id is not None:
+                    head_filter = and_(
+                        composition_states_table.c.id == str(current_id),
+                        composition_states_table.c.session_id == sid,
+                    )
+                    for column in (composition_states_table.c.nodes, composition_states_table.c.sources):
+                        component = self._read_recovery_component(conn, column, head_filter)
+                        if component.damaged:
+                            malformed = True
+                        else:
+                            refuse_unregistered_stored_decision_pipeline({column.key: component.payload})
+                if current_id is not None and not malformed:
                     try:
-                        row = conn.execute(
-                            select(composition_states_table).where(
-                                composition_states_table.c.id == str(current_id),
-                                composition_states_table.c.session_id == sid,
-                            )
-                        ).one()
+                        row = conn.execute(select(composition_states_table).where(head_filter)).one()
                         record = self._row_to_state_record(row)
                         if not qualify_editable_checkpoint(state_from_record(record)).eligible:
                             raise ValueError("Stored graph cannot be reconstructed as an editable draft")

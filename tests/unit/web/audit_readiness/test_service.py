@@ -20,7 +20,8 @@ from elspeth.contracts.composer_interpretation import (
 )
 from elspeth.contracts.secrets import SecretInventoryItem
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
-from elspeth.web.audit_readiness.service import ReadinessService
+from elspeth.web.audit_readiness.models import ReadinessRow
+from elspeth.web.audit_readiness.service import RETENTION_ROW_DETAIL, RETENTION_ROW_SUMMARY, ReadinessService
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
@@ -1214,8 +1215,14 @@ def test_provenance_not_applicable_when_validation_failed_before_identity_adviso
     assert row.detail == "Validation failed before provenance advisory analysis could run"
 
 
-def test_retention_row_reports_system_value():
-    svc = _make_service(_state(), _OK)
+def _retention_row_for_setting(payload_store_retention_days: int) -> ReadinessRow:
+    svc = ReadinessService(
+        execution_service=_ExecutionServiceDouble(_OK),
+        session_service=_make_session_service(),
+        scoped_secret_resolver=_ScopedSecretResolverDouble(()),
+        settings=_SettingsDouble(payload_store_retention_days=payload_store_retention_days),
+        state_from_record=lambda _record: _state(),
+    )
     snap = asyncio.run(
         svc.compute_snapshot(
             session_id=UUID("11111111-1111-1111-1111-111111111111"),
@@ -1223,9 +1230,29 @@ def test_retention_row_reports_system_value():
             session_operation_context=_blob_read_context(),
         )
     )
-    row = _row(snap, "retention")
-    assert row.status == "not_applicable"
-    assert "90" in row.summary
+    return _row(snap, "retention")
+
+
+def test_retention_row_states_that_payload_purge_is_unavailable():
+    """Payload purge is not available in this release: the row's typed fields
+    carry the owned statement that stored payloads are kept."""
+    assert _retention_row_for_setting(90) == ReadinessRow(
+        id="retention",
+        label="Retention",
+        status="not_applicable",
+        summary=RETENTION_ROW_SUMMARY,
+        detail=RETENTION_ROW_DETAIL,
+        component_ids=(),
+    )
+
+
+def test_retention_row_does_not_depend_on_the_configured_retention_period():
+    """The setting stays accepted but has no effect in this release, so the
+    row is the same whatever it is set to and quotes no period at all."""
+    short, long = _retention_row_for_setting(4243), _retention_row_for_setting(90)
+    assert short == long
+    assert short.detail is not None
+    assert not any(character.isdigit() for character in short.summary + short.detail)
 
 
 def test_llm_interpretations_not_applicable_when_no_llm_transforms():

@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any, Final, Literal
+from typing import Annotated, Any, Final, Literal
 
 from jinja2 import TemplateSyntaxError
 from pydantic import Field, ValidationError, field_validator, model_validator
 
+from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.schema_contract import declared_type_name_admits
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
 from elspeth.core.templates import (
@@ -404,7 +405,13 @@ class LLMConfig(TransformDataConfig):
     )
 
     # File-based content with source paths for audit trail
-    lookup: dict[str, Any] | None = Field(
+    lookup: Annotated[
+        dict[str, Any] | None,
+        EmittedToOutput(
+            "llm renders lookup values into every prompt it sends to the provider, which is recorded with the response",
+            reject_at_validation=False,
+        ),
+    ] = Field(
         None,
         description="Lookup data loaded from YAML file",
         json_schema_extra={"composer_tier": "advanced"},

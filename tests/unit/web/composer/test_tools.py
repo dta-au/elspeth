@@ -4888,17 +4888,3 @@ class TestNormalizeEchoedInterpretationRequirements:
             stored_options=None,
         )
         assert normalized is False
-
-    def test_auto_wired_disclosure_row_is_never_normalized(self) -> None:
-        """Only the required-control finalizer may stage that user_term; the
-        echo path must not synthesize an author shell for it."""
-        from elspeth.web.composer.tools._common import _normalize_echoed_interpretation_requirements
-        from elspeth.web.interpretation_state import REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-
-        stored = {**self._STORED_ROW, "user_term": REQUIRED_CONTROL_AUTO_WIRED_USER_TERM, "id": "auto:control"}
-        options, normalized = _normalize_echoed_interpretation_requirements(
-            {"interpretation_requirements": [dict(stored)]},
-            stored_options={"interpretation_requirements": [dict(stored)]},
-        )
-        assert normalized is False
-        assert options["interpretation_requirements"] == [stored]

@@ -14,6 +14,7 @@ from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelop
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.config import WebSettings
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 
 
 @pytest.mark.asyncio
@@ -48,9 +49,7 @@ async def test_direct_service_call_uses_role_pricing_identity(tmp_path: Path, mo
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", complete)
     recorder = BufferingRecorder()
     if surface == "advisor":
-        await service._advisor_checkpoint._call_advisor_with_audit(
-            {"trigger": "reactive", "problem_summary": "stuck", "recent_errors": [], "attempted_actions": []}, recorder=recorder
-        )
+        await service._advisor_checkpoint._call_advisor_with_audit(advisor_request(problem_summary="stuck"), recorder=recorder)
     elif surface == "text":
         await service._provider_gateway._call_text_llm_with_audit([{"role": "user", "content": "Explain."}], timeout=5.0, recorder=recorder)
     else:
@@ -108,7 +107,7 @@ async def test_malformed_completion_withholds_reasoning_before_audit(
     with pytest.raises(provider_gateway._MalformedLLMResponseError):
         if surface == "advisor":
             await service._advisor_checkpoint._call_advisor_with_audit(
-                {"trigger": "reactive", "problem_summary": "stuck", "recent_errors": [], "attempted_actions": []},
+                advisor_request(problem_summary="stuck"),
                 recorder=recorder,
             )
         elif surface == "text":
@@ -280,7 +279,7 @@ async def test_advisor_missing_choices_metadata_keeps_terminal_audit_value_free(
 
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", complete)
     recorder = BufferingRecorder()
-    arguments = {"trigger": "reactive", "problem_summary": "stuck", "recent_errors": [], "attempted_actions": []}
+    arguments = advisor_request(problem_summary="stuck")
 
     if credential_request_id:
         with pytest.raises(CredentialMaterialRefused):
