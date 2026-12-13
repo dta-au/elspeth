@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,15 +13,15 @@ from uuid import uuid4
 
 import pytest
 import structlog
-from sqlalchemy import select
+from sqlalchemy import select, update
 
-from elspeth.contracts.blobs import BlobRecord
+from elspeth.contracts.blobs import BlobRecord, InlineCustodyRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.core.canonical import stable_hash
 from elspeth.web.async_workers import run_sync_in_worker
-from elspeth.web.blobs.service import content_hash
+from elspeth.web.blobs.service import BlobServiceImpl, content_hash
 from elspeth.web.composer.pipeline_custody import (
     PipelineCustodyPreparation,
     finalize_pipeline_custody,
@@ -29,10 +30,12 @@ from elspeth.web.composer.pipeline_custody import (
     verify_finalized_pipeline_custody,
 )
 from elspeth.web.composer.tools.blobs import _PreparedBlobCreate
+from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.locking import sqlite_process_session_lock
-from elspeth.web.sessions.models import blobs_table
+from elspeth.web.sessions.models import blobs_table, session_operation_fences_table
 from elspeth.web.sessions.schema import initialize_session_schema
+from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -84,6 +87,90 @@ def _arguments(content: str = "private-inline-value\n42\n") -> dict[str, object]
         "outputs": [],
         "metadata": {"name": "custody proposal"},
     }
+
+
+def _assert_custody_fence_loss(error: BaseException) -> None:
+    assert type(error) is SessionOperationFenceLost
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        assert not isinstance(current, AuditIntegrityError)
+        for chained in (current.__cause__, current.__context__):
+            if chained is not None:
+                pending.append(chained)
+
+
+@pytest.mark.asyncio
+async def test_finalize_reports_fence_loss_after_sqlite_lease_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with ExitStack() as cleanup:
+        engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+        cleanup.callback(engine.dispose)
+        initialize_session_schema(engine)
+        with engine.begin() as conn:
+            ensure_test_identity(conn, identity_id="custody-owner")
+        sessions = SessionServiceImpl(engine, tmp_path, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
+        session = await sessions.create_session("custody-owner", "Inline custody", "local")
+        authority = sessions.session_operation_authority
+        context = authority.acquire(
+            session_id=session.id,
+            operation_kind=SessionOperationKind.COMPOSE,
+            owner_instance_id=sessions.session_operation_owner_instance_id,
+            lease_seconds=120,
+        )
+        message = await sessions.add_message(
+            session.id,
+            "user",
+            "Create the inline source.",
+            writer_principal="route_user_message",
+            session_operation_context=context,
+        )
+        session_id = str(session.id)
+        ceiling = 500 * 1024 * 1024
+        prepared = _prepared(tmp_path, session_id=session_id, created_from_message_id=str(message.id))
+        custody = prepare_pipeline_custody(_arguments(), prepared, session_id=session_id, max_storage_per_session=ceiling)
+        real_reserve = BlobServiceImpl.reserve_inline_custody
+        recovered = False
+
+        async def reserve_then_recover(
+            self: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext
+        ) -> BlobRecord:
+            nonlocal recovered
+            record = await real_reserve(self, request, session_operation_context=session_operation_context)
+            assert record.status == "ready"
+            assert Path(record.storage_path).read_bytes() == request.content
+            with engine.begin() as conn:
+                conn.execute(
+                    update(session_operation_fences_table)
+                    .where(session_operation_fences_table.c.session_id == session_id)
+                    .values(lease_expires_at=datetime(2000, 1, 1, tzinfo=UTC))
+                )
+            successor = authority.acquire(
+                session_id=session.id,
+                operation_kind=SessionOperationKind.ARCHIVE,
+                owner_instance_id="custody-successor",
+                lease_seconds=120,
+            )
+            cleanup.callback(authority.release, successor)
+            assert successor.fence.operation_epoch == context.fence.operation_epoch + 1
+            recovered = True
+            return record
+
+        monkeypatch.setattr(BlobServiceImpl, "reserve_inline_custody", reserve_then_recover)
+        with pytest.raises(SessionOperationFenceLost) as raised:
+            await finalize_pipeline_custody(
+                custody,
+                engine=engine,
+                data_dir=tmp_path,
+                max_storage_per_session=ceiling,
+                session_operation_context=context,
+                session_operation_authority=authority,
+            )
+        assert recovered
+        _assert_custody_fence_loss(raised.value)
 
 
 def test_prepare_pipeline_custody_is_pure_and_hashes_only_safe_arguments(tmp_path: Path) -> None:
