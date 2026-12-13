@@ -21,7 +21,7 @@ from elspeth.contracts.plugin_capabilities import (
     PluginCapability,
 )
 from elspeth.core.config import TelemetrySettings
-from elspeth.core.landscape.database import SchemaCompatibilityError
+from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
 from elspeth.web.aws_rds_trust import AWS_RDS_GLOBAL_BUNDLE_PATH
 from elspeth.web.config import WebSettings
 from elspeth.web.deployment_contract import ContractCheck
@@ -45,6 +45,7 @@ from elspeth.web.schema_probe import (
     SchemaLockCleanupError,
     SchemaState,
     init_session_schema,
+    probe_landscape_schema,
     probe_session_schema,
 )
 from elspeth.web.sessions.engine import create_session_engine
@@ -1045,6 +1046,70 @@ def test_bad_url_contract_prevents_target_comparison_and_all_database_work(tmp_p
 )
 def test_schema_state_details_are_static(label: str, state: SchemaState, ok: bool, detail: str) -> None:
     assert schema_check(label, state) == ContractCheck(label, ok, detail)
+
+
+@pytest.mark.parametrize(
+    ("other_drift", "expected_state"),
+    [
+        pytest.param(None, SchemaState.PARTIAL, id="indexes-only"),
+        pytest.param("ALTER TABLE tokens ADD COLUMN unexpected TEXT", SchemaState.STALE, id="column"),
+        pytest.param("DROP TABLE auth_events", SchemaState.PARTIAL, id="additive-table"),
+        pytest.param("DROP TRIGGER trg_run_prompt_inputs_no_update", SchemaState.PARTIAL, id="required-trigger"),
+        pytest.param("UPDATE elspeth_schema_identity SET schema_epoch = 1", SchemaState.STALE, id="identity"),
+        pytest.param("PRAGMA user_version = 1", SchemaState.STALE, id="epoch"),
+        pytest.param("CREATE INDEX ix_tokens_run_id ON rows (row_id)", SchemaState.PARTIAL, id="wrong-index-owner"),
+        pytest.param("CREATE VIEW unexpected AS SELECT run_id FROM tokens", SchemaState.PARTIAL, id="view"),
+    ],
+)
+def test_landscape_inspection_agrees_with_open_on_additive_index_guidance(
+    tmp_path: Path, other_drift: str | None, expected_state: SchemaState
+) -> None:
+    path = tmp_path / "operator-private-target.db"
+    url = f"sqlite:///{path}"
+    with LandscapeDB.from_url(url) as opened, opened.engine.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX ix_tokens_run_id")
+        conn.exec_driver_sql("DROP INDEX ix_token_lineage_frames_group_kind")
+        conn.exec_driver_sql("DROP INDEX ix_token_lineage_frames_group_member_token")
+        if other_drift is not None:
+            conn.exec_driver_sql(other_drift)
+
+    state, check, tls_check = _inspect_database("landscape_schema", url, probe_landscape_schema, require_authenticated_tls=False)
+
+    assert state is expected_state
+    assert check.name == "landscape_schema"
+    assert not check.ok
+    assert tls_check is None
+    assert path.name not in check.detail
+    with pytest.raises(SchemaCompatibilityError) as raised:
+        LandscapeDB.from_url(url)
+    if other_drift is None:
+        assert str(raised.value) == f"{check.detail}\n\nDatabase: {url}"
+        statements = [line for line in str(raised.value).splitlines() if line.startswith("CREATE INDEX ") and line.endswith(";")]
+        assert statements == [
+            "CREATE INDEX ix_token_lineage_frames_group_kind ON token_lineage_frames (run_id, group_id, kind);",
+            "CREATE INDEX ix_token_lineage_frames_group_member_token ON token_lineage_frames (run_id, group_id, member_key, token_id);",
+            "CREATE INDEX ix_tokens_run_id ON tokens (run_id);",
+        ]
+        assert "See the 0.8.21 upgrade notes in CHANGELOG.md." in check.detail
+
+        engine = create_engine(url)
+        try:
+            with engine.begin() as conn:
+                for statement in statements:
+                    conn.exec_driver_sql(statement)
+        finally:
+            engine.dispose()
+
+        state, check, tls_check = _inspect_database("landscape_schema", url, probe_landscape_schema, require_authenticated_tls=False)
+        assert state is SchemaState.CURRENT
+        assert check == ContractCheck("landscape_schema", True, "current")
+        assert tls_check is None
+    else:
+        assert check.detail == (
+            f"{expected_state.value}; preserve the Landscape database; select an explicitly new compatible store, then rerun doctor"
+        )
+        assert "configure an explicitly new Landscape database" in str(raised.value)
+        assert "CREATE INDEX" not in str(raised.value)
 
 
 @pytest.mark.parametrize(

@@ -465,6 +465,10 @@ def _measure_sqlite_read(
         return _replay_sqlite_read(conn, lineage_read)
 
 
+def _is_group_lineage_read(statement: str) -> bool:
+    return statement.splitlines()[0].strip() == "SELECT DISTINCT token_lineage_frames.token_id"
+
+
 def _is_group_witness_read(statement: str) -> bool:
     return (
         statement.splitlines()[0].strip() == "SELECT token_lineage_frames.token_id"

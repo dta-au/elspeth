@@ -21,7 +21,7 @@ from sqlalchemy.engine import make_url
 
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary
-from elspeth.core.landscape.database import SchemaCompatibilityError
+from elspeth.core.landscape.database import SchemaCompatibilityError, additive_index_upgrade_guidance
 from elspeth.web import aws_rds_trust
 from elspeth.web.config import WebSettings
 from elspeth.web.deployment_contract import (
@@ -395,11 +395,14 @@ def _inspect_via_engine(
                         ),
                         tls_result,
                     )
-                state = probe_fn(connection)
-                return (state, schema_check(label, state), tls_result)
-            connection.execute(text("SELECT 1"))
+            else:
+                connection.execute(text("SELECT 1"))
             state = probe_fn(connection)
-            return (state, schema_check(label, state), None)
+            if label == "landscape_schema" and state is SchemaState.PARTIAL:
+                guidance = additive_index_upgrade_guidance(connection)
+                if guidance is not None:
+                    return (state, ContractCheck(label, False, guidance), tls_result)
+            return (state, schema_check(label, state), tls_result)
     except (SessionSchemaError, SchemaCompatibilityError):
         return (SchemaState.STALE, schema_check(label, SchemaState.STALE), tls_result)
     except Exception as exc:

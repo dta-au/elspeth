@@ -17,11 +17,12 @@ from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
 from sqlalchemy import Connection, create_engine, event, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Dialect, Engine
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateIndex
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -36,7 +37,7 @@ from elspeth.core.schema_identity import (
     read_schema_identities,
     schema_identity_mismatch,
 )
-from elspeth.core.schema_shape import collect_metadata_shape_issues, database_target_is_empty
+from elspeth.core.schema_shape import SchemaShapeIssue, collect_metadata_shape_issues, database_target_is_empty
 
 # Tier-1 branded Engine type.
 #
@@ -171,7 +172,9 @@ def verify_sqlite_tier1_pragmas(engine: Engine, *, owner: str) -> None:
 class SchemaCompatibilityError(Exception):
     """Raised when the Landscape database schema is incompatible with current code."""
 
-    pass
+    def __init__(self, *args: object, additive_index_upgrade: bool = False) -> None:
+        super().__init__(*args)
+        self.additive_index_upgrade = additive_index_upgrade
 
 
 STORE_COMPATIBILITY_GUIDE = "docs/runbooks/staging-session-db-recreation.md#current-procedure"
@@ -876,6 +879,18 @@ _REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyTy
 )
 _REQUIRED_TRIGGERS: tuple[str, ...] = tuple(_REQUIRED_POSTGRES_TRIGGERS)
 
+_POSTGRES_TRIGGER_CATALOG_SQL = (
+    "SELECT trigger.tgname, relation.relname, function.proname, trigger.tgtype "
+    "FROM pg_catalog.pg_trigger AS trigger "
+    "JOIN pg_catalog.pg_class AS relation ON relation.oid = trigger.tgrelid "
+    "JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace "
+    "JOIN pg_catalog.pg_proc AS function ON function.oid = trigger.tgfoid "
+    "WHERE namespace.nspname = pg_catalog.current_schema() "
+    "AND function.pronamespace = namespace.oid "
+    "AND NOT trigger.tgisinternal AND trigger.tgenabled IN ('O', 'A') "
+    "AND trigger.tgqual IS NULL AND trigger.tgnargs = 0"
+)
+
 _ADDITIVE_INDEX_OWNERS: Mapping[str, str] = MappingProxyType(
     {
         "ix_tokens_run_id": "tokens",
@@ -944,6 +959,117 @@ def _missing_additive_indexes(inspector: Inspector, present_tables: set[str]) ->
         if index_name not in found:
             missing.add(index_name)
     return frozenset(missing)
+
+
+def _collect_missing_triggers(connection: Connection) -> list[str]:
+    """Check the required physical integrity objects outside table reflection."""
+    if connection.dialect.name == "sqlite":
+        trigger_names = set(connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'trigger'").scalars())
+    else:
+        # Catalog inspection also binds triggers for SELECT-only nonowners to
+        # their actual relation, function, event, and origin-enabled mode.
+        trigger_rows = connection.exec_driver_sql(_POSTGRES_TRIGGER_CATALOG_SQL)
+        trigger_names = {
+            row.tgname
+            for row in trigger_rows
+            if row.tgname in _REQUIRED_POSTGRES_TRIGGERS
+            and (row.relname, row.proname, row.tgtype) == _REQUIRED_POSTGRES_TRIGGERS[row.tgname]
+        }
+    return sorted(set(_REQUIRED_TRIGGERS) - trigger_names)
+
+
+def additive_index_upgrade_guidance_from_facts(
+    *,
+    missing_indexes: frozenset[str],
+    table_names_complete: bool,
+    epoch_ok: bool,
+    identity_ok: bool,
+    has_views: bool,
+    missing_triggers: list[str],
+    registered_name_misplaced: bool,
+    other_shape_issues: tuple[SchemaShapeIssue, ...],
+    dialect: Dialect,
+) -> str | None:
+    """Render the operator procedure only when the facts show index-only drift."""
+    if not (
+        missing_indexes
+        and table_names_complete
+        and epoch_ok
+        and identity_ok
+        and not (has_views or missing_triggers or registered_name_misplaced or other_shape_issues)
+    ):
+        return None
+
+    names = sorted(missing_indexes)
+    statements: list[str] = []
+    for name in names:
+        table = metadata.tables[_ADDITIVE_INDEX_OWNERS[name]]
+        index = next(index for index in table.indexes if index.name == name)
+        statements.append(f"{CreateIndex(index).compile(dialect=dialect)};")
+    return (
+        f"Landscape database is missing these additive indexes required by this release: {', '.join(names)}.\n"
+        "Create them by hand using the following statements, then reopen the database. No other changes to the store are needed.\n"
+        + "\n".join(statements)
+        + "\nSee the 0.8.21 upgrade notes in CHANGELOG.md."
+    )
+
+
+def _has_landscape_views(inspector: Inspector, dialect: Dialect) -> bool:
+    return bool(inspector.get_view_names() or (dialect.name == "postgresql" and inspector.get_materialized_view_names()))
+
+
+def _additive_index_shape_facts(
+    inspector: Inspector,
+    existing_tables: set[str],
+    missing_indexes: frozenset[str],
+    dialect: Dialect,
+) -> tuple[bool, tuple[SchemaShapeIssue, ...]]:
+    # A registered name on the wrong table cannot satisfy the declaration or
+    # coexist with its replacement. Shape comparison allows ordinary extras.
+    reflected_indexes = inspector.get_multi_indexes(filter_names=sorted(existing_tables))
+    if any(index["name"] in missing_indexes for indexes in reflected_indexes.values() for index in indexes):
+        return True, ()
+    issues = collect_metadata_shape_issues(
+        inspector,
+        metadata,
+        dialect=dialect,
+        present_tables=existing_tables,
+        allowed_missing_index_names=missing_indexes,
+    )
+    return False, issues
+
+
+def additive_index_upgrade_guidance(connection: Connection) -> str | None:
+    """Collect doctor's read-only evidence on its inspection connection."""
+    from sqlalchemy import inspect
+
+    inspector = inspect(connection)
+    dialect = connection.dialect
+    existing_tables = set(inspector.get_table_names())
+    table_names_complete = existing_tables == set(metadata.tables)
+    missing_indexes = _missing_additive_indexes(inspector, existing_tables) if table_names_complete else frozenset()
+    epoch_ok = bool(missing_indexes) and (
+        dialect.name != "sqlite" or connection.exec_driver_sql("PRAGMA user_version").scalar_one() == SQLITE_SCHEMA_EPOCH
+    )
+    identity_ok = epoch_ok and _landscape_identity_issue(connection, inspector, existing_tables) is None
+    has_views = identity_ok and _has_landscape_views(inspector, dialect)
+    missing_triggers = _collect_missing_triggers(connection) if identity_ok and not has_views else []
+    registered_name_misplaced, other_shape_issues = (
+        _additive_index_shape_facts(inspector, existing_tables, missing_indexes, dialect)
+        if identity_ok and not (has_views or missing_triggers)
+        else (False, ())
+    )
+    return additive_index_upgrade_guidance_from_facts(
+        missing_indexes=missing_indexes,
+        table_names_complete=table_names_complete,
+        epoch_ok=epoch_ok,
+        identity_ok=identity_ok,
+        has_views=has_views,
+        missing_triggers=missing_triggers,
+        registered_name_misplaced=registered_name_misplaced,
+        other_shape_issues=other_shape_issues,
+        dialect=dialect,
+    )
 
 
 def probe_schema_shape(bind: Engine | Connection) -> LandscapeSchemaShape:
@@ -1707,11 +1833,25 @@ class LandscapeDB:
             if not has_index:
                 missing_indexes.append((table_name, index_name))
 
-        # Triggers are physical integrity objects, not reflected as table
-        # indexes/checks by SQLAlchemy. Require their exact stable names on a
-        # current physical schema so an equivalent-looking table definition
-        # cannot silently omit the seal/immutability enforcement.
+        epoch_incompatible = bool(present_landscape_tables) and epoch_incompatible
+        has_named_schema_issues = any(
+            (
+                missing_tables,
+                missing_columns,
+                token_outcomes_shape_errors,
+                missing_fks,
+                missing_composite_fks,
+                forbidden_fks,
+                missing_checks,
+                missing_indexes,
+                epoch_incompatible,
+                identity_issue,
+            )
+        )
+
+        # Triggers are physical integrity objects outside table reflection.
         missing_triggers: list[str] = []
+        guidance: str | None = None
         should_validate_triggers = (
             bool(present_landscape_tables)
             and "audit_export_snapshot_chunks" in expected_tables
@@ -1719,49 +1859,49 @@ class LandscapeDB:
         )
         if should_validate_triggers:
             with self.engine.connect() as connection:
-                if self.engine.dialect.name == "sqlite":
+                dialect = connection.dialect
+                if dialect.name == "sqlite":
                     trigger_names = set(connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'trigger'").scalars())
                 else:
-                    # information_schema.triggers hides real triggers from
-                    # SELECT-only nonowners. Catalog inspection needs no write
-                    # privilege and binds each trigger to its actual relation,
-                    # function, event, and origin-enabled execution mode.
-                    trigger_rows = connection.exec_driver_sql(
-                        "SELECT trigger.tgname, relation.relname, function.proname, trigger.tgtype "
-                        "FROM pg_catalog.pg_trigger AS trigger "
-                        "JOIN pg_catalog.pg_class AS relation ON relation.oid = trigger.tgrelid "
-                        "JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace "
-                        "JOIN pg_catalog.pg_proc AS function ON function.oid = trigger.tgfoid "
-                        "WHERE namespace.nspname = pg_catalog.current_schema() "
-                        "AND function.pronamespace = namespace.oid "
-                        "AND NOT trigger.tgisinternal AND trigger.tgenabled IN ('O', 'A') "
-                        "AND trigger.tgqual IS NULL AND trigger.tgnargs = 0"
-                    )
+                    trigger_rows = connection.exec_driver_sql(_POSTGRES_TRIGGER_CATALOG_SQL)
                     trigger_names = {
                         row.tgname
                         for row in trigger_rows
                         if row.tgname in _REQUIRED_POSTGRES_TRIGGERS
                         and (row.relname, row.proname, row.tgtype) == _REQUIRED_POSTGRES_TRIGGERS[row.tgname]
                     }
-            missing_triggers = sorted(set(_REQUIRED_TRIGGERS) - trigger_names)
+                missing_triggers = sorted(set(_REQUIRED_TRIGGERS) - trigger_names)
+                if shape_issues and not (has_named_schema_issues or missing_triggers):
+                    # Reflect on the trigger-check connection already held here.
+                    guidance_inspector = inspect(connection)
+                    guidance_tables = set(guidance_inspector.get_table_names())
+                    table_names_complete = guidance_tables == expected_tables
+                    missing_additive_indexes = (
+                        _missing_additive_indexes(guidance_inspector, guidance_tables) if table_names_complete else frozenset()
+                    )
+                    has_views = bool(missing_additive_indexes) and _has_landscape_views(guidance_inspector, dialect)
+                    registered_name_misplaced, other_shape_issues = (
+                        _additive_index_shape_facts(guidance_inspector, guidance_tables, missing_additive_indexes, dialect)
+                        if missing_additive_indexes and not has_views
+                        else (False, ())
+                    )
+                    guidance = additive_index_upgrade_guidance_from_facts(
+                        missing_indexes=missing_additive_indexes,
+                        table_names_complete=table_names_complete,
+                        epoch_ok=not epoch_incompatible,
+                        identity_ok=identity_issue is None,
+                        has_views=has_views,
+                        missing_triggers=missing_triggers,
+                        registered_name_misplaced=registered_name_misplaced,
+                        other_shape_issues=other_shape_issues,
+                        dialect=dialect,
+                    )
+        if guidance is not None:
+            raise SchemaCompatibilityError(
+                f"{guidance}\n\nDatabase: {_safe_database_descriptor(self.connection_string)}", additive_index_upgrade=True
+            )
 
-        epoch_incompatible = bool(present_landscape_tables) and epoch_incompatible
-
-        # Raise errors for missing columns, FKs, check constraints, indexes, or stale ADR-019 shapes.
-        if (
-            missing_tables
-            or missing_columns
-            or token_outcomes_shape_errors
-            or missing_fks
-            or missing_composite_fks
-            or forbidden_fks
-            or missing_checks
-            or missing_indexes
-            or missing_triggers
-            or shape_issues
-            or epoch_incompatible
-            or identity_issue
-        ):
+        if shape_issues or has_named_schema_issues or missing_triggers:
             error_parts = []
 
             if epoch_incompatible:
@@ -2004,6 +2144,8 @@ class LandscapeDB:
             instance = cls._from_parts(url, engine, passphrase=passphrase, require_existing_schema=True, read_only=True)
             instance._validate_schema()
         except SchemaCompatibilityError as exc:
+            if exc.additive_index_upgrade:
+                raise
             raise SchemaCompatibilityError(
                 "Landscape database is unsupported. Preserve this store unchanged and configure an explicitly new "
                 f"Landscape database. Detail: {exc}"

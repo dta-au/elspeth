@@ -23,7 +23,13 @@ from tests.fixtures.audit_hashing import fake_sha256
 from elspeth.contracts import NodeType
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
-from elspeth.core.landscape.database import LandscapeDB, LandscapeSchemaShape, SchemaCompatibilityError, probe_schema_shape
+from elspeth.core.landscape.database import (
+    _ADDITIVE_INDEX_OWNERS,
+    LandscapeDB,
+    LandscapeSchemaShape,
+    SchemaCompatibilityError,
+    probe_schema_shape,
+)
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler.group_losses import record_group_loss
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
@@ -477,25 +483,48 @@ def test_postgres_group_loss_insert_is_dialect_safe(
     assert rows[0]["token_id"] == "token-left"
 
 
+@pytest.mark.parametrize(
+    ("missing_indexes", "statement_count"),
+    [
+        pytest.param(tuple(_ADDITIVE_INDEX_OWNERS), 3, id="all-additive-indexes"),
+        pytest.param(("ix_tokens_run_id",), 1, id="tokens-run-id-only"),
+    ],
+)
 def test_request_open_does_not_repair_missing_additive_index(
     tmp_path: Path,
     runtime_database: _RuntimeDatabase,
+    missing_indexes: tuple[str, ...],
+    statement_count: int,
 ) -> None:
-    original = _catalog_identity(runtime_database.owner_engine)
-    with runtime_database.owner_engine.begin() as conn:
-        conn.exec_driver_sql("DROP INDEX ix_tokens_run_id")
-    assert probe_landscape_schema(runtime_database.owner_engine) is SchemaState.PARTIAL
-    before_request = _catalog_identity(runtime_database.owner_engine)
+    owner = runtime_database.owner_engine
+    original = _catalog_identity(owner)
+    with owner.begin() as conn:
+        for name in missing_indexes:
+            conn.exec_driver_sql(f"DROP INDEX {name}")
+    assert probe_landscape_schema(owner) is SchemaState.PARTIAL
+    before_request = _catalog_identity(owner)
     assert before_request != original
     settings = _settings(tmp_path, runtime_database)
 
-    with pytest.raises(SchemaCompatibilityError):
+    with pytest.raises(SchemaCompatibilityError) as raised:
         open_landscape_db(settings)
+    statements = [line for line in str(raised.value).splitlines() if line.startswith("CREATE INDEX ") and line.endswith(";")]
+    assert len(statements) == statement_count
+    assert {statement.split()[2] for statement in statements} == set(missing_indexes)
+    assert "CREATE INDEX ix_tokens_run_id ON tokens (run_id);" in str(raised.value)
+    assert "See the 0.8.21 upgrade notes in CHANGELOG.md." in str(raised.value)
     with pytest.raises(SchemaCompatibilityError):
         _record_bounded_event(settings, request_id="missing-index-event")
 
-    assert "ix_tokens_run_id" not in {index["name"] for index in inspect(runtime_database.owner_engine).get_indexes("tokens")}
-    assert _catalog_identity(runtime_database.owner_engine) == before_request
+    assert "ix_tokens_run_id" not in {index["name"] for index in inspect(owner).get_indexes("tokens")}
+    assert _catalog_identity(owner) == before_request
+
+    with owner.begin() as conn:
+        for statement in statements:
+            conn.exec_driver_sql(statement)
+
+    with open_landscape_db(settings) as opened:
+        assert probe_schema_shape(opened.engine) is LandscapeSchemaShape.MATCHES
 
 
 @pytest.mark.parametrize(
@@ -537,8 +566,11 @@ def test_request_open_refuses_missing_lineage_frame_indexes_until_created_by_ope
     settings = _settings(tmp_path, runtime_database)
     url = runtime_database.landscape_runtime_url
 
-    with pytest.raises(SchemaCompatibilityError):
+    with pytest.raises(SchemaCompatibilityError) as raised:
         open_landscape_db(settings)
+    lines = str(raised.value).splitlines()
+    assert [line for line in lines if line.startswith("CREATE INDEX ")] == [f"{index_ddl[name]};" for name in sorted(missing_indexes)]
+    assert "See the 0.8.21 upgrade notes in CHANGELOG.md." in lines
     with pytest.raises(SchemaCompatibilityError):
         _record_bounded_event(settings, request_id="missing-lineage-index-event")
     with pytest.raises(SchemaCompatibilityError):

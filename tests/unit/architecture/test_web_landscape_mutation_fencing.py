@@ -14566,9 +14566,10 @@ def _raw_attribute_collector(unit: SourceUnit, units: tuple[SourceUnit, ...]) ->
 # rules and creates append-only run_prompt_inputs with run-owned evidence.
 # The EMPTY-only admission, locked callback and stamp are unchanged.
 # Two lineage-frame index names are registered as additive; no registry, stamp or admission change.
+# An index-only store is refused with the declared CREATE INDEX statements; the stamp is unchanged.
 _NEW_LANDSCAPE_STAMP_SOURCES = {
     "src/elspeth/web/schema_probe.py": "0e4ba641686cba00c9b459e3cc241ce686847211197c2563a4991f5a5d31c4cd",
-    "src/elspeth/core/landscape/database.py": "d3a602b5e2df89483c675579960081763e18824694c814eb99af45277606019f",
+    "src/elspeth/core/landscape/database.py": "ed1bd141654718836dcfa27e4b6da6c14aa4623a9079b1f16de9ee9eee9dab08",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -16221,7 +16222,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # trigger; constructor and deadline-guard ordering stay as before.
     # The incompatible-store diagnostic now links the published operator procedure.
     # Two lineage-frame index names are registered as additive; no registry, stamp or admission change.
-    "src/elspeth/core/landscape/database.py": "288191f347242dff9a093671189223c69aa15d529efac134c15041241b6ed96f",
+    # An index-only store is refused with the declared CREATE INDEX statements; admission re-raises that refusal.
+    "src/elspeth/core/landscape/database.py": "7d2042ae3f84d271b5e018d1890a03aa4e61cfb3ef3dffcb0d0cf0b122b1f89c",
 }
 
 
