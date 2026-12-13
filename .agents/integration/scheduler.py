@@ -945,13 +945,15 @@ def measure(a, now):
     for f in run_files:
         try:
             t = read_text(f, errors="replace")
-        except OSError:
+            running = not os.path.exists(os.path.join(os.path.dirname(f), "chain.exit")) and (now.timestamp() - os.path.getmtime(f)) < 5400
+        except OSError as exc:
+            P.append(("runs", f"{f}: cannot read run results: {exc.strerror}"))
+            failed.add("runs")
             continue
         st_ = re.search(r"start=(\d\d:\d\d:\d\d)", t)
         en = re.findall(r"end=(\d\d:\d\d:\d\d)", t)
         ex = re.search(r"final exit=(\d+)", t)
         mem = re.search(r"stack: (\d+) member", t)
-        running = not os.path.exists(os.path.join(os.path.dirname(f), "chain.exit")) and (now.timestamp() - os.path.getmtime(f)) < 5400
         d = None
         if st_ and en:
             # bare clock times from one host's clock: only their difference is used, so any one zone serves

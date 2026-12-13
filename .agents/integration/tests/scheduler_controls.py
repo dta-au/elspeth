@@ -1116,6 +1116,15 @@ def _(c):
     return ok, f"rc={rc1},{rc2} windows={lr1['windows']},{lr2['windows']}"
 
 
+@case("unreadable-run-results-exit3-names-file")
+def _(c):
+    path = os.path.join(c.runs, "unreadable", "results.txt")
+    os.makedirs(path)
+    rc = c.run()
+    expected = f"INCOMPLETE [runs]: {path}: cannot read run results"
+    return rc == 3 and expected in c.err, f"rc={rc} err={c.err.strip()!r}"
+
+
 @case("K82-drift-defaults-to-the-file-beside-the-scheduler")
 def _(c):
     tool = os.path.join(c.dir, "tool")
