@@ -17,17 +17,19 @@ import pytest
 from sqlalchemy import Engine, func, insert, select
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.blobs import BlobRecord, InlineCustodyRequest
 from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
 from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem, WebSecretResolver
-from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.blobs.protocol import BlobPendingProposalError
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
+from elspeth.web.composer import pipeline_custody
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.anti_anchor import AntiAnchorTracker
@@ -48,6 +50,7 @@ from elspeth.web.composer.tools import execute_tool as real_execute_tool
 from elspeth.web.composer.tools.sessions import _build_set_pipeline_candidate as real_build_admitted_set_pipeline_candidate
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate as real_build_set_pipeline_candidate
 from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
@@ -68,6 +71,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.fixtures.resource_identity import UUID_SPELLINGS, uuid_spelling
+from tests.helpers.session_fences import seed_session_operation_fence
 from tests.unit.web.composer.conftest import (
     _fake_llm_response as _raw_fake_llm_response,
 )
@@ -329,6 +333,31 @@ def _inline_pipeline_args(tmp_path: Path) -> dict[str, Any]:
             "description": "Prepared only for a pending proposal",
         },
     }
+    return args
+
+
+def _inline_prompt_pipeline_args(tmp_path: Path, prompt: str) -> dict[str, Any]:
+    args = _valid_pipeline_args(tmp_path, metadata_name="inline-prompt")
+    args["source"]["on_success"] = "rows"
+    args["source"]["options"]["schema"] = {"mode": "fixed", "fields": ["value: str"]}
+    args["nodes"] = [
+        {
+            "id": "summarize",
+            "node_type": "transform",
+            "plugin": "llm",
+            "input": "rows",
+            "on_success": "main",
+            "on_error": "discard",
+            "options": {
+                "provider": "bedrock",
+                "model": "bedrock/anthropic.claude-3-haiku-20240307-v1:0",
+                "system_prompt": "Return a concise summary.",
+                "prompt_template": {"inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": prompt}},
+                "required_input_fields": ["value"],
+                "schema": {"mode": "observed"},
+            },
+        }
+    ]
     return args
 
 
@@ -2674,6 +2703,197 @@ async def test_auto_commit_set_pipeline_uses_candidate_builder_once(tmp_path: Pa
     assert builder.call_count - batch_builder.call_count == 1
     assert result.state.version == state.version + 1
     assert await harness.sessions.list_composition_proposals(UUID(harness.session_id)) == []
+
+
+def _compose_fence(harness: _Harness) -> SessionOperationContext:
+    """Seed the session's retained fence and take a plain COMPOSE fence on it (no renewal task)."""
+    with harness.engine.begin() as conn:
+        seed_session_operation_fence(conn, harness.session_id, owner_instance_id="proposal-prevalidation-seed")
+    return harness.sessions.session_operation_authority.acquire(
+        session_id=UUID(harness.session_id),
+        operation_kind=SessionOperationKind.COMPOSE,
+        owner_instance_id=harness.sessions.session_operation_owner_instance_id,
+        lease_seconds=120,
+    )
+
+
+def _take_over(harness: _Harness) -> None:
+    """A successor takes the session: the compose fence expires and an archive operation acquires it."""
+    from sqlalchemy import update
+
+    with harness.engine.begin() as conn:
+        conn.execute(
+            update(session_operation_fences_table)
+            .where(session_operation_fences_table.c.session_id == harness.session_id)
+            .values(lease_expires_at=datetime(2000, 1, 1, tzinfo=UTC))
+        )
+    harness.sessions.session_operation_authority.acquire(
+        session_id=UUID(harness.session_id),
+        operation_kind=SessionOperationKind.ARCHIVE,
+        owner_instance_id="custody-successor",
+        lease_seconds=120,
+    )
+
+
+def _take_over_after_custody_read(harness: _Harness, monkeypatch: pytest.MonkeyPatch, *, synchronous: bool) -> list[Path]:
+    """Arm after real persistence, then take over just after verification reads the settled file."""
+    settled_path: Path | None = None
+    fired: list[Path] = []
+    read_bytes = Path.read_bytes
+
+    def read_then_take_over(path: Path) -> bytes:
+        content = read_bytes(path)
+        if path == settled_path and not fired:
+            fired.append(path)
+            _take_over(harness)
+        return content
+
+    if synchronous:
+        persist = pipeline_custody._persist_blob_content
+
+        def persist_then_arm(**kwargs: Any) -> BlobRecord:
+            nonlocal settled_path
+            record = persist(**kwargs)
+            assert type(record) is BlobRecord
+            settled_path = Path(record.storage_path)
+            return record
+
+        monkeypatch.setattr(pipeline_custody, "_persist_blob_content", persist_then_arm)
+    else:
+        reserve = BlobServiceImpl.reserve_inline_custody
+
+        async def reserve_then_arm(
+            service: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext
+        ) -> BlobRecord:
+            nonlocal settled_path
+            record = await reserve(service, request, session_operation_context=session_operation_context)
+            settled_path = Path(record.storage_path)
+            return record
+
+        monkeypatch.setattr(BlobServiceImpl, "reserve_inline_custody", reserve_then_arm)
+
+    monkeypatch.setattr(Path, "read_bytes", read_then_take_over)
+    return fired
+
+
+def _record_custody_fence_losses(monkeypatch: pytest.MonkeyPatch) -> list[SessionOperationFenceLost]:
+    """Record each fence loss that custody verification raises, without changing it."""
+    real_verify = pipeline_custody.verify_finalized_pipeline_custody
+    losses: list[SessionOperationFenceLost] = []
+
+    def verify_and_record(*args: Any, **kwargs: Any) -> None:
+        try:
+            real_verify(*args, **kwargs)
+        except SessionOperationFenceLost as lost:
+            losses.append(lost)
+            raise
+
+    monkeypatch.setattr(pipeline_custody, "verify_finalized_pipeline_custody", verify_and_record)
+    return losses
+
+
+@contextmanager
+def _record_turn_audit_attempts_after_fence_loss(
+    service: ComposerServiceImpl, losses: list[SessionOperationFenceLost]
+) -> Iterator[list[SessionOperationFenceLost]]:
+    """Record each turn-audit attempt made after custody reports the fence lost."""
+    attempts: list[SessionOperationFenceLost] = []
+    persist = service._persist_turn_audit
+
+    async def persist_and_record(**kwargs: Any) -> Any:
+        if losses:
+            attempts.append(losses[-1])
+        return await persist(**kwargs)
+
+    with patch.object(service, "_persist_turn_audit", new=persist_and_record):
+        yield attempts
+
+
+@pytest.mark.asyncio
+async def test_proposal_custody_fence_loss_ends_the_turn_as_that_fence_loss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A successor takes the session while proposal custody verifies its settled file.
+
+    Custody reports the loss, and the turn ends with that same fence loss, the
+    lapsed-lease outcome. The batch skips plugin-crash capture, the turn skips
+    audit persistence, and no proposal is staged.
+    """
+    harness = _harness(tmp_path)
+    state = _incremental_base_state(tmp_path)
+    context = _compose_fence(harness)
+    losses = _record_custody_fence_losses(monkeypatch)
+    fired = _take_over_after_custody_read(harness, monkeypatch, synchronous=False)
+    llm = _ScriptedLLM(_tool_turn("call_custody_takeover", "set_pipeline", _inline_pipeline_args(tmp_path)))
+
+    with (
+        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch.object(ComposerPluginCrashError, "capture", wraps=ComposerPluginCrashError.capture) as crash_capture,
+        _record_turn_audit_attempts_after_fence_loss(harness.service, losses) as audit_attempts,
+        pytest.raises(SessionOperationFenceLost) as caught,
+    ):
+        await harness.service.compose(
+            "Build a reviewed inline pipeline.",
+            [],
+            state,
+            session_id=harness.session_id,
+            user_id="proposal-prevalidation-user",
+            user_message_id=harness.user_message_id,
+            session_operation_context=context,
+        )
+
+    assert len(fired) == 1
+    assert len(losses) == 1
+    crash_capture.assert_not_called()
+    assert audit_attempts == []
+    assert caught.value is losses[0]
+    assert caught.value.reason is FenceLossReason.STALE_EPOCH
+    assert await harness.sessions.list_composition_proposals(UUID(harness.session_id)) == []
+
+
+@pytest.mark.asyncio
+async def test_applied_set_pipeline_fence_loss_ends_the_turn_as_that_fence_loss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Synchronous prompt custody loses its fence during an auto-commit ``set_pipeline`` dispatch.
+
+    A successor takes the session after verification reads the settled prompt.
+    The turn ends with that proof's fence loss. It skips plugin-crash capture
+    and audit persistence, and no state is applied.
+    """
+    harness = _harness(tmp_path)
+    state = _incremental_base_state(tmp_path)
+    await harness.sessions.update_composer_preferences(
+        UUID(harness.session_id),
+        trust_mode="auto_commit",
+        density_default="high",
+        actor="user:proposal-prevalidation-user",
+    )
+    context = _compose_fence(harness)
+    losses = _record_custody_fence_losses(monkeypatch)
+    fired = _take_over_after_custody_read(harness, monkeypatch, synchronous=True)
+    prompt = "Summarize {{ row.value }}."
+    llm = _ScriptedLLM(_tool_turn("call_auto_takeover", "set_pipeline", _inline_prompt_pipeline_args(tmp_path, prompt)))
+
+    with (
+        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch.object(ComposerPluginCrashError, "capture", wraps=ComposerPluginCrashError.capture) as crash_capture,
+        _record_turn_audit_attempts_after_fence_loss(harness.service, losses) as audit_attempts,
+        pytest.raises(SessionOperationFenceLost) as caught,
+    ):
+        await harness.service.compose(
+            f"Build and apply a pipeline using this prompt: {prompt}",
+            [],
+            state,
+            session_id=harness.session_id,
+            user_id="proposal-prevalidation-user",
+            user_message_id=harness.user_message_id,
+            session_operation_context=context,
+        )
+
+    assert len(fired) == 1
+    assert len(losses) == 1
+    crash_capture.assert_not_called()
+    assert audit_attempts == []
+    assert caught.value is losses[0]
+    assert caught.value.reason is FenceLossReason.STALE_EPOCH
+    assert _count_rows(harness.engine, composition_states_table) == 0
 
 
 @pytest.mark.asyncio
