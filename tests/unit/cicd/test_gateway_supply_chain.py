@@ -103,7 +103,8 @@ def test_required_ci_audits_and_qualifies_the_standalone_gateway() -> None:
 
     image = _step(gateway, "Build frozen gateway image")["with"]
     assert image["context"] == "${{ env.CI_CHECKOUT_PATH }}/gateway"
-    assert image["build-args"] == "GATEWAY_REVISION=${{ github.sha }}"
+    assert image["build-args"] == "GATEWAY_REVISION=${{ env.CI_CHECKOUT_SHA }}"
+    assert gateway["env"]["GATEWAY_CI_IMAGE"] == "elspeth-llm-gateway-ci:${{ github.event.pull_request.head.sha || github.sha }}"
     assert image["load"] is True and image["push"] is False
 
     scan = _step(gateway, "Refuse High or Critical gateway image findings")
@@ -116,6 +117,7 @@ def test_required_ci_audits_and_qualifies_the_standalone_gateway() -> None:
     assert "--read-only" in runtime and "--tmpfs /tmp" in runtime
     assert '"$GATEWAY_CI_IMAGE" -u)" = 65532' in runtime
     assert '"$GATEWAY_CI_IMAGE" -g)" = 65532' in runtime
+    assert '"$GATEWAY_CI_IMAGE")" = "$CI_CHECKOUT_SHA"' in runtime
     assert "/healthz" in runtime
     qualification = _step(gateway, "Run conformance against the read-only gateway image")["run"]
     assert "GATEWAY_CONFORMANCE_URL" in qualification

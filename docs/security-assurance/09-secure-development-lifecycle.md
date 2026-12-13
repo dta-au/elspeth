@@ -45,12 +45,11 @@ Existing material:
 | `v*` tags | Pushing a version tag is the operator action that publishes a release image (§ 6.2) [EV-625] [EV-626] |
 | `dependabot/*` | Automated dependency-update branches, opened as pull requests (§ 2.2) [EV-616] |
 
-CI, CodeQL and an additional judge lint and quality workflow are triggered by
-pushes and pull requests to `main`, `master`, `RC*` and `release/**`. CI and
-CodeQL checkout and analysis jobs run for protected-branch pushes and
-same-repository pull requests; fork pull requests skip those jobs and fail the
-applicable aggregate. The judge workflow is advisory by design and is not part
-of the standard enforcement package [EV-604] [EV-611] [EV-612].
+CI, CodeQL and the advisory judge workflow handle pushes to `main`, `master`
+and `RC*`, and pull requests targeting those branches or `release/**`. A
+same-repository release PR to `main` starts full CI when marked ready for
+review or when `ci:run-release` is added. Fork pull requests skip checkout
+and analysis jobs and fail the applicable aggregate [EV-604] [EV-611] [EV-612].
 
 ### 1.2 Who may change code
 
@@ -89,9 +88,8 @@ Measured from the repository ruleset `main` (id 12348893, enforcement
 | Automated code review | Copilot code review requested on each push to a pull request (advisory, not a required check) |
 | Bypass actors | None; the ruleset reports `current_user_can_bypass: never` for an admin account |
 
-`CI Success` is an aggregate job. It fails unless every one of thirteen CI job IDs
-succeeded (§ 2.1), so one required check covers all of them and a renamed job
-cannot silently drop out of protection [EV-604]. The ruleset also requires
+`CI Success` is a required aggregate across the CI job graph. Section 2.1
+describes how it evaluates each dependency [EV-604]. The ruleset also requires
 five `ci.yaml` jobs directly by name: `Integration Tests`, `Combined coverage`,
 `Testcontainer (PostgreSQL contention proofs)`, `Static analysis` and
 `State-engine catalog and selector validation` [EV-601].
@@ -203,11 +201,12 @@ that it operates.
 
 ### 2.1 What `CI Success` aggregates
 
-`CI Success` (`ci.yaml`) runs with `if: always()` and fails unless each of
-these jobs reports `success` [EV-604]:
+`CI Success` (`ci.yaml`) runs with `if: always()` and checks the results of
+the following jobs [EV-604].
 
 | Job | Content |
 |---|---|
+| `Release CI gate` | Selects the events that run full CI without checking out code |
 | `Static analysis` | actionlint, ruff, mypy, contract checks, elspeth-lints rules (§ 2.3) |
 | `Test (Python 3.14, shard 0–7)` | Eight deterministic shards over the default pytest selection on the single supported interpreter; every shard emits coverage data |
 | `Combined coverage` | Requires ordinary, proof and timing-sensitive jobs; validates disjoint manifests, combines 3.14 coverage and enforces every coverage floor |
@@ -221,18 +220,20 @@ these jobs reports `success` [EV-604]:
 | `Gateway (locked tests and image)` | Frozen gateway tests and conformance; real-image build; zero High/Critical Trivy admission; exact revision and UID/GID; read-only external conformance |
 | `Frontend E2E (Playwright)` | Browser journeys against a real backend and Chromium |
 | `Frontend unit (vitest + typecheck)` | TypeScript type check and vitest |
+| `Integration Tests` | Default integration selection without provider credentials, with engine sweeps covered by the ordinary shards |
 
-A source check at `487ac85a3` proves that the aggregate names all eleven job IDs,
-including the gateway job. No GitHub CI run for this commit was examined, so
-successful execution remains release evidence to capture. The aggregate's
-check name is `CI Success`; the live ruleset, re-measured on 2026-12-07,
-requires it alongside the checks listed in § 1.3 [EV-601].
+The ruleset requires the aggregate alongside the checks listed in § 1.3.
+The workflow tests verify that the aggregate reads every producer result and
+enforces the Integration result table [EV-601] [EV-604].
 
-A skipped or cancelled job counts as a failure. The `Integration Tests` job
-(tests that may call a live model) runs only on pushes to protected
-branches, after `Test`. It is not part of `CI Success`, but it fails the CI
-workflow run, and the `main` ruleset requires it by name (§ 1.3) [EV-601]
-[EV-604] [EV-617]. Automatic image publication after main CI is
+The aggregate requires the release gate to select full CI and every dependency
+to succeed. It also accepts a skipped `Integration Tests` result for
+same-repository PRs targeting a branch outside `main` and `master`. For PRs
+targeting `main` or `master`, the exception requires a Dependabot-authored PR
+with a `dependabot/` head and a workflow triggered when the PR was
+opened or synchronized by Dependabot. Integration runs after the ordinary test shards
+when required [EV-601] [EV-604] [EV-617]. See the [branch protection runbook](../runbooks/ci-branch-protection.md#qualify-a-release-pull-request).
+Automatic image publication after main CI is
 currently held; the admitted tag/manual publication paths and their required
 checks are described in § 6.2 [EV-625].
 
@@ -255,7 +256,7 @@ checks are described in § 6.2 [EV-625].
 | Python tests (default selection) | Unit, integration, property, invariant and end-to-end tests (§ 3), on Python 3.14 | CI `Test` | Yes (`CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml) [EV-604] [EV-618] |
 | Coverage floors | Branch-enabled coverage ≥ 85 % overall; `core/landscape` ≥ 92 %, `core/canonical.py` ≥ 99 %, `engine/orchestrator` ≥ 90 %, `contracts` ≥ 62 % | CI `Combined coverage`, after the eight Python 3.14 test shards, the proof job and the timing-sensitive job | Yes (`Combined coverage`, `CI Success`) | as above [EV-621] |
 | PostgreSQL testcontainer suite | Schema, SQL, locking and deployment acceptance against real PostgreSQL (660 tests, § 3.2) | CI `Testcontainer` | Yes (`Testcontainer (PostgreSQL contention proofs)`, `CI Success`) | as above [EV-604] [EV-619] |
-| Live-provider integration tests | Integration tests with a model API key | CI `Integration Tests`, push only | Yes (`Integration Tests`). The job runs only on pushes to `main`, `master`, `RC*` and `release/**`, by design; the ruleset reads the check from the push-event run on the pull request's head commit, so that commit is also pushed to a `release/**` branch before merge. It also gates image publication (§ 6.2) | as above [EV-601] [EV-604] [EV-617] [EV-625] |
+| Integration tests | Default integration selection without provider credentials, with engine sweeps covered by the ordinary shards | CI `Integration Tests` on eligible pushes and PRs (§ 2.1) | Yes (`Integration Tests`, `CI Success`). It also gates image publication (§ 6.2) | as above [EV-601] [EV-604] [EV-617] [EV-625] |
 | Frontend unit and types | `tsc` over two projects; 238 vitest files | CI `Frontend unit` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
 | Frontend end-to-end | Playwright browser journeys | CI `Frontend E2E` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
 | Dependency audit (`pip-audit`) | Known vulnerabilities in the separately locked root and standalone gateway Python graphs, `--strict`, with each root exception justified in the workflow | CI `Dependency and License Audit` | Yes (`CI Success`) | as above; detail in [10](10-vulnerability-and-supply-chain.md) [EV-604] [EV-707] |

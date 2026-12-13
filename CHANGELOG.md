@@ -34,6 +34,13 @@ The full history is in the repository's releases and commit history.
 - Payload purge is not available in this release. `elspeth purge` prints an error, exits 1 and changes nothing, whatever options are given (including `--dry-run`); its earlier options are no longer listed. Remove or disable scheduled purge jobs. Stored payloads are kept: `payload_store.retention_days` and the web setting `payload_store_retention_days` are still accepted but have no effect, so plan payload storage accordingly. The audit-readiness Retention row and the Explain narrative state that payload purge is not available instead of showing a retention period. Library callers: `PurgeManager.purge_payloads` raises `PurgeUnavailableError`, and `elspeth.core.retention` no longer re-exports `PurgeManager` or `PurgeResult`.
 - A Dataverse write already recorded as UNKNOWN before upgrading stays UNKNOWN when its run is resumed. Start a new run of the affected pipeline to perform the write.
 - A sink that declares `FreshMemberReconcileCapability` must implement `reconcile_fresh_member_effect`. Preflight refuses a sink that does not, before the run starts.
+- CI no longer runs on pushes to `release/**`. A release pull request into main runs CI when it is marked ready for review or labelled `ci:run-release`. The required `CI Success` check fails unless every gating job succeeded, and required checks test the exact head commit they report on. Runtime behaviour does not change.
+
+### Changed
+
+- CI: release branches run CI on demand (ready for review, or the `ci:run-release` label on a pull request into main); `CI Success` requires every gating job to succeed; required checks run on the exact commit they report on.
+- CI: the Integration job runs without provider credentials and excludes the long engine sweeps, which run in the test shards; an empty Integration selection now fails.
+- Tests: the composer test helper gives each service its own file-backed session database.
 
 ### Fixed
 
