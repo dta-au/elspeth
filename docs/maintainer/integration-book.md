@@ -792,6 +792,8 @@ Six items. The lead's landing gates cover the whole tree on the merge
 - Check the red-on-base log fails at an assertion, not at import.
 - Check the decisive claims from the evidence (logs, a failing assertion, a
   surviving mutant). Do not re-review everything.
+- A finding settled "for a stated scope" is open unless the lead ruled a
+  split (section 9, "When review rounds converge").
 - Check the scoped list was built on the current tip.
 - Check commit messages against section 10 before merging. A pushed message
   cannot be fixed afterwards.
@@ -1553,6 +1555,44 @@ Every brief names:
   runs it through the runner; one that runs a build or Docker counts as a
   lane on the box.
 
+**When review rounds converge** [I]
+
+A package can loop: each fix round closes findings "for a stated scope",
+and the next review re-registers the remainder as new findings. These
+rules stop the loop without capping rounds.
+
+- **Closed or open, nothing between.** A fix round reports each finding as
+  closed or open. "Closed for a stated scope" is open: record the part that
+  is closed and name what remains. The one exception is a split the lead
+  rules. The remainder becomes its own registered row, with an owner and a
+  priority, and the original closes, citing the split.
+- **Close the class.** [M 2026-12-07] Sweep for related bugs; do not fix
+  each instance alone. Before fixing, the builder states the invariant the
+  finding breaks and sweeps for every same-shape site from a measured list,
+  not from the reviewer's examples. It fixes each site or registers it, and
+  adds a test or gate that fails on a new instance, proved by one planted
+  mutation.
+- **Review the class.** The next review's brief carries the previous
+  round's class statements. The reviewer checks each class is closed across
+  the tree the package touches, not only the changed lines. This is still
+  not a re-review of everything (section 5): the scope is the named classes.
+- **Escalate on residuals.** After each review, the ATC measures the
+  residual share: findings that reopen or extend one the previous round
+  claimed closed or partial, divided by all findings. At 50% or more, no
+  fix round is dispatched automatically. The lead decides:
+  - an architect shape re-check, by a reviewer not anchored on the earlier
+    rounds;
+  - a ruled split; or
+  - another round, with its reason.
+  The 50% figure is a starting value, to be revisited as data accumulates.
+- **No cap.** [M 2026-12-13] There may be several final reviews before a
+  package lands. These rules apply at every review step, the final review
+  included. A finding left open there cannot land as closed while it is
+  P0-P2 ([M 2026-12-13] no release ships with P0-P2 open).
+- **Measure it.** The ATC's status record for each package carries, per
+  round: the findings, the residual share, the open count and a dated ETA.
+  The rule is judged by the residual share falling, not by raw counts.
+
 **Codex specifics** (live while Codex does hands and feet)
 
 - Invocation: `codex exec -m <model> -c 'model_reasoning_effort="<level>"'
@@ -1714,9 +1754,9 @@ and there are no tutorial-special paths. Read them there.
       green on the lane.
 - [ ] Scoped tests and the add-by-name tests through the runner, with exit
       codes from files.
-- [ ] Risk-reviewed change: review done, findings settled (diff hash
-      unchanged if the reviewer could write). Mechanical change: your own
-      diff check.
+- [ ] Risk-reviewed change: review done, findings settled as closed or
+      open (section 9), and the diff hash unchanged if the reviewer could
+      write. Mechanical change: your own diff check.
 - [ ] Commit messages checked against section 10.
 - [ ] `HANDOFF.md` complete (section 5): the six items.
 - [ ] Basetemps pruned on green; no stray processes.
