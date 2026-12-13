@@ -110,7 +110,12 @@ def main():
     for i, l in enumerate(lines, 1):
         m = re.match(r"^## (\d+)\.", l)
         if m: sect = int(m.group(1)); head = None; continue
-        if sect not in (2, 3) or not l.startswith("|") or SEP.match(l): continue
+        if sect not in (2, 3): continue
+        if not l.startswith("|"):
+            if l.lstrip().startswith("|"):
+                P.append(f"line {i} (§{sect}): indented table row")
+            continue
+        if SEP.match(l): continue
         cells = [c.strip() for c in l.strip().strip("|").split("|")]
         if head is None:
             head = cells; seen_table.add(sect)

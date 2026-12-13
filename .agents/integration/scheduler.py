@@ -58,8 +58,8 @@ OUTPUTS (<lane>/scheduler/): REPORT.md, ALERTS.tsv (current), TRANSITIONS.txt (a
   crash, or a usage refusal after --lane) leaves the stub, never the previous run's result. ALERTS.tsv is not touched
   at the start: the next run reads it as the transition baseline.
 EXIT: 0 no open alert. 1 at least one open (unacked, severity "alert") alert. 3 incomplete: any input unreadable
-  (including an invalid sha cell), a git or tool failure, a failed runtime control, or inputs that moved during the
-  run (after one retry). 2 usage.
+  (including an invalid sha cell or an indented register table row), a git or tool failure, a failed runtime control,
+  or inputs that moved during the run (after one retry). 2 usage.
   On an incomplete measurement (exit 3 with a full report) every alert whose input could not be read carries over as
   "unknown" and never transitions to cleared. After a tool crash (exit 3 from the crash handler) ALERTS.tsv is left
   as it was and REPORT.md is the stub.
@@ -238,13 +238,13 @@ def synthetic_controls(g):
 
 
 # ------------------------------------------------------------------------------------------------ parsers
-def md_tables(path, P, label):
+def md_tables(path, P):
     """Yield (section, subsection, line_no, header, cells) for every markdown table row.
-    A table is a header line immediately followed by a separator line; it ends at the first line not starting with
-    "|". Any other "|" line is yielded with header None (an ORPHAN row): the parsers report it as exit 3, so a row
-    appended after a table's closing blank line can never be silently ignored. Every "## " / "### " heading starts a
-    new section; one that is not numbered (or "## Register") gets an "other:" name, so its tables are never read as
-    another section's rows."""
+    A table is a header line immediately followed by a separator line and ends at the first non-table line.
+    Indented rows are reported and skipped. A "|" line outside a table is yielded with header None (an ORPHAN row):
+    the parsers report it as exit 3, so a row appended after a table's closing blank line can never be silently
+    ignored. Every "## " / "### " heading starts a new section; one that is not numbered (or "## Register") gets
+    an "other:" name, so its tables are never read as another section's rows."""
     rows = []
     sect = sub = None
     head = None
@@ -267,7 +267,10 @@ def md_tables(path, P, label):
             head = None
             continue
         if not ln.startswith("|"):
-            head = None  # any non-table line ends the table
+            if ln.lstrip().startswith("|"):
+                P.append(("register", f"{os.path.basename(path)}:{i}: indented table row"))
+            else:
+                head = None  # any non-table line ends the table
             continue
         if head is None:
             nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
@@ -305,7 +308,7 @@ def parse_branch_register(path, P):
         P.append(("register", f"{path}: missing"))
         return s1, s2, s3
     seen = set()
-    for sect, sub, i, head, cells in md_tables(path, P, "BR"):
+    for sect, sub, i, head, cells in md_tables(path, P):
         where = f"BRANCH-REGISTER.md:{i} (§{sub or sect})"
         if head is None:
             if sect in ("1", "2", "3"):
@@ -382,7 +385,7 @@ def parse_wp_register(path, P):
         P.append(("register", f"{path}: missing"))
         return keys, states, 0
     n = 0
-    for sect, _sub, i, head, cells in md_tables(path, P, "WP"):
+    for sect, _sub, i, head, cells in md_tables(path, P):
         if sect != "Register":
             continue
         if head is None:

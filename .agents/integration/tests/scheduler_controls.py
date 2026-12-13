@@ -293,6 +293,16 @@ def _(c):
     return rc == 3 and expected in c.out, f"rc={rc} {c.out.strip()[:200]}"
 
 
+@case("indented-register-row-exit3-names-line")
+def _(c):
+    row = "| integration/test |"
+    c.reg_text = branch_register(c.tips).replace(f"\n{row}", f"\n  {row}", 1)
+    line = next(i for i, text in enumerate(c.reg_text.splitlines(), 1) if text.startswith(f"  {row}"))
+    rc = c.run(check=True)
+    expected = f"BRANCH-REGISTER.md:{line}: indented table row"
+    return rc == 3 and expected in c.out, f"rc={rc} {c.out.strip()[:200]}"
+
+
 @case("K05-damaged-s1-branch-cell-exit3")
 def _(c):
     c.reg_kw = {"s1_override": f"| 1 | WP-ALPHA | fix/alpha at {short(c.tips['fix/alpha'])} | A | 0 | e | r | x |\n"}

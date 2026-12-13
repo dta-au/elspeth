@@ -41,9 +41,9 @@ neither, both tools refuse with exit 2.
 | `--check` | Parses the lane files only (the registers and `scheduler/*.tsv`): it does not resolve the line, run drift or read run results. Writes nothing to the lane folder (it may create `--tmp`, as above). Exit 0 or 3. |
 
 Exit: 0 no open alert; 1 at least one open alert; 2 usage (any flag given an empty
-value included); 3 incomplete (an input could not be read, including an invalid
-`sha` cell, a git or tool failure, a failed runtime control, or inputs that moved
-during the run). A full run first replaces `REPORT.md` and `last-run.json`
+value included); 3 incomplete (unreadable input such as an invalid `sha` cell or an
+indented register table row, a git or tool failure, a failed runtime control, or
+inputs that moved during the run). A full run first replaces `REPORT.md` and `last-run.json`
 with a "no result yet" stub, which its normal end overwrites; a run that stops early
 leaves the stub, never the previous result. On an incomplete measurement (exit 3
 with a full report), alerts whose inputs could not be read become `unknown`. After a

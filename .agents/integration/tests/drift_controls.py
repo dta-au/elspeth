@@ -308,6 +308,16 @@ def _(fx):
     return rc == 3 and expected in fx.sec("P"), f"rc={rc} P={fx.sec('P')}"
 
 
+@case("indented-register-row-exit3-names-line")
+def _(fx):
+    row = "| fly |"
+    fx.mkreg(lambda t: t.replace(f"\n{row}", f"\n  {row}", 1))
+    line = next(i for i, text in enumerate(read(fx.reg).splitlines(), 1) if text.startswith(f"  {row}"))
+    rc = fx.run()
+    expected = f"- line {line} (§2): indented table row"
+    return rc == 3 and expected in fx.sec("P"), f"rc={rc} P={fx.sec('P')}"
+
+
 @case("D08-register-missing-exit3")
 def _(fx):
     os.makedirs(os.path.dirname(fx.reg))
