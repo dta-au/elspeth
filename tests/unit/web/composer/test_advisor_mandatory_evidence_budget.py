@@ -33,6 +33,7 @@ from elspeth.web.composer.advisor_context import (
     build_advisor_user_message,
     summarize_pipeline_for_advisor,
 )
+from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
 from elspeth.web.composer.pipeline_planner import PlannerBudgetPolicy, PlannerContinuationBudget
@@ -82,6 +83,18 @@ def test_optional_summary_metric_preserves_mandatory_growth_and_empty_summary() 
     assert advisor_checkpoint_summary_chars(grown) == wanted
     assert advisor_checkpoint_summary_chars(replace(grown, schema_excerpt="")) == 0
     assert advisor_checkpoint_summary_chars(replace(grown, schema_excerpt=None)) == 0
+
+
+def test_optional_summary_metric_excludes_advisor_transcript() -> None:
+    with_transcript = advisor_request(
+        trigger=ADVISOR_TRIGGER_DETERMINISTIC_END,
+        schema_excerpt="Pipeline: read CSV and write JSON.",
+        advisor_transcript=AdvisorTranscriptOwner(request="Convert the CSV input to JSON.").snapshot(),
+    )
+    without_transcript = replace(with_transcript, advisor_transcript=None)
+
+    assert len(build_advisor_user_message(with_transcript)) > len(build_advisor_user_message(without_transcript))
+    assert advisor_checkpoint_summary_chars(with_transcript) == advisor_checkpoint_summary_chars(without_transcript)
 
 
 @pytest.mark.asyncio
