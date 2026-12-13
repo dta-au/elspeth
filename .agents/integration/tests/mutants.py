@@ -260,6 +260,18 @@ MUT = [
         "return os.path.realpath(top.stdout.strip()) == os.path.realpath(path)",
         "return True",
     ),
+    (
+        "M50 a drift exit 0 or 1 with no report is read as no drift",
+        "K85-drift-empty-script-exit0-no-report-is-exit3",
+        "if not os.path.isfile(out):",
+        "if False:",
+    ),
+    (
+        "M51 a drift report with no section header is read as no drift",
+        "K87-drift-report-without-a-section-header-is-exit3",
+        "elif not sections:",
+        "elif False:",
+    ),
 ]
 
 # (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"

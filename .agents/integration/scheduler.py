@@ -39,7 +39,9 @@ INPUTS (all fail-closed: a row that cannot be fully read is exit 3, naming the f
                              Use "stood-down" when the lane pauses work on the branch.
                              Only "unknown" ETAs on unlanded branches are subject to STATUS-STALE.
   <lane>/scheduler/pins.tsv  pin classes; kinds: soft | broad | hard | info.
-  --drift                    run on a private copy of BRANCH-REGISTER.md; its sections fold in as DRIFT-*.
+  --drift                    run on a private copy of BRANCH-REGISTER.md; its sections fold in as DRIFT-*. An exit 0 or
+                             1 with no BRANCH-DRIFT.md, or one with no "## X. " section header, is a failed drift
+                             (exit 3), never "no drift".
 OUTPUTS (<lane>/scheduler/): REPORT.md, ALERTS.tsv (current), TRANSITIONS.txt (append-only; only new / changed /
   cleared), last-run.json. With --check: parse every input, write nothing, exit 0 or 3.
 EXIT: 0 no open alert. 1 at least one open (unacked, severity "alert") alert. 3 incomplete: any input unreadable, a
@@ -547,6 +549,8 @@ def hits(files, pats):
 
 # ------------------------------------------------------------------------------------------------ drift fold
 def run_drift(drift, repo, line, tmp, reg):
+    """(exit code, {section letter: entries}, fault). fault names why an exit 0 or 1 cannot be trusted: no
+    BRANCH-DRIFT.md, or one with no "## X. " section header. An empty result is then a failed drift, not "no drift"."""
     d = tempfile.mkdtemp(dir=tmp, prefix="drift-")
     shutil.copyfile(reg, os.path.join(d, "BRANCH-REGISTER.md"))
     r = subprocess.run(
@@ -566,7 +570,13 @@ def run_drift(drift, repo, line, tmp, reg):
                 continue
             if cur and ln.startswith("- ") and ln != "- none":
                 sections[cur].append(ln[2:])
-    return r.returncode, sections
+    fault = None
+    if r.returncode in (0, 1):
+        if not os.path.isfile(out):
+            fault = f"branch-drift.sh exit {r.returncode} but wrote no BRANCH-DRIFT.md"
+        elif not sections:
+            fault = f'branch-drift.sh exit {r.returncode} but its BRANCH-DRIFT.md has no "## X. " section header'
+    return r.returncode, sections, fault
 
 
 # ------------------------------------------------------------------------------------------------ main run
@@ -793,11 +803,11 @@ def measure(a, now):
                 alert(f"SOFT-OVERLAP:{k}", "pins", f"shared pin classes: {', '.join(soft)}", severity="info")
 
     # ---- branch-drift fold + independent cross-check ----------------------------------------------------------
-    drift_rc, sect = run_drift(a.drift, a.repo, a.line, a.tmp, reg)
+    drift_rc, sect, drift_fault = run_drift(a.drift, a.repo, a.line, a.tmp, reg)
     info["drift_exit"] = drift_rc
-    if drift_rc not in (0, 1) or sect.get("P"):
+    if drift_fault or drift_rc not in (0, 1) or sect.get("P"):
         failed.add("drift")
-        for x in sect.get("P", [f"branch-drift.sh failed (exit {drift_rc})"]):
+        for x in [drift_fault] if drift_fault else sect.get("P", [f"branch-drift.sh failed (exit {drift_rc})"]):
             P.append(("drift", x))
     else:
         for s in "ABCDEF":

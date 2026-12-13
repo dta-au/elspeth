@@ -1098,6 +1098,37 @@ def _(c):
     return rc == 0 and os.path.exists(marker), f"rc={rc} beside-ran={os.path.exists(marker)}"
 
 
+def _failed_drift(c, script, why):
+    """A real drift run folds in DRIFT-A; then the stand-in script must make the run exit 3, name why in a P line and
+    carry DRIFT-A over as unknown, never clear it as if no drift was found."""
+    git(c.repo, "branch", "fix/unnamed", LINE0)
+    rc1 = c.run()
+    folded = has(c, "DRIFT-A:fix/unnamed")
+    write(c.drift, script)
+    rc2 = c.run()
+    st = c.alerts.get("DRIFT-A:fix/unnamed", {}).get("state")
+    named = f"INCOMPLETE [drift]: {why}" in c.err
+    ok = rc1 == 1 and folded and rc2 == 3 and named and st == "unknown"
+    return ok, f"rc={rc1},{rc2} folded={folded} named={named} DRIFT-A state={st}"
+
+
+@case("K85-drift-empty-script-exit0-no-report-is-exit3")
+def _(c):
+    return _failed_drift(c, "", "branch-drift.sh exit 0 but wrote no BRANCH-DRIFT.md")
+
+
+@case("K86-drift-exit1-no-report-is-exit3")
+def _(c):
+    return _failed_drift(c, "exit 1\n", "branch-drift.sh exit 1 but wrote no BRANCH-DRIFT.md")
+
+
+@case("K87-drift-report-without-a-section-header-is-exit3")
+def _(c):
+    # --register is the 4th argument; the report goes beside it, as the real tool writes it
+    script = 'printf "# BRANCH-DRIFT\\n\\n- `fix/unnamed` looks fine\\n" > "$(dirname "$4")/BRANCH-DRIFT.md"\nexit 0\n'
+    return _failed_drift(c, script, 'branch-drift.sh exit 0 but its BRANCH-DRIFT.md has no "## X. " section header')
+
+
 def main():
     global A, W
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
