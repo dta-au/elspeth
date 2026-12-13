@@ -242,6 +242,12 @@ MUT = [
         '"worktrees": {"git", "register"},',
         '"worktrees": {"git"},',
     ),
+    (
+        "M47 a passed ETA never raises ETA-PASSED",
+        "K24-eta-passed",
+        'if r["eta_t"] and r["eta_t"] < now and st != "APPROACH" and not landed:',
+        'if r["eta_t"] and False and st != "APPROACH" and not landed:',
+    ),
 ]
 
 # (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"
