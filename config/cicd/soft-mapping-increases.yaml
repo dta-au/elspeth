@@ -674,16 +674,6 @@ reasons:
       Still a soft type over owned data, owed to the typed tool-contract work. This is the tool-result data slot; it
       replaces the removed dict[str, Any] sites, but the mutation tools still have no per-tool response contract, so
       their data reaches this slot without an owned type.
-  - file: src/elspeth/web/composer/turn_effects.py
-    context: _changed_fields
-    position: annassign:projections
-    form: dict[str, Any]
-    boundary: false
-    count: 1
-    reason: >-
-      Still a soft type over owned data, owed to the typed state-contract work. CompositionState.to_dict now returns
-      the typed CompositionStatePayload, and this annotation erases it back to dict[str, Any] so the comparison can
-      delete and re-key entries; the comparison should work over the typed payload instead.
   - file: src/elspeth/web/composer/audit.py
     context: finish_advisor_disposition
     position: param:result_payload
