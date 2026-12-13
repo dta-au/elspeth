@@ -189,9 +189,10 @@ def test_accepted_head_cohort_preparation_refuses_a_stored_earlier_release_revie
 async def test_committed_pipeline_replay_refuses_before_preparing_its_review_cohort() -> None:
     from unittest.mock import AsyncMock, Mock
 
+    from elspeth.web.composer.pipeline_proposal import PipelineProposal
     from elspeth.web.required_work import RequiredWorkTicket
     from elspeth.web.sessions.composer_app_services import ComposerAppServices
-    from elspeth.web.sessions.protocol import AuthoritativePipelineProposal, CompositionProposalRecord
+    from elspeth.web.sessions.protocol import AuthoritativePipelineProposal, CompositionProposalRecord, SessionServiceProtocol
     from elspeth.web.sessions.routes.composer.pipeline_settlement import _settle_pipeline_proposal_under_compose_lock
 
     head = _checkpoint_record(earlier_release_state_dict())
@@ -204,20 +205,20 @@ async def test_committed_pipeline_replay_refuses_before_preparing_its_review_coh
         committed_state_id=head.id,
     )
     draft_hash = "a" * 64
-    authority = Mock(spec=AuthoritativePipelineProposal, row=proposal_row, proposal=Mock(draft_hash=draft_hash))
+    authority = Mock(spec=AuthoritativePipelineProposal, row=proposal_row, proposal=Mock(spec=PipelineProposal, draft_hash=draft_hash))
 
     async def read_state(state_id: UUID, *, required_work: RequiredWorkTicket) -> CompositionStateRecord:
         assert state_id == head.id
         required_work.complete_without_submission()
         return head
 
-    read_checkpoint = AsyncMock(side_effect=read_state)
+    read_checkpoint = AsyncMock(spec=SessionServiceProtocol.get_state, side_effect=read_state)
     surfacing = _surfacing()
     prepare = Mock(wraps=surfacing.prepare_pending_interpretation_reviews)
     services = Mock(
         spec=ComposerAppServices,
-        session_service=Mock(get_state=read_checkpoint),
-        interpretation_surfacing=Mock(prepare_pending_interpretation_reviews=prepare),
+        session_service=Mock(spec=SessionServiceProtocol, get_state=read_checkpoint),
+        interpretation_surfacing=Mock(spec=InterpretationSurfacing, prepare_pending_interpretation_reviews=prepare),
     )
 
     with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:

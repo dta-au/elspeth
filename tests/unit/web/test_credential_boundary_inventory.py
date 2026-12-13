@@ -638,6 +638,12 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # The copy guard checks an already-saved record's structure and discards the
     # hydrated graph. It does not admit outside input or publish the graph.
     "src/elspeth/web/sessions/converters.py:require_copyable_state.state_from_record": "copy_structure_check",
+    # Admission of an owned checkpoint (a revert target, a fork point, an attested
+    # checkpoint) before the caller's durable operation: the record is already
+    # saved in the caller's session, the hydrated graph only has its review rows
+    # parsed and is then discarded, and nothing is returned, sent to a provider,
+    # written or published.
+    "src/elspeth/web/sessions/converters.py:require_readable_stored_state.state_from_committed_record": "stored_state_admission_check",
     "src/elspeth/web/sessions/composer_turn.py:_run_composer_turn._state_from_record": "provider_guard_downstream",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._read_pipeline_settlement_replay.state_from_record": "proposal_internal",
     "src/elspeth/web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal.state_from_record": "proposal_internal",
