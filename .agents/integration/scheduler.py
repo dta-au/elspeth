@@ -38,8 +38,9 @@ INPUTS (all fail-closed: a row that cannot be fully read is exit 3, naming the f
                              WP-* keys) and a State column.
   <lane>/scheduler/{edges,holds,bookings,acks}.tsv     written by the register keeper; exact headers (see HEADERS);
                              "-" = none/unknown.
-                             Edge kinds are file, behaviour, and capacity. A capacity edge orders packages built by the
-                             same owner. The first lands or frees the owner before the second starts.
+                             Edge kinds are file, behaviour, and capacity. A capacity edge participates in cycle checks
+                             and makes conflicts between its packages informational. It raises EDGE-VIOLATED when the
+                             later package is landed or landing before its predecessor, unless both are in the same landing in flight.
                              Booking kinds: landing, run, evidence, external. Any other kind is exit 3. Only a landing
                              booking whose label is a branch counts as that branch's window; every booking is listed
                              in the report.
@@ -1368,7 +1369,8 @@ def report(a, sched, now, run_id, code, P, cur, info, trans):
         "",
         "## Legend",
         "",
-        "- A `capacity` edge orders packages built by the same owner. The first lands or frees the owner before the second starts.",
+        "- A `capacity` edge participates in cycle checks and makes conflicts between its packages informational. "
+        "It raises `EDGE-VIOLATED` when the later package is landed or landing before its predecessor, unless both are in the same landing in flight.",
         "- `LANDING-BASE-STALE` means the landing HEAD and the line tip diverged from a shared base.",
         "- `STOOD-DOWN` is informational. Tip checks and `APPROACH` window checks still apply while the lane is stood down.",
         f"- `STATUS-STALE` applies only to `unknown` ETAs on unlanded branches after {STALE_MIN} minutes.",
