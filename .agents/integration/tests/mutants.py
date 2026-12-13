@@ -286,6 +286,12 @@ MUT = [
         'if r["kind"] not in ("landing", "run", "evidence", "external"):',
         'if r["kind"] not in ("landing", "run", "evidence"):',
     ),
+    (
+        "M54 a full run writes no stub at its start",
+        "K91-a-run-that-crashes-leaves-the-stub-not-the-last-report",
+        "if not a.check and os.path.isdir(sched):",
+        "if False:",
+    ),
 ]
 
 # (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"

@@ -43,7 +43,10 @@ neither, both tools refuse with exit 2.
 Exit: 0 no open alert; 1 at least one open alert; 2 usage (any flag given an empty
 value included); 3 incomplete (an input
 could not be read, a git or tool failure, a failed runtime control, or inputs that
-moved during the run).
+moved during the run). A full run first replaces `REPORT.md` and `last-run.json`
+with a "no result yet" stub, which its normal end overwrites; a run that stops early
+leaves the stub, never the previous result. `ALERTS.tsv` is kept: the next run reads
+it as its baseline.
 
 `branch-drift.sh --register FILE [--repo PATH] [--line REF]`
 

@@ -1177,6 +1177,29 @@ def _(c):
     return ok, f"documented={kinds} refused={refused}"
 
 
+@case("K91-a-run-that-crashes-leaves-the-stub-not-the-last-report")
+def _(c):
+    rc1 = c.run()  # a clean run: its normal end overwrites the stub with the full report
+    rep1, alerts1 = _lane_file(c, "REPORT.md"), _lane_file(c, "ALERTS.tsv")
+    orig = c.materialise
+
+    def undecodable():
+        orig()
+        with open(os.path.join(c.lane, "WP-REGISTER.md"), "ab") as f:
+            f.write(b"| E9 WP-ETA | caf\xe9 | A | PLANNED |\n")
+
+    c.materialise = undecodable
+    rc2 = c.run(expect_crash=True)  # the decode error reaches the crash handler on purpose; checked below
+    crashed = "UnicodeDecodeError" in c.err and "tool error" in c.err
+    rep2, lr2 = _lane_file(c, "REPORT.md"), json.loads(_lane_file(c, "last-run.json"))
+    stub = rep2.startswith(f"run {lr2.get('run_id')} started at ") and rep2.rstrip().endswith(
+        "no result yet. If this remains, the run failed; read its exit code."
+    )
+    kept = _lane_file(c, "ALERTS.tsv") == alerts1
+    ok = rc1 == 0 and "no result yet" not in rep1 and rc2 == 3 and crashed and stub and lr2.get("exit", 0) is None and kept
+    return ok, f"rc={rc1},{rc2} crashed={crashed} stub={stub} last-run exit={lr2.get('exit', 'absent')} alerts kept={kept}"
+
+
 def main():
     global A, W
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

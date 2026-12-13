@@ -48,6 +48,10 @@ INPUTS (all fail-closed: a row that cannot be fully read is exit 3, naming the f
                              (exit 3), never "no drift".
 OUTPUTS (<lane>/scheduler/): REPORT.md, ALERTS.tsv (current), TRANSITIONS.txt (append-only; only new / changed /
   cleared), last-run.json. With --check: parse every input, write nothing, exit 0 or 3.
+  A full run first replaces REPORT.md and last-run.json with a stub ("run <id> started at <time>: no result yet ...";
+  last-run.json "exit": null), as soon as --lane is read; its normal end overwrites both. A run that stops early (a
+  crash, or a usage refusal after --lane) leaves the stub, never the previous run's result. ALERTS.tsv is not touched
+  at the start: the next run reads it as the transition baseline.
 EXIT: 0 no open alert. 1 at least one open (unacked, severity "alert") alert. 3 incomplete: any input unreadable, a
   git or tool failure, a failed runtime control, or inputs that moved during the run (after one retry). 2 usage.
   On exit 3 every alert whose input could not be read carries over as "unknown" and never transitions to cleared.
@@ -1115,6 +1119,15 @@ def main():
             file=sys.stderr,
         )
         return 2
+    run_id = now.strftime("%Y%m%dT%H%M%S") + "-" + hashlib.sha1(os.urandom(8)).hexdigest()[:6]
+    sched = os.path.join(a.lane, "scheduler")
+    if not a.check and os.path.isdir(sched):
+        # The normal end overwrites both; a run that stops before it leaves this stub, never the last run's result.
+        # ALERTS.tsv is left alone: the next run reads it as the transition baseline.
+        started = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        stub = f"run {run_id} started at {started}: no result yet. If this remains, the run failed; read its exit code."
+        atomic_write(os.path.join(sched, "REPORT.md"), stub + "\n")
+        atomic_write(os.path.join(sched, "last-run.json"), json.dumps({"run_id": run_id, "exit": None, "status": stub}, indent=1) + "\n")
     if a.repo is None:
         a.repo = main_checkout()
         if a.repo is None:
@@ -1135,7 +1148,6 @@ def main():
         )
         return 2
     os.makedirs(a.tmp, exist_ok=True)
-    sched = os.path.join(a.lane, "scheduler")
     if not os.path.isdir(sched):
         print(f"scheduler: {sched} is missing", file=sys.stderr)
         return 3
@@ -1175,7 +1187,6 @@ def main():
     for k, v in prev.items():
         if k not in cur and (CLASS_DEPS.get(v["cls"], {"git"}) & failed or "git" in failed):
             cur[k] = dict(v, state="unknown")
-    run_id = now.strftime("%Y%m%dT%H%M%S") + "-" + hashlib.sha1(os.urandom(8)).hexdigest()[:6]
     trans = []
     for k in sorted(set(prev) | set(cur)):
         p, c = prev.get(k), cur.get(k)
