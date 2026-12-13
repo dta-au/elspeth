@@ -12,7 +12,7 @@ FLAGS
   --drift PATH       the branch-drift script; default: branch-drift.sh beside this file.
   --landing-wt PATH  the worktree holding a landing merge in flight (the line-to-be). No default: absent, the report
                      says "landing worktree: not given" and nothing is measured against a line-to-be. Given but not a
-                     directory: exit 2.
+                     directory, or not the top of a git worktree whose HEAD resolves: exit 2.
   --runs-glob GLOB   the landing runs' results.txt files. No default: absent, the report says the windows are not
                      measured. Given, the report states how many files matched.
   --tmp DIR          private scratch space (default ~/.pt/scheduler), emptied at the end of every run.
@@ -1059,6 +1059,16 @@ def integration_branch(repo):
     return r.stdout.strip() or None
 
 
+def worktree_top(path):
+    """True when path is the top directory of a git worktree whose HEAD resolves. A plain directory, or one nested
+    inside some other checkout, would otherwise be read as "no landing in flight" or as that checkout's HEAD."""
+    top = subprocess.run(["git", "-C", path, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    head = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "-q", "HEAD"], capture_output=True, text=True)
+    if top.returncode != 0 or head.returncode != 0:
+        return False
+    return os.path.realpath(top.stdout.strip()) == os.path.realpath(path)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     here = os.path.dirname(os.path.abspath(__file__))
@@ -1098,6 +1108,12 @@ def main():
             return 2
     if a.landing_wt is not None and not os.path.isdir(a.landing_wt):
         print(f"scheduler: --landing-wt {a.landing_wt!r} is not a directory", file=sys.stderr)
+        return 2
+    if a.landing_wt is not None and not worktree_top(a.landing_wt):
+        print(
+            f"scheduler: --landing-wt {a.landing_wt!r} is not the top of a git worktree with a HEAD; give the landing worktree itself",
+            file=sys.stderr,
+        )
         return 2
     os.makedirs(a.tmp, exist_ok=True)
     sched = os.path.join(a.lane, "scheduler")

@@ -248,6 +248,18 @@ MUT = [
         'if r["eta_t"] and r["eta_t"] < now and st != "APPROACH" and not landed:',
         'if r["eta_t"] and False and st != "APPROACH" and not landed:',
     ),
+    (
+        "M48 a --landing-wt that is no worktree is accepted",
+        "K83-landing-wt-plain-directory-exit2",
+        "if a.landing_wt is not None and not worktree_top(a.landing_wt):",
+        "if False:",
+    ),
+    (
+        "M49 a directory inside a checkout passes as the landing worktree",
+        "K84-landing-wt-directory-inside-a-checkout-exit2",
+        "return os.path.realpath(top.stdout.strip()) == os.path.realpath(path)",
+        "return True",
+    ),
 ]
 
 # (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"

@@ -34,7 +34,7 @@ neither, both tools refuse with exit 2.
 | `--repo PATH` | The main checkout (the first `git worktree list` entry) of the repository holding the current directory. Outside a repository: exit 2. |
 | `--line REF` | `git config elspeth.integrationBranch`, read in `--repo`. Unset: exit 2. |
 | `--drift PATH` | `branch-drift.sh` beside `scheduler.py`. |
-| `--landing-wt PATH` | No default. Absent: the report says "landing worktree: not given" and nothing is measured against a line-to-be. Not a directory: exit 2. |
+| `--landing-wt PATH` | No default. Absent: the report says "landing worktree: not given" and nothing is measured against a line-to-be. Not a directory, or not the top of a git worktree whose HEAD resolves: exit 2. |
 | `--runs-glob GLOB` | No default. Absent: the report says the windows are "not measured". Given: the report states how many files matched. |
 | `--tmp DIR` | `~/.pt/scheduler`, emptied at the end of every run. |
 | `--now ISO` | Now. An ISO-8601 time with a UTC offset to judge ages against. |

@@ -1025,6 +1025,22 @@ def _(c):
     return _usage_refusal(c, rc, "--landing-wt", "no-such-landing", "is not a directory")
 
 
+@case("K83-landing-wt-plain-directory-exit2")
+def _(c):
+    plain = os.path.join(c.dir, "plain-dir")
+    os.makedirs(plain)
+    rc = c.run(check=True, omit=("--drift",), over={"--landing-wt": plain}, env={"GIT_CEILING_DIRECTORIES": c.dir})
+    return _usage_refusal(c, rc, "--landing-wt", "plain-dir", "is not the top of a git worktree")
+
+
+@case("K84-landing-wt-directory-inside-a-checkout-exit2")
+def _(c):
+    nested = os.path.join(c.land, "src")  # a real directory of the landing worktree, but not its top
+    assert os.path.isdir(nested)
+    rc = c.run(check=True, omit=("--drift",), over={"--landing-wt": nested})
+    return _usage_refusal(c, rc, "--landing-wt", "is not the top of a git worktree")
+
+
 @case("K78-line-from-git-config")
 def _(c):
     git(c.repo, "config", "elspeth.integrationBranch", "integration/test")
