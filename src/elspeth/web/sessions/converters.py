@@ -12,6 +12,7 @@ from a route module.
 
 from __future__ import annotations
 
+from itertools import chain
 from typing import TypedDict
 
 from pydantic import JsonValue
@@ -21,6 +22,11 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer._state_json import thaw_composition_column
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument, generate_pipeline_dict
+from elspeth.web.interpretation_state import (
+    parse_interpretation_requirements,
+    refuse_unregistered_stored_decision_pipeline,
+    refuse_unregistered_stored_decision_reviews,
+)
 from elspeth.web.sessions.protocol import CompositionStateRecord
 
 
@@ -116,11 +122,38 @@ def require_copyable_state(record: CompositionStateRecord) -> None:
 
     Retain the original column contents, including null collections. This is
     a representation check, not plugin validation or execution approval.
+
+    A copy would carry every stored review row forward unchanged, so a
+    checkpoint holding a decision review this release does not register is
+    refused here with :class:`UnregisteredStoredDecisionReviewError` before
+    any row is written.
     """
     try:
-        state_from_record(record)
+        state = state_from_record(record)
     except CompositionRestoreError as exc:
         raise AuditIntegrityError("Saved composition state cannot be copied") from exc
+    refuse_unregistered_stored_decision_reviews(state)
+
+
+def refuse_unregistered_stored_decision_record(record: CompositionStateRecord) -> None:
+    """Refuse a stored composition state record whose raw nodes or sources hold an unregistered decision review.
+
+    Reads the record's stored component JSON without restoring the whole
+    state, so a reader that does not otherwise hydrate the record (a fork
+    point, a revert target, an attested checkpoint) observes the review.
+    """
+    refuse_unregistered_stored_decision_pipeline({"nodes": record.nodes, "sources": record.sources})
+
+
+def require_readable_stored_state(record: CompositionStateRecord) -> None:
+    """Admit an owned checkpoint before a durable operation uses it."""
+    refuse_unregistered_stored_decision_record(record)
+    state = state_from_committed_record(record)
+    for options in chain((source.options for source in state.sources.values()), (node.options for node in state.nodes)):
+        try:
+            parse_interpretation_requirements(options)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AuditIntegrityError("Saved composition state has an unreadable review row") from exc
 
 
 def pipeline_dict_from_record(record: CompositionStateRecord) -> LoweredPipelineDocument:

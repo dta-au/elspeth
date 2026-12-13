@@ -30,7 +30,7 @@
       "worker_lost_error",
       "project_composer_operation_error"
     ],
-    "sha256": "81be5b964bbd0fc77747ad69321f5cd08d6a3da9fdb8361aa6460dde6feb53be"
+    "sha256": "7a94a886903b61d9bc0cb20da6227d58685ab60c79f6b4125187c999737ad97a"
   },
   "src/elspeth/web/sessions/composer_operations.py": {
     "protected_exports": [
@@ -58,10 +58,10 @@
   },
   "src/elspeth/web/sessions/protocol.py": {
     "protected_exports": [],
-    "sha256": "659c1b83315a667648fc587ba1d33056bd270c2f62d8e4eacfd9ef0d3502a98a"
+    "sha256": "3235334014eb6d8a92b7dc1cf47e467115ab06e06f32d931391550fa292880e6"
   },
   "src/elspeth/web/sessions/service.py": {
     "protected_exports": [],
-    "sha256": "5a56422583e4011379c50025aa2170d92c2c14a3c08906677c99afe01f6ccd70"
+    "sha256": "aec783f8bcd1b9a53d9831e130145a9e857310873efc7534c115e61a27f5179b"
   }
 }

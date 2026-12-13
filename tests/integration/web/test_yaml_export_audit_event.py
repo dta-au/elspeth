@@ -61,3 +61,49 @@ def test_yaml_export_appends_audit_row_per_call(
     assert all(r.event_type == "export_yaml" for r in rows)
     # Distinct primary keys.
     assert rows[0].id != rows[1].id
+
+
+def test_yaml_export_of_an_earlier_release_head_answers_the_earlier_release_409_before_any_write(
+    audit_readiness_client_with_state: tuple[TestClient, UUID],
+) -> None:
+    """The head holds a decision review an earlier release wrote, with a term this release does not register.
+
+    Public YAML drops review rows, so exporting would hand the user a document
+    without the review. The export is refused as an earlier release's session
+    before the YAML is built and before the export row is written.
+    """
+    import asyncio
+
+    from elspeth.web.sessions.protocol import CompositionStateData
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+    from tests.integration.web.conftest import _save_composition_state_with_compose_authority
+
+    client, session_id = audit_readiness_client_with_state
+    data = earlier_release_state_dict()
+    asyncio.run(
+        _save_composition_state_with_compose_authority(
+            client.app.state.session_service,
+            session_id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+        )
+    )
+
+    response = client.get(f"/api/sessions/{session_id}/state/yaml")
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert type(detail.pop("request_id")) is str
+    assert detail == EARLIER_RELEASE_PUBLIC_DETAIL
+    with client.app.state.session_engine.connect() as conn:
+        rows = conn.execute(
+            select(composer_completion_events_table).where(composer_completion_events_table.c.session_id == str(session_id))
+        ).all()
+    assert rows == []

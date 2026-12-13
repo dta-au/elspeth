@@ -168,7 +168,7 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (622, 338),
+                "statements": (626, 338),
                 "commits": (70, 45),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (20, 20),
@@ -176,7 +176,7 @@ UPDATE token_work_items 1 2
                 "contracts.hashing.stable_hash": (33, 22),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 83 53
+BEGIN <expression> 85 53
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -215,7 +215,7 @@ SELECT checkpoints 1 1
 SELECT coalesce_effect_members 0 1
 SELECT coalesce_effects 0 2
 SELECT collector_group_failures 1 0
-SELECT group_losses 1 6
+SELECT group_losses 3 6
 SELECT group_records 0 2
 SELECT node_states 6 18
 SELECT nodes 5 5
@@ -323,7 +323,7 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (529, 263),
+                "statements": (531, 263),
                 "commits": (70, 45),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (20, 20),
@@ -366,7 +366,7 @@ UPDATE token_work_items 1 11
                 "SELECT coalesce_effect_members": (0, 1),
                 "SELECT coalesce_effects": (0, 2),
                 "SELECT collector_group_failures": (1, 0),
-                "SELECT group_losses": (1, 6),
+                "SELECT group_losses": (3, 6),
                 "SELECT group_records": (0, 2),
                 "SELECT node_states": (7, 19),
                 "SELECT nodes": (5, 5),

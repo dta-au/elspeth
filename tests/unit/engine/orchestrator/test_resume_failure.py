@@ -115,6 +115,9 @@ def _mock_processor() -> MagicMock:
     processor.collector_executor = None
     processor.work_prevented = WorkPrevented()
     processor.owed_barrier_work.return_value = _owed()
+    # A bare mock's owes_escalation() is truthy, which the end-of-input loop
+    # reads as a group failure still owed to its enclosing closer.
+    processor.owes_escalation.return_value = False
     return processor
 
 

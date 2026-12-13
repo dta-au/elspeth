@@ -4,6 +4,7 @@ from typing import Annotated
 
 from fastapi import Response
 
+from elspeth.web.interpretation_state import EARLIER_RELEASE_SESSION_CODE, EARLIER_RELEASE_SESSION_MESSAGE
 from elspeth.web.sessions.schemas import ComposerOperationAcceptedResponse
 
 from ._helpers import (
@@ -166,10 +167,7 @@ def register_message_routes(router: APIRouter) -> None:
         except EarlierReleaseConversationError as exc:
             raise HTTPException(
                 status_code=409,
-                detail={
-                    "code": "session_conversation_earlier_release",
-                    "message": "This session was recorded by an earlier release. Start a new session to continue in this release.",
-                },
+                detail={"code": EARLIER_RELEASE_SESSION_CODE, "message": EARLIER_RELEASE_SESSION_MESSAGE},
             ) from exc
         rejections = (
             _rejections_by_tool_call_id(await service.list_composition_rejection_events(session.id)) if include_rejection_reasons else None

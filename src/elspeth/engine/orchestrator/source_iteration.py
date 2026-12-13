@@ -438,7 +438,7 @@ class SourceIterationDriver:
             #
             # ADR-030 §D steps 2-3 (slice 3): the flush is gated on journal
             # quiescence and runs as an intake -> trigger evaluation -> flush
-            # loop until no BLOCKED barrier holds remain.
+            # loop until no BLOCKED barrier holds or owed escalations remain.
             # NOTE: Aggregation-flushed tokens are NOT checkpointed here.
             # They go into pending_tokens and are checkpointed only after
             # SinkExecutor.write() achieves sink durability, via the

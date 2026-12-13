@@ -40,6 +40,7 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.telemetry_phase8 import record_audit_fetch_failure
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
 from elspeth.web.middleware.rate_limit import (
     WebRateLimiter,
     get_audit_readiness_rate_limiter,
@@ -97,6 +98,10 @@ def create_audit_readiness_router() -> APIRouter:
                 )
             except CompositionStateNotFoundError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from None
+            except UnregisteredStoredDecisionReviewError:
+                # A deliberate answer about the session (earlier release), not
+                # a read-path failure: it reaches the app's 409 uncounted.
+                raise
             except Exception:
                 telemetry: _SessionsTelemetry = request.app.state.sessions_telemetry
                 record_audit_fetch_failure(telemetry)

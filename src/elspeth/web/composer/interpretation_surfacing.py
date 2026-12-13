@@ -37,6 +37,7 @@ from elspeth.web.interpretation_state import (
     current_source_data_contract_demand,
     interpretation_sites,
     prompt_review_draft_from_options,
+    refuse_unregistered_stored_decision_reviews,
     source_name_from_component_id,
     vague_term_wiring_count,
     validate_pipeline_decision_node_semantics,
@@ -871,7 +872,11 @@ class InterpretationSurfacing:
         )
 
     def prepare_pending_interpretation_reviews(self, state: CompositionState) -> tuple[PreparedInterpretationEventDraft, ...]:
-        """Freeze the planner candidate's review cohort before its atomic write."""
+        """Freeze the planner candidate's review cohort before its atomic write.
+
+        The state is a planner candidate or, on replay, a committed head the
+        caller has already checked as stored data.
+        """
         if unsurfaceable_pending_interpretation_review_sites(state):
             raise InvariantError("pipeline candidate has an unsurfaceable pending interpretation site")
         return prepare_pending_interpretation_event_drafts_for_state(
@@ -892,7 +897,10 @@ class InterpretationSurfacing:
         eventize is left out rather than refused, as that surfacer leaves it
         out. The accepted state may carry such a site from before the
         proposal, and refusing here would make every later accept fail on it.
+        A decision review whose term this release does not register is not
+        such a site: it refuses the session as recorded by an earlier release.
         """
+        refuse_unregistered_stored_decision_reviews(state)
         return prepare_pending_interpretation_event_drafts_for_state(
             state,
             surface_origin=InterpretationSurfaceOrigin.COMPOSER_LLM,
@@ -939,10 +947,15 @@ class InterpretationSurfacing:
         leaves every site already carrying evidence — in any resolution
         status — untouched, so re-running it over a partially reviewed state
         neither duplicates live cards nor resurrects resolved ones.
+
+        The state is persisted, so a decision review in it whose term this
+        release does not register refuses the session as recorded by an
+        earlier release instead of being skipped as unsurfaceable.
         """
 
         if session_id is None or current_state_id is None:
             return
+        refuse_unregistered_stored_decision_reviews(state)
         await surface_pending_interpretation_reviews_for_state(
             state,
             sessions_service=self._sessions_service_required(),

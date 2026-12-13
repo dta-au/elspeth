@@ -1826,7 +1826,19 @@ class RunAlreadyActiveError(Exception):
 
 
 class ProposalStateConflictError(ValueError):
-    """An ordinary proposal is no longer pending at the rejection CAS."""
+    """A proposal is no longer pending where a commit or rejection requires it.
+
+    Callers may read it as a lost race: the winning transition recorded its
+    own outcome.
+    """
+
+
+class ProposalEffectRequiresAcceptanceError(ValueError):
+    """A pending proposal whose blob effect is already applied cannot be rejected.
+
+    The proposal is still pending and must complete acceptance, so this is
+    never a lost race and must not be read as a terminal proposal.
+    """
 
 
 class StaleComposeStateError(RuntimeError):
@@ -3191,6 +3203,8 @@ class SessionServiceProtocol(Protocol):
         required_work: RequiredWorkCoordinator | None = None,
         recovery: GraphRecoverySettlement | None = None,
     ) -> ComposerOperationRecord: ...
+
+    async def refuse_unregistered_pending_decision_events(self, session_id: UUID) -> None: ...
 
     async def load_graph_recovery_context(
         self,

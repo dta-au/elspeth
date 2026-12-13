@@ -38,15 +38,13 @@ from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.required_controls import wire_required_controls_state
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.skills import load_skill
-from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec
 from elspeth.web.composer.tools import ToolResult, get_tool_definitions, transforms
 from elspeth.web.composer.tools import execute_tool as production_execute_tool
 from elspeth.web.composer.tools._common import (
     _DUPLICATE_CONSUMER_REASON,
-    _options_with_default_prompt_template_review,
     _serialize_set_pipeline_node,
 )
 from elspeth.web.composer.tools.transforms import _UpsertNodeArgumentsModel
@@ -54,7 +52,6 @@ from elspeth.web.interpretation_state import (
     AUTHORING_METADATA_OPTION_KEYS,
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_SHIELD_USER_TERM,
-    REQUIRED_CONTROL_AUTO_WIRED_USER_TERM,
     InterpretationReviewSite,
     approved_prompt_artifact_hash_from_options,
     pending_execution_interpretation_sites,
@@ -68,7 +65,6 @@ from elspeth.web.sessions.routes.composer import proposals as proposal_routes
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
 from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.composer import _fork_facts_graph as fork_graph
-from tests.unit.web.composer.test_planner_authoring_aids import _guardrail_profile_view
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_service import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
@@ -611,121 +607,6 @@ def test_on_a_step_above_the_echo_cap_the_receipt_is_still_the_whole_report() ->
 # ── T7: the S1 repair over auto-wired shields (either outcome is measured) ───
 
 
-def _s1_state(tmp_path: Path) -> tuple[CompositionState, PolicyCatalogView, PluginAvailabilitySnapshot]:
-    (tmp_path / "outputs").mkdir()
-    view, snapshot = _guardrail_profile_view(tmp_path)
-    state = CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(name="s1"), version=1).with_source(
-        SourceSpec(
-            plugin="csv",
-            on_success="rows",
-            on_validation_failure="discard",
-            options={
-                "path": "/data/in.csv",
-                "schema": {"mode": "flexible", "fields": ["ticket_id: str", "body: str"], "guaranteed_fields": ["ticket_id", "body"]},
-            },
-        )
-    )
-
-    def node(node_id: str, **fields: Any) -> NodeSpec:
-        defaults: dict[str, Any] = {"condition": None, "routes": None, "fork_to": None, "branches": None, "policy": None, "merge": None}
-        return NodeSpec(id=node_id, node_type="transform", on_error="discard", **{**defaults, **fields})
-
-    state = state.with_node(
-        node("prep", plugin="passthrough", input="rows", on_success="prepped", options={"schema": {"mode": "observed"}})
-    )
-    for llm_id in ("llm_1", "llm_2", "llm_3"):
-        options = {
-            "profile": "sonnet",
-            "system_prompt": "You assess.",
-            "prompt_template": "Assess {{ row.ticket_id }}: {{ row.body }}.",
-            "required_input_fields": ["ticket_id", "body"],
-            "response_field": f"a_{llm_id}",
-            "schema": {"mode": "observed"},
-        }
-        # The open prompt card an upsert of an LLM step stages, so the user can approve it as the card does.
-        carded = _options_with_default_prompt_template_review(node_id=llm_id, plugin="llm", options=options)
-        state = state.with_node(node(llm_id, plugin="llm", input="prepped", on_success=f"out_{llm_id}", options=carded))
-        state = state.with_output(
-            OutputSpec(name=f"out_{llm_id}", plugin="csv", options={"path": f"outputs/{llm_id}.csv"}, on_write_failure="discard")
-        )
-    state = wire_required_controls_state(state, snapshot, view)
-    for wired in list(state.nodes):
-        options = deep_thaw(wired.options)
-        rows = [
-            row for row in options.get(INTERPRETATION_REQUIREMENTS_KEY, []) if row["user_term"] == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-        ]
-        for row in rows:
-            artifact_hash = pipeline_decision_artifact_hash(wired, state.nodes, user_term=REQUIRED_CONTROL_AUTO_WIRED_USER_TERM)
-            row.update(
-                {
-                    "status": "resolved",
-                    "event_id": f"ack-{wired.id}",
-                    "accepted_value": row["draft"],
-                    "accepted_artifact_hash": artifact_hash,
-                }
-            )
-        if rows:
-            state = state.with_node(replace(wired, options=options))
-    return state, view, snapshot
-
-
-def _disclosures(state: CompositionState) -> dict[str, str]:
-    return {
-        node.id: row["status"]
-        for node in state.nodes
-        for row in deep_thaw(node.options).get(INTERPRETATION_REQUIREMENTS_KEY, [])
-        if row["user_term"] == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-    }
-
-
-def _s1_fork_repair(
-    state: CompositionState, view: PolicyCatalogView, snapshot: PluginAvailabilitySnapshot, *, routing_only: bool
-) -> tuple[CompositionState, list[str]]:
-    """Put a fork gate in front of the S1 prompt shields and re-point each shield at its branch."""
-    shields = sorted(node.id for node in state.nodes if node.plugin == "aws_bedrock_prompt_shield")
-    fan = production_execute_tool(
-        "upsert_node",
-        {
-            "id": "fan",
-            "node_type": "gate",
-            "input": _node(state, shields[0]).input,
-            "condition": "True",
-            "routes": {"true": "fork", "false": "fork"},
-            "fork_to": [f"br_{shield}" for shield in shields],
-        },
-        state,
-        view,
-        plugin_snapshot=snapshot,
-    )
-    assert fan.success
-    state = fan.updated_state
-    for shield in shields:
-        if routing_only:
-            arguments: dict[str, Any] = {"id": shield, "node_type": "transform", "input": f"br_{shield}", "routing_only": True}
-        else:
-            arguments = {**_serialize_set_pipeline_node(_node(state, shield)), "input": f"br_{shield}"}
-        result = production_execute_tool("upsert_node", arguments, state, view, plugin_snapshot=snapshot)
-        assert result.success, [entry.to_dict() for entry in result.validation.errors]
-        if routing_only:
-            assert _data(result)["reopened_reviews"] == [
-                {"component_id": shield, "kind": "pipeline_decision", "user_term": REQUIRED_CONTROL_AUTO_WIRED_USER_TERM}
-            ]
-        state = result.updated_state
-    return state, shields
-
-
-@pytest.mark.parametrize("routing_only", [True, False], ids=["routing_only", "whole_step_control"])
-def test_s1_fork_repair_reopens_each_repointed_disclosure_and_ends_valid(tmp_path: Path, routing_only: bool) -> None:
-    state, view, snapshot = _s1_state(tmp_path)
-    assert set(_disclosures(state).values()) == {"resolved"} and len(_disclosures(state)) == 6
-    state, shields = _s1_fork_repair(state, view, snapshot, routing_only=routing_only)
-
-    assert _disclosures(state) == {node_id: ("pending" if node_id in shields else "resolved") for node_id in _disclosures(state)}, (
-        "each re-pointed shield's disclosure re-opens; the content-safety controls downstream keep theirs"
-    )
-    assert state.validate().errors == (), [entry.to_dict() for entry in state.validate().errors]
-
-
 @pytest.fixture
 def operation_store(tmp_path: Path) -> Any:
     yield from _operation_store_fixture.__wrapped__(tmp_path)
@@ -794,26 +675,6 @@ async def _approve_through_service(
         repository.release(running.session_operation_context)
     assert final_record is not None
     return state_from_record(final_record)
-
-
-@pytest.mark.asyncio
-async def test_s1_each_reopened_disclosure_is_approved_through_the_session_service_and_the_run_gate_clears(
-    tmp_path: Path, operation_store: Any
-) -> None:
-    state, view, snapshot = _s1_state(tmp_path)
-    prompt_cards = _pending(state)
-    assert [kind for _, kind, _ in prompt_cards] == ["llm_prompt_template"] * 3, "S1 starts with only its three prompt cards open"
-    state, shields = _s1_fork_repair(state, view, snapshot, routing_only=True)
-    reopened = [(shield, "pipeline_decision", REQUIRED_CONTROL_AUTO_WIRED_USER_TERM) for shield in shields]
-    assert _pending(state) == sorted(prompt_cards + reopened), "the rewire re-opened exactly the named disclosures"
-
-    final = await _approve_through_service(operation_store, state, (*reopened, *prompt_cards))
-
-    assert set(_disclosures(final).values()) == {"resolved"} and len(_disclosures(final)) == 6
-    assert pending_execution_interpretation_sites(final) == (), _pending(final)
-    assert final.validate().errors == (), [entry.to_dict() for entry in final.validate().errors]
-    for shield in shields:
-        assert _node(final, shield).input == f"br_{shield}", "approval kept the rewire"
 
 
 @pytest.mark.asyncio

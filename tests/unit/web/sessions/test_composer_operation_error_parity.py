@@ -16,6 +16,7 @@ from elspeth.contracts.secrets import FingerprintKeyMissingError, SecretDecrypti
 from elspeth.web.app import create_app
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.config import WebSettings
+from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error, request_cancelled_error
 from elspeth.web.sessions.protocol import StaleComposeStateError
@@ -67,6 +68,9 @@ def parity_app(tmp_path: Path):
             id="dict-saved-reply",
         ),
         pytest.param(StaleComposeStateError("PRIVATE state"), id="stale-flat"),
+        pytest.param(
+            UnregisteredStoredDecisionReviewError(component_id="PRIVATE node", user_term="PRIVATE term"), id="earlier-release-review"
+        ),
         pytest.param(FingerprintKeyMissingError("PRIVATE key"), id="key-missing"),
         pytest.param(SecretDecryptionError("PRIVATE ciphertext"), id="decryption"),
         pytest.param(HTTPException(status_code=422, detail={"detail": "A structured request error"}), id="dict-without-error-type"),
@@ -92,6 +96,35 @@ async def test_projector_matches_real_registered_handler(parity_app, exc) -> Non
     assert projected.http_status == response.status_code
     assert projected.body == json.loads(response.body)
     assert "PRIVATE" not in projected.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_earlier_release_review_answers_the_earlier_release_conversation_409(parity_app) -> None:
+    # The same code and message the messages route answers for a conversation
+    # an earlier release recorded, plus the request id every envelope carries.
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/parity",
+            "headers": [],
+            "query_string": b"",
+            "app": parity_app,
+            "state": {"request_id": "parity-request"},
+        }
+    )
+    exc = UnregisteredStoredDecisionReviewError(component_id="node", user_term="term")
+    response = await parity_app.exception_handlers[UnregisteredStoredDecisionReviewError](request, exc)
+    assert response.status_code == 409
+    assert json.loads(response.body) == {
+        "detail": {
+            "code": "session_conversation_earlier_release",
+            "message": "This session was recorded by an earlier release. Start a new session to continue in this release.",
+            "request_id": "parity-request",
+        }
+    }
+    projected = project_composer_operation_error(exc, request_id="parity-request")
+    assert (projected.http_status, projected.body) == (409, json.loads(response.body))
 
 
 def test_integrity_group_outweighs_unknown_defect_and_never_uses_exception_text() -> None:

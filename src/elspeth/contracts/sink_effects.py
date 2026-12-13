@@ -1783,6 +1783,25 @@ class MemberSinkEffectCapability:
         raise NotImplementedError
 
 
+class FreshMemberReconcileCapability:
+    """Nominal opt-in for member reconciliation before the first commit attempt."""
+
+    def reconcile_fresh_member_effect(
+        self,
+        plan: SinkEffectPlan,
+        member: SinkEffectMember,
+        effect_input: SinkEffectPipelineMembersInput,
+        ctx: RestrictedSinkEffectContext,
+    ) -> SinkEffectReconcileResult:
+        """Reconcile a member with no recorded COMMIT attempt.
+
+        A differing target is NOT_APPLIED so the member can perform its
+        declared first write. An exact match returns APPLIED_WITH_EXACT_DESCRIPTOR.
+        An ambiguous or unverifiable lookup stays UNKNOWN.
+        """
+        raise NotImplementedError
+
+
 class RestagingSinkEffectCapability:
     """Nominal opt-in for sinks that can reconstruct a lost staged body."""
 
@@ -1805,6 +1824,7 @@ __all__ = [
     "AuditExportSignedManifestInput",
     "AuditExportSigningMode",
     "AuditExportSnapshotChunkInput",
+    "FreshMemberReconcileCapability",
     "MemberSinkEffectCapability",
     "ResolvedSinkEffectMode",
     "RestagingSinkEffectCapability",

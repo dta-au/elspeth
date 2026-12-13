@@ -570,6 +570,24 @@ class BarrierIntakeCoordinator:
                 )
         return unsettled, pending_empty
 
+    def owes_escalation(self) -> bool:
+        """Whether a group failure has not yet reached the enclosing closer.
+
+        Two states: a parked FAIL verdict whose roster has durably closed (the
+        next intake pass stages its loss against the enclosing member), and a
+        durable group loss no intake pass has replayed (the next pass tells
+        the enclosing closer). Each nesting level passes through both, one
+        intake pass apiece. A parked verdict whose roster is still open is not
+        counted: no intake pass can stage it until its members settle.
+        """
+        if self._scheduler.list_unadopted_group_losses(run_id=self._run_id):
+            return True
+        for closer_name, group_id in self._failed_group_notes:
+            binding = self._binding_for_closer_name(closer_name)
+            if binding is not None and self._group_roster_settled(closer_name=closer_name, group_id=group_id, binding=binding):
+                return True
+        return False
+
     def _close_pending_empty_collector_groups(self, ctx: PluginContext) -> None:
         """Leader-close zero-member groups minted by followers or interrupted openers.
 

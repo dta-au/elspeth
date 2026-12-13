@@ -454,7 +454,7 @@ async def test_actual_planner_producer_uses_physical_sdk_and_settles_failed_call
             ),
             lifecycle=_lifecycle(),
             recorder=recorder,
-            candidate_finalizer=lambda candidate: candidate,
+            candidate_finalizer=lambda _before, _candidate: None,
             provider_service=service,
             provider_owner=owner,
         )

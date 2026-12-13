@@ -79,7 +79,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
 from elspeth.core.payload_store import FilesystemPayloadStore
-from elspeth.core.secrets import SecretResolutionError, collect_secret_ref_marker_sites
+from elspeth.core.secrets import SecretResolutionError, collect_secret_ref_marker_sites, refuse_deferred_secret_validation_in_run
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
     SinkEffectCapabilityError,
@@ -213,7 +213,11 @@ from elspeth.web.execution.secret_sites import admit_frozen_secret_sites
 from elspeth.web.execution.settlement import select_recovery_settlement, stored_recovery_settlement
 from elspeth.web.execution.validation_memo import BlobReadLog, BlobReads, ValidationMemoKey, ValidationResultMemo
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
-from elspeth.web.interpretation_state import InterpretationReviewPending, materialize_state_for_execution
+from elspeth.web.interpretation_state import (
+    InterpretationReviewPending,
+    materialize_state_for_execution,
+    refuse_unregistered_stored_decision_reviews,
+)
 from elspeth.web.landscape_access import open_landscape_db
 from elspeth.web.plugin_policy.coverage import node_has_capability
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, WebPluginPolicy
@@ -1720,6 +1724,9 @@ class ExecutionServiceImpl:
         except CompositionStateNotFoundError as exc:
             raise StateAccessError(str(state_id)) from exc
         authored = state_from_committed_record(record)
+        # Run gate for an approval: a stored decision review whose term this
+        # release does not register refuses the session before any check.
+        refuse_unregistered_stored_decision_reviews(authored)
         semantic_errors, _, semantic_contracts = validate_semantic_contracts(authored)
         if semantic_errors:
             raise SemanticContractViolationError(entries=semantic_errors, contracts=semantic_contracts)
@@ -2588,6 +2595,7 @@ class ExecutionServiceImpl:
         Note: async because SessionService methods are async. The pipeline
         itself runs in a background thread — only setup is async.
         """
+        refuse_deferred_secret_validation_in_run()
         if type(session_operation_lease) is not SessionOperationLease:
             raise TypeError("session_operation_lease must be an exact SessionOperationLease")
         session_operation_context = session_operation_lease.context
@@ -2689,6 +2697,11 @@ class ExecutionServiceImpl:
 
         # An unreadable owned row is an integrity failure, not absence or policy refusal.
         authored_state = state_from_committed_record(state_record)
+        # Run gate: a stored decision review whose term this release does not
+        # register refuses the session (409, earlier release) before any other
+        # check, pending or resolved alike. The validation lane keeps reporting
+        # the review through materialize_state_for_execution.
+        refuse_unregistered_stored_decision_reviews(authored_state)
         try:
             completion_gates = parse_completion_gates(state_record.composer_meta)
         except ValueError as exc:
@@ -3397,6 +3410,7 @@ class ExecutionServiceImpl:
         from elspeth.web.coordination.contracts import RecoveryRequiredReason, StartPermitState
 
         obligation = self._execution_obligation(session_operation_lease)
+        refuse_deferred_secret_validation_in_run()
         if session_operation_lease.context.fence.session_id != str(run.session_id):
             raise AuditIntegrityError("Recovered execution lease belongs to another session")
         if run.cancel_requested_at is not None:
@@ -3715,6 +3729,7 @@ class ExecutionServiceImpl:
     ) -> RestoredExecutionEnvelope:
         from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 
+        refuse_deferred_secret_validation_in_run()
         execution_input = await self._session_service.get_run_execution_input(run.id)
         if execution_input is None or ExecutionEnvelope(execution_input.envelope_json).digest != execution_input.canonical_input_digest:
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE)
@@ -3980,7 +3995,12 @@ class ExecutionServiceImpl:
         writes the memo. Callers whose verdict is written into a durable,
         audit-bearing record (the shareable-review mark) must pass it: such a
         record is never derived from an advisory cache.
+
+        Every caller passes a stored head (``/validate``, audit readiness, the
+        shareable-review mark), so a decision review whose term this release
+        does not register refuses the session here, before any validation.
         """
+        refuse_unregistered_stored_decision_reviews(state)
         secret_inventory = (
             frozenset(self._secret_service.list_refs(user_id)) if self._secret_service is not None and user_id is not None else frozenset()
         )
@@ -4131,6 +4151,7 @@ class ExecutionServiceImpl:
         loading settings. Resolved values exist only in the worker thread's
         local memory — never persisted.
         """
+        refuse_deferred_secret_validation_in_run()
         landscape_db: LandscapeDB | None = None
         rate_limit_registry: Any | None = None
         telemetry_manager: Any | None = None

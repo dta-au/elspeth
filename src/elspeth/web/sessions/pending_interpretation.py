@@ -48,6 +48,7 @@ from elspeth.web.interpretation_state import (
     prompt_review_anchor_hash_from_options,
     prompt_review_draft_from_options,
     prompt_structure_hash_from_options,
+    refuse_unregistered_stored_decision_review,
     source_name_from_component_id,
     validate_pipeline_decision_node_semantics,
 )
@@ -1381,6 +1382,12 @@ def _resolve_pipeline_decision_review(
     llm_draft: str,
     accepted_value: str,
 ) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], None]:
+    # The event's term is stored data. A term this release does not register
+    # can never be hashed or resolved, so refuse it typed before the semantic
+    # check would raise an untyped ValueError.
+    refuse_unregistered_stored_decision_review(
+        kind=InterpretationKind.PIPELINE_DECISION, user_term=user_term, component_id=affected_node_id
+    )
     node = _find_interpretation_review_node(
         state_record,
         affected_node_id=affected_node_id,

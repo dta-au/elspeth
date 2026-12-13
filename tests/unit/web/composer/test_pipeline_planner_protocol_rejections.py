@@ -380,9 +380,8 @@ async def test_length_stopped_parseable_proposal_never_reaches_the_finalizer_wit
     recorder = BufferingRecorder()
     finalized: list[object] = []
 
-    def finalize(candidate: object) -> object:
+    def finalize(_before: object, candidate: object) -> None:
         finalized.append(candidate)
-        return candidate
 
     with pytest.raises(PipelinePlannerError) as caught:
         await _plan(

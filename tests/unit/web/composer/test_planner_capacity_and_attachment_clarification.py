@@ -206,7 +206,7 @@ async def test_length_stops_settle_each_owned_physical_provider_attempt(
                 ),
                 lifecycle=_lifecycle(),
                 recorder=recorder,
-                candidate_finalizer=lambda candidate: candidate,
+                candidate_finalizer=lambda _before, _candidate: None,
                 provider_service=service,
                 provider_owner=owner,
             )

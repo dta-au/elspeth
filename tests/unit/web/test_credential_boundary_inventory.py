@@ -654,6 +654,12 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # The copy guard checks an already-saved record's structure and discards the
     # hydrated graph. It does not admit outside input or publish the graph.
     "src/elspeth/web/sessions/converters.py:require_copyable_state.state_from_record": "copy_structure_check",
+    # Admission of an owned checkpoint (a revert target, a fork point, an attested
+    # checkpoint) before the caller's durable operation: the record is already
+    # saved in the caller's session, the hydrated graph only has its review rows
+    # parsed and is then discarded, and nothing is returned, sent to a provider,
+    # written or published.
+    "src/elspeth/web/sessions/converters.py:require_readable_stored_state.state_from_committed_record": "stored_state_admission_check",
     "src/elspeth/web/sessions/composer_turn.py:_run_composer_turn._state_from_record": "provider_guard_downstream",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._read_pipeline_settlement_replay.state_from_record": "proposal_internal",
     "src/elspeth/web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal.state_from_record": "proposal_internal",
@@ -742,7 +748,7 @@ def test_state_materialization_inventory_detects_new_consumer_and_removed_copy_c
         with_new_consumer = source + f"\n\ndef new_consumer(record):\n    return {materialization}(record)\n"
         assert _call_sites(with_new_consumer, path=path, names=names) == expected | {f"{path}:new_consumer.{materialization}"}
 
-    copy_check = "        state_from_record(record)\n"
+    copy_check = "        state = state_from_record(record)\n"
     assert source.count(copy_check) == 1
     without_copy_check = source.replace(copy_check, "        pass\n")
     assert _call_sites(without_copy_check, path=path, names=names) == expected - {f"{path}:require_copyable_state.state_from_record"}

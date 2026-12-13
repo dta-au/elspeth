@@ -6,16 +6,10 @@ closers still receive the loss.
 Harness built directly on real Landscape audit tables (real fork_token/
 create_token/record_token_outcome writes via `_make_factory`'s in-memory DB)
 rather than the full Orchestrator: escalation reads durable group_records /
-token_lineage_frames / token_outcomes state. The five parking/staging tests
-never need a functioning CoalesceExecutor.notify_branch_lost — no
-run_barrier_intake pass in them touches a NEWLY staged escalated loss on a
-SECOND pass (see `_UnusedCoalesceExecutor`'s docstring). The final
-composition test (`test_staged_escalation_replays_and_settles_the_enclosing_
-closer_on_next_pass`) is the deliberate exception: it wires a REAL
-CoalesceExecutor for the enclosing closer and drives two passes, proving the
-staged row is actually replayed and the enclosing closer genuinely settles —
-not just that the row's fields are correct in isolation (review round 1,
-finding 3).
+token_lineage_frames / token_outcomes state. The parking, staging, and
+owed-work tests use `_UnusedCoalesceExecutor` to inspect ledger state.
+The composition test wires a real `CoalesceExecutor` and drives two passes
+to check that replay settles the enclosing closer.
 """
 
 from __future__ import annotations
@@ -68,23 +62,13 @@ def _fork_tokens(factory: Any, parent: Token, branches: list[str], *, coordinati
 
 
 class _UnusedCoalesceExecutor:
-    """Non-None coalesce-executor stand-in, needed only to satisfy
-    `BarrierIntakeCoordinator.run_intake_pass`'s early-return guard (`not
-    aggregation_settings and coalesce_executor is None and
-    row_union_executor is None`). Four of this file's five tests never drive
-    a SECOND intake pass over a newly-staged escalated loss (that would be
-    `_replay_group_losses` calling into the executor), so both methods raise
-    if actually invoked there — a silent no-op double would hide the day
-    this stops being true. `notify_branch_lost` always returns None (no
-    consequence yet) rather than raising: the one test that DOES redrive a
-    second pass (`test_escalation_staging_is_idempotent_across_redrive`)
-    needs replay to drain the already-staged loss without crashing, but is
-    testing `record_group_loss`'s natural-key idempotence, not this
-    executor's own group-failure semantics (covered elsewhere, e.g.
-    test_coalesce_sweep_escalation_durability.py). `has_recorded_branch_loss`
-    always returns False so replay genuinely calls `notify_branch_lost`
-    every pass — idempotency is proven by the natural key, never by this
-    double silently skipping."""
+    """Coalesce executor stand-in for intake tests that inspect the ledger.
+
+    Its presence enables intake. During replay, `has_recorded_branch_loss`
+    returns `False`, letting replay call `notify_branch_lost`, which returns
+    `None` without producing a verdict. The tests that replay losses check
+    ledger idempotence and what work is still owed.
+    """
 
     def has_recorded_branch_loss(self, *args: Any, **kwargs: Any) -> bool:
         return False
@@ -464,3 +448,37 @@ def test_staged_escalation_replays_and_settles_the_enclosing_closer_on_next_pass
         outer_executor.notify_branch_lost("outer_closer", outer_group_id, "outer_a", "group_failed", coordination_token=coordination_token)
         is None
     )
+
+
+def test_a_parked_failure_whose_roster_is_open_is_not_owed(nested_intake_harness):
+    """No intake pass can stage a verdict until its members settle, so the end of input does not wait on it."""
+    h = nested_intake_harness(inner_policy="require_all", outer_policy="require_all")
+    h.fail_inner_group_leaving_one_member_live()
+    assert h.coordinator.owes_escalation() is False
+
+
+def test_a_parked_failure_whose_roster_has_settled_is_owed(nested_intake_harness):
+    h = nested_intake_harness(inner_policy="require_all", outer_policy="require_all")
+    h.fail_inner_group_and_settle_all_members()
+    assert h.coordinator.owes_escalation() is True
+
+
+def test_a_staged_loss_no_pass_has_replayed_is_owed(nested_intake_harness):
+    """The pass that stages the loss consumes the parked verdict; the loss itself is still owed to the enclosing closer."""
+    h = nested_intake_harness(inner_policy="require_all", outer_policy="require_all")
+    h.fail_inner_group_and_settle_all_members()
+    h.coordinator.run_barrier_intake(h.ctx)
+    (staged,) = [loss for loss in h.group_losses() if loss.reason == "group_failed"]
+    assert staged.adopted_epoch is None
+    assert h.coordinator.owes_escalation() is True
+
+
+def test_nothing_parked_and_nothing_unreplayed_is_not_owed(nested_intake_harness):
+    h = nested_intake_harness(inner_policy="require_all", outer_policy="require_all")
+    assert h.coordinator.owes_escalation() is False
+    h.fail_inner_group_and_settle_all_members()
+    h.coordinator.run_barrier_intake(h.ctx)
+    h.coordinator.run_barrier_intake(h.ctx)
+    (replayed,) = [loss for loss in h.group_losses() if loss.reason == "group_failed"]
+    assert replayed.adopted_epoch is not None
+    assert h.coordinator.owes_escalation() is False

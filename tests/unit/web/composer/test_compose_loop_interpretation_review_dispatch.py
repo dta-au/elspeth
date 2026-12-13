@@ -2494,24 +2494,21 @@ async def test_finalization_auto_surfaces_prompt_template_and_does_not_orphan_bl
     assert preflight is None or all(blocker.code != "interpretation_review_orphaned" for blocker in preflight.readiness.blockers)
 
 
-def _auto_wired_disclosure_node(node_id: str, *, draft: str) -> NodeSpec:
-    """An auto-wired control node carrying its server-staged disclosure card
-    (constant ``required_control_auto_wired`` user_term, node-specific draft)."""
+def _gate_review_node(node_id: str, *, draft: str) -> NodeSpec:
+    """A planner-authored gate with a pending decision review."""
     return NodeSpec(
         id=node_id,
-        node_type="transform",
-        plugin="content_safety",
+        node_type="gate",
+        plugin=None,
         input=f"{node_id}_in",
-        on_success=f"{node_id}_out",
+        on_success=None,
         on_error="discard",
         options={
-            "fields": ["content"],
-            "schema": {"mode": "observed"},
             INTERPRETATION_REQUIREMENTS_KEY: [
                 {
                     "id": f"{node_id}_disclosure",
                     "kind": InterpretationKind.PIPELINE_DECISION.value,
-                    "user_term": "required_control_auto_wired",
+                    "user_term": "gate_condition_authored",
                     "status": "pending",
                     "draft": draft,
                     "event_id": None,
@@ -2521,8 +2518,8 @@ def _auto_wired_disclosure_node(node_id: str, *, draft: str) -> NodeSpec:
                 }
             ],
         },
-        condition=None,
-        routes=None,
+        condition="True",
+        routes={"true": f"{node_id}_out", "false": "discard"},
         fork_to=None,
         branches=None,
         policy=None,
@@ -2531,21 +2528,13 @@ def _auto_wired_disclosure_node(node_id: str, *, draft: str) -> NodeSpec:
 
 
 @pytest.mark.asyncio
-async def test_control_fleet_graph_reaches_validatable_state(
+async def test_gate_review_fleet_graph_reaches_validatable_state(
     tmp_path: Path,
     sessions_service: SessionServiceImpl,
 ) -> None:
-    """elspeth-558fa5a321 review finding 3: a graph with FOUR auto-wired control
-    disclosures plus an llm node must be able to reach a state the execution
-    gate accepts. Every disclosure card surfaces in one compose turn despite the
-    shared constant user_term (the g08 wedge), the finalization backend-surfaces
-    the llm_prompt_template review, and after resolving every pending event the
-    gate's materializer reports zero pending interpretation sites — the two
-    surfacing-side tests alone could pass while the session stayed wedged."""
+    """Several reviews sharing one registered term and one prompt review can all resolve."""
     composer = _build_composer(tmp_path, sessions_service)
-    control_nodes = tuple(
-        _auto_wired_disclosure_node(f"content_safety_auto_{i}", draft=f"Auto-wired control disclosure {i}.") for i in range(4)
-    )
+    control_nodes = tuple(_gate_review_node(f"gate_review_{i}", draft=f"Review the routing criterion for gate {i}.") for i in range(4))
     pt_state = _state_with_prompt_template_review_node()
     state = CompositionState(
         source=None,
@@ -2565,10 +2554,10 @@ async def test_control_fleet_graph_reaches_validatable_state(
                         "id": f"call_disclosure_{i}",
                         "name": "request_interpretation_review",
                         "arguments": {
-                            "affected_node_id": f"content_safety_auto_{i}",
+                            "affected_node_id": f"gate_review_{i}",
                             "kind": "pipeline_decision",
-                            "user_term": "required_control_auto_wired",
-                            "llm_draft": f"Auto-wired control disclosure {i}.",
+                            "user_term": "gate_condition_authored",
+                            "llm_draft": f"Review the routing criterion for gate {i}.",
                         },
                     }
                     for i in range(4)

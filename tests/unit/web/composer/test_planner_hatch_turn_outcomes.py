@@ -16,7 +16,6 @@ combinations the per-budget tests leave open:
 from __future__ import annotations
 
 from collections.abc import Mapping
-from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -221,38 +220,6 @@ def test_untyped_failed_attempt_admission_leaves_the_active_attempt_for_exceptio
             ComposerPlannerAttemptOutcome.ARG_ERROR,
             led_to=ComposerPlannerAttemptLedTo.TERMINAL,
         )
-
-
-@pytest.mark.asyncio
-async def test_unchanged_repeat_rejection_goes_to_the_senior_model_once(tmp_path: Path, tool_context: ToolContext) -> None:
-    """A candidate re-sent unchanged after a rejection whose facts were withheld stops the primary; the senior model gets one turn."""
-
-    def finalize(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
-        assert type(candidate) is dict
-        candidate["source"]["options"]["private_flag"] = True
-        return candidate
-
-    candidate = _pipeline(tmp_path)
-    completion = _ScriptedCompletion(
-        _response_with_call_id("blind-first", "emit_pipeline_proposal", {"pipeline": deepcopy(candidate)}),
-        _response_with_call_id("blind-repeat", "emit_pipeline_proposal", {"pipeline": deepcopy(candidate)}),
-        _response_with_call_id("senior-repeat", "emit_pipeline_proposal", {"pipeline": deepcopy(candidate)}),
-    )
-
-    with pytest.raises(PipelinePlannerError) as raised:
-        await _plan(
-            tmp_path=tmp_path,
-            tool_context=tool_context,
-            completion=completion,
-            repair_budget=5,
-            candidate_finalizer=finalize,
-            model_overrides=_SENIOR,
-        )
-
-    assert raised.value.code == "REPAIR_EXHAUSTED"
-    assert "short-circuited" in str(raised.value)
-    # Two primary calls (the repair budget of 5 is not spent), then exactly one senior call.
-    assert [request["model"] == _SENIOR_MODEL for request in completion.requests] == [False, False, True]
 
 
 @pytest.mark.asyncio

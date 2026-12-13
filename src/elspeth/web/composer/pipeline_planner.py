@@ -184,15 +184,16 @@ from elspeth.web.composer.provider_retry import retry_delay_seconds
 from elspeth.web.composer.reasoning import ReasoningEffort, apply_reasoning_kwargs
 from elspeth.web.composer.recovery_controls import parse_recovery_tool_call, recovery_context_message, recovery_tool_definitions
 from elspeth.web.composer.redaction import GetBlobContentArgumentsModel, ReadAttachmentArgumentsModel, SetPipelineArgumentsModel
+from elspeth.web.composer.required_controls import RequiredControlRefusal
 from elspeth.web.composer.response_contracts import AdmittedResponse
 from elspeth.web.composer.state import (
     COMPOSER_NODE_TYPES,
     CoalesceReachabilityFactDict,
     CoalesceUnionTypeDetailDict,
     CompositionState,
+    MissingRequiredControlDict,
     RouteDestinationFactDict,
     RowUnionSchemaDetailDict,
-    SchemaContractDetail,
     SchemaContractDetailDict,
     Severity,
     ValidationEntry,
@@ -217,7 +218,6 @@ from elspeth.web.composer.tools.generation import (
     _CLOSED_VALIDATION_ERROR_CODES,
     EXPLAIN_VALIDATION_ERROR_GUIDANCE,
     explain_validation_code,
-    explain_withheld_validation_code,
 )
 from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema, canonical_set_pipeline_validator
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate, canonicalize_authored_node_review_requirements
@@ -831,9 +831,10 @@ class PlannerHandoff(PipelinePlannerError):
 
 
 class _PipelineCandidateRejected(RuntimeError):
-    def __init__(self, result: ToolResult) -> None:
+    def __init__(self, result: ToolResult, *, required_control_refusal: RequiredControlRefusal | None = None) -> None:
         super().__init__("pipeline candidate was not acceptable")
         self.result = result
+        self.required_control_refusal = required_control_refusal
 
 
 class PlannerContinuationUnavailable(Exception):
@@ -1139,139 +1140,7 @@ class PlannerOriginatingMessage:
             raise ValueError("user_id must be a non-empty exact string or None")
 
 
-# Routing-destination keys a finalizer pass may rewire on an EXISTING
-# component while leaving the component's configuration exactly what the
-# model authored. The auto-wire pass (``wire_required_controls``) splices
-# control nodes by retargeting the neighbour's ``input``/``on_success`` onto
-# the inserted control's streams. The two change kinds feed different
-# projections: validator
-# ``detail`` quotes a component's OPTIONS, ``connectivity`` facts quote its
-# ROUTING values — so ownership is tracked per kind
-# (:class:`_FinalizerOwnedRefs`): collapsing them either re-creates the
-# repair blindness this seam repairs (elspeth-5904b1683a) on any auto-wired
-# candidate, or leaks a finalizer-written routing association through
-# the connectivity facts.
-_FINALIZER_ROUTING_KEYS: Final[frozenset[str]] = frozenset({"input", "on_success", "on_error"})
-
-
-def _component_config_identity(block: Mapping[str, Any]) -> str:
-    """Canonical identity of one component block minus routing destinations."""
-    return canonical_json({key: value for key, value in block.items() if key not in _FINALIZER_ROUTING_KEYS})
-
-
-@dataclass(frozen=True, slots=True)
-class _FinalizerOwnedRefs:
-    """Validation-component refs the candidate finalizer owns, by change kind.
-
-    ``config`` names components whose non-routing content the finalizer wrote
-    (currently inserted deployment-REQUIRED controls): validator messages about
-    them can quote server-owned option values, so their entries are
-    masked to component ``"pipeline"`` and stripped of every candidate fact.
-    ``routing`` names components whose routing destinations alone the
-    finalizer retargeted: their options — and therefore validator ``detail``
-    about their options — remain exactly what the model authored, but their
-    ``connectivity`` facts would quote the finalizer-written routing values,
-    so only those facts are suppressed.
-    """
-
-    config: frozenset[str] = frozenset()
-    routing: frozenset[str] = frozenset()
-
-    def owns_anything(self) -> bool:
-        return bool(self.config) or bool(self.routing)
-
-
-_FINALIZER_OWNS_NOTHING: Final[_FinalizerOwnedRefs] = _FinalizerOwnedRefs()
-
-
-@observation_boundary(
-    tier=3,
-    source="a set_pipeline candidate mapping (LLM tool-call arguments or its finalized projection)",
-    source_param="candidate",
-    suppresses=("R5",),
-    invariant=(
-        "silently skips any block that cannot carry a well-formed component ref (non-Mapping source/"
-        "node/output block, or a missing/empty/non-string id); never raises"
-    ),
-)
-def _candidate_component_blocks(candidate: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
-    """Map validation-component refs to their raw blocks in one candidate.
-
-    The ref vocabulary matches state validation exactly (``source`` /
-    ``source:<name>`` / ``node:<id>`` / ``output:<name>`` — see
-    ``composer.state``'s component naming). Tolerant by design: a block that
-    cannot carry a well-formed ref (non-mapping, missing/empty id) is skipped,
-    because validation can never attribute an error entry to it either — such
-    candidates resolve through the canonical-schema complaint, not through
-    entry-scoped withholding.
-    """
-    blocks: dict[str, Mapping[str, Any]] = {}
-    raw_source = candidate["source"] if "source" in candidate else None
-    if isinstance(raw_source, Mapping):
-        blocks["source"] = raw_source
-    raw_sources = candidate["sources"] if "sources" in candidate else None
-    if isinstance(raw_sources, Mapping):
-        for name, block in raw_sources.items():
-            if type(name) is str and name and isinstance(block, Mapping):
-                blocks["source" if name == "source" else f"source:{name}"] = block
-    raw_nodes = candidate["nodes"] if "nodes" in candidate else None
-    if type(raw_nodes) is list:
-        for node in raw_nodes:
-            if isinstance(node, Mapping):
-                node_id = node["id"] if "id" in node else None
-                if type(node_id) is str and node_id:
-                    blocks[f"node:{node_id}"] = node
-    raw_outputs = candidate["outputs"] if "outputs" in candidate else None
-    if type(raw_outputs) is list:
-        for output in raw_outputs:
-            if isinstance(output, Mapping):
-                sink_name = output["sink_name"] if "sink_name" in output else None
-                if type(sink_name) is str and sink_name:
-                    blocks[f"output:{sink_name}"] = output
-    return blocks
-
-
-def _derive_finalizer_owned_refs(
-    candidate: Mapping[str, Any],
-    finalized: Mapping[str, Any],
-) -> _FinalizerOwnedRefs:
-    """Component refs the candidate finalizer owns, derived by structural diff.
-
-    Derived at the planner call site rather than self-reported through the
-    finalizer protocol (the seam decision for elspeth-5904b1683a): the planner
-    already holds both the authored candidate and the finalized result, and a
-    diff cannot under-report — a finalizer pass that forgets to declare a
-    mutation would keep validator detail for a server-bound component, the
-    custody leak this boundary exists to prevent. A component the finalizer
-    introduced is config-owned (auto-wired REQUIRED controls); one whose
-    non-routing content changed is config-owned; one whose ONLY change is
-    a routing retarget (see ``_FINALIZER_ROUTING_KEYS``) is routing-owned. A
-    byte-identical component is owned in neither sense: everything a
-    projection about it can quote, the model already emitted itself.
-
-    The identity fast path mirrors ``wire_required_controls``'s no-op
-    contract (returns the candidate object ITSELF unchanged).
-    """
-    if finalized is candidate:
-        return _FINALIZER_OWNS_NOTHING
-    authored = _candidate_component_blocks(candidate)
-    config_owned: set[str] = set()
-    routing_owned: set[str] = set()
-    for ref, block in _candidate_component_blocks(finalized).items():
-        if ref not in authored:
-            config_owned.add(ref)
-            continue
-        original = authored[ref]
-        if original is block:
-            continue
-        if _component_config_identity(original) != _component_config_identity(block):
-            config_owned.add(ref)
-        elif canonical_json(original) != canonical_json(block):
-            routing_owned.add(ref)
-    return _FinalizerOwnedRefs(config=frozenset(config_owned), routing=frozenset(routing_owned))
-
-
-type PipelineCandidateFinalizer = Callable[[Mapping[str, Any]], Mapping[str, Any]]
+type PipelineCandidateFinalizer = Callable[[CompositionState, CompositionState], RequiredControlRefusal | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1460,9 +1329,7 @@ class _PlannerAttemptTrail:
       guard_fired | budget_exhausted | declined | accepted
     - ``led_to``: continue | repair | hatch | terminal | done
     - ``planner_code``: the closed loop-control code when a guard or budget
-      resolved the attempt (e.g. DISCOVERY_CYCLE, REPAIR_EXHAUSTED, or
-      REPAIR_BLIND_REPEAT when the repeat-while-blind short-circuit fired —
-      the raised error still carries code REPAIR_EXHAUSTED)
+      resolved the attempt (e.g. DISCOVERY_CYCLE or REPAIR_EXHAUSTED)
     """
 
     def __init__(
@@ -2297,15 +2164,6 @@ _REPEAT_NOTICE = (
     "are unchanged. Repair the current disclosed errors, keep unrelated valid fields unchanged, and re-emit."
 )
 
-# Withheld facts can preclude following disclosed-error repair directions.
-# Describe that limit without claiming repair is impossible. Static text only.
-_REPEAT_NOTICE_WITHHELD = (
-    "This candidate failed with the same rejection set of components and codes as an earlier "
-    "candidate in this request. Some diagnostic facts are withheld to protect server-owned "
-    "configuration. Matching classifiers alone do not prove identical causes or that repair "
-    "is impossible. Use the disclosed contract and guidance to repair within the remaining limits."
-)
-
 # Honest variant for a repeat of a rejection that NO re-emitted candidate can
 # clear: the taught fix for these says "do not re-emit" / "decline", and the
 # ordinary notice's "keep every other part byte-identical, and re-emit" would
@@ -2341,119 +2199,6 @@ def _entry_component_ref(entry: ValidationEntry) -> str | None:
         return component
     ref = entry.rejected_component
     return ref if type(ref) is str and ref else None
-
-
-# Codes whose projection attaches instance ``connectivity`` facts — the only
-# projection that quotes a component's ROUTING values, so it is additionally
-# suppressed for routing-owned components.
-_CONNECTIVITY_FACT_CODES: Final[frozenset[str]] = _ROUTE_DESTINATION_FACT_CODES | {"coalesce_branch_unreachable"}
-
-
-@dataclass(frozen=True, slots=True)
-class _EntryWithholding:
-    """Per-entry withholding decision (elspeth-5904b1683a).
-
-    ``config`` masks the entry to component ``"pipeline"``, swaps in the
-    honest blind-mode guidance, and strips validator ``detail`` and every
-    structured candidate fact — the entry is about a component whose
-    configuration the finalizer wrote, so any of those could quote reviewed
-    private values. ``connectivity`` strips only the connectivity facts — the
-    component's options (and so its ``detail``) are still exactly what the
-    model authored, but its routing destinations were finalizer-written.
-    ``contract`` and ``row_union`` strip their structured facts when the fact
-    PAYLOAD derives from a config-owned component even though the entry
-    itself is attributed to a model-authored consumer — contract
-    ``extra_fields`` are computed from the PRODUCER's live guarantees, and
-    row_union branch declarations are read from upstream connections'
-    schemas, so entry-own attribution alone would leak a bound private
-    source's real field names. ``withheld`` is the honesty signal: True when
-    this entry was actually projected with something suppressed, feeding the
-    withheld repeat notice and the repeat-while-blind short-circuit.
-    """
-
-    config: bool
-    connectivity: bool
-    contract: bool
-    row_union: bool
-    coalesce_union_type: bool
-    withheld: bool
-
-
-_ENTRY_DISCLOSED: Final[_EntryWithholding] = _EntryWithholding(
-    config=False, connectivity=False, contract=False, row_union=False, coalesce_union_type=False, withheld=False
-)
-
-
-def _contract_participant_refs(contract: SchemaContractDetail) -> tuple[str, ...]:
-    """Validation-component refs of a contract fact's producer and consumer.
-
-    ``SchemaContractDetail`` carries producer/consumer in the producer-id
-    vocabulary: ``source`` / ``source:<name>`` for sources, ``output:<name>``
-    for sinks, and BARE node ids for nodes (see ``_producer_owner`` in
-    ``composer.state``) — normalize the bare form so the ownership check
-    compares like with like.
-    """
-    refs: list[str] = []
-    for participant in (contract.producer, contract.consumer):
-        if type(participant) is not str or not participant:
-            continue
-        if participant == "source" or participant.startswith(("source:", "output:", "node:")):
-            refs.append(participant)
-        else:
-            refs.append(f"node:{participant}")
-    return tuple(refs)
-
-
-def _entry_withholding(entry: ValidationEntry, finalizer_owned: _FinalizerOwnedRefs) -> _EntryWithholding:
-    """Withholding decision for one rejection entry.
-
-    Entry-scoped custody (elspeth-5904b1683a): withhold exactly the entries
-    about components the candidate finalizer owns, per change kind (see
-    :class:`_FinalizerOwnedRefs`). Entries whose subject cannot be attributed
-    fail closed while any server ownership exists, as do fact payloads whose
-    content derives from another component that is config-owned (contract
-    producer/consumer cross-refs) or cannot be attributed at all (row_union
-    branch schemas, which are read from upstream connections' declarations
-    the detail does not name — suppressed whenever any config ownership
-    exists). Entries on components the model authored — untouched by the
-    finalizer — disclose nothing the model does not already hold.
-    """
-    if not finalizer_owned.owns_anything():
-        return _ENTRY_DISCLOSED
-    ref = _entry_component_ref(entry)
-    config = ref is None or ref in finalizer_owned.config
-    connectivity = config or ref in finalizer_owned.routing
-    contract = config or (
-        entry.contract is not None
-        and any(participant in finalizer_owned.config for participant in _contract_participant_refs(entry.contract))
-    )
-    row_union = config or (entry.row_union_schema is not None and bool(finalizer_owned.config))
-    # Same payload provenance as ``row_union``: a coalesce's branch types are
-    # read from upstream connections' declarations the detail does not name, so
-    # entry-own attribution cannot prove the types did not come from a bound
-    # private source. Suppress whenever any config ownership exists.
-    coalesce_union_type = config or (entry.coalesce_union_type is not None and bool(finalizer_owned.config))
-    code = entry.error_code or "validation_error"
-    withheld = (
-        config
-        or (connectivity and code in _CONNECTIVITY_FACT_CODES)
-        or (contract and entry.contract is not None)
-        or (row_union and entry.row_union_schema is not None)
-        or (coalesce_union_type and entry.coalesce_union_type is not None)
-    )
-    return _EntryWithholding(
-        config=config,
-        connectivity=connectivity,
-        contract=contract,
-        row_union=row_union,
-        coalesce_union_type=coalesce_union_type,
-        withheld=withheld,
-    )
-
-
-def _rejection_facts_withheld(result: ToolResult, finalizer_owned: _FinalizerOwnedRefs) -> bool:
-    """Whether ANY entry of one rejection was projected in withheld form."""
-    return any(_entry_withholding(entry, finalizer_owned).withheld for entry in _rejection_entries(result))
 
 
 def _withheld_component_count(result: ToolResult) -> int:
@@ -2497,12 +2242,12 @@ def _allowlisted_candidate_feedback(
     result: ToolResult,
     *,
     repeated_fingerprint: bool = False,
-    finalizer_owned: _FinalizerOwnedRefs = _FINALIZER_OWNS_NOTHING,
+    required_control_refusal: RequiredControlRefusal | None = None,
     components_withheld: int = 0,
     plugin_contract_resolver: Callable[[PluginKind, str], Mapping[str, Any] | None] | None = None,
 ) -> _PlannerFeedbackWire:
     return _compile_planner_feedback(
-        _CandidateFeedback(result, repeated_fingerprint, finalizer_owned, components_withheld, plugin_contract_resolver)
+        _CandidateFeedback(result, repeated_fingerprint, required_control_refusal, components_withheld, plugin_contract_resolver)
     )
 
 
@@ -2531,27 +2276,8 @@ def _compile_candidate_feedback(feedback: _CandidateFeedback) -> _PlannerFeedbac
     the static enrichment's profile-alias hypothesis, and declined with a
     confabulated cause — twice, in two sessions.
 
-    ``finalizer_owned`` scopes that custody judgment PER ENTRY and PER
-    CHANGE KIND (elspeth-5904b1683a). Entries about config-owned components
-    (currently auto-wired required controls) are masked to component
-    ``"pipeline"`` and stripped of detail
-    and every instance fact, because their validator messages can quote
-    server-owned values not authored by the provider. Entries
-    about routing-owned components keep their true component id and detail
-    — their options are exactly what the model authored — but lose only
-    their ``connectivity`` facts, the one projection that quotes
-    finalizer-written routing destinations. The predecessor candidate-global
-    predicate (any finalizer mutation withholds every entry) made repair
-    blind whenever required controls were inserted. Cross-component
-    identifiers inside kept
-    facts (``declared_sinks``, contract producer/consumer ids) are
-    structural labels, never option values, and remain the repair
-    vocabulary the model must use.
-
-    ``plugin_contract_resolver`` attaches the projected planner contract for
-    every plugin a ``plugin_options_invalid`` entry names, under the SAME
-    entry-scoped withholding as ``detail`` — a config-owned component's
-    validator message is withheld, and so is the plugin identity inside it.
+    ``plugin_contract_resolver`` attaches the same projected planner contract
+    the policy-visible get_plugin_schema read would return.
     The freeform surface has done this since the option-shape augmentation
     landed (``build_plugin_schemas_for_failure``); the planner surface was
     denied it and had to buy the same bytes with a ``get_plugin_schema`` turn.
@@ -2565,19 +2291,14 @@ def _compile_candidate_feedback(feedback: _CandidateFeedback) -> _PlannerFeedbac
     """
     result = feedback.result
     repeated_fingerprint = feedback.repeated_fingerprint
-    finalizer_owned = feedback.finalizer_owned
     components_withheld = feedback.components_withheld
     plugin_contract_resolver = feedback.plugin_contract_resolver
     validation = result.validation
     errors: list[_PlannerFeedbackError] = []
     reachability_facts: dict[str, CoalesceReachabilityFactDict] | None = None
     destination_facts: dict[str, RouteDestinationFactDict] | None = None
-    any_facts_withheld = False
     for entry in _rejection_entries(result):
         code = _candidate_feedback_finding(entry).error_code
-        withholding = _entry_withholding(entry, finalizer_owned)
-        withhold_candidate_facts = withholding.config
-        any_facts_withheld = any_facts_withheld or withholding.withheld
         # A pre-application rejection entry is filed under the literal
         # component ``rejected_mutation`` and names its subject in the
         # producer-owned rejected_component field. One rejection can
@@ -2587,17 +2308,22 @@ def _compile_candidate_feedback(feedback: _CandidateFeedback) -> _PlannerFeedbac
         # vocabulary state-validation entries already use; the name inside it
         # is one the planner authored in the candidate being answered.
         attributed_component = _entry_component_ref(entry)
-        component = "pipeline" if withhold_candidate_facts else entry.component if attributed_component is None else attributed_component
+        component = entry.component if attributed_component is None else attributed_component
         projected: _PlannerFeedbackError = {
             "component": component,
             "severity": entry.severity,
             "error_code": code,
             "error_class": "ValidationError",
         }
-        guidance = explain_withheld_validation_code(code) if withhold_candidate_facts else explain_validation_code(code)
+        guidance = explain_validation_code(code)
         if guidance is not None:
             projected["explanation"], projected["suggested_fix"] = guidance
-        if code == "review_reconciliation_failed" and not withhold_candidate_facts and entry.review_reference is not None:
+        if feedback.required_control_refusal is not None:
+            projected["detail"] = feedback.required_control_refusal.message
+        if entry.missing_controls:
+            # Producer-stamped typed entries: the controls to add, never parsed from the message.
+            projected["missing_controls"] = [control.to_dict() for control in entry.missing_controls]
+        if code == "review_reconciliation_failed" and entry.review_reference is not None:
             # Candidate-local IDs from the typed rejection producer, never
             # inferred from raw prose or the unchanged saved graph. Options
             # custody applies even when the finalizer owns only routing.
@@ -2605,11 +2331,11 @@ def _compile_candidate_feedback(feedback: _CandidateFeedback) -> _PlannerFeedbac
                 "unknown_requirement_id": entry.review_reference.unknown_requirement_id,
                 "valid_requirement_ids": list(entry.review_reference.valid_requirement_ids),
             }
-        if code == "plugin_options_invalid" and not withhold_candidate_facts:
+        if code == "plugin_options_invalid":
             # The message quotes only options from the candidate the planner
             # itself just authored under the same custody judgment.
             projected["detail"] = entry.message
-        if code == "plugin_options_invalid" and not withhold_candidate_facts and plugin_contract_resolver is not None:
+        if code == "plugin_options_invalid" and plugin_contract_resolver is not None:
             # The detail above names only the VIOLATED keys; the contract names
             # every key the plugin accepts and how. Same custody class as the
             # detail it rides with — a public plugin schema this provider can
@@ -2647,7 +2373,7 @@ def _compile_candidate_feedback(feedback: _CandidateFeedback) -> _PlannerFeedbac
                 # message: every collected entry carries its own subject, and
                 # this key is where a future producer attributing two would go.
                 projected["plugin_contracts"] = [contract]
-        if code in _ROUTE_DESTINATION_FACT_CODES and not withholding.connectivity:
+        if code in _ROUTE_DESTINATION_FACT_CODES:
             # Instance wiring facts derived from the REJECTED candidate state
             # the result carries — the dangling value and the exact valid
             # destinations (sink names / consumable connections) the planner
@@ -2663,7 +2389,7 @@ def _compile_candidate_feedback(feedback: _CandidateFeedback) -> _PlannerFeedbac
             # this entry is about ONE field, so ship only that field's keys.
             allowed_keys = route_destination_fact_keys(code)
             projected["connectivity"] = _route_feedback_facts(destination_facts[entry.component], allowed_keys)
-        if code == "coalesce_branch_unreachable" and not withholding.connectivity:
+        if code == "coalesce_branch_unreachable":
             # Instance wiring facts derived from the REJECTED state the result
             # carries — same redaction class as the contract facts below (node
             # ids + connection names the planner itself authored). Without
@@ -2673,42 +2399,11 @@ def _compile_candidate_feedback(feedback: _CandidateFeedback) -> _PlannerFeedbac
             if reachability_facts is None:
                 reachability_facts = coalesce_reachability_facts(result.updated_state)
             projected["connectivity"] = reachability_facts[entry.component.removeprefix("node:")]
-        if entry.contract is not None and not withholding.contract:
-            # Structured contract facts: producer/consumer component ids and
-            # schema FIELD NAMES from validated contract config — pipeline
-            # metadata the session owner authored, never user row content
-            # (see SchemaContractDetail in composer.state). Without them a
-            # schema-contract rejection is a bare code the planner cannot
-            # repair within budget: it must know WHICH edge failed and WHICH
-            # fields are missing. This stays inside the message-redaction
-            # boundary this allowlist protects — but ONLY when neither
-            # participant is finalizer-config-owned: ``extra_fields`` are
-            # computed from the PRODUCER's live guarantees, so a contract
-            # entry attributed to a model-authored consumer can still carry a
-            # bound private source's real field names
-            # (``withholding.contract``, elspeth-5904b1683a review finding).
+        if entry.contract is not None:
             projected["contract"] = entry.contract.to_dict()
-        if entry.row_union_schema is not None and not withholding.row_union:
-            # Structured row-union branch declarations: branch aliases,
-            # schema modes, field names, and declared field properties from
-            # the REJECTED candidate the planner authored. These are the
-            # row-union equivalent of the safe contract facts above, never
-            # runtime row content, and make the incompatibility repairable
-            # without exposing the free-form validation message. Branch
-            # schemas are read from upstream connections' declarations the
-            # detail does NOT name, so they cannot be attributed per
-            # participant — suppressed whenever any config ownership exists
-            # (``withholding.row_union``, elspeth-5904b1683a; precise branch
-            # attribution is tracked as follow-up work).
+        if entry.row_union_schema is not None:
             projected["row_union_schema"] = entry.row_union_schema.to_dict()
-        if entry.coalesce_union_type is not None and not withholding.coalesce_union_type:
-            # The conflicting field, the two branch names, and their declared
-            # types — the coalesce equivalent of the row_union facts above.
-            # Without them the closed code names the failing NODE but never the
-            # FIELD, and the static guidance ("declare the same type on every
-            # branch that declares it") is unsatisfiable in the case where a
-            # branch conflicts on a field it never declared, because a plugin
-            # contributed the field as a computed output (elspeth-85f3cc3022).
+        if entry.coalesce_union_type is not None:
             projected["coalesce_union_type"] = entry.coalesce_union_type.to_dict()
         errors.append(projected)
     wire: _PlannerFeedbackWire = {
@@ -2730,11 +2425,7 @@ def _compile_candidate_feedback(feedback: _CandidateFeedback) -> _PlannerFeedbac
             "on the next turn."
         )
     if repeated_fingerprint:
-        # Static text, never per-request data: names the repetition the model
-        # cannot see on its own (it has no attempt counter). Matching visible
-        # classifiers do not establish unchanged causes; the withheld variant
-        # must also avoid instructing a repair using facts it did not disclose.
-        wire["repeat_notice"] = _REPEAT_NOTICE_WITHHELD if any_facts_withheld else _REPEAT_NOTICE
+        wire["repeat_notice"] = _REPEAT_NOTICE
     return wire
 
 
@@ -2770,6 +2461,7 @@ class _PlannerFeedbackError(TypedDict):
     explanation: NotRequired[str]
     suggested_fix: NotRequired[str]
     detail: NotRequired[str]
+    missing_controls: NotRequired[list[MissingRequiredControlDict]]
     review_reference: NotRequired[_ReviewReferenceFeedback]
     plugin_contracts: NotRequired[list[Mapping[str, Any]]]
     connectivity: NotRequired[RouteDestinationFactDict | CoalesceReachabilityFactDict]
@@ -2810,7 +2502,7 @@ class _ArgumentFeedback:
 class _CandidateFeedback:
     result: ToolResult
     repeated_fingerprint: bool
-    finalizer_owned: _FinalizerOwnedRefs
+    required_control_refusal: RequiredControlRefusal | None
     components_withheld: int
     plugin_contract_resolver: Callable[[PluginKind, str], Mapping[str, Any] | None] | None
 
@@ -2870,26 +2562,6 @@ def _compile_planner_feedback(feedback: _SchemaFeedback | _ArgumentFeedback | _C
 def _schema_violation_path(parts: Sequence[Any]) -> str:
     """Name a violation's location inside the candidate the planner authored."""
     return "/".join(str(part) for part in parts) if parts else "pipeline"
-
-
-def _schema_violation_component_ref(parts: Sequence[Any]) -> str | None:
-    """Canonical component ref a violation path names, or ``None``.
-
-    Only the two source shapes carry a component's NAME in the path itself
-    (``source/…`` and ``sources/<name>/…``, the same vocabulary
-    ``_candidate_component_blocks`` produces). ``nodes`` / ``outputs`` locate
-    by list INDEX and the remaining top-level members name no component at
-    all, so those paths are unattributable by construction — which the custody
-    rule reads as fail-closed, exactly as ``_entry_withholding`` does for an
-    unattributable rejection entry.
-    """
-    if not parts:
-        return None
-    if parts[0] == "source":
-        return "source"
-    if parts[0] == "sources" and len(parts) > 1 and type(parts[1]) is str and parts[1]:
-        return "source" if parts[1] == "source" else f"source:{parts[1]}"
-    return None
 
 
 def _exclusive_required_detail(alternatives: object) -> str | None:
@@ -2968,31 +2640,8 @@ def _structural_schema_violations(errors: Iterable[Any]) -> tuple[list[_SchemaVi
     return violations, withheld
 
 
-def _pydantic_schema_violations(
-    exc: PydanticValidationError,
-    *,
-    finalizer_owned: _FinalizerOwnedRefs,
-) -> tuple[list[_SchemaViolation], int]:
-    """Project argument-model errors into located repair facts, under custody.
-
-    Runs on the finalized candidate, so a location can name a
-    deployment-required component the server inserted rather than one the
-    planner wrote.
-    Entry-scoped custody therefore applies here
-    exactly as it does to a rejection entry (elspeth-5904b1683a) — a
-    violation about a config-owned component, or one whose path attributes to
-    no component at all, is reported as an unlocated rule. The mask also
-    drops ``detail``: pydantic's length family renders a count derived from
-    the rejected input ("…not 5"), and a derived measure of private
-    configuration is disclosure.
-
-    Where custody permits the location, pydantic's closed error ``type`` and
-    the human ``msg`` ride with it — for pydantic's own built-in types the
-    text is a value-free template. ``value_error`` / ``assertion_error``
-    messages are written by a validator and can quote whatever it was handed,
-    so those two arms keep the location and drop the text.
-    """
-    server_owns_something = finalizer_owned.owns_anything()
+def _pydantic_schema_violations(exc: PydanticValidationError) -> tuple[list[_SchemaViolation], int]:
+    """Keep locations, but do not quote arbitrary validator messages."""
     violations: list[_SchemaViolation] = []
     withheld = 0
     for error in exc.errors():
@@ -3001,10 +2650,6 @@ def _pydantic_schema_violations(
             continue
         rule = str(error["type"])
         parts = list(error["loc"])
-        ref = _schema_violation_component_ref(parts)
-        if server_owns_something and (ref is None or ref in finalizer_owned.config):
-            violations.append({"path": "pipeline", "rule": rule})
-            continue
         violation: _SchemaViolation = {
             "path": _schema_violation_path(parts),
             "rule": rule,
@@ -3063,7 +2708,7 @@ def _validate_terminal_payload(payload: dict[str, Any]) -> _PlannerFeedbackWire 
         # The argument model can reject structure the JSON schema admitted.
         # Locate its defects so the provider can repair its own document;
         # no finalizer has run or acquired custody of any path yet.
-        violations, violations_withheld = _pydantic_schema_violations(exc, finalizer_owned=_FINALIZER_OWNS_NOTHING)
+        violations, violations_withheld = _pydantic_schema_violations(exc)
         return _canonical_schema_feedback(violations, violations_withheld=violations_withheld)
     return None
 
@@ -3245,6 +2890,7 @@ def _attach_planner_evidence(
 async def _build_valid_pipeline_plan(
     *,
     pipeline: Mapping[str, Any],
+    candidate_finalizer: PipelineCandidateFinalizer,
     current_state: CompositionState,
     base: ProposalBase,
     repair_count: int,
@@ -3286,6 +2932,11 @@ async def _build_valid_pipeline_plan(
         ) from exc
     if not candidate.acceptable:
         raise _PipelineCandidateRejected(candidate.result)
+    refusal = await run_sync(candidate_finalizer, current_state, candidate.result.updated_state)
+    if refusal is not None:
+        if type(refusal) is not RequiredControlRefusal:
+            raise AuditIntegrityError("Pipeline candidate finalizer must return a required-control refusal or None")
+        raise _PipelineCandidateRejected(refusal.tool_result(current_state), required_control_refusal=refusal)
 
     # Seal and hash the canonical server-owned representation only after the
     # raw authoring boundary accepted the compact review shells.
@@ -4056,7 +3707,6 @@ async def _plan_pipeline_inner(
     seen_rejection_fingerprints: set[tuple[tuple[str, str], ...]] = set()
     # Internal only: bind the actual authored values and order semantics, not
     # the value-free diagnostic shape hash or any finalizer/private values.
-    seen_rejected_candidates: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
 
     def _violated_plugin_contract(kind: PluginKind, plugin_name: str) -> Mapping[str, Any] | None:
         """Rehydrate and charge one violated plugin's planner contract.
@@ -5200,9 +4850,6 @@ async def _plan_pipeline_inner(
                         terminal_feedback = _validate_terminal_payload(payload.pipeline)
                         if terminal_feedback is None:
                             pipeline = payload.pipeline
-            finalized_pipeline: Mapping[str, Any] | None = None
-            authored_candidate_identity: str | None = None
-            finalizer_owned_refs: _FinalizerOwnedRefs = _FINALIZER_OWNS_NOTHING
             if terminal_feedback is None:
                 assert pipeline is not None
                 authored_source = pipeline["source"] if "source" in pipeline else None
@@ -5216,35 +4863,6 @@ async def _plan_pipeline_inner(
                     repeated_terminal_fingerprint = missing_source_fingerprint in seen_rejection_fingerprints
                     seen_rejection_fingerprints.add(missing_source_fingerprint)
                     terminal_feedback = _allowlisted_candidate_feedback(missing_source, repeated_fingerprint=repeated_terminal_fingerprint)
-                else:
-                    authored_candidate_identity = stable_hash(project_composer_authority_payload(pipeline))
-                    # An owned finalizer may mutate its input. Keep the authored
-                    # mapping intact for both attribution and repeat identity.
-                    finalizer_input = deep_thaw(pipeline)
-                    assert type(finalizer_input) is dict
-                    try:
-                        finalizer_result = candidate_finalizer(finalizer_input)
-                    except Exception as exc:
-                        if is_hatch_turn:
-                            trail.finalize_active_exception(exc)
-                            assert hatch_error is not None
-                            raise hatch_error from None
-                        raise
-                    else:
-                        if type(finalizer_result) is not dict:
-                            finalizer_error = AuditIntegrityError("pipeline candidate finalizer must return an exact dict")
-                            if is_hatch_turn:
-                                trail.finalize_active_exception(finalizer_error)
-                                assert hatch_error is not None
-                                raise hatch_error from None
-                            raise finalizer_error
-                        finalized_pipeline = finalizer_result
-                        # Entry-scoped custody attribution (elspeth-5904b1683a):
-                        # derived by diff HERE, not self-reported by the
-                        # finalizer, so a pass that mutates without declaring
-                        # can never leak server-bound validator detail.
-                        finalizer_refs = _derive_finalizer_owned_refs(pipeline, finalizer_result)
-                        finalizer_owned_refs = finalizer_refs
             if terminal_feedback is not None:
                 recorder.settle_private_candidate(
                     candidate_evidence_id,
@@ -5307,7 +4925,7 @@ async def _plan_pipeline_inner(
                     }
                 )
                 continue
-            assert finalized_pipeline is not None
+            assert pipeline is not None
             effective_provider = model_config.provider
             if is_hatch_turn:
                 assert model_config.escape_hatch_provider is not None
@@ -5320,7 +4938,8 @@ async def _plan_pipeline_inner(
             )
             try:
                 accepted_plan = await _build_valid_pipeline_plan(
-                    pipeline=finalized_pipeline,
+                    pipeline=pipeline,
+                    candidate_finalizer=candidate_finalizer,
                     current_state=current_state,
                     base=base,
                     repair_count=repair_count,
@@ -5404,22 +5023,14 @@ async def _plan_pipeline_inner(
                 )
                 continue
             except _PipelineCandidateRejected as exc:
-                assert finalized_pipeline is not None
-                assert pipeline is not None
-                assert authored_candidate_identity is not None
                 last_rejection_codes = _candidate_rejection_codes(exc.result)
                 rejection_fingerprint = _rejection_fingerprint(exc.result)
                 repeated_fingerprint = rejection_fingerprint in seen_rejection_fingerprints
                 seen_rejection_fingerprints.add(rejection_fingerprint)
-                candidate_rejection = (authored_candidate_identity, rejection_fingerprint)
-                repeated_candidate_rejection = candidate_rejection in seen_rejected_candidates
-                seen_rejected_candidates.add(candidate_rejection)
-                candidate_facts_withheld = _rejection_facts_withheld(exc.result, finalizer_owned_refs)
-
                 candidate_feedback = _allowlisted_candidate_feedback(
                     exc.result,
                     repeated_fingerprint=repeated_fingerprint,
-                    finalizer_owned=finalizer_owned_refs,
+                    required_control_refusal=exc.required_control_refusal,
                     components_withheld=_withheld_component_count(exc.result),
                     plugin_contract_resolver=_violated_plugin_contract,
                 )
@@ -5460,47 +5071,6 @@ async def _plan_pipeline_inner(
                     )
                     assert hatch_error is not None
                     raise hatch_error from None
-                if repeated_candidate_rejection and candidate_facts_withheld:
-                    # Stop another blind retry only for an unchanged authored
-                    # candidate with the same rejection classifiers. A changed
-                    # field can expose a new conflict under the same pair, so
-                    # pair recurrence alone still gets the bounded repair path.
-                    # Withholding, hatch and total/repair budgets stay intact.
-                    if _hatch_available():
-                        trail.finish_attempt(
-                            attempt_phase,
-                            ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
-                            codes=last_rejection_codes,
-                            planner_code=ComposerPlannerCode.REPAIR_BLIND_REPEAT,
-                            led_to=ComposerPlannerAttemptLedTo.HATCH,
-                            repeated_fingerprint=True,
-                        )
-                        _retain_terminal_rejection(
-                            provider_message=message,
-                            parsed_calls=calls,
-                            thinking_blocks=audited_call.thinking_blocks,
-                            terminal_call=call,
-                            feedback=candidate_feedback,
-                        )
-                        _engage_escape_hatch(
-                            _rejection_exhausted(
-                                "planner repair short-circuited: unchanged authored candidate repeated the same rejection classifiers "
-                                "with withheld facts"
-                            )
-                        )
-                        continue
-                    trail.finish_attempt(
-                        attempt_phase,
-                        ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
-                        codes=last_rejection_codes,
-                        planner_code=ComposerPlannerCode.REPAIR_BLIND_REPEAT,
-                        led_to=ComposerPlannerAttemptLedTo.TERMINAL,
-                        repeated_fingerprint=True,
-                    )
-                    raise _rejection_exhausted(
-                        "planner repair short-circuited: unchanged authored candidate repeated the same rejection classifiers "
-                        "with withheld facts"
-                    ) from None
                 repair_count += 1
                 if repair_count > repair_budget:
                     if _hatch_available():
