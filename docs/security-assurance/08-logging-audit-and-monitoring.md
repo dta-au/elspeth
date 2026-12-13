@@ -671,7 +671,7 @@ Record deployment-specific residual-risk acceptance in
 
 Payload purge is not available in this release. `elspeth purge`
 (`src/elspeth/cli.py`) prints an error, exits non-zero and changes nothing on
-disk or in any database, whatever options are given, including `--dry-run`.
+disk or in any database, whatever options are given.
 Payload-store blobs are therefore retained, and the configured retention
 period has no effect. Landscape audit data is unaffected [EV-326].
 

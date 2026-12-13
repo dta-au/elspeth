@@ -82,7 +82,9 @@ rule is wrong rather than working around it.
 
 - `scripts/worktree-cleanup.sh` removes only clean worktrees whose HEAD has
   landed (plus verified SUPERSEDED ones) and never forces a present tree.
-  `--link-venv` only repairs a missing `.venv` symlink and removes nothing.
+  `--link-venv` only repairs a missing `.venv` symlink and removes nothing;
+  `--link-node-modules` links the frontend's `node_modules` from the main
+  checkout and refuses when the `package-lock.json` files differ.
 - `scripts/branch-safety-check.sh` is the read-only pre-flight before a commit,
   rebase, merge or push; ahead/behind uses a **named two-dot** base range.
   Exit 1 on any FAIL.

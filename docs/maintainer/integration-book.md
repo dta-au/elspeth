@@ -1426,8 +1426,12 @@ and there are no tutorial-special paths. Read them there.
 - [ ] If the lane runs browser or frontend tests, link
       `src/elspeth/web/frontend/node_modules` from the main checkout, only
       when `package-lock.json` is byte-identical to the main checkout's.
-      `--link-venv` does not do this, and a missing module shows up as
-      failing tests, not as a setup error.
+      This is a practice learned from a measured failure: a gate tree with no
+      `node_modules` produced ten browser-test reds that were environmental,
+      because a missing module shows up as failing tests, not as a setup
+      error. `scripts/worktree-cleanup.sh --execute --link-node-modules
+      --branch <branch>` does the linking and, as a safeguard, refuses on a
+      lock mismatch.
 - [ ] Set `TMPDIR` and basetemp under `~/.pt/<session>/<lane>` (temp only;
       project work stays in the worktree).
 - [ ] The custody holder adds the lane's worktree to the runner's config;
