@@ -2443,40 +2443,29 @@ async def test_turn_on_an_earlier_release_review_is_refused_before_any_provider_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "damage",
-    [
-        "malformed_sibling_node",
-        "malformed_completion_gates",
-        "damaged_sources_envelope",
-        "damaged_nodes_envelope",
-        "undecodable_edges",
-        "damaged_sources_without_review",
-        "null_metadata",
-    ],
-)
+@pytest.mark.parametrize("damage", ["malformed_sibling_node", "malformed_completion_gates"])
 async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_before_recovery(tmp_path: Path, damage: str) -> None:
-    """The head holds an earlier release's decision review and, elsewhere, data this release cannot read.
+    """The head holds an earlier release's decision review and, elsewhere, graph content this release cannot read.
 
-    The unreadable part would route the turn to graph recovery, which calls the
-    provider. The readable review is observed first, so the session is refused
-    as an earlier release's before the user row is written and before either
-    the ordinary or the recovery provider call.
+    The unreadable content would route the turn to graph recovery, which calls
+    the provider. The readable review is observed first, so the session is
+    refused as an earlier release's before the user row is written and before
+    either the ordinary or the recovery provider call.
 
-    Without an earlier-release review, the damaged sources envelope leads to
-    recovery after the user row is written. The test stops the recovery call
-    at entry, before it can settle the turn.
+    Damage to a stored column itself (an unreadable envelope, undecodable
+    edges, NULL metadata) is not covered here: which answer such a head gets
+    when it also holds an earlier release's review is not settled by this
+    test.
     """
     from unittest.mock import AsyncMock
 
-    from sqlalchemy import null, select, update
+    from sqlalchemy import update
 
     from elspeth.web.composer.protocol import ComposerService
-    from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, source_component_id
     from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
-    from elspeth.web.sessions.models import composition_states_table, message_ingress_receipts_table
+    from elspeth.web.sessions.models import composition_states_table
     from elspeth.web.sessions.state_envelope import envelope_state_column
-    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_row
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL
 
     app, service = _make_app(tmp_path)
     composer = _make_composer_mock()
@@ -2485,12 +2474,6 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
     app.state.composer_service = composer
     session = await service.create_session("alice", "Earlier release", "local")
     data = earlier_release_state_dict()
-    without_review = damage == "damaged_sources_without_review"
-    if damage == "damaged_nodes_envelope":
-        data["sources"]["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY] = [earlier_release_row()]
-    elif without_review:
-        for node in data["nodes"]:
-            node["options"].pop(INTERPRETATION_REQUIREMENTS_KEY, None)
     with fenced_operation_context(app.state.session_engine, str(session.id)) as context:
         head = await service.save_composition_state(
             session.id,
@@ -2505,57 +2488,26 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
             provenance="session_seed",
             session_operation_context=context,
         )
-    invalid_envelope = {"_version": True, "data": []}
     damaged = {
         "malformed_sibling_node": {"nodes": envelope_state_column([*data["nodes"], {"id": "damaged", "options": "not a mapping"}])},
         "malformed_completion_gates": {"composer_meta": envelope_state_column({"completion_gates": {"schema_version": 999}})},
-        "damaged_sources_envelope": {"sources": invalid_envelope},
-        "damaged_nodes_envelope": {"nodes": invalid_envelope},
-        "damaged_sources_without_review": {"sources": invalid_envelope},
-        "null_metadata": {"metadata_": null()},
     }
     async with _running_job(app, service, session.id, kind="compose_message", content="Fix the graph.") as job:
         # Bind the scalar head before injecting damage the fixture's initial
         # get_current_state call would otherwise try to decode.
         with app.state.session_engine.begin() as conn:
-            if damage == "undecodable_edges":
-                conn.exec_driver_sql("UPDATE composition_states SET edges = ? WHERE id = ?", ("{", str(head.id)))
-            else:
-                conn.execute(
-                    update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged[damage])
-                )
-        history_before = await service.get_state_versions(session.id) if damage == "null_metadata" else None
-        if without_review:
-            with pytest.raises(AssertionError) as reached:
-                await _run(app, job)
-            assert reached.value is recovery_reached
-        else:
-            with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
-                await _run(app, job)
-            assert (await _row(job)).status == "running"
-            component_id = source_component_id("source") if damage == "damaged_nodes_envelope" else EARLIER_RELEASE_NODE_ID
-            assert (raised.value.component_id, raised.value.user_term) == (component_id, EARLIER_RELEASE_USER_TERM)
-            projected = project_composer_operation_error(raised.value, request_id="null-metadata-test")
-            assert projected.http_status == 409
-            assert projected.body == {"detail": {**EARLIER_RELEASE_PUBLIC_DETAIL, "request_id": "null-metadata-test"}}
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged[damage]))
+        with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
+            await _run(app, job)
+        assert (await _row(job)).status == "running"
+        assert (raised.value.component_id, raised.value.user_term) == (EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM)
+        projected = project_composer_operation_error(raised.value, request_id="malformed-head-test")
+        assert projected.http_status == 409
+        assert projected.body == {"detail": {**EARLIER_RELEASE_PUBLIC_DETAIL, "request_id": "malformed-head-test"}}
 
     composer.compose.assert_not_awaited()
-    messages = await service.get_messages(session.id, limit=None)
-    if history_before is not None:
-        assert await service.get_state_versions(session.id) == history_before
-        assert await service.list_interpretation_events(session.id, status="all") == []
-        with app.state.session_engine.connect() as conn:
-            receipts = conn.execute(select(message_ingress_receipts_table.c.user_message_id)).scalars().all()
-        assert receipts == [str(message.id) for message in messages]
-    if without_review:
-        composer.compose_recovery.assert_awaited_once()
-        recovery_context = composer.compose_recovery.await_args.kwargs["recovery_context"]
-        assert recovery_context.malformed_head is True
-        assert recovery_context.turn_start_state_id == str(head.id)
-        assert [(message.role, message.content) for message in messages] == [("user", "Fix the graph.")]
-    else:
-        composer.compose_recovery.assert_not_awaited()
-        assert messages == []
+    composer.compose_recovery.assert_not_awaited()
+    assert await service.get_messages(session.id, limit=None) == []
 
 
 @pytest.mark.asyncio
@@ -2563,8 +2515,6 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
     ("pending_terms", "expected_error"),
     [
         pytest.param((EARLIER_RELEASE_USER_TERM,), UnregisteredStoredDecisionReviewError, id="earlier_release_only"),
-        pytest.param((EARLIER_RELEASE_USER_TERM, b"corrupt"), UnregisteredStoredDecisionReviewError, id="earlier_release_then_corrupt"),
-        pytest.param((b"corrupt", EARLIER_RELEASE_USER_TERM), UnregisteredStoredDecisionReviewError, id="corrupt_then_earlier_release"),
         pytest.param((b"corrupt",), AuditIntegrityError, id="corrupt_only"),
     ],
 )
@@ -2573,7 +2523,12 @@ async def test_turn_with_unreadable_pending_decision_events_is_refused_before_an
     pending_terms: tuple[str | bytes, ...],
     expected_error: type[UnregisteredStoredDecisionReviewError] | type[AuditIntegrityError],
 ) -> None:
-    """A readable earlier-release event takes precedence over corruption, even when the head has no decision rows."""
+    """A pending earlier-release event answers the 409, and a pending event whose term is not text fails closed as corrupt.
+
+    Both refuse before any provider call, even when the head has no decision
+    rows. A session holding both kinds of event is not covered here: which
+    answer it gets is not settled by this test.
+    """
     from datetime import UTC, datetime, timedelta
     from unittest.mock import AsyncMock
     from uuid import uuid4

@@ -3644,9 +3644,9 @@ async def test_planner_repairs_new_required_control_gaps_without_rewriting_candi
     from tests.unit.web.composer.test_required_control_autowire import (
         CONTENT_SAFETY_ENTRY,
         PROMPT_SHIELD_ENTRY,
-        REFUSAL_BYTES_BOTH_CONTROLS,
         _bare_llm_candidate,
         _with_authored_controls,
+        assert_bounded_refusal_naming,
         authoring_aids_sent,
     )
 
@@ -3688,7 +3688,7 @@ async def test_planner_repairs_new_required_control_gaps_without_rewriting_candi
         (error,) = feedback["validation"]["errors"]
         assert error["error_code"] == "required_control_coverage"
         assert error["missing_controls"] == [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY]
-        assert len(error["detail"].encode("utf-8")) == REFUSAL_BYTES_BOTH_CONTROLS
+        assert_bounded_refusal_naming(error["detail"], ["content_safety", "prompt_shield"])
         # The planner request that carried the refusal also carried every aid it names.
         aids = authoring_aids_sent(completion.requests[1]["messages"])
         assert {entry["control_capability"] for entry in error["missing_controls"]} <= set(aids)

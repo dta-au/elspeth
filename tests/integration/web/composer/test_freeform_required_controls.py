@@ -513,8 +513,7 @@ async def test_refusal_names_each_missing_control_to_the_model_and_the_record(
     from tests.unit.web.composer.test_required_control_autowire import (
         CONTENT_SAFETY_ENTRY,
         PROMPT_SHIELD_ENTRY,
-        REFUSAL_BYTES_BOTH_CONTROLS,
-        REFUSAL_BYTES_ONE_CONTROL,
+        assert_bounded_refusal_naming,
         authoring_aids_sent,
     )
 
@@ -551,9 +550,7 @@ async def test_refusal_names_each_missing_control_to_the_model_and_the_record(
     (received,) = json.loads(tool_message["content"])["validation"]["errors"]
     assert received["error_code"] == "required_control_coverage"
     assert received["missing_controls"] == expected
-    assert len(received["message"].encode("utf-8")) == (
-        REFUSAL_BYTES_BOTH_CONTROLS if len(named) == 2 else REFUSAL_BYTES_ONE_CONTROL[named[0]]
-    )
+    assert_bounded_refusal_naming(received["message"], named)
     aids = authoring_aids_sent(llm.message_snapshots[1])
     assert set(named) <= set(aids)
     assert "no_such_aid" not in aids

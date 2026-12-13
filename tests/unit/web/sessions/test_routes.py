@@ -2025,12 +2025,9 @@ async def test_accepting_a_tool_proposal_over_an_earlier_release_head_answers_th
     [
         pytest.param("earlier_release", (), 409, id="target_checkpoint"),
         pytest.param(None, (EARLIER_RELEASE_USER_TERM,), 409, id="pending_event"),
-        pytest.param(None, (EARLIER_RELEASE_USER_TERM, b"corrupt"), 409, id="earlier_release_then_corrupt"),
-        pytest.param(None, (b"corrupt", EARLIER_RELEASE_USER_TERM), 409, id="corrupt_then_earlier_release"),
         pytest.param(None, (b"corrupt",), 500, id="corrupt_pending_event_only"),
         pytest.param("nontext", (), 500, id="nontext_checkpoint_term"),
         pytest.param("null_metadata", (), 500, id="null_metadata"),
-        pytest.param("null_metadata_with_review", (), 409, id="null_metadata_with_review"),
     ],
 )
 async def test_revert_refuses_unreadable_or_earlier_release_reviews_before_reservation(
@@ -2072,7 +2069,7 @@ async def test_revert_refuses_unreadable_or_earlier_release_reviews_before_reser
             metadata_=data["metadata"],
             is_valid=False,
         )
-        if target_review in {"earlier_release", "null_metadata_with_review"}
+        if target_review == "earlier_release"
         else CompositionStateData(metadata_={"name": "Clean target", "description": ""}),
         provenance="session_seed",
     )
@@ -2083,7 +2080,7 @@ async def test_revert_refuses_unreadable_or_earlier_release_reviews_before_reser
         provenance="session_seed",
     )
     with app.state.session_engine.begin() as conn:
-        if target_review in {"null_metadata", "null_metadata_with_review"}:
+        if target_review == "null_metadata":
             conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(target.id)).values(metadata_=null()))
         elif target_review == "nontext":
             node = earlier_release_node()

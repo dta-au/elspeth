@@ -16,8 +16,8 @@ moved and a retry may succeed; here the blob is already gone with no record
 tying its deletion to the proposal, so the server must not present it as an
 ordinary conflict.
 
-This file imports only names that exist at L-2's base, so it can be run
-against an export of that base.
+This file imports only names that exist before the change it covers, so it
+can be run against the code without that change.
 """
 
 from __future__ import annotations

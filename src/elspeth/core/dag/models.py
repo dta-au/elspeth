@@ -270,8 +270,8 @@ class NodeInfo:
     #
     # Type-side sibling of declared_input_fields above, and NOT derivable from
     # input_schema/input_schema_config for the same reason: the scan-field
-    # options never fold into the `schema:` block, which the auto-wire
-    # hard-codes to observed-mode anyway. Unlike declared_input_fields this
+    # options never fold into the `schema:` block, which may be observed-mode
+    # anyway. Unlike declared_input_fields this
     # surface has NO runtime consumer — the plugins enforce the contract in
     # their own process paths — so it is not scoped by ADR-013's batch
     # exclusion and batch-aware family members (the Azure pair) declare too.

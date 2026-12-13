@@ -71,7 +71,7 @@ and add an LLM to it (Segment 5); the trainer demonstrates the advanced shapes
 | 5–11 | 2 | The shell: what is on the screen | Trainer demo | 5–8 |
 | 11–24 | 3 | Your first pipeline: threshold gate, from a sentence | **Hands-on** | 9–14 |
 | 24–28 | 4 | What just happened: committed changes, validation, the run | Talk over their screens | 15–17 |
-| 28–38 | 5 | Adding an LLM: the decisions the LLM made, and the controls you did not ask for | **Hands-on** | 18–22 |
+| 28–38 | 5 | Adding an LLM: the decisions the LLM made, and the controls the deployment requires | **Hands-on** | 18–22 |
 | 38–47 | 6 | Advanced shapes: fork/coalesce, row union, scope/collector, aggregation | Trainer demo (pre-built) | 23–27 |
 | 47–53 | 7 | Trust and evidence: readiness rows, failures explained, what the run recorded | Trainer demo | 28–31 |
 | 53–58 | 8 | Getting work out: YAML, review links, versions, forks, detail level | Trainer demo + quick try | 32–35 |

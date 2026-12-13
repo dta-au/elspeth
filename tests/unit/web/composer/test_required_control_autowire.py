@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -36,13 +37,16 @@ CONTENT_SAFETY_ENTRY = {
 }
 
 
-# Refusal message sizes measured on the real refusal (cap 500 unchanged). One control's
-# message differs only by the length of the aid key it names. Moved +44 bytes when the
-# count sentence came to say the steps are those where the edit opens or widens a gap.
-REFUSAL_BYTES_ONE_CONTROL = {"prompt_shield": 332, "content_safety": 333}
-REFUSAL_BYTES_BOTH_CONTROLS = 363
-# The rule the pins measure against: the model-facing refusal stays within 500 bytes.
+# The model-facing refusal stays within 500 bytes. It is bounded by the number of controls,
+# never by the number of steps: the per-step count rides in the typed missing_controls entry.
 REFUSAL_MESSAGE_CAP_BYTES = 500
+
+
+def assert_bounded_refusal_naming(message: str, capabilities: Iterable[str]) -> None:
+    """The refusal fits the cap and sends the planner to the aid for every control it names."""
+    assert len(message.encode("utf-8")) <= REFUSAL_MESSAGE_CAP_BYTES
+    for capability in capabilities:
+        assert f"authoring_aids.{capability}" in message
 
 
 # The planner sends its aids as one reference message holding exactly these keys.
@@ -206,7 +210,7 @@ def test_required_control_refusal_is_flat_and_does_not_publish_nodes(tmp_path: P
         MissingRequiredControl(PluginCapability.PROMPT_SHIELD, ControlRole.INPUT, "aws_bedrock_prompt_shield", count),
     )
     # Bounded by the number of controls, never by the steps: the count rides in the typed entry.
-    assert len(refusal.message.encode("utf-8")) == REFUSAL_BYTES_ONE_CONTROL["prompt_shield"]
+    assert_bounded_refusal_naming(refusal.message, ["prompt_shield"])
     result = refusal.tool_result(before)
     (entry,) = result.validation.errors
     assert entry.missing_controls == refusal.missing_controls
@@ -410,9 +414,8 @@ def test_a_refusal_naming_both_controls_names_aids_the_planner_receives(tmp_path
     refusal = required_control_refusal(before, after, snapshot, view)
     assert refusal is not None
     assert [control.to_dict() for control in refusal.missing_controls] == [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY]
-    assert len(refusal.message.encode("utf-8")) == REFUSAL_BYTES_BOTH_CONTROLS
     # Naming every capability is the worst case: the message interpolates only capability values.
-    assert len(refusal.message.encode("utf-8")) <= REFUSAL_MESSAGE_CAP_BYTES
+    assert_bounded_refusal_naming(refusal.message, ["content_safety", "prompt_shield"])
     # The message sends the planner to authoring_aids.<capability>: every one it names is built for this policy.
     aids = build_planner_authoring_aids(view)
     assert {control.capability.value for control in refusal.missing_controls} <= set(aids)
