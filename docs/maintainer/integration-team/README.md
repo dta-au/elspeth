@@ -50,3 +50,25 @@ claude -n "Lane B"           --remote-control "Lane B"           --append-system
 
 - Give each session a distinct name: sessions address each other by listed name, so two sessions with one name are ambiguous.
 - To give a role an updated file and keep its history, resume it with the flag (`claude --resume <id> --append-system-prompt-file …`) and then run `/compact` in it. Resume alone keeps the role text the session was first launched with; the new file takes effect at the next compaction (both measured). To check which text a session carries, ask it to quote a line from the file without using a tool, and trust the answer only if it has not read the file in that conversation. Use `--append-system-prompt-file`: `--append-system-prompt` takes text, so given a path it appends the path itself and none of the role (measured).
+
+### Hot or warm start
+
+On a warm or hot start the state of the tooling is unknown too, so each lane is unpacked before it resumes. There is no script for this. The operator restarts the lead integrator and the ATC first, by hand, with the launch lines above. Then lanes come back **one at a time**. The lead and the ATC unpack each one before it does anything: its RESUME note, worktree state, uncommitted work, any still-running or orphaned jobs, register rows, and the state of the tooling.
+
+The most frequent case is expected to be about half the team lost to the kernel's out-of-memory killer during a test run. Recovering from it is forensic. Work through this checklist **read-only**. Anything that deletes, kills or resets goes through justify-and-concur (integration book, section 8).
+
+**Forensic checklist (after an out-of-memory loss)**
+
+- [ ] **The kernel's record:** `journalctl -k --since "<time>"` (or `dmesg -T`), searched for "Out of memory" and "Killed process". Note which processes died, their pids and when.
+- [ ] **Which sessions are still listed:** `claude agents --json`. A role missing from it is gone. A listed one may still be mid-turn.
+- [ ] **Runners and test workers left behind:** `ps -eo pid,ppid,etimes,stat,args` for the runner and for pytest and its workers.
+  - Parent pid 1 means detached or orphaned: the owning lane's RESUME note lists its detached jobs; one not listed is an orphan. State `D` or `Z` means half-dead.
+  - Do not kill them on sight.
+- [ ] **Runner slots and locks:** which slot locks are held, and by which pid. A lock held by a dead pid is stale but is still evidence.
+- [ ] **Missing `.exit` files:** a run log with no `.exit` file was killed mid-run. It is **not a result**: never cite it as red or green.
+- [ ] **Temp and disk:** half-written basetemps under `~/.pt/<session>/<lane>`, and `df -h` on the home and temp filesystems. A red caused by a full disk is not a result either.
+- [ ] **Each worktree:** `git -C <worktree> status --short`, HEAD against the register's tip, and uncommitted work. Keep uncommitted work until its owner or the lead decides.
+- [ ] **Registers against git:** the scheduler's `--check`, then a normal run, reading STALE-TIP, ABSENT and DRIFT.
+- [ ] **What each lane was doing:** its last RESUME note against its last ledger and intake lines. The gap between the two is the work in flight.
+
+Bring a lane back only when its unpacking is written down, and brief it from that record.
