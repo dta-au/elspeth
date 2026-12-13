@@ -79,7 +79,10 @@ worktree that is still present makes the report incomplete (exit 3).
 Known limits: a locked detached worktree is not yet distinguished. Git never
 marks a locked worktree prunable, so one whose directory is removed makes the
 report incomplete (exit 3), and a prunable worktree whose directory still
-exists is reported as gone. Neither case existed as of 2026-12-14.
+exists is reported as gone. A locked detached worktree inside the main
+checkout whose `.git` file is deleted is read as CLEAN even with uncommitted
+work: git status climbs to the main checkout. None of these cases existed as of
+2026-12-14 (no locked worktrees).
 
 ## The lane folder
 
