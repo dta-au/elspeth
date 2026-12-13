@@ -84,7 +84,7 @@ def main():
     SEP = re.compile(r"^\|[\s:|-]*$")
     def named(n):
         # A name ends at a non-name character, or at "." / "," not followed by a name character: prose punctuation
-        # ends it, but "rel/0.8" is not satisfied by "rel/0.8.21" nor "fix/a" by "fix/a-2".
+        # ends it, but "rel/9.9" is not satisfied by "rel/9.9.1" nor "fix/a" by "fix/a-2".
         return re.search(r"(?<![A-Za-z0-9._/-])" + re.escape(n) + r"(?![A-Za-z0-9_/-])(?![.,][A-Za-z0-9_/-])", text) is not None
     def is_anc(sha):
         return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, tip]).returncode == 0

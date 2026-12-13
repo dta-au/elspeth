@@ -46,7 +46,7 @@ def read(path):
 
 class Fx:
     """A fixture repo: main holds `base` then `line`; integration/x (the line) and release/1.0 sit at `line`;
-    landed1, landed2, sup, rel/0.8 and orphanland at `base`; fly, appr, hold and fix/a-2 each one commit past the line."""
+    landed1, landed2, sup, rel/9.9 and orphanland at `base`; fly, appr, hold and fix/a-2 each one commit past the line."""
 
     def __init__(self, work, name, tool):
         self.dir = os.path.join(work, name)
@@ -56,7 +56,7 @@ class Fx:
         os.makedirs(self.dir)
         subprocess.run(["git", "init", "-q", "-b", "main", self.repo], check=True, env=ENV)
         self.c("base")
-        for b in ("landed1", "landed2", "sup", "rel/0.8", "orphanland"):
+        for b in ("landed1", "landed2", "sup", "rel/9.9", "orphanland"):
             self.g("branch", b)
         self.c("line")
         self.g("branch", LINE)
@@ -98,7 +98,7 @@ class Fx:
 | gone | 1234567890 | DELETED earlier | WP-TWO | — | — | — |
 | {LINE} | {s(LINE)} | PROTECTED (the line) | — | lead-x | — | — |
 | release/1.0, main | {s("release/1.0")}, {s("main")} | PROTECTED | — | lead-x | — | — |
-| rel/0.8.21 | 1234567890 | DELETED | — | — | — | — |
+| rel/9.9.1 | 1234567890 | DELETED | — | — | — | — |
 
 ## 3. Orphans
 
@@ -108,7 +108,7 @@ class Fx:
 
 ## 4. Landed: cleanup only
 
-By name: landed1, landed2, and the last one is rel/0.8.
+By name: landed1, landed2, and the last one is rel/9.9.
 """
 
     def mkreg(self, edit=None):
@@ -198,7 +198,7 @@ def _(fx):
     write(old, s.replace(new_m, old_m))
     fx.mkreg()
     rc = fx.run(tool=old)
-    return rc == 1 and fx.has("A", "rel/0.8"), f"rc={rc} A={fx.sec('A')}"
+    return rc == 1 and fx.has("A", "rel/9.9"), f"rc={rc} A={fx.sec('A')}"
 
 
 @case("D02-unnamed-branch-and-near-miss-in-A")
