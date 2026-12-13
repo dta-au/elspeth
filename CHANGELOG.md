@@ -48,6 +48,7 @@ The full history is in the repository's releases and commit history.
 
 ### Fixed
 
+- Inline file custody now confirms, after it re-reads a settled file, that the composer still holds the session. When another server instance took the session over during that check, custody could report a file the new owner had legitimately changed or removed as an audit integrity failure, or report a file as settled for a request that no longer held the session. It now reports that the session was lost, and the request ends with the ordinary "reload and resubmit" message.
 - A quarantined source row holding a value the audit trail cannot store (invalid UTF-8 text, sets, non-text keys, unsupported objects, out-of-range numbers) no longer ends the run. The stored and sink copy holds null in place of that value, and the source quarantine record lists each replaced value's location, type and a bounded description.
 - Composer tool calls that complete with a refusal are recorded as failed operations, with their result kept and no revision change; MCP returns them with `isError`. Conversation history shows them as rejected, with guidance.
 - Accepting a proposal whose final pipeline write is refused rejects it as `validation_failed` (HTTP 422) instead of failing with a server error.
