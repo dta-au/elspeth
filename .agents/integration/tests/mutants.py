@@ -47,8 +47,8 @@ MUT = [
     (
         "M09 transitions on every run",
         "K31-transitions-only-on-change-and-cleared",
-        'elif (p["sig"], p["state"], p["severity"]) != (c["sig"], c["state"], c["severity"]) and p["state"] != "unknown":',
-        'elif p["state"] != "unknown":',
+        'elif ((p["sig"], p["state"], p["severity"]) != (c["sig"], c["state"], c["severity"]) and p["state"] != "unknown") or (',
+        'elif (p["state"] != "unknown") or (',
     ),
     ("M10 shared object store written", "K35-shared-object-store-untouched-and-check-writes-nothing", "GIT_OBJECT_DIRECTORY=odb,", ""),
     (
@@ -94,7 +94,7 @@ MUT = [
         "M20 running judged by the wall clock",
         "K48-windows-statistics-labels-and-running-by-now",
         "now.timestamp() - os.path.getmtime(f)",
-        "time.time() - os.path.getmtime(f)",
+        "dt.datetime.now().timestamp() - os.path.getmtime(f)",
     ),
     ("M21 hold signature carries the hours", "K37-no-churn-on-the-clock", 'sig=f"band {band}",', "sig=None,"),
     ("M22 holding-row line conflict alerts", "K42-holding-row-line-conflict-is-info", 'holding = r["sub"] == "1c"', "holding = False"),
@@ -167,8 +167,8 @@ MUT = [
     (
         "M27 an unnumbered heading does not end the section",
         "K53-table-under-other-heading-not-read-as-register",
-        'sect = m.group(1) if m else ("Register" if re.match(r"^## Register\\b", l) else "other:" + l[3:].strip())',
-        'sect = m.group(1) if m else ("Register" if re.match(r"^## Register\\b", l) else sect)',
+        'sect = m.group(1) if m else ("Register" if re.match(r"^## Register\\b", ln) else "other:" + ln[3:].strip())',
+        'sect = m.group(1) if m else ("Register" if re.match(r"^## Register\\b", ln) else sect)',
     ),
     (
         "M23 status scope back to every active branch: missing row not raised",
@@ -227,8 +227,8 @@ MUT = [
     (
         "M44 the per-branch measure ignores the record",
         "K70-fast-forward-landing-counts-only-when-recorded",
-        'landed=landed_on(g, tip, line, line_fp, s2by.get(b, {}).get("word")),',
-        "landed=landed_on(g, tip, line, line_fp),",
+        '"landed": landed_on(g, tip, line, line_fp, s2by.get(b, {}).get("word")),',
+        '"landed": landed_on(g, tip, line, line_fp),',
     ),
     (
         "M45 the landing-in-flight measure uses bare ancestry",
@@ -318,8 +318,6 @@ def main():
     plan += [(m, drift_src, ".sh", "drift_controls.py", "--drift", []) for m in DRIFT_MUT]
     red = total = 0
     for (name, case, anchor, repl), src, suffix, harness, flag, other in plan:
-        if anchor is None:
-            continue
         if a.only and a.only != name.split()[0]:
             continue
         total += 1
