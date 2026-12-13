@@ -4671,6 +4671,9 @@ async def _plan_pipeline_inner(
             # A dedicated-service refusal terminates this physical invocation;
             # it is not the hatch's ordinary failure-to-propose fallback.
             raise
+        except AuditIntegrityError:
+            # Integrity errors are turn-fatal and take precedence over the hatch refusal.
+            raise
         except Exception as exc:
             if is_hatch_turn:
                 trail.finalize_active_exception(exc)
@@ -5139,6 +5142,9 @@ async def _plan_pipeline_inner(
                     )
                 )
                 continue
+            except AuditIntegrityError:
+                # Integrity errors are turn-fatal and take precedence over the hatch refusal.
+                raise
             except Exception as exc:
                 if is_hatch_turn:
                     trail.finalize_active_exception(exc)

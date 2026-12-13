@@ -35,6 +35,8 @@ The full history is in the repository's releases and commit history.
 - A Dataverse write already recorded as UNKNOWN before upgrading stays UNKNOWN when its run is resumed. Start a new run of the affected pipeline to perform the write.
 - A sink that declares `FreshMemberReconcileCapability` must implement `reconcile_fresh_member_effect`. Preflight refuses a sink that does not, before the run starts.
 - CI no longer runs on pushes to `release/**`. A release pull request into main runs CI when it is marked ready for review or labelled `ci:run-release`. The required `CI Success` check fails unless every gating job succeeded, and required checks test the exact head commit they report on. Runtime behaviour does not change.
+- Plugin `composer_hints` are objects with `text` and `requires_tools` (the Composer tools the hint asks the planner to use) instead of strings. This affects `GET /api/catalog/sources`, `/api/catalog/transforms`, `/api/catalog/sinks` and `/api/catalog/{plugin_type}/{name}/schema`, and the output of `elspeth plugins list --format json` and `elspeth plugins inspect --format json`. Update clients that read a hint as a string.
+- When the Composer retries a request after repeated refused plans, a discovery result stored by an earlier turn that fails its recorded tool's result contract now stops the request with an integrity error before it can be sent. Ordinary conversation history carries no tool results and is unaffected.
 
 ### Changed
 
@@ -65,6 +67,8 @@ The full history is in the repository's releases and commit history.
 - Accepting a proposal reports a broken internal invariant or unreadable stored data as a server error instead of a conflict. A proposal refused because the session moved on, because a review card or its prompt file no longer matches, or because the session was recorded by an earlier release, still returns HTTP 409.
 - A session's run list no longer fails when one of its saved pipeline versions can no longer be opened; the list reads only each run's version number.
 - Forking from, reverting to or attesting a saved pipeline version that cannot be read is refused as an integrity error before anything is recorded, and a repeat of the same request gets the same answer, instead of recording a failed operation.
+- The Composer sends the planner only the plugin hints whose tools that request offers. A hint that asks for a tool the planner cannot call in that request is left out.
+- Corrupt stored Composer data encountered while retrying a refused plan now fails the request as an integrity error, instead of being reported as the earlier refusal.
 
 ### Dependencies
 

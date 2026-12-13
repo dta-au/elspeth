@@ -432,6 +432,11 @@ export interface ComposerProgressSnapshot {
 
 // ── Plugin Catalog ──────────────────────────────────────────────────────────
 
+export interface ComposerHint {
+  text: string;
+  requires_tools: string[];
+}
+
 /** Plugin summary from the catalog listing endpoints.
  *
  * Phase 7A added reference-content fields populated by plugin authors.
@@ -449,11 +454,6 @@ export interface ComposerProgressSnapshot {
  * ``string`` and returns ``null`` (rendering nothing — PluginCard
  * filters the flag out before render) for a flag outside the union.
  */
-export interface ComposerHint {
-  text: string;
-  requires_tools: string[];
-}
-
 export interface PluginSummary {
   name: string;
   plugin_type: "source" | "transform" | "sink";

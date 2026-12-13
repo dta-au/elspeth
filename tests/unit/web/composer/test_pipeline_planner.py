@@ -52,6 +52,7 @@ from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_MAX_TEXT_CHARACTERS,
     PromptGuardCall,
     PromptGuardCallResult,
+    PromptGuardContentPart,
     PromptGuardDecision,
     PromptGuardMode,
     PromptGuardRequest,
@@ -8191,24 +8192,162 @@ async def test_invalid_escape_hatch_candidate_preserves_original_exhaustion(
 
 
 @pytest.mark.asyncio
-async def test_escape_hatch_finalizer_integrity_error_preserves_original_exhaustion(
+async def test_escape_hatch_model_call_propagates_integrity_error(
     tmp_path: Path,
     tool_context: ToolContext,
 ) -> None:
-    finalizer_attempts = 0
+    failure = AuditIntegrityError("advisor model call integrity failure")
+    completion = _ScriptedCompletion(
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+        failure,
+    )
 
-    def finalizer(_before: CompositionState, candidate: CompositionState) -> None:
-        nonlocal finalizer_attempts
-        finalizer_attempts += 1
-        if finalizer_attempts == 1:
-            raise AuditIntegrityError("PRIVATE-HATCH-FINALIZER-CANARY")
+    with pytest.raises(AuditIntegrityError) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides={
+                "escape_hatch_model": "openrouter/advisor-under-test",
+                "escape_hatch_provider": "openrouter",
+            },
+        )
+
+    assert caught.value is failure
+    assert not isinstance(caught.value, PipelinePlannerError)
+    assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
+
+
+@pytest.mark.asyncio
+async def test_escape_hatch_request_rejects_corrupt_discovery_result(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from elspeth.web.composer.hint_projection import CorruptDiscoveryResultError
+
+    build_result = pipeline_planner.build_tool_result_message
+    stored_content = '{"_redaction_status": ["sample stored result"]}'
+
+    def corrupt_advisor_result(
+        tool_call_id: str, content: str, content_parts: tuple[PromptGuardContentPart, ...], origin: ToolResultOrigin
+    ) -> dict[str, Any]:
+        if tool_call_id == "advisor-discovery":
+            content = stored_content
+        return build_result(tool_call_id, content, content_parts, origin)
+
+    monkeypatch.setattr(pipeline_planner, "build_tool_result_message", corrupt_advisor_result)
+    completion = _ScriptedCompletion(
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+        _response_with_call_id("advisor-discovery", "list_sources", {}),
+    )
+
+    with pytest.raises(CorruptDiscoveryResultError, match=r"list_sources.*advisor-discovery.*outcome") as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides={
+                "escape_hatch_model": "openrouter/advisor-under-test",
+                "escape_hatch_provider": "openrouter",
+            },
+        )
+
+    assert isinstance(caught.value, AuditIntegrityError)
+    assert "sample stored result" not in str(caught.value)
+    assert len(completion.requests) == 2
+    assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
+
+
+@pytest.mark.asyncio
+async def test_escape_hatch_transcript_rejects_corrupt_discovery_event(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from elspeth.web.composer.hint_projection import CorruptDiscoveryResultError
+
+    snapshot = advisor_transcript.AdvisorTranscriptOwner.snapshot
+    event_index: int | None = None
+
+    def corrupt_transcript(owner: advisor_transcript.AdvisorTranscriptOwner) -> advisor_transcript.AdvisorVisibleTranscript:
+        nonlocal event_index
+        transcript = snapshot(owner)
+        payload = json.loads(transcript.provider_json)
+        (event_index,) = [index for index, event in enumerate(payload["events"]) if event.get("tool_call_id") == "primary-discovery"]
+        payload["events"][event_index]["content"] = '{"unexpected": "sample stored event"}'
+        return replace(transcript, provider_json=json.dumps(payload))
+
+    monkeypatch.setattr(advisor_transcript.AdvisorTranscriptOwner, "snapshot", corrupt_transcript)
+    completion = _ScriptedCompletion(
+        _response_with_call_id("primary-discovery", "list_sources", {}),
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+    )
+
+    with pytest.raises(CorruptDiscoveryResultError, match=r"list_sources.*outcome") as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides={
+                "escape_hatch_model": "openrouter/advisor-under-test",
+                "escape_hatch_provider": "openrouter",
+            },
+        )
+
+    assert isinstance(caught.value, AuditIntegrityError)
+    assert event_index is not None
+    assert f"events[{event_index}]" in str(caught.value)
+    assert "sample stored event" not in str(caught.value)
+    assert len(completion.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_escape_hatch_provider_failure_preserves_original_exhaustion(
+    tmp_path: Path,
+    tool_context: ToolContext,
+) -> None:
+    completion = _ScriptedCompletion(
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+        ServiceUnavailableError(message="controlled outage", llm_provider="test-provider", model="openrouter/advisor-under-test"),
+    )
+
+    with pytest.raises(PipelinePlannerError, match="planner repair budget exhausted") as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides={
+                "escape_hatch_model": "openrouter/advisor-under-test",
+                "escape_hatch_provider": "openrouter",
+            },
+        )
+
+    assert caught.value.code == "REPAIR_EXHAUSTED"
+    assert caught.value.detail_codes == ("source_on_success_dangling",)
+    assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
+
+
+@pytest.mark.asyncio
+async def test_escape_hatch_finalizer_propagates_integrity_error(
+    tmp_path: Path,
+    tool_context: ToolContext,
+) -> None:
+    failure = AuditIntegrityError("advisor finalizer integrity failure")
+
+    def finalizer(_before: CompositionState, _candidate: CompositionState) -> None:
+        raise failure
 
     completion = _ScriptedCompletion(
         _response_with_call_id("rejected-proposal", "emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)}),
         _response_with_call_id("hatch-proposal", "emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}),
     )
 
-    with pytest.raises(PipelinePlannerError) as excinfo:
+    with pytest.raises(AuditIntegrityError) as caught:
         await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,
@@ -8221,9 +8360,8 @@ async def test_escape_hatch_finalizer_integrity_error_preserves_original_exhaust
             },
         )
 
-    assert excinfo.value.code == "REPAIR_EXHAUSTED"
-    assert excinfo.value.detail_codes == ("source_on_success_dangling",)
-    assert "PRIVATE-HATCH-FINALIZER-CANARY" not in str(excinfo.value)
+    assert caught.value is failure
+    assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
 
 
 @pytest.mark.asyncio
