@@ -57,8 +57,9 @@ OUTPUTS (<lane>/scheduler/): REPORT.md, ALERTS.tsv (current), TRANSITIONS.txt (a
   last-run.json "exit": null), as soon as --lane is read; its normal end overwrites both. A run that stops early (a
   crash, or a usage refusal after --lane) leaves the stub, never the previous run's result. ALERTS.tsv is not touched
   at the start: the next run reads it as the transition baseline.
-EXIT: 0 no open alert. 1 at least one open (unacked, severity "alert") alert. 3 incomplete: any input unreadable, a
-  git or tool failure, a failed runtime control, or inputs that moved during the run (after one retry). 2 usage.
+EXIT: 0 no open alert. 1 at least one open (unacked, severity "alert") alert. 3 incomplete: any input unreadable
+  (including an invalid sha cell), a git or tool failure, a failed runtime control, or inputs that moved during the
+  run (after one retry). 2 usage.
   On an incomplete measurement (exit 3 with a full report) every alert whose input could not be read carries over as
   "unknown" and never transitions to cleared. After a tool crash (exit 3 from the crash handler) ALERTS.tsv is left
   as it was and REPORT.md is the stub.
@@ -340,6 +341,9 @@ def parse_branch_register(path, P):
                 P.append(("register", f"{where}: not a branch name: {bad}"))
                 continue
             shas = re.findall(r"\b[0-9a-f]{7,40}\b", sh)
+            if not shas and sh not in ("—", "-", ""):
+                P.append(("register", f"{where}: invalid sha cell {sh[:40]!r}"))
+                continue
             if shas and len(shas) != len(names):
                 P.append(("register", f"{where}: {len(names)} branches but {len(shas)} shas"))
                 continue
@@ -356,6 +360,9 @@ def parse_branch_register(path, P):
                 P.append(("register", f"{where}: not a branch name: {names}"))
                 continue
             shas = re.findall(r"\b[0-9a-f]{7,40}\b", sh)
+            if not shas and sh not in ("—", "-", ""):
+                P.append(("register", f"{where}: invalid sha cell {sh[:40]!r}"))
+                continue
             if shas and len(shas) != len(names):
                 P.append(("register", f"{where}: {len(names)} branches but {len(shas)} shas"))
                 continue

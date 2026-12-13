@@ -297,6 +297,17 @@ def _(fx):
     return _incomplete(fx, fx.run())
 
 
+@case("invalid-sha-cell-exit3-names-line")
+def _(fx):
+    row = "| fly |"
+    tip = fx.sha("fly")
+    fx.mkreg(lambda t: t.replace(f"{row} {tip} |", f"{row} not-a-sha |", 1))
+    line = next(i for i, text in enumerate(read(fx.reg).splitlines(), 1) if text.startswith(row))
+    rc = fx.run()
+    expected = f"- line {line} (§2): invalid sha cell 'not-a-sha'"
+    return rc == 3 and expected in fx.sec("P"), f"rc={rc} P={fx.sec('P')}"
+
+
 @case("D08-register-missing-exit3")
 def _(fx):
     os.makedirs(os.path.dirname(fx.reg))

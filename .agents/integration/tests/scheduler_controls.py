@@ -282,6 +282,17 @@ def _(c):
     )
 
 
+@case("invalid-sha-cell-exit3-names-line")
+def _(c):
+    row = "| fix/alpha |"
+    tip = short(c.tips["fix/alpha"])
+    c.reg_text = branch_register(c.tips).replace(f"{row} {tip} |", f"{row} not-a-sha |", 1)
+    line = next(i for i, text in enumerate(c.reg_text.splitlines(), 1) if text.startswith(row))
+    rc = c.run(check=True)
+    expected = f"BRANCH-REGISTER.md:{line} (§2): invalid sha cell 'not-a-sha'"
+    return rc == 3 and expected in c.out, f"rc={rc} {c.out.strip()[:200]}"
+
+
 @case("K05-damaged-s1-branch-cell-exit3")
 def _(c):
     c.reg_kw = {"s1_override": f"| 1 | WP-ALPHA | fix/alpha at {short(c.tips['fix/alpha'])} | A | 0 | e | r | x |\n"}

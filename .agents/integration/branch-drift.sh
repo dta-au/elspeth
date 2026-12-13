@@ -124,7 +124,11 @@ def main():
         names = [n.strip() for n in cells[bi].split(",")]
         bad = [n for n in names if not NAME.match(n)]
         if bad: P.append(f"line {i} (§{sect}): not a branch name: {', '.join(repr(b) for b in bad)}"); continue
-        shas = HEX.findall(cells[si])
+        sh = cells[si]
+        shas = HEX.findall(sh)
+        if not shas and sh not in ("—", "-", ""):
+            P.append(f"line {i} (§{sect}): invalid sha cell {sh[:40]!r}")
+            continue
         if shas and len(shas) != len(names):
             P.append(f"line {i} (§{sect}): {len(names)} branches but {len(shas)} shas: {cells[bi][:60]}"); continue
         state = cells[ti]; word = (state.split() or [""])[0].strip("*:(").upper()
