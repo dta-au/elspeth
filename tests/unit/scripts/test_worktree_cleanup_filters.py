@@ -45,9 +45,12 @@ def repo(tmp_path: Path) -> Path:
     for branch in ("one", "two", "reimpl"):
         _git(main, "worktree", "add", "--quiet", "-b", branch, str(wts / branch))
         _commit(wts / branch, f"{branch}.txt")
-    _git(main, "merge", "--quiet", "--no-edit", "one")
-    _git(main, "merge", "--quiet", "--no-edit", "two")
-    _git(main, "branch", "lonely")
+    _git(main, "merge", "--quiet", "--no-ff", "--no-edit", "one")
+    _git(main, "merge", "--quiet", "--no-ff", "--no-edit", "two")
+    _git(main, "checkout", "--quiet", "-b", "lonely")
+    _commit(main, "lonely.txt")
+    _git(main, "checkout", "--quiet", "dev")
+    _git(main, "merge", "--quiet", "--no-ff", "--no-edit", "lonely")
     _git(main, "checkout", "--quiet", "-b", "bare")
     _commit(main, "bare.txt")
     _git(main, "checkout", "--quiet", "dev")
@@ -197,7 +200,7 @@ def test_branch_filter_skips_unnamed_superseded_branches(repo: Path, tmp_path: P
     ("args", "message"),
     [
         (("--branch", "nosuch"), "no local branch nosuch"),
-        (("--branch", "lonely"), "no worktree has it checked out and it is not a --superseded branch"),
+        (("--branch", "bare"), "no worktree has it checked out and it is neither a LANDED-REF nor a --superseded branch"),
         (("--branch", "one", "--path", "*/two"), "its worktree is outside --path"),
     ],
 )
@@ -290,9 +293,11 @@ def test_chosen_base_is_not_warned_about(repo: Path, how: str) -> None:
 @pytest.mark.parametrize("branch", ["integration/line", "release/1.0", "main"])
 @pytest.mark.parametrize("flags", [("--path", "{tree}"), ("--path", "{tree}", "--discard-ignored"), ("--branch", "{branch}")])
 def test_worktree_on_a_protected_branch_is_never_removed(repo: Path, tmp_path: Path, branch: str, flags: tuple[str, ...]) -> None:
-    # a line's fast-forward worktree sits at the base tip: landed in itself, clean, and still never removable
+    # The branch has a merge landing, so only its protection and ignored content can hold it.
     tree = tmp_path / "wt" / branch.replace("/", "-")
     _git(repo, "worktree", "add", "--quiet", "-b", branch, str(tree), "dev")
+    _commit(tree, "protected.txt")
+    _git(repo, "merge", "--quiet", "--no-ff", "--no-edit", branch)
     (tree / ".env").write_text("SOME_SETTING=1\n", encoding="utf-8")  # ignored content, for --discard-ignored
     args = [flag.format(branch=branch, tree=tree) for flag in flags]
     done = _run(repo, *args, "--delete-branches", "--execute")
@@ -332,7 +337,7 @@ def test_empty_env_beside_other_ignored_content_still_holds(repo: Path, tmp_path
     one = tmp_path / "wt" / "one"
     (one / ".gitignore").write_text(".env\nnode_modules/\n", encoding="utf-8")
     _git(one, "commit", "--quiet", "-am", "ignore node_modules")
-    _git(repo, "merge", "--quiet", "--no-edit", "one")
+    _git(repo, "merge", "--quiet", "--no-ff", "--no-edit", "one")
     (one / ".env").write_text("", encoding="utf-8")
     (one / "node_modules").mkdir()
     (one / "node_modules" / "pkg.js").write_text("x", encoding="utf-8")

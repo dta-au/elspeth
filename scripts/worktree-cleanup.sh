@@ -20,14 +20,16 @@
 #                   integration/* (a line's worktree)          (--discard-ignored,
 #                                                              --branch) removes it
 #        UNMERGED   commits not reachable from --base          keep (work not landed)
-#        SUPERSEDED UNMERGED, but its branch is listed in the     -> remove
+#        FRESH      unlisted branch on the first-parent chain   keep (0 ahead)
+#        SUPERSEDED branch lacks a merge landing and is listed   -> remove
 #                   --superseded file: a recorded human verdict
 #                   that integration does the same or better
 #        IGNORED    clean and landed, but holds gitignored     keep unless
 #                   content beyond caches (.claude/lanes/,     --discard-ignored
 #                   .elspeth/, data/, a non-empty .env ...)
 #        REMOVABLE  clean, landed, no such content             -> remove
-#   3. Flags NO-VENV on present worktrees that lack the `.venv` symlink back to
+#   3. Reports LANDED-REF for unprotected, unlisted merged branches with no worktree.
+#   4. Flags NO-VENV on present worktrees that lack the `.venv` symlink back to
 #      the main checkout (AGENTS.md "Worktrees live under .claude/worktrees").
 #      A missing link makes subprocess tests fail as ordinary assertion errors;
 #      --link-venv repairs it. --link-node-modules links the frontend's
@@ -53,8 +55,8 @@
 #   - a filter never matches nothing silently: a relative --path is refused (the
 #     glob is matched against absolute paths, so it could match nothing), a
 #     --path that matches no registered worktree refuses, and a --branch that
-#     names neither a worktree's branch nor a --superseded branch without a
-#     worktree refuses, all before any action runs.
+#     names neither a worktree's branch nor a LANDED-REF or --superseded branch
+#     without a worktree refuses, all before any action runs.
 #   - a base that was not chosen (no --base, no elspeth.integrationBranch) is the
 #     main checkout's branch; the report says so in a WARNING line, because
 #     "landed" then means landed there, not on the integration line.
@@ -65,32 +67,35 @@
 #     be destroyed; without --path, `git worktree prune` handles them. A
 #     repo-wide prune is never run under --path (it would drop other lanes'
 #     registrations outside the filter).
-#   - "landed" means `git merge-base --is-ancestor <head> <base>`, not a branch
-#     name match. A squash-merged or reimplemented branch therefore shows
-#     UNMERGED — correct, because its commits are not in the base. Patch
-#     equivalence cannot prove such a branch superseded; only a recorded verdict
-#     can. Write it into a --superseded file (one line per branch:
-#     `branch<TAB>verified-by<TAB>evidence`), and the tool removes the clean
-#     worktree and, with --delete-branches, deletes the branch, echoing the
-#     evidence line. Every other protection still applies first: a listed branch
-#     whose tree is DIRTY, IN-USE, LOCKED, UNKNOWN or IGNORED is kept.
+#   - A branch is "landed" when its tip is reachable from --base and off the
+#     base's first-parent chain. For an alternate --base (e.g. origin/main),
+#     the first-parent test assumes landings are merges, as on this repo's
+#     integration lines and main. A fast-forward landing shares the FRESH shape
+#     with a branch cut from the base. Fast-forward, squash-merged or reimplemented
+#     branches need a recorded --superseded verdict to be eligible for cleanup
+#     (one `branch<TAB>verified-by<TAB>evidence` line per branch). The tool echoes
+#     the verdict when removing a clean worktree or deleting its branch. Every
+#     other protection still applies first, including ignored content.
+#     A detached worktree is eligible when its HEAD is an ancestor of --base.
+#     A landed branch with no worktree appears as LANDED-REF unless it is
+#     protected or listed in --superseded. Delete it only by naming it with
+#     --branch and passing --delete-branches and --execute.
 #   - protected branches (main, master, release/*, integration/*) are never
 #     deleted, landed, listed or not, and a worktree that has one checked out is
 #     never removed: it classifies PROTECTED ahead of the landed and ignored
 #     tests, so neither --discard-ignored nor --branch can make it REMOVABLE.
 #   - IN-USE is decided from /proc/<pid>/cwd, never from a pgrep pattern:
 #     every session invokes the same .venv python, so a pattern matches siblings.
-#   - --delete-branches only acts on the branch of a worktree that was
-#     REMOVABLE (landed) or SUPERSEDED (listed), and on listed branches that have
-#     no worktree; it never deletes an unlanded branch nobody recorded a verdict for.
+#   - --delete-branches acts on the branch of a selected REMOVABLE or SUPERSEDED
+#     worktree, and on branch-only LANDED-REF and --superseded entries named by
+#     --branch.
 #   - executing with --delete-branches requires --branch or --path. An unfiltered
 #     dry run previews worktree actions and reports that branch deletion needs a filter.
 #   - --branch NAME (repeatable) limits EVERY action, worktree and branch alike,
 #     to the named branches: an unnamed REMOVABLE worktree, an unnamed MISSING
-#     registration and an unnamed listed branch are all left alone. It is the
-#     way to delete one branch-only SUPERSEDED entry without the run removing
-#     every other REMOVABLE worktree. Under --path a listed branch with no
-#     worktree is skipped (the path filter cannot name it); use --branch.
+#     registration and an unnamed branch-only ref are all left alone. Under
+#     --path a branch with no worktree is skipped (the path filter cannot name
+#     it); use --branch without --path.
 #   - IN-USE is re-checked immediately before each removal, not only at
 #     classification time.
 #   - Removing a worktree unlinks its .venv symlink; the main checkout's .venv is
@@ -106,6 +111,8 @@
 #   scripts/worktree-cleanup.sh --execute --link-node-modules --branch fix/x   # ONLY link frontend deps
 #   scripts/worktree-cleanup.sh --path '*/p4-*'     # restrict to matching paths
 #   scripts/worktree-cleanup.sh --branch fix/x --branch fix/y   # restrict to these branches
+#   scripts/worktree-cleanup.sh --branch fix/fresh  # a FRESH worktree stays in place
+#   scripts/worktree-cleanup.sh --branch fix/merged --delete-branches --execute   # delete a named LANDED-REF
 #   scripts/worktree-cleanup.sh --base origin/main  # "landed" relative to another ref
 #   scripts/worktree-cleanup.sh --superseded verdicts.tsv --delete-branches --branch fix/x --execute
 #
@@ -120,12 +127,12 @@
 #                        malformed line, an unknown or protected branch refuses
 #   --path GLOB          only consider worktrees whose absolute path matches GLOB
 #                        (GLOB must start with / or *; a relative one is refused)
-#   --branch NAME        only consider worktrees on branch NAME and, with
-#                        --superseded, the listed branch NAME; repeatable; every
-#                        NAME must be a local branch
+#   --branch NAME        select worktrees on branch NAME or a LANDED-REF or
+#                        --superseded branch NAME without a worktree; repeatable;
+#                        every NAME must be a local branch
 #   --delete-branches    delete branches of removed REMOVABLE or SUPERSEDED
-#                        worktrees and selected superseded branches with no
-#                        worktree. Requires --branch or --path with --execute
+#                        worktrees and named LANDED-REF or --superseded branches
+#                        with no worktree. Requires --branch or --path with --execute
 #   --discard-ignored    treat IGNORED worktrees as REMOVABLE (their gitignored
 #                        content is deleted with them)
 #   --link-venv          repair-only mode: create the missing .venv symlink in
@@ -142,7 +149,7 @@
 #                        a different lock, or when the main checkout has no
 #                        node_modules directory. An existing node_modules
 #                        directory is never touched. Narrow with --path/--branch.
-#   --quiet              print only actions and the summary, not the full table
+#   --quiet              print only actions and the summary, omitting the worktree and LANDED-REF reports
 #   -h, --help
 #
 # Exit codes:
@@ -150,6 +157,7 @@
 #   1  at least one action failed (the rest were still attempted)
 #   2  usage error or preconditions not met (including a filter that matches nothing,
 #      and a --link-node-modules lock mismatch)
+#   3  could not read the history, worktrees or refs needed for classification
 #
 # Idempotent: a second run after --execute finds nothing MISSING or REMOVABLE.
 # A FILTERED rerun is the exception by design: once --path's worktree or
@@ -278,6 +286,21 @@ if [ -n "$SUPERSEDED_FILE" ]; then
     done <"$SUPERSEDED_FILE"
 fi
 
+# A failed history read must never turn the first-parent set into an empty set.
+if ! first_parent="$(git -C "$MAIN" rev-list --first-parent "$BASE_SHA")" || [ -z "$first_parent" ]; then
+    echo "cannot read the first-parent chain for --base $BASE" >&2
+    exit 3
+fi
+declare -A FIRST_PARENT=()
+while IFS= read -r tip; do FIRST_PARENT["$tip"]=1; done <<<"$first_parent"
+
+landed() {
+    # The second argument is the full branch ref, or empty for a detached HEAD.
+    local tip="$1" branch_ref="$2"
+    [ -n "$tip" ] && { [ -z "$branch_ref" ] || [ -z "${FIRST_PARENT[$tip]:-}" ]; } \
+        && git -C "$MAIN" merge-base --is-ancestor "$tip" "$BASE_SHA"
+}
+
 # ---------------------------------------------------------------------------
 # Snapshot the cwd of every live process ONCE. A worktree is IN-USE when some
 # process's cwd is the worktree or lies beneath it. readlink fails on processes
@@ -303,7 +326,7 @@ in_use() {
 # ---------------------------------------------------------------------------
 declare -a ROWS=()          # "CLASS|AHEAD|VENV|BRANCH|PATH"
 declare -a MISSING=() REMOVABLE=() NOVENV=() PRESENT=()
-declare -A BRANCH_OF=() IGNORED_OF=() SUPERSEDED_WT=() CHECKED_OUT=()
+declare -A BRANCH_OF=() IGNORED_OF=() SUPERSEDED_WT=() CHECKED_OUT=() ROW_BRANCH=()
 
 PATH_MATCHED=0
 wt="" head="" branch="" locked=0 prunable=0
@@ -314,7 +337,7 @@ flush() {
     [ -n "$shortbranch" ] || shortbranch="(detached)"
     # Recorded for EVERY worktree, before any filter: "this branch has no
     # worktree" must be proved against the whole listing, not the filtered part.
-    CHECKED_OUT["$shortbranch"]=1
+    [ -z "$branch" ] || CHECKED_OUT["$shortbranch"]=1
     if [ -n "$PATH_GLOB" ]; then
         # shellcheck disable=SC2053  # the glob is meant to be unquoted here
         # Reset ALL parsed state on a filtered-out block: leaving `prunable`
@@ -322,9 +345,10 @@ flush() {
         [[ "$wt" == $PATH_GLOB ]] || { reset; return 0; }
         PATH_MATCHED=$((PATH_MATCHED + 1))   # counted before --branch narrows it further
     fi
-    if [ ${#BRANCH_FILTER[@]} -gt 0 ] && [ -z "${BRANCH_FILTER[$shortbranch]:-}" ]; then
+    if [ ${#BRANCH_FILTER[@]} -gt 0 ] && { [ -z "$branch" ] || [ -z "${BRANCH_FILTER[$shortbranch]:-}" ]; }; then
         reset; return 0
     fi
+    [ -z "$branch" ] || ROW_BRANCH["$shortbranch"]=1
 
     if [ "$wt" = "$MAIN" ]; then
         class="MAIN"
@@ -385,22 +409,23 @@ flush() {
             elif [ -n "$dirty" ]; then
                 class="DIRTY"
             elif is_protected "$shortbranch"; then
-                # A line's worktree (e.g. the integration branch's fast-forward
-                # tree) is always landed in itself; landed must not mean removable.
                 class="PROTECTED"
-            elif ! git -C "$MAIN" merge-base --is-ancestor "$head" "$BASE_SHA" \
-                 && { [ -z "${SUPERSEDED[$shortbranch]:-}" ] || is_protected "$shortbranch"; }; then
-                class="UNMERGED"
-                ahead="$(git -C "$MAIN" rev-list --count "$BASE_SHA..$head")"
+            elif ! landed "$head" "$branch" && { [ -z "$branch" ] || [ -z "${SUPERSEDED[$shortbranch]:-}" ]; }; then
+                if [ -n "$branch" ] && [ -n "${FIRST_PARENT[$head]:-}" ]; then
+                    class="FRESH"; ahead=0
+                else
+                    class="UNMERGED"
+                    ahead="$(git -C "$MAIN" rev-list --count "$BASE_SHA..$head")"
+                fi
             elif [ -n "$ignored" ] && [ "$DISCARD_IGNORED" = 0 ]; then
                 class="IGNORED"
                 IGNORED_OF["$wt"]="$(grep -c . <<<"$ignored") item(s): $(head -n 3 <<<"$ignored" | tr '\n' ' ')"
-            elif ! git -C "$MAIN" merge-base --is-ancestor "$head" "$BASE_SHA"; then
-                # Reached only for a listed, unprotected branch (see the UNMERGED arm).
+            elif ! landed "$head" "$branch"; then
+                # Reached only for a branch with a verdict (see FRESH and UNMERGED above).
                 class="SUPERSEDED"; REMOVABLE+=("$wt"); BRANCH_OF["$wt"]="$shortbranch"; SUPERSEDED_WT["$wt"]=1
                 ahead="$(git -C "$MAIN" rev-list --count "$BASE_SHA..$head")"
             else
-                class="REMOVABLE"; REMOVABLE+=("$wt"); BRANCH_OF["$wt"]="$shortbranch"
+                class="REMOVABLE"; REMOVABLE+=("$wt"); BRANCH_OF["$wt"]="${branch#refs/heads/}"
             fi
         fi
     fi
@@ -408,6 +433,10 @@ flush() {
     reset
 }
 
+if ! worktrees="$(git -C "$MAIN" worktree list --porcelain)" || [ -z "$worktrees" ]; then
+    echo "cannot read registered worktrees" >&2
+    exit 3
+fi
 while IFS= read -r line; do
     case "$line" in
         "worktree "*) flush; wt="${line#worktree }" ;;
@@ -418,7 +447,24 @@ while IFS= read -r line; do
         prunable*)    prunable=1 ;;
         "")           flush ;;
     esac
-done < <(git -C "$MAIN" worktree list --porcelain; echo)
+done <<<"$worktrees"
+flush
+
+# Keep the sorted ref list for reporting and deletion, with a map for validation.
+if ! local_refs="$(git -C "$MAIN" for-each-ref --sort=refname --format='%(refname:lstrip=2) %(objectname)' refs/heads)"; then
+    echo "cannot read local branch refs" >&2
+    exit 3
+fi
+declare -a LANDED_REFS=()
+declare -A LANDED_TIP=()
+while read -r b tip; do
+    [ -n "$b" ] || continue
+    [ -z "${CHECKED_OUT[$b]:-}" ] && [ -z "${SUPERSEDED[$b]:-}" ] || continue
+    is_protected "$b" && continue
+    landed "$tip" "refs/heads/$b" || continue
+    LANDED_REFS+=("$b")
+    LANDED_TIP["$b"]="$tip"
+done <<<"$local_refs"
 
 # ---------------------------------------------------------------------------
 # A filter that matches nothing refuses here, before the report and before any
@@ -428,17 +474,18 @@ if [ -n "$PATH_GLOB" ] && [ "$PATH_MATCHED" -eq 0 ]; then
     echo "--path '$PATH_GLOB' matches no registered worktree (globs are matched against absolute paths)" >&2
     exit 2
 fi
-declare -A ROW_BRANCH=()
-for row in "${ROWS[@]}"; do IFS='|' read -r _c _a _v b _p <<<"$row"; ROW_BRANCH["$b"]=1; done
 for b in "${!BRANCH_FILTER[@]}"; do
     [ -n "${ROW_BRANCH[$b]:-}" ] && continue
-    if [ -n "${SUPERSEDED[$b]:-}" ] && [ -z "${CHECKED_OUT[$b]:-}" ] && [ -z "$PATH_GLOB" ]; then continue; fi
+    if { [ -n "${SUPERSEDED[$b]:-}" ] || [ -n "${LANDED_TIP[$b]:-}" ]; } \
+        && [ -z "${CHECKED_OUT[$b]:-}" ] && [ -z "$PATH_GLOB" ]; then continue; fi
     if [ -n "${CHECKED_OUT[$b]:-}" ]; then
         echo "--branch $b: its worktree is outside --path '$PATH_GLOB'; nothing would act on it" >&2
     elif [ -n "${SUPERSEDED[$b]:-}" ]; then
         echo "--branch $b: a --superseded branch with no worktree, which --path cannot name; drop --path" >&2
+    elif [ -n "${LANDED_TIP[$b]:-}" ]; then
+        echo "--branch $b: a LANDED-REF with no worktree, which --path cannot name; drop --path" >&2
     else
-        echo "--branch $b: no worktree has it checked out and it is not a --superseded branch; nothing would act on it" >&2
+        echo "--branch $b: no worktree has it checked out and it is neither a LANDED-REF nor a --superseded branch; nothing would act on it" >&2
     fi
     exit 2
 done
@@ -470,12 +517,19 @@ if [ "$QUIET" = 0 ]; then
         [ "$c" = IGNORED ] && printf '%-10s %6s %-8s %-48s   holds %s\n' '' '' '' '' "${IGNORED_OF[$p]}"
     done
     echo
+    if [ ${#LANDED_REFS[@]} -gt 0 ]; then
+        for b in "${LANDED_REFS[@]}"; do
+            tip="${LANDED_TIP[$b]}"
+            printf 'LANDED-REF %s %.9s   # merged into %s; no worktree\n' "$b" "$tip" "$BASE"
+        done
+        echo
+    fi
 fi
 
 count() { local k="$1" n=0; for row in "${ROWS[@]}"; do [ "${row%%|*}" = "$k" ] && n=$((n+1)); done; echo "$n"; }
 echo "summary: main=$(count MAIN) missing=$(count MISSING) locked=$(count LOCKED) in-use=$(count IN-USE)" \
      "dirty=$(count DIRTY) unknown=$(count UNKNOWN) protected=$(count PROTECTED) unmerged=$(count UNMERGED) ignored=$(count IGNORED)" \
-     "superseded=$(count SUPERSEDED) removable=$(count REMOVABLE) no-venv=${#NOVENV[@]}"
+     "fresh=$(count FRESH) superseded=$(count SUPERSEDED) removable=$(count REMOVABLE) no-venv=${#NOVENV[@]}"
 echo
 
 # ---------------------------------------------------------------------------
@@ -495,9 +549,7 @@ act() {
 }
 
 if [ "$LINK_VENV" = 1 ] || [ "$LINK_NODE" = 1 ]; then
-    # Repair-only modes: create missing links and stop. No prune, no worktree
-    # removal, no branch deletion — a fresh lane tree at the base tip
-    # classifies as REMOVABLE, and repairing its links must not delete it.
+    # Repair-only modes: create missing links and stop before cleanup actions.
     declare -a NODE_LINK=() NODE_REFUSED=()
     if [ "$LINK_NODE" = 1 ]; then
         # Decided in full BEFORE any action, so a refusal changes nothing.
@@ -578,10 +630,9 @@ for w in "${REMOVABLE[@]}"; do
         # A protected integration branch is never deleted, landed or not: a
         # worktree that happens to have it checked out says nothing about it.
         echo "SKIP  git branch -D ${BRANCH_OF[$w]}   # protected integration branch"
-    elif [ "${BRANCH_OF[$w]}" != "(detached)" ]; then
+    elif [ -n "${BRANCH_OF[$w]}" ]; then
         # -D rather than -d: -d only accepts branches merged into HEAD/upstream,
-        # but we already proved this head is an ancestor of --base (or a verdict
-        # was recorded for it), which is the stronger, explicitly named test.
+        # but we already checked the merge landing on --base or a recorded verdict.
         # Skipped under DRY-RUN like everything else.
         act "git branch -D ${BRANCH_OF[$w]}   # $why" git -C "$MAIN" branch -D "${BRANCH_OF[$w]}"
     fi
@@ -612,6 +663,22 @@ for b in "${!SUPERSEDED[@]}"; do
         echo "NOTE  $b is superseded and has no worktree; add --delete-branches --branch $b to delete it"
     else
         echo "NOTE  $b is superseded and has no worktree; add --delete-branches to delete it"
+    fi
+done
+
+for b in "${LANDED_REFS[@]}"; do
+    if [ -n "$PATH_GLOB" ]; then
+        echo "SKIP  git branch -D $b   # landed, but --path filters worktrees; use --branch $b instead"
+    elif [ ${#BRANCH_FILTER[@]} -gt 0 ] && [ -z "${BRANCH_FILTER[$b]:-}" ]; then
+        echo "SKIP  git branch -D $b   # landed, but not named by --branch"
+    elif [ "$DELETE_BRANCHES" = 1 ] && [ -n "${BRANCH_FILTER[$b]:-}" ]; then
+        # A ref may have moved since classification. Git guards against deletion
+        # of a branch that is now checked out in a worktree.
+        if [ "$EXECUTE" = 1 ] && [ "$(git -C "$MAIN" show-ref --verify --hash "refs/heads/$b" 2>/dev/null)" != "${LANDED_TIP[$b]}" ]; then
+            echo "SKIP  git branch -D $b   # ref changed since classification"
+            continue
+        fi
+        act "git branch -D $b   # merged into $BASE; no worktree" git -C "$MAIN" branch -D -- "$b"
     fi
 done
 
