@@ -17,6 +17,7 @@ from pydantic import SecretStr
 from elspeth.contracts import prompt_guard as guard_contracts
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer import prompt_guard
+from elspeth.web.composer.advisor_checkpoint import _advisor_request_from_model
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.prompt_guard import PromptGuardMount, prompt_guard_user_scope
 from elspeth.web.composer.prompt_guard_clients import AzurePromptGuardClient
@@ -346,13 +347,8 @@ async def test_real_advisor_uses_lossless_producer_parts(invocation, monkeypatch
             "schema_excerpt": "Whole field evidence. " * 300,
         }
         admitted = advisor._validate_advisor_arguments(arguments)
-        arguments = advisor_request(
-            trigger=admitted.trigger,
-            problem_summary=admitted.problem_summary,
-            recent_errors=admitted.recent_errors,
-            attempted_actions=admitted.attempted_actions,
-            schema_excerpt=admitted.schema_excerpt,
-        )
+        # The production mapper, so a dropped field (the 6600-char excerpt) fails the size check below.
+        arguments = _advisor_request_from_model(admitted)
     from elspeth.web.composer.advisor_context import build_advisor_user_message
 
     original = build_advisor_user_message(arguments)
