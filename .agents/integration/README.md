@@ -1,0 +1,127 @@
+# Integration tools
+
+Two read-only tools that the integration lead and the register keeper run against a
+lane folder. They measure; they never merge, push, fetch, write a ref or edit a
+register. Neither is part of the product: `.dockerignore` keeps this folder out of
+the image, and the default `pytest tests/` selection does not reach it.
+
+| Tool | What it does |
+|---|---|
+| `scheduler.py` | Landing scheduler. Reads the branch and work-package registers and the `scheduler/*.tsv` side files, runs trial merges in a private object store, and writes `REPORT.md`, `ALERTS.tsv`, `TRANSITIONS.txt` and `last-run.json` into `<lane>/scheduler/`. |
+| `branch-drift.sh` | Compares `BRANCH-REGISTER.md` with git (local branches and the worktrees on them) and writes `BRANCH-DRIFT.md` beside the register. The scheduler runs it on a private copy of the register and folds its sections in as `DRIFT-*` alerts. |
+
+The full input grammar, every alert and the exit codes are in each tool's own
+header (`scheduler.py --help`, the comment block at the top of `branch-drift.sh`).
+
+## The integration line
+
+Both tools find the line from one git config key in the main checkout:
+
+```bash
+git config elspeth.integrationBranch integration/<version>
+```
+
+`scripts/worktree-cleanup.sh` reads the same key. `--line REF` overrides it; with
+neither, both tools refuse with exit 2.
+
+## Flags
+
+`scheduler.py --lane DIR [--repo PATH] [--line REF] [--drift PATH] [--landing-wt PATH] [--runs-glob GLOB] [--tmp DIR] [--now ISO] [--check]`
+
+| Flag | Default and refusals |
+|---|---|
+| `--lane DIR` | Required: the lane folder. Missing or not a directory: exit 2. |
+| `--repo PATH` | The main checkout (the first `git worktree list` entry) of the repository holding the current directory. Outside a repository: exit 2. |
+| `--line REF` | `git config elspeth.integrationBranch`, read in `--repo`. Unset: exit 2. |
+| `--drift PATH` | `branch-drift.sh` beside `scheduler.py`. |
+| `--landing-wt PATH` | No default. Absent: the report says "landing worktree: not given" and nothing is measured against a line-to-be. Not a directory: exit 2. |
+| `--runs-glob GLOB` | No default. Absent: the report says the windows are "not measured". Given: the report states how many files matched. |
+| `--tmp DIR` | `~/.pt/scheduler`, emptied at the end of every run. |
+| `--now ISO` | Now. An ISO-8601 time with a UTC offset to judge ages against. |
+| `--check` | Parse every input, write nothing, exit 0 or 3. |
+
+Exit: 0 no open alert; 1 at least one open alert; 2 usage; 3 incomplete (an input
+could not be read, a git or tool failure, a failed runtime control, or inputs that
+moved during the run).
+
+`branch-drift.sh --register FILE [--repo PATH] [--line REF]`
+
+| Flag | Default and refusals |
+|---|---|
+| `--register FILE` | Required: the `BRANCH-REGISTER.md` to compare. Missing: exit 2. |
+| `--repo PATH` | As for the scheduler. |
+| `--line REF` | As for the scheduler. |
+
+Exit: 0 no drift; 1 drift (sections A-F have entries); 2 usage; 3 the report is
+incomplete (section P). Sections M and I never change the exit code.
+
+## The lane folder
+
+The lane folder lives outside the tracked tree (by convention under the
+gitignored `.claude/lanes/<run>/`). It holds data and configuration only; the
+tools live here.
+
+```text
+.claude/lanes/<run>/
+  BRANCH-REGISTER.md           §1 landing order; §2 branches (Branch, sha, State, Owner); §3 dispositions
+  BRANCH-DRIFT.md              written by branch-drift.sh
+  WP-REGISTER.md               the "## Register" table of WP-* work packages
+  scheduler/edges.tsv          ordering edges between packages: file, behaviour, capacity
+  scheduler/holds.tsv          open holds; bookings.tsv: booked landing windows; acks.tsv: acknowledged alerts
+  scheduler/pins.tsv           pin classes: soft, broad, hard, info
+  scheduler/STATUS-<owner>.tsv one per owner: the tips and ready ETAs of the branches it owns in §2
+  scheduler/REPORT.md          written by the scheduler, with ALERTS.tsv, TRANSITIONS.txt, last-run.json
+```
+
+## What "landed" means
+
+A branch is landed on the line when its tip is an ancestor of the line **and**
+either the tip is not on the line's first-parent chain (a merge brought it in) or
+§2 records it as LANDED. Bare ancestry is not a landing: a branch whose tip is a
+line commit (cut from the line with no commits of its own, or fast-forwarded
+onto it) sits on the first-parent chain and counts as landed only once it is
+recorded. Both tools apply this rule;
+`branch-drift.sh` reports a branch on the chain in section I, not as landed.
+
+A detached worktree has no branch to record, so it keeps the plain ancestor test
+(`scripts/worktree-cleanup.sh` treats it as landed when its HEAD is an ancestor of
+the base), and `branch-drift.sh` does not compare detached worktrees.
+
+## Tests
+
+From the repository root:
+
+```bash
+python -m pytest .agents/integration/tests -n 0
+```
+
+This runs, in about 35 seconds on two cores:
+
+- `test_scheduler.py`: the scheduler's control harness (`scheduler_controls.py`), then its mutants;
+- `test_branch_drift.py`: the drift control harness (`drift_controls.py`), then its mutants;
+- `test_private_text.py`: tracked text under this folder and `docs/maintainer` names no
+  home path, runtime `$HOME`, or concrete lane or worktree folder.
+
+Each wrapper takes the expected names from the harness's own `--list`, so a case or
+mutant that stops running fails the test. The harnesses also run on their own; from
+`.agents/integration/`, for example, `python tests/scheduler_controls.py --scheduler
+scheduler.py --drift branch-drift.sh --work <empty dir> [--only CASE]`. Every
+harness lists its names with `--list`, and `tests/mutants.py` takes
+`--tool scheduler|drift`. A mutant whose anchor is not found exactly once, or whose
+kill is a crash, counts as surviving.
+
+Lint is the repository's ruff configuration; `print` is allowed here (T20), since it
+is how these CLIs report.
+
+### Which gates a change here needs
+
+A test change outside every gate root does not need `tests/unit/elspeth_lints`; a
+test change under `tests/` does. This folder is outside them all:
+
+- the masquerade AST gate scans `src/elspeth`, `tests`, `scripts` and
+  `elspeth-lints/src` (`SCAN_SUBDIRS` in
+  `elspeth-lints/src/elspeth_lints/rules/masquerade/metadata.py`);
+- the stable-AST corpus is `src`, `elspeth-lints/src` and `tests` (`CORPUS_ROOTS`
+  in `tests/unit/elspeth_lints/test_stable_ast_dump.py`);
+- `testpaths = ["tests"]` in `pyproject.toml`, and pytest does not recurse into
+  dot-directories, so only an explicit path collects these tests.
