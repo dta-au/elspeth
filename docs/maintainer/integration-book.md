@@ -547,9 +547,25 @@ Never use the question dialog tool.
   - Where: [M 2026-11-24] exact words go only in private records (the
     integration ledger, memory and lane notes). Public tracked text,
     including this book, paraphrases them and keeps their dates.
-- **Ambiguity is asked, not resolved.** When an approval is ambiguous (for
-  example, a general approval of additional scope that names no items), ask
-  which items it covers. Do not act on an ambiguous remark. State your
+- **Two records, so broad policy is interpreted.** [M 2026-12-14] The
+  maintainer's exact words are kept in a private verbatim log, and the derived
+  guidance (the current-rulings file, memory, the role files and this book) is
+  written from them. Because the original language survives, broad policy is
+  interpreted, fleshed out and aligned with established industry and
+  engineering best practice and applicable government policy, except where
+  that clashes with what he said. An extension an agent proposes is a
+  'Reading:' until the integrator adopts it; then it is [I]. The verbatim log
+  settles any dispute. A specific ruling (one that names an item, a mechanism,
+  a number or a date) is not extended: a gap in it is named and asked about
+  (see the next bullet), as are destructive actions. Once a day a subagent
+  proposes a consolidation of the derived guidance toward cohesion and best
+  practice; a second agent checks it against the sources; the integrator
+  applies what survives and tells the maintainer what changed.
+  - Why: guidance built from one-line rulings drifts and fragments; keeping
+    the original words makes it safe to smooth the rest.
+- **Ambiguity is asked, not resolved.** When a specific approval is ambiguous
+  (for example, a general approval of additional scope that names no items),
+  ask which items it covers. Do not act on an ambiguous remark. State your
   reading back to the maintainer and record his confirmation. Before taking an item to him, check any earlier ruling on
   it against source and say what is missing.
 - **First-hand or relayed.** A ruling you heard only through another session
