@@ -282,6 +282,44 @@ def _(c):
     )
 
 
+@case("invalid-sha-cell-exit3-names-line")
+def _(c):
+    row = "| fix/alpha |"
+    tip = short(c.tips["fix/alpha"])
+    c.reg_text = branch_register(c.tips).replace(f"{row} {tip} |", f"{row} not-a-sha |", 1)
+    line = next(i for i, text in enumerate(c.reg_text.splitlines(), 1) if text.startswith(row))
+    rc = c.run(check=True)
+    expected = f"BRANCH-REGISTER.md:{line} (§2): invalid sha cell 'not-a-sha'"
+    return rc == 3 and expected in c.out, f"rc={rc} {c.out.strip()[:200]}"
+
+
+@case("invalid-sha-cell-in-dispositions-exit3-names-line")
+def _(c):
+    row = "| fix/old |"
+    c.reg_text = branch_register(c.tips).replace(f"{row} - |", f"{row} not-a-sha |", 1)
+    line = next(i for i, text in enumerate(c.reg_text.splitlines(), 1) if text.startswith(row))
+    rc = c.run(check=True)
+    expected = f"BRANCH-REGISTER.md:{line} (§3): invalid sha cell 'not-a-sha'"
+    return rc == 3 and expected in c.out, f"rc={rc} {c.out.strip()[:200]}"
+
+
+@case("indented-register-row-exit3-names-line")
+def _(c):
+    row = "| integration/test |"
+    c.reg_text = branch_register(c.tips).replace(f"\n{row}", f"\n  {row}", 1)
+    line = next(i for i, text in enumerate(c.reg_text.splitlines(), 1) if text.startswith(f"  {row}"))
+    rc = c.run(check=True)
+    expected = f"BRANCH-REGISTER.md:{line}: indented table row"
+    return rc == 3 and expected in c.out, f"rc={rc} {c.out.strip()[:200]}"
+
+
+@case("indented-line-outside-read-sections-is-not-refused")
+def _(c):
+    c.reg_text = branch_register(c.tips) + "\n## 9. Notes\n\n    | example |\n"
+    rc = c.run(check=True)
+    return rc == 0, f"rc={rc} {c.out.strip()[:200]}"
+
+
 @case("K05-damaged-s1-branch-cell-exit3")
 def _(c):
     c.reg_kw = {"s1_override": f"| 1 | WP-ALPHA | fix/alpha at {short(c.tips['fix/alpha'])} | A | 0 | e | r | x |\n"}
@@ -308,6 +346,15 @@ def _(c):
     c.status["B"] += status_row("fix/alpha", c.tips["fix/alpha"])
     rc = c.run(check=True)
     return rc == 3 and "FOREIGN-STATUS" in c.out, f"rc={rc} {c.out.strip()[:200]}"
+
+
+@case("duplicate-status-branch-exit3-names-both-rows")
+def _(c):
+    c.status["A"] += status_row("fix/alpha", c.tips["fix/alpha"])  # one owner's file: no FOREIGN-STATUS to hide behind
+    line = c.status["A"].rstrip("\n").count("\n") + 1
+    rc = c.run(check=True)
+    expected = f"STATUS-A.tsv:{line}: duplicate STATUS row for fix/alpha, first seen at STATUS-A.tsv:2"
+    return rc == 3 and expected in c.err, f"rc={rc} err={c.err.strip()!r}"
 
 
 @case("K09-status-with-edge-column-exit3")
@@ -588,13 +635,17 @@ def _(c):
 
 @case("K38-drift-key-stable-across-register-edits")
 def _(c):
-    git(c.repo, "branch", "fix/unnamed", LINE0)
-    c.run()
-    k = [x for x in c.open_keys() if x.startswith("DRIFT-A:")]
-    n1 = len(c.trans)
-    c.reg_kw = {"extra_s2": "| fix/old2 | - | DELETED earlier | WP-ALPHA | A | - | - |\n" * 3}  # lines shift
-    c.run()
-    return k == ["DRIFT-A:fix/unnamed"] and len(c.trans) == n1, f"keys={k} transitions {n1} -> {len(c.trans)}"
+    key = "DRIFT-B:fix/missing"
+    c.reg_text = branch_register(c.tips).replace("| fix/old | - | - | DELETED earlier |", "| fix/missing | - | - | ORPHAN |")
+    rc1 = c.run()
+    keys, transitions = c.open_keys(), c.trans
+    before = c.alerts.get(key, {}).get("detail", "")
+    c.reg_text = c.reg_text.replace("| integration/test |", "| fix/old2 | - | DELETED earlier | - | A | - | - |\n| integration/test |", 1)
+    rc2 = c.run()
+    after = c.alerts.get(key, {}).get("detail", "")
+    moved = before.startswith("line ") and after.startswith("line ") and before != after
+    ok = rc1 == rc2 == 1 and keys == c.open_keys() == [key] and moved and c.trans == transitions
+    return ok, f"rc={rc1},{rc2} keys={keys},{c.open_keys()} detail={before!r} -> {after!r} transitions={len(transitions)},{len(c.trans)}"
 
 
 def _land_beta_drop_alpha(c, alpha_state):
@@ -1075,6 +1126,27 @@ def _(c):
     return rc1 == 0 and tag in absent and rc2 == 0 and tag not in given, f"rc={rc1},{rc2} absent-tagged={tag in absent}"
 
 
+@case("stale-landing-base-exit1-names-both-tips")
+def _(c):
+    landing = git(c.repo, "commit-tree", f"{LINE0}^{{tree}}", "-p", LINE0, "-m", "landing from the old line")
+    git(c.land, "checkout", "-q", "--detach", landing)
+    line = commit_on(c.repo, "integration/test", {"line.txt": "line advances\n"}, "advance line")
+    rc = c.run()
+    detail = c.alerts.get("LANDING-BASE-STALE", {}).get("detail", "")
+    expected = f"landing HEAD {short(landing)} and line tip {short(line)}: the landing was prepared on an older line tip"
+    ok = rc == 1 and "LANDING-BASE-STALE" in c.open_keys() and detail == expected
+    return ok, f"rc={rc} detail={detail!r}"
+
+
+@case("unrelated-landing-history-exit3-names-both-tips")
+def _(c):
+    landing = git(c.repo, "commit-tree", f"{LINE0}^{{tree}}", "-m", "unrelated landing")
+    git(c.land, "checkout", "-q", "--detach", landing)
+    rc = c.run()
+    expected = f"landing HEAD {short(landing)} and line tip {short(LINE0)} have no merge base"
+    return rc == 3 and expected in c.err, f"rc={rc} err={c.err.strip()!r}"
+
+
 @case("K81-runs-glob-absent-is-not-measured-and-given-counts-its-matches")
 def _(c):
     rc1 = c.run(omit=("--runs-glob",))
@@ -1093,6 +1165,15 @@ def _(c):
         and lr2["windows"]["n"] == 0
     )
     return ok, f"rc={rc1},{rc2} windows={lr1['windows']},{lr2['windows']}"
+
+
+@case("unreadable-run-results-exit3-names-file")
+def _(c):
+    path = os.path.join(c.runs, "unreadable", "results.txt")
+    os.makedirs(path)
+    rc = c.run()
+    expected = f"INCOMPLETE [runs]: {path}: cannot read run results"
+    return rc == 3 and expected in c.err, f"rc={rc} err={c.err.strip()!r}"
 
 
 @case("K82-drift-defaults-to-the-file-beside-the-scheduler")
@@ -1135,6 +1216,12 @@ def _(c):
     # --register is the 4th argument; the report goes beside it, as the real tool writes it
     script = 'printf "# BRANCH-DRIFT\\n\\n- `fix/unnamed` looks fine\\n" > "$(dirname "$4")/BRANCH-DRIFT.md"\nexit 0\n'
     return _failed_drift(c, script, 'branch-drift.sh exit 0 but its BRANCH-DRIFT.md has no "## X. " section header')
+
+
+@case("truncated-drift-report-exit3-names-missing-sections")
+def _(c):
+    script = 'printf \'## A. Local branches (0)\\n- none\\n\' > "$(dirname "$4")/BRANCH-DRIFT.md"\nexit 0\n'
+    return _failed_drift(c, script, "branch-drift.sh exit 0 but its BRANCH-DRIFT.md is missing sections: P, B, C, D, E, F, M, I")
 
 
 def _empty_flags(c, flags):

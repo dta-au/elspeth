@@ -8,6 +8,8 @@ Exit 0 only when every case run passes."""
 import argparse
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 
@@ -297,6 +299,48 @@ def _(fx):
     return _incomplete(fx, fx.run())
 
 
+@case("invalid-sha-cell-exit3-names-line")
+def _(fx):
+    row = "| fly |"
+    tip = fx.sha("fly")
+    fx.mkreg(lambda t: t.replace(f"{row} {tip} |", f"{row} not-a-sha |", 1))
+    line = next(i for i, text in enumerate(read(fx.reg).splitlines(), 1) if text.startswith(row))
+    rc = fx.run()
+    expected = f"- line {line} (§2): invalid sha cell 'not-a-sha'"
+    return rc == 3 and expected in fx.sec("P"), f"rc={rc} P={fx.sec('P')}"
+
+
+@case("indented-register-row-exit3-names-line")
+def _(fx):
+    row = "| fly |"
+    fx.mkreg(lambda t: t.replace(f"\n{row}", f"\n  {row}", 1))
+    line = next(i for i, text in enumerate(read(fx.reg).splitlines(), 1) if text.startswith(f"  {row}"))
+    rc = fx.run()
+    expected = f"- line {line} (§2): indented table row"
+    return rc == 3 and expected in fx.sec("P"), f"rc={rc} P={fx.sec('P')}"
+
+
+@case("ancestry-git-error-exit3-names-sha")
+def _(fx):
+    fx.mkreg()
+    sha = fx.g("rev-parse", "fly")
+    real_git = shutil.which("git")
+    assert real_git is not None
+    bin_dir = os.path.join(fx.dir, "bin")
+    stand_in = os.path.join(bin_dir, "git")
+    write(
+        stand_in,
+        "#!/usr/bin/env bash\n"
+        f'if [[ "$3" == merge-base && "$4" == --is-ancestor && "$5" == {sha} ]]; then exit 128; fi\n'
+        f'exec {shlex.quote(real_git)} "$@"\n',
+    )
+    os.chmod(stand_in, 0o755)
+    rc = fx.run(env={"PATH": bin_dir + os.pathsep + ENV["PATH"]})
+    expected = f"git could not check ancestry of {sha}"
+    ok = rc == 3 and expected in fx.err and any(expected in p and "exit 128" in p for p in fx.sec("P"))
+    return ok, f"rc={rc} P={fx.sec('P')}"
+
+
 @case("D08-register-missing-exit3")
 def _(fx):
     os.makedirs(os.path.dirname(fx.reg))
@@ -324,9 +368,12 @@ def _(fx):
 
 @case("D11a-columns-found-by-header-name")
 def _(fx):
+    recorded, actual = fx.sha("fly"), fx.sha("hold")
+
     def edit(t):
         t = t.replace("| Branch | sha | State |", "| Branch | Kind | sha | State |", 1)
         t = t.replace("|---|---|---|---|---|---|---|", "|---|---|---|---|---|---|---|---|", 1)
+        t = t.replace(f"| hold, fix/a-2 | {actual},", f"| hold, fix/a-2 | {recorded},", 1)
         out, sect = [], None
         for line in t.splitlines():
             if line.startswith("## "):
@@ -340,8 +387,8 @@ def _(fx):
 
     fx.mkreg(edit)
     rc = fx.run()
-    pairs = re.search(r"\b([1-9][0-9]*) branch/sha pairs compared", fx.report())
-    return rc == 0 and pairs is not None, f"rc={rc} pairs={pairs and pairs.group(1)}"
+    expected = f"`hold` recorded {recorded}, now {actual} (HOLDING)"
+    return rc == 1 and fx.has("C", expected), f"rc={rc} C={fx.sec('C')}"
 
 
 @case("D11b-no-sha-column-exit3")

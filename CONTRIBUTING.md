@@ -52,8 +52,8 @@ before a release:
 # Linting
 .venv/bin/python -m ruff check src/
 
-# Config contracts verification
-.venv/bin/python -m scripts.check_contracts
+# Config contracts verification with the base CI uses for branch pushes
+.venv/bin/python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"
 ```
 
 The root suite is scoped to `testpaths = ["tests"]`, so it does **not** cover
@@ -208,9 +208,12 @@ included) — against `config/cicd/soft-mapping-census.yaml`. It runs inside
 `scripts/check_contracts.py`, so the pre-commit `Check Contracts` hook and
 CI's `Enforce contract alignment` step both enforce it. The exact counting
 rule is `CENSUS_METHOD` in that script and is emitted verbatim into the pin.
+Use the same base CI uses for branch pushes.
+The contracts check refuses to run without a base choice, and `--no-census-base`
+skips the increase-reason ratchet (for example, with no `origin` remote).
 
 ```bash
-.venv/bin/python -m scripts.check_contracts                  # compare the live tree to the pin
+.venv/bin/python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"
 .venv/bin/python -m scripts.check_contracts --write-census   # re-pin, in the same commit that moved a site
 .venv/bin/python -m pytest tests/unit/scripts/test_check_contracts.py
 ```

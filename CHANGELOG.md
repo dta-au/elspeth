@@ -35,6 +35,7 @@ The full history is in the repository's releases and commit history.
 - A Dataverse write already recorded as UNKNOWN before upgrading stays UNKNOWN when its run is resumed. Start a new run of the affected pipeline to perform the write.
 - A sink that declares `FreshMemberReconcileCapability` must implement `reconcile_fresh_member_effect`. Preflight refuses a sink that does not, before the run starts.
 - CI no longer runs on pushes to `release/**`. A release pull request into main runs CI when it is marked ready for review or labelled `ci:run-release`. The required `CI Success` check fails unless every gating job succeeded, and required checks test the exact head commit they report on. Runtime behaviour does not change.
+- `scripts/check_contracts.py` (and the `check-contracts` console script) exits 2 unless given a census base (`--census-base REF`, for example `"$(git merge-base HEAD refs/remotes/origin/main)"` as CI and the full-suite gate use) or `--no-census-base` to skip the increase-reason ratchet. The full-suite gate's contracts stage fails when `refs/remotes/origin/main` cannot be resolved.
 
 ### Changed
 
@@ -45,6 +46,7 @@ The full history is in the repository's releases and commit history.
 - Scripts: `scripts/worktree-cleanup.sh` takes `--link-node-modules`, a repair-only mode beside `--link-venv` that symlinks the main checkout's frontend `node_modules` into worktrees that lack it. The run is refused with exit 2, and nothing is linked, when a worktree's `package-lock.json` is not byte-identical to the main checkout's; an existing `node_modules` directory is never touched. A symlinked frontend `node_modules` no longer holds a landed worktree, and `.gitignore` now ignores a symlinked `node_modules`.
 - Scripts: `scripts/worktree-cleanup.sh --execute --delete-branches` now refuses to run (exit 2) unless `--branch` or `--path` names what to delete; an unfiltered dry run still previews worktree removals and notes that branch deletion needs a filter. An IGNORED worktree shows `-` under AHEAD and its item count on the holds line, and an ignored directory that contains only directories no longer holds a tree.
 - Scripts: `scripts/worktree-cleanup.sh` now counts a branch as landed only when its tip is reachable from the base and off the base's first-parent chain. A branch cut from the line with no commits of its own (or landed by fast-forward) now classifies FRESH and is kept; a fast-forward landing is removed only with a `--superseded` verdict. Merged local branches with no worktree are listed as LANDED-REF and are deleted only when named with `--branch` together with `--delete-branches --execute`.
+- Scripts: the contracts check refuses to run unless given a census base (`--census-base REF`) or told to skip the increase-reason ratchet (`--no-census-base`). The full-suite gate's contracts stage passes the merge base with `refs/remotes/origin/main`, as CI does, and fails if it cannot resolve it. The pre-commit hook skips the ratchet explicitly.
 
 ### Changed
 
