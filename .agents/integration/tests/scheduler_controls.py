@@ -123,6 +123,7 @@ def branch_register(tips, extra_s1="", extra_s2="", s1_override=None):
         + extra_s2
         + "\n## 3. Orphans\n\n| Branch | sha | Ahead of line | Proposed disposition |\n|---|---|---|---|\n"
         "| fix/old | - | - | DELETED earlier |\n\n## 4. Landed\n\n- none\n"
+        "\n## 6. Detached worktrees\n\n"
     )
 
 
@@ -1221,7 +1222,27 @@ def _(c):
 @case("truncated-drift-report-exit3-names-missing-sections")
 def _(c):
     script = 'printf \'## A. Local branches (0)\\n- none\\n\' > "$(dirname "$4")/BRANCH-DRIFT.md"\nexit 0\n'
-    return _failed_drift(c, script, "branch-drift.sh exit 0 but its BRANCH-DRIFT.md is missing sections: P, B, C, D, E, F, M, I")
+    return _failed_drift(c, script, "branch-drift.sh exit 0 but its BRANCH-DRIFT.md is missing sections: P, B, C, D, E, F, G, M, I")
+
+
+def _drift_report_script(sections, exit_code, entries=None):
+    entries = entries or {}
+    report = "".join(f"## {s}. Fixture section\n- {entries.get(s, 'none')}\n" for s in sections)
+    return f'cat > "$(dirname "$4")/BRANCH-DRIFT.md" <<\'REPORT\'\n{report}REPORT\nexit {exit_code}\n'
+
+
+@case("K93-drift-g-entry-folds-into-alert")
+def _(c):
+    write(c.drift, _drift_report_script("PABCDEFGMI", 1, {"G": "`wt-x`: dirty detached worktree"}))
+    rc = c.run()
+    keys = c.open_keys()
+    return rc == 1 and keys == ["DRIFT-G:wt-x"], f"rc={rc} open={keys}"
+
+
+@case("K94-drift-report-missing-only-g-exit3")
+def _(c):
+    script = _drift_report_script("PABCDEFMI", 0)
+    return _failed_drift(c, script, "branch-drift.sh exit 0 but its BRANCH-DRIFT.md is missing sections: G")
 
 
 def _empty_flags(c, flags):

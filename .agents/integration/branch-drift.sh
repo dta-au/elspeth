@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # branch-drift.sh: compare BRANCH-REGISTER.md with git, read-only, and write BRANCH-DRIFT.md beside the register.
-# Never fetches, prunes, or writes refs or worktrees: for-each-ref, worktree list, rev-list, merge-base and
-# rev-parse only. Compares LOCAL branches and the worktrees on them with the register's §2 and §3 tables; origin-only
-# refs (§5) and detached worktrees (§6) are not compared. "Landed" means an ancestor of the LOCAL line ref that is off
-# its first-parent chain (merged in) or recorded LANDED; a branch on the chain is reported in I, not as landed. A row
-# marked LANDED is checked against plain ancestry (section F).
+# Never fetches, prunes, or writes refs or worktrees. Compares LOCAL branches and the worktrees on them with the
+# register's §2 and §3 tables. Dirty detached worktrees are compared by name against §6 Known: lines, excluding the
+# main checkout. "Landed" means an ancestor of the LOCAL line ref that is off its first-parent chain (merged in) or
+# recorded LANDED. A branch on the chain is reported in I. A row marked LANDED is checked against plain ancestry (F).
 #   branch-drift.sh --register FILE [--repo PATH] [--line REF]
 #   --register  required: the BRANCH-REGISTER.md to compare; BRANCH-DRIFT.md is written beside it.
 #   --repo      default: the main checkout (the first `git worktree list` entry) of the git repository that holds the
@@ -14,11 +13,12 @@
 # Register shape read: the §2 and §3 tables. Their columns are found by HEADER NAME ("Branch", "sha", and "State" in
 # §2 / "Proposed disposition" in §3); a Branch cell may hold several comma-separated branches with their shas in the
 # same order. "Is this branch named at all" is a whole-token search of the whole file (§4's prose list counts; a
-# name may be followed by "." or ",").
-# EXIT: 0 no drift. 1 drift (sections A-F have entries). 3 the report is INCOMPLETE (section P): a row or table that
-#   cannot be read, a missing header column, an empty table, a missing register, or the tool itself failed (bad
-#   --line or --repo). 2 usage (a flag with no value or an empty one included). Sections M and I never change the
-#   exit code.
+# name may be followed by "." or ","). In §6, Known: lines have the form `Known: <worktree-name> DETACHED`.
+# The name follows the same rules as a branch name. DETACHED must end the line or be followed by a space or comma.
+# EXIT 0 means no drift. 1 means drift (sections A-G have entries). 3 means the report is INCOMPLETE (section P).
+#   Causes include an unreadable row or table, a missing header column, an empty table, a missing register, a malformed
+#   §6 Known: line, a missing §6 section, a failed `git status` in a detached worktree, or a tool failure (bad --line or --repo).
+#   2 means a usage error, including a flag with a missing or empty value. Sections M and I never change the exit code.
 set -u
 REPO=
 REGISTER=
@@ -86,10 +86,21 @@ def main():
     local = {}
     for l in git("for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads").splitlines():
         sha, name = l.split(" ", 1); local[name] = sha
-    wt_branch = {}; cur = None
-    for l in git("worktree", "list", "--porcelain").splitlines():
-        if l.startswith("worktree "): cur = l[9:]
-        elif l.startswith("branch refs/heads/"): wt_branch.setdefault(l[18:], []).append(cur)
+    wt_branch = {}
+    worktrees = []
+    # NUL separators keep worktree paths unquoted and mark block boundaries with an empty field.
+    for block in git("worktree", "list", "--porcelain", "-z").split("\0\0"):
+        if not block:
+            continue
+        worktree, *fields = block.split("\0")
+        path = worktree[9:]
+        wt_head = ""
+        for field in fields:
+            if field.startswith("HEAD "):
+                wt_head = field[5:]
+            elif field.startswith("branch refs/heads/"):
+                wt_branch.setdefault(field[18:], []).append(path)
+        worktrees.append((path, wt_head, "detached" in fields))
     text = open(reg).read(); lines = text.splitlines()
     NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
     HEX = re.compile(r"\b[0-9a-f]{7,40}\b")
@@ -109,11 +120,24 @@ def main():
         # chain (merged in through a merge) or recorded LANDED. Bare ancestry is not a landing: a branch on the chain
         # was created from a line commit, or fast-forwarded onto it.
         return is_anc(sha) and (sha not in firstparent or word == "LANDED")
-    A, B, C, D, E, F, M, I, P = ([] for _ in range(9))
+    A, B, C, D, E, F, G, M, I, P = ([] for _ in range(10))
+    known6 = set()
+    seen6 = False
     rows = []; sect = None; head = None; per_table = {2: 0, 3: 0}; seen_table = set()
     for i, l in enumerate(lines, 1):
         m = re.match(r"^## (\d+)\.", l)
-        if m: sect = int(m.group(1)); head = None; continue
+        if m:
+            sect = int(m.group(1))
+            head = None
+            if sect == 6:
+                seen6 = True
+            continue
+        if sect == 6 and l.startswith("Known:"):
+            known = re.match(r"^Known: (\S+) DETACHED(?=[ ,]|$)", l)
+            if not known or not NAME.fullmatch(known.group(1)):
+                P.append(f'line {i} (§6): a Known: line not of the form "Known: <worktree> DETACHED …": {l[:60]!r}')
+            else:
+                known6.add(known.group(1))
         if sect not in (2, 3): continue
         if not l.startswith("|"):
             if l.lstrip().startswith("|"):
@@ -146,6 +170,22 @@ def main():
         if s not in seen_table: P.append(f"§{s}: no table found (sections renumbered or removed?)")
         elif per_table[s] == 0 and not any(p.startswith("line") and f"(§{s})" in p for p in P):
             P.append(f"§{s}: the table has no rows")
+    if not seen6:
+        P.append('§6: no "## 6." section found (sections renumbered or removed?)')
+    else:
+        for path, wt_head, detached in worktrees[1:]:
+            if not detached:
+                continue
+            status = subprocess.run(
+                ["git", "--no-optional-locks", "-C", path, "status", "--porcelain"], capture_output=True, text=True
+            )
+            if status.returncode != 0:
+                P.append(f"detached worktree {path}: git status failed (exit {status.returncode}): {status.stderr.strip()[:120]}")
+                continue
+            n = len(status.stdout.splitlines())
+            name = os.path.basename(path)
+            if n and name not in known6:
+                G.append(f"`{name}`: detached at {wt_head[:10]}, {n} uncommitted path(s), worktree {path}; no §6 Known: line")
     rowstate = {}; compared = 0; nosha = 0
     for i, sect, names, shas, word, state in rows:
         for n, s in zip(names, shas):
@@ -193,10 +233,11 @@ def main():
     sec("D. Landed by measurement, row not LANDED / DELETED / superseded / backup / PROTECTED", D)
     sec("E. Worktrees on a branch the register never names", E)
     sec("F. Row state contradicts git (DELETED but present; LANDED but not an ancestor)", F)
+    sec("G. Dirty detached worktrees with no §6 Known: line", G)
     sec("M. Moved since recorded (FLYING / APPROACH rows; exit unaffected)", M)
     sec("I. Information (exit unaffected)", I)
     for x in P: print(f"branch-drift: INCOMPLETE: {x}", file=sys.stderr)
-    write(body, 3 if P else (1 if (A or B or C or D or E or F) else 0))
+    write(body, 3 if P else (1 if (A or B or C or D or E or F or G) else 0))
 try:
     main()
 except SystemExit:

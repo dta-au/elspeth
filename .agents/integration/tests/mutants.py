@@ -292,6 +292,18 @@ MUT = [
         "if not a.check and os.path.isdir(sched):",
         "if False:",
     ),
+    (
+        "M55 section G is not folded into alerts",
+        "K93-drift-g-entry-folds-into-alert",
+        'for s in "ABCDEFG":',
+        'for s in "ABCDEF":',
+    ),
+    (
+        "M56 a drift report without section G is accepted",
+        "K94-drift-report-missing-only-g-exit3",
+        'missing = [s for s in "PABCDEFGMI" if s not in sections]',
+        'missing = [s for s in "PABCDEFMI" if s not in sections]',
+    ),
 ]
 
 # (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"
@@ -326,6 +338,30 @@ DRIFT_MUT = [
         "D23-flag-with-no-value-or-an-empty-value-exit2",
         'if [ -z "$2" ]; then',
         "if false; then",
+    ),
+    (
+        "DM6 a known name prefix covers a dirty detached worktree",
+        "D33-known-name-prefix-does-not-cover-dirty-detached-worktree",
+        "if n and name not in known6:",
+        "if n and not any(name.startswith(known) for known in known6):",
+    ),
+    (
+        "DM7 a malformed known line is accepted",
+        "D29-malformed-known-line-exit3-names-line",
+        """P.append(f'line {i} (§6): a Known: line not of the form "Known: <worktree> DETACHED …": {l[:60]!r}')""",
+        "pass",
+    ),
+    (
+        "DM8 failed git status is treated as clean",
+        "D31-unreadable-detached-worktree-exit3-names-path",
+        'P.append(f"detached worktree {path}: git status failed (exit {status.returncode}): {status.stderr.strip()[:120]}")',
+        "pass",
+    ),
+    (
+        "DM9 the main checkout is checked for dirty detached drift",
+        "D34-dirty-detached-main-checkout-is-silent",
+        "for path, wt_head, detached in worktrees[1:]:",
+        "for path, wt_head, detached in worktrees:",
     ),
 ]
 

@@ -96,6 +96,13 @@ class Fx:
     def sha(self, ref):
         return self.g("rev-parse", "--short=10", ref)
 
+    def detached(self, name, *, dirty=False):
+        path = os.path.join(self.dir, name)
+        self.g("worktree", "add", "-q", "--detach", path, LINE)
+        if dirty:
+            write(os.path.join(path, "untracked.txt"), "uncommitted\n")
+        return path
+
     def register(self):
         s = self.sha
         return f"""# BRANCH REGISTER (fixture)
@@ -122,6 +129,9 @@ class Fx:
 ## 4. Landed: cleanup only
 
 By name: landed1, landed2, and the last one is rel/9.9.
+
+## 6. Detached worktrees
+
 """
 
     def mkreg(self, edit=None):
@@ -556,6 +566,100 @@ def _(fx):
     fx.out, fx.err = r.stdout, r.stderr
     ok = r.returncode == 0 and r.stdout.startswith("usage: branch-drift.sh --register FILE")
     return ok, f"rc={r.returncode} stdout={r.stdout.strip()[:120]!r}"
+
+
+@case("D25-dirty-detached-with-known-line-is-silent")
+def _(fx):
+    fx.detached("wt-x", dirty=True)
+    fx.mkreg(lambda t: t + "Known: wt-x DETACHED, retained for later\n")
+    rc = fx.run()
+    g = fx.sec("G")
+    return rc == 0 and g == ["- none"], f"rc={rc} G={g}"
+
+
+@case("D26-dirty-detached-without-known-line-is-drift")
+def _(fx):
+    path = fx.detached("wt-x", dirty=True)
+    write(os.path.join(path, "f"), "modified\n")
+    fx.mkreg()
+    rc = fx.run()
+    g = fx.sec("G")
+    expected = f"- `wt-x`: detached at {fx.sha(LINE)}, 2 uncommitted path(s), worktree {path}; no §6 Known: line"
+    return rc == 1 and g == [expected], f"rc={rc} G={g}"
+
+
+@case("D27-clean-detached-without-known-line-is-silent")
+def _(fx):
+    fx.detached("wt-x")
+    fx.mkreg()
+    rc = fx.run()
+    g = fx.sec("G")
+    return rc == 0 and g == ["- none"], f"rc={rc} G={g}"
+
+
+@case("D28-dirty-detached-name-in-register-prose-is-drift")
+def _(fx):
+    fx.detached("wt-x", dirty=True)
+    fx.mkreg(lambda t: t.replace("| HOLDING |", "| HOLDING (see wt-x) |", 1))
+    rc = fx.run()
+    return rc == 1 and fx.has("G", "`wt-x`:"), f"rc={rc} G={fx.sec('G')}"
+
+
+@case("D29-malformed-known-line-exit3-names-line")
+def _(fx):
+    entry = "Known: something-not-matching"
+    fx.mkreg(lambda t: t + entry + "\n")
+    line = read(fx.reg).splitlines().index(entry) + 1
+    rc = fx.run()
+    p = fx.sec("P")
+    expected = f'- line {line} (§6): a Known: line not of the form "Known: <worktree> DETACHED …": {entry!r}'
+    return rc == 3 and p == [expected], f"rc={rc} P={p}"
+
+
+@case("D30-missing-section6-exit3-names-section")
+def _(fx):
+    path = fx.detached("wt-x")
+    shutil.rmtree(path)
+    fx.mkreg(lambda t: t.partition("## 6.")[0])
+    rc = fx.run()
+    p = fx.sec("P")
+    return rc == 3 and p == ['- §6: no "## 6." section found (sections renumbered or removed?)'], f"rc={rc} P={p}"
+
+
+@case("D31-unreadable-detached-worktree-exit3-names-path")
+def _(fx):
+    path = fx.detached("wt-x")
+    shutil.rmtree(path)
+    fx.mkreg(lambda t: t + "Known: wt-x DETACHED\n")
+    rc = fx.run()
+    ok = rc == 3 and fx.has("P", f"detached worktree {path}: git status failed (exit ") and fx.sec("G") == ["- none"]
+    return ok, f"rc={rc} P={fx.sec('P')} G={fx.sec('G')}"
+
+
+@case("D32-known-line-without-a-worktree-is-silent")
+def _(fx):
+    fx.mkreg(lambda t: t + "Known: wt-x DETACHED retained for later\n")
+    rc = fx.run()
+    p, g = fx.sec("P"), fx.sec("G")
+    return rc == 0 and p == g == ["- none"], f"rc={rc} P={p} G={g}"
+
+
+@case("D33-known-name-prefix-does-not-cover-dirty-detached-worktree")
+def _(fx):
+    fx.detached("wt-ab", dirty=True)
+    fx.mkreg(lambda t: t + "Known: wt-a DETACHED\n")
+    rc = fx.run()
+    return rc == 1 and fx.has("G", "`wt-ab`:"), f"rc={rc} G={fx.sec('G')}"
+
+
+@case("D34-dirty-detached-main-checkout-is-silent")
+def _(fx):
+    fx.g("checkout", "-q", "--detach", LINE)
+    write(os.path.join(fx.repo, "untracked.txt"), "uncommitted\n")
+    fx.mkreg()
+    rc = fx.run()
+    g = fx.sec("G")
+    return rc == 0 and g == ["- none"], f"rc={rc} G={g}"
 
 
 def main():
