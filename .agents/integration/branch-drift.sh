@@ -2,7 +2,10 @@
 # branch-drift.sh: compare BRANCH-REGISTER.md with git, read-only, and write BRANCH-DRIFT.md beside the register.
 # Never fetches, prunes, or writes refs or worktrees. Compares LOCAL branches and the worktrees on them with the
 # register's §2 and §3 tables. Dirty detached worktrees are compared by name against §6 Known: lines, excluding the
-# main checkout. "Landed" means an ancestor of the LOCAL line ref that is off its first-parent chain (merged in) or
+# main checkout. Untracked files always count (--untracked-files=all).
+# A dirty detached worktree with a shared name is reported.
+# A removed (prunable) detached worktree is a G entry.
+# "Landed" means an ancestor of the LOCAL line ref that is off its first-parent chain (merged in) or
 # recorded LANDED. A branch on the chain is reported in I. A row marked LANDED is checked against plain ancestry (F).
 #   branch-drift.sh --register FILE [--repo PATH] [--line REF]
 #   --register  required: the BRANCH-REGISTER.md to compare; BRANCH-DRIFT.md is written beside it.
@@ -15,9 +18,11 @@
 # same order. "Is this branch named at all" is a whole-token search of the whole file (§4's prose list counts; a
 # name may be followed by "." or ","). In §6, Known: lines have the form `Known: <worktree-name> DETACHED`.
 # The name follows the same rules as a branch name. DETACHED must end the line or be followed by a space or comma.
+# Any `## ` heading ends the current section.
 # EXIT 0 means no drift. 1 means drift (sections A-G have entries). 3 means the report is INCOMPLETE (section P).
 #   Causes include an unreadable row or table, a missing header column, an empty table, a missing register, a malformed
-#   §6 Known: line, a missing §6 section, a failed `git status` in a detached worktree, or a tool failure (bad --line or --repo).
+#   §6 Known: line, a missing §6 section, or a tool failure (bad --line or --repo).
+#   A status failure on a present detached worktree is exit 3.
 #   2 means a usage error, including a flag with a missing or empty value. Sections M and I never change the exit code.
 set -u
 REPO=
@@ -61,6 +66,7 @@ fi
 OUT=$(dirname "$REGISTER")/BRANCH-DRIFT.md
 python3 -I - "$REPO" "$REGISTER" "$LINE" "$OUT" <<'PY'
 import os, re, subprocess, sys, tempfile, time, traceback
+from collections import Counter
 repo, reg, line, out = sys.argv[1:5]
 # --- vocabulary: the register header's states ---------------------------------------------------------------
 ACTIVE = ("FLYING", "HOLDING", "APPROACH")        # an owner is on it: commits ahead of the line are expected
@@ -100,7 +106,8 @@ def main():
                 wt_head = field[5:]
             elif field.startswith("branch refs/heads/"):
                 wt_branch.setdefault(field[18:], []).append(path)
-        worktrees.append((path, wt_head, "detached" in fields))
+        prunable = any(field == "prunable" or field.startswith("prunable ") for field in fields)
+        worktrees.append((path, wt_head, "detached" in fields, prunable))
     text = open(reg).read(); lines = text.splitlines()
     NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
     HEX = re.compile(r"\b[0-9a-f]{7,40}\b")
@@ -125,9 +132,9 @@ def main():
     seen6 = False
     rows = []; sect = None; head = None; per_table = {2: 0, 3: 0}; seen_table = set()
     for i, l in enumerate(lines, 1):
-        m = re.match(r"^## (\d+)\.", l)
-        if m:
-            sect = int(m.group(1))
+        if l.startswith("## "):
+            m = re.match(r"^## (\d+)\.", l)
+            sect = int(m.group(1)) if m else None
             head = None
             if sect == 6:
                 seen6 = True
@@ -172,20 +179,35 @@ def main():
             P.append(f"§{s}: the table has no rows")
     if not seen6:
         P.append('§6: no "## 6." section found (sections renumbered or removed?)')
-    else:
-        for path, wt_head, detached in worktrees[1:]:
-            if not detached:
-                continue
-            status = subprocess.run(
-                ["git", "--no-optional-locks", "-C", path, "status", "--porcelain"], capture_output=True, text=True
+    detached_worktrees = [(path, wt_head, prunable) for path, wt_head, detached, prunable in worktrees[1:] if detached]
+    name_counts = Counter(os.path.basename(path) for path, _, _ in detached_worktrees)
+    for path, wt_head, prunable in detached_worktrees:
+        name = os.path.basename(path)
+        if prunable:
+            G.append(
+                f"`{name}`: detached worktree registered at {path}, but its directory is gone; "
+                f"prune the registration with scripts/worktree-cleanup.sh --path {path} (dry run, then --execute) or git worktree prune"
             )
-            if status.returncode != 0:
-                P.append(f"detached worktree {path}: git status failed (exit {status.returncode}): {status.stderr.strip()[:120]}")
-                continue
-            n = len(status.stdout.splitlines())
-            name = os.path.basename(path)
-            if n and name not in known6:
-                G.append(f"`{name}`: detached at {wt_head[:10]}, {n} uncommitted path(s), worktree {path}; no §6 Known: line")
+            continue
+        if not seen6:
+            continue
+        status = subprocess.run(
+            ["git", "--no-optional-locks", "-C", path, "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True
+        )
+        if status.returncode != 0:
+            P.append(f"detached worktree {path}: git status failed (exit {status.returncode}): {status.stderr.strip()[:120]}")
+            continue
+        n = len(status.stdout.splitlines())
+        if not n:
+            continue
+        k = name_counts[name]
+        if k > 1:
+            G.append(
+                f"`{name}`: detached at {wt_head[:10]}, {n} uncommitted path(s), worktree {path}; "
+                f"{k} detached worktrees share this name, so a §6 Known: line cannot identify it"
+            )
+        elif name not in known6:
+            G.append(f"`{name}`: detached at {wt_head[:10]}, {n} uncommitted path(s), worktree {path}; no §6 Known: line")
     rowstate = {}; compared = 0; nosha = 0
     for i, sect, names, shas, word, state in rows:
         for n, s in zip(names, shas):

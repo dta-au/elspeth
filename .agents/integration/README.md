@@ -69,7 +69,12 @@ change the exit code.
 
 Section G lists dirty detached worktrees outside the main checkout whose exact
 name has no §6 entry of the form `Known: <worktree-name> DETACHED`, with a space,
-comma, or end of line after `DETACHED`.
+comma, or end of line after `DETACHED`. Untracked files always count, whatever
+the git config says. A dirty detached worktree whose directory name another
+detached worktree shares is listed whatever §6 says, since one name cannot
+identify it. A detached worktree whose directory is gone (git marks it
+prunable) is listed too, with how to prune it. A `git status` that fails on a
+worktree that is still present makes the report incomplete (exit 3).
 
 ## The lane folder
 
