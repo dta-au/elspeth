@@ -46,6 +46,10 @@ The full history is in the repository's releases and commit history.
 - Scripts: `scripts/worktree-cleanup.sh --execute --delete-branches` now refuses to run (exit 2) unless `--branch` or `--path` names what to delete; an unfiltered dry run still previews worktree removals and notes that branch deletion needs a filter. An IGNORED worktree shows `-` under AHEAD and its item count on the holds line, and an ignored directory that contains only directories no longer holds a tree.
 - Scripts: `scripts/worktree-cleanup.sh` now counts a branch as landed only when its tip is reachable from the base and off the base's first-parent chain. A branch cut from the line with no commits of its own (or landed by fast-forward) now classifies FRESH and is kept; a fast-forward landing is removed only with a `--superseded` verdict. Merged local branches with no worktree are listed as LANDED-REF and are deleted only when named with `--branch` together with `--delete-branches --execute`.
 
+### Changed
+
+- The Composer advisor's hint and checkpoint requests are built as one typed, immutable record with a fixed set of triggers, in place of an untyped argument mapping; ownership of transcripts, reviews and summary parts is checked when the record is built. The provider request is unchanged.
+
 ### Fixed
 
 - Inline file custody now confirms, after it re-reads a settled file, that the composer still holds the session. When another server instance took the session over during that check, custody could report a file the new owner had legitimately changed or removed as an audit integrity failure, or report a file as settled for a request that no longer held the session. It now reports that the session was lost, and the request ends with the ordinary "reload and resubmit" message.
