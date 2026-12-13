@@ -40,7 +40,7 @@ def repo(tmp_path: Path) -> Path:
     for key, value in (("user.name", "Cleanup Test"), ("user.email", "c@example.invalid"), ("commit.gpgsign", "false")):
         _git(main, "config", key, value)
     _git(main, "config", "core.hooksPath", str(tmp_path / "no-hooks"))
-    _commit(main, ".gitignore", ".env\n")
+    _commit(main, ".gitignore", ".env\n/scratch*\n")
     wts = tmp_path / "wt"
     for branch in ("one", "two", "reimpl"):
         _git(main, "worktree", "add", "--quiet", "-b", branch, str(wts / branch))
@@ -87,12 +87,50 @@ def _verdicts(tmp_path: Path, *lines: str) -> Path:
     return path
 
 
+# --- branch deletion -------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("with_verdicts", [False, True], ids=["no-verdicts", "superseded"])
+def test_delete_branches_execute_requires_a_filter(repo: Path, tmp_path: Path, with_verdicts: bool) -> None:
+    gone = tmp_path / "wt" / "gone"
+    _git(repo, "worktree", "add", "--quiet", "-b", "gone", str(gone))
+    shutil.rmtree(gone)
+    listing = _git(repo, "worktree", "list", "--porcelain")
+    branches = _branches(repo)
+    args = ["--execute", "--delete-branches"]
+    if with_verdicts:
+        verdicts = _verdicts(tmp_path, "bare\tlead\tdropped", "reimpl\tlead\treimplemented")
+        args.extend(("--superseded", str(verdicts)))
+
+    result = _run(repo, *args)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "--branch" in result.stderr and "--path" in result.stderr
+    assert "RUN " not in result.stdout
+    assert (tmp_path / "wt" / "one").is_dir()
+    assert (tmp_path / "wt" / "reimpl").is_dir()
+    assert _branches(repo) == branches
+    assert _git(repo, "worktree", "list", "--porcelain") == listing
+
+
+def test_delete_branches_unfiltered_dry_run_previews_worktrees_only(repo: Path, tmp_path: Path) -> None:
+    verdicts = _verdicts(tmp_path, "bare\tlead\tdropped", "reimpl\tlead\treimplemented")
+    result = _run(repo, "--delete-branches", "--superseded", str(verdicts))
+    assert result.returncode == 0, result.stderr
+    for name in ("one", "two", "reimpl"):
+        assert f"WOULD git worktree remove {tmp_path / 'wt' / name} " in result.stdout
+    assert [line for line in result.stdout.splitlines() if line.startswith("NOTE  ")] == [
+        "NOTE  branch deletion needs --branch or --path; add one to see and run it"
+    ]
+    assert "WOULD git branch -D" not in result.stdout
+
+
 # --- --branch ---------------------------------------------------------------------------------------------------
 
 
 def test_branch_filter_deletes_one_bare_superseded_branch_and_nothing_else(repo: Path, tmp_path: Path) -> None:
     verdicts = _verdicts(tmp_path, "bare\tlead\tdropped", "reimpl\tlead\treimplemented")
-    unfiltered = _run(repo, "--superseded", str(verdicts), "--delete-branches")
+    unfiltered = _run(repo, "--superseded", str(verdicts))
     assert unfiltered.returncode == 0, unfiltered.stderr
     # control: without the filter, the same request would remove both landed worktrees and the listed one
     for name in ("one", "two", "reimpl"):
@@ -109,12 +147,12 @@ def test_branch_filter_deletes_one_bare_superseded_branch_and_nothing_else(repo:
 
 
 def test_branch_filter_limits_worktree_removal(repo: Path, tmp_path: Path) -> None:
+    branches = _branches(repo)
     done = _run(repo, "--branch", "one", "--delete-branches", "--execute")
     assert done.returncode == 0, done.stdout + done.stderr
     assert not (tmp_path / "wt" / "one").exists()
-    assert "one" not in _branches(repo)
     assert (tmp_path / "wt" / "two").is_dir(), "an unnamed REMOVABLE worktree is left alone"
-    assert "two" in _branches(repo)
+    assert _branches(repo) == branches - {"one"}
     assert set(_rows(done.stdout)) == {"one"}
 
 
@@ -202,6 +240,16 @@ def test_absolute_and_star_globs_still_filter(repo: Path, tmp_path: Path) -> Non
         assert set(_rows(result.stdout)) == {"one"}
 
 
+def test_delete_branches_with_path_limits_removal(repo: Path, tmp_path: Path) -> None:
+    branches = _branches(repo)
+    result = _run(repo, "--path", "*/one", "--delete-branches", "--execute")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _rows(result.stdout) == {"one": "REMOVABLE"}
+    assert not (tmp_path / "wt" / "one").exists()
+    assert (tmp_path / "wt" / "two").is_dir()
+    assert _branches(repo) == branches - {"one"}
+
+
 # --- the base ---------------------------------------------------------------------------------------------------
 
 
@@ -240,13 +288,13 @@ def test_chosen_base_is_not_warned_about(repo: Path, how: str) -> None:
 
 
 @pytest.mark.parametrize("branch", ["integration/line", "release/1.0", "main"])
-@pytest.mark.parametrize("flags", [(), ("--discard-ignored",), ("--branch", "{branch}")])
+@pytest.mark.parametrize("flags", [("--path", "{tree}"), ("--path", "{tree}", "--discard-ignored"), ("--branch", "{branch}")])
 def test_worktree_on_a_protected_branch_is_never_removed(repo: Path, tmp_path: Path, branch: str, flags: tuple[str, ...]) -> None:
     # a line's fast-forward worktree sits at the base tip: landed in itself, clean, and still never removable
     tree = tmp_path / "wt" / branch.replace("/", "-")
     _git(repo, "worktree", "add", "--quiet", "-b", branch, str(tree), "dev")
     (tree / ".env").write_text("SOME_SETTING=1\n", encoding="utf-8")  # ignored content, for --discard-ignored
-    args = [flag.format(branch=branch) for flag in flags]
+    args = [flag.format(branch=branch, tree=tree) for flag in flags]
     done = _run(repo, *args, "--delete-branches", "--execute")
     assert done.returncode == 0, done.stdout + done.stderr
     assert _rows(done.stdout)[branch] == "PROTECTED"
@@ -289,3 +337,69 @@ def test_empty_env_beside_other_ignored_content_still_holds(repo: Path, tmp_path
     (one / "node_modules").mkdir()
     (one / "node_modules" / "pkg.js").write_text("x", encoding="utf-8")
     assert _rows(_run(repo).stdout)["one"] == "IGNORED"
+
+
+# --- ignored entries -------------------------------------------------------------------------------------------
+
+
+def test_ignored_row_reports_ahead_and_held_item_count(repo: Path, tmp_path: Path) -> None:
+    one = tmp_path / "wt" / "one"
+    for name in ("scratch-a", "scratch-b", "scratch-c", "scratch-d"):
+        (one / name).touch()
+
+    result = _run(repo, "--branch", "one")
+
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    row = next(line.split(maxsplit=4) for line in lines if line.startswith("IGNORED"))
+    assert row == ["IGNORED", "-", "NO-VENV", "one", str(one)]
+    holds = next(line.split() for line in lines if line.lstrip().startswith("holds"))
+    assert holds == ["holds", "4", "item(s):", "scratch-a", "scratch-b", "scratch-c"]
+
+
+@pytest.mark.parametrize(
+    ("contents", "expected"), [("empty", "REMOVABLE"), ("empty-subdirs", "REMOVABLE"), ("file", "IGNORED"), ("symlink", "IGNORED")]
+)
+def test_ignored_directory_classification(repo: Path, tmp_path: Path, contents: str, expected: str) -> None:
+    one = tmp_path / "wt" / "one"
+    scratch = one / "scratch"
+    scratch.mkdir()
+    if contents != "empty":
+        nested = scratch / "nested" / "deeper"
+        nested.mkdir(parents=True)
+        if contents == "file":
+            (nested / "work.txt").touch()
+        elif contents == "symlink":
+            (nested / "link").symlink_to(tmp_path / "absent-target")
+    assert _git(one, "status", "--porcelain", "--ignored=matching") == "!! scratch/"
+
+    result = _run(repo, "--branch", "one")
+
+    assert result.returncode == 0, result.stderr
+    assert _rows(result.stdout) == {"one": expected}, result.stdout
+
+
+def test_ignored_symlink_to_empty_directory_holds_the_tree(repo: Path, tmp_path: Path) -> None:
+    one = tmp_path / "wt" / "one"
+    target = tmp_path / "empty-target"
+    target.mkdir()
+    (one / "scratch").symlink_to(target, target_is_directory=True)
+    assert _git(one, "status", "--porcelain", "--ignored=matching") == "!! scratch"
+
+    result = _run(repo, "--branch", "one")
+
+    assert result.returncode == 0, result.stderr
+    assert _rows(result.stdout) == {"one": "IGNORED"}, result.stdout
+
+
+def test_failed_ignored_directory_probe_holds_the_tree(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "wt" / "one" / "scratch").mkdir()
+    failing_find = tmp_path / "find"
+    failing_find.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    failing_find.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+
+    result = _run(repo, "--branch", "one")
+
+    assert result.returncode == 0, result.stderr
+    assert _rows(result.stdout) == {"one": "IGNORED"}, result.stdout

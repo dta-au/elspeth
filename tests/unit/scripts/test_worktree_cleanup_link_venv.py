@@ -95,6 +95,6 @@ def test_link_venv_dry_run_changes_nothing(repo: dict[str, Path]) -> None:
 def test_link_venv_with_a_removal_option_is_refused(repo: dict[str, Path], extra: list[str]) -> None:
     result = _run(repo["main"], "--execute", "--link-venv", *extra)
     assert result.returncode == 2
-    assert "removes nothing" in result.stderr
+    assert "repair links only: a repair run removes nothing" in result.stderr
     assert repo["fresh"].is_dir()
     assert not (repo["fresh"] / ".venv").exists()

@@ -82,7 +82,7 @@ def test_without_verdicts_unlanded_branches_stay(repo: Path) -> None:
 
 def test_listed_branch_is_superseded_and_removed(repo: Path, tmp_path: Path) -> None:
     verdicts = _verdicts(tmp_path, "reimpl\tlead\tdev@abc reimplements it", "dirty\tlead\tsame", "bare\tlead\tdropped")
-    dry = _run(repo, "--superseded", str(verdicts), "--delete-branches")
+    dry = _run(repo, "--superseded", str(verdicts))
     assert dry.returncode == 0, dry.stderr
     rows = _rows(dry.stdout)
     assert rows["reimpl"] == "SUPERSEDED"
@@ -91,7 +91,21 @@ def test_listed_branch_is_superseded_and_removed(repo: Path, tmp_path: Path) -> 
     assert "superseded: verified-by lead; evidence dev@abc reimplements it" in dry.stdout
     assert (tmp_path / "wt" / "reimpl").is_dir(), "the dry run changed nothing"
 
-    done = _run(repo, "--superseded", str(verdicts), "--delete-branches", "--execute")
+    done = _run(
+        repo,
+        "--superseded",
+        str(verdicts),
+        "--delete-branches",
+        "--execute",
+        "--branch",
+        "landed",
+        "--branch",
+        "reimpl",
+        "--branch",
+        "dirty",
+        "--branch",
+        "bare",
+    )
     assert done.returncode == 0, done.stdout + done.stderr
     branches = set(_git(repo, "branch", "--format=%(refname:short)").split())
     assert not (tmp_path / "wt" / "reimpl").exists()
