@@ -381,7 +381,8 @@ Traffic control (the ATC) keeps the live picture of every work package,
 branch and bug, measures overlaps, proposes the landing order and reports
 collisions; it rules nothing. It answers to the lead integrator, which
 defines its boundaries [M 2026-12-14], and it is the main operator of the
-landing scheduler where one exists [M 2026-12-14]. Its working brief is
+landing scheduler (`.agents/integration/scheduler.py`) where one exists
+[M 2026-12-14]. Its working brief is
 `docs/maintainer/integration-team/atc.md`.
 
 - **Why the role exists.** [M 2026-12-13] Track every branch from take-off, not from when it is about to land.
@@ -390,7 +391,8 @@ landing scheduler where one exists [M 2026-12-14]. Its working brief is
   discipline and forethought. The maintainer added the role because one lead holding strategy, landing and
   tracking together was spread too thin.
 - **Register checks.** The ATC runs the tracking and drift scripts after every
-  register edit; both exit 0.
+  register edit; both exit 0. The drift script is
+  `.agents/integration/branch-drift.sh`.
 - **Set tools.** Set-intersection tools run under the C locale.
 - **Cleanup.** Cleanup is executed by whoever the lead concurs with (section
   8); the ATC marks the rows from its own measurement and deletes only under
@@ -767,6 +769,9 @@ Never use the question dialog tool.
   `run.conf`), the current-rulings file, the ledger, the briefs, numbered
   instruction files for builders (section 3), each lane's `HANDOFF.md`, the
   three registers (ATC-edited), and `logs/` with every run's `.log` and `.exit` file.
+  The landing scheduler and the drift script are not kept in the folder: they
+  are tracked in `.agents/integration/` (see its README) and read the
+  registers and the scheduler's data files from here.
 - **The current-rulings file** is the one copy of the rulings in force for
   the run, labelled by kind. Every lane reads it on every start and resume;
   relays point at it instead of restating rulings. Superseded rulings are
@@ -1884,7 +1889,8 @@ and there are no tutorial-special paths. Read them there.
 - [ ] Read your log, the three registers, the current-rulings file and the tail of the ledger.
 - [ ] Take over the registers on the lead's word; record the time; back them up outside the repo.
 - [ ] Run the tracking and drift scripts. Both must exit 0, and the register's counts must equal the tracking
-      script's.
+      script's. The drift script and the landing scheduler are in
+      `.agents/integration/`.
 - [ ] Measure overlaps and trial merges for every branch in flight, with controls.
 - [ ] Make the landing order a single table; point every other file at it.
 - [ ] Tell every lane, by listed name, to copy you on state changes.
