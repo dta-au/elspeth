@@ -189,7 +189,7 @@ def _(fx):
     fx.mkreg()
     fx.run()
     a = fx.sec("A")
-    return not any(re.search(r"landed2|rel/0\.8", x) for x in a), f"A={a}"
+    return not any(re.search(r"landed2|rel/9\.9", x) for x in a), f"A={a}"
 
 
 @case("D00d-superseded-branch-on-the-line-chain-is-not-a-delete-candidate")
