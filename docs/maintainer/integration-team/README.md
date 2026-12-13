@@ -28,27 +28,40 @@ Rules for these files:
 
 ## Standing up a run
 
-Start each session in its own terminal, from the repository root. Start command and control first (the lead integrator and the ATC), then the other two leadership roles, then the lanes once the lead and the ATC are answering. A lane that cannot identify a responsive lead and ATC stops (`lane-worker.md`); the leadership roles keep working, since their scope cannot land a branch.
+Start each session in its own terminal. In every terminal, paste the setup block first: it copies each role file from the integration line into a private folder and defines the startup prompts, and repeating the copy is harmless. Then paste that terminal's launch line. Start command and control first (the lead integrator and the ATC), then the other two leadership roles, then the lanes once the lead and the ATC are answering. A lane that cannot identify a responsive lead and ATC stops (`lane-worker.md`); the leadership roles keep working, since their scope cannot land a branch.
 
 ```bash
+# Setup block: paste in every terminal
 cd "$(git rev-parse --show-toplevel)"
 P=docs/maintainer/integration-team
+L=$(git config elspeth.integrationBranch)   # the integration line, set by the lead
+R=~/.pt/roles; mkdir -p "$R"
+if [ -n "$L" ]; then
+  for f in lead-integrator atc architect policy-and-coordination tooling-specialist lane-worker; do
+    git show "$L:$P/$f.md" > "$R/$f.md" || echo "FAILED: $f.md not read from $L"
+  done
+else
+  echo "STOP: no integration line is set (git config elspeth.integrationBranch <line>)"
+fi
+START='Cold start. 1) Without reading any file, quote the first bullet of your role text from your system prompt. If you cannot, tell the operator ADDENDUM MISSING and stop. 2) List the agents. If another session has your listed name, tell the operator DUPLICATE NAME and stop. 3) Read the integration book from the line (git show "$(git config elspeth.integrationBranch):docs/maintainer/integration-book.md"): its short version and the sections its index names for your role. 4) Find the sessions listed as "Integration Lead" and "ATC". 5) A lane registers with the ATC by message. 6) Send "READY <your listed name>" to "Integration Lead". Then stand by: build nothing, start no runs and edit nothing until the lead briefs you.'
+LEAD='Cold start. 1) Without reading any file, quote the first bullet of your role text from your system prompt. If you cannot, tell the operator ADDENDUM MISSING and stop. 2) List the agents. If another session has your listed name, tell the operator DUPLICATE NAME and stop. 3) Read the integration book from the line (git show "$(git config elspeth.integrationBranch):docs/maintainer/integration-book.md"). 4) Expect "READY" from ATC, Architect, Policy and Coordination, Lane A, Lane B and, if started, Tooling. A role with no READY after 15 minutes did not start: check the list of agents and tell the operator which one. 5) Then stand by for direction from the maintainer.'
 
 # The four leadership sessions (the lead and the ATC are command and control; only lanes stop without them)
-claude -n "Integration Lead" --remote-control "Integration Lead" --append-system-prompt-file "$P/lead-integrator.md"
-claude -n "ATC"              --remote-control "ATC"              --append-system-prompt-file "$P/atc.md"
-claude -n "Architect"        --remote-control "Architect"        --append-system-prompt-file "$P/architect.md"
-claude -n "Policy and Coordination" --remote-control "Policy and Coordination" --append-system-prompt-file "$P/policy-and-coordination.md"
+claude -n "Integration Lead" --remote-control "Integration Lead" --append-system-prompt-file "$R/lead-integrator.md" "Your listed name is Integration Lead. $LEAD"
+claude -n "ATC" --remote-control "ATC" --append-system-prompt-file "$R/atc.md" "Your listed name is ATC. $START"
+claude -n "Architect" --remote-control "Architect" --append-system-prompt-file "$R/architect.md" "Your listed name is Architect. $START"
+claude -n "Policy and Coordination" --remote-control "Policy and Coordination" --append-system-prompt-file "$R/policy-and-coordination.md" "Your listed name is Policy and Coordination. $START"
 
 # Optional: the integration tooling specialist
-claude -n "Tooling"          --remote-control "Tooling"          --append-system-prompt-file "$P/tooling-specialist.md"
+claude -n "Tooling" --remote-control "Tooling" --append-system-prompt-file "$R/tooling-specialist.md" "Your listed name is Tooling. $START"
 
 # Two lanes
-claude -n "Lane A"           --remote-control "Lane A"           --append-system-prompt-file "$P/lane-worker.md"
-claude -n "Lane B"           --remote-control "Lane B"           --append-system-prompt-file "$P/lane-worker.md"
+claude -n "Lane A" --remote-control "Lane A" --append-system-prompt-file "$R/lane-worker.md" "Your listed name is Lane A. $START"
+claude -n "Lane B" --remote-control "Lane B" --append-system-prompt-file "$R/lane-worker.md" "Your listed name is Lane B. $START"
 ```
 
-- Give each session a distinct name: sessions address each other by listed name, so two sessions with one name are ambiguous.
+- The role files come from the integration line, not from the checkout you start in, so every session runs the role text the line carries. They are copied at launch; a role file that changes on the line reaches a running session only by the resume step below.
+- Give each session a distinct name: sessions address each other by listed name, so two sessions with one name are ambiguous. Step 2 of the startup prompt checks for this.
 - To give a role an updated file and keep its history, resume it with the flag (`claude --resume <id> --append-system-prompt-file …`) and then run `/compact` in it. Resume alone keeps the role text the session was first launched with; the new file takes effect at the next compaction (both measured). To check which text a session carries, ask it to quote a line from the file without using a tool, and trust the answer only if it has not read the file in that conversation. Use `--append-system-prompt-file`: `--append-system-prompt` takes text, so given a path it appends the path itself and none of the role (measured).
 
 ### Hot or warm start
@@ -57,6 +70,14 @@ On a warm or hot start the state of the tooling is unknown too, so each lane is 
 
 The most frequent case is expected to be about half the team lost to the kernel's out-of-memory killer during a test run. Recovering from it is forensic. Work through this checklist **read-only**. Anything that deletes, kills or resets goes through justify-and-concur (integration book, section 8).
 
+**Quick pass, read-only, in order** (each is also a checklist item below):
+
+1. `journalctl -k --since "<time>"`: what the kernel killed, and when.
+2. `claude agents --json`: which sessions are still listed.
+3. `run-inflight.sh --all`, in the run's lane folder: every runner call in flight, LIVE or STALE.
+4. `scripts/worktree-cleanup.sh` without `--execute`, from the integration line's worktree: every worktree classified (dirty, unmerged, landed); it changes nothing.
+5. The scheduler's `--check`: the registers parse.
+
 **Forensic checklist (after an out-of-memory loss)**
 
 - [ ] **The kernel's record:** `journalctl -k --since "<time>"` (or `dmesg -T`), searched for "Out of memory" and "Killed process". Note which processes died, their pids and when.
@@ -64,10 +85,9 @@ The most frequent case is expected to be about half the team lost to the kernel'
 - [ ] **Runners and test workers left behind:** `ps -eo pid,ppid,etimes,stat,args` for the runner and for pytest and its workers.
   - Parent pid 1 means detached or orphaned: the owning lane's RESUME note lists its detached jobs; one not listed is an orphan. State `Z` means dead and not yet reaped; `D` may only be waiting on I/O, so check again before judging.
   - Do not kill them on sight.
-- [ ] **Runner slots and locks:** which slot locks are held, and by which pid. A lock held by a dead pid is stale but is still evidence.
-- [ ] **Missing `.exit` files:** a run log with no `.exit` file means the run is still running or was killed. Check its pid before judging, and never cite a killed run as red or green.
+- [ ] **Runner calls in flight:** `run-inflight.sh --all` in the run's lane folder lists each runner call as LIVE, or STALE (its process is gone: killed, or ended without cleanup). A STALE call's log is not a result: never cite it as red or green. The runner's lock is a kernel `flock`, released when its holder dies, so it cannot go stale. A log that is not a runner call has no `.exit` by design; ask its owner.
 - [ ] **Temp and disk:** half-written basetemps under `~/.pt/<session>/<lane>`, and `df -h` on the home and temp filesystems. A red caused by a full disk is not a result either.
-- [ ] **Each worktree:** `git -C <worktree> status --short`, HEAD against the register's tip, and uncommitted work. Keep uncommitted work until its owner or the lead decides.
+- [ ] **Each worktree:** for each path in `git worktree list --porcelain` (a plain directory under the worktrees folder is not a worktree: `git -C` there reads the main checkout), `git --no-optional-locks -C <worktree> status --short`, HEAD against the register's tip, and uncommitted work. Keep uncommitted work until its owner or the lead decides.
 - [ ] **Registers against git:** during unpacking, the scheduler's `--check` only. A normal run happens only after the unpacking is written down, because it rewrites the reports. Read STALE-TIP, ABSENT and DRIFT from that run.
 - [ ] **What each lane was doing:** its last RESUME note against its last ledger and intake lines. The gap between the two is the work in flight.
 
