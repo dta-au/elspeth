@@ -425,7 +425,9 @@ def test_envelope_defines_no_duplicate_topology_dataclasses_or_rationale() -> No
         for name, value in vars(module).items()
         if isinstance(value, type) and value.__module__ == module.__name__ and is_dataclass(value)
     }
-    assert dataclass_names == {"AbsentBase", "PresentBase", "PipelineProposal"}
+    # The field-name guard's private entry pairs a record's field names with a reference to an existing
+    # state spec class; it carries no topology data, so it duplicates no topology type.
+    assert dataclass_names == {"AbsentBase", "PresentBase", "PipelineProposal", "_OwnedCompositionStateSectionEntry"}
     assert [field.name for field in fields(PipelineProposal)] == [
         "pipeline",
         "draft_hash",
