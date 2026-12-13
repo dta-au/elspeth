@@ -57,16 +57,20 @@ name: enforce-allowlist-judge-gates
 
 on:
   push:
-    branches: [main, master, "RC*", "release/**"]
+    branches: [main, master, "RC*"]
   pull_request:
     branches: [main, master, "RC*", "release/**"]
+    types: [opened, synchronize, reopened, edited, labeled, ready_for_review]
 
-# Cancel in-progress judge-gate runs when a new commit updates the same ref —
-# except on release/** refs, mirroring ci.yaml (elspeth-d8749aeaa3);
-# tests/unit/cicd pins the three workflows identical.
+# Let a release PR update cancel qualification for the previous head.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
+  group: >-
+    ${{ format('{0}-{1}{2}', github.workflow, github.ref,
+    github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') && github.base_ref == 'main' &&
+    (github.event.action == 'synchronize' || github.event.action == 'ready_for_review' ||
+    (github.event.action == 'labeled' && github.event.label.name == 'ci:run-release')) &&
+    '-release-run' || '') }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -88,7 +92,10 @@ defaults:
 jobs:
   check-override-rate:
     name: Override-rate drift gate (C3)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main' ||
+       github.event.action == 'ready_for_review' || (github.event.action == 'labeled' && github.event.label.name == 'ci:run-release'))
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     # Judge gates should fail fast if checkout/dependency/git plumbing hangs.
     timeout-minutes: 15
@@ -101,6 +108,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # Shallow clone is fine; the gate reads HEAD content only.
 
       - name: Install uv
@@ -154,7 +162,9 @@ jobs:
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     needs:
       - check-override-rate
-    if: always()
+    if: >-
+      always() && (needs.check-override-rate.result != 'skipped' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
     steps:
       - name: Reject fork pull requests
         env:
