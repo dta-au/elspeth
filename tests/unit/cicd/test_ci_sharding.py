@@ -2027,7 +2027,7 @@ def _assert_activation_contract(jobs: dict[str, Any]) -> None:
     assert validations == [validation["name"]], f"unexpected evidence validations: {validations}"
     success = jobs["ci-success"]
     assert {"landscape-proof", "timing-sensitive", "coverage"} <= set(success["needs"])
-    assert success["if"] == "always()"
+    assert " ".join(success["if"].split()).startswith("${{ always() && ")
     assert 'if [[ "${{ needs.landscape-proof.result }}" != "success" ]]; then' in _activation_step(success, "Check all jobs passed")["run"]
     assert 'if [[ "${{ needs.timing-sensitive.result }}" != "success" ]]; then' in _activation_step(success, "Check all jobs passed")["run"]
     report = _activation_step(aggregate, "Upload combined coverage report")

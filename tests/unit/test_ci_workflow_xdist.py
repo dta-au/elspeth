@@ -507,7 +507,8 @@ def test_fork_pull_requests_fail_aggregate_statuses_without_checkout(
 ) -> None:
     """Skipped fork jobs cannot make either aggregate status green."""
     job = _workflow(workflow_path)["jobs"][job_name]
-    assert job["if"].startswith("always()")
+    condition = job["if"].strip()
+    assert condition.removeprefix("${{").lstrip().startswith("always()")
     assert all("if" not in step for step in job["steps"])
     assert not any(str(step.get("uses", "")).startswith("actions/checkout@") for step in job["steps"])
     gate = job["steps"][0]

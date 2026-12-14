@@ -52,13 +52,14 @@ def _pr(
     author: str = "developer",
     actor: str | None = None,
     triggering_actor: str | None = None,
+    draft: bool = False,
 ) -> dict[str, Any]:
     context = _context("pull_request", ref=PR_REF, head=head, base=base, action=action, label=label, fork=fork)
     github = context["github"]
     github["actor"] = author if actor is None else actor
     if triggering_actor is not None:
         github["triggering_actor"] = triggering_actor
-    github["event"]["pull_request"].update(base={"sha": "b" * 40}, user={"login": author})
+    github["event"]["pull_request"].update(base={"sha": "b" * 40}, user={"login": author}, draft=draft)
     return context
 
 
@@ -93,6 +94,12 @@ def _gate_outputs(job: dict[str, Any], event: dict[str, Any], output: Path) -> d
     return outputs
 
 
+def _expression_body(condition: str) -> str:
+    condition = condition.strip()
+    assert condition.startswith("${{") and condition.endswith("}}"), condition
+    return " ".join(condition[3:-2].split())
+
+
 def _gate_context(context: dict[str, Any], **outputs: str) -> dict[str, Any]:
     return {**context, "needs": {"release-gate": {"outputs": outputs}}}
 
@@ -125,7 +132,10 @@ def test_ci_success_depends_on_every_required_and_heavy_producer() -> None:
     jobs = _workflow()["jobs"]
     assert next(iter(jobs)) == "release-gate"
     aggregate = jobs["ci-success"]
-    assert aggregate.get("if") == "always()", "ci-success must declare if: always()"
+    # always() keeps a failed or cancelled producer reportable; the rest of the
+    # condition is the release gate's own draft hold, kept identical to it.
+    gate_hold = _expression_body(jobs["release-gate"]["if"])
+    assert gate_hold.startswith("!(") and _expression_body(aggregate["if"]) == f"always() && {gate_hold}"
     assert set(aggregate["needs"]) == set(jobs) - {"ci-success"}
     for check_name, name in REQUIRED_PRODUCERS.items():
         assert name in aggregate["needs"] and jobs[name]["name"] == check_name
@@ -292,7 +302,8 @@ def test_release_gate_and_producers_follow_event_admission(
 ) -> None:
     jobs = _workflow()["jobs"]
     gate = jobs["release-gate"]
-    assert "if" not in gate and "needs" not in gate
+    assert "needs" not in gate and _expression(gate["if"], event) is True
+    assert _expression(jobs["ci-success"]["if"], event) is True
     outputs = _gate_outputs(gate, event, tmp_path / "output")
     assert outputs["run_full"] == str(run_full).lower()
     assert outputs["run_lean_install"] == str(run_lean_install).lower()
@@ -322,6 +333,70 @@ def test_release_gate_and_producers_follow_event_admission(
     if event["github"]["event_name"] == "pull_request" and run_full:
         census = _step(jobs["static-analysis"], "Enforce contract alignment")
         assert _evaluate_env(census, event)["CENSUS_BASE"] == "b" * 40
+
+
+def _started_jobs(jobs: dict[str, Any], event: dict[str, Any], tmp_path: Path) -> set[str]:
+    """Jobs GitHub starts for the event; a skipped job takes no runner.
+
+    A condition without a status function also requires every needed job to
+    have run; always(), cancelled() and failure() remove that requirement.
+    """
+    needs: dict[str, Any] = {}
+    started: set[str] = set()
+    for name, job in jobs.items():
+        dependencies = job.get("needs", [])
+        dependencies = [dependencies] if isinstance(dependencies, str) else dependencies
+        assert set(dependencies) <= needs.keys(), f"{name} needs a job declared after it"
+        condition = job.get("if", "success()")
+        runs = _expression(condition, {**event, "needs": needs}) is True
+        if not re.search(r"\b(?:always|cancelled|failure)\(\)", condition):
+            runs = runs and set(dependencies) <= started
+        outputs = dict.fromkeys(job.get("outputs", {}), "")
+        if runs:
+            started.add(name)
+            if name == "release-gate":
+                outputs = _gate_outputs(job, event, tmp_path / "output")
+        needs[name] = {"result": "success" if runs else "skipped", "outputs": outputs}
+    return started
+
+
+DRAFT_RELEASE_HOLDS = [
+    pytest.param(_pr("opened", draft=True), id="draft-release-opened"),
+    pytest.param(_pr("synchronize", draft=True), id="draft-release-push"),
+    pytest.param(_pr("edited", draft=True), id="draft-release-edited"),
+    pytest.param(_pr("reopened", draft=True), id="draft-release-reopened"),
+    pytest.param(_pr("labeled", label="documentation", draft=True), id="draft-release-other-label"),
+    pytest.param(_pr("synchronize", head="Release/x", draft=True), id="draft-mixed-case-release-push"),
+]
+
+
+@pytest.mark.parametrize("event", DRAFT_RELEASE_HOLDS)
+@pytest.mark.parametrize("filename", ("ci.yaml", *ADVISORY_PRODUCERS))
+def test_a_draft_release_update_starts_no_job(filename: str, event: dict[str, Any], tmp_path: Path) -> None:
+    assert _started_jobs(_workflow(filename)["jobs"], event, tmp_path) == set()
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        pytest.param(_pr("labeled", label=RELEASE_LABEL, draft=True), id="draft-release-label"),
+        pytest.param(_pr("labeled", label="CI:Run-Release", draft=True), id="draft-mixed-case-release-label"),
+        pytest.param(_pr("ready_for_review", draft=True), id="draft-flag-on-ready-for-review"),
+        pytest.param(_pr("ready_for_review"), id="release-ready"),
+        pytest.param(_pr("synchronize"), id="non-draft-release-push"),
+        pytest.param(_pr("opened"), id="non-draft-release-opened"),
+        pytest.param(_pr("synchronize", base="master", draft=True), id="draft-release-push-other-base"),
+        pytest.param(_pr("synchronize", head="feature", draft=True), id="draft-feature-push"),
+        pytest.param(_pr("synchronize", head=DEPENDABOT_HEAD, author=DEPENDABOT, draft=True), id="draft-dependabot-push"),
+        pytest.param(_pr("synchronize", fork=True, draft=True), id="draft-fork-release-push"),
+        pytest.param(_context("push"), id="main-push"),
+        pytest.param(_context("push", ref="refs/heads/RC1"), id="rc-push"),
+    ],
+)
+def test_only_a_draft_release_update_is_held(event: dict[str, Any], tmp_path: Path) -> None:
+    # Everything else reaches the gate and the aggregate as before; which
+    # producers run is the admission table's business.
+    assert {"release-gate", "ci-success"} <= _started_jobs(_workflow()["jobs"], event, tmp_path)
 
 
 def test_lean_install_runs_the_shared_script_without_a_matrix_or_uv_cache() -> None:
@@ -565,6 +640,14 @@ def test_workflow_interpolation_evaluates_multiline_expressions_and_rejects_inco
         pytest.param(_pr("labeled", label="documentation"), "", id="other-label"),
         pytest.param(_pr("synchronize", head="feature"), "", id="feature-synchronize"),
         pytest.param(_pr("synchronize", base="master"), "", id="other-base-synchronize"),
+        pytest.param(_pr("synchronize", draft=True), "-draft-hold", id="draft-synchronize"),
+        pytest.param(_pr("opened", draft=True), "-draft-hold", id="draft-opened"),
+        pytest.param(_pr("edited", draft=True), "-draft-hold", id="draft-edited"),
+        pytest.param(_pr("labeled", label="documentation", draft=True), "-draft-hold", id="draft-other-label"),
+        pytest.param(_pr("labeled", label=RELEASE_LABEL, draft=True), "-release-run", id="draft-release-label"),
+        pytest.param(_pr("ready_for_review", draft=True), "-release-run", id="draft-flag-on-ready-for-review"),
+        pytest.param(_pr("synchronize", base="master", draft=True), "", id="draft-other-base-synchronize"),
+        pytest.param(_pr("synchronize", fork=True, draft=True), "-release-run", id="draft-fork-synchronize"),
     ],
 )
 def test_deliberate_release_events_have_their_own_concurrency_group(event: dict[str, Any], suffix: str) -> None:

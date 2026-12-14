@@ -125,7 +125,7 @@ def test_suites_report_independently_and_ci_success_requires_static_analysis() -
         assert _job(dependant)["needs"] == ["release-gate", "static-analysis"], dependant
     ci_success = _job("ci-success")
     assert "static-analysis" in ci_success["needs"]
-    assert ci_success["if"] == "always()"
+    assert " ".join(ci_success["if"].split()).startswith("${{ always() && ")
     assert 'if [[ "${{ needs.static-analysis.result }}" != "success" ]]' in _run_lines(ci_success)
 
 
