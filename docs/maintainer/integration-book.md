@@ -323,10 +323,20 @@ The role files are in `docs/maintainer/integration-team/`.
   - Check-ins: [M 2026-12-14] every lane and leadership role registers on
     the run's check-in register what it is working on and when it will next
     check in, updates its own row at each step, and keeps the time it gave.
-    Policy and coordination chases an overdue row once, then reports it to
-    the lead (and to the ATC for a lane).
+    A role that will be away for longer than its interval, such as a paused
+    lane, declares itself offline on its row with a reason and an end time
+    at most 24 hours ahead (`checkins.py set --offline UNTIL --reason
+    TEXT`); the overdue check skips the row until then and reports it
+    overdue after. Its next check-in clears the declaration. The row is
+    the liveness signal: nobody sends a status request to a row that is
+    offline, stood down or not overdue. Policy and coordination chases an
+    overdue row once, then reports it to the lead (and to the ATC for a
+    lane).
   - When: [I 2026-12-14] the lead or the ATC is unavailable when it is not
     listed by session name, or has not answered a message within 30 minutes.
+    [I 2026-12-14] This 30-minute rule is for the lead and the ATC only;
+    [M 2026-12-14] a paused or offline lane is never chased for a status
+    report.
     A lane checks at every start, resume and compaction, and before each new
     step.
   - What a lane stops: new work, test runs, merges and pushes. It commits its
