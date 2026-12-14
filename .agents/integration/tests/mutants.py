@@ -470,6 +470,30 @@ CHECKINS_MUT = [
         "(?: .*)?",
         "",
     ),
+    (
+        "CM9 offline rows are always reported",
+        "C16-offline-before-until",
+        "if is_offline and due > now:",
+        "if False:",
+    ),
+    (
+        "CM10 offline rows never expire",
+        "C17-offline-at-and-after-until",
+        "if is_offline and due > now:",
+        "if is_offline:",
+    ),
+    (
+        "CM11 offline periods can exceed 24 hours",
+        "C18-invalid-offline-until-refused",
+        "if due - now > timedelta(hours=24):",
+        "if False:",
+    ),
+    (
+        "CM12 offline reasons can contain a pipe",
+        "C20-delimiters-in-offline-reason-refused",
+        'if not args.reason or any(char in args.reason for char in "|\\n\\r"):',
+        'if not args.reason or any(char in args.reason for char in "\\n\\r"):',
+    ),
 ]
 
 
