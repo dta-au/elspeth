@@ -244,8 +244,9 @@ The role files are in `docs/maintainer/integration-team/`.
   coordination action to traffic control for the lead's current session
   (for example, a merge it need not come back for). The lead sends each
   delegation, with its terms, to policy and coordination, which records it
-  in the ledger. It lapses when that session ends:
-  nothing binds beyond one session, and the next lead starts with none. A
+  in the ledger. It lapses when that session ends (a compaction does not
+  end it; a new session or a new lead does): nothing binds beyond one
+  session, and the next lead starts with none. A
   delegated action is carried out under the same rules as the lead's own
   (for a merge: section 5 and the landing checklist in section 12, in the
   landing worktree the lead names), and the delegation names each step it
