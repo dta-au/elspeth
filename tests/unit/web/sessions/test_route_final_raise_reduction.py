@@ -301,8 +301,8 @@ async def test_delete_reduces_archive_escape(operation_store, group_route_app, e
 
 
 async def _revert_request(service, sid):
-    target = await _save_test_composition_state(service, sid, CompositionStateData(is_valid=True), provenance="session_seed")
-    await _save_test_composition_state(service, sid, CompositionStateData(is_valid=True), provenance="session_seed")
+    target = await _save_test_composition_state(service, sid, group_http._restorable_state("csv", "before"), provenance="session_seed")
+    await _save_test_composition_state(service, sid, group_http._restorable_state("json", "after"), provenance="session_seed")
     return {"operation_id": str(uuid4()), "state_id": str(target.id)}
 
 

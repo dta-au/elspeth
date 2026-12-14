@@ -19,7 +19,7 @@ from elspeth.web.composer.tools._common import _options_with_default_llm_reviews
 from elspeth.web.coordination.contracts import CloseReleaseOutcome, FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.library_authority import LibraryCompartmentNotConfigured, RepositoryLibraryAuthority
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.sessions.protocol import CompositionStateData, InterpretationEventAlreadyResolvedError
+from elspeth.web.sessions.protocol import InterpretationEventAlreadyResolvedError
 from tests.unit.web.sessions import test_route_group_reduction_http as group_http
 from tests.unit.web.sessions.test_interpretation_events_routes import _llm_node
 from tests.unit.web.sessions.test_routes import _save_test_composition_state
@@ -239,7 +239,7 @@ async def test_opt_out_reduces_write_and_close_fence_losses(operation_store, gro
 @pytest.mark.asyncio
 async def test_library_publish_keeps_refusal_after_close_loses_lease(operation_store, group_route_app, expired_releases, tmp_path):
     engine, repository, _, service, sid = operation_store
-    await _save_test_composition_state(service, sid, CompositionStateData(is_valid=True), provenance="session_seed")
+    await _save_test_composition_state(service, sid, group_http._restorable_state(), provenance="session_seed")
     group_route_app.state.settings = group_route_app.state.settings.model_copy(
         update={"workflow_governance": "on", "compartment_id": None},
     )
@@ -285,8 +285,10 @@ async def test_revert_repair_reduces_write_and_close_fence_losses(operation_stor
     node = _llm_node()
     node["options"]["prompt_template"] = "Score this: {{ row.value }}"
     node["options"] = dict(_options_with_default_llm_reviews(node_id=node["id"], plugin=node["plugin"], options=node["options"]))
-    target = await _save_test_composition_state(service, sid, CompositionStateData(nodes=[node], is_valid=False), provenance="session_seed")
-    await _save_test_composition_state(service, sid, CompositionStateData(is_valid=True), provenance="session_seed")
+    target = await _save_test_composition_state(
+        service, sid, group_http._restorable_state("csv", "before", nodes=[node], is_valid=False), provenance="session_seed"
+    )
+    await _save_test_composition_state(service, sid, group_http._restorable_state("json", "after"), provenance="session_seed")
     write = service.create_pending_interpretation_event
     refused = []
 

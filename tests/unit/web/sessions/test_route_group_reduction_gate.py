@@ -378,7 +378,9 @@ def _handler_key(handler: Callable[..., object]) -> _Key:
 
 
 def _app_handler_is_4xx(app: FastAPI, refusal: type[BaseException], sources: dict[str, ast.Module]) -> bool:
-    handler = app.exception_handlers.get(refusal)
+    # Starlette serves an exception with the first handler along type(exc).__mro__;
+    # ``refusal`` is already that type, so walk its own MRO the same way.
+    handler = next((app.exception_handlers[cls] for cls in refusal.__mro__ if cls in app.exception_handlers), None)
     if handler is None:
         return False
     module, qualname = key = _handler_key(handler)

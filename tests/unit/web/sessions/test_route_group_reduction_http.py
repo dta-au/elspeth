@@ -20,6 +20,7 @@ from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.coordination.contracts import CloseReleaseOutcome, FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.sessions.models import session_operation_fences_table
+from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures import composer_operation_store
 from tests.integration.web.composer.test_pipeline_proposal_lifecycle import _plan, _runnable_pipeline
 from tests.unit.web.sessions.test_pipeline_rejection_callers import mounted_app, originals
@@ -28,6 +29,18 @@ operation_store = composer_operation_store.operation_store
 
 _TITLE = "Renamed session"
 _RENEWAL_WAIT_SECONDS = 15
+
+
+def _restorable_state(
+    plugin: str = "csv", name: str = "before", *, nodes: list[dict[str, object]] | None = None, is_valid: bool = True
+) -> CompositionStateData:
+    """Return state data the routes can restore, shaped as the route revert tests save it."""
+    return CompositionStateData(
+        sources={"source": {"plugin": plugin, "on_success": "rows", "options": {}, "on_validation_failure": "discard"}},
+        nodes=nodes,
+        metadata_={"name": name, "description": ""},
+        is_valid=is_valid,
+    )
 
 
 @pytest.fixture
