@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import secrets
 import sqlite3
+import stat
+import subprocess
+import sys
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from scripts.composer_acceptance import runner
+from scripts.composer_acceptance import runner, serve
 from scripts.composer_acceptance.runner import ApiClient, _preview_seen, compose, run_case
 from scripts.composer_acceptance.runner import assert_frozen as measured_assert_frozen
 from scripts.composer_acceptance.runner import runtime_evidence as measured_runtime_evidence
@@ -107,10 +112,15 @@ def isolated_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def _session_store(tmp_path: Path) -> None:
+def _session_store(tmp_path: Path, provider_calls: dict[str, int] | None = None) -> None:
+    """A sessions store holding the given number of provider-call audit records per session (one for the fakes' session)."""
     (tmp_path / "data").mkdir()
     with sqlite3.connect(tmp_path / "data" / "sessions.db") as db:
         db.execute("CREATE TABLE chat_messages(session_id TEXT, tool_calls TEXT, sequence_no INTEGER)")
+        for session_id, count in ({"session-test": 1} if provider_calls is None else provider_calls).items():
+            for sequence in range(count):
+                record = [{"_kind": "llm_call_audit", "call": {"sequence": sequence}}]
+                db.execute("INSERT INTO chat_messages VALUES (?, ?, ?)", (session_id, json.dumps(record), sequence))
 
 
 def test_review_requires_exact_explicit_acceptance_and_resume_preserves_turns(tmp_path: Path) -> None:
@@ -537,3 +547,203 @@ def test_resume_reconciles_retained_composer_job_before_any_next_prompt(tmp_path
     assert result["user_turns"] == 1 and api.turns == 1
     assert (out / "turn-1.request.json").read_bytes() == retained_bytes
     assert (out / "turn-1.response.json").is_file()
+
+
+def test_case_with_no_provider_call_fails_and_is_saved_failed(tmp_path: Path) -> None:
+    case = CASES[0]
+    api = ScenarioApi(case)
+    api.approved = True
+    # A provider call in another session must not count for this case.
+    _session_store(tmp_path, {"session-other": 1})
+    result = run_case(api, case, tmp_path, set())
+    assert result["status"] == "failed"
+    assert result["provider_calls"] == 0
+    assert runner.NO_PROVIDER_CALL in result["failures"]
+    checkpoint = json.loads((tmp_path / "cases" / case["id"] / "checkpoint.json").read_text())
+    assert checkpoint["status"] == "failed"
+    assert checkpoint["provider_calls"] == 0
+    assert runner.NO_PROVIDER_CALL in checkpoint["failures"]
+    assert not any(path.endswith("/execute") for path, _ in api.sent)
+    assert run_case(api, case, tmp_path, set())["status"] == "failed"
+
+
+def test_case_with_a_provider_call_passes_and_records_the_count(tmp_path: Path) -> None:
+    case = CASES[0]
+    api = ScenarioApi(case)
+    api.approved = True
+    _session_store(tmp_path, {"session-test": 1, "session-other": 2})
+    result = run_case(api, case, tmp_path, set())
+    assert result["status"] == "passed"
+    assert result["provider_calls"] == 1
+    checkpoint = json.loads((tmp_path / "cases" / case["id"] / "checkpoint.json").read_text())
+    assert checkpoint["status"] == "passed"
+    assert checkpoint["provider_calls"] == 1
+
+
+def _refusal(status: int, path: str) -> runner.ApiError:
+    exc = runner.ApiError(status, json.dumps({"detail": "Not authorized"}))
+    exc.path = path
+    return exc
+
+
+@pytest.mark.parametrize(
+    "refused_path,status",
+    [("/api/sessions", 403), ("/api/sessions/session-test/blobs/inline", 401)],
+)
+def test_auth_refused_before_the_first_provider_call_fails_the_case(tmp_path: Path, refused_path: str, status: int) -> None:
+    class RefusingApi(ScenarioApi):
+        def json(self, path: str, body: dict | None = None):
+            if path == refused_path:
+                self.sent.append((path, body))
+                raise _refusal(status, path)
+            return super().json(path, body)
+
+    case = CASES[0]
+    assert case["inputs"]
+    _session_store(tmp_path)
+    result = run_case(RefusingApi(case), case, tmp_path, set())
+    expected = [f"auth refused before the first provider call: HTTP {status} at {refused_path}"]
+    assert result["status"] == "failed"
+    assert result["provider_calls"] == 0
+    assert result["failures"] == expected
+    checkpoint = json.loads((tmp_path / "cases" / case["id"] / "checkpoint.json").read_text())
+    assert checkpoint == {"status": "failed", "provider_calls": 0, "failures": expected}
+
+
+def test_main_records_every_selected_case_failed_when_auth_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    selected = [CASES[0]["id"], CASES[1]["id"]]
+    runner.save(tmp_path / "service-config.json", {"base_url": "http://127.0.0.1:18473", "data_dir": str(tmp_path / "data")})
+
+    def refused(*args: object) -> None:
+        raise _refusal(403, "/api/auth/login")
+
+    monkeypatch.setattr(runner, "authenticate", refused)
+    argv = ["runner", "--execute", "--output", str(tmp_path)]
+    for case_id in selected:
+        argv += ["--case", case_id]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as raised:
+        runner.main()
+    assert raised.value.code == 1
+    results = json.loads((tmp_path / "results.json").read_text())
+    assert sorted(results) == sorted(selected)
+    expected = {
+        "status": "failed",
+        "provider_calls": 0,
+        "failures": ["auth refused before the first provider call: HTTP 403 at /api/auth/login"],
+    }
+    assert all(result == expected for result in results.values())
+
+
+class AuthApi(ApiClient):
+    """Open registration: register and login return a token whose bearer /me resolves to that account."""
+
+    def __init__(self, calls: list[tuple]) -> None:
+        super().__init__("http://127.0.0.1:18473")
+        self.calls = calls
+        self.identities: dict[str, str] = {}
+
+    def _token(self, kind: str, username: str) -> dict[str, str]:
+        token = f"{kind}-{username}"
+        self.identities[token] = "identity-" + username
+        return {"access_token": token, "token_type": "bearer"}
+
+    def json(self, path: str, body: dict | None = None):
+        if path == "/api/auth/register":
+            self.calls.append(("register", body["username"]))
+            return self._token("registered", body["username"])
+        if path == "/api/auth/login":
+            self.calls.append(("login", body["username"]))
+            return self._token("login", body["username"])
+        if path == "/api/auth/me":
+            self.calls.append(("me", self.token))
+            return {"user_id": self.identities[self.token], "username": self.token}
+        if path == "/api/auth/admin/roles":
+            self.calls.append(("grant", self.token, body))
+            return {"id": "role-1", **body}
+        raise AssertionError(path)
+
+
+def _authenticate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int) -> tuple[AuthApi, list[tuple], dict]:
+    calls: list[tuple] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(("cli", argv, kwargs["env"]))
+        return subprocess.CompletedProcess(argv, returncode, "", "" if returncode == 0 else "an administrator already exists")
+
+    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(run=run), raising=False)
+    monkeypatch.setenv("ELSPETH_WEB__SESSION_DB_URL", "sqlite:///" + str(tmp_path / "elsewhere.db"))
+    config = {"data_dir": str(tmp_path / "data")}
+    api = AuthApi(calls)
+    if returncode == 0:
+        runner.authenticate(api, tmp_path, config)
+    else:
+        with pytest.raises(RuntimeError, match="fresh output directory"):
+            runner.authenticate(api, tmp_path, config)
+    return api, calls, config
+
+
+def test_authenticate_grants_the_battery_its_workload_role_through_a_separate_admin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api, calls, config = _authenticate(tmp_path, monkeypatch, 0)
+    battery, admin = calls[0][1], calls[1][1]
+    assert [call[0] for call in calls] == ["register", "register", "cli", "login", "me", "grant", "login"]
+    assert battery.startswith("battery_") and admin.startswith("battery_admin_") and battery != admin
+    argv, env = calls[2][1], calls[2][2]
+    assert argv == [
+        sys.executable,
+        "-m",
+        "elspeth.cli",
+        "composer",
+        "users",
+        "bootstrap-admin",
+        "local",
+        admin,
+        "--note",
+        "Composer acceptance battery: isolated store",
+        "--data-dir",
+        config["data_dir"],
+    ]
+    assert "ELSPETH_WEB__SESSION_DB_URL" not in env
+    assert calls[3] == ("login", admin)
+    assert calls[4] == ("me", f"registered-{battery}")
+    assert calls[5] == (
+        "grant",
+        f"login-{admin}",
+        {"identity_id": f"identity-{battery}", "role": "user", "note": "Composer acceptance battery"},
+    )
+    assert calls[6] == ("login", battery)
+    assert api.token == f"login-{battery}"
+    saved = {name: json.loads((tmp_path / name).read_text()) for name in ("local-account.json", "local-admin.json")}
+    assert saved["local-account.json"]["username"] == battery
+    assert saved["local-admin.json"]["username"] == admin
+    for name in saved:
+        assert stat.S_IMODE((tmp_path / name).stat().st_mode) == 0o600
+
+
+def test_authenticate_saves_nothing_when_the_admin_bootstrap_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _api, calls, _config = _authenticate(tmp_path, monkeypatch, 1)
+    assert [call[0] for call in calls] == ["register", "register", "cli"]
+    assert not (tmp_path / "local-account.json").exists()
+    assert not (tmp_path / "local-admin.json").exists()
+
+
+def test_serve_runs_the_isolated_service_in_the_local_prompt_guard_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["serve", "--output", str(tmp_path / "out")])
+    serve.main()
+    config = json.loads(capsys.readouterr().out.splitlines()[0])
+    assert config.get("composer_prompt_guard_mode") == "debug-when-unconfigured"
+    secret = tmp_path / "secret.txt"
+    secret.write_text(secrets.token_urlsafe(48))
+    args = argparse.Namespace(
+        port=18473,
+        planner="openrouter/deepseek/deepseek-v4.1-flash",
+        advisor="openrouter/z-ai/glm-5.3",
+        runtime_model="anthropic/claude-sonnet-4.6",
+        max_known_cost=10.0,
+    )
+    settings = serve.build_settings(args, config, tmp_path / "out", secret)
+    assert settings.composer_prompt_guard_mode == "debug-when-unconfigured"

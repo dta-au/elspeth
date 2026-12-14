@@ -30,6 +30,8 @@ cd "$ACCEPTANCE_ROOT" && .venv/bin/python -m scripts.composer_acceptance.serve -
 
 Keep the service in its own terminal. Run the canary before starting the service; do not run two provider-ledger owners concurrently. The service binds only loopback and creates its own auth, session, Landscape and blob stores. It does not load a deployed session or change the deployed service. It refuses to resume an output directory if production/fixture/oracle content or effective service configuration changed. The runner checks the source fingerprint before starting and before accepting a pass, and checks custom fixture content too. Stop the service with Ctrl-C after the battery to write the final source fingerprint and budget totals; a changed source tree makes shutdown fail.
 
+On a fresh output directory the runner registers the battery account and a separate local administrator in the isolated store. It makes that account the store's administrator with the product's `composer users bootstrap-admin` command, only to grant the battery account its `user` workload role, because an administrator identity never holds a workload role. Both credentials are saved, owner-only, only after the grant succeeds; if any step fails, use a fresh output directory. The service runs the Composer prompt guard in its local-run mode (`debug-when-unconfigured`), because the isolated store configures no guard; deployments keep the required default. A case with no recorded provider call, or one whose authentication was refused before its first provider call, is a failure.
+
 In another terminal with the same source path and variables:
 
 ```bash
