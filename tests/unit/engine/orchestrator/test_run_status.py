@@ -33,9 +33,9 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.enums import FrameKind, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.events import RunCompletionStatus
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.run_result import RunResult
 from elspeth.core.checkpoint.recovery import (
-    GroupBindingView,
     GroupSatisfiabilityMode,
     GroupSatisfiabilityResumeGate,
     UnsatisfiableGroupMember,

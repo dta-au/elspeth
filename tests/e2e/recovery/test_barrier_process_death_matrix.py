@@ -36,6 +36,7 @@ from sqlalchemy import insert, select
 from elspeth.contracts import Determinism, NodeType, RunStatus, TokenInfo
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema import SchemaConfig
@@ -43,7 +44,6 @@ from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.contracts.types import BranchName, CoalesceName, CollectorName, NodeID, RowUnionName
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.checkpoint.recovery import (
-    GroupBindingView,
     GroupSatisfiabilityMode,
     check_group_satisfiability_resumable,
     group_binding_view_from_bindings,

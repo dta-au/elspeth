@@ -63,11 +63,11 @@ if TYPE_CHECKING:
         CommittedCoalesceResidual,
         RecordedAggregationFailure,
     )
+    from elspeth.contracts.group_binding_view import GroupBindingView
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.core.config import AggregationSettings
     from elspeth.core.landscape.data_flow_repository import DataFlowRepository
     from elspeth.core.landscape.execution_repository import ExecutionRepository
-    from elspeth.core.landscape.group_settlement import GroupBindingView
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
     from elspeth.engine.clock import Clock
     from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome

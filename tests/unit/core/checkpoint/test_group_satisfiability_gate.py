@@ -24,10 +24,10 @@ from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, NodeType, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.types import CoalesceName, CollectorName, NodeID
 from elspeth.core.checkpoint.recovery import (
-    GroupBindingView,
     GroupSatisfiabilityMode,
     check_group_satisfiability_resumable,
 )

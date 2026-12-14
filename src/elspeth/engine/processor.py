@@ -96,8 +96,8 @@ if TYPE_CHECKING:
         RecordedAggregationFailure,
     )
     from elspeth.contracts.events import TelemetryEvent
+    from elspeth.contracts.group_binding_view import GroupBindingView
     from elspeth.contracts.payload_store import PayloadStore
-    from elspeth.core.landscape.group_settlement import GroupBindingView
     from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
     from elspeth.engine.clock import Clock
     from elspeth.engine.coalesce_executor import CoalesceExecutor

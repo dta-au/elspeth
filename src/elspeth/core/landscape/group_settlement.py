@@ -28,14 +28,14 @@ a loss owed to an enclosing expand member is not one staging is sure to write.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
 from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.identity import LineageFrame
 
 if TYPE_CHECKING:
@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from elspeth.core.landscape.scheduler.restore_read_model import GroupRecordRow
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 
-__all__ = ["FailedGroup", "GroupBindingView", "GroupSettlementReads", "assert_expand_member_count"]
+__all__ = ["FailedGroup", "GroupSettlementReads", "assert_expand_member_count"]
 
 
 def assert_expand_member_count(*, run_id: str, group_id: str, declared: int, minted: int) -> None:
@@ -56,66 +56,6 @@ def assert_expand_member_count(*, run_id: str, group_id: str, declared: int, min
             f"{declared} but {minted} distinct member frames exist. "
             "Roster cross-check failed (spec §5)."
         )
-
-
-@dataclass(frozen=True, slots=True)
-class GroupBindingView:
-    """Config-derived binding facts for reading group settlement from the audit record.
-
-    Built from the builder's group-binding registry by
-    ``elspeth.core.checkpoint.recovery.group_binding_view_from_bindings``;
-    unit tests construct it directly. Boundness is a config fact, never a
-    durable one: ``group_records`` carries no binding column.
-
-    ``coalesce_closer_nodes`` and ``collector_closer_nodes`` map a bound
-    closer's name to its node id. Row-union closers appear in neither,
-    because a failed row-union group is not recognised here.
-    ``require_all_collectors`` identifies collectors whose entirely lost
-    nonempty roster must produce a failure verdict.
-    """
-
-    fork_branch_closers: Mapping[str, str]
-    fork_branch_rosters: Mapping[str, tuple[str, ...]]
-    scope_opener_closers: Mapping[str, str]
-    coalesce_closer_nodes: Mapping[str, str]
-    collector_closer_nodes: Mapping[str, str]
-    require_all_collectors: frozenset[str]
-    # Direct repository callers may have bindings without a graph's computed regions.
-    enclosing_fork_closers: Mapping[str, str] | None = None
-    fork_rosters_by_closer: Mapping[str, tuple[str, ...]] = field(init=False, repr=False, compare=False)
-    closer_frame_kinds: Mapping[str, FrameKind] = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        rosters = {self.fork_branch_closers[branch]: roster for branch, roster in self.fork_branch_rosters.items()}
-        fork_closers = set(self.fork_branch_closers.values())
-        expand_closers = set(self.scope_opener_closers.values())
-        if conflicting_closers := fork_closers & expand_closers:
-            raise AuditIntegrityError(f"Closers bind both FORK and EXPAND frames: {sorted(conflicting_closers)}.")
-        object.__setattr__(self, "fork_rosters_by_closer", rosters)
-        object.__setattr__(
-            self,
-            "closer_frame_kinds",
-            {**dict.fromkeys(fork_closers, FrameKind.FORK), **dict.fromkeys(expand_closers, FrameKind.EXPAND)},
-        )
-        freeze_fields(
-            self,
-            "fork_branch_closers",
-            "fork_branch_rosters",
-            "scope_opener_closers",
-            "coalesce_closer_nodes",
-            "collector_closer_nodes",
-            "enclosing_fork_closers",
-            "fork_rosters_by_closer",
-            "closer_frame_kinds",
-        )
-
-    def escalation_candidate_closers(self) -> frozenset[str]:
-        """Closers whose failure can owe a loss to an enclosing bound fork."""
-        if self.enclosing_fork_closers is not None:
-            return frozenset(self.enclosing_fork_closers)
-        possible = frozenset(self.coalesce_closer_nodes) | frozenset(self.collector_closer_nodes)
-        fork_closers = frozenset(self.fork_branch_closers.values())
-        return frozenset(closer for closer in possible if fork_closers - {closer})
 
 
 @dataclass(frozen=True, slots=True)

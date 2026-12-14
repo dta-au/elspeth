@@ -8,6 +8,7 @@ from sqlalchemy import func, insert, select
 from elspeth.contracts import RunStatus
 from elspeth.contracts.enums import FrameKind, NodeType
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.types import NodeID
@@ -16,7 +17,7 @@ from elspeth.core.dag.bound_regions import BoundRegion
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.group_settlement import FailedGroup, GroupBindingView, GroupSettlementReads
+from elspeth.core.landscape.group_settlement import FailedGroup, GroupSettlementReads
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler import GroupLossRepository, record_group_loss
 from elspeth.core.landscape.schema import (

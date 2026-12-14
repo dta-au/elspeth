@@ -31,6 +31,7 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_run_mo
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError, EmptyResumeStateError
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.identity import LineageFrame
 from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidator
 from elspeth.core.checkpoint.manager import CheckpointCorruptionError, CheckpointManager
@@ -38,7 +39,7 @@ from elspeth.core.checkpoint.serialization import checkpoint_loads
 from elspeth.core.dag.group_bindings import CloserKind
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.group_settlement import GroupBindingView, GroupSettlementReads, assert_expand_member_count
+from elspeth.core.landscape.group_settlement import GroupSettlementReads, assert_expand_member_count
 from elspeth.core.landscape.model_loaders import RunLoader
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler import BarrierJournalRepository, SchedulerEventStore, SchedulerReadModel
@@ -75,7 +76,6 @@ _CheckpointStateCacheKey = tuple[str, str | None]
 
 
 __all__ = [
-    "GroupBindingView",
     "GroupSatisfiabilityMode",
     "GroupSatisfiabilityResumeGate",
     "GroupUnsatisfiableResumeError",
