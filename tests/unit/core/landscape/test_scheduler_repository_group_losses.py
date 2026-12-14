@@ -16,11 +16,11 @@ durable roster authority instead (declared FORK roster, or an EXPAND
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from itertools import pairwise
+from itertools import pairwise, product
 from pathlib import Path
 
 import pytest
@@ -812,6 +812,13 @@ _SETTLED_CARRIER_WIDTHS = (2, 8)
 _MAX_VM_STEP_SLOPE_SPREAD_PER_CARRIER_FRAME = 1.0
 _MAX_VM_STEPS_PER_CARRIER_FRAME = 160.0
 
+_WIDTH_SERIES_GROUP_COUNT = 5
+_WIDTH_SERIES_CARRIER_WIDTHS = (2, 8, 32)
+# measured: 2026-12-14, sqlite 3.46.1, 5 groups at widths 2/8/32 (20/110/470 carrier
+# frames). The fixed tree's two secants are equal (spread 0); with every carrier
+# counting its own group's frames they are 86.0 and 116.0 (spread 30.0).
+_MAX_WIDTH_SERIES_SLOPE_SPREAD_PER_CARRIER_FRAME = 5.0
+
 
 @dataclass(frozen=True)
 class _PageFrameScalingSample:
@@ -823,42 +830,39 @@ class _PageFrameScalingSample:
     vm_steps: int
 
 
-def _measure_page_query_frame_scaling(tmp_path: Path) -> list[_PageFrameScalingSample]:
+def _measure_page_query_frame_scaling(tmp_path: Path, points: Iterable[tuple[int, int]]) -> list[_PageFrameScalingSample]:
     samples = []
     frames = token_lineage_frames_table
     losses = group_losses_table
-    for carrier_width in _SETTLED_CARRIER_WIDTHS:
-        for group_count in _SETTLED_GROUP_COUNTS:
-            path = tmp_path / f"delivered-{group_count}-{carrier_width}.db"
-            with LandscapeDB.from_url(f"sqlite:///{path}") as db:
-                _seed_group_scans(db, carrier_width - 1, released=False, groups=group_count)
-                factory = RecorderFactory(db)
-                with db.connection() as conn:
-                    groups = tuple(
-                        conn.execute(
-                            select(losses.c.group_id).where(losses.c.run_id == RUN_ID, losses.c.closer_name == "inner").distinct()
-                        ).scalars()
-                    )
-                    carriers = (
-                        select(frames.c.token_id).where(frames.c.run_id == RUN_ID, frames.c.group_id.in_(groups)).distinct().subquery()
-                    )
-                    carrier_count, carrier_frames = conn.execute(
-                        select(func.count(frames.c.token_id.distinct()), func.count())
-                        .select_from(frames.join(carriers, carriers.c.token_id == frames.c.token_id))
-                        .where(frames.c.run_id == RUN_ID)
-                    ).one()
-                assert len(groups) == group_count
-                assert carrier_count == group_count * carrier_width
-                assert carrier_frames == group_count * (4 + 3 * (carrier_width - 2))
-                with _capture_sqlite_reads(db) as captured:
-                    assert _group_scan_candidates(factory, delivery=True) == []
-                (delivery,) = captured
-                assert "AS failure_witness" in delivery[0]
-                assert "AS member_path" in delivery[0]
-                with closing(sqlite3.connect(path)) as conn:
-                    rows, steps = _replay_sqlite_read(conn, delivery)
-                assert rows == []
-                samples.append(_PageFrameScalingSample(group_count, carrier_width, carrier_frames, len(captured), len(rows), steps))
+    for carrier_width, group_count in points:
+        path = tmp_path / f"delivered-{group_count}-{carrier_width}.db"
+        with LandscapeDB.from_url(f"sqlite:///{path}") as db:
+            _seed_group_scans(db, carrier_width - 1, released=False, groups=group_count)
+            factory = RecorderFactory(db)
+            with db.connection() as conn:
+                groups = tuple(
+                    conn.execute(
+                        select(losses.c.group_id).where(losses.c.run_id == RUN_ID, losses.c.closer_name == "inner").distinct()
+                    ).scalars()
+                )
+                carriers = select(frames.c.token_id).where(frames.c.run_id == RUN_ID, frames.c.group_id.in_(groups)).distinct().subquery()
+                carrier_count, carrier_frames = conn.execute(
+                    select(func.count(frames.c.token_id.distinct()), func.count())
+                    .select_from(frames.join(carriers, carriers.c.token_id == frames.c.token_id))
+                    .where(frames.c.run_id == RUN_ID)
+                ).one()
+            assert len(groups) == group_count
+            assert carrier_count == group_count * carrier_width
+            assert carrier_frames == group_count * (4 + 3 * (carrier_width - 2))
+            with _capture_sqlite_reads(db) as captured:
+                assert _group_scan_candidates(factory, delivery=True) == []
+            (delivery,) = captured
+            assert "AS failure_witness" in delivery[0]
+            assert "AS member_path" in delivery[0]
+            with closing(sqlite3.connect(path)) as conn:
+                rows, steps = _replay_sqlite_read(conn, delivery)
+            assert rows == []
+            samples.append(_PageFrameScalingSample(group_count, carrier_width, carrier_frames, len(captured), len(rows), steps))
     return samples
 
 
@@ -873,7 +877,7 @@ def _page_frame_scaling_slopes(samples: list[_PageFrameScalingSample]) -> dict[i
 
 
 def test_delivered_group_member_check_work_scales_with_members(tmp_path: Path) -> None:
-    samples = _measure_page_query_frame_scaling(tmp_path)
+    samples = _measure_page_query_frame_scaling(tmp_path, product(_SETTLED_CARRIER_WIDTHS, _SETTLED_GROUP_COUNTS))
     slopes = _page_frame_scaling_slopes(samples)
     # Compare the two adjacent-interval secants at each width. Linear work
     # gives equal secants; a per-group rescan of settled history makes the
@@ -885,6 +889,17 @@ def test_delivered_group_member_check_work_scales_with_members(tmp_path: Path) -
         assert min(width_slopes) > 0, (width, samples, slopes)
         assert max(width_slopes) - min(width_slopes) <= max_spread, (width, samples, slopes)
     assert all(sample.vm_steps <= max_steps * sample.carrier_frames for sample in samples), samples
+
+
+def test_delivered_group_member_check_work_scales_with_group_width(tmp_path: Path) -> None:
+    points = ((width, _WIDTH_SERIES_GROUP_COUNT) for width in _WIDTH_SERIES_CARRIER_WIDTHS)
+    samples = sorted(_measure_page_query_frame_scaling(tmp_path, points), key=lambda sample: sample.carrier_width)
+    # The group count is fixed, so per-group cost cancels and each secant is the
+    # cost of one more carrier frame inside a group. Linear work gives equal
+    # secants; a carrier that rescans its own group makes the wider interval steeper.
+    slopes = [(right.vm_steps - left.vm_steps) / (right.carrier_frames - left.carrier_frames) for left, right in pairwise(samples)]
+    assert min(slopes) > 0, (samples, slopes)
+    assert max(slopes) - min(slopes) <= _MAX_WIDTH_SERIES_SLOPE_SPREAD_PER_CARRIER_FRAME, (samples, slopes)
 
 
 _MALFORMED_FRAME_VALUES = (
