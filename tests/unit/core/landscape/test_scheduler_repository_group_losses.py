@@ -803,9 +803,14 @@ def test_group_scan_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: 
 
 _SETTLED_GROUP_COUNTS = (5, 50, 500)
 _SETTLED_CARRIER_WIDTHS = (2, 8)
-# measured: pending D's TYPEFIX run, SQLite version and raw samples in vmscale/out.json.
-_MAX_VM_STEP_SLOPE_SPREAD_PER_CARRIER_FRAME: float | None = None
-_MAX_VM_STEPS_PER_CARRIER_FRAME: float | None = None
+# measured: 2026-12-14, sqlite 3.46.1. VM steps at 5/50/500 groups: width 2 (20/200/2000
+# carrier frames) 3047/29822/297572; width 8 (110/1100/11000 frames) 9467/94022/939572.
+# Secants per added carrier frame: width 2 148.75 and 148.75; width 8 85.41 and 85.41.
+# The spread is between a width's two secants, so per-group fixed cost cannot hide a steeper
+# later interval. The per-frame cap is the measured maximum, 152.35 at 5 groups of width 2,
+# with 5% headroom.
+_MAX_VM_STEP_SLOPE_SPREAD_PER_CARRIER_FRAME: float | None = 1.0
+_MAX_VM_STEPS_PER_CARRIER_FRAME: float | None = 160.0
 
 
 @dataclass(frozen=True)
@@ -857,26 +862,29 @@ def _measure_page_query_frame_scaling(tmp_path: Path) -> list[_PageFrameScalingS
     return samples
 
 
-def _page_frame_scaling_slopes(samples: list[_PageFrameScalingSample]) -> list[float]:
-    slopes = []
+def _page_frame_scaling_slopes(samples: list[_PageFrameScalingSample]) -> dict[int, list[float]]:
+    slopes: dict[int, list[float]] = {}
     for width in _SETTLED_CARRIER_WIDTHS:
         points = sorted((sample for sample in samples if sample.carrier_width == width), key=lambda sample: sample.groups)
-        for left, right in pairwise(points):
-            slopes.append((right.vm_steps - left.vm_steps) / (right.carrier_frames - left.carrier_frames))
+        slopes[width] = [
+            (right.vm_steps - left.vm_steps) / (right.carrier_frames - left.carrier_frames) for left, right in pairwise(points)
+        ]
     return slopes
 
 
 def test_delivered_group_member_check_work_scales_with_members(tmp_path: Path) -> None:
     samples = _measure_page_query_frame_scaling(tmp_path)
     slopes = _page_frame_scaling_slopes(samples)
-    # Compare adjacent-interval secants at each width. A per-group rescan of
-    # settled history steepens the second interval. The cross-width tolerance
-    # includes the fixed cost of probing each group, spread over its carriers.
+    # Compare the two adjacent-interval secants at each width. Linear work
+    # gives equal secants; a per-group rescan of settled history makes the
+    # later interval steeper. Widths are compared only with themselves, since
+    # each group's fixed probe cost is spread over a different carrier count.
     max_spread = _MAX_VM_STEP_SLOPE_SPREAD_PER_CARRIER_FRAME
     max_steps = _MAX_VM_STEPS_PER_CARRIER_FRAME
     assert max_spread is not None and max_steps is not None, f"Set VM pins from the TYPEFIX probe: {samples=}, {slopes=}"
-    assert min(slopes) > 0, (samples, slopes)
-    assert max(slopes) - min(slopes) <= max_spread, (samples, slopes)
+    for width, width_slopes in slopes.items():
+        assert min(width_slopes) > 0, (width, samples, slopes)
+        assert max(width_slopes) - min(width_slopes) <= max_spread, (width, samples, slopes)
     assert all(sample.vm_steps <= max_steps * sample.carrier_frames for sample in samples), samples
 
 
