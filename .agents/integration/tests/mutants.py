@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Mutants of scheduler.py and branch-drift.sh: each must turn its named control case red.
-  mutants.py --scheduler PATH --drift PATH --work DIR [--only MUTANT]
+"""Mutants of scheduler.py, branch-drift.sh and checkins.py: each must turn its named control case red.
+  mutants.py [--tool TOOL] [--scheduler PATH] [--drift PATH] [--checkins PATH] --work DIR [--only MUTANT]
   mutants.py --list
+Give the paths for the tools under test (all three by default). Scheduler mutants also need --drift.
 A mutant whose anchor is not found exactly once counts as NOT killed (BAD-MUTANT), and so does a kill where the tool
 crashed (KILLED-BY-CRASH): only a wrong answer is a kill. A crash is read from the harness's "tool crashed:" line,
 which the harness takes from the WHOLE output of every run in the case (a Python traceback, a compile error or the
@@ -419,6 +420,58 @@ DRIFT_MUT = [
     ),
 ]
 
+# (name, control case in checkins_controls.py, anchor in checkins.py, replacement)
+CHECKINS_MUT = [
+    (
+        "CM1 exclusive lock is a no-op",
+        "C10-lock-preserves-both-writers",
+        "fcntl.flock(lock, fcntl.LOCK_EX)",
+        "pass",
+    ),
+    (
+        "CM2 last check-in uses a fixed column",
+        "C02-wrong-column-refused",
+        "header.index(name) if name in header else None",
+        "4 if name == LAST else (header.index(name) if name in header else None)",
+    ),
+    (
+        "CM3 short rows are accepted",
+        "C03-dropped-cell-refused",
+        "if len(cells) != len(header):",
+        "if False:",
+    ),
+    (
+        "CM4 row delimiters and line breaks are accepted as text",
+        "C06-pipe-in-doing-refused",
+        'if not value or any(char in value for char in "|\\n\\r"):',
+        "if not value:",
+    ),
+    (
+        "CM5 first match wins for duplicate agents",
+        "C05-duplicate-agent-refused",
+        "if agent in rows:",
+        "if False:",
+    ),
+    (
+        "CM6 stand-downs count as overdue",
+        "C11-overdue-future-and-stood-down",
+        "stood_down += 1",
+        "overdue += 1",
+    ),
+    (
+        "CM7 unreadable deadlines are skipped silently",
+        "C13-unreadable-deadline",
+        '            unreadable += 1\n            print(f"UNREADABLE {agent}: {value}")\n',
+        "",
+    ),
+    (
+        "CM8 a note after the deadline makes it unreadable",
+        "C15-note-after-the-deadline-is-read",
+        "(?: .*)?",
+        "",
+    ),
+]
+
 
 def run_one(name, case, anchor, repl, src, suffix, harness, tool_flag, other, work):
     """Mutate one copy of the tool, run its one control case, and report KILLED / SURVIVED / BAD-MUTANT."""
@@ -444,26 +497,38 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--scheduler")
     ap.add_argument("--drift")
+    ap.add_argument("--checkins")
     ap.add_argument("--work")
     ap.add_argument("--only", default=None)
-    ap.add_argument("--tool", choices=("scheduler", "drift"), default=None, help="only this tool's mutants")
+    ap.add_argument("--tool", choices=("scheduler", "drift", "checkins"), default=None, help="only this tool's mutants")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args()
-    chosen = {"scheduler": MUT, "drift": DRIFT_MUT}.get(a.tool, MUT + DRIFT_MUT)
+    tools = {
+        "scheduler": (MUT, a.scheduler, ".py", "scheduler_controls.py", ["--drift", a.drift]),
+        "drift": (DRIFT_MUT, a.drift, ".sh", "drift_controls.py", []),
+        "checkins": (CHECKINS_MUT, a.checkins, ".py", "checkins_controls.py", []),
+    }
+    chosen = (a.tool,) if a.tool else tuple(tools)
     if a.list:
-        for m in chosen:
-            print(m[0].split()[0])
+        for tool in chosen:
+            for m in tools[tool][0]:
+                print(m[0].split()[0])
         return 0
-    if not (a.scheduler and a.drift and a.work):
-        ap.error("--scheduler, --drift and --work are required unless --list")
+    if not a.work:
+        ap.error("--work is required unless --list")
+    for tool in chosen:
+        if not tools[tool][1]:
+            ap.error(f"--{tool} is required for {tool} mutants")
+    if "scheduler" in chosen and not a.drift:
+        ap.error("--drift is also required for scheduler mutants")
     work = os.path.abspath(a.work)
     os.makedirs(work, exist_ok=True)
-    with open(a.scheduler) as f:
-        sched_src = f.read()
-    with open(a.drift) as f:
-        drift_src = f.read()
-    plan = [(m, sched_src, ".py", "scheduler_controls.py", "--scheduler", ["--drift", a.drift]) for m in MUT if m in chosen]
-    plan += [(m, drift_src, ".sh", "drift_controls.py", "--drift", []) for m in DRIFT_MUT if m in chosen]
+    plan = []
+    for tool in chosen:
+        mutants, path, suffix, harness, other = tools[tool]
+        with open(path) as f:
+            src = f.read()
+        plan.extend((m, src, suffix, harness, f"--{tool}", other) for m in mutants)
     red = total = 0
     for (name, case, anchor, repl), src, suffix, harness, flag, other in plan:
         if a.only and a.only != name.split()[0]:
