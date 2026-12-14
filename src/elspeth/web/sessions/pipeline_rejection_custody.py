@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.errors import AuditIntegrityError, ComposerOwnedSettlementFailure
 from elspeth.web.required_work import RequiredWorkBinding, RequiredWorkCoordinator, RequiredWorkSource, RequiredWorkTicket
+from elspeth.web.sessions.http_group_reduction import preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.manual_proposal_failure import issue_manual_proposal_failure, observe_manual_proposal_close
 from elspeth.web.sessions.pipeline_rejection import PipelineRejectionExpected
 from elspeth.web.sessions.pipeline_rejection_finish_once import (
@@ -279,10 +280,16 @@ async def read_composition_rejection_authority(
 
 
 def raise_required_proposal_failure(
-    coordinator: RequiredWorkCoordinator, original: BaseException, *, lease: SessionOperationLease
+    coordinator: RequiredWorkCoordinator,
+    original: BaseException,
+    *,
+    lease: SessionOperationLease,
+    method: str,
+    route: str | None,
 ) -> Never:
     """Retain full originals; only privately proven manual coverage may render."""
     carrier = issue_manual_proposal_failure(coordinator, lease, original)
     if carrier is None:
-        raise original
+        with preserve_http_exception_context(original):
+            raise reduce_for_http(original, method=method, route=route)
     raise carrier

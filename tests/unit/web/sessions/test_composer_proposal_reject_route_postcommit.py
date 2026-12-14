@@ -341,7 +341,9 @@ async def test_cancellation_after_ordinary_accept_commit_drains_lease_cleanup(
 
     monkeypatch.setattr(type(service), "accept_composition_proposal", accept_then_cancel)
     monkeypatch.setattr(SessionOperationLease, "close", observed_close)
-    request = Request({"type": "http", "app": app})
+    request = Request(
+        {"type": "http", "app": app, "method": "POST", "path": f"/api/sessions/{session['id']}/proposals/{proposal.id}/accept"}
+    )
 
     with pytest.raises(asyncio.CancelledError):
         await proposal_routes.accept_composition_proposal(

@@ -338,7 +338,15 @@ async def test_actual_manual_rejection_keeps_authority_read_outer_cancellations_
             session_id=sid,
             proposal_id=expected.authority.row.id,
             body=RejectProposalRequest(),
-            request=Request({"type": "http", "app": app, "state": {"request_id": str(uuid4())}}),
+            request=Request(
+                {
+                    "type": "http",
+                    "app": app,
+                    "method": "POST",
+                    "path": f"/api/sessions/{sid}/proposals/{expected.authority.row.id}/reject",
+                    "state": {"request_id": str(uuid4())},
+                }
+            ),
             user=UserIdentity(user_id="alice", username="alice"),
         )
     )
