@@ -1,8 +1,11 @@
 # Integration tools
 
-These tools support the integration lead, register keeper, and agents reporting
-their check-ins. `.dockerignore` keeps this folder out of the product image, and
-the default `pytest tests/` selection does not reach it.
+Tools that the integration lead, the register keeper and every agent run against a
+lane folder. `scheduler.py` and `branch-drift.sh` are read-only: they measure; they
+never merge, push, fetch, write a ref or edit a register. `checkins.py set` is the
+one writer, and it writes only the check-in file it is given. None is part of the
+product: `.dockerignore` keeps this folder out of the image, and the default
+`pytest tests/` selection does not reach it.
 
 | Tool | What it does |
 |---|---|
