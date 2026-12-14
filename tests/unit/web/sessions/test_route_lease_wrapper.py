@@ -1,4 +1,8 @@
-"""Route-facing exception selection after real SQLite session lease exits."""
+"""Route-facing exception selection after real SQLite session lease exits.
+
+The wrapper tests import ``route_session_operation`` in their own bodies so that the route tests in this
+module, and the modules that reuse its helpers, also collect on a tree that predates the wrapper.
+"""
 
 from __future__ import annotations
 
@@ -15,7 +19,6 @@ from elspeth.web.composer.tools._common import _options_with_default_llm_reviews
 from elspeth.web.coordination.contracts import CloseReleaseOutcome, FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.library_authority import LibraryCompartmentNotConfigured, RepositoryLibraryAuthority
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.sessions.http_group_reduction import route_session_operation
 from elspeth.web.sessions.protocol import CompositionStateData, InterpretationEventAlreadyResolvedError
 from tests.unit.web.sessions import test_route_group_reduction_http as group_http
 from tests.unit.web.sessions.test_interpretation_events_routes import _llm_node
@@ -53,6 +56,8 @@ def expired_releases(operation_store):
 
 @pytest.mark.asyncio
 async def test_wrapper_reduces_body_and_close_fences(operation_store, expired_releases):
+    from elspeth.web.sessions.http_group_reduction import route_session_operation
+
     engine, _, _, service, sid = operation_store
     lease = await _acquire(service, sid)
     body_losses = []
@@ -76,6 +81,8 @@ async def test_wrapper_reduces_body_and_close_fences(operation_store, expired_re
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lose_on_close", [False, True], ids=["clean-close", "grouped-close"])
 async def test_wrapper_preserves_winner_context_and_cause(operation_store, expired_releases, lose_on_close):
+    from elspeth.web.sessions.http_group_reduction import route_session_operation
+
     engine, _, _, service, sid = operation_store
     lease = await _acquire(service, sid)
     winner = HTTPException(status_code=409, detail="refused")
@@ -117,6 +124,8 @@ async def test_wrapper_preserves_winner_context_and_cause(operation_store, expir
     ],
 )
 async def test_wrapper_passes_through_by_identity(operation_store, failure):
+    from elspeth.web.sessions.http_group_reduction import route_session_operation
+
     _, _, _, service, sid = operation_store
     lease = await _acquire(service, sid)
 
@@ -130,6 +139,8 @@ async def test_wrapper_passes_through_by_identity(operation_store, failure):
 
 @pytest.mark.asyncio
 async def test_wrapper_passes_through_unchanged_close_group_by_identity(operation_store):
+    from elspeth.web.sessions.http_group_reduction import route_session_operation
+
     _, repository, _, service, sid = operation_store
     lease = await _acquire(service, sid)
     close_group = ExceptionGroup("unclassified close failures", [OSError("close fault"), ValueError("release witness")])
@@ -149,6 +160,8 @@ async def test_wrapper_passes_through_unchanged_close_group_by_identity(operatio
 
 @pytest.mark.asyncio
 async def test_wrapper_preserves_body_cancellation_after_successful_owned_close(operation_store):
+    from elspeth.web.sessions.http_group_reduction import route_session_operation
+
     _, _, _, service, sid = operation_store
     lease = await _acquire(service, sid)
     join_finish = SessionOperationLease._join_finish_task
