@@ -2974,14 +2974,14 @@ class TestDurableSchedulerResumeDrain:
         Returns the row_id of the forked source row.
         """
         source_payload = make_row({"value": 45})
-        row = factory.data_flow.create_row_with_token(
+        row, opener = factory.data_flow.create_row_with_token(
             source_node_id="source-0",
             row_index=0,
             source_row_index=0,
             ingest_sequence=0,
             data=source_payload.to_dict(),
             coordination_token=leader_coordination_token(factory, "test-run"),
-        )[0]
+        )
         factory.data_flow.register_node(
             plugin_name="coalesce:merge",
             node_type=NodeType.COALESCE,
@@ -3011,7 +3011,7 @@ class TestDurableSchedulerResumeDrain:
         )
         # A real fork mints its group record with its frames; the restore
         # reads that record for every frame it walks.
-        ensure_fork_group_record(factory, run_id="test-run", group_id="fork-1", opener_token_id="token-held-a")
+        ensure_fork_group_record(factory, run_id="test-run", group_id="fork-1", opener_token_id=opener.token_id)
         return str(row.row_id)
 
     def test_resume_restores_coalesce_pending_from_blocked_rows(self) -> None:
@@ -3930,7 +3930,8 @@ class TestReadyEmissionEnqueueParity:
             _persist_token_for_scheduler(factory, token)
             # A real expansion mints its group record with its frames; the
             # collector barrier key reads that record for the member's frame.
-            ensure_expand_group_record(factory, run_id="test-run", group_id="expand-1", opener_token_id=token.token_id)
+            opener = factory.data_flow.create_token(token.row_id, coordination_token=leader_coordination_token(factory, "test-run"))
+            ensure_expand_group_record(factory, run_id="test-run", group_id="expand-1", opener_token_id=opener.token_id)
             item = WorkItem(
                 token=token,
                 current_node_id=continue_node,

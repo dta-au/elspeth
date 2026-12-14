@@ -302,7 +302,8 @@ class TestCoalesceTimeoutInvariance:
         )
         # META-38: the crafted FORK group needs the group_records row a real
         # fork mints — the merge reads the written release fact for it.
-        ensure_fork_group_record(factory, run_id="test-run", group_id="fg-row-1", opener_token_id=token_a.token_id)
+        opener = factory.data_flow.create_token(token_a.row_id, coordination_token=processor_a._require_coordination_token())
+        ensure_fork_group_record(factory, run_id=RUN_ID, group_id="fg-row-1", opener_token_id=opener.token_id)
         processor_a._live_barrier_holds[token_a.token_id] = _LiveBarrierHold(
             token=token_a, barrier_key="merge", arrived_monotonic=mono_at_tb
         )

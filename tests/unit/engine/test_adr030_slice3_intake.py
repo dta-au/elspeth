@@ -55,6 +55,7 @@ from elspeth.engine.orchestrator.types import ExecutionCounters, PipelineConfig
 from elspeth.engine.processor import _LiveBarrierHold
 from elspeth.testing import make_row, make_token_info
 from tests.fixtures.factories import make_context
+from tests.fixtures.group_lineage import ensure_fork_group_record
 from tests.fixtures.landscape import age_barrier_hold
 from tests.unit.engine.test_processor import (
     BarrierJournalRestoreContext,
@@ -402,6 +403,8 @@ class TestGroupLossHandOff:
         _persist_blocked_scheduler_work(
             factory, processor, held_token, node_id=NodeID("coalesce::merge"), barrier_key="merge", adopted=True
         )
+        opener = factory.data_flow.create_token(held_token.row_id, coordination_token=processor._require_coordination_token())
+        ensure_fork_group_record(factory, run_id="test-run", group_id="fg-adr030-test", opener_token_id=opener.token_id)
 
         # Branch B's claim ends in a lossy FAILURE disposition.
         losing_token = TokenInfo(

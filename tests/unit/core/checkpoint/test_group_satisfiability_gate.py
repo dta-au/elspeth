@@ -133,13 +133,15 @@ def test_binding_view_refuses_a_closer_with_two_frame_kinds() -> None:
 
 def _seed_closed_fork_with_adopted_losses(db: LandscapeDB, *, arrived: bool) -> None:
     seed_run(db)
+    factory = make_factory(db)
+    root = factory.data_flow.create_token("row-1", coordination_token=leader_token_for(db, RUN_ID))
     for branch, token_id in (("path_a", "tok-a"), ("path_b", "tok-b")):
         seed_fork_member(db, token_id=token_id, member_key=branch)
         if arrived:
             _seed_arrival(db, token_id=token_id)
         terminalize(db, token_id)
         seed_loss(db, member_key=branch, token_id=token_id, adopted_epoch=1)
-    ensure_fork_group_record(make_factory(db), run_id=RUN_ID, group_id=FORK_GROUP, opener_token_id="tok-a")
+    ensure_fork_group_record(factory, run_id=RUN_ID, group_id=FORK_GROUP, opener_token_id=root.token_id)
 
 
 @_both_modes
@@ -170,9 +172,11 @@ def test_group_gate_checks_losses_independently_of_frame_discovery(mode: GroupSa
 def test_empty_binding_view_allows_provenance_and_refuses_a_loss(mode: GroupSatisfiabilityMode) -> None:
     db = make_landscape_db()
     seed_run(db)
+    factory = make_factory(db)
+    root = factory.data_flow.create_token("row-1", coordination_token=leader_token_for(db, RUN_ID))
     seed_fork_member(db, token_id="tok-a", member_key="path_a")
     seed_fork_member(db, token_id="tok-b", member_key="path_b")
-    ensure_fork_group_record(make_factory(db), run_id=RUN_ID, group_id=FORK_GROUP, opener_token_id="tok-a")
+    ensure_fork_group_record(factory, run_id=RUN_ID, group_id=FORK_GROUP, opener_token_id=root.token_id)
     terminalize(db, "tok-a")
     terminalize(db, "tok-b")
     with db.engine.begin() as conn:
@@ -462,8 +466,6 @@ def _seed_nested_collector(
     if db is None:
         db = make_landscape_db()
     seed_run(db)
-    members = seed_expand_group(db, member_count=member_count)
-    seed_fork_member(db, token_id="tok-b", member_key="path_b")
     with db.engine.begin() as conn:
         conn.execute(insert(tokens_table).values(token_id="tok-root", row_id="row-1", run_id=RUN_ID, created_at=NOW))
         conn.execute(
@@ -479,26 +481,9 @@ def _seed_nested_collector(
                 registered_at=NOW,
             )
         )
-        conn.execute(
-            update(token_lineage_frames_table)
-            .where(token_lineage_frames_table.c.run_id == RUN_ID, token_lineage_frames_table.c.group_id == EXPAND_GROUP)
-            .values(depth=1)
-        )
-        conn.execute(
-            insert(token_lineage_frames_table),
-            [
-                {
-                    "token_id": token_id,
-                    "run_id": RUN_ID,
-                    "depth": 0,
-                    "kind": FrameKind.FORK.value,
-                    "group_id": FORK_GROUP,
-                    "member_key": "path_a",
-                }
-                for token_id in ["tok-opener", *members]
-            ],
-        )
     ensure_fork_group_record(make_factory(db), run_id=RUN_ID, group_id=FORK_GROUP, opener_token_id="tok-root")
+    seed_fork_member(db, token_id="tok-b", member_key="path_b")
+    members = seed_expand_group(db, member_count=member_count, opener_path=(_ENCLOSING_MEMBER,))
     for token_id in ["tok-root", *members]:
         terminalize(db, token_id)
     if terminal_opener:

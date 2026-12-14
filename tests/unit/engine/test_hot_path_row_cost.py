@@ -216,7 +216,7 @@ SELECT checkpoints 1 1
 SELECT coalesce_effect_members 0 1
 SELECT coalesce_effects 0 2
 SELECT collector_group_failures 1 0
-SELECT group_losses 3 0
+SELECT group_losses 1 0
 SELECT group_records 0 2
 SELECT node_states 6 18
 SELECT nodes 5 5
@@ -230,10 +230,10 @@ SELECT sink_effect_attempts 26 0
 SELECT sink_effect_members 10 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 51 0
-SELECT token_lineage_frames 2 13
+SELECT token_lineage_frames 4 15
 SELECT token_outcomes 4 4
 SELECT token_parents 1 4
-SELECT token_work_items 9 26
+SELECT token_work_items 9 24
 SELECT tokens 2 17
 UPDATE coalesce_effects 0 1
 UPDATE node_states 1 3
