@@ -22,9 +22,11 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.execution import routes as execution_routes
 from elspeth.web.execution.schemas import RunDiagnosticsResponse, RunDiagnosticSummary, RunStatusResponse
+from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.sessions.models import runs_table
 from elspeth.web.sessions.protocol import CompositionStateData, SessionReceiptInProgressError
+from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL
 from tests.unit.web.execution.test_routes import _execution_service
 from tests.unit.web.sessions import test_route_group_reduction_http as group_http
 from tests.unit.web.sessions import test_route_lease_wrapper as lease_http
@@ -339,6 +341,25 @@ async def test_revert_reservation_reduces_final_escape(operation_store, group_ro
     assert len(attempted) == 1
     assert expired_releases == attempted
     _assert_revert_failure(response, failure)
+
+
+@pytest.mark.asyncio
+async def test_revert_reservation_hands_a_stored_review_refusal_to_the_client(operation_store, group_route_app):
+    _engine, _, _, service, sid = operation_store
+    body = await _revert_request(service, sid)
+    attempted = []
+
+    async def refuse_in_reservation(*args, session_operation_context, **kwargs):
+        attempted.append(session_operation_context)
+        raise UnregisteredStoredDecisionReviewError(component_id="node", user_term="retired term")
+
+    with patch.object(service, "reserve_operation_receipt", new=refuse_in_reservation):
+        async with group_http._client(group_route_app) as client:
+            response = await client.post(f"/api/sessions/{sid}/state/revert", json=body)
+
+    assert len(attempted) == 1
+    assert response.status_code == 409, response.text
+    assert response.json() == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
 
 
 @pytest.mark.asyncio

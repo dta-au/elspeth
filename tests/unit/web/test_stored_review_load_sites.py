@@ -859,6 +859,10 @@ _ARM_REASONS: dict[str, tuple[str, ...]] = {
         "closes the required lease and re-raises the original (grouped only with lease-close failures)",
         "closes the proposal lease and re-raises",
     ),
+    "web/sessions/routes/composer/state.py:revert_state": (
+        "captures the reservation failure and raises reduce_for_http(error) at once, with no intervening work; a single error "
+        "is raised unchanged, and a group is raised as it is unless one of its leaves can be presented on its own",
+    ),
     "web/sessions/routes/sessions.py:register_session_routes.fork_from_message": (
         "unreachable for this refusal: the route refused the same immutable checkpoint before reserving",
     ),
