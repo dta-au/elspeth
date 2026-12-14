@@ -18,11 +18,14 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
-from sqlalchemy import case, event, false, insert, or_, select
+from sqlalchemy import case, event, false, func, insert, or_, select
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql import ColumnElement, FromClause, Select, Subquery
 from sqlalchemy.sql.selectable import Exists
@@ -625,67 +628,77 @@ def _pre_change_group_scan_queries(monkeypatch: pytest.MonkeyPatch) -> Iterator[
         yield
 
 
-def _seed_group_scans(db: LandscapeDB, member_count: int, *, released: bool) -> None:
+def _seed_group_scans(db: LandscapeDB, member_count: int, *, released: bool, groups: int = 1) -> None:
     _seed_run_and_nodes(db)
-    _seed_row_and_token(db, row_id="row", token_id="root", source_row_index=0)
-    outer = ("fork", "outer-group", "outer-left")
-    inner = ("fork", "inner-group", "left")
-    with db.engine.begin() as conn:
+    for index in range(groups):
+        suffix = "" if groups == 1 else f"-{index:04}"
+        _seed_row_and_token(db, row_id=f"row{suffix}", token_id=f"root{suffix}", source_row_index=index)
+        with db.engine.begin() as conn:
+            _seed_group_scan(conn, member_count, released=released, suffix=suffix)
 
-        def add_token(token: str, parent: str, lineage: tuple[tuple[str, str, str], ...], *, ordinal: int = 0) -> None:
-            conn.execute(insert(tokens_table).values(token_id=token, row_id="row", run_id=RUN_ID, created_at=_NOW))
-            conn.execute(insert(token_parents_table).values(token_id=token, parent_token_id=parent, run_id=RUN_ID, ordinal=ordinal))
-            conn.execute(
-                insert(token_lineage_frames_table),
-                [
-                    {"token_id": token, "run_id": RUN_ID, "depth": depth, "kind": kind, "group_id": group, "member_key": member}
-                    for depth, (kind, group, member) in enumerate(lineage)
-                ],
-            )
 
-        add_token("opener", "root", (outer,))
-        add_token("outer-right", "root", (("fork", "outer-group", "outer-right"),), ordinal=1)
-        add_token("z-left", "opener", (outer, inner))
-        add_token("right", "opener", (outer, ("fork", "inner-group", "right")), ordinal=1)
-        for index in range(member_count - 1):
-            token = f"a-desc-{index:02}"
-            add_token(token, "z-left", (outer, inner, ("expand", "expansion", token)), ordinal=index)
-        for group, kind, opener, width in (
-            ("outer-group", "fork", "root", 2),
-            ("inner-group", "fork", "opener", 2),
-            ("expansion", "expand", "z-left", member_count - 1),
-        ):
-            conn.execute(
-                insert(group_records_table).values(
-                    run_id=RUN_ID, group_id=group, kind=kind, opener_token_id=opener, member_count=width, created_at=_NOW
-                )
+def _seed_group_scan(conn: Connection, member_count: int, *, released: bool, suffix: str) -> None:
+    outer_id, inner_id, expansion_id = f"outer-group{suffix}", f"inner-group{suffix}", f"expansion{suffix}"
+    outer = ("fork", outer_id, "outer-left")
+    inner = ("fork", inner_id, "left")
+
+    def add_token(token: str, parent: str, lineage: tuple[tuple[str, str, str], ...], *, ordinal: int = 0) -> None:
+        token_id = f"{token}{suffix}"
+        conn.execute(insert(tokens_table).values(token_id=token_id, row_id=f"row{suffix}", run_id=RUN_ID, created_at=_NOW))
+        conn.execute(
+            insert(token_parents_table).values(token_id=token_id, parent_token_id=f"{parent}{suffix}", run_id=RUN_ID, ordinal=ordinal)
+        )
+        conn.execute(
+            insert(token_lineage_frames_table),
+            [
+                {"token_id": token_id, "run_id": RUN_ID, "depth": depth, "kind": kind, "group_id": group, "member_key": member}
+                for depth, (kind, group, member) in enumerate(lineage)
+            ],
+        )
+
+    add_token("opener", "root", (outer,))
+    add_token("outer-right", "root", (("fork", outer_id, "outer-right"),), ordinal=1)
+    add_token("z-left", "opener", (outer, inner))
+    add_token("right", "opener", (outer, ("fork", inner_id, "right")), ordinal=1)
+    for index in range(member_count - 1):
+        token = f"a-desc-{index:02}"
+        add_token(token, "z-left", (outer, inner, ("expand", expansion_id, f"{token}{suffix}")), ordinal=index)
+    for group, kind, opener, width in (
+        (outer_id, "fork", "root", 2),
+        (inner_id, "fork", "opener", 2),
+        (expansion_id, "expand", "z-left", member_count - 1),
+    ):
+        conn.execute(
+            insert(group_records_table).values(
+                run_id=RUN_ID, group_id=group, kind=kind, opener_token_id=f"{opener}{suffix}", member_count=width, created_at=_NOW
             )
-        losses = [("inner", "inner-group", "left", "z-left")]
-        if released:
-            conn.execute(
-                insert(node_states_table).values(
-                    state_id="released",
-                    token_id="right",
-                    run_id=RUN_ID,
-                    node_id=NODE_ID,
-                    step_index=1,
-                    status=NodeStateStatus.COMPLETED.value,
-                    input_hash=fake_sha256("input"),
-                    output_hash=fake_sha256("output"),
-                    started_at=_NOW,
-                    completed_at=_NOW,
-                )
-            )
-        else:
-            losses.extend((("inner", "inner-group", "right", "right"), ("outer", "outer-group", "outer-left", "opener")))
-        for closer, group, member, token in losses:
-            record_group_loss(
-                conn,
+        )
+    losses = [("inner", inner_id, "left", "z-left")]
+    if released:
+        conn.execute(
+            insert(node_states_table).values(
+                state_id=f"released{suffix}",
+                token_id=f"right{suffix}",
                 run_id=RUN_ID,
-                spec=GroupLossSpec(closer_name=closer, group_id=group, member_key=member, token_id=token, reason="quarantined"),
-                recorded_by=WORKER,
-                now=_NOW,
+                node_id=NODE_ID,
+                step_index=1,
+                status=NodeStateStatus.COMPLETED.value,
+                input_hash=fake_sha256("input"),
+                output_hash=fake_sha256("output"),
+                started_at=_NOW,
+                completed_at=_NOW,
             )
+        )
+    else:
+        losses.extend((("inner", inner_id, "right", "right"), ("outer", outer_id, "outer-left", "opener")))
+    for closer, group, member, token in losses:
+        record_group_loss(
+            conn,
+            run_id=RUN_ID,
+            spec=GroupLossSpec(closer_name=closer, group_id=group, member_key=member, token_id=f"{token}{suffix}", reason="quarantined"),
+            recorded_by=WORKER,
+            now=_NOW,
+        )
 
 
 def _group_scan_candidates(factory: RecorderFactory, *, delivery: bool) -> list[tuple[str, str]]:
@@ -788,30 +801,83 @@ def test_group_scan_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: 
     assert steps[0] == steps[1], steps
 
 
-def test_delivered_group_member_check_work_scales_with_members(tmp_path: Path) -> None:
-    steps = []
-    for member_count in (1, 16):
-        path = tmp_path / f"delivered-{member_count}.db"
-        with LandscapeDB.from_url(f"sqlite:///{path}") as db:
-            _seed_group_scans(db, member_count, released=False)
-            factory = RecorderFactory(db)
-            with _capture_sqlite_reads(db) as captured:
-                assert _group_scan_candidates(factory, delivery=True) == []
-            (delivery,) = captured
-            assert "AS failure_witness" in delivery[0]
-            assert "AS member_path" in delivery[0]
-            expected = {"z-left", "right", *(f"a-desc-{index:02}" for index in range(member_count - 1))}
-            # Confirm the same member and frame populations as the separate-read pin.
-            member_ids = factory.data_flow.group_lineage_token_ids(run_id=RUN_ID, group_id="inner-group")
-            paths = factory.data_flow.load_lineage_paths(RUN_ID, member_ids)
-            assert set(member_ids) == set(paths) == expected
-            assert sum(map(len, paths.values())) == 4 + 3 * (member_count - 1)
-            with closing(sqlite3.connect(path)) as conn:
-                rows, page_steps = _replay_sqlite_read(conn, delivery)
-            assert rows == []
-            steps.append(page_steps)
+_SETTLED_GROUP_COUNTS = (5, 50, 500)
+_SETTLED_CARRIER_WIDTHS = (2, 8)
+# measured: pending D's TYPEFIX run, SQLite version and raw samples in vmscale/out.json.
+_MAX_VM_STEP_SLOPE_SPREAD_PER_CARRIER_FRAME: float | None = None
+_MAX_VM_STEPS_PER_CARRIER_FRAME: float | None = None
 
-    assert 0 < steps[1] - steps[0] <= 48 * 15, steps
+
+@dataclass(frozen=True)
+class _PageFrameScalingSample:
+    groups: int
+    carrier_width: int
+    carrier_frames: int
+    statement_count: int
+    returned_rows: int
+    vm_steps: int
+
+
+def _measure_page_query_frame_scaling(tmp_path: Path) -> list[_PageFrameScalingSample]:
+    samples = []
+    frames = token_lineage_frames_table
+    losses = group_losses_table
+    for carrier_width in _SETTLED_CARRIER_WIDTHS:
+        for group_count in _SETTLED_GROUP_COUNTS:
+            path = tmp_path / f"delivered-{group_count}-{carrier_width}.db"
+            with LandscapeDB.from_url(f"sqlite:///{path}") as db:
+                _seed_group_scans(db, carrier_width - 1, released=False, groups=group_count)
+                factory = RecorderFactory(db)
+                with db.connection() as conn:
+                    groups = tuple(
+                        conn.execute(
+                            select(losses.c.group_id).where(losses.c.run_id == RUN_ID, losses.c.closer_name == "inner").distinct()
+                        ).scalars()
+                    )
+                    carriers = (
+                        select(frames.c.token_id).where(frames.c.run_id == RUN_ID, frames.c.group_id.in_(groups)).distinct().subquery()
+                    )
+                    carrier_count, carrier_frames = conn.execute(
+                        select(func.count(frames.c.token_id.distinct()), func.count())
+                        .select_from(frames.join(carriers, carriers.c.token_id == frames.c.token_id))
+                        .where(frames.c.run_id == RUN_ID)
+                    ).one()
+                assert len(groups) == group_count
+                assert carrier_count == group_count * carrier_width
+                assert carrier_frames == group_count * (4 + 3 * (carrier_width - 2))
+                with _capture_sqlite_reads(db) as captured:
+                    assert _group_scan_candidates(factory, delivery=True) == []
+                (delivery,) = captured
+                assert "AS failure_witness" in delivery[0]
+                assert "AS member_path" in delivery[0]
+                with closing(sqlite3.connect(path)) as conn:
+                    rows, steps = _replay_sqlite_read(conn, delivery)
+                assert rows == []
+                samples.append(_PageFrameScalingSample(group_count, carrier_width, carrier_frames, len(captured), len(rows), steps))
+    return samples
+
+
+def _page_frame_scaling_slopes(samples: list[_PageFrameScalingSample]) -> list[float]:
+    slopes = []
+    for width in _SETTLED_CARRIER_WIDTHS:
+        points = sorted((sample for sample in samples if sample.carrier_width == width), key=lambda sample: sample.groups)
+        for left, right in pairwise(points):
+            slopes.append((right.vm_steps - left.vm_steps) / (right.carrier_frames - left.carrier_frames))
+    return slopes
+
+
+def test_delivered_group_member_check_work_scales_with_members(tmp_path: Path) -> None:
+    samples = _measure_page_query_frame_scaling(tmp_path)
+    slopes = _page_frame_scaling_slopes(samples)
+    # Compare adjacent-interval secants at each width. A per-group rescan of
+    # settled history steepens the second interval. The cross-width tolerance
+    # includes the fixed cost of probing each group, spread over its carriers.
+    max_spread = _MAX_VM_STEP_SLOPE_SPREAD_PER_CARRIER_FRAME
+    max_steps = _MAX_VM_STEPS_PER_CARRIER_FRAME
+    assert max_spread is not None and max_steps is not None, f"Set VM pins from the TYPEFIX probe: {samples=}, {slopes=}"
+    assert min(slopes) > 0, (samples, slopes)
+    assert max(slopes) - min(slopes) <= max_spread, (samples, slopes)
+    assert all(sample.vm_steps <= max_steps * sample.carrier_frames for sample in samples), samples
 
 
 _MALFORMED_FRAME_VALUES = (
@@ -877,46 +943,81 @@ def _prepare_group_scan_lineage(db: LandscapeDB, layout: str, *, integer_member_
 
 
 @pytest.mark.parametrize(
-    ("token_id", "edits", "expected_error"),
+    ("token_id", "edits", "expected_error", "layout"),
     [
-        pytest.param("z-left", (), None, id="clean"),
-        pytest.param("z-left", ((1, {"depth": 2}),), "non-dense depths", id="non-witness-gap"),
-        pytest.param("a-desc-00", ((2, {"depth": 3}),), "non-dense depths", id="witness-gap"),
-        pytest.param("z-left", ((1, {"kind": FrameKind.EXPAND.value}),), None, id="wrong-kind"),
-        pytest.param("z-left", ((0, {"member_key": "unbound"}),), "lineage prefix disagrees with opener", id="missing-binding"),
-        pytest.param("z-left", ((0, {"member_key": "outer-right"}),), "lineage prefix disagrees with opener", id="crossed-non-witness"),
-        pytest.param("a-desc-00", ((0, {"member_key": "outer-right"}),), "lineage prefix disagrees with opener", id="crossed-witness"),
-        pytest.param("z-left", ((0, {"kind": FrameKind.EXPAND.value}),), "lineage prefix disagrees with opener", id="crossed-prefix-kind"),
-        pytest.param("z-left", ((0, {"group_id": "expansion"}),), "lineage prefix disagrees with opener", id="crossed-prefix-group"),
+        pytest.param("z-left", (), None, "original", id="clean"),
+        pytest.param("z-left", ((1, {"depth": 2}),), "non-dense depths", "original", id="non-witness-gap"),
+        pytest.param("a-desc-00", ((2, {"depth": 3}),), "non-dense depths", "original", id="witness-gap"),
+        pytest.param("z-left", ((1, {"kind": FrameKind.EXPAND.value}),), None, "original", id="wrong-kind"),
+        pytest.param("z-left", ((0, {"member_key": "unbound"}),), "lineage prefix disagrees with opener", "original", id="missing-binding"),
+        pytest.param(
+            "z-left", ((0, {"member_key": "outer-right"}),), "lineage prefix disagrees with opener", "original", id="crossed-non-witness"
+        ),
+        pytest.param(
+            "a-desc-00", ((0, {"member_key": "outer-right"}),), "lineage prefix disagrees with opener", "original", id="crossed-witness"
+        ),
+        pytest.param(
+            "z-left", ((0, {"kind": FrameKind.EXPAND.value}),), "lineage prefix disagrees with opener", "original", id="crossed-prefix-kind"
+        ),
+        pytest.param(
+            "z-left", ((0, {"group_id": "expansion"}),), "lineage prefix disagrees with opener", "original", id="crossed-prefix-group"
+        ),
         pytest.param(
             "a-desc-00",
             ((0, None), (1, {"depth": 0}), (2, {"depth": 1})),
             "lineage prefix disagrees with opener",
+            "original",
             id="witness-outermost",
         ),
-        pytest.param("a-desc-00", ((2, {"group_id": "inner-group"}),), "exactly one group lineage frame", id="repeated-group"),
-        pytest.param("opener", ((0, {"depth": -1}),), "invalid depth", id="negative-opener-depth"),
-        pytest.param("opener", ((0, {"depth": 1}),), "non-dense depths", id="opener-gap"),
+        pytest.param("a-desc-00", ((2, {"group_id": "inner-group"}),), "exactly one group lineage frame", "original", id="repeated-group"),
+        pytest.param("opener", ((0, {"depth": -1}),), "invalid depth", "original", id="negative-opener-depth"),
+        pytest.param("opener", ((0, {"depth": 1}),), "non-dense depths", "original", id="opener-gap"),
+        pytest.param("z-left", (), None, "carrier-suffix", id="clean-four-frame-carrier"),
+        pytest.param("opener", (), None, "opener", id="clean-four-frame-opener"),
+        pytest.param("z-left", ((0, {"group_id": ""}),), "invalid group_id", "original", id="prefix-empty-group-id"),
+        pytest.param("z-left", ((0, {"member_key": ""}),), "invalid member_key", "original", id="prefix-empty-member-key"),
+        *[
+            pytest.param(token_id, ((2, {field: value}),), diagnostic, layout, id=f"{layout}-{name}")
+            for layout, token_id in (("carrier-suffix", "z-left"), ("opener", "opener"))
+            for name, field, value, diagnostic in _MALFORMED_FRAME_VALUES
+        ],
     ],
 )
 def test_group_member_density_sql_agrees_with_python(
-    db: LandscapeDB, token_id: str, edits: tuple[tuple[int, dict[str, object] | None], ...], expected_error: str | None
+    db: LandscapeDB, token_id: str, edits: tuple[tuple[int, dict[str, object] | None], ...], expected_error: str | None, layout: str
 ) -> None:
     _seed_group_scans(db, 16, released=False)
     group_id = "inner-group"
     frames = token_lineage_frames_table
     factory = RecorderFactory(db)
     assert factory.execution.any_member_token_for_group(run_id=RUN_ID, group_id=group_id) == "a-desc-00"
+    _prepare_group_scan_lineage(
+        db, layout, integer_member_key=any(change is not None and type(change.get("member_key")) is int for _, change in edits)
+    )
     if edits:
         with db.engine.begin() as conn:
             for depth, change in edits:
                 at_depth = (frames.c.run_id == RUN_ID, frames.c.token_id == token_id, frames.c.depth == depth)
                 edit = frames.delete().where(*at_depth) if change is None else frames.update().where(*at_depth).values(change)
                 assert conn.execute(edit).rowcount == 1
+                if change is not None and type(change.get("member_key")) is int:
+                    assert conn.execute(select(func.typeof(frames.c.member_key)).where(*at_depth)).scalar_one() == "integer"
+                if change is not None and layout == "opener":
+                    # Keep matching prefixes so these cases isolate malformed
+                    # values from the existing crossed-prefix and extent checks.
+                    own_frame = frames.alias("inner_carrier")
+                    carriers = select(own_frame.c.token_id).where(own_frame.c.run_id == RUN_ID, own_frame.c.group_id == group_id)
+                    conn.execute(
+                        frames.update()
+                        .where(frames.c.run_id == RUN_ID, frames.c.token_id.in_(carriers), frames.c.depth == depth)
+                        .values(change)
+                    )
 
     with db.connection() as conn:
         sql_refuses = conn.execute(
-            select(BarrierRestoreReadModel._has_invalid_group_member_lineage(run_id=RUN_ID, group_id=group_id))
+            select(
+                BarrierRestoreReadModel._has_invalid_group_member_lineage(run_id=RUN_ID, group_id=group_id, dialect_name=conn.dialect.name)
+            )
         ).scalar_one()
     reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
     try:

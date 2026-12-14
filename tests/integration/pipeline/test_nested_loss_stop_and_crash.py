@@ -26,6 +26,7 @@ from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from traceback import extract_stack
 from typing import Any, NoReturn
 from unittest.mock import patch
 
@@ -1366,6 +1367,52 @@ def test_resume_owed_failure_query_count_is_independent_of_settled_history(tmp_p
         "rows": (small_rows, large_rows),
     }
     assert large_rows == small_rows, (small_rows, large_rows)
+
+
+def test_resume_runs_group_failure_page_once_per_caller(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shape = _HELD_NOTHING
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
+    env = _cut_at_last_read(tmp_path, shape, docs=[_DOCS[0]])
+    try:
+        with env["db"].engine.begin() as conn:
+            losses = group_losses_table
+            delivered = conn.execute(
+                select(losses.c.loss_id).where(
+                    losses.c.closer_name == "merge_outer", losses.c.reason == "group_failed", losses.c.adopted_epoch.is_not(None)
+                )
+            ).scalar_one()
+            removed = conn.execute(delete(losses).where(losses.c.loss_id == delivered))
+            assert removed.rowcount == 1
+    finally:
+        env["db"].close()
+
+    fresh = _build(tmp_path / "cut", shape, purpose=SinkEffectExecutionPurpose.RESUME)
+    engine = fresh["db"].engine
+    calls: Counter[str] = Counter()
+
+    def count_candidate_page(
+        _connection: object, _cursor: object, statement: str, _parameters: object, _context: object, _executemany: bool
+    ) -> None:
+        if "AS failure_witness" not in statement or "AS member_path" not in statement:
+            return
+        frames = extract_stack()
+        callers = {"has_owed_group_failure", "_repark_restored_group_failures", "can_resume"}
+        (caller,) = [frame.name for frame in frames if frame.name in callers]
+        calls[caller] += 1
+
+    try:
+        event.listen(engine, "before_cursor_execute", count_candidate_page)
+        try:
+            assert _resume(fresh) is None
+        finally:
+            event.remove(engine, "before_cursor_execute", count_candidate_page)
+        assert _status(fresh) == RunStatus.COMPLETED_WITH_FAILURES
+        # The entry work decision scans once. The first intake disarms the
+        # restore repark before it scans, so later intake passes cannot repeat
+        # it. Advisory can_resume uses the per-member satisfiability gate.
+        assert calls == {"has_owed_group_failure": 1, "_repark_restored_group_failures": 1}
+    finally:
+        fresh["db"].close()
 
 
 def _count_settlement_reads(db: LandscapeDB, read: Callable[[], bool]) -> tuple[bool, int, int]:

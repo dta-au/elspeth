@@ -28,7 +28,7 @@ from hashlib import sha256
 from typing import Any, Protocol
 
 from sqlalchemy import String, and_, case, column, func, or_, select, tuple_, values
-from sqlalchemy.sql import ColumnElement, Select, Subquery
+from sqlalchemy.sql import ColumnElement, FromClause, Select, Subquery
 from sqlalchemy.sql.selectable import Exists
 
 from elspeth.contracts import (
@@ -227,10 +227,12 @@ class BarrierRestoreReadModel:
         self,
         ops: DatabaseOps,
         *,
+        dialect_name: str,
         token_outcome_loader: TokenOutcomeLoader,
         is_release_group: _ReleaseGroupLookup,
     ) -> None:
         self._ops = ops
+        self._dialect_name = dialect_name
         self._token_outcome_loader = token_outcome_loader
         self._is_release_group = is_release_group
 
@@ -1125,7 +1127,9 @@ class BarrierRestoreReadModel:
                     .exists()
                 )
                 delivered = and_(~claims_empty, delivered)
-            invalid_lineage = self._has_invalid_group_member_lineage(run_id=run_id, group_id=candidates.c.group_id)
+            invalid_lineage = self._has_invalid_group_member_lineage(
+                run_id=run_id, group_id=candidates.c.group_id, dialect_name=self._dialect_name
+            )
             # CASE gates the member scan on delivery, before the page limit.
             query = query.where(case((delivered, invalid_lineage), else_=True)).add_columns(delivered.label("delivered"))
         if coalesce_closer_nodes and fork_branch_closers:
@@ -1165,7 +1169,7 @@ class BarrierRestoreReadModel:
             page = self._ops.execute_fetchall(query.where(key > (page[-1].closer_name, page[-1].group_id)))
 
     @staticmethod
-    def _has_invalid_group_member_lineage(*, run_id: str, group_id: str | ColumnElement[str]) -> ColumnElement[bool]:
+    def _has_invalid_group_member_lineage(*, run_id: str, group_id: str | ColumnElement[str], dialect_name: str) -> ColumnElement[bool]:
         """Mirror the group settlement check for candidates the page can prune."""
         member = token_lineage_frames_table.alias("group_member")
         path = token_lineage_frames_table.alias("member_path")
@@ -1173,18 +1177,36 @@ class BarrierRestoreReadModel:
         opener = token_lineage_frames_table.alias("member_opener_path")
         carrier_path = (path.c.token_id == member.c.token_id, path.c.run_id == member.c.run_id)
         opener_path = (opener.c.token_id == record.c.opener_token_id, opener.c.run_id == record.c.run_id)
-        # The (token_id, run_id, depth) primary key makes depths unique per
-        # path, so the extrema and row count establish density. Match all
-        # frames of each token, including frames belonging to other groups.
-        non_dense_path = (
+
+        def invalid_frame(frames: FromClause) -> ColumnElement[bool]:
+            invalid = [frames.c.group_id == "", frames.c.member_key == "", frames.c.kind.not_in(tuple(kind.value for kind in FrameKind))]
+            if dialect_name == "sqlite":
+                invalid.extend(
+                    (
+                        func.typeof(frames.c.depth) != "integer",
+                        func.typeof(frames.c.group_id) != "text",
+                        func.typeof(frames.c.member_key) != "text",
+                    )
+                )
+            return or_(*invalid)
+
+        # With integer depths, the primary key guarantees uniqueness and
+        # the extrema and row count establish density. Check suffixes too.
+        invalid_carrier_path = (
             select(func.count())
             .where(*carrier_path)
-            .having(or_(func.min(path.c.depth) != 0, func.max(path.c.depth) != func.count() - 1))
+            .having(
+                or_(
+                    func.min(path.c.depth) != 0,
+                    func.max(path.c.depth) != func.count() - 1,
+                    func.count().filter(invalid_frame(path)) > 0,
+                )
+            )
             .correlate(member)
             .exists()
         )
         opener_last_depth = select(func.max(opener.c.depth)).where(*opener_path).correlate(record).scalar_subquery()
-        opener_negative_depth = select(1).where(*opener_path, opener.c.depth < 0).correlate(record).exists()
+        invalid_opener_path = select(1).where(*opener_path, or_(opener.c.depth < 0, invalid_frame(opener))).correlate(record).exists()
         matching_opener_frame = (
             select(1)
             .where(
@@ -1210,9 +1232,9 @@ class BarrierRestoreReadModel:
                 member.c.run_id == run_id,
                 member.c.group_id == group_id,
                 or_(
-                    non_dense_path,
+                    invalid_carrier_path,
                     record.c.group_id.is_(None),
-                    opener_negative_depth,
+                    invalid_opener_path,
                     member.c.depth != func.coalesce(opener_last_depth + 1, 0),
                     crossed_prefix,
                 ),

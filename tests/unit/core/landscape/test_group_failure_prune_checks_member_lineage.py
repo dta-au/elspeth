@@ -284,6 +284,43 @@ def test_delivered_group_failure_rejects_member_lineage_gap(token_id: str, resum
 
 
 @pytest.mark.parametrize("resume", _READERS)
+@pytest.mark.parametrize(
+    ("depth", "member_key", "diagnostic"),
+    [(2, "", "invalid member_key"), (2.5, "suffix-member", "invalid depth")],
+    ids=["empty-member-key", "fractional-depth"],
+)
+def test_delivered_group_failure_rejects_malformed_non_witness_suffix(
+    resume: bool, depth: int | float, member_key: str, diagnostic: str
+) -> None:
+    with LandscapeDB.in_memory() as db:
+        bindings = _bindings()
+        _seed(db, delivered=True)
+        _assert_fixture_facts(db, bindings, delivered=True)
+        _assert_clean_read(db, bindings, delivered=True, resume=resume)
+        with db.engine.begin() as conn:
+            conn.execute(
+                insert(token_lineage_frames_table),
+                [
+                    {
+                        "token_id": NON_WITNESS,
+                        "run_id": RUN_ID,
+                        "depth": suffix_depth,
+                        "kind": FrameKind.EXPAND.value,
+                        "group_id": group_id,
+                        "member_key": key,
+                    }
+                    for suffix_depth, group_id, key in ((depth, "suffix", member_key), (3, "nested-suffix", NON_WITNESS))
+                ],
+            )
+        assert RecorderFactory(db).execution.any_member_token_for_group(run_id=RUN_ID, group_id=INNER_GROUP) == WITNESS
+
+        with pytest.raises(AuditIntegrityError, match=diagnostic) as caught:
+            _read_group_failures(db, bindings, resume=resume)
+        assert repr(INNER_GROUP) in str(caught.value)
+        assert repr(NON_WITNESS) in str(caught.value)
+
+
+@pytest.mark.parametrize("resume", _READERS)
 def test_group_failure_rejects_missing_record_with_carrier_identity(resume: bool) -> None:
     with LandscapeDB.in_memory() as db:
         bindings = _bindings()
