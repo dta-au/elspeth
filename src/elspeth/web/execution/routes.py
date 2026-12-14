@@ -1577,6 +1577,7 @@ def create_execution_router() -> APIRouter:
                 ),
             ) from exc
         except ComposerAdmissionRefused as exc:
+            await _persist_diagnostics_llm_calls(plugin_crash_pending=True)
             if isinstance(exc, CredentialMaterialRefused):
                 raise HTTPException(status_code=422, detail=exc.to_payload()) from exc
             raise HTTPException(
