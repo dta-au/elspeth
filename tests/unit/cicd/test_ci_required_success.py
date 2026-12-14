@@ -640,9 +640,10 @@ def test_workflow_interpolation_evaluates_multiline_expressions_and_rejects_inco
         pytest.param(_pr("labeled", label="documentation"), "", id="other-label"),
         pytest.param(_pr("synchronize", head="feature"), "", id="feature-synchronize"),
         pytest.param(_pr("synchronize", base="master"), "", id="other-base-synchronize"),
-        pytest.param(_pr("synchronize", draft=True), "-draft-hold", id="draft-synchronize"),
+        pytest.param(_pr("synchronize", draft=True), "-release-run", id="draft-synchronize"),
         pytest.param(_pr("opened", draft=True), "-draft-hold", id="draft-opened"),
         pytest.param(_pr("edited", draft=True), "-draft-hold", id="draft-edited"),
+        pytest.param(_pr("reopened", draft=True), "-draft-hold", id="draft-reopened"),
         pytest.param(_pr("labeled", label="documentation", draft=True), "-draft-hold", id="draft-other-label"),
         pytest.param(_pr("labeled", label=RELEASE_LABEL, draft=True), "-release-run", id="draft-release-label"),
         pytest.param(_pr("ready_for_review", draft=True), "-release-run", id="draft-flag-on-ready-for-review"),
@@ -660,6 +661,25 @@ def test_deliberate_release_events_have_their_own_concurrency_group(event: dict[
         assert group == f"{workflow_name}-{PR_REF}{suffix}", filename
         cancel = concurrency["cancel-in-progress"]
         assert (cancel if isinstance(cancel, bool) else _expression(cancel, context)) is True, filename
+
+
+@pytest.mark.parametrize("filename", ("ci.yaml", *ADVISORY_PRODUCERS))
+def test_draft_release_push_cancels_previous_qualification(filename: str) -> None:
+    workflow = _workflow(filename)
+    concurrency = workflow["concurrency"]
+
+    def group_for(event: dict[str, Any], head_sha: str) -> str:
+        github = event["github"]
+        github["workflow"] = workflow["name"]
+        github["event"]["pull_request"]["head"]["sha"] = head_sha
+        return _interpolate(concurrency["group"], event)
+
+    previous_head = "a" * 40
+    next_head = "b" * 40
+    labeled_group = group_for(_pr("labeled", label=RELEASE_LABEL, draft=True), previous_head)
+    assert group_for(_pr("synchronize", draft=True), next_head) == labeled_group
+    assert group_for(_pr("edited", draft=True), next_head) != labeled_group
+    assert concurrency["cancel-in-progress"] is True
 
 
 @pytest.mark.parametrize(
