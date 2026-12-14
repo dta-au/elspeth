@@ -63,6 +63,7 @@ from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, recorded_failure_verdict_condition
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_group_failure_holds import RecordedCollectorGroupFailureHold, parse_collector_group_failure_hold
+from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.model_loaders import TokenOutcomeLoader
 from elspeth.core.landscape.scheduler.group_losses import (
     assert_group_loss_has_frame,
@@ -251,9 +252,7 @@ class BarrierRestoreReadModel:
                 .where(token_lineage_frames_table.c.token_id.in_(chunk))
             )
             for row in rows:
-                paths[str(row.token_id)].append(
-                    (int(row.depth), LineageFrame(kind=FrameKind(row.kind), group_id=str(row.group_id), member_key=str(row.member_key)))
-                )
+                paths[row.token_id].append(load_lineage_frame(row, run_id=run_id))
         result: dict[str, tuple[LineageFrame, ...]] = {}
         for token_id, entries in paths.items():
             entries.sort(key=lambda entry: entry[0])

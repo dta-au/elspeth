@@ -39,6 +39,7 @@ from elspeth.core.landscape.data_flow.serialization import (
     canonical_or_recorded_repr_payload,
 )
 from elspeth.core.landscape.item_fencing import fenced_item_transaction
+from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.ports import LandscapeConnectionProvider
 from elspeth.core.landscape.run_coordination_repository import (
     fenced_leader_transaction,
@@ -182,12 +183,7 @@ class RowTokenRepository:
                     .order_by(token_lineage_frames_table.c.token_id, token_lineage_frames_table.c.depth)
                 ).fetchall()
                 for row in rows:
-                    paths[str(row.token_id)].append(
-                        (
-                            int(row.depth),
-                            LineageFrame(kind=FrameKind(row.kind), group_id=str(row.group_id), member_key=str(row.member_key)),
-                        )
-                    )
+                    paths[row.token_id].append(load_lineage_frame(row, run_id=run_id))
 
         if token_id_list:
             if conn is not None:

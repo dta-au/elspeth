@@ -814,6 +814,68 @@ def test_delivered_group_member_check_work_scales_with_members(tmp_path: Path) -
     assert 0 < steps[1] - steps[0] <= 48 * 15, steps
 
 
+_MALFORMED_FRAME_VALUES = (
+    ("empty-group-id", "group_id", "", "invalid group_id"),
+    ("empty-member-key", "member_key", "", "invalid member_key"),
+    ("fractional-repeated-floor", "depth", 1.5, "invalid depth"),
+    ("fractional-dense-floor", "depth", 2.5, "invalid depth"),
+    ("integer-member-key", "member_key", 7, "invalid member_key"),
+)
+
+
+def _prepare_group_scan_lineage(db: LandscapeDB, layout: str, *, integer_member_key: bool) -> None:
+    frames = token_lineage_frames_table
+    with db.engine.begin() as conn:
+        if layout == "carrier-suffix":
+            conn.execute(
+                insert(frames),
+                [
+                    {
+                        "token_id": "z-left",
+                        "run_id": RUN_ID,
+                        "depth": depth,
+                        "kind": FrameKind.EXPAND.value,
+                        "group_id": f"suffix-{depth}",
+                        "member_key": "z-left",
+                    }
+                    for depth in (2, 3)
+                ],
+            )
+        elif layout == "opener":
+            carriers = select(frames.c.token_id).where(frames.c.run_id == RUN_ID, frames.c.group_id == "inner-group")
+            members = tuple(conn.execute(carriers).scalars())
+            conn.execute(
+                frames.update()
+                .where(frames.c.run_id == RUN_ID, frames.c.token_id.in_(members), frames.c.depth > 0)
+                .values(depth=frames.c.depth + 3)
+            )
+            conn.execute(
+                insert(frames),
+                [
+                    {
+                        "token_id": token_id,
+                        "run_id": RUN_ID,
+                        "depth": depth,
+                        "kind": FrameKind.FORK.value,
+                        "group_id": f"prefix-{depth}",
+                        "member_key": f"branch-{depth}",
+                    }
+                    for token_id in ("opener", *members)
+                    for depth in (1, 2, 3)
+                ],
+            )
+        if integer_member_key:
+            # SQLite's TEXT affinity stores an ordinary integer assignment as
+            # text. Use a test-only copy without affinity on member_key to
+            # exercise an integer storage class without coercion.
+            conn.exec_driver_sql(
+                "CREATE TABLE frame_copy AS "
+                "SELECT token_id, run_id, depth, kind, group_id, +member_key AS member_key FROM token_lineage_frames"
+            )
+            conn.exec_driver_sql("DROP TABLE token_lineage_frames")
+            conn.exec_driver_sql("ALTER TABLE frame_copy RENAME TO token_lineage_frames")
+
+
 @pytest.mark.parametrize(
     ("token_id", "edits", "expected_error"),
     [
@@ -833,7 +895,7 @@ def test_delivered_group_member_check_work_scales_with_members(tmp_path: Path) -
             id="witness-outermost",
         ),
         pytest.param("a-desc-00", ((2, {"group_id": "inner-group"}),), "exactly one group lineage frame", id="repeated-group"),
-        pytest.param("opener", ((0, {"depth": -1}),), "non-dense depths", id="negative-opener-depth"),
+        pytest.param("opener", ((0, {"depth": -1}),), "invalid depth", id="negative-opener-depth"),
         pytest.param("opener", ((0, {"depth": 1}),), "non-dense depths", id="opener-gap"),
     ],
 )
@@ -869,6 +931,34 @@ def test_group_member_density_sql_agrees_with_python(
     # The kind of a group's own frame and its closer binding have independent readers.
     # M4 (only check min(depth)) incorrectly admits both zero-based gap fixtures.
     assert sql_refuses == python_refuses == (expected_error is not None)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "diagnostic"),
+    [pytest.param(field, value, diagnostic, id=name) for name, field, value, diagnostic in _MALFORMED_FRAME_VALUES]
+    + [pytest.param("depth", -1, "invalid depth", id="negative-depth"), pytest.param("kind", "unknown", "invalid kind", id="unknown-kind")],
+)
+def test_lineage_loader_rejects_malformed_frame_values(db: LandscapeDB, field: str, value: object, diagnostic: str) -> None:
+    _seed_group_scans(db, 2, released=False)
+    _prepare_group_scan_lineage(db, "carrier-suffix", integer_member_key=type(value) is int and field == "member_key")
+    frames = token_lineage_frames_table
+    token_id = "z-left"
+    with db.engine.begin() as conn:
+        if field == "kind":
+            conn.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
+        try:
+            changed = conn.execute(
+                frames.update().where(frames.c.run_id == RUN_ID, frames.c.token_id == token_id, frames.c.depth == 2).values({field: value})
+            )
+            assert changed.rowcount == 1
+        finally:
+            if field == "kind":
+                conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+    factory = RecorderFactory(db)
+    with pytest.raises(AuditIntegrityError, match=diagnostic) as caught:
+        factory.data_flow.load_lineage_paths(RUN_ID, [token_id])
+    assert repr(token_id) in str(caught.value)
+    assert repr(RUN_ID) in str(caught.value)
 
 
 def test_delivered_group_density_disagreement_refuses(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:

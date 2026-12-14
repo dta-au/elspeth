@@ -21,6 +21,7 @@ from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.export_mappers import artifact_producer_kind, validate_artifact_publication_projection
+from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.schema import (
     artifacts_table,
     node_states_table,
@@ -525,8 +526,9 @@ def load_run_diagnostics_from_db(
                 .order_by(token_lineage_frames_table.c.token_id, token_lineage_frames_table.c.depth)
             )
             for frame_row in conn.execute(lineage_stmt):
+                _, frame = load_lineage_frame(frame_row, run_id=landscape_run_id)
                 lineage_by_token[frame_row.token_id].append(
-                    RunDiagnosticLineageFrame(kind=frame_row.kind, group_id=frame_row.group_id, member_key=frame_row.member_key)
+                    RunDiagnosticLineageFrame(kind=frame.kind.value, group_id=frame.group_id, member_key=frame.member_key)
                 )
 
         states_by_token: dict[str, list[RunDiagnosticNodeState]] = {token_id: [] for token_id in token_ids}

@@ -277,8 +277,27 @@ def test_delivered_group_failure_rejects_member_lineage_gap(token_id: str, resum
         assert _lineage(db, token_id) == [before[0], (2, *before[1][1:])]
         _assert_fixture_facts(db, bindings, delivered=True)
 
-        with pytest.raises(AuditIntegrityError, match=repr(INNER_GROUP)):
+        with pytest.raises(AuditIntegrityError, match="non-dense depths") as caught:
             _read_group_failures(db, bindings, resume=resume)
+        assert repr(INNER_GROUP) in str(caught.value)
+        assert repr(token_id) in str(caught.value)
+
+
+@pytest.mark.parametrize("resume", _READERS)
+def test_group_failure_rejects_missing_record_with_carrier_identity(resume: bool) -> None:
+    with LandscapeDB.in_memory() as db:
+        bindings = _bindings()
+        _seed(db, delivered=True)
+        _assert_fixture_facts(db, bindings, delivered=True)
+        _assert_clean_read(db, bindings, delivered=True, resume=resume)
+        with db.engine.begin() as conn:
+            removed = conn.execute(group_records_table.delete().where(group_records_table.c.group_id == INNER_GROUP))
+            assert removed.rowcount == 1
+
+        with pytest.raises(AuditIntegrityError, match="no group_records row") as caught:
+            _read_group_failures(db, bindings, resume=resume)
+        assert repr(INNER_GROUP) in str(caught.value)
+        assert any(repr(token_id) in str(caught.value) for token_id in (WITNESS, NON_WITNESS))
 
 
 @pytest.mark.parametrize("resume", _READERS)

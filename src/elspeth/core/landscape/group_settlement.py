@@ -263,6 +263,7 @@ class GroupSettlementReads:
         for closer_name, group_id in candidates:
             record = self._execution.get_group_record(run_id=run_id, group_id=group_id)
             if record is None:
+                self._check_group_lineage(run_id=run_id, group_id=group_id)
                 raise AuditIntegrityError(
                     f"Failure evidence for group {group_id!r} (run {run_id!r}) names a group with no group_records row."
                 )

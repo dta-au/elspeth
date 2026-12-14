@@ -628,7 +628,15 @@ class TestCoalesceTokens:
         assert merged.token_id is not None
         assert merged.row_id == row.row_id
 
-    def test_rejects_non_dense_parent_lineage(self) -> None:
+    @pytest.mark.parametrize(
+        ("change", "diagnostic"),
+        [
+            pytest.param({"depth": 1}, "non-dense depths", id="gap"),
+            pytest.param({"depth": 0.5}, "invalid depth", id="fractional"),
+            pytest.param({"member_key": ""}, "invalid member_key", id="empty-member"),
+        ],
+    )
+    def test_rejects_corrupt_parent_lineage(self, change: dict[str, object], diagnostic: str) -> None:
         db, factory = _setup()
         with db:
             row, _root = _make_row(factory)
@@ -638,11 +646,11 @@ class TestCoalesceTokens:
                 updated = conn.execute(
                     update(token_lineage_frames_table)
                     .where(token_lineage_frames_table.c.token_id == damaged, token_lineage_frames_table.c.depth == 0)
-                    .values(depth=1)
+                    .values(change)
                 )
                 assert updated.rowcount == 1
 
-            with pytest.raises(AuditIntegrityError, match="non-dense depths") as failure:
+            with pytest.raises(AuditIntegrityError, match=diagnostic) as failure:
                 factory.data_flow.coalesce_tokens(
                     parent_refs=[TokenRef(token_id=parent.token_id, run_id="run-1") for parent in parents],
                     row_id=row.row_id,
@@ -651,6 +659,7 @@ class TestCoalesceTokens:
                     coordination_token=leader_coordination_token(factory, "run-1"),
                 )
             assert repr(damaged) in str(failure.value)
+            assert repr("run-1") in str(failure.value)
 
     def test_merged_token_has_join_group_id(self):
         _db, factory = _setup()
