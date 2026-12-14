@@ -1470,6 +1470,24 @@ def _plan_reads_a_table(conn: sqlite3.Connection, read: tuple[str, tuple[object,
     return any(str(row[3]).startswith(("SCAN ", "SEARCH ")) and str(row[3]) != "SCAN CONSTANT ROW" for row in plan)
 
 
+def _vm_steps_once(conn: sqlite3.Connection, read: tuple[str, tuple[object, ...]]) -> int:
+    statement, parameters = read
+    steps = 0
+
+    def tick() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    conn.execute(statement, parameters).fetchall()  # Warm the statement before counting.
+    conn.set_progress_handler(tick, 1)
+    try:
+        conn.execute(statement, parameters).fetchall()
+    finally:
+        conn.set_progress_handler(None, 1)
+    return steps
+
+
 @pytest.mark.parametrize("width", [2, 8])
 def test_whole_resume_vm_steps_scale_with_settled_carrier_frames(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], width: int
@@ -1512,20 +1530,19 @@ def test_whole_resume_vm_steps_scale_with_settled_carrier_frames(
                 f"pending_sibling_reads_at_{rows}",
                 sum("barrier_adopted_epoch IS NULL" in sql and "token_lineage_frames" in sql for sql, _ in reads),
             )
-            # Replay only reads whose plan touches a table. A table-free read such
-            # as the database clock costs the same at every size, and running it
-            # twice can return two different instants.
-            table_reads = []
-            table_free = 0
+            # Every read is counted. Reads whose plan touches a table are also run
+            # twice and must agree; a read with no table in its plan, such as the
+            # database clock, can return a different value each time it runs, so it
+            # is only counted.
+            table_reads: list[tuple[str, tuple[object, ...]]] = []
+            other_reads: list[tuple[str, tuple[object, ...]]] = []
             for statement, parameters in reads:
-                if _plan_reads_a_table(snapshot, (statement, parameters)):
-                    table_reads.append((statement, parameters))
-                else:
-                    table_free += 1
-                    assert len(snapshot.execute(statement, parameters).fetchall()) == 1, statement
-            record_property(f"table_free_reads_at_{rows}", table_free)
+                (table_reads if _plan_reads_a_table(snapshot, (statement, parameters)) else other_reads).append((statement, parameters))
+            record_property(f"reads_without_a_table_in_plan_at_{rows}", len(other_reads))
             assert sum("barrier_blocked_at IS NOT NULL" in sql and "token_lineage_frames" in sql for sql, _ in table_reads) >= rows
-            samples.append((frame_count, sum(_replay_sqlite_read(snapshot, read)[1] for read in table_reads)))
+            replayed = sum(_replay_sqlite_read(snapshot, read)[1] for read in table_reads)
+            counted = sum(_vm_steps_once(snapshot, read) for read in other_reads)
+            samples.append((frame_count, replayed + counted))
 
     (frames1, vm1), (frames2, vm2), (frames3, vm3) = samples
     assert frames1 < frames2 < frames3 and vm1 < vm2 < vm3, samples

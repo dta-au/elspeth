@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import product
 from pathlib import Path
 
@@ -249,7 +249,7 @@ def test_pending_coalesce_sibling_starts_from_group_frames(seeded_sqlite: tuple[
 
 
 @pytest.mark.testcontainer
-def test_postgres_group_frame_query_plans() -> None:
+def test_postgres_group_frame_query_plans(record_property: Callable[[str, object], None]) -> None:
     with postgres_test_target(driver="psycopg") as url:
         db = LandscapeDB.from_url(url)
         try:
@@ -263,9 +263,7 @@ def test_postgres_group_frame_query_plans() -> None:
         finally:
             db.close()
 
-    output = Path.home() / ".pt" / "s821" / "D" / "d20" / "eqp" / "pg"
-    output.mkdir(parents=True, exist_ok=True)
-    (output / "group-frame-query-plans.json").write_text(json.dumps(plans, indent=2) + "\n", encoding="utf-8")
+    record_property("postgres_plans", json.dumps(plans, sort_keys=True))
     for name, root in plans.items():
         drive = root
         while "Relation Name" not in drive and drive.get("Plans"):
