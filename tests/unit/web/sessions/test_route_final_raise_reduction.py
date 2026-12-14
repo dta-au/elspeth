@@ -359,7 +359,9 @@ async def test_revert_reservation_hands_a_stored_review_refusal_to_the_client(op
 
     assert len(attempted) == 1
     assert response.status_code == 409, response.text
-    assert response.json() == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    body = response.json()
+    assert type(body["detail"].pop("request_id")) is str
+    assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
 
 
 @pytest.mark.asyncio
