@@ -53,21 +53,45 @@ case "$venv" in
         ;;
 esac
 
-# Claim only a fresh path, so cleanup cannot remove an existing environment.
-mkdir -- "$venv"
-trap 'rm -rf -- "$venv" || exit 1' EXIT
+# Defer handled signals until mkdir reports ownership of the fresh directory.
+# Cleanup runs on shell exit and handled signals after a successful claim.
+owned=false
+signal_status=0
+trap 'if "$owned"; then rm -rf -- "$venv" || exit 1; fi' EXIT
+trap 'signal_status=129' HUP
+trap 'signal_status=130' INT
+trap 'signal_status=143' TERM
+(trap '' HUP INT TERM; exec mkdir -m 700 -- "$venv")
+owned=true
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+if (( signal_status != 0 )); then
+    exit "$signal_status"
+fi
 
-unset PYTHONPATH PYTHONHOME VIRTUAL_ENV
-export TMPDIR="$venv/tmp" UV_NO_CACHE=true UV_PYTHON_PREFERENCE=only-system
-export UV_PYTHON_DOWNLOADS=never
-mkdir -- "$TMPDIR"
+uv_bin=$(type -P uv)
+uv_bin=$(realpath -s -- "$uv_bin")
+python_request=${UV_PYTHON:-3.14}
+tmp_dir="$venv/tmp"
+run_dir="$venv/run"
+mkdir -- "$tmp_dir" "$run_dir" "$run_dir/home"
+
+# Retain the setup-python interpreter directory alongside system tools.
+uv_path="${uv_bin%/*}:/usr/local/bin:/usr/bin:/bin"
+if python_on_path=$(type -P python3.14); then
+    python_on_path=$(realpath -- "$python_on_path")
+    uv_path="${python_on_path%/*}:$uv_path"
+fi
+run_uv() {
+    env -i HOME="$run_dir/home" PATH="$uv_path" TMPDIR="$tmp_dir" \
+        UV_NO_CACHE=true UV_PYTHON="$python_request" UV_PYTHON_PREFERENCE=only-system \
+        UV_PYTHON_DOWNLOADS=never "$uv_bin" "$@"
+}
 
 cd -- "$repo_root"
-build_python=$(uv python find --system "${UV_PYTHON:-3.14}")
-uv venv --allow-existing --python "$build_python" "$venv"
+build_python=$(run_uv python find --system "$python_request")
+run_uv venv --allow-existing --python "$build_python" "$venv"
 python="$venv/bin/python"
 
 # PyYAML is a base runtime dependency. Bootstrap just its locked distribution
@@ -84,7 +108,7 @@ print(f"pyyaml=={package['version']}", *(f"--hash={artifact['hash']}" for artifa
 PY
 # The pip steps take dependency inputs from the lock and wheel. Ignore uv
 # configuration files so project constraints and user settings stay out.
-uv pip install --no-config --python "$python" --require-hashes --no-deps -r "$venv/parser-requirements.txt"
+run_uv pip install --no-config --python "$python" --require-hashes --no-deps -r "$venv/parser-requirements.txt"
 
 install_extras=$(read_install_extras "$python" .github/workflows/build-push.yaml)
 read -r -a extras <<< "$install_extras"
@@ -93,29 +117,52 @@ for extra in "${extras[@]}"; do
     extra_args+=(--extra "$extra")
 done
 
-uv build --wheel --python "$build_python" --out-dir "$venv/wheel"
+run_uv build --wheel --python "$build_python" --out-dir "$venv/wheel"
 wheel=("$venv"/wheel/*.whl)
 if [[ ${#wheel[@]} != 1 || ! -f ${wheel[0]} ]]; then
     echo "Expected one ELSPETH wheel" >&2
     exit 1
 fi
 
-uv export --frozen --no-default-groups --no-emit-project "${extra_args[@]}" \
+run_uv export --frozen --no-default-groups --no-emit-project "${extra_args[@]}" \
     --output-file "$venv/requirements.txt" > /dev/null
-run_dir="$venv/run"
-mkdir -- "$run_dir" "$run_dir/home"
 cd -- "$run_dir"
 
-# Install the complete locked closure with hashes. Then admit the wheel with
-# dependency resolution enabled and no index, so its metadata is checked
-# against the installed closure and cannot pull in an unpinned dependency.
-uv pip sync --no-config --python "$python" --require-hashes "$venv/requirements.txt"
-uv pip install --no-config --python "$python" --offline --no-index "${wheel[0]}[${install_extras// /,}]"
-
 clean() {
-    env -i HOME="$run_dir/home" PATH="$venv/bin:/usr/bin:/bin" TMPDIR="$TMPDIR" \
+    env -i HOME="$run_dir/home" PATH="$venv/bin:/usr/bin:/bin" TMPDIR="$tmp_dir" \
         PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 LITELLM_LOCAL_MODEL_COST_MAP=True "$@"
 }
+
+check_distribution_inventory() {
+    clean "$python" -IB - "$@" <<'PY'
+import json
+import re
+import sys
+from collections import Counter
+from importlib.metadata import distributions
+from pathlib import Path
+
+mode, filename = sys.argv[1:]
+snapshot = Path(filename)
+installed = Counter((re.sub(r"[-_.]+", "-", dist.metadata["Name"]).lower(), dist.version) for dist in distributions())
+if mode == "record":
+    snapshot.write_text(json.dumps(sorted(installed.elements())), encoding="utf-8")
+elif mode == "verify":
+    locked = Counter(tuple(row) for row in json.loads(snapshot.read_text(encoding="utf-8")))
+    added = sorted((installed - locked).elements())
+    removed = sorted((locked - installed).elements())
+    if removed or any(name == "elspeth" for name, _ in locked) or [name for name, _ in added] != ["elspeth"]:
+        raise SystemExit(f"Expected only the ELSPETH distribution to be added. Added: {added}. Removed: {removed}.")
+else:
+    raise ValueError(f"Unexpected inventory mode: {mode}")
+PY
+}
+
+# Admit the wheel against the hashed closure and verify the installed inventory.
+run_uv pip sync --no-config --python "$python" --require-hashes "$venv/requirements.txt"
+check_distribution_inventory record "$run_dir/distributions.json"
+run_uv pip install --no-config --python "$python" --offline --no-index "${wheel[0]}[${install_extras// /,}]"
+check_distribution_inventory verify "$run_dir/distributions.json"
 
 failed=0
 probe() {
@@ -175,8 +222,23 @@ except SystemExit as exc:
 assert any(source.name == "csv" and source.composer_hints for source in app.state.catalog_service.list_sources())
 PY
 
-probe 'elspeth --help' "$venv/bin/elspeth" --help
-probe 'elspeth web --help' "$venv/bin/elspeth" web --help
+probe 'elspeth --help' "$venv/bin/elspeth" --no-dotenv --help
+probe 'elspeth web --help' "$venv/bin/elspeth" --no-dotenv web --help
+
+# Execute the CLI through its handoff to Uvicorn without starting the server.
+probe 'web command startup' "$python" -IB - <<'PY'
+from unittest.mock import patch
+
+import uvicorn
+
+from elspeth.cli import app
+
+with patch.object(uvicorn, "run") as serve:
+    app(["--no-dotenv", "web", "--auth", "local"], standalone_mode=False)
+serve.assert_called_once()
+assert serve.call_args.args == ("elspeth.web.app:create_app",)
+assert serve.call_args.kwargs["factory"] is True
+PY
 
 probe 'development and out-of-profile packages absent' "$python" -IB - <<'PY'
 from importlib.metadata import PackageNotFoundError, version

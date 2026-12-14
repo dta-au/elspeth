@@ -301,7 +301,9 @@ def test_release_gate_and_producers_follow_event_admission(
         assert "release-gate" in job.get("needs", []), f"{name} must declare release-gate in needs"
         assert FORK_GUARD in job["if"], name
         assert _expression(job["if"], _gate_context(event, **outputs)) is expected_jobs.get(name, run_full), name
-        assert not _expression(job["if"], _gate_context(event, run_full="false")), name
+        assert not _expression(
+            job["if"], _gate_context(event, run_full="false", integration_skip_allowed="false", run_lean_install="true")
+        ), name
         fork = _gate_context(_pr("ready_for_review", fork=True), run_full="true", integration_skip_allowed="false", run_lean_install="true")
         assert not _expression(job["if"], fork), name
     for filename, name in ADVISORY_PRODUCERS.items():
@@ -333,16 +335,43 @@ def test_lean_install_runs_the_shared_script_without_a_matrix_or_uv_cache() -> N
     assert "if" not in check and "continue-on-error" not in check
 
 
-def _assert_lean_uv_pip_ignores_config(script: str) -> None:
-    commands = [line.strip() for line in script.splitlines() if line.split(maxsplit=2)[:2] == ["uv", "pip"]]
-    assert commands, "Expected uv pip commands in the lean installer"
-    for command in commands:
-        assert "--no-config" in shlex.split(command.removesuffix("\\"), comments=True), command
+def _assert_lean_uv_pip_ignores_config(script: str, verb: str, artifact: str) -> None:
+    commands = []
+    for line in script.replace("\\\n", " ").splitlines():
+        if artifact in line:
+            tokens = shlex.split(line, comments=True)
+            if verb in tokens and artifact in tokens:
+                commands.append(tokens)
+    assert len(commands) == 1, (verb, artifact, commands)
+    (command,) = commands
+    assert command[:3] == ["run_uv", "pip", verb] and "--no-config" in command, command
 
 
-def test_lean_installer_uv_pip_commands_ignore_config() -> None:
+@pytest.mark.parametrize(
+    ("verb", "artifact"),
+    [
+        pytest.param("install", "$venv/parser-requirements.txt", id="parser-bootstrap"),
+        pytest.param("sync", "$venv/requirements.txt", id="hashed-closure"),
+        pytest.param("install", "${wheel[0]}[${install_extras// /,}]", id="offline-wheel"),
+    ],
+)
+def test_lean_installer_uv_pip_commands_ignore_config(verb: str, artifact: str) -> None:
     script = (ROOT / "scripts/cicd/check_lean_install.sh").read_text(encoding="utf-8")
-    _assert_lean_uv_pip_ignores_config(script)
+    _assert_lean_uv_pip_ignores_config(script, verb, artifact)
+
+
+def _assert_lean_cli_help_disables_dotenv(script: str, label: str, command: tuple[str, ...]) -> None:
+    probes = [shlex.split(line, comments=True) for line in script.splitlines() if line.startswith(f"probe '{label}' ")]
+    assert probes == [["probe", label, "$venv/bin/elspeth", "--no-dotenv", *command, "--help"]], probes
+
+
+@pytest.mark.parametrize(
+    ("label", "command"),
+    [pytest.param("elspeth --help", (), id="root-help"), pytest.param("elspeth web --help", ("web",), id="web-help")],
+)
+def test_lean_installer_cli_help_disables_dotenv(label: str, command: tuple[str, ...]) -> None:
+    script = (ROOT / "scripts/cicd/check_lean_install.sh").read_text(encoding="utf-8")
+    _assert_lean_cli_help_disables_dotenv(script, label, command)
 
 
 def _read_lean_extras(workflow_path: Path) -> subprocess.CompletedProcess[str]:
@@ -454,6 +483,26 @@ def test_ci_success_requires_full_ci_admission() -> None:
         results["release-gate"] = "success"
         result = _run_results(aggregate, context, results)
         assert result.returncode == 1 and NO_OP_MESSAGE in result.stdout, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("run_lean_install", "expected_status"),
+    [
+        pytest.param("false", 0, id="explicit-exclusion"),
+        pytest.param("true", 1, id="admitted"),
+        pytest.param("", 1, id="missing-output"),
+        pytest.param("False", 1, id="malformed-output"),
+    ],
+)
+def test_ci_success_requires_explicit_lean_exclusion_for_a_skip(run_lean_install: str, expected_status: int) -> None:
+    aggregate = _workflow()["jobs"]["ci-success"]
+    event = _pr("opened", head="feature")
+    context = _gate_context(event, run_full="true", integration_skip_allowed="false", run_lean_install=run_lean_install)
+    results = dict.fromkeys(aggregate["needs"], "success")
+    result = _run_results(aggregate, context, {**results, "lean-install": "skipped"})
+    assert result.returncode == expected_status, result.stdout + result.stderr
+    if expected_status == 1:
+        assert "Isolated lean profile install did not pass (result: skipped)" in result.stdout
 
 
 @pytest.mark.parametrize("status", ["failure", "skipped", "cancelled", "timed_out", ""])

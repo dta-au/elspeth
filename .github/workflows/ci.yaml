@@ -1850,7 +1850,7 @@ jobs:
             exit 1
           fi
           lean_result="${{ needs.lean-install.result }}"
-          if [[ "$lean_result" != "success" && ( "$RUN_LEAN_INSTALL" == "true" || "$lean_result" != "skipped" ) ]]; then
+          if [[ "$lean_result" != "success" && ( "$RUN_LEAN_INSTALL" != "false" || "$lean_result" != "skipped" ) ]]; then
             echo "Isolated lean profile install did not pass (result: $lean_result)"
             exit 1
           fi
