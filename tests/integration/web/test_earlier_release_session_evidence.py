@@ -222,7 +222,7 @@ async def test_refused_tool_history_keeps_pipeline_export_and_run_evidence_reada
     assert diagnostics["landscape_run_id"] == run.landscape_run_id
     assert diagnostics["summary"]["token_count"] > 0 and diagnostics["operations"]
     composer = governed_app.app.state.composer_service
-    explain = AsyncMock(return_value="The recorded run processed the source row.")
+    explain = AsyncMock(spec=composer.explain_run_diagnostics, return_value="The recorded run processed the source row.")
     monkeypatch.setattr(composer, "explain_run_diagnostics", explain)
     evaluation = _ok(await client.post(f"{run_url}/diagnostics/evaluate", headers=alice))
     assert evaluation["run_id"] == str(run.id)
@@ -250,7 +250,7 @@ async def test_refused_tool_history_keeps_pipeline_export_and_run_evidence_reada
     assert terminal["run_id"] == str(run.id)
     assert terminal["data"]["landscape_run_id"] == run.landscape_run_id
 
-    compose = AsyncMock(side_effect=AssertionError("Earlier-release history must fail before Composer dispatch"))
+    compose = AsyncMock(spec=composer.compose, side_effect=AssertionError("Earlier-release history must fail before Composer dispatch"))
     monkeypatch.setattr(composer, "compose", compose)
     request = message_body("Continue working on this pipeline.", state_id=state_id)
     accepted = await client.post(f"{session_url}/messages", headers=alice, json=request)

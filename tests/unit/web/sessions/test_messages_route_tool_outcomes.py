@@ -699,7 +699,10 @@ def test_compose_accepts_then_fails_for_unreadable_tool_history(
     client, engine, composer, session_id, state_id, _, last_user_id = stored_tool_history_client
     url = f"/api/sessions/{session_id}"
     listing = client.get(f"{url}/messages")
-    provider = AsyncMock(side_effect=AssertionError("Unreadable tool history must fail before provider dispatch"))
+    provider = AsyncMock(
+        spec=litellm.acompletion,
+        side_effect=AssertionError("Unreadable tool history must fail before provider dispatch"),
+    )
     monkeypatch.setattr(litellm, "acompletion", provider)
     user_rows = (
         select(chat_messages_table.c.id, chat_messages_table.c.content)
