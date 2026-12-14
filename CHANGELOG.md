@@ -43,7 +43,8 @@ The full history is in the repository's releases and commit history.
 ### Changed
 
 - CI: release branches run CI on demand (ready for review, or the `ci:run-release` label on a pull request into main); `CI Success` requires every gating job to succeed; required checks run on the exact commit they report on.
-- CI: an update to a draft release pull request into main (a push, an edit, or a label other than `ci:run-release`) starts no CI, CodeQL or judge-gates job, and its checks show as skipped. Ready for review or the `ci:run-release` label still runs release CI. Held draft updates no longer share the qualification concurrency group.
+- CI: an update to a draft release pull request into main (a push, an edit, or a label other than `ci:run-release`) starts no CI, CodeQL or judge-gates job, and its checks show as skipped. Ready for review or the `ci:run-release` label still runs release CI. A push to a draft release pull request still cancels a release CI run in progress for an earlier head; its other updates do not.
+- CI: when a full CI run passes, `CI Success` posts the commit status `release-qualified` on the commit it tested.
 - CI: release CI checks that the lean PostgreSQL install profile installs from the locked, hashed dependency set in an isolated environment, and that the installed package, web application and CLI start without development packages.
 - CI: the Integration job runs without provider credentials and excludes the long engine sweeps, which run in the test shards; an empty Integration selection now fails.
 - Tests: the composer test helper gives each service its own file-backed session database.

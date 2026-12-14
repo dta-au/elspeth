@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
 import subprocess
 import sys
 from collections.abc import Iterator
+from copy import deepcopy
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +37,7 @@ PR_REF = "refs/pull/123/merge"
 DEPENDABOT = "dependabot[bot]"
 DEPENDABOT_HEAD = "dependabot/pip/x"
 NO_OP_MESSAGE = f"Release CI not triggered: add the {RELEASE_LABEL} label or mark ready for review."
+RECORD_QUALIFICATION = "Record release qualification"
 LEAN_INSTALLER = ROOT / "scripts/cicd/check_lean_install.sh"
 LEAN_WHEEL = "${wheel[0]}[${install_extras// /,}]"
 
@@ -64,7 +68,9 @@ def _pr(
 
 
 def _step(job: dict[str, Any], name: str) -> dict[str, Any]:
-    return next(step for step in job["steps"] if step["name"] == name)
+    matches = [step for step in job["steps"] if step["name"] == name]
+    assert len(matches) == 1, f"expected exactly one step named {name!r}"
+    return matches[0]
 
 
 def _evaluate_env(step: dict[str, Any], context: dict[str, Any]) -> dict[str, str]:
@@ -272,31 +278,31 @@ def test_release_workflows_keep_pr_updates_without_filtering_paths_or_running_re
     assert not {"paths", "paths-ignore"} & events["pull_request"].keys()
 
 
-@pytest.mark.parametrize(
-    ("event", "run_full", "run_integration", "run_lean_install"),
-    [
-        pytest.param(_pr("opened"), False, False, False, id="release-opened"),
-        pytest.param(_pr("synchronize"), False, False, False, id="release-update"),
-        pytest.param(_pr("edited"), False, False, False, id="release-edited"),
-        pytest.param(_pr("reopened"), False, False, False, id="release-reopened"),
-        pytest.param(_pr("labeled", label="documentation"), False, False, False, id="other-label"),
-        pytest.param(_pr("labeled", label=RELEASE_LABEL), True, True, True, id="release-label"),
-        pytest.param(_pr("opened", head="Release/x"), False, False, False, id="mixed-case-release-head"),
-        pytest.param(_pr("opened", base="MAIN"), False, False, False, id="mixed-case-main-base"),
-        pytest.param(_pr("labeled", label="CI:Run-Release"), True, True, True, id="mixed-case-release-label"),
-        pytest.param(_pr("ready_for_review"), True, True, True, id="release-ready"),
-        pytest.param(_pr("opened", head="feature"), True, True, False, id="feature-pr"),
-        pytest.param(_pr("labeled", head="feature", label=RELEASE_LABEL), True, True, False, id="feature-release-label"),
-        pytest.param(_pr("edited", head="feature"), True, True, False, id="feature-edited"),
-        pytest.param(_pr("synchronize", head="dependabot/package", base=RELEASE_REF), True, False, False, id="release-base-pr"),
-        pytest.param(_pr("opened", base="master"), True, True, False, id="release-head-other-base"),
-        pytest.param(_pr("edited", base="master"), True, True, False, id="release-head-edited-other-base"),
-        pytest.param(_pr("ready_for_review", fork=True), False, False, False, id="fork"),
-        pytest.param(_context("push"), True, True, True, id="main-push"),
-        pytest.param(_context("push", ref="refs/heads/master"), True, True, True, id="master-push"),
-        pytest.param(_context("push", ref="refs/heads/RC1"), True, True, True, id="rc-push"),
-    ],
-)
+RELEASE_EVENT_ADMISSION = [
+    pytest.param(_pr("opened"), False, False, False, id="release-opened"),
+    pytest.param(_pr("synchronize"), False, False, False, id="release-update"),
+    pytest.param(_pr("edited"), False, False, False, id="release-edited"),
+    pytest.param(_pr("reopened"), False, False, False, id="release-reopened"),
+    pytest.param(_pr("labeled", label="documentation"), False, False, False, id="other-label"),
+    pytest.param(_pr("labeled", label=RELEASE_LABEL), True, True, True, id="release-label"),
+    pytest.param(_pr("opened", head="Release/x"), False, False, False, id="mixed-case-release-head"),
+    pytest.param(_pr("opened", base="MAIN"), False, False, False, id="mixed-case-main-base"),
+    pytest.param(_pr("labeled", label="CI:Run-Release"), True, True, True, id="mixed-case-release-label"),
+    pytest.param(_pr("ready_for_review"), True, True, True, id="release-ready"),
+    pytest.param(_pr("opened", head="feature"), True, True, False, id="feature-pr"),
+    pytest.param(_pr("labeled", head="feature", label=RELEASE_LABEL), True, True, False, id="feature-release-label"),
+    pytest.param(_pr("edited", head="feature"), True, True, False, id="feature-edited"),
+    pytest.param(_pr("synchronize", head="dependabot/package", base=RELEASE_REF), True, False, False, id="release-base-pr"),
+    pytest.param(_pr("opened", base="master"), True, True, False, id="release-head-other-base"),
+    pytest.param(_pr("edited", base="master"), True, True, False, id="release-head-edited-other-base"),
+    pytest.param(_pr("ready_for_review", fork=True), False, False, False, id="fork"),
+    pytest.param(_context("push"), True, True, True, id="main-push"),
+    pytest.param(_context("push", ref="refs/heads/master"), True, True, True, id="master-push"),
+    pytest.param(_context("push", ref="refs/heads/RC1"), True, True, True, id="rc-push"),
+]
+
+
+@pytest.mark.parametrize(("event", "run_full", "run_integration", "run_lean_install"), RELEASE_EVENT_ADMISSION)
 def test_release_gate_and_producers_follow_event_admission(
     event: dict[str, Any], run_full: bool, run_integration: bool, run_lean_install: bool, tmp_path: Path
 ) -> None:
@@ -368,6 +374,129 @@ DRAFT_RELEASE_HOLDS = [
     pytest.param(_pr("labeled", label="documentation", draft=True), id="draft-release-other-label"),
     pytest.param(_pr("synchronize", head="Release/x", draft=True), id="draft-mixed-case-release-push"),
 ]
+
+
+@pytest.fixture
+def curl_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    curl = tmp_path / "curl"
+    curl.write_text('#!/usr/bin/env bash\nset -eu\nprintf "%s\\n" curl "$@" >> curl-requests\n', encoding="utf-8")
+    curl.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    return tmp_path / "curl-requests"
+
+
+@pytest.mark.parametrize("run_full", [pytest.param("false", id="false"), pytest.param("", id="empty")])
+def test_release_qualification_refuses_without_full_ci(run_full: str, tmp_path: Path, curl_requests: Path) -> None:
+    record = _step(_workflow()["jobs"]["ci-success"], RECORD_QUALIFICATION)
+    env = {
+        **os.environ,
+        "RUN_FULL": run_full,
+        "GH_TOKEN": "qualification-test-token",
+        "CI_CHECKOUT_SHA": "a" * 40,
+        "GITHUB_REPOSITORY": "dta-au/elspeth",
+        "GITHUB_SERVER_URL": "https://github.example.test",
+        "GITHUB_RUN_ID": "12345",
+    }
+    result = _run(record["run"], env, cwd=tmp_path)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert not curl_requests.exists()
+
+
+@pytest.mark.parametrize("producer_result", ["success", "failure"])
+@pytest.mark.parametrize(
+    ("event", "expected_qualified"),
+    [
+        *(pytest.param(row.values[0], row.values[1], id=row.id) for row in RELEASE_EVENT_ADMISSION),
+        pytest.param(_pr("synchronize", head=DEPENDABOT_HEAD, author=DEPENDABOT), True, id="dependabot-synchronize"),
+        *(pytest.param(row.values[0], False, id=row.id) for row in DRAFT_RELEASE_HOLDS),
+    ],
+)
+def test_release_qualification_posts_exactly_when_ci_success_passes(
+    event: dict[str, Any], expected_qualified: bool, producer_result: str, tmp_path: Path, curl_requests: Path
+) -> None:
+    event = deepcopy(event)
+    github = event["github"]
+    github.update(sha="c" * 40, token="qualification-test-token")
+    # Actions resolves the absent pull-request SHA on pushes to an empty string.
+    head_sha = "a" * 40 if github["event_name"] == "pull_request" else ""
+    github["event"]["pull_request"]["head"]["sha"] = head_sha
+
+    workflow = _workflow()
+    jobs = workflow["jobs"]
+    aggregate = jobs["ci-success"]
+    started = _started_jobs(jobs, event, tmp_path)
+    ci_success_ok = False
+    if "ci-success" in started:
+        outputs = _gate_outputs(jobs["release-gate"], event, tmp_path / "gate-output")
+        context = _gate_context(event, **outputs)
+        results = {name: "success" if name in started else "skipped" for name in aggregate["needs"]}
+        if "testcontainer" in started:
+            results["testcontainer"] = producer_result
+
+        reject = _step(aggregate, "Reject fork pull requests")
+        fork_result = _run(reject["run"], _evaluate_env(reject, context))
+        check_result = _run_results(aggregate, context, results)
+        ci_success_ok = fork_result.returncode == 0 and check_result.returncode == 0
+
+        record = _step(aggregate, RECORD_QUALIFICATION)
+        env = _evaluate_env({"env": {"CI_CHECKOUT_SHA": workflow["env"]["CI_CHECKOUT_SHA"], **record["env"]}}, context)
+        env.update(
+            GITHUB_REPOSITORY=github["repository"],
+            GITHUB_SERVER_URL="https://github.example.test",
+            GITHUB_RUN_ID="12345",
+            GITHUB_SHA=github["sha"],
+        )
+
+        # Bash -e models the implicit success() on this step using the two
+        # preceding steps' actual exit codes.
+        script = f"(exit {fork_result.returncode})\n(exit {check_result.returncode})\n{record['run']}"
+        result = _run(script, env, cwd=tmp_path)
+        assert (result.returncode == 0) is ci_success_ok, result.stdout + result.stderr
+
+    args = curl_requests.read_text(encoding="utf-8").splitlines() if curl_requests.exists() else []
+    request_count = args.count("curl")
+    posted = request_count == 1
+    assert request_count <= 1, args
+    assert posted == ci_success_ok
+    # The admission table supplies independent positive and negative controls.
+    assert ci_success_ok is (expected_qualified and producer_result == "success")
+    if posted:
+        assert args[-1] == f"https://api.github.com/repos/{github['repository']}/statuses/{head_sha or github['sha']}"
+        assert args[args.index("--request") + 1] == "POST"
+        headers = {value for option, value in pairwise(args) if option == "--header"}
+        assert {
+            "Authorization: Bearer qualification-test-token",
+            "Accept: application/vnd.github+json",
+            "X-GitHub-Api-Version: 2022-11-28",
+            "Content-Type: application/json",
+        } <= headers
+        payload = json.loads(args[args.index("--data") + 1])
+        assert payload["state"] == "success"
+        assert payload["context"] == "release-qualified"
+        assert payload["description"]
+        assert payload["target_url"] == "https://github.example.test/dta-au/elspeth/actions/runs/12345"
+
+
+def test_release_qualification_is_last_and_only_ci_success_can_write_statuses() -> None:
+    workflow = _workflow()
+    aggregate = workflow["jobs"]["ci-success"]
+    check = _step(aggregate, "Check all jobs passed")
+    record = _step(aggregate, RECORD_QUALIFICATION)
+    assert aggregate["steps"][-1] is record
+    assert aggregate["steps"].index(check) < aggregate["steps"].index(record)
+    assert "if" not in record
+    assert "${{" not in record["run"]
+    assert "CI_CHECKOUT_SHA" not in aggregate.get("env", {})
+    assert record["env"] == {"RUN_FULL": check["env"]["RUN_FULL"], "GH_TOKEN": "${{ github.token }}"}
+    assert aggregate.get("permissions") == {"statuses": "write"}
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["jobs"]["release-gate"]["permissions"] == {}
+    for filename in ("ci.yaml", *ADVISORY_PRODUCERS):
+        candidate = _workflow(filename)
+        for name, scope in [(filename, candidate), *candidate["jobs"].items()]:
+            if (filename, name) != ("ci.yaml", "ci-success"):
+                permissions = scope.get("permissions", {})
+                assert permissions not in ("read-all", "write-all") and "statuses" not in permissions, (filename, name)
 
 
 @pytest.mark.parametrize("event", DRAFT_RELEASE_HOLDS)
@@ -640,9 +769,10 @@ def test_workflow_interpolation_evaluates_multiline_expressions_and_rejects_inco
         pytest.param(_pr("labeled", label="documentation"), "", id="other-label"),
         pytest.param(_pr("synchronize", head="feature"), "", id="feature-synchronize"),
         pytest.param(_pr("synchronize", base="master"), "", id="other-base-synchronize"),
-        pytest.param(_pr("synchronize", draft=True), "-draft-hold", id="draft-synchronize"),
+        pytest.param(_pr("synchronize", draft=True), "-release-run", id="draft-synchronize"),
         pytest.param(_pr("opened", draft=True), "-draft-hold", id="draft-opened"),
         pytest.param(_pr("edited", draft=True), "-draft-hold", id="draft-edited"),
+        pytest.param(_pr("reopened", draft=True), "-draft-hold", id="draft-reopened"),
         pytest.param(_pr("labeled", label="documentation", draft=True), "-draft-hold", id="draft-other-label"),
         pytest.param(_pr("labeled", label=RELEASE_LABEL, draft=True), "-release-run", id="draft-release-label"),
         pytest.param(_pr("ready_for_review", draft=True), "-release-run", id="draft-flag-on-ready-for-review"),
@@ -660,6 +790,25 @@ def test_deliberate_release_events_have_their_own_concurrency_group(event: dict[
         assert group == f"{workflow_name}-{PR_REF}{suffix}", filename
         cancel = concurrency["cancel-in-progress"]
         assert (cancel if isinstance(cancel, bool) else _expression(cancel, context)) is True, filename
+
+
+@pytest.mark.parametrize("filename", ("ci.yaml", *ADVISORY_PRODUCERS))
+def test_draft_release_push_cancels_previous_qualification(filename: str) -> None:
+    workflow = _workflow(filename)
+    concurrency = workflow["concurrency"]
+
+    def group_for(event: dict[str, Any], head_sha: str) -> str:
+        github = event["github"]
+        github["workflow"] = workflow["name"]
+        github["event"]["pull_request"]["head"]["sha"] = head_sha
+        return _interpolate(concurrency["group"], event)
+
+    previous_head = "a" * 40
+    next_head = "b" * 40
+    labeled_group = group_for(_pr("labeled", label=RELEASE_LABEL, draft=True), previous_head)
+    assert group_for(_pr("synchronize", draft=True), next_head) == labeled_group
+    assert group_for(_pr("edited", draft=True), next_head) != labeled_group
+    assert concurrency["cancel-in-progress"] is True
 
 
 @pytest.mark.parametrize(

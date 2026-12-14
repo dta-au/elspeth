@@ -18,15 +18,19 @@ on:
     branches: [main, master, "RC*", "release/**"]
     types: [opened, synchronize, reopened, edited, labeled, ready_for_review]
 
-# Let a release PR update cancel qualification for the previous head. An update
-# to a draft release PR that starts no job (see release-gate in ci.yaml) has a
-# group of its own, so it never cancels a qualification run.
+# For release PRs into main, pushes to draft and non-draft PRs, marking the PR
+# ready for review, and adding the ci:run-release label share the qualification
+# group and cancel an in-progress run for an earlier head. A push to a
+# same-repository draft release PR into main starts no job of its own.
+# Other updates to same-repository draft release PRs into main (opened, edited,
+# reopened, or another label) use a separate group and never cancel a
+# qualification run.
 concurrency:
   group: >-
     ${{ format('{0}-{1}{2}', github.workflow, github.ref,
     github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
     startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && github.event.pull_request.draft &&
-    github.event.action != 'ready_for_review' &&
+    github.event.action != 'synchronize' && github.event.action != 'ready_for_review' &&
     !(github.event.action == 'labeled' && github.event.label.name == 'ci:run-release') &&
     '-draft-hold' ||
     github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') && github.base_ref == 'main' &&
@@ -1777,6 +1781,8 @@ jobs:
     name: CI Success
     timeout-minutes: 5
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    permissions:
+      statuses: write
     needs:
       - release-gate
       - static-analysis
@@ -1886,3 +1892,23 @@ jobs:
             exit 1
           fi
           echo "All CI checks passed!"
+
+      - name: Record release qualification
+        env:
+          RUN_FULL: ${{ needs.release-gate.outputs.run_full }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$RUN_FULL" != "true" ]]; then
+            echo "Full CI is required to record release qualification."
+            exit 1
+          fi
+          target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf -v payload '{"state":"success","context":"release-qualified","description":"Full CI qualification passed","target_url":"%s"}' "$target_url"
+          curl --disable --fail-with-body --silent --show-error --retry 2 --max-time 15 \
+            --request POST \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/vnd.github+json" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --header "Content-Type: application/json" \
+            --data "$payload" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$CI_CHECKOUT_SHA"
