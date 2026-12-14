@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 from concurrent.futures import Future
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -67,6 +68,7 @@ async def actual_canonical_failed_manual_carrier(store, tmp_path, monkeypatch, *
                         "app": app,
                         "method": "POST",
                         "path": f"/api/sessions/{sid}/proposals/{expected.authority.row.id}/accept",
+                        "route": SimpleNamespace(path="/api/sessions/{session_id}/proposals/{proposal_id}/accept"),
                         "state": {"request_id": str(uuid4())},
                     }
                 ),

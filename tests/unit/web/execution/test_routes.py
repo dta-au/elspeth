@@ -207,6 +207,20 @@ def _request_for_app(app: FastAPI) -> Request:
     return Request({"type": "http", "app": app, "headers": [], "method": "GET", "path": "/"})
 
 
+def _diagnostics_evaluation_request(app: FastAPI, run_id: UUID) -> Request:
+    route = next(route for route in app.routes if isinstance(route, Route) and route.name == "evaluate_run_diagnostics")
+    return Request(
+        {
+            "type": "http",
+            "app": app,
+            "headers": [],
+            "method": "POST",
+            "path": f"/api/runs/{run_id}/diagnostics/evaluate",
+            "route": route,
+        }
+    )
+
+
 def _route_endpoint(app: FastAPI, name: str) -> Callable[..., Awaitable[Any]]:
     for route in app.routes:
         if isinstance(route, Route) and route.name == name:
@@ -1836,7 +1850,7 @@ class TestRunDiagnosticsEndpoint:
             with pytest.raises(RuntimeError, match="diagnostics crashed mid-flight"):
                 await endpoint(
                     run_id,
-                    _request_for_app(app),
+                    _diagnostics_evaluation_request(app, run_id),
                     limit=50,
                     user=UserIdentity(user_id=_TEST_USER_ID, username="testuser"),
                     service=svc,
@@ -2207,7 +2221,7 @@ class TestRunDiagnosticsEndpoint:
         with pytest.raises(RuntimeError if expected_http_status is None else HTTPException) as exc_info:
             await endpoint(
                 run_id,
-                _request_for_app(app),
+                _diagnostics_evaluation_request(app, run_id),
                 limit=50,
                 user=UserIdentity(user_id=_TEST_USER_ID, username="testuser"),
                 service=svc,

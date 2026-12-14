@@ -39,6 +39,12 @@ from elspeth.web.paths import locate_in_session_folder, session_folder_path
 from elspeth.web.session_operation_handlers import record_session_operation_fence_loss
 from elspeth.web.sessions.converters import composition_payload_from_columns, require_readable_stored_state
 from elspeth.web.sessions.fork_custody import _free_text_embeds_parent_blob, _value_references_parent_blob
+from elspeth.web.sessions.http_group_reduction import (
+    http_route_template,
+    preserve_http_exception_context,
+    reduce_for_http,
+    route_session_operation,
+)
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
 from elspeth.web.sessions.prompt_file_review import prompt_file_binding_paths
 from elspeth.web.sessions.protocol import (
@@ -665,6 +671,9 @@ async def _close_fork_operation_leases(
     child: SessionOperationLease | None,
     parent: SessionOperationLease | None,
     primary: BaseException | None,
+    *,
+    method: str = "POST",
+    route: str | None = None,
 ) -> None:
     """Drain both leases, then propagate integrity failures before ordinary primaries."""
     first_close_error: BaseException | None = None
@@ -687,12 +696,22 @@ async def _close_fork_operation_leases(
                 first_close_error = close_error
     # These exceptions are the authoritative failure channel. Fallible logging
     # must not replace them after both mandatory close attempts have finished.
-    if len(integrity_errors) == 1:
-        if integrity_errors[0] is primary:
-            raise integrity_errors[0]
-        raise integrity_errors[0] from primary
     if integrity_errors:
-        raise BaseExceptionGroup("Fork lease cleanup integrity failures", integrity_errors) from primary
+        integrity_error = (
+            integrity_errors[0]
+            if len(integrity_errors) == 1
+            else BaseExceptionGroup("Fork lease cleanup integrity failures", integrity_errors)
+        )
+        if not isinstance(integrity_error, BaseExceptionGroup):
+            if integrity_error is primary:
+                raise integrity_error
+            raise integrity_error from primary
+        # Keep the explicit cause on the group if it escapes unchanged.
+        # The selected leaf keeps its own chain.
+        if integrity_error is not primary:
+            integrity_error.__cause__ = primary
+        with preserve_http_exception_context(integrity_error):
+            raise reduce_for_http(integrity_error, method=method, route=route)
     try:
         if first_close_error is not None:
             raise first_close_error
@@ -875,15 +894,17 @@ def register_session_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=422, detail=exc.to_payload()) from exc
         session = await _verify_session_ownership(session_id, user, request)
         service = request.app.state.session_service
-        async with (
+        async with route_session_operation(
             await SessionOperationLease.acquire(
                 service.session_operation_authority,
                 session_id=session.id,
                 operation_kind=SessionOperationKind.COMPOSE,
                 owner_instance_id=service.session_operation_owner_instance_id,
                 lease_seconds=service.session_operation_lease_seconds,
-            ) as compose_operation_lease,
-        ):
+            ),
+            method=request.method,
+            route=http_route_template(request),
+        ) as compose_operation_lease:
             updated = await service.update_session_title(
                 session.id,
                 body.title,
@@ -923,8 +944,19 @@ def register_session_routes(router: APIRouter) -> None:
                     detail="Cannot delete session while a pipeline run is active. Cancel the run first.",
                 )
 
+            archive_error: BaseException | None = None
             try:
-                await service.archive_session(session.id)
+                try:
+                    await service.archive_session(session.id)
+                except BaseException as error:
+                    archive_error = error
+                if archive_error is not None:
+                    with preserve_http_exception_context(archive_error):
+                        raise reduce_for_http(
+                            archive_error,
+                            method=request.method,
+                            route=http_route_template(request),
+                        )
             except SessionReceiptInProgressError as exc:
                 raise HTTPException(
                     status_code=409,
@@ -1186,7 +1218,8 @@ def register_session_routes(router: APIRouter) -> None:
                     # a terminal state under the parent authority, otherwise
                     # every replay joiner polls until the lease expires.
                     if parent_lease is None:
-                        raise
+                        reservation_error = primary_exc
+                        break
                     try:
                         failed = await service.fail_operation_receipt(
                             fence,
@@ -1324,5 +1357,15 @@ def register_session_routes(router: APIRouter) -> None:
                     child_lease,
                     parent_lease,
                     sys.exception() or close_primary,
+                    method=request.method,
+                    route=http_route_template(request),
                 )
-        raise AuditIntegrityError("Session fork lost its operation fence on every rejoin attempt without a joinable winner")
+        else:
+            raise AuditIntegrityError("Session fork lost its operation fence on every rejoin attempt without a joinable winner")
+
+        with preserve_http_exception_context(reservation_error):
+            raise reduce_for_http(
+                reservation_error,
+                method=request.method,
+                route=http_route_template(request),
+            )

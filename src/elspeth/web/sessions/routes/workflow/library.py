@@ -45,6 +45,7 @@ from elspeth.web.credential_guard import require_no_credential_material_in_state
 from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.creation import create_session_with_cancellation_cleanup
+from elspeth.web.sessions.http_group_reduction import http_route_template, route_session_operation
 from elspeth.web.sessions.protocol import SessionRecord, SessionServiceProtocol
 from elspeth.web.sessions.routes._helpers import _verify_session_ownership
 from elspeth.web.sessions.routes.composer.state import ComposerSeedMetaUpdates, ImportStateYamlRequest
@@ -340,7 +341,11 @@ def create_library_router() -> APIRouter:
                 status_code=409,
                 detail={"error_type": "session_operation_conflict", "detail": "The session is being changed"},
             ) from exc
-        async with lease:
+        async with route_session_operation(
+            lease,
+            method=request.method,
+            route=http_route_template(request),
+        ):
             # The exclusive COMPOSE fence keeps the state current until the
             # exact public projection is stored and its audit callback runs.
             state_record = await service.get_current_state(session.id)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 from uuid import UUID
@@ -342,7 +343,13 @@ async def test_cancellation_after_ordinary_accept_commit_drains_lease_cleanup(
     monkeypatch.setattr(type(service), "accept_composition_proposal", accept_then_cancel)
     monkeypatch.setattr(SessionOperationLease, "close", observed_close)
     request = Request(
-        {"type": "http", "app": app, "method": "POST", "path": f"/api/sessions/{session['id']}/proposals/{proposal.id}/accept"}
+        {
+            "type": "http",
+            "app": app,
+            "method": "POST",
+            "path": f"/api/sessions/{session['id']}/proposals/{proposal.id}/accept",
+            "route": SimpleNamespace(path="/api/sessions/{session_id}/proposals/{proposal_id}/accept"),
+        }
     )
 
     with pytest.raises(asyncio.CancelledError):

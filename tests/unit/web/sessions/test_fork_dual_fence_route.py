@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import Callable
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -45,7 +46,7 @@ def test_fork_route_reverse_close_preserves_primary_retry_or_cancellation() -> N
     assert "SessionOperationFenceLost," in source
 
 
-def _failing_lease(label: str, calls: list[str], error: BaseException | None = None) -> SessionOperationLease:
+def _failing_lease(label: str, calls: list[str], raise_error: Callable[[], None] | None = None) -> SessionOperationLease:
     context = SessionOperationContext(
         fence=SessionOperationFence(session_id=str(uuid4()), operation_id=str(uuid4()), lease_token="test-lease", operation_epoch=1),
         operation_kind=SessionOperationKind.SESSION_FORK,
@@ -55,9 +56,9 @@ def _failing_lease(label: str, calls: list[str], error: BaseException | None = N
     def fail_release(actual_context: SessionOperationContext) -> None:
         assert actual_context is context
         calls.append(label)
-        if error is not None:
-            raise error
-        raise SessionOperationFenceLost(FenceLossReason.STALE_EPOCH)
+        if raise_error is None:
+            raise SessionOperationFenceLost(FenceLossReason.STALE_EPOCH)
+        raise_error()
 
     # The lease's close releases through release_at_close.
     authority.release_at_close.side_effect = fail_release
@@ -96,23 +97,36 @@ async def test_reverse_close_never_replaces_stale_retry_or_cancellation(
 async def test_reverse_close_propagates_integrity_after_closing_both_leases(two_failures: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
     child_error = AuditIntegrityError("child release integrity")
+    child_cause = ValueError("child's original cause")
+    child_error.__cause__ = child_cause
     parent_error = AuditIntegrityError("parent release integrity") if two_failures else OSError("parent release")
-    child = _failing_lease("child", calls, child_error)
-    parent = _failing_lease("parent", calls, parent_error)
+
+    def fail_child_release() -> None:
+        raise child_error
+
+    def fail_parent_release() -> None:
+        raise parent_error
+
+    child = _failing_lease("child", calls, fail_child_release)
+    parent = _failing_lease("parent", calls, fail_parent_release)
     cancellation = asyncio.CancelledError()
     logger_error = AuditIntegrityError("diagnostic integrity")
     diagnostic = MagicMock(spec=sessions._log_last_resort_diagnostic, side_effect=logger_error)
     monkeypatch.setattr(sessions, "_log_last_resort_diagnostic", diagnostic)
 
-    with pytest.raises(BaseException) as caught:
+    with capture_logs() as logs, pytest.raises(AuditIntegrityError) as caught:
         await sessions._close_fork_operation_leases(child, parent, cancellation)
 
     assert calls == ["child", "parent"]
     assert child.closed and parent.closed
     diagnostic.assert_not_called()
+    assert caught.value is child_error
     if two_failures:
-        assert isinstance(caught.value, BaseExceptionGroup)
-        assert caught.value.exceptions == (child_error, parent_error)
+        assert caught.value.__cause__ is child_cause
+        assert caught.value.__notes__ == [f"HTTP exception group omitted {type(parent_error).__name__} under response precedence"]
+        (record,) = [record for record in logs if record["event"] == "http_exception_group_reduced"]
+        assert "AuditIntegrityError" in record["losers"]
+        assert record["loser_count"] == 1
+        assert record["tier1_loser_sites"] == (f"{__name__}:{fail_parent_release.__code__.co_firstlineno + 1}",)
     else:
-        assert caught.value is child_error
-    assert caught.value.__cause__ is cancellation
+        assert caught.value.__cause__ is cancellation

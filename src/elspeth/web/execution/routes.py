@@ -123,6 +123,7 @@ from elspeth.web.required_work import (
     RequiredWorkRole,
 )
 from elspeth.web.sessions.converters import state_from_committed_record
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import (
@@ -1590,9 +1591,9 @@ def create_execution_router() -> APIRouter:
                 status_code=502,
                 detail={"error_type": "run_diagnostics_explanation_failed", "detail": str(exc)},
             ) from exc
-        except BaseException:
+        except BaseException as error:
             await _persist_diagnostics_llm_calls(plugin_crash_pending=True)
-            raise
+            unwind_error = error
         else:
             try:
                 await _persist_diagnostics_llm_calls(plugin_crash_pending=False)
@@ -1610,13 +1611,20 @@ def create_execution_router() -> APIRouter:
                     },
                 ) from lost
 
-        explanation, working_view = _parse_run_diagnostics_working_view(explanation, diagnostics)
-        return RunDiagnosticsEvaluationResponse(
-            run_id=status.run_id,
-            generated_at=datetime.now(UTC),
-            explanation=explanation,
-            working_view=working_view,
-        )
+            explanation, working_view = _parse_run_diagnostics_working_view(explanation, diagnostics)
+            return RunDiagnosticsEvaluationResponse(
+                run_id=status.run_id,
+                generated_at=datetime.now(UTC),
+                explanation=explanation,
+                working_view=working_view,
+            )
+
+        with preserve_http_exception_context(unwind_error):
+            raise reduce_for_http(
+                unwind_error,
+                method=request.method,
+                route=http_route_template(request),
+            )
 
     @router.post("/api/runs/{run_id}/cancel")
     async def cancel_run(

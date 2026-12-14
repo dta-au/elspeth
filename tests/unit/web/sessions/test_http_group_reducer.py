@@ -1,12 +1,13 @@
-"""HTTP exception selection on real exceptions, without HTTP transport."""
+"""HTTP exception selection and mounted route templates."""
 
 from __future__ import annotations
 
 import asyncio
-from importlib import import_module
+from collections.abc import Callable
 from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import pytest
 import structlog
 from fastapi import FastAPI, HTTPException, Request
@@ -18,9 +19,8 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.sessions.composer_operations import is_durable_error_http_status
 from elspeth.web.sessions.http_group_reduction import (
-    CALL_PLACES,
     PUBLIC_REFUSALS,
-    HttpGroupReductionCallPlace,
+    http_route_template,
     preserve_http_exception_context,
     reduce_for_http,
 )
@@ -32,6 +32,28 @@ operation_store = composer_operation_store.operation_store
 
 _ROUTE = "/api/sessions/{session_id}/proposals/{proposal_id}/reject"
 _PRIVATE_DETAIL = "row-secret-marker"
+
+
+@pytest.mark.asyncio
+async def test_http_route_template_returns_the_mounted_template() -> None:
+    app = FastAPI()
+
+    @app.get("/items/{item_id}")
+    async def item(request: Request) -> str:
+        return http_route_template(request)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/items/42")
+
+    assert response.status_code == 200
+    assert response.json() == "/items/{item_id}"
+
+
+def test_http_route_template_raises_without_a_matched_route() -> None:
+    request = Request({"type": "http", "method": "GET", "path": "/", "headers": []})
+
+    with pytest.raises(KeyError, match="route"):
+        http_route_template(request)
 
 
 def test_non_group_preserves_identity() -> None:
@@ -217,7 +239,15 @@ async def test_rejection_preparation_preserves_exception_chain(operation_store, 
     app.state.session_service = service
     app.state.settings = SimpleNamespace(auth_provider="local")
     proposal_id = uuid4()
-    request = Request({"type": "http", "app": app, "method": "POST", "path": f"/api/sessions/{session_id}/proposals/{proposal_id}/reject"})
+    request = Request(
+        {
+            "type": "http",
+            "app": app,
+            "method": "POST",
+            "path": f"/api/sessions/{session_id}/proposals/{proposal_id}/reject",
+            "route": SimpleNamespace(path=_ROUTE),
+        }
+    )
     expected = AuditIntegrityError if reduce else ExceptionGroup
 
     with pytest.raises(expected) as raised:
@@ -253,18 +283,108 @@ def test_reduction_record_has_exact_fields() -> None:
     with capture_logs() as logs:
         assert reduce_for_http(group, method="POST", route=_ROUTE) is winner
     (record,) = logs
-    assert record.keys() == {"event", "log_level", "winner", "losers", "loser_count", "fence_reasons", "method", "route"}
+    assert record.keys() == {
+        "event",
+        "log_level",
+        "winner",
+        "losers",
+        "loser_count",
+        "tier1_loser_sites",
+        "fence_reasons",
+        "method",
+        "route",
+    }
     assert record == {
         "event": "http_exception_group_reduced",
         "log_level": "warning",
         "winner": "AuditIntegrityError",
         "losers": ("HTTPException", "SessionOperationFenceLost"),
         "loser_count": 4,
+        "tier1_loser_sites": (),
         "fence_reasons": ("token_mismatch", "stale_epoch"),
         "method": "POST",
         "route": _ROUTE,
     }
     assert all(_PRIVATE_DETAIL not in str(value) for value in record.values())
+
+
+def _raise_first_integrity_error() -> None:
+    raise AuditIntegrityError(_PRIVATE_DETAIL)
+
+
+def _raise_second_integrity_error() -> None:
+    raise AuditIntegrityError(_PRIVATE_DETAIL)
+
+
+def _raised_integrity_error(raise_error: Callable[[], None]) -> AuditIntegrityError:
+    with pytest.raises(AuditIntegrityError) as caught:
+        raise_error()
+    return caught.value
+
+
+def _raised_integrity_error_without_module(line: int = 1) -> AuditIntegrityError:
+    with pytest.raises(AuditIntegrityError) as caught:
+        exec("\n" * (line - 1) + "raise error", {"error": AuditIntegrityError(_PRIVATE_DETAIL)})
+    return caught.value
+
+
+def test_reduction_record_keeps_each_tier1_losers_own_site() -> None:
+    winner = _raised_integrity_error_without_module()
+    first = _raised_integrity_error(_raise_first_integrity_error)
+    second = _raised_integrity_error(_raise_second_integrity_error)
+    group = ExceptionGroup("originals", [winner, first, second])
+    with capture_logs() as logs:
+        assert reduce_for_http(group, method="POST", route=_ROUTE) is winner
+    (record,) = logs
+    assert record["tier1_loser_sites"] == (
+        f"{__name__}:{_raise_first_integrity_error.__code__.co_firstlineno + 1}",
+        f"{__name__}:{_raise_second_integrity_error.__code__.co_firstlineno + 1}",
+    )
+
+
+def test_reduction_record_uses_marker_for_tier1_loser_without_module() -> None:
+    winner = AuditIntegrityError("winner")
+    group = ExceptionGroup("originals", [winner, _raised_integrity_error_without_module()])
+    with capture_logs() as logs:
+        assert reduce_for_http(group, method="POST", route=_ROUTE) is winner
+    (record,) = logs
+    assert record["tier1_loser_sites"] == ("<no-module>:1",)
+
+
+def test_reduction_record_keeps_named_and_unnamed_tier1_loser_sites() -> None:
+    winner = AuditIntegrityError("winner")
+    first = _raised_integrity_error(_raise_first_integrity_error)
+    second = _raised_integrity_error_without_module()
+    group = ExceptionGroup("originals", [winner, first, second])
+    with capture_logs() as logs:
+        assert reduce_for_http(group, method="POST", route=_ROUTE) is winner
+    (record,) = logs
+    assert record["event"] == "http_exception_group_reduced"
+    assert record["tier1_loser_sites"] == (
+        f"{__name__}:{_raise_first_integrity_error.__code__.co_firstlineno + 1}",
+        "<no-module>:1",
+    )
+
+
+def test_reduction_record_uses_marker_for_unraised_tier1_loser() -> None:
+    winner = AuditIntegrityError("winner")
+    group = ExceptionGroup("originals", [winner, AuditIntegrityError(_PRIVATE_DETAIL)])
+    with capture_logs() as logs:
+        assert reduce_for_http(group, method="POST", route=_ROUTE) is winner
+    (record,) = logs
+    assert record["tier1_loser_sites"] == ("<unraised>",)
+
+
+def test_reduction_record_deduplicates_and_bounds_tier1_loser_sites() -> None:
+    winner = AuditIntegrityError("winner")
+    duplicate_site = _raised_integrity_error_without_module()
+    distinct_sites = [_raised_integrity_error_without_module(line) for line in range(1, 10)]
+    group = ExceptionGroup("originals", [winner, RuntimeError(), duplicate_site, *distinct_sites])
+    with capture_logs() as logs:
+        assert reduce_for_http(group, method="POST", route=_ROUTE) is winner
+    (record,) = logs
+    assert record["loser_count"] == 11
+    assert record["tier1_loser_sites"] == tuple(f"<no-module>:{line}" for line in range(1, 9))
 
 
 def test_no_record_when_no_leaf_is_dropped() -> None:
@@ -305,11 +425,3 @@ def test_public_refusal_tuple_is_disjoint_from_tier_1_and_fence_loss() -> None:
     for refusal in PUBLIC_REFUSALS:
         assert not issubclass(refusal, contract_errors.TIER_1_ERRORS)
         assert not issubclass(refusal, SessionOperationFenceLost)
-
-
-@pytest.mark.parametrize("place", CALL_PLACES, ids=[place.qualname for place in CALL_PLACES])
-def test_call_place_resolves(place: HttpGroupReductionCallPlace) -> None:
-    current = import_module(place.module)
-    for segment in place.qualname.split("."):
-        current = vars(current)[segment]
-    assert callable(current)

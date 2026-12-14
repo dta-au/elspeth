@@ -6,7 +6,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import structlog
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -35,6 +35,13 @@ from elspeth.web.sessions.protocol import (
     SessionReceiptInProgressError,
     StaleComposeStateError,
 )
+
+if TYPE_CHECKING:
+    from types import TracebackType
+
+    from fastapi import Request
+
+    from elspeth.web.coordination.lifecycle import SessionOperationLease
 
 PUBLIC_REFUSALS: tuple[type[BaseException], ...] = (
     StarletteHTTPException,
@@ -87,9 +94,86 @@ CALL_PLACES: tuple[HttpGroupReductionCallPlace, ...] = (
         kind=1,
         test="tests/unit/web/sessions/test_http_group_reducer.py::test_rejection_preparation_preserves_exception_chain",
     ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.sessions",
+        qualname="register_session_routes.update_session",
+        kind=2,
+        test="tests/unit/web/sessions/test_route_group_reduction_http.py::test_r3_patch_after_lease_expiry",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.interpretation",
+        qualname="register_interpretation_routes.resolve_interpretation",
+        kind=2,
+        test="tests/unit/web/sessions/test_route_lease_wrapper.py::test_resolve_translates_refusal_after_close_loses_lease",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.interpretation",
+        qualname="register_interpretation_routes.opt_out_of_interpretations",
+        kind=2,
+        test="tests/unit/web/sessions/test_route_lease_wrapper.py::test_opt_out_reduces_write_and_close_fence_losses",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.workflow.library",
+        qualname="create_library_router.publish_entry",
+        kind=2,
+        test="tests/unit/web/sessions/test_route_lease_wrapper.py::test_library_publish_keeps_refusal_after_close_loses_lease",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.composer.state",
+        qualname="_surface_reverted_interpretation_reviews",
+        kind=2,
+        test="tests/unit/web/sessions/test_route_lease_wrapper.py::test_revert_repair_reduces_write_and_close_fence_losses",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.composer.tutorial_service",
+        qualname="cleanup_tutorial_orphans",
+        kind=2,
+        test="tests/unit/web/composer/test_tutorial_cleanup_lease_loss.py::test_x1_cleanup_continues_after_first_rename_loses_lease",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.execution.routes",
+        qualname="create_execution_router.evaluate_run_diagnostics",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_diagnostics_persists_original_before_final_raise[refusal]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.sessions",
+        qualname="register_session_routes.fork_from_message",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_fork_reservation_reduces_without_rejoining",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.sessions",
+        qualname="_close_fork_operation_leases",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_fork_cleanup_presents_integrity_leaf",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.sessions",
+        qualname="register_session_routes.delete_session",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_delete_reduces_archive_escape[receipt]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.composer.state",
+        qualname="revert_state",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_revert_reservation_reduces_final_escape[fence]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.composer.state",
+        qualname="revert_state",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_revert_guard_reduces_final_escape[fence]",
+    ),
 )
 
 _MAX_NAMED_LOSERS = 8
+
+
+def http_route_template(request: Request) -> str:
+    """Return the route template that a mounted endpoint's scope always carries."""
+    return cast(str, request.scope["route"].path)
 
 
 def _group_leaves(group: BaseExceptionGroup[BaseException]) -> list[BaseException]:
@@ -104,6 +188,17 @@ def _group_leaves(group: BaseExceptionGroup[BaseException]) -> list[BaseExceptio
     return leaves
 
 
+def _tier1_loser_site(loser: BaseException) -> str:
+    traceback = loser.__traceback__
+    if traceback is None:
+        return "<unraised>"
+    while traceback.tb_next is not None:
+        traceback = traceback.tb_next
+    frame_globals = traceback.tb_frame.f_globals
+    module = frame_globals["__name__"] if "__name__" in frame_globals else "<no-module>"
+    return f"{module}:{traceback.tb_lineno}"
+
+
 def _record_reduction(
     winner: BaseException,
     losers: list[BaseException],
@@ -114,11 +209,19 @@ def _record_reduction(
 ) -> None:
     """Retain bounded HTTP recovery diagnostics after original outcome recording."""
     try:
+        tier_1_errors = contract_errors.TIER_1_ERRORS
+        tier1_loser_sites: dict[str, None] = {}
+        for loser in losers:
+            if isinstance(loser, tier_1_errors):
+                tier1_loser_sites[_tier1_loser_site(loser)] = None
+                if len(tier1_loser_sites) == _MAX_NAMED_LOSERS:
+                    break
         structlog.get_logger(__name__).warning(
             "http_exception_group_reduced",
             winner=type(winner).__name__,
             losers=tuple(dict.fromkeys(type(leaf).__name__ for leaf in losers))[:_MAX_NAMED_LOSERS],
             loser_count=len(losers),
+            tier1_loser_sites=tuple(tier1_loser_sites),
             fence_reasons=tuple(leaf.reason.value for leaf in leaves if isinstance(leaf, SessionOperationFenceLost)),
             method=method,
             route=route,
@@ -189,3 +292,46 @@ def preserve_http_exception_context(error: BaseException, *, group_cause: BaseEx
         elif id(raised) in chains:
             raised.__context__, raised.__suppress_context__ = chains[id(raised)]
         raise
+
+
+@dataclass(frozen=True, slots=True)
+class _RouteSessionOperation:
+    lease: SessionOperationLease
+    method: str
+    route: str | None
+
+    async def __aenter__(self) -> SessionOperationLease:
+        return await self.lease.__aenter__()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Literal[False]:
+        exit_group: BaseExceptionGroup[BaseException] | None = None
+        try:
+            try:
+                suppressed = await self.lease.__aexit__(exc_type, exc_value, traceback)
+            except BaseExceptionGroup as error:
+                exit_group = error
+                raise
+        finally:
+            # Let the lease's raise finish unchanged unless a leaf wins.
+            if exit_group is not None:
+                with preserve_http_exception_context(exit_group):
+                    winner = reduce_for_http(exit_group, method=self.method, route=self.route)
+                    if winner is not exit_group:
+                        raise winner
+
+        if not suppressed and isinstance(exc_value, BaseExceptionGroup):
+            with preserve_http_exception_context(exc_value):
+                winner = reduce_for_http(exc_value, method=self.method, route=self.route)
+                if winner is not exc_value:
+                    raise winner
+        return suppressed
+
+
+def route_session_operation(lease: SessionOperationLease, *, method: str, route: str | None) -> _RouteSessionOperation:
+    """Present a route-owned lease's escaping failure after lifecycle recording."""
+    return _RouteSessionOperation(lease, method, route)

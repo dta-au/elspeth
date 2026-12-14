@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -129,6 +130,7 @@ async def test_actual_manual_close_outer_original_is_never_filtered_by_old_recei
             "app": app,
             "method": "POST",
             "path": f"/api/sessions/{sid}/proposals/{expected.authority.row.id}/accept",
+            "route": SimpleNamespace(path="/api/sessions/{session_id}/proposals/{proposal_id}/accept"),
             "state": {"request_id": str(uuid4())},
         }
     )

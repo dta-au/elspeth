@@ -25,7 +25,7 @@ from elspeth.web.required_work import (
 )
 from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
 from elspeth.web.sessions.composer_app_services import composer_app_services
-from elspeth.web.sessions.http_group_reduction import preserve_http_exception_context, reduce_for_http
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.pipeline_rejection import PipelineRejectionExpected
 from elspeth.web.sessions.pipeline_rejection_custody import (
     close_required_proposal_lease,
@@ -330,7 +330,7 @@ async def accept_composition_proposal(
     body: AcceptProposalRequest | None = None,
 ) -> CompositionProposalResponse:
     method = request.method
-    route = request.scope["route"].path if "route" in request.scope else None
+    route = http_route_template(request)
     session = await _verify_session_ownership(session_id, user, request)
     compose_lock = await _get_session_compose_lock_registry(request).get_lock(str(session.id))
     async with compose_lock:
@@ -910,7 +910,7 @@ async def reject_composition_proposal(
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
 ) -> CompositionProposalResponse:
     method = request.method
-    route = request.scope["route"].path if "route" in request.scope else None
+    route = http_route_template(request)
     session = await _verify_session_ownership(session_id, user, request)
     compose_lock = await _get_session_compose_lock_registry(request).get_lock(str(session.id))
     async with compose_lock:
