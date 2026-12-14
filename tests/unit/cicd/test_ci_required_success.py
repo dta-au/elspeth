@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -12,7 +14,7 @@ from typing import Any
 import pytest
 import yaml
 from tests.unit.cicd.test_workflow_runner_isolation import _context, _events, _expression, _interpolate
-from tests.unit.cicd.workflow_sources import EXECUTABLE_WORKFLOWS
+from tests.unit.cicd.workflow_sources import EXECUTABLE_WORKFLOWS, ROOT
 
 ADVISORY_PRODUCERS = {"codeql.yaml": "analyze", "enforce-allowlist-judge-gates.yaml": "check-override-rate"}
 REQUIRED_PRODUCERS = {
@@ -21,6 +23,7 @@ REQUIRED_PRODUCERS = {
     "Testcontainer (PostgreSQL contention proofs)": "testcontainer",
     "Static analysis": "static-analysis",
     "State-engine catalog and selector validation": "state-engine-validation",
+    "Isolated lean profile install": "lean-install",
 }
 PR_ACTIONS = {"opened", "reopened", "synchronize", "edited", "labeled", "ready_for_review"}
 FORK_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
@@ -75,7 +78,8 @@ def _run(script: str, env: dict[str, str], *, cwd: Path | None = None) -> subpro
 
 def _gate_outputs(job: dict[str, Any], event: dict[str, Any], output: Path) -> dict[str, str]:
     select = _step(job, "Select CI jobs")
-    assert job["outputs"] == {name: f"${{{{ steps.{select['id']}.outputs.{name} }}}}" for name in ("run_full", "integration_skip_allowed")}
+    names = ("run_full", "integration_skip_allowed", "run_lean_install")
+    assert job["outputs"] == {name: f"${{{{ steps.{select['id']}.outputs.{name} }}}}" for name in names}
     env = _evaluate_env(select, event)
     env["GITHUB_OUTPUT"] = str(output)
     result = _run(select["run"], env)
@@ -231,7 +235,7 @@ def test_pr_census_compares_against_merge_base(tmp_path: Path) -> None:
 
 
 def test_head_checkout_jobs_keep_the_fork_guard() -> None:
-    outputs = {"run_full": "true", "integration_skip_allowed": "false"}
+    outputs = {"run_full": "true", "integration_skip_allowed": "false", "run_lean_install": "true"}
     same_repo = _gate_context(_pr("ready_for_review"), **outputs)
     fork = _gate_context(_pr("ready_for_review", fork=True), **outputs)
     for name, job in _checkout_jobs():
@@ -257,44 +261,48 @@ def test_release_workflows_keep_pr_updates_without_filtering_paths_or_running_re
 
 
 @pytest.mark.parametrize(
-    ("event", "run_full", "run_integration"),
+    ("event", "run_full", "run_integration", "run_lean_install"),
     [
-        pytest.param(_pr("opened"), False, False, id="release-opened"),
-        pytest.param(_pr("synchronize"), False, False, id="release-update"),
-        pytest.param(_pr("edited"), False, False, id="release-edited"),
-        pytest.param(_pr("labeled", label="documentation"), False, False, id="other-label"),
-        pytest.param(_pr("labeled", label=RELEASE_LABEL), True, True, id="release-label"),
-        pytest.param(_pr("opened", head="Release/x"), False, False, id="mixed-case-release-head"),
-        pytest.param(_pr("opened", base="MAIN"), False, False, id="mixed-case-main-base"),
-        pytest.param(_pr("labeled", label="CI:Run-Release"), True, True, id="mixed-case-release-label"),
-        pytest.param(_pr("ready_for_review"), True, True, id="release-ready"),
-        pytest.param(_pr("opened", head="feature"), True, True, id="feature-pr"),
-        pytest.param(_pr("edited", head="feature"), True, True, id="feature-edited"),
-        pytest.param(_pr("synchronize", head="dependabot/package", base=RELEASE_REF), True, False, id="release-base-pr"),
-        pytest.param(_pr("opened", base="master"), True, True, id="release-head-other-base"),
-        pytest.param(_pr("edited", base="master"), True, True, id="release-head-edited-other-base"),
-        pytest.param(_pr("ready_for_review", fork=True), False, False, id="fork"),
-        pytest.param(_context("push"), True, True, id="main-push"),
-        pytest.param(_context("push", ref="refs/heads/master"), True, True, id="master-push"),
-        pytest.param(_context("push", ref="refs/heads/RC1"), True, True, id="rc-push"),
+        pytest.param(_pr("opened"), False, False, False, id="release-opened"),
+        pytest.param(_pr("synchronize"), False, False, False, id="release-update"),
+        pytest.param(_pr("edited"), False, False, False, id="release-edited"),
+        pytest.param(_pr("reopened"), False, False, False, id="release-reopened"),
+        pytest.param(_pr("labeled", label="documentation"), False, False, False, id="other-label"),
+        pytest.param(_pr("labeled", label=RELEASE_LABEL), True, True, True, id="release-label"),
+        pytest.param(_pr("opened", head="Release/x"), False, False, False, id="mixed-case-release-head"),
+        pytest.param(_pr("opened", base="MAIN"), False, False, False, id="mixed-case-main-base"),
+        pytest.param(_pr("labeled", label="CI:Run-Release"), True, True, True, id="mixed-case-release-label"),
+        pytest.param(_pr("ready_for_review"), True, True, True, id="release-ready"),
+        pytest.param(_pr("opened", head="feature"), True, True, False, id="feature-pr"),
+        pytest.param(_pr("labeled", head="feature", label=RELEASE_LABEL), True, True, False, id="feature-release-label"),
+        pytest.param(_pr("edited", head="feature"), True, True, False, id="feature-edited"),
+        pytest.param(_pr("synchronize", head="dependabot/package", base=RELEASE_REF), True, False, False, id="release-base-pr"),
+        pytest.param(_pr("opened", base="master"), True, True, False, id="release-head-other-base"),
+        pytest.param(_pr("edited", base="master"), True, True, False, id="release-head-edited-other-base"),
+        pytest.param(_pr("ready_for_review", fork=True), False, False, False, id="fork"),
+        pytest.param(_context("push"), True, True, True, id="main-push"),
+        pytest.param(_context("push", ref="refs/heads/master"), True, True, True, id="master-push"),
+        pytest.param(_context("push", ref="refs/heads/RC1"), True, True, True, id="rc-push"),
     ],
 )
 def test_release_gate_and_producers_follow_event_admission(
-    event: dict[str, Any], run_full: bool, run_integration: bool, tmp_path: Path
+    event: dict[str, Any], run_full: bool, run_integration: bool, run_lean_install: bool, tmp_path: Path
 ) -> None:
     jobs = _workflow()["jobs"]
     gate = jobs["release-gate"]
     assert "if" not in gate and "needs" not in gate
     outputs = _gate_outputs(gate, event, tmp_path / "output")
     assert outputs["run_full"] == str(run_full).lower()
+    assert outputs["run_lean_install"] == str(run_lean_install).lower()
+    expected_jobs = {"integration": run_integration, "lean-install": run_lean_install}
     for name, job in jobs.items():
         if name in {"ci-success", "release-gate"}:
             continue
         assert "release-gate" in job.get("needs", []), f"{name} must declare release-gate in needs"
         assert FORK_GUARD in job["if"], name
-        assert _expression(job["if"], _gate_context(event, **outputs)) is (run_integration if name == "integration" else run_full), name
+        assert _expression(job["if"], _gate_context(event, **outputs)) is expected_jobs.get(name, run_full), name
         assert not _expression(job["if"], _gate_context(event, run_full="false")), name
-        fork = _gate_context(_pr("ready_for_review", fork=True), run_full="true", integration_skip_allowed="false")
+        fork = _gate_context(_pr("ready_for_review", fork=True), run_full="true", integration_skip_allowed="false", run_lean_install="true")
         assert not _expression(job["if"], fork), name
     for filename, name in ADVISORY_PRODUCERS.items():
         assert _expression(_workflow(filename)["jobs"][name]["if"], event) is run_full, name
@@ -310,6 +318,76 @@ def test_release_gate_and_producers_follow_event_admission(
     if event["github"]["event_name"] == "pull_request" and run_full:
         census = _step(jobs["static-analysis"], "Enforce contract alignment")
         assert _evaluate_env(census, event)["CENSUS_BASE"] == "b" * 40
+
+
+def test_lean_install_runs_the_shared_script_without_a_matrix_or_uv_cache() -> None:
+    workflow = _workflow()
+    job = workflow["jobs"]["lean-install"]
+    assert "strategy" not in job
+    assert job["timeout-minutes"] > 0
+    assert workflow["env"]["UV_PYTHON_PREFERENCE"] == "only-system"
+    setup_uv = _step(job, "Install uv")["with"]
+    assert setup_uv == {"version": "${{ env.UV_VERSION }}", "enable-cache": False}
+    check = _step(job, "Check isolated lean profile install")
+    assert check["run"] == 'bash scripts/cicd/check_lean_install.sh "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH-venv"'
+    assert "if" not in check and "continue-on-error" not in check
+
+
+def _assert_lean_uv_pip_ignores_config(script: str) -> None:
+    commands = [line.strip() for line in script.splitlines() if line.split(maxsplit=2)[:2] == ["uv", "pip"]]
+    assert commands, "Expected uv pip commands in the lean installer"
+    for command in commands:
+        assert "--no-config" in shlex.split(command.removesuffix("\\"), comments=True), command
+
+
+def test_lean_installer_uv_pip_commands_ignore_config() -> None:
+    script = (ROOT / "scripts/cicd/check_lean_install.sh").read_text(encoding="utf-8")
+    _assert_lean_uv_pip_ignores_config(script)
+
+
+def _read_lean_extras(workflow_path: Path) -> subprocess.CompletedProcess[str]:
+    path = f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
+    return subprocess.run(
+        ["bash", "scripts/cicd/check_lean_install.sh", "--read-extras", str(workflow_path)],
+        cwd=ROOT,
+        env={**os.environ, "PATH": path},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_lean_extras_reader_reads_the_image_verification_step() -> None:
+    result = _read_lean_extras(EXECUTABLE_WORKFLOWS / "build-push.yaml")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "webui llm aws postgres"
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        ("remove-assignment", "Expected exactly one INSTALL_EXTRAS= line in step 'Verify lean PostgreSQL image contract', found 0"),
+        ("duplicate-assignment", "Expected exactly one INSTALL_EXTRAS= line in step 'Verify lean PostgreSQL image contract', found 2"),
+        ("rename-step", "Expected exactly one step named 'Verify lean PostgreSQL image contract', found 0"),
+    ],
+)
+def test_lean_extras_reader_fails_closed_on_image_workflow_changes(mutation: str, message: str, tmp_path: Path) -> None:
+    workflow = _workflow("build-push.yaml")
+    step = _step(workflow["jobs"]["build-push"], "Verify lean PostgreSQL image contract")
+    if mutation == "rename-step":
+        step["name"] += " (renamed)"
+    else:
+        (assignment,) = (line for line in step["run"].splitlines(keepends=True) if line.startswith("INSTALL_EXTRAS="))
+        replacement = assignment * 2 if mutation == "duplicate-assignment" else ""
+        step["run"] = step["run"].replace(assignment, replacement, 1)
+    workflow_copy = tmp_path / "build-push.yaml"
+    workflow_copy.write_text(yaml.safe_dump(workflow, sort_keys=False), encoding="utf-8")
+
+    result = _read_lean_extras(workflow_copy)
+
+    assert result.returncode != 0, result.stdout
+    assert result.stderr.strip() == message
+    assert not result.stdout
 
 
 def test_workflow_interpolation_evaluates_multiline_expressions_and_rejects_incomplete_ones() -> None:
@@ -361,6 +439,7 @@ def test_ci_success_reports_a_verdict_on_pr_edits(head: str, producer_result: st
     aggregate = jobs["ci-success"]
     results = dict.fromkeys(aggregate["needs"], producer_result)
     results["release-gate"] = "success"
+    results["lean-install"] = "skipped"
     result = _run_results(aggregate, _gate_context(event, **outputs), results)
     assert result.returncode == expected_status, result.stdout + result.stderr
     if producer_result == "skipped":
@@ -369,7 +448,7 @@ def test_ci_success_reports_a_verdict_on_pr_edits(head: str, producer_result: st
 
 def test_ci_success_requires_full_ci_admission() -> None:
     aggregate = _workflow()["jobs"]["ci-success"]
-    context = _gate_context(_pr("synchronize"), run_full="false", integration_skip_allowed="false")
+    context = _gate_context(_pr("synchronize"), run_full="false", integration_skip_allowed="false", run_lean_install="false")
     for status in ("success", "skipped"):
         results = dict.fromkeys(aggregate["needs"], status)
         results["release-gate"] = "success"
@@ -380,7 +459,7 @@ def test_ci_success_requires_full_ci_admission() -> None:
 @pytest.mark.parametrize("status", ["failure", "skipped", "cancelled", "timed_out", ""])
 def test_ci_success_refuses_any_other_producer_result(status: str) -> None:
     aggregate = _workflow()["jobs"]["ci-success"]
-    context = _gate_context(_pr("opened", head="feature"), run_full="true", integration_skip_allowed="false")
+    context = _gate_context(_pr("ready_for_review"), run_full="true", integration_skip_allowed="false", run_lean_install="true")
     results = dict.fromkeys(aggregate["needs"], "success")
     assert _run_results(aggregate, context, results).returncode == 0
     for name in results.keys() - {"integration"}:
@@ -427,6 +506,8 @@ def test_integration_selection_and_result_follow_the_event_table(event: dict[str
     assert run_integration is (not skip_allowed), "Integration job admission must match the event policy"
     aggregate = jobs["ci-success"]
     results = dict.fromkeys(aggregate["needs"], "success")
+    if outputs["run_lean_install"] == "false":
+        results["lean-install"] = "skipped"
     for status in ("success", "failure", "skipped", "cancelled", "timed_out", ""):
         result = _run_results(aggregate, context, {**results, "integration": status})
         accepted = status == "success" or (status == "skipped" and skip_allowed)

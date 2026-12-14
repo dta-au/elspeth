@@ -58,6 +58,7 @@ jobs:
     permissions: {}
     outputs:
       run_full: ${{ steps.select.outputs.run_full }}
+      run_lean_install: ${{ steps.select.outputs.run_lean_install }}
       integration_skip_allowed: ${{ steps.select.outputs.integration_skip_allowed }}
     steps:
       - name: Select CI jobs
@@ -69,6 +70,9 @@ jobs:
                 (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
                  (!startsWith(github.head_ref, 'release/') || github.base_ref != 'main' ||
                   github.event.action == 'ready_for_review' || (github.event.action == 'labeled' && github.event.label.name == 'ci:run-release'))) }}
+          RUN_LEAN_INSTALL: >-
+            ${{ github.event_name == 'push' ||
+                (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') && github.base_ref == 'main') }}
           INTEGRATION_SKIP_ALLOWED: >-
             ${{ github.event_name == 'pull_request' &&
                 ((github.base_ref != 'main' && github.base_ref != 'master') ||
@@ -77,7 +81,11 @@ jobs:
                   startsWith(github.head_ref, 'dependabot/') && github.actor == 'dependabot[bot]' &&
                   (github.event.action == 'opened' || github.event.action == 'synchronize'))) }}
         run: |
+          if [[ "$RUN_FULL" != 'true' ]]; then
+            RUN_LEAN_INSTALL=false
+          fi
           printf 'run_full=%s\n' "$RUN_FULL" >> "$GITHUB_OUTPUT"
+          printf 'run_lean_install=%s\n' "$RUN_LEAN_INSTALL" >> "$GITHUB_OUTPUT"
           printf 'integration_skip_allowed=%s\n' "$INTEGRATION_SKIP_ALLOWED" >> "$GITHUB_OUTPUT"
 
   # ===========================================================================
@@ -1696,6 +1704,51 @@ jobs:
         run: npm test -- --run
 
   # ===========================================================================
+  # Release qualification: isolated wheel install of the shipped ECS profile
+  #
+  # Runs automatically on pushes to main/master/RC* and on a same-repository
+  # release/* -> main PR when it is marked ready for review. To run it on
+  # demand, add the ci:run-release label to that release PR; CI Success then
+  # requires this job to pass. There is deliberately no workflow_dispatch:
+  # the runner-isolation contract admits manual runs on protected main only.
+  # ===========================================================================
+  lean-install:
+    name: Isolated lean profile install
+    needs: [release-gate]
+    if: >-
+      needs.release-gate.outputs.run_full == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.release-gate.outputs.run_lean_install == 'true'
+    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    timeout-minutes: 20
+    env:
+      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-lean-install
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ env.CI_CHECKOUT_PATH }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+
+      - name: Check isolated lean profile install
+        run: bash scripts/cicd/check_lean_install.sh "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH-venv"
+
+  # ===========================================================================
   # Summary Job - Required for branch protection
   # ===========================================================================
   ci-success:
@@ -1718,6 +1771,7 @@ jobs:
       - frontend-unit
       - gateway
       - integration
+      - lean-install
     if: always()
     steps:
       - name: Reject fork pull requests
@@ -1732,6 +1786,7 @@ jobs:
       - name: Check all jobs passed
         env:
           RUN_FULL: ${{ needs.release-gate.outputs.run_full }}
+          RUN_LEAN_INSTALL: ${{ needs.release-gate.outputs.run_lean_install }}
           INTEGRATION_SKIP_ALLOWED: ${{ needs.release-gate.outputs.integration_skip_allowed }}
         run: |
           if [[ "${{ needs.release-gate.result }}" != "success" ]]; then
@@ -1792,6 +1847,11 @@ jobs:
           fi
           if [[ "${{ needs.gateway.result }}" != "success" ]]; then
             echo "Gateway locked tests and image job failed"
+            exit 1
+          fi
+          lean_result="${{ needs.lean-install.result }}"
+          if [[ "$lean_result" != "success" && ( "$RUN_LEAN_INSTALL" == "true" || "$lean_result" != "skipped" ) ]]; then
+            echo "Isolated lean profile install did not pass (result: $lean_result)"
             exit 1
           fi
           integration_result="${{ needs.integration.result }}"
