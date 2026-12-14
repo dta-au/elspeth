@@ -22,7 +22,7 @@ TURN = "src/elspeth/web/sessions/composer_turn.py"
 # the earlier-release review refusal handler (a 409 through the HTTPException
 # boundary); no write, worker or admission change.
 GRAMMARS = {
-    "_create_app": "3cb5a4a302b4e0d8390b44c86e809724e939a884ad1679e2309403c25954ebe9",
+    "_create_app": "d8a8b457c77faea09fe4d5c5e637cc8a5b04b94a063c3c35cd6c6c4ef894c3f4",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }

@@ -240,6 +240,32 @@ describe("terminal publication before optional reads", () => {
     } finally { for (const finish of release) finish(); await sending; }
   });
 
+  it("publishes an earlier-release refusal from the attached operation's failed terminal", async () => {
+    const winnerId = "66666666-6666-4666-8666-666666666666";
+    const refusal = { status: 409, error_type: "composer_operation_active", operation_id: winnerId, kind: "compose_message" };
+    vi.mocked(api.submitComposerOperation).mockRejectedValueOnce(refusal);
+    vi.mocked(api.composerActiveOperation).mockImplementation((error) => error === refusal ? { operation_id: winnerId, kind: "compose_message" } : null);
+    const code = "session_conversation_earlier_release";
+    const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+    const body = { detail: { code, message } };
+    vi.mocked(api.apiErrorFromBody).mockReturnValue({ status: 409, detail: message, error_type: code, earlier_release_conversation: message });
+    vi.mocked(api.fetchComposerOperation).mockResolvedValue({
+      ...snapshot(winnerId), status: "failed", result: null,
+      error: { http_status: 409, failure_code: "http_error", error_type: code, diagnostic_id: null, body },
+    });
+
+    await useSessionStore.getState().sendMessage("my unsent draft");
+
+    expect(api.fetchComposerOperation).toHaveBeenCalledWith(sid, winnerId);
+    expect(api.apiErrorFromBody).toHaveBeenCalledWith(409, body);
+    expect(useSessionStore.getState()).toMatchObject({
+      earlierReleaseConversation: message,
+      messages: expect.arrayContaining([
+        expect.objectContaining({ content: "my unsent draft", local_status: "failed", local_failure_code: code }),
+      ]),
+    });
+  });
+
   it.each([false, true])("keeps fresh same-ID tool projections; genuine intervening update=%s", async (intervening) => {
     const tool = { id: userId, type: "function", function: { name: "set_metadata", arguments: "{}" } };
     const old = { ...assistant, content: "older assistant", tool_calls: [tool] };

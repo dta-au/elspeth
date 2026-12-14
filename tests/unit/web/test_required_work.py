@@ -278,13 +278,14 @@ def test_duplicates_mixed_scopes_and_actual_completion_barrier(authority):
         reduce_composer_failures((receipt, foreign))
 
 
-@pytest.mark.parametrize("left,right", [(left, right) for left in range(11) for right in range(left + 1, 11)])
+@pytest.mark.parametrize("left,right", [(left, right) for left in range(12) for right in range(left + 1, 12)])
 def test_every_closed_category_pair_in_both_arrival_orders(authority, left, right):
     import asyncio
     import errno
 
     from sqlalchemy.exc import SQLAlchemyError
 
+    from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
     from elspeth.web.sessions.composer_operations import COMPOSER_CANCEL_REQUESTED, COMPOSER_DEADLINE, COMPOSER_SHUTDOWN
 
     errors = (
@@ -298,6 +299,10 @@ def test_every_closed_category_pair_in_both_arrival_orders(authority, left, righ
         asyncio.CancelledError(COMPOSER_DEADLINE),
         asyncio.CancelledError(COMPOSER_SHUTDOWN),
         HTTPException(422, {"error_type": "typed", "detail": "safe"}),
+        # A stored-data refusal is public (category 90) and ranks below every
+        # integrity, storage and settlement failure. Its tie with HTTPException
+        # at 90 is broken by public ordinal, which HTTPException wins.
+        EarlierReleaseStoredDataError(),
         ValueError("private"),
     )
     sources = (
@@ -311,9 +316,10 @@ def test_every_closed_category_pair_in_both_arrival_orders(authority, left, righ
         RequiredWorkSource.DEADLINE_SIGNAL,
         RequiredWorkSource.LOCAL_CANCELLATION_SIGNAL,
         RequiredWorkSource.PREPARATION_VALIDATION_PRODUCER,
+        RequiredWorkSource.INTERPRETATION_VALIDATION_SQL,
         RequiredWorkSource.OWNED_TURN_SETUP_PRODUCER,
     )
-    ranks = (10, 20, 30, 40, 50, 51, 60, 70, 80, 90, 100)
+    ranks = (10, 20, 30, 40, 50, 51, 60, 70, 80, 90, 90, 100)
     a, b = (_receipt(authority, sources[index], errors[index]) for index in (left, right))
     forward = reduce_composer_failures((a, b))
     reverse = reduce_composer_failures((b, a))

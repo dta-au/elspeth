@@ -261,6 +261,7 @@ def test_group_integrity_priority_is_independent_of_leaf_order(reverse: bool) ->
         OperationalError("statement", {}, RuntimeError("private")),
         OSError(errno.ENOSPC, "private"),
         AuditIntegrityError("private"),
+        EarlierReleaseStoredDataError(),
         RuntimeError("private"),
     ]
     if reverse:

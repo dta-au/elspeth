@@ -129,8 +129,12 @@ class StoredToolOutcome:
 
 
 def read_stored_tool_outcome(envelope: object) -> StoredToolOutcome:
-    """Read listing metadata and variant attribution without decoding result bytes."""
-    invocation = _decode_invocation(envelope, verify_canonical_hashes=False)
+    """Read listing metadata from a fully verified invocation.
+
+    Stored bytes that no longer match their hashes are corruption, so the
+    listing refuses them like any other unreadable row.
+    """
+    invocation = _decode_invocation(envelope)
     return StoredToolOutcome(invocation.status, invocation.version_before, invocation.version_after)
 
 
@@ -138,14 +142,14 @@ def require_readable_stored_tool_invocations(messages: Iterable[ChatMessageRecor
     """Check audit invocations in ordered transcript rows, stopping at the fork target.
 
     The transcript read already admits ordinary visible companions. Audit
-    invocations use the same reader here as the conversation listing.
+    invocations use the turn's decoder to verify both canonical hashes.
     """
     for row in messages:
         if row.id == before:
             break
         for envelope in row.tool_calls or ():
             if is_stored_tool_invocation_envelope(envelope):
-                read_stored_tool_outcome(envelope)
+                StoredToolInvocation.from_envelope(envelope)
 
 
 @final
@@ -226,7 +230,7 @@ class StoredToolInvocation:
     @classmethod
     def from_envelope(cls, envelope: object) -> StoredToolInvocation:
         """Decode the required fields, both canonical hash bindings and variant pair."""
-        return _decode_invocation(envelope, verify_canonical_hashes=True)
+        return _decode_invocation(envelope)
 
     def to_envelope(self) -> StoredToolInvocationEnvelope:
         """Serialize the current public wire shape for chat storage."""
@@ -273,7 +277,7 @@ def project_tool_invocation_listing(envelope: dict[str, JsonValue], rendered_res
         payload["stored_authority_arguments_hash"] = payload.pop("authority_arguments_hash")
 
 
-def _decode_invocation(envelope: object, *, verify_canonical_hashes: bool) -> StoredToolInvocation:
+def _decode_invocation(envelope: object) -> StoredToolInvocation:
     if type(envelope) is not dict and type(envelope) is not MappingProxyType:
         raise AuditIntegrityError("Historical tool audit envelope is malformed")
     if not is_stored_tool_invocation_envelope(envelope):
@@ -311,7 +315,7 @@ def _decode_invocation(envelope: object, *, verify_canonical_hashes: bool) -> St
     result_hash = nullable("result_hash", str)
     if (result is None) != (result_hash is None):
         raise AuditIntegrityError("Historical tool audit canonical binding is invalid")
-    if verify_canonical_hashes and (arguments_hash != _hash(arguments) or result_hash != (_hash(result) if result is not None else None)):
+    if arguments_hash != _hash(arguments) or result_hash != (_hash(result) if result is not None else None):
         raise AuditIntegrityError("Historical tool audit canonical binding is invalid")
 
     variants = _current_variants(status, result is not None)

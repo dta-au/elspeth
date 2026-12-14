@@ -814,8 +814,10 @@ def _planner_error(
 
 
 def _carries_integrity_or_fence_failure(exc: BaseException) -> bool:
-    authoritative = (AuditIntegrityError, SessionOperationFenceLost, ComposerOperationFenceLost)
-    return isinstance(exc, authoritative) or any(isinstance(leaf, authoritative) for leaf in required_failure_leaves(exc))
+    return isinstance(exc, (AuditIntegrityError, SessionOperationFenceLost, ComposerOperationFenceLost)) or any(
+        isinstance(leaf, (AuditIntegrityError, SessionOperationFenceLost, ComposerOperationFenceLost))
+        for leaf in required_failure_leaves(exc)
+    )
 
 
 class PlannerDeclined(PipelinePlannerError):

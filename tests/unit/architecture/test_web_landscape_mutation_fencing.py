@@ -6013,7 +6013,7 @@ _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operation
 _reserve_CANCEL_ROUTE_SHA256 = "04f8b27323e16ba9c21551911316e915158cd6ac7d4e662da17a81b18bf87187"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
-    "src/elspeth/web/sessions/composer_turn.py": "b0a326ae16a369285d785d58bc57f6f5f1fba5b5c88f1d6201e3eefcc223ae5e",
+    "src/elspeth/web/sessions/composer_turn.py": "9410bc45437d5a2d2bbc4f26acc542670502f8768c84ef8b51f068288285a8da",
     "src/elspeth/web/sessions/composer_async_worker.py": "d936862f3a5300f6dd0295ddb7c49b37aab8646dc7751d56f37a11d821de7c0a",
 }
 
@@ -7993,7 +7993,7 @@ def _reserve_selected_origin_effect_failures(
             return ast.dump(producers[0].value, include_attributes=False) == ast.dump(
                 ast.parse(
                     "(SessionOperationFenceLost, SessionOperationConflictError, StaleComposeStateError, "
-                    "FingerprintKeyMissingError, SecretDecryptionError, HTTPException)",
+                    "FingerprintKeyMissingError, SecretDecryptionError, HTTPException, EarlierReleaseStoredDataError)",
                     mode="eval",
                 ).body,
                 include_attributes=False,

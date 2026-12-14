@@ -894,11 +894,11 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
 # Required-control teaching (0.8.21): 49,777 measured. Both requests are 325 B smaller (the skill text 38 B and the
 # authoring aids 290 B, less the removed auto-wired-control wording; 162,248 decision bytes), and the first call's
 # lower density lowers the rate to 3.2595075, so the repriced estimate rises 12 tokens; the parent measures 49,765.
-# Plain-text hint delivery (0.8.21): 49,773 measured. The get_plugin_assistance description adds 55 B to both
-# calls, and the offer projection writes the two em dashes in the web_scrape result as UTF-8, saving 8 wire B in the
-# second call (162,295 decision bytes). The first call's density rises from 3.621675 to 3.62305 B/token and the
-# rate from 3.2595075 to 3.260745, so the estimate falls 4 tokens; the parent measures 49,777.
-@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_773)])
+# Plain-text hint delivery (0.8.21): 49,775 measured. The tool descriptions match the parent, so the first call is
+# unchanged (3.621675 B/token, rate 3.2595075). The offer projection writes the two em dashes in the web_scrape
+# result as UTF-8, saving 8 wire B in the second call (162,240 decision bytes), so the estimate falls 2 tokens; the
+# parent measures 49,777.
+@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_775)])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
     tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, minimum: int
 ) -> None:

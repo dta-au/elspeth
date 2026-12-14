@@ -21,7 +21,7 @@
   },
   "src/elspeth/web/required_work.py": {
     "protected_exports": [],
-    "sha256": "6d8c2a2b42ace71ba919aa33a63fe6da59910181511fd0545747f9f5a2e60669"
+    "sha256": "9cb6edecf0131d9165d3dd608da0dd514d2cffbdc3646193a54ef91413bdffcf"
   },
   "src/elspeth/web/sessions/composer_operation_errors.py": {
     "protected_exports": [
@@ -30,7 +30,7 @@
       "worker_lost_error",
       "project_composer_operation_error"
     ],
-    "sha256": "7a94a886903b61d9bc0cb20da6227d58685ab60c79f6b4125187c999737ad97a"
+    "sha256": "e3b26e0b1c2163df2d4f86a64f94d402c0dcd5dd1baa91cc744717ca0a790751"
   },
   "src/elspeth/web/sessions/composer_operations.py": {
     "protected_exports": [
@@ -45,7 +45,7 @@
   },
   "src/elspeth/web/sessions/proposal_authority.py": {
     "protected_exports": [],
-    "sha256": "e9fd1436c02d0a3ec1583a5908883f35138edd977aa7ee94e6a4e479993fc55d"
+    "sha256": "07c14d523726702b677fa17943cce8839a891d4ecb19052bedfff191d67138dc"
   },
   "src/elspeth/web/sessions/proposal_decoder.py": {
     "protected_exports": [

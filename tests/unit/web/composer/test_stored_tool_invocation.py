@@ -15,7 +15,11 @@ from elspeth.web.composer.audit import begin_dispatch, finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.hint_projection import project_advisor_transcript
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError, StoredToolInvocation
+from elspeth.web.composer.stored_tool_invocation import (
+    EarlierReleaseStoredToolInvocationError,
+    StoredToolInvocation,
+    require_readable_stored_tool_invocations,
+)
 from elspeth.web.sessions.proposal_authority import _pipeline_dispatch_recovery_from_envelope
 from elspeth.web.sessions.routes._helpers import _tool_call_outcomes_by_call_id
 from tests.unit.web.composer.test_advisor_transcript import _row
@@ -83,14 +87,43 @@ def test_stored_invocation_variants_at_reader_entry_points(reader: Callable[[str
             reader(content, envelope)
 
 
-def test_outcome_listing_does_not_require_canonical_hashes() -> None:
+def test_outcome_listing_refuses_mismatched_canonical_hashes() -> None:
     dispatch = begin_dispatch(_CALL_ID, "set_pipeline", _pipeline(("a", "c", "b")), version_before=1, actor="test")
     invocation = finish_success(dispatch, result_payload=_dispatch_result(), version_after=2)
     content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
     payload = envelope["invocation"]
     assert type(payload) is dict
-    payload["arguments_hash"] = "not the binding inspected by listing"
-    assert _listing(content, envelope) == ("applied", 2)
+    payload["arguments_hash"] = "a hash that does not match the stored arguments"
+    with pytest.raises(AuditIntegrityError, match="canonical binding is invalid"):
+        _listing(content, envelope)
+
+
+def test_earlier_release_refusal_precedes_the_canonical_hash_check() -> None:
+    """An earlier-release row is refused as earlier-release even when its stored hashes also mismatch."""
+    dispatch = begin_dispatch(_CALL_ID, "set_pipeline", _pipeline(("a", "c", "b")), version_before=1, actor="test")
+    invocation = finish_success(dispatch, result_payload=_dispatch_result(), version_after=2)
+    content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    payload = envelope["invocation"]
+    assert type(payload) is dict
+    del payload["result_variant"], payload["display_result_variant"]
+    payload["arguments_hash"] = "a hash that does not match the stored arguments"
+    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        _listing(content, envelope)
+
+
+def test_fork_history_checks_canonical_hashes_only_before_the_target() -> None:
+    session_id = uuid4()
+    target = _row(session_id, "user", "Continue", writer="route_user_message", sequence_no=1)
+    dispatch = begin_dispatch(_CALL_ID, "list_sources", {}, version_before=1, actor="test")
+    invocation = finish_success(dispatch, result_payload={"success": True, "data": {"sources": []}}, version_after=1)
+    content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    envelope["invocation"]["arguments_canonical"] = '{"changed":true}'
+    audit_row = _row(session_id, "audit", content, tool_calls=[envelope], sequence_no=2)
+    messages = (target, audit_row)
+
+    with pytest.raises(AuditIntegrityError, match="canonical binding is invalid"):
+        require_readable_stored_tool_invocations(messages)
+    require_readable_stored_tool_invocations(messages, before=target.id)
 
 
 _EMPTY_ARGUMENTS = "{}"

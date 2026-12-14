@@ -465,7 +465,10 @@ async def test_malformed_legacy_invocation_still_fails_closed_with_a_state_id(te
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("shape", "status"), [("earlier-release", 409), ("corrupt", 500), ("current", 200)])
+@pytest.mark.parametrize(
+    ("shape", "status"),
+    [("earlier-release", 409), ("earlier-release-hash-mismatched", 409), ("corrupt", 500), ("hash-mismatched", 500), ("current", 200)],
+)
 async def test_get_messages_refuses_earlier_tool_history(test_client: TestClient, tmp_path: Path, shape: str, status: int) -> None:
     _install_stored_review_handlers(test_client.app, tmp_path)
     result = {"success": True, "data": {"transforms": []}}
@@ -480,10 +483,14 @@ async def test_get_messages_refuses_earlier_tool_history(test_client: TestClient
         error_message=None,
     ).to_envelope()
     payload = envelope["invocation"]
-    if shape == "earlier-release":
+    if shape in ("earlier-release", "earlier-release-hash-mismatched"):
         del payload["result_variant"], payload["display_result_variant"]
+    if shape == "earlier-release-hash-mismatched":
+        payload["result_canonical"] = '{"success":false}'
     elif shape == "corrupt":
         payload["display_result_variant"] = "substitution"
+    elif shape == "hash-mismatched":
+        payload["result_canonical"] = '{"success":false}'
 
     seeded = _seed_compose_turn_with_outcomes(test_client, read_envelope=envelope)
     response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages")
@@ -520,13 +527,15 @@ def stored_tool_history_client(tmp_path: Path, request: pytest.FixtureRequest):
             )
             dispatch = begin_dispatch("call_lookup", "list_transforms", {}, version_before=1, actor="compose_loop")
             result = {"success": True, "data": {"transforms": []}}
-            if request.param in ("audit-only", "corrupt-audit"):
+            if request.param in ("audit-only", "corrupt-audit", "hash-mismatched-audit"):
                 invocation = finish_success(dispatch, result_payload=result, version_after=1)
                 content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
                 if request.param == "audit-only":
                     del envelope["invocation"]["result_variant"], envelope["invocation"]["display_result_variant"]
-                else:
+                elif request.param == "corrupt-audit":
                     envelope["invocation"]["display_result_variant"] = "unexpected_variant"
+                else:
+                    envelope["invocation"]["result_canonical"] = '{"success":false}'
                 await service.add_messages_atomic(
                     session_id,
                     (AuditMessageDraft(role="audit", content=content, tool_calls=(envelope,)),),
@@ -643,13 +652,13 @@ def test_fork_excludes_earlier_tool_history_after_the_target(stored_tool_history
     assert [row["content"] for row in child.json() if row["role"] == "user"] == ["Try a new design"]
 
 
-@pytest.mark.parametrize("stored_tool_history_client", ["corrupt-audit"], indirect=True)
+@pytest.mark.parametrize("stored_tool_history_client", ["corrupt-audit", "hash-mismatched-audit"], indirect=True)
 def test_fork_answers_typed_integrity_error_without_child_for_corrupt_tool_history(stored_tool_history_client) -> None:
     """No admission path answers an untranslated 500 or writes on unreadable stored tool history.
 
-    Fork is synchronous: a corrupt current-shape row gets the application's typed
-    audit-integrity answer (the same one the transcript listing gives), and no child
-    session is created.
+    Fork is synchronous: a corrupt current-shape row, including one whose canonical
+    bytes no longer match their stored hash, gets the application's typed
+    audit-integrity answer before any write, and no child session is created.
     """
     client, engine, _, session_id, _, _, last_user_id = stored_tool_history_client
     with engine.connect() as conn:
