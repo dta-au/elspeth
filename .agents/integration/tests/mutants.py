@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Mutants of scheduler.py, branch-drift.sh and checkins.py: each must turn its named control case red.
-  mutants.py [--tool TOOL] [--scheduler PATH] [--drift PATH] [--checkins PATH] --work DIR [--only MUTANT]
+"""Mutants of scheduler.py, branch-drift.sh, checkins.py and register_edit.py, each with a control case.
+  mutants.py [--tool TOOL] [--scheduler PATH] [--drift PATH] [--checkins PATH] [--register-edit PATH] --work DIR [--only MUTANT]
   mutants.py --list
-Give the paths for the tools under test (all three by default). Scheduler mutants also need --drift.
+Give the paths for the tools under test (all four by default). Scheduler mutants also need --drift.
 A mutant whose anchor is not found exactly once counts as NOT killed (BAD-MUTANT), and so does a kill where the tool
 crashed (KILLED-BY-CRASH): only a wrong answer is a kill. A crash is read from the harness's "tool crashed:" line,
 which the harness takes from the WHOLE output of every run in the case (a Python traceback, a compile error or the
@@ -473,6 +473,150 @@ CHECKINS_MUT = [
 ]
 
 
+# (name, control case in register_edit_controls.py, anchor in register_edit.py, replacement)
+REGISTER_EDIT_MUT = [
+    (
+        "REM01 write leaves pipes unescaped",
+        "RE11-escape-round-trip",
+        r'cell.replace("|", r"\|")',
+        "cell",
+    ),
+    (
+        "REM02 read splits escaped pipes",
+        "RE11-escape-round-trip",
+        r'PIPE = re.compile(r"(?<!\\)\|")',
+        r'PIPE = re.compile(r"\|")',
+    ),
+    (
+        "REM03 key column is always first",
+        "RE04-named-key-column-and-section",
+        "key_column = 0 if args.key_column is None else column_index(table.header, args.key_column)",
+        "key_column = 0",
+    ),
+    (
+        "REM04 token match accepts substrings",
+        "RE05-token-boundaries-and-decorated-keys",
+        "key in cell.split() if token else key == cell",
+        "key in cell if token else key == cell",
+    ),
+    (
+        "REM05 first match wins",
+        "RE06-ambiguous-token",
+        "if len(matches) > 1:",
+        "if False:",
+    ),
+    (
+        "REM06 set accepts wrong cell count",
+        "RE09-dropped-cell",
+        "if len(cells) != len(table.header):",
+        "if False:",
+    ),
+    (
+        "REM07 writes normalize the whole table",
+        "RE10-leave-other-bad-rows-alone",
+        "        replace_file(path, lines, output)",
+        "        for index in table.rows:\n"
+        "            cells = row_cells(lines[index])\n"
+        "            if cells is not None:\n"
+        "                lines[index] = format_row(cells) + line_ending(lines[index])\n"
+        "        replace_file(path, lines, output)",
+    ),
+    (
+        "REM08 add inserts at the end of the table",
+        "RE13-add-directly-after-anchor",
+        "lines.insert(index + 1, after + ending)",
+        "lines.insert(table.rows.stop, after + ending)",
+    ),
+    (
+        "REM09 add allows a duplicate key",
+        "RE14-add-refuses-columns-and-duplicate-key",
+        "require_new_key(lines, table.rows, key_column, cells[key_column].strip())",
+        "pass",
+    ),
+    (
+        "REM10 rewrite ignores the old row prefix",
+        "RE17-rewrite-refusals",
+        'if not lines[index].startswith(f"| {args.key} |"):',
+        "if False:",
+    ),
+    (
+        "REM11 rewrite skips required column checks",
+        "RE17-rewrite-refusals",
+        "cells = cells_for_header(table.header, args.cell)\n    key = cells[key_column].strip()",
+        "cells = [value for _, value in args.cell]\n    key = cells[key_column].strip()",
+    ),
+    (
+        "REM12 replace accepts multiple occurrences",
+        "RE03-replace-occurrences",
+        "if count != 1:",
+        "if count == 0:",
+    ),
+    (
+        "REM13 section always selects the first table",
+        "RE04-named-key-column-and-section",
+        "if section is not None:",
+        "if section is not None:\n        return find_tables(lines, 0, len(lines))[0]",
+    ),
+    (
+        "REM14 exclusive lock is a no-op",
+        "RE18-lock-preserves-both-writers",
+        "fcntl.flock(lock, fcntl.LOCK_EX)",
+        "pass",
+    ),
+    (
+        "REM15 table includes rows after a blank line",
+        "RE19-stop-at-blank-line",
+        'while end < stop and lines[end].startswith("|"):',
+        'while end < stop and (lines[end].startswith("|") or not lines[end].strip()):',
+    ),
+    (
+        "REM16 caller text may contain a pipe",
+        "RE20-pipe-in-caller-text",
+        'if "|" in value:',
+        "if False:",
+    ),
+    (
+        "REM17 symlink file is followed",
+        "RE21-symlink-file-refused",
+        "if path.is_symlink():",
+        "if False:",
+    ),
+    (
+        "REM18 rows need no outer pipes",
+        "RE23-row-without-closing-pipe",
+        "if len(parts) < 3 or parts[0] or parts[-1]:",
+        "if len(parts) < 3:",
+    ),
+    (
+        "REM19 separator accepts one dash",
+        "RE24-short-separator-is-not-a-table",
+        'SEPARATOR = re.compile(r":?-{3,}:?")',
+        'SEPARATOR = re.compile(r":?-+:?")',
+    ),
+    (
+        "REM20 rewrite prefix has no closing pipe",
+        "RE25-rewrite-prefix-needs-closing-pipe",
+        'startswith(f"| {args.key} |")',
+        'startswith(f"| {args.key}")',
+    ),
+    (
+        "REM21 rows printed before the replace",
+        "RE26-no-output-when-replace-fails",
+        "            os.replace(temp_path, path)\n"
+        "        except BaseException:\n"
+        "            temp_path.unlink(missing_ok=True)\n"
+        "            raise\n"
+        "    # printed only once the replace has happened, so a caller's log never shows a change that was not written\n"
+        '    print(*output, sep="\\n")',
+        '            print(*output, sep="\\n")\n'
+        "            os.replace(temp_path, path)\n"
+        "        except BaseException:\n"
+        "            temp_path.unlink(missing_ok=True)\n"
+        "            raise",
+    ),
+]
+
+
 def run_one(name, case, anchor, repl, src, suffix, harness, tool_flag, other, work):
     """Mutate one copy of the tool, run its one control case, and report KILLED / SURVIVED / BAD-MUTANT."""
     tag = name.split()[0]
@@ -498,15 +642,17 @@ def main():
     ap.add_argument("--scheduler")
     ap.add_argument("--drift")
     ap.add_argument("--checkins")
+    ap.add_argument("--register-edit")
     ap.add_argument("--work")
     ap.add_argument("--only", default=None)
-    ap.add_argument("--tool", choices=("scheduler", "drift", "checkins"), default=None, help="only this tool's mutants")
+    ap.add_argument("--tool", choices=("scheduler", "drift", "checkins", "register-edit"), default=None, help="only this tool's mutants")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args()
     tools = {
         "scheduler": (MUT, a.scheduler, ".py", "scheduler_controls.py", ["--drift", a.drift]),
         "drift": (DRIFT_MUT, a.drift, ".sh", "drift_controls.py", []),
         "checkins": (CHECKINS_MUT, a.checkins, ".py", "checkins_controls.py", []),
+        "register-edit": (REGISTER_EDIT_MUT, a.register_edit, ".py", "register_edit_controls.py", []),
     }
     chosen = (a.tool,) if a.tool else tuple(tools)
     if a.list:
