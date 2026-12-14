@@ -1748,6 +1748,11 @@ jobs:
       - name: Check isolated lean profile install
         run: bash scripts/cicd/check_lean_install.sh "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH-venv"
 
+      - name: Clean up the lean install environment
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: rm -rf -- "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH-venv"
+
   # ===========================================================================
   # Summary Job - Required for branch protection
   # ===========================================================================

@@ -77,20 +77,31 @@ tmp_dir="$venv/tmp"
 run_dir="$venv/run"
 mkdir -- "$tmp_dir" "$run_dir" "$run_dir/home"
 
+loader_env=()
+if [[ -v LD_LIBRARY_PATH ]]; then
+    loader_env=("LD_LIBRARY_PATH=$LD_LIBRARY_PATH")
+fi
+
 # Retain the setup-python interpreter directory alongside system tools.
 uv_path="${uv_bin%/*}:/usr/local/bin:/usr/bin:/bin"
-if python_on_path=$(type -P python3.14); then
+python_command=$python_request
+if [[ $python_request =~ ^([0-9]+(\.[0-9]+)?)(\.[0-9]+)?$ ]]; then
+    python_command=python${BASH_REMATCH[1]}
+fi
+if python_on_path=$(type -P -- "$python_command") || python_on_path=$(type -P python3); then
     python_on_path=$(realpath -- "$python_on_path")
     uv_path="${python_on_path%/*}:$uv_path"
 fi
 run_uv() {
-    env -i HOME="$run_dir/home" PATH="$uv_path" TMPDIR="$tmp_dir" \
+    env -i HOME="$run_dir/home" PATH="$uv_path" TMPDIR="$tmp_dir" "${loader_env[@]}" \
         UV_NO_CACHE=true UV_PYTHON="$python_request" UV_PYTHON_PREFERENCE=only-system \
         UV_PYTHON_DOWNLOADS=never "$uv_bin" "$@"
 }
 
 cd -- "$repo_root"
 build_python=$(run_uv python find --system "$python_request")
+build_version=$("$build_python" -I --version)
+printf 'Build interpreter: %s (%s)\n' "$build_python" "$build_version"
 run_uv venv --allow-existing --python "$build_python" "$venv"
 python="$venv/bin/python"
 
@@ -128,9 +139,10 @@ run_uv export --frozen --no-default-groups --no-emit-project "${extra_args[@]}" 
     --output-file "$venv/requirements.txt" > /dev/null
 cd -- "$run_dir"
 
+# Production mode disables LiteLLM's import-time dotenv load.
 clean() {
-    env -i HOME="$run_dir/home" PATH="$venv/bin:/usr/bin:/bin" TMPDIR="$tmp_dir" \
-        PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 LITELLM_LOCAL_MODEL_COST_MAP=True "$@"
+    env -i HOME="$run_dir/home" PATH="$venv/bin:/usr/bin:/bin" TMPDIR="$tmp_dir" "${loader_env[@]}" \
+        PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 LITELLM_LOCAL_MODEL_COST_MAP=True LITELLM_MODE=PRODUCTION "$@"
 }
 
 check_distribution_inventory() {

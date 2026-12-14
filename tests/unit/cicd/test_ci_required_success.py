@@ -34,6 +34,8 @@ PR_REF = "refs/pull/123/merge"
 DEPENDABOT = "dependabot[bot]"
 DEPENDABOT_HEAD = "dependabot/pip/x"
 NO_OP_MESSAGE = f"Release CI not triggered: add the {RELEASE_LABEL} label or mark ready for review."
+LEAN_INSTALLER = ROOT / "scripts/cicd/check_lean_install.sh"
+LEAN_WHEEL = "${wheel[0]}[${install_extras// /,}]"
 
 
 def _workflow(filename: str = "ci.yaml") -> dict[str, Any]:
@@ -323,11 +325,9 @@ def test_release_gate_and_producers_follow_event_admission(
 
 
 def test_lean_install_runs_the_shared_script_without_a_matrix_or_uv_cache() -> None:
-    workflow = _workflow()
-    job = workflow["jobs"]["lean-install"]
+    job = _workflow()["jobs"]["lean-install"]
     assert "strategy" not in job
     assert job["timeout-minutes"] > 0
-    assert workflow["env"]["UV_PYTHON_PREFERENCE"] == "only-system"
     setup_uv = _step(job, "Install uv")["with"]
     assert setup_uv == {"version": "${{ env.UV_VERSION }}", "enable-cache": False}
     check = _step(job, "Check isolated lean profile install")
@@ -335,7 +335,60 @@ def test_lean_install_runs_the_shared_script_without_a_matrix_or_uv_cache() -> N
     assert "if" not in check and "continue-on-error" not in check
 
 
-def _assert_lean_uv_pip_ignores_config(script: str, verb: str, artifact: str) -> None:
+def _assert_lean_install_cleanup(job: dict[str, Any]) -> None:
+    check = _step(job, "Check isolated lean profile install")
+    venv = shlex.split(check["run"])[-1]
+    cleanup = job["steps"][-1]
+    assert cleanup.get("if") == "always()", cleanup
+    assert cleanup.get("working-directory") == "${{ github.workspace }}", cleanup
+    assert cleanup.get("run") == f'rm -rf -- "{venv}"', cleanup
+
+
+def test_lean_install_always_cleans_up_the_job_venv() -> None:
+    _assert_lean_install_cleanup(_workflow()["jobs"]["lean-install"])
+
+
+def _lean_shell_function_command(script: str, name: str) -> list[str]:
+    commands = re.findall(rf"(?m)^{name}\(\) \{{\n    ([^\n]+)\n\}}$", script.replace("\\\n", " "))
+    assert len(commands) == 1, (name, commands)
+    return shlex.split(commands[0], comments=True)
+
+
+def _assert_lean_interpreter_path_resolves_symlinks(script: str) -> None:
+    resolutions = re.findall(r"(?m)^    python_on_path=\$\(([^\n]+)\)$", script)
+    assert len(resolutions) == 1, resolutions
+    command = shlex.split(resolutions[0], comments=True)
+    assert command == ["realpath", "--", "$python_on_path"], command
+
+
+def test_lean_installer_resolves_interpreter_symlinks_for_uv_path() -> None:
+    _assert_lean_interpreter_path_resolves_symlinks(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_uv_isolated(script: str) -> None:
+    command = _lean_shell_function_command(script, "run_uv")
+    assert command[:2] == ["env", "-i"], command
+    assert command[-2:] == ["$uv_bin", "$@"], command
+    assert "UV_PYTHON_PREFERENCE=only-system" in command[2:-2], command
+
+
+def test_lean_installer_uv_uses_an_explicit_environment() -> None:
+    _assert_lean_uv_isolated(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_uv_calls_use_wrapper(script: str) -> None:
+    calls = re.findall(r'(?m)^[ \t]*(?:build_python=\$\()?((?:run_uv|uv|"\$uv_bin") [^\n]+)', script.replace("\\\n", " "))
+    commands = [shlex.split(call, comments=True) for call in calls]
+    assert all(command[0] == "run_uv" for command in commands), commands
+    operations = [command[1:3] if command[1] in {"python", "pip"} else command[1:2] for command in commands]
+    assert operations == [["python", "find"], ["venv"], ["pip", "install"], ["build"], ["export"], ["pip", "sync"], ["pip", "install"]]
+
+
+def test_lean_installer_routes_every_uv_operation_through_the_wrapper() -> None:
+    _assert_lean_uv_calls_use_wrapper(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_uv_pip_flags(script: str, verb: str, artifact: str, flags: tuple[str, ...]) -> None:
     commands = []
     for line in script.replace("\\\n", " ").splitlines():
         if artifact in line:
@@ -344,20 +397,60 @@ def _assert_lean_uv_pip_ignores_config(script: str, verb: str, artifact: str) ->
                 commands.append(tokens)
     assert len(commands) == 1, (verb, artifact, commands)
     (command,) = commands
-    assert command[:3] == ["run_uv", "pip", verb] and "--no-config" in command, command
+    assert command[:3] == ["run_uv", "pip", verb], command
+    assert {"--no-config", *flags} <= set(command), command
 
 
 @pytest.mark.parametrize(
-    ("verb", "artifact"),
+    ("verb", "artifact", "flags"),
     [
-        pytest.param("install", "$venv/parser-requirements.txt", id="parser-bootstrap"),
-        pytest.param("sync", "$venv/requirements.txt", id="hashed-closure"),
-        pytest.param("install", "${wheel[0]}[${install_extras// /,}]", id="offline-wheel"),
+        pytest.param("install", "$venv/parser-requirements.txt", ("--require-hashes",), id="parser-bootstrap"),
+        pytest.param("sync", "$venv/requirements.txt", ("--require-hashes",), id="hashed-closure"),
+        pytest.param("install", LEAN_WHEEL, ("--offline", "--no-index"), id="offline-wheel"),
     ],
 )
-def test_lean_installer_uv_pip_commands_ignore_config(verb: str, artifact: str) -> None:
-    script = (ROOT / "scripts/cicd/check_lean_install.sh").read_text(encoding="utf-8")
-    _assert_lean_uv_pip_ignores_config(script, verb, artifact)
+def test_lean_installer_uv_pip_uses_required_flags(verb: str, artifact: str, flags: tuple[str, ...]) -> None:
+    _assert_lean_uv_pip_flags(LEAN_INSTALLER.read_text(encoding="utf-8"), verb, artifact, flags)
+
+
+def _assert_lean_inventory_brackets_wheel_admission(script: str) -> None:
+    commands = []
+    for line in script.replace("\\\n", " ").splitlines():
+        if line.startswith("check_distribution_inventory ") or (line.startswith("run_uv pip install ") and LEAN_WHEEL in line):
+            commands.append(shlex.split(line, comments=True))
+    assert len(commands) == 3, commands
+    record, admit, verify = commands
+    assert record == ["check_distribution_inventory", "record", "$run_dir/distributions.json"], record
+    assert admit[:3] == ["run_uv", "pip", "install"] and LEAN_WHEEL in admit, admit
+    assert verify == ["check_distribution_inventory", "verify", "$run_dir/distributions.json"], verify
+
+
+def test_lean_installer_checks_inventory_before_and_after_wheel_admission() -> None:
+    _assert_lean_inventory_brackets_wheel_admission(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_inventory_uses_clean_environment(script: str) -> None:
+    commands = re.findall(r"(?m)^check_distribution_inventory\(\) \{\n    ([^\n]+)$", script)
+    assert len(commands) == 1, commands
+    command = shlex.split(commands[0], comments=True)
+    assert command[:2] == ["clean", "$python"], command
+
+
+def test_lean_installer_runs_inventory_in_clean_environment() -> None:
+    _assert_lean_inventory_uses_clean_environment(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_claim_has_cleanup_trap(script: str) -> None:
+    trap = script.find("""\ntrap 'if "$owned"; then rm -rf -- "$venv" || exit 1; fi' EXIT\n""")
+    claim = script.find("\n(trap '' HUP INT TERM; exec mkdir -m 700 -- \"$venv\")\n")
+    assert 0 <= trap < claim, "Arm the cleanup trap before claiming the venv path"
+    ownership = script.find("\nowned=true\n")
+    signal_rearm = script.find("\ntrap 'exit 129' HUP\n")
+    assert claim < ownership < signal_rearm, "Record ownership after claiming the venv path and before restoring signal exits"
+
+
+def test_lean_installer_arms_cleanup_before_claiming_the_venv() -> None:
+    _assert_lean_claim_has_cleanup_trap(LEAN_INSTALLER.read_text(encoding="utf-8"))
 
 
 def _assert_lean_cli_help_disables_dotenv(script: str, label: str, command: tuple[str, ...]) -> None:
@@ -370,8 +463,41 @@ def _assert_lean_cli_help_disables_dotenv(script: str, label: str, command: tupl
     [pytest.param("elspeth --help", (), id="root-help"), pytest.param("elspeth web --help", ("web",), id="web-help")],
 )
 def test_lean_installer_cli_help_disables_dotenv(label: str, command: tuple[str, ...]) -> None:
-    script = (ROOT / "scripts/cicd/check_lean_install.sh").read_text(encoding="utf-8")
-    _assert_lean_cli_help_disables_dotenv(script, label, command)
+    _assert_lean_cli_help_disables_dotenv(LEAN_INSTALLER.read_text(encoding="utf-8"), label, command)
+
+
+def _assert_lean_probes_disable_litellm_dotenv(script: str) -> None:
+    command = _lean_shell_function_command(script, "clean")
+    assert command[:2] == ["env", "-i"] and command[-1] == "$@", command
+    assert "LITELLM_MODE=PRODUCTION" in command[2:-1], command
+
+
+def test_lean_installer_probes_disable_litellm_dotenv() -> None:
+    _assert_lean_probes_disable_litellm_dotenv(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_probe_uses_clean_environment(script: str) -> None:
+    bodies = re.findall(r"(?ms)^probe\(\) \{\n(.*?)^\}$", script)
+    assert len(bodies) == 1, bodies
+    commands = re.findall(r"(?m)^    if (.+); then$", bodies[0])
+    assert len(commands) == 1, commands
+    command = shlex.split(commands[0], comments=True)
+    assert command[:2] == ["clean", "$@"], command
+
+
+def test_lean_installer_runs_probes_in_clean_environment() -> None:
+    _assert_lean_probe_uses_clean_environment(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_startup_probe_disables_dotenv(script: str) -> None:
+    probes = re.findall(r"""(?ms)^probe 'web command startup' "\$python" -IB - <<'PY'\n(.*?)^PY$""", script)
+    assert len(probes) == 1, probes
+    assert '    app(["--no-dotenv", "web", "--auth", "local"], standalone_mode=False)' in probes[0].splitlines(), probes[0]
+    assert "serve.assert_called_once()" in probes[0].splitlines(), probes[0]
+
+
+def test_lean_installer_cli_startup_disables_dotenv() -> None:
+    _assert_lean_startup_probe_disables_dotenv(LEAN_INSTALLER.read_text(encoding="utf-8"))
 
 
 def _read_lean_extras(workflow_path: Path) -> subprocess.CompletedProcess[str]:
