@@ -1574,6 +1574,17 @@ _REVIEWED_ALLOWLIST: tuple[ReviewedWriter, ...] = (
             "verified independently of the rev-4 service-layer writer path"
         ),
     ),
+    ReviewedWriter(
+        path="tests/unit/scripts/test_composer_acceptance_runner.py",
+        enclosing_symbol="_session_store",
+        table="chat_messages",
+        operation="raw_string_in_execute",
+        purpose=(
+            "standalone SQLite fixture for the acceptance battery's provider-call "
+            "count: it creates its own minimal chat_messages table and seeds "
+            "llm_call_audit records; it never opens a store the product writes"
+        ),
+    ),
     # ------ tests/property/web/composer/test_compose_loop_invariants.py — property harness seed ------
     ReviewedWriter(
         path="tests/property/web/composer/test_compose_loop_invariants.py",
