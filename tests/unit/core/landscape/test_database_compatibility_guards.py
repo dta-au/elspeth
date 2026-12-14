@@ -1772,6 +1772,7 @@ class TestJournalPathGuards:
             pytest.param("UPDATE elspeth_schema_identity SET schema_epoch = 1", id="identity"),
             pytest.param("PRAGMA user_version = 1", id="epoch"),
             pytest.param("CREATE INDEX ix_tokens_run_id ON rows (row_id)", id="wrong-index-owner"),
+            pytest.param("CREATE INDEX IX_TOKENS_RUN_ID ON rows (row_id)", id="nocase-index-owner"),
         ],
     )
     def test_missing_additive_index_with_other_drift_keeps_original_refusal(self, tmp_path: Path, other_drift: str) -> None:

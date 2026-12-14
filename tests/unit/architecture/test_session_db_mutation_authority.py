@@ -5885,7 +5885,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB._validate_schema",
         "<non-session-write-connection>",
         "write_connection",
-        "805051c147a5f55b",
+        "eba6a95c97fb1649",
         1,
         None,
     ),

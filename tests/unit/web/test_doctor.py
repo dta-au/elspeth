@@ -1058,6 +1058,7 @@ def test_schema_state_details_are_static(label: str, state: SchemaState, ok: boo
         pytest.param("UPDATE elspeth_schema_identity SET schema_epoch = 1", SchemaState.STALE, id="identity"),
         pytest.param("PRAGMA user_version = 1", SchemaState.STALE, id="epoch"),
         pytest.param("CREATE INDEX ix_tokens_run_id ON rows (row_id)", SchemaState.PARTIAL, id="wrong-index-owner"),
+        pytest.param("CREATE INDEX IX_TOKENS_RUN_ID ON rows (row_id)", SchemaState.PARTIAL, id="nocase-index-owner"),
         pytest.param("CREATE VIEW unexpected AS SELECT run_id FROM tokens", SchemaState.PARTIAL, id="view"),
     ],
 )

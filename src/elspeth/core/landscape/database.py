@@ -898,6 +898,8 @@ _ADDITIVE_INDEX_OWNERS: Mapping[str, str] = MappingProxyType(
         "ix_token_lineage_frames_group_kind": "token_lineage_frames",
     }
 )
+
+_SQLITE_ADDITIVE_INDEX_OCCUPANCY_SQL = "SELECT 1 FROM main.sqlite_master WHERE name COLLATE NOCASE = ? LIMIT 1"
 _ADDITIVE_INDEX_NAMES: frozenset[str] = frozenset(_ADDITIVE_INDEX_OWNERS)
 _ADDITIVE_TABLE_NAMES: frozenset[str] = frozenset({"auth_events", "run_attributions"})
 
@@ -987,6 +989,7 @@ def additive_index_upgrade_guidance_from_facts(
     has_views: bool,
     missing_triggers: list[str],
     registered_name_misplaced: bool,
+    sqlite_name_occupied: bool,
     other_shape_issues: tuple[SchemaShapeIssue, ...],
     dialect: Dialect,
 ) -> str | None:
@@ -996,7 +999,7 @@ def additive_index_upgrade_guidance_from_facts(
         and table_names_complete
         and epoch_ok
         and identity_ok
-        and not (has_views or missing_triggers or registered_name_misplaced or other_shape_issues)
+        and not (has_views or missing_triggers or registered_name_misplaced or sqlite_name_occupied or other_shape_issues)
     ):
         return None
 
@@ -1054,6 +1057,10 @@ def additive_index_upgrade_guidance(connection: Connection) -> str | None:
     identity_ok = epoch_ok and _landscape_identity_issue(connection, inspector, existing_tables) is None
     has_views = identity_ok and _has_landscape_views(inspector, dialect)
     missing_triggers = _collect_missing_triggers(connection) if identity_ok and not has_views else []
+    # The catalog includes names omitted by reflection, such as expression indexes.
+    sqlite_name_occupied = dialect.name == "sqlite" and any(
+        connection.exec_driver_sql(_SQLITE_ADDITIVE_INDEX_OCCUPANCY_SQL, (name,)).first() is not None for name in sorted(missing_indexes)
+    )
     registered_name_misplaced, other_shape_issues = (
         _additive_index_shape_facts(inspector, existing_tables, missing_indexes, dialect)
         if identity_ok and not (has_views or missing_triggers)
@@ -1067,6 +1074,7 @@ def additive_index_upgrade_guidance(connection: Connection) -> str | None:
         has_views=has_views,
         missing_triggers=missing_triggers,
         registered_name_misplaced=registered_name_misplaced,
+        sqlite_name_occupied=sqlite_name_occupied,
         other_shape_issues=other_shape_issues,
         dialect=dialect,
     )
@@ -1880,6 +1888,10 @@ class LandscapeDB:
                         _missing_additive_indexes(guidance_inspector, guidance_tables) if table_names_complete else frozenset()
                     )
                     has_views = bool(missing_additive_indexes) and _has_landscape_views(guidance_inspector, dialect)
+                    sqlite_name_occupied = dialect.name == "sqlite" and any(
+                        connection.exec_driver_sql(_SQLITE_ADDITIVE_INDEX_OCCUPANCY_SQL, (name,)).first() is not None
+                        for name in sorted(missing_additive_indexes)
+                    )
                     registered_name_misplaced, other_shape_issues = (
                         _additive_index_shape_facts(guidance_inspector, guidance_tables, missing_additive_indexes, dialect)
                         if missing_additive_indexes and not has_views
@@ -1893,6 +1905,7 @@ class LandscapeDB:
                         has_views=has_views,
                         missing_triggers=missing_triggers,
                         registered_name_misplaced=registered_name_misplaced,
+                        sqlite_name_occupied=sqlite_name_occupied,
                         other_shape_issues=other_shape_issues,
                         dialect=dialect,
                     )
