@@ -43,6 +43,7 @@ The full history is in the repository's releases and commit history.
 ### Changed
 
 - CI: release branches run CI on demand (ready for review, or the `ci:run-release` label on a pull request into main); `CI Success` requires every gating job to succeed; required checks run on the exact commit they report on.
+- CI: release CI checks that the lean PostgreSQL install profile installs from the locked, hashed dependency set in an isolated environment, and that the installed package, web application and CLI start without development packages.
 - CI: the Integration job runs without provider credentials and excludes the long engine sweeps, which run in the test shards; an empty Integration selection now fails.
 - Tests: the composer test helper gives each service its own file-backed session database.
 - Scripts: `scripts/worktree-cleanup.sh` takes a repeatable `--branch NAME` filter that limits every action to the named branches. A relative `--path`, or a `--path` or `--branch` that matches nothing, is refused with exit 2, so repeating a filtered run after it has acted also exits 2. A worktree on `main`, `master`, `release/*` or `integration/*` is always kept (the new `PROTECTED` class). An empty `.env` no longer holds a tree. A run with no chosen base prints a warning.

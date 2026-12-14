@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -12,7 +14,7 @@ from typing import Any
 import pytest
 import yaml
 from tests.unit.cicd.test_workflow_runner_isolation import _context, _events, _expression, _interpolate
-from tests.unit.cicd.workflow_sources import EXECUTABLE_WORKFLOWS
+from tests.unit.cicd.workflow_sources import EXECUTABLE_WORKFLOWS, ROOT
 
 ADVISORY_PRODUCERS = {"codeql.yaml": "analyze", "enforce-allowlist-judge-gates.yaml": "check-override-rate"}
 REQUIRED_PRODUCERS = {
@@ -21,6 +23,7 @@ REQUIRED_PRODUCERS = {
     "Testcontainer (PostgreSQL contention proofs)": "testcontainer",
     "Static analysis": "static-analysis",
     "State-engine catalog and selector validation": "state-engine-validation",
+    "Isolated lean profile install": "lean-install",
 }
 PR_ACTIONS = {"opened", "reopened", "synchronize", "edited", "labeled", "ready_for_review"}
 FORK_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
@@ -31,6 +34,8 @@ PR_REF = "refs/pull/123/merge"
 DEPENDABOT = "dependabot[bot]"
 DEPENDABOT_HEAD = "dependabot/pip/x"
 NO_OP_MESSAGE = f"Release CI not triggered: add the {RELEASE_LABEL} label or mark ready for review."
+LEAN_INSTALLER = ROOT / "scripts/cicd/check_lean_install.sh"
+LEAN_WHEEL = "${wheel[0]}[${install_extras// /,}]"
 
 
 def _workflow(filename: str = "ci.yaml") -> dict[str, Any]:
@@ -75,7 +80,8 @@ def _run(script: str, env: dict[str, str], *, cwd: Path | None = None) -> subpro
 
 def _gate_outputs(job: dict[str, Any], event: dict[str, Any], output: Path) -> dict[str, str]:
     select = _step(job, "Select CI jobs")
-    assert job["outputs"] == {name: f"${{{{ steps.{select['id']}.outputs.{name} }}}}" for name in ("run_full", "integration_skip_allowed")}
+    names = ("run_full", "integration_skip_allowed", "run_lean_install")
+    assert job["outputs"] == {name: f"${{{{ steps.{select['id']}.outputs.{name} }}}}" for name in names}
     env = _evaluate_env(select, event)
     env["GITHUB_OUTPUT"] = str(output)
     result = _run(select["run"], env)
@@ -231,7 +237,7 @@ def test_pr_census_compares_against_merge_base(tmp_path: Path) -> None:
 
 
 def test_head_checkout_jobs_keep_the_fork_guard() -> None:
-    outputs = {"run_full": "true", "integration_skip_allowed": "false"}
+    outputs = {"run_full": "true", "integration_skip_allowed": "false", "run_lean_install": "true"}
     same_repo = _gate_context(_pr("ready_for_review"), **outputs)
     fork = _gate_context(_pr("ready_for_review", fork=True), **outputs)
     for name, job in _checkout_jobs():
@@ -257,44 +263,50 @@ def test_release_workflows_keep_pr_updates_without_filtering_paths_or_running_re
 
 
 @pytest.mark.parametrize(
-    ("event", "run_full", "run_integration"),
+    ("event", "run_full", "run_integration", "run_lean_install"),
     [
-        pytest.param(_pr("opened"), False, False, id="release-opened"),
-        pytest.param(_pr("synchronize"), False, False, id="release-update"),
-        pytest.param(_pr("edited"), False, False, id="release-edited"),
-        pytest.param(_pr("labeled", label="documentation"), False, False, id="other-label"),
-        pytest.param(_pr("labeled", label=RELEASE_LABEL), True, True, id="release-label"),
-        pytest.param(_pr("opened", head="Release/x"), False, False, id="mixed-case-release-head"),
-        pytest.param(_pr("opened", base="MAIN"), False, False, id="mixed-case-main-base"),
-        pytest.param(_pr("labeled", label="CI:Run-Release"), True, True, id="mixed-case-release-label"),
-        pytest.param(_pr("ready_for_review"), True, True, id="release-ready"),
-        pytest.param(_pr("opened", head="feature"), True, True, id="feature-pr"),
-        pytest.param(_pr("edited", head="feature"), True, True, id="feature-edited"),
-        pytest.param(_pr("synchronize", head="dependabot/package", base=RELEASE_REF), True, False, id="release-base-pr"),
-        pytest.param(_pr("opened", base="master"), True, True, id="release-head-other-base"),
-        pytest.param(_pr("edited", base="master"), True, True, id="release-head-edited-other-base"),
-        pytest.param(_pr("ready_for_review", fork=True), False, False, id="fork"),
-        pytest.param(_context("push"), True, True, id="main-push"),
-        pytest.param(_context("push", ref="refs/heads/master"), True, True, id="master-push"),
-        pytest.param(_context("push", ref="refs/heads/RC1"), True, True, id="rc-push"),
+        pytest.param(_pr("opened"), False, False, False, id="release-opened"),
+        pytest.param(_pr("synchronize"), False, False, False, id="release-update"),
+        pytest.param(_pr("edited"), False, False, False, id="release-edited"),
+        pytest.param(_pr("reopened"), False, False, False, id="release-reopened"),
+        pytest.param(_pr("labeled", label="documentation"), False, False, False, id="other-label"),
+        pytest.param(_pr("labeled", label=RELEASE_LABEL), True, True, True, id="release-label"),
+        pytest.param(_pr("opened", head="Release/x"), False, False, False, id="mixed-case-release-head"),
+        pytest.param(_pr("opened", base="MAIN"), False, False, False, id="mixed-case-main-base"),
+        pytest.param(_pr("labeled", label="CI:Run-Release"), True, True, True, id="mixed-case-release-label"),
+        pytest.param(_pr("ready_for_review"), True, True, True, id="release-ready"),
+        pytest.param(_pr("opened", head="feature"), True, True, False, id="feature-pr"),
+        pytest.param(_pr("labeled", head="feature", label=RELEASE_LABEL), True, True, False, id="feature-release-label"),
+        pytest.param(_pr("edited", head="feature"), True, True, False, id="feature-edited"),
+        pytest.param(_pr("synchronize", head="dependabot/package", base=RELEASE_REF), True, False, False, id="release-base-pr"),
+        pytest.param(_pr("opened", base="master"), True, True, False, id="release-head-other-base"),
+        pytest.param(_pr("edited", base="master"), True, True, False, id="release-head-edited-other-base"),
+        pytest.param(_pr("ready_for_review", fork=True), False, False, False, id="fork"),
+        pytest.param(_context("push"), True, True, True, id="main-push"),
+        pytest.param(_context("push", ref="refs/heads/master"), True, True, True, id="master-push"),
+        pytest.param(_context("push", ref="refs/heads/RC1"), True, True, True, id="rc-push"),
     ],
 )
 def test_release_gate_and_producers_follow_event_admission(
-    event: dict[str, Any], run_full: bool, run_integration: bool, tmp_path: Path
+    event: dict[str, Any], run_full: bool, run_integration: bool, run_lean_install: bool, tmp_path: Path
 ) -> None:
     jobs = _workflow()["jobs"]
     gate = jobs["release-gate"]
     assert "if" not in gate and "needs" not in gate
     outputs = _gate_outputs(gate, event, tmp_path / "output")
     assert outputs["run_full"] == str(run_full).lower()
+    assert outputs["run_lean_install"] == str(run_lean_install).lower()
+    expected_jobs = {"integration": run_integration, "lean-install": run_lean_install}
     for name, job in jobs.items():
         if name in {"ci-success", "release-gate"}:
             continue
         assert "release-gate" in job.get("needs", []), f"{name} must declare release-gate in needs"
         assert FORK_GUARD in job["if"], name
-        assert _expression(job["if"], _gate_context(event, **outputs)) is (run_integration if name == "integration" else run_full), name
-        assert not _expression(job["if"], _gate_context(event, run_full="false")), name
-        fork = _gate_context(_pr("ready_for_review", fork=True), run_full="true", integration_skip_allowed="false")
+        assert _expression(job["if"], _gate_context(event, **outputs)) is expected_jobs.get(name, run_full), name
+        assert not _expression(
+            job["if"], _gate_context(event, run_full="false", integration_skip_allowed="false", run_lean_install="true")
+        ), name
+        fork = _gate_context(_pr("ready_for_review", fork=True), run_full="true", integration_skip_allowed="false", run_lean_install="true")
         assert not _expression(job["if"], fork), name
     for filename, name in ADVISORY_PRODUCERS.items():
         assert _expression(_workflow(filename)["jobs"][name]["if"], event) is run_full, name
@@ -310,6 +322,227 @@ def test_release_gate_and_producers_follow_event_admission(
     if event["github"]["event_name"] == "pull_request" and run_full:
         census = _step(jobs["static-analysis"], "Enforce contract alignment")
         assert _evaluate_env(census, event)["CENSUS_BASE"] == "b" * 40
+
+
+def test_lean_install_runs_the_shared_script_without_a_matrix_or_uv_cache() -> None:
+    job = _workflow()["jobs"]["lean-install"]
+    assert "strategy" not in job
+    assert job["timeout-minutes"] > 0
+    setup_uv = _step(job, "Install uv")["with"]
+    assert setup_uv == {"version": "${{ env.UV_VERSION }}", "enable-cache": False}
+    check = _step(job, "Check isolated lean profile install")
+    assert check["run"] == 'bash scripts/cicd/check_lean_install.sh "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH-venv"'
+    assert "if" not in check and "continue-on-error" not in check
+
+
+def _assert_lean_install_cleanup(job: dict[str, Any]) -> None:
+    check = _step(job, "Check isolated lean profile install")
+    venv = shlex.split(check["run"])[-1]
+    cleanup = job["steps"][-1]
+    assert cleanup.get("if") == "always()", cleanup
+    assert cleanup.get("working-directory") == "${{ github.workspace }}", cleanup
+    assert cleanup.get("run") == f'rm -rf -- "{venv}"', cleanup
+
+
+def test_lean_install_always_cleans_up_the_job_venv() -> None:
+    _assert_lean_install_cleanup(_workflow()["jobs"]["lean-install"])
+
+
+def _lean_shell_function_command(script: str, name: str) -> list[str]:
+    commands = re.findall(rf"(?m)^{name}\(\) \{{\n    ([^\n]+)\n\}}$", script.replace("\\\n", " "))
+    assert len(commands) == 1, (name, commands)
+    return shlex.split(commands[0], comments=True)
+
+
+def _assert_lean_interpreter_path_resolves_symlinks(script: str) -> None:
+    resolutions = re.findall(r"(?m)^    python_on_path=\$\(([^\n]+)\)$", script)
+    assert len(resolutions) == 1, resolutions
+    command = shlex.split(resolutions[0], comments=True)
+    assert command == ["realpath", "--", "$python_on_path"], command
+
+
+def test_lean_installer_resolves_interpreter_symlinks_for_uv_path() -> None:
+    _assert_lean_interpreter_path_resolves_symlinks(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_uv_isolated(script: str) -> None:
+    command = _lean_shell_function_command(script, "run_uv")
+    assert command[:2] == ["env", "-i"], command
+    assert command[-2:] == ["$uv_bin", "$@"], command
+    assert "UV_PYTHON_PREFERENCE=only-system" in command[2:-2], command
+
+
+def test_lean_installer_uv_uses_an_explicit_environment() -> None:
+    _assert_lean_uv_isolated(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_uv_calls_use_wrapper(script: str) -> None:
+    calls = re.findall(r'(?m)^[ \t]*(?:build_python=\$\()?((?:run_uv|uv|"\$uv_bin") [^\n]+)', script.replace("\\\n", " "))
+    commands = [shlex.split(call, comments=True) for call in calls]
+    assert all(command[0] == "run_uv" for command in commands), commands
+    operations = [command[1:3] if command[1] in {"python", "pip"} else command[1:2] for command in commands]
+    assert operations == [["python", "find"], ["venv"], ["pip", "install"], ["build"], ["export"], ["pip", "sync"], ["pip", "install"]]
+
+
+def test_lean_installer_routes_every_uv_operation_through_the_wrapper() -> None:
+    _assert_lean_uv_calls_use_wrapper(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_uv_pip_flags(script: str, verb: str, artifact: str, flags: tuple[str, ...]) -> None:
+    commands = []
+    for line in script.replace("\\\n", " ").splitlines():
+        if artifact in line:
+            tokens = shlex.split(line, comments=True)
+            if verb in tokens and artifact in tokens:
+                commands.append(tokens)
+    assert len(commands) == 1, (verb, artifact, commands)
+    (command,) = commands
+    assert command[:3] == ["run_uv", "pip", verb], command
+    assert {"--no-config", *flags} <= set(command), command
+
+
+@pytest.mark.parametrize(
+    ("verb", "artifact", "flags"),
+    [
+        pytest.param("install", "$venv/parser-requirements.txt", ("--require-hashes",), id="parser-bootstrap"),
+        pytest.param("sync", "$venv/requirements.txt", ("--require-hashes",), id="hashed-closure"),
+        pytest.param("install", LEAN_WHEEL, ("--offline", "--no-index"), id="offline-wheel"),
+    ],
+)
+def test_lean_installer_uv_pip_uses_required_flags(verb: str, artifact: str, flags: tuple[str, ...]) -> None:
+    _assert_lean_uv_pip_flags(LEAN_INSTALLER.read_text(encoding="utf-8"), verb, artifact, flags)
+
+
+def _assert_lean_inventory_brackets_wheel_admission(script: str) -> None:
+    commands = []
+    for line in script.replace("\\\n", " ").splitlines():
+        if line.startswith("check_distribution_inventory ") or (line.startswith("run_uv pip install ") and LEAN_WHEEL in line):
+            commands.append(shlex.split(line, comments=True))
+    assert len(commands) == 3, commands
+    record, admit, verify = commands
+    assert record == ["check_distribution_inventory", "record", "$run_dir/distributions.json"], record
+    assert admit[:3] == ["run_uv", "pip", "install"] and LEAN_WHEEL in admit, admit
+    assert verify == ["check_distribution_inventory", "verify", "$run_dir/distributions.json"], verify
+
+
+def test_lean_installer_checks_inventory_before_and_after_wheel_admission() -> None:
+    _assert_lean_inventory_brackets_wheel_admission(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_inventory_uses_clean_environment(script: str) -> None:
+    commands = re.findall(r"(?m)^check_distribution_inventory\(\) \{\n    ([^\n]+)$", script)
+    assert len(commands) == 1, commands
+    command = shlex.split(commands[0], comments=True)
+    assert command[:2] == ["clean", "$python"], command
+
+
+def test_lean_installer_runs_inventory_in_clean_environment() -> None:
+    _assert_lean_inventory_uses_clean_environment(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_claim_has_cleanup_trap(script: str) -> None:
+    trap = script.find("""\ntrap 'if "$owned"; then rm -rf -- "$venv" || exit 1; fi' EXIT\n""")
+    claim = script.find("\n(trap '' HUP INT TERM; exec mkdir -m 700 -- \"$venv\")\n")
+    assert 0 <= trap < claim, "Arm the cleanup trap before claiming the venv path"
+    ownership = script.find("\nowned=true\n")
+    signal_rearm = script.find("\ntrap 'exit 129' HUP\n")
+    assert claim < ownership < signal_rearm, "Record ownership after claiming the venv path and before restoring signal exits"
+
+
+def test_lean_installer_arms_cleanup_before_claiming_the_venv() -> None:
+    _assert_lean_claim_has_cleanup_trap(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_cli_help_disables_dotenv(script: str, label: str, command: tuple[str, ...]) -> None:
+    probes = [shlex.split(line, comments=True) for line in script.splitlines() if line.startswith(f"probe '{label}' ")]
+    assert probes == [["probe", label, "$venv/bin/elspeth", "--no-dotenv", *command, "--help"]], probes
+
+
+@pytest.mark.parametrize(
+    ("label", "command"),
+    [pytest.param("elspeth --help", (), id="root-help"), pytest.param("elspeth web --help", ("web",), id="web-help")],
+)
+def test_lean_installer_cli_help_disables_dotenv(label: str, command: tuple[str, ...]) -> None:
+    _assert_lean_cli_help_disables_dotenv(LEAN_INSTALLER.read_text(encoding="utf-8"), label, command)
+
+
+def _assert_lean_probes_disable_litellm_dotenv(script: str) -> None:
+    command = _lean_shell_function_command(script, "clean")
+    assert command[:2] == ["env", "-i"] and command[-1] == "$@", command
+    assert "LITELLM_MODE=PRODUCTION" in command[2:-1], command
+
+
+def test_lean_installer_probes_disable_litellm_dotenv() -> None:
+    _assert_lean_probes_disable_litellm_dotenv(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_probe_uses_clean_environment(script: str) -> None:
+    bodies = re.findall(r"(?ms)^probe\(\) \{\n(.*?)^\}$", script)
+    assert len(bodies) == 1, bodies
+    commands = re.findall(r"(?m)^    if (.+); then$", bodies[0])
+    assert len(commands) == 1, commands
+    command = shlex.split(commands[0], comments=True)
+    assert command[:2] == ["clean", "$@"], command
+
+
+def test_lean_installer_runs_probes_in_clean_environment() -> None:
+    _assert_lean_probe_uses_clean_environment(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _assert_lean_startup_probe_disables_dotenv(script: str) -> None:
+    probes = re.findall(r"""(?ms)^probe 'web command startup' "\$python" -IB - <<'PY'\n(.*?)^PY$""", script)
+    assert len(probes) == 1, probes
+    assert '    app(["--no-dotenv", "web", "--auth", "local"], standalone_mode=False)' in probes[0].splitlines(), probes[0]
+    assert "serve.assert_called_once()" in probes[0].splitlines(), probes[0]
+
+
+def test_lean_installer_cli_startup_disables_dotenv() -> None:
+    _assert_lean_startup_probe_disables_dotenv(LEAN_INSTALLER.read_text(encoding="utf-8"))
+
+
+def _read_lean_extras(workflow_path: Path) -> subprocess.CompletedProcess[str]:
+    path = f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
+    return subprocess.run(
+        ["bash", "scripts/cicd/check_lean_install.sh", "--read-extras", str(workflow_path)],
+        cwd=ROOT,
+        env={**os.environ, "PATH": path},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_lean_extras_reader_reads_the_image_verification_step() -> None:
+    result = _read_lean_extras(EXECUTABLE_WORKFLOWS / "build-push.yaml")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "webui llm aws postgres"
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        ("remove-assignment", "Expected exactly one INSTALL_EXTRAS= line in step 'Verify lean PostgreSQL image contract', found 0"),
+        ("duplicate-assignment", "Expected exactly one INSTALL_EXTRAS= line in step 'Verify lean PostgreSQL image contract', found 2"),
+        ("rename-step", "Expected exactly one step named 'Verify lean PostgreSQL image contract', found 0"),
+    ],
+)
+def test_lean_extras_reader_fails_closed_on_image_workflow_changes(mutation: str, message: str, tmp_path: Path) -> None:
+    workflow = _workflow("build-push.yaml")
+    step = _step(workflow["jobs"]["build-push"], "Verify lean PostgreSQL image contract")
+    if mutation == "rename-step":
+        step["name"] += " (renamed)"
+    else:
+        (assignment,) = (line for line in step["run"].splitlines(keepends=True) if line.startswith("INSTALL_EXTRAS="))
+        replacement = assignment * 2 if mutation == "duplicate-assignment" else ""
+        step["run"] = step["run"].replace(assignment, replacement, 1)
+    workflow_copy = tmp_path / "build-push.yaml"
+    workflow_copy.write_text(yaml.safe_dump(workflow, sort_keys=False), encoding="utf-8")
+
+    result = _read_lean_extras(workflow_copy)
+
+    assert result.returncode != 0, result.stdout
+    assert result.stderr.strip() == message
+    assert not result.stdout
 
 
 def test_workflow_interpolation_evaluates_multiline_expressions_and_rejects_incomplete_ones() -> None:
@@ -361,6 +594,7 @@ def test_ci_success_reports_a_verdict_on_pr_edits(head: str, producer_result: st
     aggregate = jobs["ci-success"]
     results = dict.fromkeys(aggregate["needs"], producer_result)
     results["release-gate"] = "success"
+    results["lean-install"] = "skipped"
     result = _run_results(aggregate, _gate_context(event, **outputs), results)
     assert result.returncode == expected_status, result.stdout + result.stderr
     if producer_result == "skipped":
@@ -369,7 +603,7 @@ def test_ci_success_reports_a_verdict_on_pr_edits(head: str, producer_result: st
 
 def test_ci_success_requires_full_ci_admission() -> None:
     aggregate = _workflow()["jobs"]["ci-success"]
-    context = _gate_context(_pr("synchronize"), run_full="false", integration_skip_allowed="false")
+    context = _gate_context(_pr("synchronize"), run_full="false", integration_skip_allowed="false", run_lean_install="false")
     for status in ("success", "skipped"):
         results = dict.fromkeys(aggregate["needs"], status)
         results["release-gate"] = "success"
@@ -377,10 +611,30 @@ def test_ci_success_requires_full_ci_admission() -> None:
         assert result.returncode == 1 and NO_OP_MESSAGE in result.stdout, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize(
+    ("run_lean_install", "expected_status"),
+    [
+        pytest.param("false", 0, id="explicit-exclusion"),
+        pytest.param("true", 1, id="admitted"),
+        pytest.param("", 1, id="missing-output"),
+        pytest.param("False", 1, id="malformed-output"),
+    ],
+)
+def test_ci_success_requires_explicit_lean_exclusion_for_a_skip(run_lean_install: str, expected_status: int) -> None:
+    aggregate = _workflow()["jobs"]["ci-success"]
+    event = _pr("opened", head="feature")
+    context = _gate_context(event, run_full="true", integration_skip_allowed="false", run_lean_install=run_lean_install)
+    results = dict.fromkeys(aggregate["needs"], "success")
+    result = _run_results(aggregate, context, {**results, "lean-install": "skipped"})
+    assert result.returncode == expected_status, result.stdout + result.stderr
+    if expected_status == 1:
+        assert "Isolated lean profile install did not pass (result: skipped)" in result.stdout
+
+
 @pytest.mark.parametrize("status", ["failure", "skipped", "cancelled", "timed_out", ""])
 def test_ci_success_refuses_any_other_producer_result(status: str) -> None:
     aggregate = _workflow()["jobs"]["ci-success"]
-    context = _gate_context(_pr("opened", head="feature"), run_full="true", integration_skip_allowed="false")
+    context = _gate_context(_pr("ready_for_review"), run_full="true", integration_skip_allowed="false", run_lean_install="true")
     results = dict.fromkeys(aggregate["needs"], "success")
     assert _run_results(aggregate, context, results).returncode == 0
     for name in results.keys() - {"integration"}:
@@ -427,6 +681,8 @@ def test_integration_selection_and_result_follow_the_event_table(event: dict[str
     assert run_integration is (not skip_allowed), "Integration job admission must match the event policy"
     aggregate = jobs["ci-success"]
     results = dict.fromkeys(aggregate["needs"], "success")
+    if outputs["run_lean_install"] == "false":
+        results["lean-install"] = "skipped"
     for status in ("success", "failure", "skipped", "cancelled", "timed_out", ""):
         result = _run_results(aggregate, context, {**results, "integration": status})
         accepted = status == "success" or (status == "skipped" and skip_allowed)
