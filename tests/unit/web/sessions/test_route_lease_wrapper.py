@@ -254,7 +254,8 @@ async def test_library_publish_keeps_refusal_after_close_loses_lease(operation_s
         acquired.append(context)
         return context
 
-    def expire_after_refusal(**kwargs):
+    def expire_after_refusal(self, **kwargs):
+        assert self is authority
         try:
             return publish(**kwargs)
         except LibraryCompartmentNotConfigured:
@@ -264,13 +265,16 @@ async def test_library_publish_keeps_refusal_after_close_loses_lease(operation_s
 
     with (
         patch.object(repository, "acquire", new=capture_acquire),
-        patch.object(authority, "publish", new=expire_after_refusal),
+        # The authority class uses __slots__, so publish is replaced on the class (autospec passes self and
+        # enforces the signature) and restored when the block exits.
+        patch.object(RepositoryLibraryAuthority, "publish", autospec=True, side_effect=expire_after_refusal) as patched_publish,
     ):
         async with group_http._client(group_route_app) as client:
             response = await client.post(f"/api/sessions/{sid}/library/publish", json={"title": "Public draft"})
 
     assert len(acquired) == 1
     assert expired_releases == acquired
+    assert patched_publish.call_count == 1
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["error_type"] == "compartment_not_configured"
 
