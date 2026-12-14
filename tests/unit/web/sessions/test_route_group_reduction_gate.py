@@ -26,6 +26,7 @@ from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.http_group_reduction import CALL_PLACES, PUBLIC_REFUSALS
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+from tests.helpers.tree_gate import iter_gate_files
 from tests.unit.web.test_app import _settings
 
 if TYPE_CHECKING:
@@ -295,7 +296,7 @@ def _bare_lease_scopes(module: str, tree: ast.Module) -> Iterator[str]:
 
 
 def _tree_sources() -> Iterator[tuple[str, ast.Module]]:
-    for path in sorted((_SRC / "elspeth").rglob("*.py")):
+    for path in iter_gate_files(_SRC / "elspeth"):
         module = ".".join(path.relative_to(_SRC).with_suffix("").parts).removesuffix(".__init__")
         yield module, ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
