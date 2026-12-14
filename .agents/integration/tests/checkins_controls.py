@@ -21,6 +21,7 @@ PAST = "2026-12-01 09:40 AEDT"
 FUTURE = "2026-12-01 10:20 AEDT"
 FIXED_NOW = "2026-12-01T10:00"
 STAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} UTC"
+OFFLINE_REASON = "maintenance (scheduled)"
 
 
 def case(name):
@@ -229,7 +230,10 @@ def _(fx):
 def _(fx):
     fx.write(row("A", PAST), row("B"), row("C", f"STOOD DOWN {PAST} (the lead's word)"))
     result = fx.run("overdue", "--now", FIXED_NOW)
-    expected = [f"OVERDUE A: next check-in by {PAST} (20 min late)", "1 overdue, 0 unreadable, 1 stood down, of 3 rows"]
+    expected = [
+        f"OVERDUE A: next check-in by {PAST} (20 min late)",
+        "1 overdue, 0 unreadable, 1 stood down, 0 offline, of 3 rows",
+    ]
     return result.returncode == 1 and result.stdout.splitlines() == expected, f"exit={result.returncode}, output={result.stdout!r}"
 
 
@@ -237,7 +241,7 @@ def _(fx):
 def _(fx):
     fx.write(row("A"), row("B"))
     result = fx.run("overdue", "--now", FIXED_NOW)
-    ok = result.returncode == 0 and result.stdout.splitlines() == ["0 overdue, 0 unreadable, 0 stood down, of 2 rows"]
+    ok = result.returncode == 0 and result.stdout.splitlines() == ["0 overdue, 0 unreadable, 0 stood down, 0 offline, of 2 rows"]
     return ok, f"exit={result.returncode}, output={result.stdout!r}"
 
 
@@ -245,7 +249,8 @@ def _(fx):
 def _(fx):
     fx.write(row("A", "soon"))
     result = fx.run("overdue", "--now", FIXED_NOW)
-    ok = result.returncode == 3 and result.stdout.splitlines() == ["UNREADABLE A: soon", "0 overdue, 1 unreadable, 0 stood down, of 1 rows"]
+    expected = ["UNREADABLE A: soon", "0 overdue, 1 unreadable, 0 stood down, 0 offline, of 1 rows"]
+    ok = result.returncode == 3 and result.stdout.splitlines() == expected
     return ok, f"exit={result.returncode}, output={result.stdout!r}"
 
 
@@ -256,7 +261,7 @@ def _(fx):
     expected = [
         f"OVERDUE A: next check-in by {PAST} (sweep at 09:30) (20 min late)",
         f"UNREADABLE C: about {PAST}",
-        "1 overdue, 1 unreadable, 0 stood down, of 3 rows",
+        "1 overdue, 1 unreadable, 0 stood down, 0 offline, of 3 rows",
     ]
     ok = result.returncode == 3 and result.stdout.splitlines() == expected
     return ok, f"exit={result.returncode}, output={result.stdout!r}"
@@ -270,6 +275,151 @@ def _(fx):
     unchanged = fx.file.read_bytes() == before and fx.file.stat().st_mtime_ns == mtime
     locked = fx.lock.exists()
     return result.returncode == 1 and unchanged and not locked, f"exit={result.returncode}, unchanged={unchanged}, lock exists={locked}"
+
+
+def set_offline(fx, until="2h"):
+    return fx.run("set", "--agent", "A", "--offline", until, "--reason", OFFLINE_REASON)
+
+
+def offline_stamp(value):
+    prefix, suffix = "OFFLINE until ", f" ({OFFLINE_REASON})"
+    if value.startswith(prefix) and value.endswith(suffix):
+        return parse_stamp(value[len(prefix) : -len(suffix)])
+    return None
+
+
+@case("C16-offline-before-until")
+def _(fx):
+    original = row("A")
+    fx.write(original)
+    setting = set_offline(fx)
+    updated = fx.file.read_text(encoding="utf-8").splitlines()[4]
+    _, _, _, deadline, last = cells(updated)
+    stamp = parse_stamp(last)
+    if setting.returncode != 0 or stamp is None or abs(datetime.now(UTC) - stamp) > timedelta(minutes=2):
+        return False, f"set exit={setting.returncode}, last={last!r}"
+    until = offline_stamp(deadline)
+    # Validation and the locked write can land on opposite sides of a minute boundary.
+    if until is None or not timedelta(minutes=119) <= until - stamp <= timedelta(hours=2):
+        return False, f"expected a two-hour declaration, last={last!r}, deadline={deadline!r}"
+    expected = f"| A | current work | 2026-12-01 09:00 AEDT | {deadline} | {last} |"
+    if updated != expected or setting.stdout.splitlines() != [original, expected]:
+        return False, f"expected matching old and new rows, row={updated!r}"
+
+    result = fx.run("overdue", "--now", (until - timedelta(hours=1)).isoformat())
+    ok = result.returncode == 0 and result.stdout.splitlines() == ["0 overdue, 0 unreadable, 0 stood down, 1 offline, of 1 rows"]
+    return ok, f"exit={result.returncode}, output={result.stdout!r}"
+
+
+@case("C17-offline-at-and-after-until")
+def _(fx):
+    fx.write(row("A"))
+    setting = set_offline(fx)
+    deadline = cells(fx.file.read_text(encoding="utf-8").splitlines()[4])[3]
+    until = offline_stamp(deadline)
+    if setting.returncode != 0 or until is None:
+        return False, f"set exit={setting.returncode}, deadline={deadline!r}"
+    for minutes_late in (60, 0):
+        result = fx.run("overdue", "--now", (until + timedelta(minutes=minutes_late)).isoformat())
+        expected = [
+            f"OVERDUE A: next check-in by {deadline} ({minutes_late} min late)",
+            "1 overdue, 0 unreadable, 0 stood down, 0 offline, of 1 rows",
+        ]
+        if result.returncode != 1 or result.stdout.splitlines() != expected:
+            return False, f"{minutes_late} min after expiry: exit={result.returncode}, output={result.stdout!r}"
+    return True, "the offline row is overdue both at and after expiry"
+
+
+@case("C18-invalid-offline-until-refused")
+def _(fx):
+    before = fx.write(row("A"))
+    past = (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M")
+    for until in ("abc", "0m", "25h", past):
+        ok, why = rejected_set(fx, before, 2, "--offline UNTIL", flags=("--offline", until, "--reason", OFFLINE_REASON))
+        if not ok or fx.lock.exists():
+            return False, f"{until!r}: {why}, lock exists={fx.lock.exists()}"
+    return True, "each invalid time was refused before locking and left the table byte-identical"
+
+
+@case("C19-offline-reason-pairing")
+def _(fx):
+    before = fx.write(row("A"))
+    cases = (
+        (("--offline", "2h"), "--offline requires --reason"),
+        (("--reason", OFFLINE_REASON), "--reason is only allowed with --offline"),
+        (("--doing", "new work", "--reason", OFFLINE_REASON), "--reason is only allowed with --offline"),
+        (("--stood-down", "paused", "--reason", OFFLINE_REASON), "--reason is only allowed with --offline"),
+    )
+    for flags, diagnostic in cases:
+        ok, why = rejected_set(fx, before, 2, diagnostic, flags=flags)
+        if not ok:
+            return False, f"{flags!r}: {why}"
+    return True, "--offline and --reason must be provided together"
+
+
+@case("C20-delimiters-in-offline-reason-refused")
+def _(fx):
+    before = fx.write(row("A"))
+    for reason in ("one | two", "one\ntwo", "one\rtwo"):
+        ok, why = rejected_set(fx, before, 2, "--reason must", flags=("--offline", "2h", "--reason", reason))
+        if not ok:
+            return False, f"{reason!r}: {why}"
+    return True, "pipe, newline and carriage return in --reason were refused and left the table byte-identical"
+
+
+@case("C21-later-sets-clear-offline")
+def _(fx):
+    fx.write(row("A"))
+    offline_set = set_offline(fx)
+    doing_set = fx.run("set", "--agent", "A", "--doing", "X")
+    _, work, _, deadline, last = cells(fx.file.read_text(encoding="utf-8").splitlines()[4])
+    stamp, due = parse_stamp(last), parse_stamp(deadline)
+    if offline_set.returncode != 0 or doing_set.returncode != 0 or work != "X" or stamp is None or due is None:
+        return False, f"set exits={offline_set.returncode}/{doing_set.returncode}, work={work!r}, deadline={deadline!r}"
+    if due - stamp != timedelta(minutes=30):
+        return False, f"expected a normal 30-minute deadline, last={last!r}, deadline={deadline!r}"
+    result = fx.run("overdue", "--now", (due + timedelta(minutes=1)).isoformat())
+    expected = [
+        f"OVERDUE A: next check-in by {deadline} (1 min late)",
+        "1 overdue, 0 unreadable, 0 stood down, 0 offline, of 1 rows",
+    ]
+    if result.returncode != 1 or result.stdout.splitlines() != expected:
+        return False, f"after --doing: exit={result.returncode}, output={result.stdout!r}"
+
+    offline_set = set_offline(fx)
+    stood_down_set = fx.run("set", "--agent", "A", "--stood-down", "paused")
+    _, work, _, deadline, last = cells(fx.file.read_text(encoding="utf-8").splitlines()[4])
+    result = fx.run("overdue", "--now", (due + timedelta(hours=3)).isoformat())
+    ok = offline_set.returncode == stood_down_set.returncode == result.returncode == 0
+    ok = ok and work == "X" and deadline == f"STOOD DOWN {last} (paused)"
+    ok = ok and result.stdout.splitlines() == ["0 overdue, 0 unreadable, 1 stood down, 0 offline, of 1 rows"]
+    return ok, f"after --stood-down: deadline={deadline!r}, exit={result.returncode}, output={result.stdout!r}"
+
+
+@case("C22-unreadable-offline-until")
+def _(fx):
+    fx.write(row("A", "OFFLINE until garbage"))
+    result = fx.run("overdue", "--now", FIXED_NOW)
+    expected = ["UNREADABLE A: OFFLINE until garbage", "0 overdue, 1 unreadable, 0 stood down, 0 offline, of 1 rows"]
+    return result.returncode == 3 and result.stdout.splitlines() == expected, f"exit={result.returncode}, output={result.stdout!r}"
+
+
+@case("C23-local-offline-until-and-24-hour-cap")
+def _(fx):
+    fx.write(row("A"))
+    until = (datetime.now(UTC) + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
+    result = set_offline(fx, until)
+    deadline = cells(fx.file.read_text(encoding="utf-8").splitlines()[4])[3]
+    if result.returncode != 0 or deadline != f"OFFLINE until {until} UTC ({OFFLINE_REASON})":
+        return False, f"local time: exit={result.returncode}, deadline={deadline!r}"
+
+    result = set_offline(fx, "1440m")
+    _, _, _, deadline, last = cells(fx.file.read_text(encoding="utf-8").splitlines()[4])
+    stamp, due = parse_stamp(last), offline_stamp(deadline)
+    if result.returncode != 0 or stamp is None or due is None:
+        return False, f"24-hour duration: exit={result.returncode}, last={last!r}"
+    ok = timedelta(minutes=1439) <= due - stamp <= timedelta(hours=24)
+    return ok, f"24-hour duration: last={last!r}, deadline={deadline!r}"
 
 
 def main():
