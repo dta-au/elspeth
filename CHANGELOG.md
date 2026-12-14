@@ -39,6 +39,27 @@ The full history is in the repository's releases and commit history.
 - A sink that declares `FreshMemberReconcileCapability` must implement `reconcile_fresh_member_effect`. Preflight refuses a sink that does not, before the run starts.
 - CI no longer runs on pushes to `release/**`. A release pull request into main runs CI when it is marked ready for review or labelled `ci:run-release`. The required `CI Success` check fails unless every gating job succeeded, and required checks test the exact head commit they report on. Runtime behaviour does not change.
 - `scripts/check_contracts.py` (and the `check-contracts` console script) exits 2 unless given a census base (`--census-base REF`, for example `"$(git merge-base HEAD refs/remotes/origin/main)"` as CI and the full-suite gate use) or `--no-census-base` to skip the increase-reason ratchet. The full-suite gate's contracts stage fails when `refs/remotes/origin/main` cannot be resolved.
+- Landscape stores created before 0.8.21 are refused on open until up to three indexes exist. The schema epoch does not
+  change. The refusal names each missing index and prints its statement. Run them before starting
+  0.8.21 against an existing store; the statements are the same on SQLite and PostgreSQL:
+
+  ```sql
+  CREATE INDEX ix_tokens_run_id ON tokens (run_id);
+  CREATE INDEX ix_token_lineage_frames_group_member_token ON token_lineage_frames (run_id, group_id, member_key, token_id);
+  CREATE INDEX ix_token_lineage_frames_group_kind ON token_lineage_frames (run_id, group_id, kind);
+  ```
+
+  Then drop the index this release no longer uses: `DROP INDEX ix_token_lineage_frames_group;`. A store that keeps it
+  still opens. Building the indexes reads the whole `tokens` and `token_lineage_frames` tables. Create only the indexes
+  the refusal names. A store created or upgraded by 0.8.21 is refused by earlier releases.
+- If an index with one of these names already exists on SQLite under a different letter case, the store is refused
+  without the statements. Inspect it before upgrading.
+- Resume, export, run diagnostics and the lineage analyzer refuse stored lineage that this release would not write,
+  with an audit integrity error that names the run and token. Run diagnostics for a run with one such frame now fail
+  as a whole instead of showing the frame as stored. `can_resume` raises that error instead of returning a result.
+  Minting a token from a parent whose stored lineage has a gap stops with the same error.
+- A run interrupted after a nested group failed, which earlier releases refused to resume, now resumes and settles the
+  enclosing member.
 
 ### Changed
 
@@ -60,6 +81,8 @@ The full history is in the repository's releases and commit history.
 - Knob schemas report defaults in their field's type (a float default authored as `90` is reported as `90.0`).
 - JSON-mode CLI output keeps stdout to JSON; `.env` warnings are written to stderr.
 - The Composer advisor's hint and checkpoint requests are built as one typed, immutable record with a fixed set of triggers, in place of an untyped argument mapping; ownership of transcripts, reviews and summary parts is checked when the record is built. The provider request is unchanged.
+- Two indexes on lineage frames replace one. Existing stores need the upgrade step in the upgrade notes; a store missing
+  only registered indexes is refused with the statements to create them.
 
 ### Fixed
 
@@ -88,6 +111,12 @@ The full history is in the repository's releases and commit history.
 - Accepting a proposal reports a broken internal invariant or unreadable stored data as a server error instead of a conflict. A proposal refused because the session moved on, because a review card or its prompt file no longer matches, or because the session was recorded by an earlier release, still returns HTTP 409.
 - A session's run list no longer fails when one of its saved pipeline versions can no longer be opened; the list reads only each run's version number.
 - Forking from, reverting to or attesting a saved pipeline version that cannot be read is refused as an integrity error before anything is recorded, and a repeat of the same request gets the same answer, instead of recording a failed operation.
+- A run stopped or interrupted after a nested group failed, before the enclosing member's loss was recorded, can now be
+  resumed. Resume rebuilds the failed group from its recorded losses and settles the enclosing member as an
+  uninterrupted run would. Collector verdicts are checked against the declared roster on resume.
+- Resume and group settlement accept a recorded group loss only when the member's stored lineage matches it, and check
+  every member's lineage against the group opener's recorded path. Stored lineage frames are read through one strict
+  loader, and the query that skips already-delivered group failures applies the same checks.
 
 ### Dependencies
 

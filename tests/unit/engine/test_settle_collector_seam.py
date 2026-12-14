@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -26,8 +26,9 @@ from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.types import CoalesceName, CollectorName, NodeID
-from elspeth.core.dag.group_bindings import GroupBinding
+from elspeth.core.dag.group_bindings import GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.barrier_coordination import BarrierIntakeCoordinator, BarrierIntakeDispositionKind
@@ -36,6 +37,7 @@ from elspeth.engine.executors.collector import CollectorOutcome
 from elspeth.engine.processor import CollectorRelease
 from elspeth.engine.work_items import WorkItem, WorkItemFactory
 from elspeth.testing import make_contract, make_token_info
+from tests.fixtures.group_bindings import collector_binding
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run
 from tests.unit.engine.test_barrier_coordination import (
     FakeNav,
@@ -282,15 +284,24 @@ def _coordinator(
 ) -> BarrierIntakeCoordinator:
     nav = FakeNav(transform=_batch_aware_transform())
     setup = make_recorder_with_run(run_id="run-1", leader_worker_id="leader-1")
+    restore_reads = Mock(spec=BarrierRestoreReadModel)
+    restore_reads.get_max_node_state_attempts.return_value = {}
+    restore_reads.row_id_for_token.return_value = "row-1"
+    restore_reads.pending_empty_expansion_groups.return_value = ()
+    member_tokens = {"eg-1": {"m": "tok-a"}, "eg-2": {"m": "tok-b"}, "eg-3": {"m": "tok-c"}}
+    for loss in scheduler.losses:
+        member_tokens[loss.group_id][loss.member_key] = loss.token_id
+
     return BarrierIntakeCoordinator(
         run_id="run-1",
         scheduler=scheduler,
         data_flow=data_flow,  # type: ignore[arg-type]
-        execution=SimpleNamespace(),
-        barrier_restore_reads=SimpleNamespace(
-            get_max_node_state_attempts=lambda run_id, token_ids: {},
-            row_id_for_token=lambda run_id, token_id: "row-1",
+        execution=SimpleNamespace(
+            member_keys_for_group=lambda *, run_id, group_id: tuple(member_tokens[group_id]),
+            get_group_record=lambda *, run_id, group_id: SimpleNamespace(member_count=len(member_tokens[group_id])),
+            resolve_group_member_token=lambda *, run_id, kind, group_id, member_key: member_tokens[group_id][member_key],
         ),
+        barrier_restore_reads=restore_reads,
         aggregation_executor=RecordingAggregationExecutor(),
         coalesce_executor=None,
         nav=nav,
@@ -310,6 +321,13 @@ def _coordinator(
         settle_failed_coalesce_group=lambda consumed_tokens, **kwargs: [],
         record_group_member_terminals=recorder.record_group_member_terminals,
         take_pending_group_losses=recorder.take_pending_group_losses,
+        group_bindings=GroupBindingRegistry(
+            bindings=(
+                collector_binding(
+                    opener_node_id=NodeID("explode"), closer_node_id=NodeID("collector-node"), closer_name="stitch", policy="require_all"
+                ),
+            )
+        ),
         collector_executor=executor,  # type: ignore[arg-type]
         collector_node_ids={CollectorName("stitch"): NodeID("collector-node")},
         complete_collector_fire=recorder.complete_collector_fire,

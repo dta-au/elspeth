@@ -38,7 +38,7 @@ from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath, Tr
 from elspeth.contracts.errors import OrchestrationInvariantError, RunLeadershipLostError, RunMembershipLostError
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import TokenWorkStatus
-from elspeth.contracts.types import CoalesceName, NodeID
+from elspeth.contracts.types import BranchName, CoalesceName, NodeID
 from elspeth.core.config import AggregationSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
@@ -55,6 +55,7 @@ from elspeth.engine.orchestrator.types import ExecutionCounters, PipelineConfig
 from elspeth.engine.processor import _LiveBarrierHold
 from elspeth.testing import make_row, make_token_info
 from tests.fixtures.factories import make_context
+from tests.fixtures.group_lineage import ensure_fork_group_record
 from tests.fixtures.landscape import age_barrier_hold
 from tests.unit.engine.test_processor import (
     BarrierJournalRestoreContext,
@@ -233,6 +234,7 @@ class TestLateArrivalRelease:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("coalesce::merge"): 2},
         )
         ctx = make_context(
@@ -401,6 +403,8 @@ class TestGroupLossHandOff:
         _persist_blocked_scheduler_work(
             factory, processor, held_token, node_id=NodeID("coalesce::merge"), barrier_key="merge", adopted=True
         )
+        opener = factory.data_flow.create_token(held_token.row_id, coordination_token=processor._require_coordination_token())
+        ensure_fork_group_record(factory, run_id="test-run", group_id="fg-adr030-test", opener_token_id=opener.token_id)
 
         # Branch B's claim ends in a lossy FAILURE disposition.
         losing_token = TokenInfo(

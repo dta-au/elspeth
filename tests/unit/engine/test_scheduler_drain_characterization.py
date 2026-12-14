@@ -68,6 +68,7 @@ from elspeth.contracts.results import FailureInfo
 from elspeth.contracts.scheduler import GroupLossSpec, SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import CollectorName, NodeID, RowUnionName
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
@@ -278,6 +279,7 @@ def _build(
         run_id=setup.run_id,
         source_node_id=NodeID(setup.source_node_id),
         source_on_success="default",
+        group_bindings=GroupBindingRegistry(bindings=()),
         traversal=DAGTraversalContext(
             # A real step for NODE_ID so resolve_sink_step() (used by the
             # pending-sink reconstruction) resolves to max(steps) + 1.
@@ -400,7 +402,8 @@ def _unscheduled_work_item(setup: RecorderSetup, *, sequence: int, collector_nam
     if collector_name is not None:
         # A real expansion mints its group record with its frames; the
         # barrier key reads that record for the member's frame.
-        ensure_expand_group_record(setup.factory, run_id=setup.run_id, group_id=f"eg-{sequence}", opener_token_id=token.token_id)
+        opener = setup.data_flow.create_token(row.row_id, coordination_token=leader_coordination_token(setup.factory, setup.run_id))
+        ensure_expand_group_record(setup.factory, run_id=setup.run_id, group_id=f"eg-{sequence}", opener_token_id=opener.token_id)
     return WorkItem(
         token=TokenInfo(
             row_id=row.row_id, token_id=token.token_id, row_data=PipelineRow({"id": sequence}, _CONTRACT), lineage_path=lineage_path

@@ -62,6 +62,7 @@ from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, FollowerSeatDeadError, RunMembershipLostError, RunWorkerEvictedError
 from elspeth.contracts.plugin_capabilities import WebConfigAuthority
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.engine.orchestrator.follower import FollowerProcessor, _SeatDeadError
 
 # ---------------------------------------------------------------------------
@@ -1934,6 +1935,7 @@ class TestFollowerBarrierNodeIds:
             run_id=run_id,
             source_node_id=source_node_id,
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=traversal,
             aggregation_settings={},  # follower: empty — no trigger evaluation
             follower_barrier_node_ids=frozenset({agg_node_id}),  # the fix
@@ -2003,6 +2005,7 @@ class TestFollowerBarrierNodeIds:
         # the follower_barrier_node_ids frozenset is stored correctly and that
         # a node NOT in the set returns None from _barrier_key_for_blocked_item.
         processor = object.__new__(RowProcessor)
+        processor._group_bindings = GroupBindingRegistry(bindings=())
         processor._aggregation_settings = {}
         processor._follower_barrier_node_ids = frozenset({agg_node})
 
@@ -2058,6 +2061,7 @@ class TestFollowerBarrierNodeIds:
             run_id=run_id,
             source_node_id=source_node_id,
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=traversal,
             aggregation_settings={},  # follower: empty
             follower_barrier_node_ids=frozenset({agg_node_id}),

@@ -13,6 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from tests.helpers.group_loss_facts import group_loss_facts
 from tests.helpers.postgres_target import postgres_test_target
 from tests.integration.pipeline.test_aggregation_release_continuations import (
     _DOCUMENTS,
@@ -60,6 +61,10 @@ def test_a_release_into_a_scope_opener_completes_on_postgres(tmp_path: Path, mon
             assert len(flushes) == 2
             assert _output_rows(env) == _output_rows(control_env)
             assert terminal_counts(db) == terminal_counts(control_db)
+            with db.connection() as resumed_conn, control_db.connection() as control_conn:
+                resumed_losses = group_loss_facts(resumed_conn)
+                control_losses = group_loss_facts(control_conn)
+            assert resumed_losses == control_losses
             assert _tokens_without_a_terminal_outcome(db) == 0
             assert set(_journal_statuses(db)) == {TokenWorkStatus.TERMINAL.value}
         finally:

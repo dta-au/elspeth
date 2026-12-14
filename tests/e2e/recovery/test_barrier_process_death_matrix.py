@@ -36,13 +36,18 @@ from sqlalchemy import insert, select
 from elspeth.contracts import Determinism, NodeType, RunStatus, TokenInfo
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.contracts.types import BranchName, CoalesceName, CollectorName, NodeID, RowUnionName
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
-from elspeth.core.checkpoint.recovery import GroupBindingView, check_group_satisfiability_resumable
+from elspeth.core.checkpoint.recovery import (
+    GroupSatisfiabilityMode,
+    check_group_satisfiability_resumable,
+    group_binding_view_from_bindings,
+)
 from elspeth.core.config import CheckpointSettings, CoalesceSettings, CollectorSettings, RowUnionSettings, ScopeSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape import LandscapeDB
@@ -613,23 +618,15 @@ def _collector_registry(*, nested: bool = False, policy: Literal["require_all", 
 
 def _binding_view(registry: GroupBindingRegistry) -> GroupBindingView:
     """``group_binding_view_from_graph``'s projection over a bare registry (no graph here)."""
-    fork_closers: dict[str, str] = {}
-    fork_rosters: dict[str, tuple[str, ...]] = {}
-    scope_closers: dict[str, str] = {}
-    for binding in registry.bindings:
-        if binding.kind is FrameKind.FORK:
-            for branch in binding.member_roster:
-                fork_closers[branch] = binding.closer_name
-                fork_rosters[branch] = tuple(binding.member_roster)
-        else:
-            scope_closers[str(binding.opener_node_id)] = binding.closer_name
-    return GroupBindingView(fork_branch_closers=fork_closers, fork_branch_rosters=fork_rosters, scope_opener_closers=scope_closers)
+    return group_binding_view_from_bindings(registry.bindings)
 
 
 def _assert_satisfiable(db: LandscapeDB, *, nested: bool) -> None:
     """Spec §8: the shared gate must not refuse this image (both resume
-    surfaces call exactly this function)."""
-    gate = check_group_satisfiability_resumable(db, RUN_ID, _binding_view(_collector_registry(nested=nested)))
+    surfaces call exactly this function, in entry mode)."""
+    gate = check_group_satisfiability_resumable(
+        db, RUN_ID, _binding_view(_collector_registry(nested=nested)), mode=GroupSatisfiabilityMode.ENTRY
+    )
     assert gate.check.can_resume, gate.check.reason
     assert gate.unsatisfiable_members == ()
 

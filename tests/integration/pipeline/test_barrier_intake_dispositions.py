@@ -33,6 +33,7 @@ adopted by epoch E, then released as late.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 from unittest.mock import MagicMock
@@ -47,9 +48,11 @@ from elspeth.contracts.scheduler import GroupLossSpec, SchedulerEventType, Token
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.types import BranchName, CoalesceName, NodeID
 from elspeth.core.config import CoalesceSettings
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.database import begin_write
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
+from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler_repository import record_group_loss
 from elspeth.core.landscape.schema import (
@@ -70,6 +73,7 @@ from elspeth.engine.spans import SpanFactory
 from elspeth.engine.tokens import TokenManager
 from elspeth.testing import make_row
 from tests.fixtures.factories import make_context
+from tests.fixtures.group_bindings import registered_coalesce_binding
 from tests.fixtures.group_lineage import ensure_fork_group_record
 from tests.integration.pipeline.test_coalesce_sweep_escalation_durability import _mint_group_member_token
 from tests.unit.engine.test_processor import (
@@ -139,10 +143,13 @@ def _coalesce_processor(
     barrier_restore: Any = None,
     stamp_blocked_rows_adopted: bool = True,
 ) -> Any:
+    bindings = GroupBindingRegistry(bindings=(registered_coalesce_binding(executor, MERGE, fork_gate="branch_fork"),))
     return _make_processor(
         factory,
         coalesce_executor=executor,
         coalesce_node_ids={MERGE: COALESCE_NODE},
+        group_bindings=bindings,
+        branch_to_coalesce=bindings.branch_to_coalesce(),
         node_step_map={COALESCE_NODE: 2},
         coalesce_on_success_map={MERGE: "out"},
         sink_names=frozenset({"out"}),
@@ -168,6 +175,14 @@ def _branch_token(branch: str, *, token_id: str | None = None, row_id: str = "ro
     )
 
 
+def _seed_intake_fork_group(factory: RecorderFactory, member: TokenInfo, *, member_count: int = 2) -> None:
+    """Persist one opener shared by the crafted arrivals and losses."""
+    frame = member.lineage_path[-1]
+    opener = replace(member, token_id=f"opener-{frame.group_id}", lineage_path=member.lineage_path[:-1])
+    _persist_token_for_scheduler(factory, opener)
+    ensure_fork_group_record(factory, run_id=RUN_ID, group_id=frame.group_id, opener_token_id=opener.token_id, member_count=member_count)
+
+
 def _arrive_via_intake(factory: Any, processor: Any, token: TokenInfo, *, ingest_sequence: int = 0) -> list[Any]:
     """One branch arrival on the live path: BLOCKED deposit + stash + intake."""
     ctx = make_context(
@@ -187,7 +202,10 @@ def _arrive_via_intake(factory: Any, processor: Any, token: TokenInfo, *, ingest
     )
     # META-38: the crafted FORK frame's group gets the group_records row a real
     # fork mints (the merge reads the written release fact for it).
-    ensure_fork_group_record(factory, run_id=RUN_ID, group_id=token.lineage_path[-1].group_id, opener_token_id=token.token_id)
+    frame = token.lineage_path[-1]
+    binding = processor._group_bindings.binding_for(frame)
+    assert binding is not None and binding.closer_name == MERGE
+    _seed_intake_fork_group(factory, token, member_count=len(binding.member_roster))
     processor._live_barrier_holds[token.token_id] = _LiveBarrierHold(
         token=token, barrier_key="merge", arrived_monotonic=processor._clock.monotonic()
     )
@@ -220,8 +238,9 @@ def _record_foreign_loss(db: LandscapeDB, clock: MockClock, factory: Any, *, bra
     at the closer — ``group_losses.token_id`` carries an FK to ``tokens``,
     so the loss row needs a real token to reference.
     """
-    _persist_token_for_scheduler(factory, _branch_token(branch, token_id=token_id))
-    ensure_fork_group_record(factory, run_id=RUN_ID, group_id="fg-row-1", opener_token_id=token_id)
+    token = _branch_token(branch, token_id=token_id)
+    _persist_token_for_scheduler(factory, token)
+    _seed_intake_fork_group(factory, token)
     with begin_write(db.engine) as conn:
         assert record_group_loss(
             conn,
@@ -866,6 +885,8 @@ class TestBranchLossReplay:
         # resolve_group_member_token targets), then the held inner_a1 sibling.
         _mint_group_member_token(factory, row_id="row-1", token_id="tok-outer-a", group_id="fg-outer-row1", member_key="outer_a")
         _mint_group_member_token(factory, row_id="row-1", token_id="tok-outer-b", group_id="fg-outer-row1", member_key="outer_b")
+        outer_opener = factory.data_flow.create_token("row-1", coordination_token=processor._require_coordination_token())
+        ensure_fork_group_record(factory, run_id=RUN_ID, group_id=outer_frame.group_id, opener_token_id=outer_opener.token_id)
         # The inner fork was opened FROM the outer_a member (the escalation
         # cross-checks group_records.opener_token_id against it).
         ensure_fork_group_record(factory, run_id=RUN_ID, group_id="fg-inner-row1", opener_token_id="tok-outer-a")

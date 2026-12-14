@@ -21,6 +21,7 @@ import pytest
 
 import elspeth.engine.orchestrator.resume as resume_module
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.engine.barrier_coordination import BarrierIntakeCoordinator, BarrierIntakePassOutcome
 from elspeth.engine.orchestrator.resume import ResumeCoordinator
 from elspeth.engine.processor import RowProcessor
@@ -74,6 +75,7 @@ class _FixedClock:
 
 def _processor(spy: _ProcessorSchedulerSpy) -> RowProcessor:
     processor: Any = object.__new__(RowProcessor)
+    processor._group_bindings = GroupBindingRegistry(bindings=())
     processor._scheduler = spy
     processor._run_id = RUN_ID
     processor._scheduler_lease_owner = "leader-owner"
@@ -246,6 +248,8 @@ def test_rm13_barrier_intake_adopts_the_exact_pending_listing_in_order() -> None
     scheduler = _PendingBarrierScheduler(rows)
     adopted: list[object] = []
     coordinator: Any = object.__new__(BarrierIntakeCoordinator)
+    coordinator._group_bindings = GroupBindingRegistry(bindings=())
+    coordinator._settlement_bindings = None
     coordinator._scheduler = scheduler
     coordinator._run_id = RUN_ID
     coordinator._aggregation_settings = {"agg": object()}
@@ -257,6 +261,7 @@ def test_rm13_barrier_intake_adopts_the_exact_pending_listing_in_order() -> None
     coordinator._collector_node_ids = {}
     coordinator._collector_restore_sweep_owed = False
     coordinator._coalesce_restore_sweep_owed = False
+    coordinator._group_failure_repark_owed = False
     coordinator._aggregation_fire_owed = set()
     coordinator._failed_group_notes = {}
     context = SimpleNamespace(shutdown_event=None)

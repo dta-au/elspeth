@@ -467,8 +467,9 @@ def _record_cut_end_of_input_pass(processor: EndOfInputBarrierProcessorPort) -> 
     """Record that a stop cut the end-of-input pass while the run still owed work.
 
     The run's own durable state decides: waiting rows, barrier holds,
-    aggregation buffers, group losses no closer has answered, and groups with
-    no members awaiting a verdict. A pipeline that merely has a collector owes
+    aggregation buffers, group losses no closer has answered, groups with no
+    members awaiting a verdict, and parked group failures whose enclosing
+    member has no loss yet. A pipeline that merely has a collector owes
     nothing by that fact alone.
     """
     if processor.owed_barrier_work().any:

@@ -44,6 +44,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.sources.json_source import JSONSource
 from elspeth.plugins.transforms.batch_stats import BatchStats
 from tests.fixtures.passthrough_batch_plugins import PassthroughIdentityBatch
+from tests.helpers.group_loss_facts import group_loss_facts
 from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, resume_pipeline, run_pipeline, terminal_counts
 
 _RELEASE_INTO_SCOPE = """
@@ -305,5 +306,9 @@ def test_a_resumed_flush_makes_the_release_to_the_uncrashed_outcome(
     assert len(flushes) == 2, "each group is flushed exactly once"
     assert _output_rows(env) == _output_rows(control_env)
     assert terminal_counts(env["db"]) == terminal_counts(control_env["db"])
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
     assert _tokens_without_a_terminal_outcome(env["db"]) == 0
     assert set(_journal_statuses(env["db"])) == {TokenWorkStatus.TERMINAL.value}

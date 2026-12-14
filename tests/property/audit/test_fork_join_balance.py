@@ -824,7 +824,7 @@ class TestForkRecoveryInvariant:
             config={},
             schema_config=_OBSERVED_SCHEMA,
         )
-        row, _ = factory.data_flow.create_row_with_token(
+        row, opener = factory.data_flow.create_row_with_token(
             coordination_token=coordination_token,
             source_node_id=source.node_id,
             row_index=0,
@@ -866,7 +866,7 @@ class TestForkRecoveryInvariant:
         )
         # META-38: the crafted fork group needs the group_records row a real
         # fork mints — coalesce_tokens reads the written release fact for it.
-        ensure_fork_group_record(factory, run_id=run.run_id, group_id="fork-join-balance-grp", opener_token_id=token_a.token_id)
+        ensure_fork_group_record(factory, run_id=run.run_id, group_id="fork-join-balance-grp", opener_token_id=opener.token_id)
 
         # Merged payload includes a datetime to verify type fidelity.
         # canonical_json would stringify datetime; checkpoint_dumps preserves it.
@@ -1677,7 +1677,8 @@ class TestForkRecoveryInvariant:
             row_id=row.row_id,
             lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fork-join-balance-domain-grp", member_key="y"),),
         )
-        ensure_fork_group_record(factory, run_id=run.run_id, group_id="fork-join-balance-domain-grp", opener_token_id=token_x.token_id)
+        fork_opener = factory.data_flow.create_token(row.row_id, coordination_token=coordination_token)
+        ensure_fork_group_record(factory, run_id=run.run_id, group_id="fork-join-balance-domain-grp", opener_token_id=fork_opener.token_id)
         merged = factory.data_flow.coalesce_tokens(
             coordination_token=coordination_token,
             parent_refs=[

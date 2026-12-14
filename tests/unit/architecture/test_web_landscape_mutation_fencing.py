@@ -10020,11 +10020,11 @@ def _reserve_sink_effect_disjoint_receipts(units):
     this receipt can establish disjointness from Web required work.
     """
     classes = (
-        ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "a3425f28f0225c1c17f833058136ae48a3f4cf12f78ac635c81774393afbf26e"),
+        ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "883ec1082207dc8a433355633053f294ea8882ffb5342f871e16279612359c4e"),
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "f7a7e8cd26384d9adefd64f228a73e14bc8bba5ad6849e9fa5f7669355759384",
+            "5cb6827ae56b4eca16c68889a5cd10aa6e68972852072d8fd90566c0d49ada76",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",
@@ -14565,9 +14565,11 @@ def _raw_attribute_collector(unit: SourceUnit, units: tuple[SourceUnit, ...]) ->
 # Landscape creation now serializes and restores SQLAlchemy's transient DDL
 # rules and creates append-only run_prompt_inputs with run-owned evidence.
 # The EMPTY-only admission, locked callback and stamp are unchanged.
+# Two lineage-frame index names are registered as additive; no registry, stamp or admission change.
+# An index-only store is refused with the declared CREATE INDEX statements; the stamp is unchanged.
 _NEW_LANDSCAPE_STAMP_SOURCES = {
     "src/elspeth/web/schema_probe.py": "0e4ba641686cba00c9b459e3cc241ce686847211197c2563a4991f5a5d31c4cd",
-    "src/elspeth/core/landscape/database.py": "bc374bd3706226dae2f0a75c6f45a63df77dbcee3f8dd3f54a224801733b00dd",
+    "src/elspeth/core/landscape/database.py": "547b17237e7f88dd2f5a6be0048d3456b351cd8035208d609034142c31bd25e8",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -16219,7 +16221,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # Epoch 51 adds the append-only run_prompt_inputs table and required
     # trigger; constructor and deadline-guard ordering stay as before.
     # The incompatible-store diagnostic now links the published operator procedure.
-    "src/elspeth/core/landscape/database.py": "08ab20472b51312927bd2faf0b081b71d0e5b03b0aa90df7a84b9046b84da323",
+    # Two lineage-frame index names are registered as additive; no registry, stamp or admission change.
+    # An index-only store is refused with the declared CREATE INDEX statements; admission re-raises that refusal.
+    "src/elspeth/core/landscape/database.py": "2995999f1a4fa8e66940c4f275e51e0f4b475884fad76c1ab5bbb6d9ffa672ca",
 }
 
 

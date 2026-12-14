@@ -131,6 +131,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectState,
 )
 from elspeth.contracts.types import NodeID, SinkName
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import (
@@ -981,6 +982,7 @@ def test_ts14_scheduler_callback_loss_repairs_without_republishing_s3_effect(
         run_id=run_id,
         source_node_id=source_node_id,
         source_on_success=_SINK_NAME,
+        group_bindings=GroupBindingRegistry(bindings=()),
         traversal=traversal,
         scheduler=recovered_factory.scheduler,
         scheduler_lease_owner=leader.worker_id,

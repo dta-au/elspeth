@@ -39,6 +39,7 @@ from elspeth.core.landscape.data_flow.serialization import (
     canonical_or_recorded_repr_payload,
 )
 from elspeth.core.landscape.item_fencing import fenced_item_transaction
+from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.ports import LandscapeConnectionProvider
 from elspeth.core.landscape.run_coordination_repository import (
     fenced_leader_transaction,
@@ -143,20 +144,9 @@ class RowTokenRepository:
         self._outcomes = outcomes
         self._node_states = node_states
 
-    @staticmethod
-    def _load_lineage_frames(conn: Connection, *, token_id: str, run_id: str) -> tuple[LineageFrame, ...]:
-        """The token's durable lineage frames, outermost first, as typed frames."""
-        rows = conn.execute(
-            select(
-                token_lineage_frames_table.c.kind,
-                token_lineage_frames_table.c.group_id,
-                token_lineage_frames_table.c.member_key,
-            )
-            .where(token_lineage_frames_table.c.token_id == token_id)
-            .where(token_lineage_frames_table.c.run_id == run_id)
-            .order_by(token_lineage_frames_table.c.depth)
-        ).fetchall()
-        return tuple(LineageFrame(kind=FrameKind(row.kind), group_id=str(row.group_id), member_key=str(row.member_key)) for row in rows)
+    def _load_lineage_frames(self, conn: Connection, *, token_id: str, run_id: str) -> tuple[LineageFrame, ...]:
+        """Verify the token's durable mint path inside the current transaction."""
+        return self.load_lineage_paths(run_id, [token_id], conn=conn)[token_id]
 
     _LOAD_LINEAGE_PATHS_CHUNK_SIZE = 500
 
@@ -193,12 +183,7 @@ class RowTokenRepository:
                     .order_by(token_lineage_frames_table.c.token_id, token_lineage_frames_table.c.depth)
                 ).fetchall()
                 for row in rows:
-                    paths[str(row.token_id)].append(
-                        (
-                            int(row.depth),
-                            LineageFrame(kind=FrameKind(row.kind), group_id=str(row.group_id), member_key=str(row.member_key)),
-                        )
-                    )
+                    paths[row.token_id].append(load_lineage_frame(row, run_id=run_id))
 
         if token_id_list:
             if conn is not None:

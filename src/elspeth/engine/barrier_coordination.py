@@ -45,8 +45,10 @@ from elspeth.contracts.identity import LineageFrame, innermost_own_frame, path_f
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
 from elspeth.contracts.scheduler import BatchMembershipSpec, BufferedOutcomeSpec, GroupLossSpec, TokenWorkItem
 from elspeth.contracts.types import CoalesceName, CollectorName, NodeID, RowUnionName
+from elspeth.core.checkpoint.recovery import group_binding_view_from_bindings
 from elspeth.core.config import GateSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
+from elspeth.core.landscape.group_settlement import GroupSettlementReads
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import GroupLoss, token_from_journal_item
@@ -61,6 +63,7 @@ if TYPE_CHECKING:
         CommittedCoalesceResidual,
         RecordedAggregationFailure,
     )
+    from elspeth.contracts.group_binding_view import GroupBindingView
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.core.config import AggregationSettings
     from elspeth.core.landscape.data_flow_repository import DataFlowRepository
@@ -85,6 +88,10 @@ logger = logging.getLogger(__name__)
 # Task 9) — both write the SAME natural key in `group_losses` and must
 # agree on the reason, or whichever commits first wins with the wrong one.
 GROUP_FAILED_REASON = "group_failed"
+
+# The in-memory reason of a FAIL verdict parked again after a restore. Only the
+# park's key reaches the ledger; staging never reads the reason.
+_RESTORED_GROUP_FAILURE_REASON = "failed_before_restore"
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,7 +296,8 @@ class BarrierIntakeCoordinator:
         row_union_node_ids: Mapping[RowUnionName, NodeID] | None = None,
         complete_row_union_fire: Callable[..., None] | None = None,
         released_row_union_items: Callable[..., tuple[WorkItem, ...]] | None = None,
-        group_bindings: GroupBindingRegistry | None = None,
+        group_bindings: GroupBindingRegistry,
+        settlement_bindings: GroupBindingView | None = None,
         collector_executor: CollectorExecutor | None = None,
         collector_node_ids: Mapping[CollectorName, NodeID] | None = None,
         complete_collector_fire: Callable[..., None] | None = None,
@@ -298,11 +306,13 @@ class BarrierIntakeCoordinator:
             [TokenInfo, CoalesceName], tuple[CoalesceName | None, RowUnionName | None, CollectorName | None]
         ],
     ) -> None:
+        """Initialize barrier intake with the graph's FORK and EXPAND bindings."""
         self._run_id = run_id
         self._scheduler = scheduler
         self._data_flow = data_flow
         self._execution = execution
         self._barrier_restore_reads = barrier_restore_reads
+        self._settlement_bindings = settlement_bindings
         self._aggregation_executor = aggregation_executor
         self._coalesce_executor = coalesce_executor
         self._nav = nav
@@ -325,7 +335,7 @@ class BarrierIntakeCoordinator:
         self._row_union_node_ids: Mapping[RowUnionName, NodeID] = row_union_node_ids or {}
         self._complete_row_union_fire = complete_row_union_fire
         self._released_row_union_items = released_row_union_items
-        self._group_bindings: GroupBindingRegistry = group_bindings if group_bindings is not None else GroupBindingRegistry(bindings=())
+        self._group_bindings = group_bindings
         self._collector_executor = collector_executor
         self._collector_node_ids: Mapping[CollectorName, NodeID] = collector_node_ids or {}
         self._require_all_collector_openers: dict[str, str] = {
@@ -353,13 +363,14 @@ class BarrierIntakeCoordinator:
         )
         self._undisposed_sweep_outcomes: list[CollectorOutcome] = []
         # spec §6.3 (Task 8): parked closer FAIL verdicts awaiting settlement,
-        # keyed on (closer_name, group_id). In-memory only, and not re-derived
-        # at takeover: a loss committed as already adopted is not replayed, so
-        # a verdict parked here that no intake pass has staged is lost with
-        # the process. The enclosing member then cannot settle and the resume
-        # refuses, naming it. Escalation staging is idempotent on the ledger's
-        # natural key.
+        # keyed on (closer_name, group_id). In-memory only; a verdict no
+        # intake pass staged is lost with the process, and the first intake
+        # pass after a restore parks it again from the audit record
+        # (_repark_restored_group_failures). Escalation staging is idempotent
+        # on the ledger's natural key, so a verdict parked twice stages once.
         self._failed_group_notes: dict[tuple[str, str], str] = {}
+        self._settlement = GroupSettlementReads(execution=execution, data_flow=data_flow, scheduler=scheduler)
+        self._group_failure_repark_owed: bool = resume_checkpoint_id is not None
 
     def _require_coordination_token(self) -> CoordinationToken:
         """The leader fencing token, REQUIRED for the slice-3 adoption verbs."""
@@ -450,6 +461,10 @@ class BarrierIntakeCoordinator:
         results/child_items reproduces the pre-extraction append ordering.
         """
         dispositions: list[BarrierIntakeDisposition] = []
+        # Before any stop check: a stop during the resumed run must still see
+        # the failures this restore owes as parked work.
+        if self._group_failure_repark_owed:
+            self._repark_restored_group_failures()
         # A processor with no barrier executor (every follower) has no intake
         # work, so a stop cannot cut its pass.
         if (
@@ -550,7 +565,11 @@ class BarrierIntakeCoordinator:
         collector group has no verdict. A pending empty group is a
         ``require_all`` collector group with no members and no verdict.
         """
-        unsettled = len(self._scheduler.list_unadopted_group_losses(run_id=self._run_id))
+        unsettled = len(
+            self._scheduler.list_unadopted_group_losses(
+                run_id=self._run_id, verify_lineage=True, frame_kinds=self._group_settlement_bindings().closer_frame_kinds
+            )
+        )
         pending_empty = 0
         if self._collector_executor is not None:
             if not isinstance(self._barrier_restore_reads, BarrierRestoreReadModel):
@@ -580,13 +599,48 @@ class BarrierIntakeCoordinator:
         intake pass apiece. A parked verdict whose roster is still open is not
         counted: no intake pass can stage it until its members settle.
         """
-        if self._scheduler.list_unadopted_group_losses(run_id=self._run_id):
+        if self._scheduler.list_unadopted_group_losses(
+            run_id=self._run_id, verify_lineage=True, frame_kinds=self._group_settlement_bindings().closer_frame_kinds
+        ):
             return True
         for closer_name, group_id in self._failed_group_notes:
             binding = self._binding_for_closer_name(closer_name)
             if binding is not None and self._group_roster_settled(closer_name=closer_name, group_id=group_id, binding=binding):
                 return True
         return False
+
+    def count_parked_group_failures(self) -> int:
+        """Parked FAIL verdicts that still owe their enclosing member a loss.
+
+        Open rosters are counted too: the stop-time question is whether
+        anything is still owed, not whether the next pass can stage it (that
+        is ``owes_escalation``). A verdict owes nothing when its group has no
+        enclosing bound frame, or when the enclosing member's loss is already
+        on record (the in-claim escalation of a group that consumed members
+        writes it before the verdict is ever staged). Counting those would
+        record an interruption for a stop that prevented nothing.
+        """
+        if self._group_failure_repark_owed:
+            self._repark_restored_group_failures()
+        owed = 0
+        for closer_name, group_id in self._failed_group_notes:
+            if self._binding_for_closer_name(closer_name) is None:
+                continue
+            enclosing = self._settlement.enclosing_frame(
+                run_id=self._run_id,
+                group_id=group_id,
+                closer_for_frame=self._registered_closer_for_frame,
+            )
+            if enclosing is None:
+                continue
+            frame, enclosing_closer = enclosing
+            self._escalated_member_token_id(failed_group_id=group_id, enclosing=frame)
+            lost = self._settlement.lost_members(
+                run_id=self._run_id, closer_name=enclosing_closer, group_id=frame.group_id, kind=frame.kind
+            )
+            if frame.member_key not in lost:
+                owed += 1
+        return owed
 
     def _close_pending_empty_collector_groups(self, ctx: PluginContext) -> None:
         """Leader-close zero-member groups minted by followers or interrupted openers.
@@ -1340,7 +1394,9 @@ class BarrierIntakeCoordinator:
         dispositions: list[BarrierIntakeDisposition] = []
         if self._coalesce_executor is None and self._row_union_executor is None and self._collector_executor is None:
             return dispositions
-        losses = self._scheduler.list_unadopted_group_losses(run_id=self._run_id)
+        losses = self._scheduler.list_unadopted_group_losses(
+            run_id=self._run_id, verify_lineage=True, frame_kinds=self._group_settlement_bindings().closer_frame_kinds
+        )
         if not losses:
             return dispositions
         if ctx is not None and shutdown_requested(ctx.shutdown_event):
@@ -1493,12 +1549,40 @@ class BarrierIntakeCoordinator:
     def note_group_failed(self, *, closer_name: str, group_id: str, reason: str) -> None:
         """Park a closer FAIL verdict for intake-time escalation (spec §6.3).
 
-        Idempotent in-memory park. It is not re-derived at takeover: a loss
-        committed as already adopted is not replayed, so a verdict that no
-        intake pass has staged is lost with the process, and the resume then
-        refuses over the enclosing member that cannot settle. Escalation
-        staging is idempotent on the ledger's natural key."""
+        Idempotent in-memory park. A verdict that no intake pass has staged
+        is lost with the process; the first intake pass after a restore parks
+        it again from the audit record (``_repark_restored_group_failures``).
+        Escalation staging is idempotent on the ledger's natural key."""
         self._failed_group_notes[(closer_name, group_id)] = reason
+
+    def _repark_restored_group_failures(self) -> None:
+        """Park again every failed group whose enclosing member a restore finds without its loss.
+
+        Runs once, at first intake or at the owed-work count if shutdown
+        comes first. The candidates are read from the audit record.
+        ``_finish_intake_pass`` then stages each one through the usual roster,
+        opener and natural-key checks. A verdict the
+        coalesce restore sweep parks as well lands on the same key. The
+        reason is not used by staging.
+        """
+        self._group_failure_repark_owed = False
+        bindings = self._group_settlement_bindings()
+        if not isinstance(self._barrier_restore_reads, BarrierRestoreReadModel):
+            if not bindings.escalation_candidate_closers():
+                return
+            raise OrchestrationInvariantError("Re-parking restored group failures requires the barrier restore read model")
+        failed = self._settlement.failed_groups(
+            run_id=self._run_id,
+            bindings=bindings,
+            restore=self._barrier_restore_reads,
+        )
+        for group in failed:
+            self.note_group_failed(closer_name=group.closer_name, group_id=group.group_id, reason=_RESTORED_GROUP_FAILURE_REASON)
+
+    def _group_settlement_bindings(self) -> GroupBindingView:
+        if self._settlement_bindings is None:
+            self._settlement_bindings = group_binding_view_from_bindings(self._group_bindings.bindings)
+        return self._settlement_bindings
 
     def _note_coalesce_group_failed_from_token(self, *, closer_name: str, token: TokenInfo, reason: str) -> None:
         """Park a FAIL verdict keyed on the arriving/consumed token's innermost
@@ -1568,7 +1652,7 @@ class BarrierIntakeCoordinator:
         self.note_group_failed(closer_name=closer_name, group_id=group_id, reason=reason)
 
     def _binding_for_closer_name(self, closer_name: str) -> GroupBinding | None:
-        """The FAILED group's own binding (spec §7 rule 1: a closer closes at
+        """The binding for a closer (spec §7 rule 1: a closer closes at
         most one group, so ``closer_name`` resolves at most one binding).
         ``None`` means this build's registry carries no binding for the
         closer at all — a bare legacy processor wired only through
@@ -1585,63 +1669,17 @@ class BarrierIntakeCoordinator:
 
     def _group_roster_settled(self, *, closer_name: str, group_id: str, binding: GroupBinding) -> bool:
         """Whether every minted member of the failed group has durably closed
-        (spec §6.3 item 2): a `group_losses` row OR a completed
-        `token_outcomes` row for the member's own token. FORK rosters are the
-        binding's static `member_roster` (the config roster authority); EXPAND
-        rosters are runtime-minted, so they are read from `token_lineage_frames`
-        and cross-checked against `group_records.member_count` (spec §5)."""
-        if binding.kind is FrameKind.FORK:
-            roster = binding.member_roster
-        else:
-            roster = self._execution.member_keys_for_group(run_id=self._run_id, group_id=group_id)
-            record = self._execution.get_group_record(run_id=self._run_id, group_id=group_id)
-            if record is None or record.member_count != len(roster):
-                raise AuditIntegrityError(
-                    f"EXPAND group {group_id!r} (run {self._run_id!r}) roster mismatch: "
-                    f"group_records.member_count={None if record is None else record.member_count!r}, "
-                    f"DISTINCT token_lineage_frames.member_key count={len(roster)}."
-                )
-        settled_members = {
-            loss.member_key
-            for loss in self._scheduler.list_group_losses(run_id=self._run_id, closer_names=frozenset({closer_name}))
-            if loss.group_id == group_id
-        }
-        for member_key in roster:
-            if member_key in settled_members:
-                continue
-            token_id = self._execution.resolve_group_member_token(
-                run_id=self._run_id, kind=binding.kind, group_id=group_id, member_key=member_key
-            )
-            outcome = self._data_flow.get_token_outcome(token_id)
-            if outcome is None or not outcome.completed:
-                return False
-        return True
+        (spec §6.3 item 2); the shared read is
+        :meth:`GroupSettlementReads.roster_settled`. FORK rosters are the
+        binding's static `member_roster` (the config roster authority)."""
+        return self._settlement.roster_settled(
+            run_id=self._run_id, closer_name=closer_name, group_id=group_id, kind=binding.kind, fork_roster=binding.member_roster
+        )
 
-    def _enclosing_bound_frame(self, group_id: str) -> tuple[LineageFrame, GroupBinding] | None:
-        """The ENCLOSING bound frame for a failed group (spec §6.3 item 3):
-        read any member token's durable lineage frames, drop the failed
-        group's own frame, walk the remainder innermost-first to the first
-        BOUND frame. `None` means outermost — today's behaviour verbatim
-        (ruling 19)."""
-        witness_token_id = self._execution.any_member_token_for_group(run_id=self._run_id, group_id=group_id)
-        if witness_token_id is None:
-            raise AuditIntegrityError(
-                f"Escalation for group {group_id!r} (run {self._run_id!r}) found no token_lineage_frames "
-                "witness — the ledger references a group the audit trail never minted."
-            )
-        full_path = self._data_flow.load_lineage_paths(self._run_id, [witness_token_id])[witness_token_id]
-        own_frame_indexes = [i for i, frame in enumerate(full_path) if frame.group_id == group_id]
-        if not own_frame_indexes:
-            raise AuditIntegrityError(
-                f"Escalation for group {group_id!r} (run {self._run_id!r}): witness token {witness_token_id!r} was "
-                f"selected BY membership of that group, yet its loaded lineage path carries no frame for it "
-                f"({full_path!r}) — token_lineage_frames disagrees with itself."
-            )
-        for frame in reversed(full_path[: own_frame_indexes[0]]):
-            binding = self._group_bindings.binding_for(frame)
-            if binding is not None:
-                return frame, binding
-        return None
+    def _registered_closer_for_frame(self, frame: LineageFrame) -> str | None:
+        """The intake registry resolves fork branches and registered expand groups."""
+        binding = self._group_bindings.binding_for(frame)
+        return None if binding is None else binding.closer_name
 
     def _escalated_member_token_id(self, *, failed_group_id: str, enclosing: LineageFrame) -> str:
         """The ONE token identity an escalated loss is recorded against
@@ -1655,23 +1693,9 @@ class BarrierIntakeCoordinator:
         item 4): the failed group's opener IS the enclosing member it
         consumed, and a group that FAILED minted no successor, so the two
         must coincide. A mismatch means a successor was minted at that frame
-        by a group the ledger says failed — lineage corruption, fail closed."""
-        record = self._execution.get_group_record(run_id=self._run_id, group_id=failed_group_id)
-        if record is None:
-            raise AuditIntegrityError(
-                f"Escalation for group {failed_group_id!r} (run {self._run_id!r}) has no group_records row — "
-                "the ledger references a group the audit trail never minted."
-            )
-        resolved = self._execution.resolve_group_member_token(
-            run_id=self._run_id, kind=enclosing.kind, group_id=enclosing.group_id, member_key=enclosing.member_key
-        )
-        if resolved != record.opener_token_id:
-            raise AuditIntegrityError(
-                f"Escalation for failed group {failed_group_id!r} (run {self._run_id!r}): the live token at the "
-                f"enclosing frame {enclosing!r} is {resolved!r}, but the failed group's opener is "
-                f"{record.opener_token_id!r} — a successor was minted at that frame by a group the ledger says failed."
-            )
-        return resolved
+        by a group the ledger says failed — lineage corruption, fail closed.
+        The shared read is :meth:`GroupSettlementReads.escalated_member_token`."""
+        return self._settlement.escalated_member_token(run_id=self._run_id, failed_group_id=failed_group_id, enclosing=enclosing)
 
     def _stage_escalation_loss(self, spec: GroupLossSpec, *, frame_kind: FrameKind, binding: GroupBinding) -> None:
         """Durable escalation write (spec §6.3): authenticate against the
@@ -1720,11 +1744,18 @@ class BarrierIntakeCoordinator:
                 continue
             if not self._group_roster_settled(closer_name=closer_name, group_id=group_id, binding=failed_binding):
                 continue
-            enclosing = self._enclosing_bound_frame(group_id)
+            enclosing = self._settlement.enclosing_frame(
+                run_id=self._run_id,
+                group_id=group_id,
+                closer_for_frame=self._registered_closer_for_frame,
+            )
             if enclosing is None:
                 del self._failed_group_notes[(closer_name, group_id)]
                 continue  # outermost: declared terminal handling already ran (ruling 19)
-            frame, binding = enclosing
+            frame, enclosing_closer = enclosing
+            binding = self._binding_for_closer_name(enclosing_closer)
+            if binding is None:
+                raise OrchestrationInvariantError(f"Enclosing closer {enclosing_closer!r} has no group binding.")
             spec = GroupLossSpec(
                 closer_name=binding.closer_name,
                 group_id=frame.group_id,
@@ -2569,6 +2600,8 @@ class BarrierRecoveryCoordinator:
             self._scheduler.list_group_losses(
                 run_id=self._run_id,
                 closer_names=frozenset(coalesce_keys),
+                verify_lineage=True,
+                frame_kind=FrameKind.FORK,
             )
             if self._coalesce_executor is not None
             else []

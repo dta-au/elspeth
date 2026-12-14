@@ -32,6 +32,7 @@ from elspeth.engine.token_traversal import _TransformTerminal
 from elspeth.engine.work_items import WorkItem
 from elspeth.testing import make_contract, make_row, make_token_info
 from tests.fixtures.factories import make_context
+from tests.fixtures.group_bindings import collector_binding
 from tests.fixtures.landscape import (
     RecorderSetup,
     claim_test_work_item,
@@ -88,7 +89,6 @@ def _build(
     mode: ProcessorMode,
     executor: _HoldingCollectorExecutor | None,
     with_union_before_collector: bool = False,
-    group_bindings: GroupBindingRegistry | None = None,
 ) -> tuple[RowProcessor, RecorderSetup, MockClock]:
     """Real RowProcessor over a real scheduler DB, one collector node in the traversal.
 
@@ -137,6 +137,27 @@ def _build(
             coalesce_node_map={},
             collector_node_map={STITCH: NodeID(COLLECTOR_NODE)},
         )
+    bindings: tuple[GroupBinding, ...] = (
+        collector_binding(
+            opener_node_id=NodeID("explode"),
+            closer_node_id=NodeID(COLLECTOR_NODE),
+            closer_name=STITCH,
+            policy="require_all",
+        ),
+    )
+    if with_union_before_collector:
+        bindings += (
+            GroupBinding(
+                kind=FrameKind.FORK,
+                opener_node_id=NodeID("gate::variants"),
+                opener_name="variants",
+                closer_node_id=NodeID(UNION_NODE),
+                closer_name="variants",
+                closer_kind=CloserKind.ROW_UNION,
+                policy="require_all",
+                member_roster=("control", "treatment"),
+            ),
+        )
     processor = RowProcessor(
         execution=setup.execution,
         data_flow=setup.data_flow,
@@ -145,7 +166,7 @@ def _build(
         source_node_id=NodeID(SOURCE_NODE),
         source_on_success="default",
         traversal=traversal,
-        group_bindings=group_bindings,
+        group_bindings=GroupBindingRegistry(bindings=bindings),
         scheduler=setup.factory.scheduler,
         barrier_restore_reads=setup.factory.barrier_restore,
         scheduler_lease_owner=LEADER_OWNER if leader else "follower-1",
@@ -771,26 +792,10 @@ class TestDepthTwoReleaseHoldsAtTheCollector:
         token a union releases inside a scope must reach the collector node
         and hold there (durable BLOCKED row under the compound key), driven
         through the real drain from the release's own continuation item."""
-        registry = GroupBindingRegistry(
-            bindings=(
-                GroupBinding(
-                    kind=FrameKind.EXPAND,
-                    opener_node_id=NodeID("explode"),
-                    opener_name="explode",
-                    closer_node_id=NodeID(COLLECTOR_NODE),
-                    closer_name="stitch",
-                    closer_kind=CloserKind.COLLECTOR,
-                    policy="require_all",
-                    member_roster=(),
-                ),
-            )
-        )
         executor = _HoldingCollectorExecutor()
-        processor, setup, _clock = _build(
-            mode=ProcessorMode.LEADER, executor=executor, with_union_before_collector=True, group_bindings=registry
-        )
+        processor, setup, _clock = _build(mode=ProcessorMode.LEADER, executor=executor, with_union_before_collector=True)
         released = _expand_member(setup, sequence=11)
-        registry.register_expand_group(_group_of(released), opener_name="explode")
+        processor._group_bindings.register_expand_group(_group_of(released), opener_name="explode")
 
         [item] = processor.released_row_union_items(row_union_name=RowUnionName("variants"), released_tokens=(released,))
         assert (item.current_node_id, item.collector_name) == (NodeID(AFTER_UNION), STITCH)

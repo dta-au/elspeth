@@ -5885,7 +5885,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB._validate_schema",
         "<non-session-write-connection>",
         "write_connection",
-        "c33a10b09f09a372",
+        "eba6a95c97fb1649",
         1,
         None,
     ),
@@ -6016,7 +6016,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB.admit_existing_sqlite_store",
         "<sessions-write-connection>",
         "write_connection",
-        "40f92c2195132323",
+        "fc142a07f0c9fb2c",
         1,
         None,
     ),
@@ -6088,21 +6088,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
         # A shared canonical-version resume check was added above.
-    ),
-    # Re-pinned by P4-D6 step 5: the connection is forwarded only to a
-    # same-module private callee that executes on it, which the forwarding
-    # proof now inspects; same acquisition, same fingerprint, no escape.
-    # Fingerprint re-pinned by #187: the fork-member grouping inside this
-    # connection's block became one pass over the query result instead of a
-    # rescan per group. Same acquisition, same reads, same non-session domain.
-    WriterIdentity(
-        "src/elspeth/core/checkpoint/recovery.py",
-        "check_group_satisfiability_resumable",
-        "<non-session-write-connection>",
-        "write_connection",
-        "84ae91f9ab3fd929",
-        1,
-        None,
     ),
     # MEMBER-FENCE (elspeth-43ddb79074): the three entries below moved by LINE
     # ONLY -- same symbol, same fingerprint, same domain -- because the
@@ -6219,25 +6204,31 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "GroupLossRepository.has_pending_coalesce_sibling",
         "<non-session-write-connection>",
         "write_connection",
-        "4dbdcff523e01cea",
+        "f275d2e403b5b827",
         1,
         None,
+        # The SELECT seeks group frames before probing work by token. The
+        # connection acquisition and read-only authority are unchanged.
     ),
+    # Re-pinned: the read gains optional group, unadopted and lineage-frame
+    # predicates; same acquisition, same read-only SELECT, no event.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
         "GroupLossRepository.list_unadopted_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "96de5f8f04d0d42b",
+        "6bb7a56ecba2593d",
         1,
         None,
     ),
+    # Re-pinned: the read gains optional group, unadopted and lineage-frame
+    # predicates; same acquisition, same read-only SELECT, no event.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
         "GroupLossRepository.list_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "b1352aa1e42a3d57",
+        "5e2a108d8b1f69cc",
         1,
         None,
     ),
@@ -20532,7 +20523,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 55
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 54
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(
@@ -20587,7 +20578,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "_inspect_via_engine",
             "<sessions-write-connection>",
             "write_connection",
-            "0d13e49af38d8ee4",
+            "cf7552be36f88c44",
             1,
             None,
             connection_escape=True,

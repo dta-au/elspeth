@@ -577,7 +577,7 @@ def test_restore_refuses_corrupt_committed_aggregation_receipt(setup: RecorderSe
 )
 def test_coalesce_restore_refuses_damaged_commit_receipt(setup: RecorderSetup, case: str, message: str) -> None:
     register_test_node(setup.data_flow, setup.run_id, "merge-1", node_type=NodeType.COALESCE, plugin_name="coalesce")
-    row, _source = setup.data_flow.create_row_with_token(
+    row, opener = setup.data_flow.create_row_with_token(
         "source-0", 0, {"value": 1}, source_row_index=0, ingest_sequence=0, coordination_token=setup.coordination_token
     )
     parents = tuple(
@@ -588,7 +588,7 @@ def test_coalesce_restore_refuses_damaged_commit_receipt(setup: RecorderSetup, c
         )
         for branch in ("left", "right")
     )
-    ensure_fork_group_record(setup.factory, run_id=setup.run_id, group_id="fork-group", opener_token_id=parents[0].token_id)
+    ensure_fork_group_record(setup.factory, run_id=setup.run_id, group_id="fork-group", opener_token_id=opener.token_id)
     refs = tuple(TokenRef(token.token_id, setup.run_id) for token in parents)
     completions = tuple(
         CoalesceParentCompletion(

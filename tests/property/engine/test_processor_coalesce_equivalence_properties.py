@@ -16,6 +16,7 @@ from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.types import CoalesceName, NodeID
+from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.engine.processor import DAGTraversalContext, RowProcessor
 from elspeth.engine.spans import SpanFactory
 from elspeth.testing import make_row
@@ -70,6 +71,20 @@ def _make_processor(
         coalesce_node_map={coalesce_name: coalesce_node_id} if coalesce_name is not None and coalesce_node_id is not None else {},
     )
 
+    bindings: tuple[GroupBinding, ...] = ()
+    if coalesce_name is not None and coalesce_node_id is not None:
+        bindings = (
+            GroupBinding(
+                kind=FrameKind.FORK,
+                opener_node_id=NodeID("gate::branch_fork"),
+                opener_name="branch_fork",
+                closer_node_id=coalesce_node_id,
+                closer_name=coalesce_name,
+                closer_kind=CloserKind.COALESCE,
+                policy="require_all",
+                member_roster=("path_a", "path_b"),
+            ),
+        )
     processor = RowProcessor(
         execution=factory.execution,
         data_flow=factory.data_flow,
@@ -78,6 +93,7 @@ def _make_processor(
         source_node_id=source_node_id,
         source_on_success="default",
         traversal=traversal,
+        group_bindings=GroupBindingRegistry(bindings=bindings),
         coalesce_executor=coalesce_executor,
         scheduler=factory.scheduler,
         coordination_token=coordination_token,

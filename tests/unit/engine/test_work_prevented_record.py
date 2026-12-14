@@ -157,6 +157,7 @@ class _CutPassProcessor:
             buffered_aggregation_rows=owed.get("buffered_aggregation_rows", 0),
             unsettled_group_losses=owed.get("unsettled_group_losses", 0),
             pending_empty_groups=owed.get("pending_empty_groups", 0),
+            parked_group_failures=owed.get("parked_group_failures", 0),
         )
 
     def owed_barrier_work(self) -> OwedWork:
@@ -172,10 +173,20 @@ class _CutPassProcessor:
         ({"buffered_aggregation_rows": 2}, True),
         ({"unsettled_group_losses": 1}, True),
         ({"pending_empty_groups": 1}, True),
+        ({"parked_group_failures": 1}, True),
         # A collector in the pipeline is not owed work by itself.
         ({"collector": object()}, False),
     ],
-    ids=["nothing-left", "claimable-rows", "blocked-holds", "buffered-rows", "group-loss", "empty-group", "collector-present"],
+    ids=[
+        "nothing-left",
+        "claimable-rows",
+        "blocked-holds",
+        "buffered-rows",
+        "group-loss",
+        "empty-group",
+        "parked-group-failure",
+        "collector-present",
+    ],
 )
 def test_a_cut_end_of_input_pass_is_recorded_only_when_it_still_had_work(remaining: dict[str, Any], expected: bool) -> None:
     processor = _CutPassProcessor(**remaining)

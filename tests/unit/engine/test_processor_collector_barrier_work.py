@@ -26,7 +26,8 @@ import pytest
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.identity import LineageFrame
-from elspeth.contracts.types import NodeID
+from elspeth.contracts.types import CollectorName, NodeID
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.engine.orchestrator.leader_drain import run_end_of_input_barrier_flush
@@ -34,6 +35,7 @@ from elspeth.engine.orchestrator.types import ExecutionCounters
 from elspeth.engine.processor import RowProcessor
 from elspeth.testing import make_token_info
 from tests.fixtures.factories import make_context
+from tests.fixtures.group_bindings import collector_binding
 from tests.fixtures.landscape import leader_coordination_token
 from tests.unit.engine.test_processor import _make_factory, _make_processor, _persist_token_for_scheduler
 
@@ -52,15 +54,25 @@ class _CollectorExecutorDouble:
         return self.buffered
 
 
-def _collector_processor(factory: RecorderFactory, *, collector_executor: Any = None) -> RowProcessor:
+def _collector_processor(factory: RecorderFactory, *, collector_executor: Any = None, with_collector: bool = True) -> RowProcessor:
+    bindings = (
+        (
+            collector_binding(
+                opener_node_id=NodeID("explode"), closer_node_id=_COLLECTOR_NODE, closer_name=_COLLECTOR_NAME, policy="require_all"
+            ),
+        )
+        if with_collector
+        else ()
+    )
     processor = _make_processor(
         factory,
         node_step_map={NodeID("source-0"): 0, _COLLECTOR_NODE: 1},
         node_to_next={NodeID("source-0"): _COLLECTOR_NODE, _COLLECTOR_NODE: None},
+        collector_node_ids={CollectorName(_COLLECTOR_NAME): _COLLECTOR_NODE} if with_collector else {},
+        group_bindings=GroupBindingRegistry(bindings=bindings),
     )
-    # The shared builder does not thread a collector executor; bind the
-    # double behind the read-only ``collector_executor`` property directly.
-    # The EOF drain reads ONLY that property and ``buffered_member_count()``.
+    # The EOF double models buffered_member_count(), which the drain reads
+    # through the collector_executor property.
     processor._collector_executor = collector_executor
     return processor
 
@@ -155,7 +167,7 @@ def test_queue_hold_alone_is_not_barrier_work() -> None:
     """BLOCKED is dual-use (D1): a queue-hold is BLOCKED too, but it carries
     no ``barrier_key`` and must NOT keep the EOF barrier fixpoint alive."""
     _, factory = _make_factory()
-    processor = _collector_processor(factory)
+    processor = _collector_processor(factory, with_collector=False)
 
     _persist_blocked_queue_hold(factory, processor, ordinal=0)
 
@@ -248,7 +260,7 @@ def test_eof_loop_early_returns_when_no_barrier_executor_exists(monkeypatch: pyt
     still skips the loop, even with a stray BLOCKED barrier row — the guard
     is keyed on the executors, and the collector arm added nothing else."""
     _, factory = _make_factory()
-    processor = _collector_processor(factory, collector_executor=None)
+    processor = _collector_processor(factory, with_collector=False)
     _persist_blocked_collector_member(factory, processor, ordinal=0)
     calls = _count_intake_passes(processor, monkeypatch)
 

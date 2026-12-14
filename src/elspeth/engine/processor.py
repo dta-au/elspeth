@@ -96,6 +96,7 @@ if TYPE_CHECKING:
         RecordedAggregationFailure,
     )
     from elspeth.contracts.events import TelemetryEvent
+    from elspeth.contracts.group_binding_view import GroupBindingView
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
     from elspeth.engine.clock import Clock
@@ -396,7 +397,10 @@ class RowProcessor:
     Example:
         processor = RowProcessor(
             execution, data_flow, span_factory, run_id, source_node_id,
+            source_on_success=source_on_success,
             traversal=traversal_context,
+            group_bindings=graph.get_group_bindings(),
+            scheduler=scheduler,
         )
 
         result = processor.process_row(
@@ -430,7 +434,8 @@ class RowProcessor:
         branch_to_row_union: dict[BranchName, RowUnionName] | None = None,
         collector_executor: CollectorExecutor | None = None,
         collector_on_success_map: dict[CollectorName, str] | None = None,
-        group_bindings: GroupBindingRegistry | None = None,
+        group_bindings: GroupBindingRegistry,
+        settlement_bindings: GroupBindingView | None = None,
         branch_to_sink: dict[BranchName, SinkName] | None = None,
         unbound_branch_first_node: dict[BranchName, NodeID] | None = None,
         sink_names: frozenset[str] | None = None,
@@ -481,9 +486,8 @@ class RowProcessor:
             group_bindings: The unified FORK/EXPAND group-binding registry (barrier-scopes
                 spec §3, §6.1). ``_settle_member_losses`` walks a failing token's
                 ``lineage_path`` against ``group_bindings.binding_for(frame)`` to find
-                the first bound frame — THE settlement seam. Defaults to an empty
-                registry (every frame resolves inert) rather than None, so the walk
-                never needs a None branch. Also threaded to this processor's own
+                the first bound frame. Pass the graph's registry, which is empty
+                for a graph without bound groups. Also threaded to this processor's own
                 TokenManager so ``expand_token`` can register runtime-minted EXPAND
                 group ids on the SAME registry instance the walk reads (identity
                 matters: a copy would make registration permanently invisible).
@@ -594,10 +598,8 @@ class RowProcessor:
         self._collector_executor = collector_executor
         self._collector_node_ids: dict[CollectorName, NodeID] = dict(traversal.collector_node_map)
         self._collector_on_success_map: dict[CollectorName, str] = dict(collector_on_success_map or {})
-        # THE settle-member walk's frame resolver (spec §6.1). Defaults to an
-        # empty registry — every frame is inert, nothing staged — rather than
-        # None, so _settle_member_losses never needs a None branch.
-        self._group_bindings: GroupBindingRegistry = group_bindings if group_bindings is not None else GroupBindingRegistry(bindings=())
+        # The settle-member walk's frame resolver (spec §6.1).
+        self._group_bindings = group_bindings
         # opener node -> its scope binding, the same cached index TokenManager
         # keeps for register_expand_group: the expand path consults it to give
         # a bound opener's children their collector cursor.
@@ -866,6 +868,7 @@ class RowProcessor:
             coalesce_node_ids=self._coalesce_node_ids,
             group_bindings=self._group_bindings,
             coordination_token=coordination_token,
+            settlement_bindings=settlement_bindings,
             scheduler_lease_owner=self._scheduler_lease_owner,
             live_barrier_holds=self._live_barrier_holds,
             resume_checkpoint_id=self._resume_checkpoint_id,
@@ -5222,6 +5225,7 @@ class RowProcessor:
             ),
             unsettled_group_losses=unsettled_group_losses,
             pending_empty_groups=pending_empty_groups,
+            parked_group_failures=self._barrier_intake.count_parked_group_failures(),
         )
 
     def run_barrier_intake(self, ctx: PluginContext) -> list[RowResult]:

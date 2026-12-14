@@ -50,11 +50,12 @@ class WorkPrevented:
 
 @dataclass(frozen=True, slots=True)
 class OwedWork:
-    """Everything a run still owes at one instant, counted from durable state.
+    """Everything a run still owes at one instant, counted from durable state and barrier memory.
 
-    One stock with five kinds. A row-less kind (a group loss no closer has
-    answered, a group with no members awaiting its verdict) is owed work just
-    as a waiting row is, so every stop-time decision reads all five together.
+    One stock with six kinds. A row-less kind (a group loss no closer has
+    answered, a group with no members awaiting its verdict, a parked group
+    failure whose enclosing member has no loss yet) is owed work just as a
+    waiting row is, so every stop-time decision reads all six together.
     """
 
     unquiesced_rows: int
@@ -62,6 +63,7 @@ class OwedWork:
     buffered_aggregation_rows: int
     unsettled_group_losses: int
     pending_empty_groups: int
+    parked_group_failures: int
 
     @property
     def any(self) -> bool:
@@ -71,6 +73,7 @@ class OwedWork:
             or self.buffered_aggregation_rows > 0
             or self.unsettled_group_losses > 0
             or self.pending_empty_groups > 0
+            or self.parked_group_failures > 0
         )
 
 

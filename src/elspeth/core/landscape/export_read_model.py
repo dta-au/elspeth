@@ -14,12 +14,12 @@ from sqlalchemy.engine import Connection, Engine
 from elspeth.contracts import RunStatus, SecretResolution
 from elspeth.contracts.audit import CallVerification
 from elspeth.contracts.audit_export import AuditExportTerminalWitness
-from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.export_records import AuthEventExportRecord
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence, decode_admission_decision
+from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.model_loaders import (
     ArtifactLoader,
     BatchLoader,
@@ -360,9 +360,7 @@ class ConnectionBoundExportReadModel:
                 .where(token_lineage_frames_table.c.token_id.in_(chunk))
             ).fetchall()
             for row in rows:
-                paths[str(row.token_id)].append(
-                    (int(row.depth), LineageFrame(kind=FrameKind(row.kind), group_id=str(row.group_id), member_key=str(row.member_key)))
-                )
+                paths[row.token_id].append(load_lineage_frame(row, run_id=run_id))
         result: dict[str, tuple[LineageFrame, ...]] = {}
         for token_id, entries in paths.items():
             entries.sort(key=lambda entry: entry[0])
