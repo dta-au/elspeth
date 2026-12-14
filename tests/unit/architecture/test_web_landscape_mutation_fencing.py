@@ -10020,7 +10020,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
     this receipt can establish disjointness from Web required work.
     """
     classes = (
-        ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "a3425f28f0225c1c17f833058136ae48a3f4cf12f78ac635c81774393afbf26e"),
+        ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "883ec1082207dc8a433355633053f294ea8882ffb5342f871e16279612359c4e"),
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
