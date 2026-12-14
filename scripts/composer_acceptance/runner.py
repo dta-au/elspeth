@@ -26,6 +26,29 @@ NO_PROVIDER_CALL = "no provider call was recorded for this case (provider_calls 
 STORE_URL_VARIABLES = ("ELSPETH_WEB__SESSION_DB_URL", "ELSPETH_WEB__LANDSCAPE_URL")
 
 
+def bootstrap_command(admin_username: str, data_dir: str) -> list[str]:
+    """The product CLI call that makes ``admin_username`` the isolated store's administrator.
+
+    ``--no-dotenv`` keeps a ``.env`` found from the working directory from putting a store URL back after
+    ``STORE_URL_VARIABLES`` are removed; the CLI would prefer it to ``--data-dir``.
+    """
+    return [
+        sys.executable,
+        "-m",
+        "elspeth.cli",
+        "--no-dotenv",
+        "composer",
+        "users",
+        "bootstrap-admin",
+        "local",
+        admin_username,
+        "--note",
+        "Composer acceptance battery: isolated store",
+        "--data-dir",
+        data_dir,
+    ]
+
+
 class ApiError(RuntimeError):
     def __init__(self, status: int, body: str, path: str = ""):
         super().__init__(f"HTTP {status}")
@@ -102,20 +125,7 @@ def authenticate(api: ApiClient, output: Path, config: dict[str, Any]) -> None:
     registered = api.json("/api/auth/register", {**credentials, "display_name": "Synthetic acceptance battery"})
     api.json("/api/auth/register", {**admin, "display_name": "Synthetic acceptance battery administrator"})
     bootstrap = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "elspeth.cli",
-            "composer",
-            "users",
-            "bootstrap-admin",
-            "local",
-            admin["username"],
-            "--note",
-            "Composer acceptance battery: isolated store",
-            "--data-dir",
-            config["data_dir"],
-        ],
+        bootstrap_command(admin["username"], config["data_dir"]),
         env={name: value for name, value in os.environ.items() if name not in STORE_URL_VARIABLES},
         capture_output=True,
         text=True,

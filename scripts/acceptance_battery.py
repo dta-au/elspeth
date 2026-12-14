@@ -30,13 +30,17 @@ captured token is never committed.
 The account needs the deployment "user" role, granted by an administrator of
 the instance; this driver never grants roles. ``/api/auth/me`` does not report
 roles, so ensure-account cannot check the role without creating state: a
-missing role shows as an HTTP 403 at the first session call. Any HTTP 403 is
-refused with one ``REFUSED:`` line on stderr and exit 1.
+missing role shows as an HTTP 403 at the first session call. Every HTTP 403 is
+refused with one ``REFUSED:`` line on stderr and exit 1. The line names the
+missing "user" role only when the body says so (``detail.error_type`` is
+``user_role_required``); any other 403 names its ``error_type``, or
+``forbidden`` when the body carries none.
 
 Exit codes: 0 success (run-graph: the run reached ``--expect-status``,
 default ``completed``); 1 failure (validation or execution refused, any other
-terminal run status, or an HTTP 403); 3 run-graph timeout (the run was still
-running when ``--budget`` ran out); 64 no ``--base``.
+terminal run status, an HTTP error on the run status poll, or an HTTP 403);
+3 run-graph timeout (the run was still running when ``--budget`` ran out);
+64 no ``--base``.
 
 Usage::
 
@@ -65,19 +69,39 @@ DEFAULT_STATE_DIR = Path(os.environ.get("ELSPETH_BATTERY_STATE_DIR", "/tmp/elspe
 RUNNING_STATUSES = frozenset({"running", "pending", "created", "in_progress", "queued"})
 
 
-class RoleMissing(Exception):
-    """An HTTP 403 from the instance: the account cannot act; only an administrator of the instance can fix it."""
+# The error_type the instance sends with a 403 when the account lacks the deployment "user" role.
+USER_ROLE_REQUIRED = "user_role_required"
 
-    def __init__(self, method: str, path: str) -> None:
-        super().__init__(
+
+class Refused(Exception):
+    """An HTTP 403 from the instance: the account may not do this; the driver stops with exit 1."""
+
+
+def forbidden_error_type(body: Any) -> str | None:
+    """``detail.error_type`` of a 403 body, or None when the body is not that shape."""
+    detail = body.get("detail") if isinstance(body, dict) else None
+    error_type = detail.get("error_type") if isinstance(detail, dict) else None
+    return error_type if isinstance(error_type, str) else None
+
+
+def refuse_if_forbidden(status: int, body: Any, method: str, path: str) -> None:
+    if status != 403:
+        return
+    error_type = forbidden_error_type(body)
+    if error_type == USER_ROLE_REQUIRED:
+        raise Refused(
             f'REFUSED: HTTP 403 at {method} {path}: this account lacks the deployment "user" role; '
             "an administrator must grant it before the battery can create sessions"
         )
+    raise Refused(f"REFUSED: HTTP 403 at {method} {path}: {error_type or 'forbidden'}")
 
 
-def refuse_if_forbidden(status: int, method: str, path: str) -> None:
-    if status == 403:
-        raise RoleMissing(method, path)
+def response_body(response: requests.Response) -> Any:
+    """The parsed JSON body, or ``{"_raw": <text>}`` when the body is not JSON."""
+    try:
+        return response.json()
+    except ValueError:
+        return {"_raw": response.text[:2000]}
 
 
 class Battery:
@@ -110,15 +134,12 @@ class Battery:
     ) -> tuple[int, Any]:
         """Call the instance, archive the response, return (status, body)."""
         response = self._session().request(method, f"{self.base}{path}", timeout=timeout, **kwargs)
-        try:
-            body = response.json()
-        except ValueError:
-            body = {"_raw": response.text[:2000]}
+        body = response_body(response)
         if save:
             out = self.state_dir / save
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps({"status": response.status_code, "body": body}, indent=2, default=str))
-        refuse_if_forbidden(response.status_code, method, path)
+        refuse_if_forbidden(response.status_code, body, method, path)
         return response.status_code, body
 
     # ── commands ────────────────────────────────────────────────────────
@@ -138,7 +159,7 @@ class Battery:
             json={"username": username, "password": password, "display_name": "Acceptance battery"},
             timeout=30,
         )
-        refuse_if_forbidden(registered.status_code, "POST", "/api/auth/register")
+        refuse_if_forbidden(registered.status_code, response_body(registered), "POST", "/api/auth/register")
         payload = registered.json()
         if "access_token" not in payload:
             login = session.post(
@@ -146,7 +167,7 @@ class Battery:
                 json={"username": username, "password": password},
                 timeout=30,
             )
-            refuse_if_forbidden(login.status_code, "POST", "/api/auth/login")
+            refuse_if_forbidden(login.status_code, response_body(login), "POST", "/api/auth/login")
             payload = login.json()
         self.creds_path.write_text(json.dumps({"username": username, "password": password, **payload}))
         self.creds_path.chmod(0o600)
@@ -219,8 +240,13 @@ class Battery:
         deadline = time.time() + budget
         run: dict[str, Any] = {}
         status_seen: str | None = None
+        poll_failed: int | None = None
         while time.time() < deadline:
-            _, run = self.api("GET", f"/api/runs/{run_id}", save=f"{graph}/run.json")
+            poll_status, run = self.api("GET", f"/api/runs/{run_id}", save=f"{graph}/run.json")
+            if poll_status != 200:
+                # An HTTP error (expired token, unknown run, server error) is not a run status.
+                poll_failed = poll_status
+                break
             status_seen = run.get("status") or run.get("state")
             if status_seen not in RUNNING_STATUSES:
                 break
@@ -228,6 +254,9 @@ class Battery:
         # The evidence is archived whatever the verdict.
         self.api("GET", f"/api/runs/{run_id}/diagnostics", save=f"{graph}/diagnostics.json")
         self.api("GET", f"/api/runs/{run_id}/outputs", save=f"{graph}/outputs.json")
+        if poll_failed is not None:
+            print(f"RUN POLL FAILED: HTTP {poll_failed} for run {run_id}")
+            return 1
         if status_seen is None or status_seen in RUNNING_STATUSES:
             print(f"TIMEOUT: run {run_id} still {status_seen} after {budget} s")
             return 3
@@ -278,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     battery = Battery(args.base, args.state_dir)
     try:
         return run_command(battery, args)
-    except RoleMissing as exc:
+    except Refused as exc:
         print(exc, file=sys.stderr)
         return 1
 

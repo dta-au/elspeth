@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import secrets
 import sqlite3
 import stat
@@ -567,6 +568,21 @@ def test_case_with_no_provider_call_fails_and_is_saved_failed(tmp_path: Path) ->
     assert run_case(api, case, tmp_path, set())["status"] == "failed"
 
 
+def test_case_with_no_provider_call_that_stops_for_review_is_saved_failed(tmp_path: Path) -> None:
+    case = next(case for case in CASES if case["id"] == "01_cleanup_edit")
+    api = ScenarioApi(case)
+    _session_store(tmp_path, {"session-other": 1})
+    result = run_case(api, case, tmp_path, set())
+    # The case reached review (a pending event, one turn sent), yet with no provider call it is failed, not needs_review.
+    assert api.turns == 1
+    assert result["pending_event_ids"] == ["review-test"]
+    assert result["status"] == "failed"
+    assert runner.NO_PROVIDER_CALL in result["failures"]
+    checkpoint = json.loads((tmp_path / "cases" / case["id"] / "checkpoint.json").read_text())
+    assert checkpoint["status"] == "failed"
+    assert runner.NO_PROVIDER_CALL in checkpoint["failures"]
+
+
 def test_case_with_a_provider_call_passes_and_records_the_count(tmp_path: Path) -> None:
     case = CASES[0]
     api = ScenarioApi(case)
@@ -664,8 +680,8 @@ class AuthApi(ApiClient):
         raise AssertionError(path)
 
 
-def _authenticate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int) -> tuple[AuthApi, list[tuple], dict]:
-    calls: list[tuple] = []
+def _stub_bootstrap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int, calls: list[tuple]) -> dict:
+    """Replace the bootstrap-admin subprocess with one that records its call and exits ``returncode``."""
 
     def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess:
         calls.append(("cli", argv, kwargs["env"]))
@@ -673,7 +689,12 @@ def _authenticate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: i
 
     monkeypatch.setattr(runner, "subprocess", SimpleNamespace(run=run), raising=False)
     monkeypatch.setenv("ELSPETH_WEB__SESSION_DB_URL", "sqlite:///" + str(tmp_path / "elsewhere.db"))
-    config = {"data_dir": str(tmp_path / "data")}
+    return {"data_dir": str(tmp_path / "data")}
+
+
+def _authenticate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int) -> tuple[AuthApi, list[tuple], dict]:
+    calls: list[tuple] = []
+    config = _stub_bootstrap(tmp_path, monkeypatch, returncode, calls)
     api = AuthApi(calls)
     if returncode == 0:
         runner.authenticate(api, tmp_path, config)
@@ -695,6 +716,7 @@ def test_authenticate_grants_the_battery_its_workload_role_through_a_separate_ad
         sys.executable,
         "-m",
         "elspeth.cli",
+        "--no-dotenv",
         "composer",
         "users",
         "bootstrap-admin",
@@ -727,6 +749,51 @@ def test_authenticate_saves_nothing_when_the_admin_bootstrap_fails(tmp_path: Pat
     assert [call[0] for call in calls] == ["register", "register", "cli"]
     assert not (tmp_path / "local-account.json").exists()
     assert not (tmp_path / "local-admin.json").exists()
+
+
+def test_authenticate_saves_nothing_when_the_role_grant_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class GrantFailsApi(AuthApi):
+        def json(self, path: str, body: dict | None = None):
+            if path == "/api/auth/admin/roles":
+                self.calls.append(("grant", self.token, body))
+                raise runner.ApiError(500, json.dumps({"detail": "Internal Server Error"}), path)
+            return super().json(path, body)
+
+    calls: list[tuple] = []
+    config = _stub_bootstrap(tmp_path, monkeypatch, 0, calls)
+    with pytest.raises(runner.ApiError) as raised:
+        runner.authenticate(GrantFailsApi(calls), tmp_path, config)
+    assert raised.value.status == 500
+    assert [call[0] for call in calls] == ["register", "register", "cli", "login", "me", "grant"]
+    assert not (tmp_path / "local-account.json").exists()
+    assert not (tmp_path / "local-admin.json").exists()
+
+
+def test_bootstrap_command_reaches_the_data_dir_store_despite_a_dotenv(tmp_path: Path) -> None:
+    """The real CLI, run as the battery runs it, from a directory whose .env names another store."""
+    import elspeth
+
+    data_dir = tmp_path / "data"
+    elsewhere = tmp_path / "elsewhere"
+    cwd = tmp_path / "cwd"
+    for directory in (data_dir, elsewhere, cwd):
+        directory.mkdir()
+    (cwd / ".env").write_text(f"ELSPETH_WEB__SESSION_DB_URL=sqlite:///{elsewhere / 'sessions.db'}\n")
+    env = {name: value for name, value in os.environ.items() if name not in runner.STORE_URL_VARIABLES}
+    # The tree under test, as the runner's own interpreter imports it.
+    env["PYTHONPATH"] = str(Path(elspeth.__file__).resolve().parents[1])
+    result = subprocess.run(
+        runner.bootstrap_command("battery_admin_" + secrets.token_hex(6), str(data_dir)),
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (data_dir / "sessions.db").is_file()
+    assert sorted(elsewhere.iterdir()) == []
 
 
 def test_serve_runs_the_isolated_service_in_the_local_prompt_guard_mode(

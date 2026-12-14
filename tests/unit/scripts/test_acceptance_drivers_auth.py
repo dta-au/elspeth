@@ -24,6 +24,16 @@ BASE = "https://acceptance.example.test"
 DRIVER = Path(__file__).resolve().parents[3] / "deploy/azure-container-apps/scripts/acceptance.sh"
 
 
+# The body the instance sends with a 403 when the account lacks the deployment "user" role.
+ROLE_REQUIRED = {
+    "detail": {
+        "error_type": "user_role_required",
+        "detail": "A live deployment-wide user role is required for pipeline authoring and execution",
+    }
+}
+ADMISSION_REFUSED = {"detail": {"error_type": "composer_admission_refused", "detail": "refused"}}
+
+
 def refused_line(method: str, path: str) -> str:
     return (
         f'REFUSED: HTTP 403 at {method} {path}: this account lacks the deployment "user" role; '
@@ -71,9 +81,23 @@ def battery(tmp_path: Path, *argv: str) -> int:
 def test_a_403_from_the_api_is_refused_naming_the_user_role(
     tmp_path: Path, http: SimpleNamespace, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    http.routes[("POST", "/api/sessions")] = (403, {"detail": "Forbidden"})
+    http.routes[("POST", "/api/sessions")] = (403, ROLE_REQUIRED)
     assert battery(tmp_path, "api", "POST", "/api/sessions") == 1
     assert refused_line("POST", "/api/sessions") in capsys.readouterr().err.splitlines()
+
+
+@pytest.mark.parametrize(
+    "body,named",
+    [(ADMISSION_REFUSED, "composer_admission_refused"), ({"detail": "Forbidden"}, "forbidden")],
+)
+def test_any_other_403_is_refused_without_naming_the_user_role(
+    tmp_path: Path, http: SimpleNamespace, capsys: pytest.CaptureFixture[str], body: dict, named: str
+) -> None:
+    http.routes[("POST", "/api/sessions")] = (403, body)
+    assert battery(tmp_path, "api", "POST", "/api/sessions") == 1
+    err = capsys.readouterr().err.splitlines()
+    assert f"REFUSED: HTTP 403 at POST /api/sessions: {named}" in err
+    assert refused_line("POST", "/api/sessions") not in err
 
 
 @pytest.mark.parametrize("refusing", ["register", "login", "me"])
@@ -81,23 +105,23 @@ def test_ensure_account_refuses_a_403(tmp_path: Path, http: SimpleNamespace, cap
     if refusing == "me":
         (tmp_path / "state").mkdir()
         (tmp_path / "state" / "credentials.json").write_text(json.dumps({"access_token": secrets.token_hex(8)}))
-        http.routes[("GET", "/api/auth/me")] = (403, {"detail": "Forbidden"})
+        http.routes[("GET", "/api/auth/me")] = (403, ROLE_REQUIRED)
         expected = refused_line("GET", "/api/auth/me")
     else:
-        register = (403, {"detail": "Forbidden"}) if refusing == "register" else (200, {"status": "pending"})
+        register = (403, ROLE_REQUIRED) if refusing == "register" else (200, {"status": "pending"})
         http.routes[("POST", "/api/auth/register")] = register
-        http.routes[("POST", "/api/auth/login")] = (403, {"detail": "Forbidden"})
+        http.routes[("POST", "/api/auth/login")] = (403, ROLE_REQUIRED)
         expected = refused_line("POST", f"/api/auth/{refusing}")
     assert battery(tmp_path, "ensure-account") == 1
     assert expected in capsys.readouterr().err.splitlines()
 
 
-def run_graph(tmp_path: Path, http: SimpleNamespace, run_status: str, *flags: str) -> int:
+def run_graph(tmp_path: Path, http: SimpleNamespace, run_status: str, *flags: str, poll_status: int = 200) -> int:
     http.routes.update(
         {
             ("POST", "/api/sessions/session-1/validate"): (200, {"is_valid": True}),
             ("POST", "/api/sessions/session-1/execute"): (202, {"run_id": "run-1"}),
-            ("GET", "/api/runs/run-1"): (200, {"status": run_status}),
+            ("GET", "/api/runs/run-1"): (poll_status, {"status": run_status} if poll_status == 200 else {"detail": "error"}),
             ("GET", "/api/runs/run-1/diagnostics"): (200, {}),
             ("GET", "/api/runs/run-1/outputs"): (200, {}),
         }
@@ -136,6 +160,17 @@ def test_run_graph_exits_3_when_the_run_outlives_its_budget(
     assert sleeps == [12]
 
 
+@pytest.mark.parametrize("poll_status", [401, 404, 500])
+def test_run_graph_exits_1_when_the_status_poll_fails(
+    tmp_path: Path, http: SimpleNamespace, capsys: pytest.CaptureFixture[str], poll_status: int
+) -> None:
+    assert run_graph(tmp_path, http, "running", poll_status=poll_status) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert f"RUN POLL FAILED: HTTP {poll_status} for run run-1" in out
+    assert not any(line.startswith("TIMEOUT:") for line in out)
+    assert http.calls.count(("GET", "/api/runs/run-1")) == 1
+
+
 FAKE_CURL = r"""
 import json
 import os
@@ -146,7 +181,7 @@ args = sys.argv[1:]
 url = args[-1]
 statuses = json.loads(os.environ["FAKE_HTTP_STATUSES"])
 status = next(value for suffix, value in statuses.items() if url.endswith(suffix))
-pathlib.Path(args[args.index("--output") + 1]).write_text('{"detail": "fake"}')
+pathlib.Path(args[args.index("--output") + 1]).write_text(os.environ["FAKE_HTTP_BODY"])
 with open(os.environ["CURL_LOG"], "a") as log:
     log.write(json.dumps(args) + "\n")
 if "--write-out" in args:
@@ -156,8 +191,10 @@ sys.exit(22 if int(status) >= 400 and "--fail-with-body" in args else 0)
 """
 
 
-def shell(tmp_path: Path, statuses: dict[str, str], script: str, *args: str) -> tuple[subprocess.CompletedProcess[str], list]:
-    """Run the driver's functions (every line but its final ``main "$@"``) in real bash with a fake curl."""
+def shell(
+    tmp_path: Path, statuses: dict[str, str], script: str, *args: str, body: str = '{"detail": "fake"}'
+) -> tuple[subprocess.CompletedProcess[str], list]:
+    """Run the driver's functions (every line but its final ``main "$@"``) in real bash with a fake curl answering ``body``."""
     lines = DRIVER.read_text(encoding="utf-8").rstrip("\n").splitlines()
     assert lines[-1] == 'main "$@"'
     functions = tmp_path / "functions.sh"
@@ -172,6 +209,7 @@ def shell(tmp_path: Path, statuses: dict[str, str], script: str, *args: str) -> 
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "FAKE_HTTP_STATUSES": json.dumps(statuses),
+        "FAKE_HTTP_BODY": body,
         "CURL_LOG": str(log),
         "ELSPETH_ACCEPTANCE_BEARER_TOKEN": secrets.token_hex(16),
         "PREPARATION_ORIGIN": BASE,
@@ -189,18 +227,47 @@ def shell(tmp_path: Path, statuses: dict[str, str], script: str, *args: str) -> 
     return result, calls
 
 
-def api_post(tmp_path: Path, status: str, *expected: str) -> tuple[subprocess.CompletedProcess[str], list]:
+def api_post(
+    tmp_path: Path, status: str, *expected: str, answer: str = '{"detail": "fake"}'
+) -> tuple[subprocess.CompletedProcess[str], list]:
     body = tmp_path / "body.json"
     body.write_text("{}\n")
-    return shell(tmp_path, {"/api/sessions": status}, "api_post", "/api/sessions", str(body), str(tmp_path / "out.json"), *expected)
+    return shell(
+        tmp_path,
+        {"/api/sessions": status},
+        "api_post",
+        "/api/sessions",
+        str(body),
+        str(tmp_path / "out.json"),
+        *expected,
+        body=answer,
+    )
 
 
 @pytest.mark.parametrize("expected", [[], ["201"]])
 def test_api_post_refuses_a_403_as_user_role_missing(tmp_path: Path, expected: list[str]) -> None:
-    result, calls = api_post(tmp_path, "403", *expected)
+    result, calls = api_post(tmp_path, "403", *expected, answer=json.dumps(ROLE_REQUIRED))
+    assert len(calls) == 1
+    assert result.returncode == 1
+    assert "user_role_missing" in result.stderr.splitlines()
+    assert "http_forbidden" not in result.stderr.splitlines()
+
+
+@pytest.mark.parametrize("answer", [json.dumps(ADMISSION_REFUSED), '{"detail": "Forbidden"}', "<html>forbidden</html>"])
+@pytest.mark.parametrize("expected", [[], ["201"]])
+def test_api_post_refuses_any_other_403_as_http_forbidden(tmp_path: Path, expected: list[str], answer: str) -> None:
+    result, calls = api_post(tmp_path, "403", *expected, answer=answer)
+    assert len(calls) == 1
+    assert result.returncode == 1
+    assert "http_forbidden" in result.stderr.splitlines()
+    assert "user_role_missing" not in result.stderr.splitlines()
+
+
+def test_api_post_fails_on_an_http_error_with_no_expected_status(tmp_path: Path) -> None:
+    result, calls = api_post(tmp_path, "500")
     assert len(calls) == 1
     assert result.returncode != 0
-    assert "user_role_missing" in result.stderr.splitlines()
+    assert "http_request_failed" in result.stderr.splitlines()
 
 
 def test_api_post_accepts_a_201_with_no_expected_status(tmp_path: Path) -> None:
@@ -210,12 +277,15 @@ def test_api_post_accepts_a_201_with_no_expected_status(tmp_path: Path) -> None:
     assert "user_role_missing" not in result.stderr
 
 
-def test_prepare_auth_refuses_a_403_at_login_as_user_role_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_prepare_auth_fails_a_403_at_login_as_an_http_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Login never answers 403, so one there is an ordinary HTTP failure, even with a role-shaped body."""
     monkeypatch.delenv("ELSPETH_ACCEPTANCE_BEARER_TOKEN", raising=False)
     monkeypatch.setenv("ELSPETH_ACCEPTANCE_USERNAME", "acceptance-" + secrets.token_hex(4))
     monkeypatch.setenv("ELSPETH_ACCEPTANCE_PASSWORD", secrets.token_urlsafe(16))
     statuses = {"/api/auth/register": "409", "/api/auth/login": "403"}
-    result, calls = shell(tmp_path, statuses, "unset ELSPETH_ACCEPTANCE_BEARER_TOKEN; prepare_auth")
+    result, calls = shell(tmp_path, statuses, "unset ELSPETH_ACCEPTANCE_BEARER_TOKEN; prepare_auth", body=json.dumps(ROLE_REQUIRED))
     assert [call[-1].rsplit("/", 1)[-1] for call in calls] == ["register", "login"]
-    assert result.returncode == 1
-    assert "user_role_missing" in result.stderr.splitlines()
+    # curl --fail-with-body exits 22 on the 403; prepare_auth passes that code on.
+    assert result.returncode == 22
+    assert "http_request_failed" in result.stderr.splitlines()
+    assert "user_role_missing" not in result.stderr.splitlines()

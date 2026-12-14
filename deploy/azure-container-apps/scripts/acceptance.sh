@@ -4,7 +4,10 @@
 # The acceptance account (ELSPETH_ACCEPTANCE_USERNAME/PASSWORD, or the account
 # behind ELSPETH_ACCEPTANCE_BEARER_TOKEN) must already hold the deployment
 # "user" role, granted by an administrator of the instance. This script never
-# grants roles: an HTTP 403 from the API is refused with user_role_missing.
+# grants roles. Every HTTP 403 from the API is refused with exit 1: with
+# user_role_missing when its body's detail.error_type is user_role_required,
+# otherwise with http_forbidden. Login never answers 403, so a 403 there is an
+# ordinary HTTP failure.
 set -Eeuo pipefail
 umask 077
 
@@ -453,7 +456,6 @@ prepare_auth() (
     status=$(curl_capture --header 'Content-Type: application/json' --data-binary "@$scratch/login.json" \
       --output "$scratch/response.json" --write-out '%{http_code}' \
       "https://${APP_NAME}---a.${APP_DOMAIN}/api/auth/login") || login_rc=$?
-    if test "$status" = 403; then fail user_role_missing; exit 1; fi
     test "$login_rc" = 0 || exit "$login_rc"
   fi
   test "$status" = 200 || { fail authentication_failed; exit 1; }
@@ -470,8 +472,16 @@ api_post() (
   status=$(curl_capture --header "@$scratch/header" --header 'Content-Type: application/json' \
     --data-binary "@$body" --output "$out" --write-out '%{http_code}' \
     "${PREPARATION_ORIGIN:-https://${APP_NAME}---a.${APP_DOMAIN}}${path}") || rc=$?
-  # curl --fail-with-body still writes the status code: a 403 is refused before any other outcome.
-  if test "$status" = 403; then fail user_role_missing; exit 1; fi
+  # curl --fail-with-body still writes the status code and the body: a 403 is refused before any other outcome,
+  # naming the role only when the body says so (a body that is not that JSON is not that refusal).
+  if test "$status" = 403; then
+    if test "$(jq -er '.detail.error_type' "$out" 2>/dev/null)" = user_role_required; then
+      fail user_role_missing
+      exit 1
+    fi
+    fail http_forbidden
+    exit 1
+  fi
   test "$rc" = 0 || exit "$rc"
   if test -n "$expected_status" && test "$status" != "$expected_status"; then
     fail http_status_unexpected
