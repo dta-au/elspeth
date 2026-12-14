@@ -2,8 +2,9 @@
 
 Tools that the integration lead, the register keeper and every agent run against a
 lane folder. `scheduler.py` and `branch-drift.sh` are read-only: they measure; they
-never merge, push, fetch, write a ref or edit a register. `checkins.py set` is the
-one writer, and it writes only the check-in file it is given. None is part of the
+never merge, push, fetch, write a ref or edit a register. `checkins.py set` writes
+the check-in file it is given, and `register_edit.py` writes the register file it
+is given. None is part of the
 product: `.dockerignore` keeps this folder out of the image, and the default
 `pytest tests/` selection does not reach it.
 
@@ -12,6 +13,7 @@ product: `.dockerignore` keeps this folder out of the image, and the default
 | `scheduler.py` | Landing scheduler. Reads the branch and work-package registers and the `scheduler/*.tsv` side files, runs trial merges in a private object store, and writes `REPORT.md`, `ALERTS.tsv`, `TRANSITIONS.txt` and `last-run.json` into `<lane>/scheduler/`. |
 | `branch-drift.sh` | Compares `BRANCH-REGISTER.md` with local branches and worktrees and writes `BRANCH-DRIFT.md` beside the register. The scheduler runs it on a private copy of the register and folds its sections in as `DRIFT-*` alerts. |
 | `checkins.py` | Updates a named agent's check-in row or lists overdue check-ins. |
+| `register_edit.py` | Updates, inserts or repairs one row in a Markdown register. |
 
 The inputs and the exit codes are described in each tool's own header.
 
@@ -31,6 +33,31 @@ default. The controls can give it `--now ISO`.
 
 Exit 0 means success, 1 means overdue rows, 2 means a usage error, and 3 means
 an unreadable or invalid file or deadline, or a tool error.
+
+## register_edit.py
+
+Every operation takes `--file PATH` and optionally `--section S`. The section
+matches the first token of a heading, with an optional trailing dot. Select a
+section when the file has multiple tables.
+
+- `set --key K --column NAME --value V` changes one cell. With `--keep-before`
+  the cell becomes `V Before: <old text>` (just `V` when the old cell is empty).
+  `--replace OLD --with NEW` replaces a substring that occurs exactly once.
+- `add --after K --cell COL=VAL …` inserts a complete row immediately after
+  the anchor.
+- `rewrite --line N --key K --cell COL=VAL …` repairs a row whose raw line
+  starts with `| K |`. Supply every column for `add` and `rewrite`.
+
+`--key-column NAME` overrides the first column as the key. `set --key-token K`
+and `add --after-token K` match a whole whitespace-separated token instead of
+the full cell. Only the header and the edited row are validated because a
+register can contain unrelated malformed rows. A literal pipe in a cell is
+escaped as `\|` and read back as `|`. An exclusive lock on `PATH.lock` protects
+the atomic edit. Each operation prints the old and new row only after the file
+has been replaced.
+
+Exit 0 means success, 2 means a usage error, and 3 means a refused edit, an
+unreadable file, or a tool error.
 
 ## The integration line
 
@@ -148,6 +175,7 @@ This runs:
 - `test_scheduler.py`: the scheduler's control harness (`scheduler_controls.py`), then its mutants;
 - `test_branch_drift.py`: the drift control harness (`drift_controls.py`), then its mutants;
 - `test_checkins.py`: the check-in control harness (`checkins_controls.py`), then its mutants;
+- `test_register_edit.py`: the register editor control harness (`register_edit_controls.py`), then its mutants;
 - `test_private_text.py`: tracked text under this folder and `docs/maintainer` names no
   home path, runtime `$HOME`, or concrete lane or worktree folder.
 
@@ -160,7 +188,7 @@ another directory. From the repository root, for example:
 "$PWD/.agents/integration/scheduler.py" --drift
 "$PWD/.agents/integration/branch-drift.sh" --work <empty dir> [--only CASE]`. Every
 harness lists its names with `--list`, and `tests/mutants.py` takes
-`--tool scheduler|drift|checkins`. A mutant whose anchor is not found exactly once, or whose
+`--tool scheduler|drift|checkins|register-edit`. A mutant whose anchor is not found exactly once, or whose
 kill is a crash, counts as surviving. A crash is read from the whole output of every
 run in the control case (a Python traceback, a compile error, or the tool's
 crash-handler line), not from the tail the harness prints; a run that drives the tool
