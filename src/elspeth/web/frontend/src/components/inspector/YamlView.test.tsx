@@ -67,7 +67,9 @@ describe("YamlView", () => {
   beforeEach(async () => {
     useSessionStore.setState({
       activeSessionId: null,
+      sessions: [],
       compositionState: null,
+      earlierReleaseConversation: null,
       compositionProposals: [],
       staleProposalIds: [],
       // Reset the export sidecar binding (setState merges); the binding tests
@@ -85,6 +87,77 @@ describe("YamlView", () => {
     expect(
       screen.getByText("YAML will appear here once your pipeline has components."),
     ).toBeInTheDocument();
+  });
+
+  it.each([
+    {
+      scenario: "a hydrated session with no version in the export response",
+      title: "Sales Analysis",
+      compositionVersion: 7,
+      response: { yaml: "sources: {}" },
+      filename: "sales-analysis-v7.yaml",
+    },
+    {
+      scenario: "a refused session with no known version",
+      title: "Earlier Session",
+      compositionVersion: null,
+      response: { yaml: "sources: {}" },
+      filename: "earlier-session.yaml",
+    },
+    {
+      scenario: "an unsafe title",
+      title: " ../Quarterly\\SALES__--- 2026?. ",
+      compositionVersion: 7,
+      response: { yaml: "sources: {}" },
+      filename: "quarterly-sales-2026-v7.yaml",
+    },
+    {
+      scenario: "a title that sanitises to empty",
+      title: "🧪 / ? ---",
+      compositionVersion: 7,
+      response: { yaml: "sources: {}" },
+      filename: "a1b2c3d4-v7.yaml",
+    },
+    {
+      scenario: "a long title with a separator at the length limit",
+      title: `${"A".repeat(63)} / next`,
+      compositionVersion: 7,
+      response: { yaml: "sources: {}" },
+      filename: `${"a".repeat(63)}-v7.yaml`,
+    },
+  ])("names a YAML download for $scenario", async ({ title, compositionVersion, response, filename }) => {
+    const { fetchYaml } = await import("@/api/client");
+    vi.mocked(fetchYaml).mockResolvedValue(response);
+    const sessionId = "a1b2c3d4-1111-4111-8111-111111111111";
+    useSessionStore.setState({
+      activeSessionId: sessionId,
+      sessions: [{ id: sessionId, title, created_at: "", updated_at: "" }],
+      compositionState: compositionVersion === null ? null : makeState(compositionVersion),
+      earlierReleaseConversation: compositionVersion === null
+        ? "This session was recorded by an earlier release."
+        : null,
+    });
+
+    render(<YamlView />);
+    const download = await screen.findByRole("button", { name: "Download YAML file" });
+    expect(fetchYaml).toHaveBeenCalledWith(sessionId);
+
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:yaml");
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const filenames: string[] = [];
+    const clickAnchor = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(
+      function (this: HTMLAnchorElement) {
+        filenames.push(this.download);
+      },
+    );
+    try {
+      await userEvent.click(download);
+      expect(filenames).toEqual([filename]);
+    } finally {
+      clickAnchor.mockRestore();
+      revokeUrl.mockRestore();
+      createUrl.mockRestore();
+    }
   });
 
   it("surfaces a pending pipeline proposal instead of an empty YAML panel", () => {

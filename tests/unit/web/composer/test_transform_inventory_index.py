@@ -17,6 +17,7 @@ import pytest
 
 from elspeth.contracts.composer_planner_audit import ComposerPlannerInformationClass
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlRole, PluginCapability, WebConfigAuthority
 from elspeth.plugins.infrastructure.manager import PluginManager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -56,7 +57,7 @@ def _heavy_summary() -> PluginSummary:
         example_use=_LARGE,
         capability_tags=("llm",),
         policy_capabilities=(CapabilityDeclaration(PluginCapability.CONTENT_SAFETY, ControlRole.OUTPUT, True),),
-        composer_hints=(_LARGE,),
+        composer_hints=(ComposerHint(_LARGE),),
         secret_requirements=(PluginSecretRequirement(field="api_key", candidates=("OPENAI_API_KEY",)),),
     )
 

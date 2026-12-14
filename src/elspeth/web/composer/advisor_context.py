@@ -255,6 +255,12 @@ def advisor_request_transcript(arguments: AdvisorContextRequest) -> AdvisorVisib
     return review.transcript if review is not None else arguments.advisor_transcript
 
 
+def _advisor_delivery_transcript(transcript: AdvisorVisibleTranscript | None) -> AdvisorVisibleTranscript | None:
+    from elspeth.web.composer.hint_projection import project_advisor_transcript
+
+    return project_advisor_transcript(transcript) if transcript is not None else None
+
+
 def _advisor_user_sections(arguments: AdvisorContextRequest) -> tuple[str, ...]:
     """Build the exact variable user message sent to the advisor LLM.
 
@@ -308,7 +314,7 @@ def _advisor_user_sections(arguments: AdvisorContextRequest) -> tuple[str, ...]:
             + "\n"
             + _ADVISOR_UNTRUSTED_SUMMARY_END
         )
-    transcript = advisor_request_transcript(arguments)
+    transcript = _advisor_delivery_transcript(advisor_request_transcript(arguments))
     if transcript is not None:
         counts = transcript.history_by_age
         header = (
@@ -654,7 +660,7 @@ def advisor_user_content_parts(arguments: AdvisorContextRequest) -> tuple[Prompt
         section = sections[index]
         replacements[index] = tuple(PromptGuardContentPart(section[start : start + 8_000]) for start in range(0, len(section), 8_000))
         index += 1
-    transcript = advisor_request_transcript(arguments)
+    transcript = _advisor_delivery_transcript(advisor_request_transcript(arguments))
     if transcript is not None:
         section = sections[index]
         prefix = section.index(_ADVISOR_UNTRUSTED_SUMMARY_BEGIN) + len(_ADVISOR_UNTRUSTED_SUMMARY_BEGIN) + 1

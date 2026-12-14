@@ -19,7 +19,10 @@ The full history is in the repository's releases and commit history.
 - Web settings that authorise secret wiring (`secret_wiring_allowlist`) to an option a plugin declares as written to output, or to a key inside one, are refused when the settings load. Remove or retarget such a rule before upgrading.
 - Textract replay refuses archives whose Textract calls were recorded before this release, because they carry no record of which in-flight call each follower joined. Re-run the original pipeline to produce a replayable archive.
 - Execution refuses an existing unreadable saved graph with HTTP 500 (`audit_integrity_error`) before starting a run. A missing state still returns HTTP 404, and policy refusals for readable graphs keep their existing status.
-- Sessions recorded before 0.8.21 that contain a refused Composer tool call stored in the old audit-envelope format no longer render their conversation. The Web Composer says the session or fork was recorded by an earlier release; choose Start a new session to continue. Keep the original store and use the release that recorded it to view that conversation. This release does not migrate those rows.
+- Composer conversations with tool calls recorded by an earlier release (every such 0.8.16 to 0.8.20 session) cannot show their transcript or continue in this release. The message listing, new messages and forks answer HTTP 409 (`session_conversation_earlier_release`) with "This session was recorded by an earlier release. Start a new session to continue in this release.", and the session's banner offers the pipeline's YAML export. The pipeline, its YAML export and its runs stay readable. Keep the original store and use the release that recorded it to view that conversation. This release does not migrate those rows.
+- A stored Composer tool call whose recorded hashes no longer match its stored content is reported as an audit integrity error (HTTP 500 `audit_integrity_error`) by the message listing and by fork, where the listing showed it as a normal result before.
+- With `include_tool_rows=true`, the message listing's tool envelopes name their digests `stored_payload_hash`, `stored_display_arguments_hash` and `stored_display_result_hash` (on a fallback receipt, `stored_arguments_hash`, `stored_result_hash` and `stored_authority_arguments_hash`). API clients reading the earlier names must change.
+- Finish interrupted web runs before upgrading. This release changes plugin code, so the plugin policy hash of a deployment that authorises an affected plugin changes. A web run admitted under 0.8.20 is then refused on resume as `POLICY_CHANGED`: drain in-flight web runs before upgrading, or run them again afterwards.
 - Flat and stored semantic proposals with an explicit null metadata description are refused. Reconstruct a pending proposal that carries one before accepting it.
 - MCP clients must inspect prompt targets again after a change, checkout or server restart before an exact substring edit.
 - `change_substring` accepts only inline prompt targets. A stored or replayed call with a file target is refused at argument admission.
@@ -50,10 +53,16 @@ The full history is in the repository's releases and commit history.
 
 ### Changed
 
+- Composer plugin hints now carry the tools they depend on. Model and MCP tool results include only the hints whose tools the request offers, as plain text; the catalog API and the `elspeth plugins` commands return every hint as text.
+- Knob schemas report defaults in their field's type (a float default authored as `90` is reported as `90.0`).
+- JSON-mode CLI output keeps stdout to JSON; `.env` warnings are written to stderr.
 - The Composer advisor's hint and checkpoint requests are built as one typed, immutable record with a fixed set of triggers, in place of an untyped argument mapping; ownership of transcripts, reviews and summary parts is checked when the record is built. The provider request is unchanged.
 
 ### Fixed
 
+- Resolving an interpretation for a plugin with composer hints no longer fails with a server error.
+- The YAML export from a refused session's banner now opens the YAML view and names the file after the session.
+- A turn refused for earlier-release stored data during its audit or settlement step now returns the earlier-release refusal instead of a server error, and the session shows the earlier-release banner when the refusal arrives through a running composer operation.
 - Inline file custody now confirms, after it re-reads a settled file, that the composer still holds the session. When another server instance took the session over during that check, custody could report a file the new owner had legitimately changed or removed as an audit integrity failure, or report a file as settled for a request that no longer held the session. It now reports that the session was lost, and the request ends with the ordinary "reload and resubmit" message.
 - A quarantined source row holding a value the audit trail cannot store (invalid UTF-8 text, sets, non-text keys, unsupported objects, out-of-range numbers) no longer ends the run. The stored and sink copy holds null in place of that value, and the source quarantine record lists each replaced value's location, type and a bounded description.
 - Composer tool calls that complete with a refusal are recorded as failed operations, with their result kept and no revision change; MCP returns them with `isError`. Conversation history shows them as rejected, with guidance.

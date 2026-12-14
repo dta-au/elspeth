@@ -16,6 +16,7 @@ from pydantic import JsonValue
 
 from elspeth.contracts.enums import AuditCharacteristic
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlRole, PluginCapability, WebConfigAuthority
 from elspeth.web.catalog.schemas import AggregationOutputMode, ConfigFieldSummary, PluginSecretRequirement, PluginSummary
 from elspeth.web.composer._response_json import FrozenResponseJSON, encode_response_json, parse_frozen_response_json, parse_response_json
@@ -90,7 +91,7 @@ class InventoryPlugin:
     web_config_authority: WebConfigAuthority
     policy_capabilities: tuple[CapabilityDeclaration, ...]
     audit_characteristics: tuple[AuditCharacteristic, ...]
-    composer_hints: tuple[str, ...]
+    composer_hints: tuple[ComposerHint, ...]
     secret_requirements: tuple[InventorySecretRequirement, ...]
 
 
@@ -271,7 +272,7 @@ def _plugin(value: object) -> InventoryPlugin:
         authority,
         tuple(_capability(item) for item in _items(row["policy_capabilities"])),
         tuple(characteristics),
-        _texts(row["composer_hints"]),
+        tuple(admit_composer_hint(item) for item in _items(row["composer_hints"])),
         tuple(_secret(item) for item in _items(row["secret_requirements"])),
     )
 
@@ -334,7 +335,7 @@ def _plugin_wire(value: InventoryPlugin) -> dict[str, JsonValue]:
             for item in value.policy_capabilities
         ],
         "audit_characteristics": [item.value for item in value.audit_characteristics],
-        "composer_hints": list(value.composer_hints),
+        "composer_hints": [cast(JsonValue, hint.to_wire()) for hint in value.composer_hints],
         "secret_requirements": [{"field": item.field, "candidates": list(item.candidates)} for item in value.secret_requirements],
     }
 

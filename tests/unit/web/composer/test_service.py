@@ -239,38 +239,17 @@ def _advisor_checkpoint_reply(*, verdict: Literal["CLEAN", "FLAGGED"], findings:
     return json.dumps({"verdict": verdict, "category": "other", "steps": [], "findings": findings, "note": note})
 
 
-class _ReconciliationLLMScript:
-    """Finite provider replies with prompts captured before the loop appends to them."""
-
-    def __init__(self, *responses: _AdmittedLLMCompletion) -> None:
-        self.responses = responses
-        self._responses = iter(responses)
-        self.prompts: list[list[dict[str, Any]]] = []
-
-    async def respond(
-        self,
-        messages: list[dict[str, Any]],
-        _tools: list[dict[str, Any]],
-        *,
-        provider_custody: object | None = None,
-        credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-    ) -> _AdmittedLLMCompletion:
-        self.prompts.append(deepcopy(messages))
-        return next(self._responses)
-
-
-def _assert_reconciliation_turn(mock_llm: AsyncMock, script: _ReconciliationLLMScript) -> None:
+def _assert_reconciliation_turn(mock_llm: AsyncMock, tool_response: FakeLLMResponse) -> list[list[dict[str, Any]]]:
     """Require exact tool feedback without the retired lexical PRIMARY retry."""
-    assert mock_llm.await_count == len(script.responses) == 2
-    assert len(script.prompts) == 2
-    prompt = script.prompts[1][-1]
+    assert mock_llm.await_count == 2
+    prompts = [call.kwargs["messages"] for call in mock_llm.call_args_list]
+    assert len(prompts) == 2
+    prompt = prompts[1][-1]
     assert prompt["role"] == "tool"
-    calls = script.responses[0].tool_batch.calls
-    assert len(calls) == 1
+    calls = tool_response.choices[0].message.tool_calls
+    assert calls is not None and len(calls) == 1
     assert prompt["tool_call_id"] == calls[0].id
+    return prompts
 
 
 class _PlannerPublicationLLMScript:
@@ -1358,7 +1337,7 @@ class TestComposerTextOnlyResponse:
         settings = _make_settings()
         service, session_id = _composer_service_with_session(catalog, settings)
         state = _empty_state()
-        failed_set_pipeline = _make_llm_response(
+        failed_set_pipeline = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad_pipeline",
@@ -1373,14 +1352,12 @@ class TestComposerTextOnlyResponse:
             ],
         )
         final_prose = "I tried to build it, but the workflow is still conceptual."
-        text_response = _make_llm_response(content=final_prose)
+        text_response = _make_raw_llm_response(content=final_prose)
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(failed_set_pipeline, text_response)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(failed_set_pipeline, text_response)) as mock_llm:
             result = await service.compose("Build the CSV workflow now.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        _assert_reconciliation_turn(mock_llm, failed_set_pipeline)
 
         assert result.state.version == state.version
         assert result.raw_assistant_content == final_prose
@@ -2441,13 +2418,13 @@ class TestComposerMultiTurnToolCalls:
         )
 
         # Turn 1: no tool calls -> END advisor gate runs, FLAGGED.
-        turn1 = _make_llm_response(content="Looks ready to me.")
+        turn1 = _make_raw_llm_response(content="Looks ready to me.")
         # Turn 2: a genuine repair tool call.
-        turn2 = _make_llm_response(
+        turn2 = _make_raw_llm_response(
             tool_calls=[{"id": "c1", "name": "set_metadata", "arguments": {"patch": {"name": "Repaired"}}}],
         )
         # Turn 3: no tool calls again -> END advisor gate re-runs, CLEAN -> finalize.
-        turn3 = _make_llm_response(content="The pipeline name is now Repaired.")
+        turn3 = _make_raw_llm_response(content="The pipeline name is now Repaired.")
         reviews: list[AdvisorPublicationReview] = []
 
         async def _fake_advisor_checkpoint(*_args: object, **kwargs: Any) -> AdvisorCheckpointVerdict:
@@ -2465,30 +2442,14 @@ class TestComposerMultiTurnToolCalls:
                 publication_binding=review.binding,
             )
 
-        responses = iter([turn1, turn2, turn3])
-        captured_messages: list[list[dict[str, Any]]] = []
-
-        async def _fake_call_llm(
-            messages: list[dict[str, Any]],
-            _tools: list[dict[str, Any]],
-            *,
-            provider_custody: object | None = None,
-            credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-        ) -> Any:
-            captured_messages.append(list(messages))
-            return next(responses)
-
         passing_preflight = ValidationResult(is_valid=True, checks=[], errors=[])
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(turn1, turn2, turn3)) as sdk,
             patch.object(service._preflight, "runtime_preflight", return_value=passing_preflight),
             patch.object(service._advisor_checkpoint, "_run_advisor_checkpoint", autospec=True, side_effect=_fake_advisor_checkpoint),
         ):
-            mock_llm.side_effect = _fake_call_llm
             result = await service.compose("Review this pipeline", [], state, session_id=session_id)
+        captured_messages = [call.kwargs["messages"] for call in sdk.call_args_list]
 
         assert len(reviews) == 2 and reviews[0].binding != reviews[1].binding
         assert result.state.metadata.name == "Repaired"
@@ -2515,7 +2476,7 @@ class TestComposerMultiTurnToolCalls:
         assert len(captured_messages[2]) == len(captured_messages[1])
         assert superseded_reply not in captured_messages[2]
         # Every message present in turn 2's context OTHER than that exchange
-        # survives verbatim (by identity) into turn 3's context — the drain
+        # survives verbatim into turn 3's context — the drain
         # removed exactly the pair and touched nothing else.
         turn2_minus_exchange = captured_messages[1][:-2]
         assert captured_messages[2][: len(turn2_minus_exchange)] == turn2_minus_exchange
@@ -3181,19 +3142,18 @@ class TestComposerMultiTurnToolCalls:
             version=1,
         )
 
-        turn1 = _make_llm_response(content="Looks ready to me.")
+        turn1 = _make_raw_llm_response(content="Looks ready to me.")
         # Turn 2: discovery only — no mutation. Must NOT drain.
-        turn2 = _make_llm_response(tool_calls=[{"id": "c1", "name": "list_sources", "arguments": {}}])
+        turn2 = _make_raw_llm_response(tool_calls=[{"id": "c1", "name": "list_sources", "arguments": {}}])
         # Turn 3: a metadata mutation drains the exchange, but cannot repair
         # the missing output or authorize a completion claim.
-        turn3 = _make_llm_response(
+        turn3 = _make_raw_llm_response(
             tool_calls=[{"id": "c2", "name": "set_metadata", "arguments": {"patch": {"name": "Repaired"}}}],
         )
         # The final no-tool reply requires a new independent END review.
-        turn4 = _make_llm_response(content="Pipeline is ready.")
+        turn4 = _make_raw_llm_response(content="Pipeline is ready.")
         replies = [turn1, turn2, *([turn3] if mutate_after_discovery else []), turn4]
         responses = iter(replies)
-        captured_messages: list[list[dict[str, Any]]] = []
         sessions = service._require_sessions_service()
         reviews: list[dict[str, Any]] = []
         revision_snapshots: list[tuple[tuple[str, int, dict[str, Any]], ...]] = []
@@ -3208,21 +3168,6 @@ class TestComposerMultiTurnToolCalls:
                         .order_by(composition_states_table.c.version)
                     )
                 )
-
-        async def _fake_call_llm(
-            messages: list[dict[str, Any]],
-            _tools: list[dict[str, Any]],
-            *,
-            provider_custody: object | None = None,
-            credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-        ) -> Any:
-            assert len(captured_messages) < len(replies), "Only the original finite primary responses are supplied"
-            captured_messages.append(deepcopy(messages))
-            revision_snapshots.append(saved_revisions())
-            return next(responses)
 
         async def review_completion(**kwargs: Any) -> Any:
             assert kwargs["model"] == settings.composer_advisor_model
@@ -3265,22 +3210,29 @@ class TestComposerMultiTurnToolCalls:
                 usage={"prompt_tokens": 10, "completion_tokens": 20},
             )
 
+        async def provider_completion(**kwargs: Any) -> Any:
+            if "response_format" in kwargs:
+                return await review_completion(**kwargs)
+            assert len(revision_snapshots) < len(replies), "Only the original finite primary responses are supplied"
+            revision_snapshots.append(saved_revisions())
+            return next(responses)
+
         passing_preflight = ValidationResult(is_valid=True, checks=[], errors=[])
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
             patch.object(service._preflight, "runtime_preflight", return_value=passing_preflight) as preflight,
             patch.object(
                 service._advisor_checkpoint,
                 "_run_advisor_checkpoint",
                 side_effect=_REAL_RUN_ADVISOR_CHECKPOINT.__get__(service._advisor_checkpoint, AdvisorCheckpointOwner),
             ) as checkpoints,
-            patch.object(litellm, "acompletion", side_effect=review_completion) as advisor_sdk,
+            patch("litellm.acompletion", side_effect=provider_completion) as sdk,
         ):
-            mock_llm.side_effect = _fake_call_llm
             result = await service.compose("Review this pipeline", [], state, session_id=session_id)
 
-        assert len(captured_messages) == mock_llm.await_count == 3 + int(mutate_after_discovery)
-        assert checkpoints.await_count == advisor_sdk.await_count == len(reviews) == settings.composer_advisor_checkpoint_max_passes == 2
+        captured_messages = [call.kwargs["messages"] for call in sdk.await_args_list if "response_format" not in call.kwargs]
+        advisor_calls = [call for call in sdk.await_args_list if "response_format" in call.kwargs]
+        assert len(captured_messages) == len(revision_snapshots) == 3 + int(mutate_after_discovery)
+        assert checkpoints.await_count == len(advisor_calls) == len(reviews) == settings.composer_advisor_checkpoint_max_passes == 2
         bindings = [call.kwargs["publication_review"].binding for call in checkpoints.await_args_list]
         assert all(call.kwargs["phase"] == "end" for call in checkpoints.await_args_list)
         owned_reviews = [json.loads(call.kwargs["publication_review"].payload_json) for call in checkpoints.await_args_list]
@@ -3396,11 +3348,11 @@ class TestComposerMultiTurnToolCalls:
             version=1,
         )
 
-        turn1 = _make_llm_response(content="Looks ready to me.")
-        turn2 = _make_llm_response(
+        turn1 = _make_raw_llm_response(content="Looks ready to me.")
+        turn2 = _make_raw_llm_response(
             tool_calls=[{"id": "c1", "name": "set_metadata", "arguments": {"patch": {"name": "Repaired"}}}],
         )
-        turn3 = _make_llm_response(content="Should be fine now.")
+        turn3 = _make_raw_llm_response(content="Should be fine now.")
 
         verdicts = iter(
             [
@@ -3412,30 +3364,14 @@ class TestComposerMultiTurnToolCalls:
         async def _fake_advisor_checkpoint(*_args: object, **_kwargs: object) -> AdvisorCheckpointVerdict:
             return next(verdicts)
 
-        responses = iter([turn1, turn2, turn3])
-        captured_messages: list[list[dict[str, Any]]] = []
-
-        async def _fake_call_llm(
-            messages: list[dict[str, Any]],
-            _tools: list[dict[str, Any]],
-            *,
-            provider_custody: object | None = None,
-            credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-        ) -> Any:
-            captured_messages.append(list(messages))
-            return next(responses)
-
         passing_preflight = ValidationResult(is_valid=True, checks=[], errors=[])
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(turn1, turn2, turn3)) as sdk,
             patch.object(service._preflight, "runtime_preflight", return_value=passing_preflight),
             patch.object(service._advisor_checkpoint, "_run_advisor_checkpoint", side_effect=_fake_advisor_checkpoint),
         ):
-            mock_llm.side_effect = _fake_call_llm
             result = await service.compose("Review this pipeline", [], state, session_id=session_id)
+        captured_messages = [call.kwargs["messages"] for call in sdk.call_args_list]
 
         # Completion remains withheld, while the already-green runtime shape
         # stays truthful about authoring and execution readiness.
@@ -3833,7 +3769,7 @@ class TestComposerErrorHandling:
         missing_detail = ", ".join(missing)
 
         # Turn 1: set_source with missing required field
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad",
@@ -3843,14 +3779,12 @@ class TestComposerErrorHandling:
             ],
         )
         # Turn 2: text
-        text = _make_llm_response(content="No pipeline changes were saved.")
+        text = _make_raw_llm_response(content="No pipeline changes were saved.")
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm:
             result = await service.compose("Set up the pipeline.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        _assert_reconciliation_turn(mock_llm, bad_call)
 
         _assert_no_mutation_empty_state_blocker(
             result,
@@ -3882,7 +3816,7 @@ class TestComposerErrorHandling:
         state = _empty_state()
 
         # Turn 1: tool call that triggers ToolArgumentError from Tier 3 type guard
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad",
@@ -3897,7 +3831,7 @@ class TestComposerErrorHandling:
             ],
         )
         # Turn 2: LLM self-corrects
-        text = _make_llm_response(content="Fixed.")
+        text = _make_raw_llm_response(content="Fixed.")
 
         with (
             patch(
@@ -3908,13 +3842,11 @@ class TestComposerErrorHandling:
                     actual_type="int",
                 ),
             ),
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm,
         ):
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
             result = await service.compose("Set up the pipeline.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        _assert_reconciliation_turn(mock_llm, bad_call)
 
         _assert_no_mutation_empty_state_blocker(
             result,
@@ -3936,7 +3868,7 @@ class TestComposerErrorHandling:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad",
@@ -3975,21 +3907,19 @@ class TestComposerErrorHandling:
                 }
             ],
         )
-        text = _make_llm_response(content="Recovered.")
+        text = _make_raw_llm_response(content="Recovered.")
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm:
             result = await service.compose("Set up the pipeline.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, bad_call)
 
         _assert_no_mutation_empty_state_blocker(
             result,
             tool_name="set_pipeline",
             expected_detail="source.plugin",
         )
-        tool_msg = script.prompts[1][-1]
+        tool_msg = prompts[1][-1]
         error_content = json.loads(tool_msg["content"])
         assert "source.plugin" in error_content["error"]
         assert "missing required" in error_content["error"].lower()
@@ -4015,7 +3945,7 @@ class TestComposerErrorHandling:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        good_call = _make_llm_response(
+        good_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_ok",
@@ -4060,18 +3990,16 @@ class TestComposerErrorHandling:
                 }
             ],
         )
-        text = _make_llm_response(content="No pipeline changes were saved.")
+        text = _make_raw_llm_response(content="No pipeline changes were saved.")
         passing_preflight = ValidationResult(is_valid=True, checks=[], errors=[])
 
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(good_call, text)) as mock_llm,
             patch.object(service._preflight, "runtime_preflight", return_value=passing_preflight),
         ):
-            script = _ReconciliationLLMScript(good_call, text)
-            mock_llm.side_effect = script.respond
             result = await service.compose("Setup", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, good_call)
 
         # The pre-dispatch validator must not have rejected the call.
         # Verify by inspecting the tool-result message content: the
@@ -4079,7 +4007,7 @@ class TestComposerErrorHandling:
         # ``error`` field starts with ``Tool 'set_pipeline' missing required
         # argument(s):``. A no-inline payload must not trigger that path,
         # regardless of what the tool handler returns afterwards.
-        tool_msg = script.prompts[1][-1]
+        tool_msg = prompts[1][-1]
         assert tool_msg["role"] == "tool"
         error_content = json.loads(tool_msg["content"])
         assert type(error_content) is dict
@@ -4105,7 +4033,7 @@ class TestComposerErrorHandling:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        partial_call = _make_llm_response(
+        partial_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_partial",
@@ -4146,21 +4074,19 @@ class TestComposerErrorHandling:
                 }
             ],
         )
-        text = _make_llm_response(content="Adjusted.")
+        text = _make_raw_llm_response(content="Adjusted.")
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(partial_call, text)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(partial_call, text)) as mock_llm:
             result = await service.compose("Set up the pipeline.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, partial_call)
 
         _assert_no_mutation_empty_state_blocker(
             result,
             tool_name="set_pipeline",
             expected_detail="source.inline_blob.mime_type, source.inline_blob.content",
         )
-        tool_msg = script.prompts[1][-1]
+        tool_msg = prompts[1][-1]
         error_content = json.loads(tool_msg["content"])
         assert "source.inline_blob.mime_type" in error_content["error"]
         assert "source.inline_blob.content" in error_content["error"]
@@ -4223,7 +4149,7 @@ class TestComposerErrorHandling:
         state = _empty_state()
 
         # set_source requires plugin, on_success, options, on_validation_failure
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -4232,17 +4158,15 @@ class TestComposerErrorHandling:
                 }
             ],
         )
-        text = _make_llm_response(content="Ok.")
+        text = _make_raw_llm_response(content="Ok.")
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm:
             await service.compose("Setup", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, bad_call)
 
         # Verify the error message sent back to the LLM mentions the missing keys
-        tool_msg = script.prompts[1][-1]  # last message in second call
+        tool_msg = prompts[1][-1]  # last message in second call
         error_content = json.loads(tool_msg["content"])
         assert "on_success" in error_content["error"]
         assert "missing required" in error_content["error"].lower()
@@ -4256,7 +4180,7 @@ class TestComposerErrorHandling:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad",
@@ -4265,20 +4189,18 @@ class TestComposerErrorHandling:
                 }
             ],
         )
-        text = _make_llm_response(content="Recovered.")
+        text = _make_raw_llm_response(content="Recovered.")
 
         with (
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 wraps=_execute_tool,
             ) as mock_execute_tool,
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm,
         ):
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
             result = await service.compose("Set up the pipeline.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, bad_call)
 
         _assert_no_mutation_empty_state_blocker(
             result,
@@ -4286,7 +4208,7 @@ class TestComposerErrorHandling:
             expected_detail="arguments (",
         )
         mock_execute_tool.assert_not_called()
-        tool_msg = script.prompts[1][-1]
+        tool_msg = prompts[1][-1]
         error_content = json.loads(tool_msg["content"])
         assert "arguments must be a JSON object" in error_content["error"]
 
@@ -6791,7 +6713,7 @@ class TestPluginBugCrashesFromToolExecution:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -6805,10 +6727,10 @@ class TestPluginBugCrashesFromToolExecution:
                 }
             ],
         )
-        text = _make_llm_response(content="Got it, trying again.")
+        text = _make_raw_llm_response(content="Got it, trying again.")
 
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(valid_call, text)) as mock_llm,
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ToolArgumentError(
@@ -6818,14 +6740,12 @@ class TestPluginBugCrashesFromToolExecution:
                 ),
             ),
         ):
-            script = _ReconciliationLLMScript(valid_call, text)
-            mock_llm.side_effect = script.respond
             result = await service.compose("Setup", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, valid_call)
 
         assert isinstance(result, ComposerResult)
-        second_call_messages = script.prompts[1]
+        second_call_messages = prompts[1]
         tool_messages = [m for m in second_call_messages if m.get("role") == "tool"]
         assert len(tool_messages) == 1
         error_payload = json.loads(tool_messages[0]["content"])
@@ -6875,7 +6795,7 @@ class TestPluginBugCrashesFromToolExecution:
 
         service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings())
         state = _empty_state()
-        tool_call = _make_llm_response(
+        tool_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -6889,7 +6809,7 @@ class TestPluginBugCrashesFromToolExecution:
                 }
             ],
         )
-        text = _make_llm_response(content="Got it.")
+        text = _make_raw_llm_response(content="Got it.")
         leaky = ToolArgumentError(
             argument=f"field_{canary}",
             expected=f"the secret path /srv/{canary}",
@@ -6903,21 +6823,19 @@ class TestPluginBugCrashesFromToolExecution:
         BaseException.__setattr__(leaky, "_tool_argument_error_sealed", False)
 
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(tool_call, text)) as mock_llm,
             patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=leaky),
         ):
-            script = _ReconciliationLLMScript(tool_call, text)
-            mock_llm.side_effect = script.respond
             result = await service.compose("Setup", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, tool_call)
 
-        second_call_messages = script.prompts[1]
+        second_call_messages = prompts[1]
         prompt_blob = json.dumps(second_call_messages, sort_keys=True)
         audit_blob = json.dumps([invocation.to_dict() for invocation in result.tool_invocations], sort_keys=True)
         assert canary not in prompt_blob
         assert loc_canary not in prompt_blob
-        all_prompts_blob = json.dumps(script.prompts, sort_keys=True)
+        all_prompts_blob = json.dumps(prompts, sort_keys=True)
         assert canary not in all_prompts_blob
         assert loc_canary not in all_prompts_blob
         assert canary not in audit_blob
@@ -8168,7 +8086,7 @@ class TestToolArgumentErrorAcrossThreadBoundary:
         )
         state = _empty_state()
 
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad",
@@ -8181,14 +8099,12 @@ class TestToolArgumentErrorAcrossThreadBoundary:
                 }
             ],
         )
-        text = _make_llm_response(content="Fixed.")
+        text = _make_raw_llm_response(content="Fixed.")
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm:
             result = await service.compose("Set up the pipeline.", [], state, session_id=self.session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, bad_call)
 
         assert result.state == state
         assert result.runtime_preflight is None
@@ -8200,7 +8116,7 @@ class TestToolArgumentErrorAcrossThreadBoundary:
         assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
         _assert_checkpoint_reply(result, "Fixed.", count=0)
         assert "pipeline is still empty" not in result.message
-        second_call_messages = script.prompts[1]
+        second_call_messages = prompts[1]
         tool_messages = [m for m in second_call_messages if m.get("role") == "tool"]
         assert len(tool_messages) == 1
         error_content = json.loads(tool_messages[0]["content"])
@@ -8254,7 +8170,7 @@ class TestToolArgumentErrorAcrossThreadBoundary:
             )
         blob_id = create_result.data["blob_id"]
 
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad",
@@ -8267,21 +8183,19 @@ class TestToolArgumentErrorAcrossThreadBoundary:
                 }
             ],
         )
-        text = _make_llm_response(content="Fixed.")
+        text = _make_raw_llm_response(content="Fixed.")
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm:
             result = await service.compose("Set up the pipeline.", [], state, session_id=self.session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, bad_call)
 
         _assert_no_mutation_empty_state_blocker(
             result,
             tool_name="set_source_from_blob",
             expected_detail="ToolArgumentError",
         )
-        second_call_messages = script.prompts[1]
+        second_call_messages = prompts[1]
         tool_messages = [m for m in second_call_messages if m.get("role") == "tool"]
         assert len(tool_messages) == 1
         error_content = json.loads(tool_messages[0]["content"])

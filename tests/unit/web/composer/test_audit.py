@@ -2,7 +2,7 @@
 
 Pin the invariants:
 - record() / invocations snapshot semantics (mutation after snapshot doesn't affect snapshot)
-- audit_envelope produces the correct {_kind: "audit", invocation: {...}} shape
+- the redacted writer produces the public chat invocation envelope
 - thread-safe append under concurrent record() calls
 - resolve_session is a no-op (Protocol conformance)
 """
@@ -41,7 +41,6 @@ from elspeth.web.composer.audit import (
     PrivateCandidateWithoutResult,
     PrivateCandidateWithResult,
     PrivatePlannerCandidate,
-    audit_envelope,
     begin_dispatch,
     dispatch_with_audit,
     interleave_planner_audit_records,
@@ -49,6 +48,7 @@ from elspeth.web.composer.audit import (
     planner_attempt_audit_envelope,
     planner_attempt_audit_summary,
 )
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.pipeline_commit import _bind_executor_content_hash
 
 
@@ -440,8 +440,8 @@ def test_resolve_session_is_no_op() -> None:
 
 def test_audit_envelope_kind_discriminator() -> None:
     """Every audit envelope must carry the _kind: 'audit' discriminator."""
-    inv = _make_invocation(1)
-    env = audit_envelope(inv)
+    inv = replace(_make_invocation(1), tool_name="unregistered_test_tool")
+    _, env = redacted_tool_invocation_content_and_envelope(inv)
     assert env["_kind"] == "audit"
     assert "invocation" in env
     inv_payload = env["invocation"]
@@ -454,8 +454,8 @@ def test_audit_envelope_kind_discriminator() -> None:
 
 def test_audit_envelope_invocation_is_json_serializable() -> None:
     """The envelope must round-trip through json.dumps without raising."""
-    inv = _make_invocation(1)
-    env = audit_envelope(inv)
+    inv = replace(_make_invocation(1), tool_name="unregistered_test_tool")
+    _, env = redacted_tool_invocation_content_and_envelope(inv)
     serialized = json.dumps(env)
     round_tripped = json.loads(serialized)
     assert round_tripped["_kind"] == "audit"

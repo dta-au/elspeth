@@ -38,6 +38,8 @@ from elspeth.composer_mcp.session import (
     SessionNotFoundError,
     _validate_session_id,
 )
+from elspeth.composer_mcp.session_tools import SESSION_TOOL_DEFS as _SESSION_TOOL_DEFS
+from elspeth.composer_mcp.session_tools import SESSION_TOOL_NAMES as _SESSION_TOOL_NAMES
 from elspeth.contracts.composer_audit import (
     ComposerToolInvocation,
     ComposerToolRecorder,
@@ -45,6 +47,7 @@ from elspeth.contracts.composer_audit import (
     ToolArgumentErrorCategory,
 )
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -53,6 +56,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.audit import CREDENTIAL_REFUSAL_ERROR_MESSAGE
+from elspeth.web.composer.discovery_response import HINT_DISCOVERY_RESPONSE_CONTRACTS, admit_discovery_result
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import redact_source_storage_path
@@ -68,6 +72,7 @@ from elspeth.web.composer.tools import (
     validate_composer_file_sink_collision_policy,
 )
 from elspeth.web.composer.tools._dispatch import _validate_tool_arguments, require_arguments_conform_to_schema
+from elspeth.web.composer.tools._registry import response_contract_for
 from elspeth.web.composer.yaml_generator import (
     generate_public_composition_dict,
     generate_public_yaml,
@@ -122,82 +127,6 @@ class _ValidationPayload(TypedDict):
 # Composer tools exposed via MCP (excludes blob and secret tools).
 _COMPOSER_TOOL_NAMES: frozenset[str] = frozenset(_DISCOVERY_TOOLS) | frozenset(_MUTATION_TOOLS)
 
-# Session tool definitions (added on top of filtered composer tools).
-_SESSION_TOOL_DEFS: list[dict[str, Any]] = [
-    {
-        "name": "new_session",
-        "description": "Create a new empty composition session. Returns session_id.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "Pipeline name (default: 'Untitled Pipeline').",
-                },
-            },
-            "required": [],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "save_session",
-        "description": "Save the current composition state to a session file.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "session_id": {
-                    "type": "string",
-                    "description": "Session ID to save to.",
-                },
-            },
-            "required": ["session_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "load_session",
-        "description": "Load a previously saved composition session.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "session_id": {
-                    "type": "string",
-                    "description": "Session ID to load.",
-                },
-            },
-            "required": ["session_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "list_sessions",
-        "description": "List all saved composition sessions.",
-        "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
-    },
-    {
-        "name": "delete_session",
-        "description": "Delete a saved composition session.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "session_id": {
-                    "type": "string",
-                    "description": "Session ID to delete.",
-                },
-            },
-            "required": ["session_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "generate_yaml",
-        "description": "Generate ELSPETH pipeline YAML from the current composition state.",
-        "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
-    },
-]
-
-_SESSION_TOOL_NAMES: frozenset[str] = frozenset(d["name"] for d in _SESSION_TOOL_DEFS)
-
 
 # The closed-root schema each session tool advertises is also the one that
 # admits its calls (``_dispatch_tool``), as the registry schema does for the
@@ -225,7 +154,7 @@ def _build_tool_defs() -> list[dict[str, Any]]:
         and ``parameters`` keys.
     """
     composer_defs = [d for d in get_tool_definitions() if d["name"] in _COMPOSER_TOOL_NAMES]
-    return composer_defs + list(_SESSION_TOOL_DEFS)
+    return composer_defs + [dict(definition) for definition in _SESSION_TOOL_DEFS]
 
 
 def _ensure_serializable(obj: Any) -> Any:
@@ -379,6 +308,7 @@ def _dispatch_tool(
     mcp_root_authority: McpConfiguredRootAuthority | None = None,
     *,
     working_revision: str | None = None,
+    result_sink: list[ToolResultVariant] | None = None,
 ) -> dict[str, Any]:
     """Dispatch a tool call and return a result dict.
 
@@ -422,13 +352,18 @@ def _dispatch_tool(
             current_state_id=working_revision if tool_name in ("inspect_prompt_targets", "change_substring") else None,
             raise_schema_argument_errors=True,
         )
+        if result_sink is not None:
+            result_sink.append(ToolResultVariant.COMPLETED)
+        # Encode hint-bearing discovery through its owned contract before the
+        # delivery projector selects hints for MCP's advertised tools.
+        if response_contract_for(tool_name) in HINT_DISCOVERY_RESPONSE_CONTRACTS:
+            response = dict(admit_discovery_result(tool_name, result).to_dict())
+        else:
+            response = dict(result.to_dict())
+            if "data" in response:
+                response["data"] = _ensure_serializable(response["data"])
         # MCP adds its own state field to the Composer envelope.
-        response = dict(result.to_dict())
         response["state"] = result.updated_state.to_dict()
-        # Discovery tools return Pydantic models (PluginSummary, PluginSchemaInfo)
-        # that aren't JSON-serializable. Recursively convert them.
-        if "data" in response:
-            response["data"] = _ensure_serializable(response["data"])
         return response
 
     return {
@@ -890,6 +825,7 @@ def create_server(
                 runtime_preflight_callback = _make_mcp_callback()
 
             try:
+                completed_results: list[ToolResultVariant] = []
                 result_dict = _dispatch_tool(
                     name,
                     arguments,
@@ -902,6 +838,7 @@ def create_server(
                     session_checkout_ref=session_checkout_ref,
                     mcp_root_authority=mcp_root_authority,
                     working_revision=snapshot.revision,
+                    result_sink=completed_results,
                 )
             except ToolArgumentError as exc:
                 return _argument_error_result(exc, exc.category)
@@ -969,6 +906,15 @@ def create_server(
                         result_dict["state"] = generate_public_composition_dict(snapshot.state)
                     else:
                         result_dict["state"] = redact_source_storage_path(result_dict["state"])
+                from elspeth.web.composer.hint_projection import project_wire_result
+
+                offered = frozenset(definition["name"] for definition in _build_tool_defs())
+                result_dict = project_wire_result(
+                    json.loads(json.dumps(result_dict)),
+                    offered,
+                    name,
+                    completed_results[0] if completed_results else ToolResultVariant.SUBSTITUTION,
+                )
                 response_text = json.dumps(result_dict, indent=2)
             except Exception as readback_exc:
                 # Tier-1 read-back failure on our own dispatch output.

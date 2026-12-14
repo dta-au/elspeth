@@ -4,7 +4,7 @@ from typing import Annotated
 
 from fastapi import Response
 
-from elspeth.web.interpretation_state import EARLIER_RELEASE_SESSION_CODE, EARLIER_RELEASE_SESSION_MESSAGE
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.sessions.schemas import ComposerOperationAcceptedResponse
 
 from ._helpers import (
@@ -13,7 +13,6 @@ from ._helpers import (
     APIRouter,
     ChatMessageResponse,
     Depends,
-    EarlierReleaseConversationError,
     HTTPException,
     Query,
     Request,
@@ -156,19 +155,12 @@ def register_message_routes(router: APIRouter) -> None:
         # lean id/version projection, fetched only when tool rows exist.
         has_tool_rows = any(m.role == "tool" and m.tool_call_id is not None for m in messages)
         try:
-            tool_outcomes = (
-                _tool_call_outcomes_by_call_id(
-                    messages,
-                    state_versions_by_id=await service.get_state_version_numbers(session.id),
-                )
-                if has_tool_rows
-                else None
+            tool_outcomes = _tool_call_outcomes_by_call_id(
+                messages,
+                state_versions_by_id=await service.get_state_version_numbers(session.id) if has_tool_rows else {},
             )
-        except EarlierReleaseConversationError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={"code": EARLIER_RELEASE_SESSION_CODE, "message": EARLIER_RELEASE_SESSION_MESSAGE},
-            ) from exc
+        except EarlierReleaseStoredDataError as exc:
+            raise HTTPException(status_code=409, detail=exc.http_detail()) from exc
         rejections = (
             _rejections_by_tool_call_id(await service.list_composition_rejection_events(session.id)) if include_rejection_reasons else None
         )

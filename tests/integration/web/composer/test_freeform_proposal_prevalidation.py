@@ -8,11 +8,13 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from itertools import chain, repeat
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
+import litellm
 import pytest
 from sqlalchemy import Engine, func, insert, select
 from sqlalchemy.pool import StaticPool
@@ -21,7 +23,7 @@ from elspeth.contracts.blobs import BlobRecord, InlineCustodyRequest
 from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts, detach_prompt_guard_evidence
 from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem, WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -76,6 +78,7 @@ from tests.unit.web.composer.conftest import (
     _fake_llm_response as _raw_fake_llm_response,
 )
 from tests.unit.web.composer.conftest import (
+    _FakeLLMResponse,
     _make_settings,
     build_test_sessions_service,
 )
@@ -94,6 +97,8 @@ class _Harness:
 
 
 class _ScriptedLLM:
+    """Replay admitted completions for callers that patch the gateway."""
+
     def __init__(self, *responses: _AdmittedLLMCompletion) -> None:
         self._responses = list(responses)
         self.message_snapshots: list[list[dict[str, Any]]] = []
@@ -109,7 +114,7 @@ class _ScriptedLLM:
         prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
         prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
     ) -> _AdmittedLLMCompletion:
-        self.message_snapshots.append(deepcopy(messages))
+        self.message_snapshots.append(detach_prompt_guard_evidence(messages).messages)
         if not self._responses:
             return _fake_llm_response(content="Done.")
         return self._responses.pop(0)
@@ -117,6 +122,20 @@ class _ScriptedLLM:
 
 def _fake_llm_response(*, content: str | None = None, tool_calls: tuple[dict[str, Any], ...] = ()) -> _AdmittedLLMCompletion:
     return _admit_composer_llm_completion(_raw_fake_llm_response(content=content, tool_calls=tool_calls))
+
+
+class _ScriptedProvider:
+    """Replay raw completions and read the requests received by LiteLLM."""
+
+    def __init__(self, *responses: _FakeLLMResponse) -> None:
+        self.complete = AsyncMock(
+            spec=litellm.acompletion,
+            side_effect=chain(responses, repeat(_raw_fake_llm_response(content="Done."))),
+        )
+
+    @property
+    def message_snapshots(self) -> list[list[dict[str, Any]]]:
+        return [call.kwargs["messages"] for call in self.complete.call_args_list]
 
 
 async def _clean_advisor_checkpoint(*_args: object, **_kwargs: object) -> AdvisorCheckpointVerdict:
@@ -308,7 +327,11 @@ def _stored_pipeline_state(arguments: dict[str, Any], *, sources: dict[str, Any]
 
 
 def _tool_turn(call_id: str, tool_name: str, arguments: dict[str, Any]) -> _AdmittedLLMCompletion:
-    return _fake_llm_response(
+    return _admit_composer_llm_completion(_raw_tool_turn(call_id, tool_name, arguments))
+
+
+def _raw_tool_turn(call_id: str, tool_name: str, arguments: dict[str, Any]) -> _FakeLLMResponse:
+    return _raw_fake_llm_response(
         tool_calls=(
             {
                 "id": call_id,
@@ -400,14 +423,14 @@ async def test_semantic_rejection_reaches_next_model_turn_then_repair_creates_on
     invalid = _valid_pipeline_args(tmp_path, metadata_name="invalid-plugin")
     invalid["source"]["plugin"] = "uninstalled_canary_plugin"
     repaired = _valid_pipeline_args(tmp_path, metadata_name="repaired")
-    llm = _ScriptedLLM(
-        _tool_turn("call_invalid", "set_pipeline", invalid),
-        _tool_turn("call_repaired", "set_pipeline", repaired),
-        _fake_llm_response(content="The repaired proposal is pending approval."),
+    llm = _ScriptedProvider(
+        _raw_tool_turn("call_invalid", "set_pipeline", invalid),
+        _raw_tool_turn("call_repaired", "set_pipeline", repaired),
+        _raw_fake_llm_response(content="The repaired proposal is pending approval."),
     )
 
     with (
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch("litellm.acompletion", new=llm.complete),
         _record_phase3_outcomes(harness.service) as outcome_batches,
     ):
         result = await harness.service.compose(
@@ -467,13 +490,13 @@ async def test_postbuilder_inline_custody_quota_refusal_preserves_state_and_cand
     state = _incremental_base_state(tmp_path)
     assert state.validate().errors
     arguments = _inline_pipeline_args(tmp_path)
-    llm = _ScriptedLLM(
-        _tool_turn("call_quota", "set_pipeline", arguments),
-        _fake_llm_response(content="The inline candidate needs available session storage before retrying."),
+    llm = _ScriptedProvider(
+        _raw_tool_turn("call_quota", "set_pipeline", arguments),
+        _raw_fake_llm_response(content="The inline candidate needs available session storage before retrying."),
     )
     files_before = tuple(sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*") if path.is_file()))
     with (
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch("litellm.acompletion", new=llm.complete),
         patch("elspeth.web.composer.tool_batch._try_finalize_proposal_custody", autospec=True, return_value="quota_exceeded") as settle,
     ):
         result = await harness.service.compose(
@@ -515,11 +538,10 @@ async def test_final_profile_rejection_is_unapplied_audited_and_repairable(tmp_p
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(harness.catalog)
     catalog = _FinalRejectingCatalog.for_trained_operator(harness.catalog, snapshot)
     failures: list[tuple[str, str]] = []
-    message_snapshots: list[list[dict[str, Any]]] = []
     responses = [
-        _tool_turn("call_final_invalid", "set_pipeline", invalid),
-        _tool_turn("call_final_repaired", "set_pipeline", repaired),
-        _fake_llm_response(content="The repaired proposal is pending approval."),
+        _raw_tool_turn("call_final_invalid", "set_pipeline", invalid),
+        _raw_tool_turn("call_final_repaired", "set_pipeline", repaired),
+        _raw_fake_llm_response(content="The repaired proposal is pending approval."),
     ]
     files_before = tuple(sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*") if path.is_file()))
     original_record_failure = AntiAnchorTracker.record_failure
@@ -532,18 +554,8 @@ async def test_final_profile_rejection_is_unapplied_audited_and_repairable(tmp_p
         failures.append((tool_name, arguments_hash))
         original_record_failure(tracker, tool_name, arguments_hash)
 
-    async def _llm(
-        messages: list[dict[str, Any]],
-        _tools: Any,
-        *,
-        provider_custody: object | None = None,
-        credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-    ) -> Any:
-        message_snapshots.append(deepcopy(messages))
-        if len(message_snapshots) == 2:
+    async def _llm(**_kwargs: Any) -> _FakeLLMResponse:
+        if sdk.await_count == 2:
             assert _count_rows(harness.engine, composition_proposals_table) == 0
             assert _count_rows(harness.engine, composition_states_table) == 0
             assert _count_rows(harness.engine, blobs_table) == 0
@@ -552,7 +564,7 @@ async def test_final_profile_rejection_is_unapplied_audited_and_repairable(tmp_p
 
     with (
         patch.object(harness.service._policy_context, "build", return_value=(snapshot, catalog)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=_llm),
+        patch("litellm.acompletion", side_effect=_llm) as sdk,
         patch.object(AntiAnchorTracker, "record_failure", new=_record_failure),
         patch(
             "elspeth.web.composer.tool_batch.build_set_pipeline_candidate",
@@ -578,6 +590,7 @@ async def test_final_profile_rejection_is_unapplied_audited_and_repairable(tmp_p
     assert any("visible blocker" in event.headline for event in progress_events)
     assert not any("has updated the pipeline" in event.headline for event in progress_events)
 
+    message_snapshots = [call.kwargs["messages"] for call in sdk.call_args_list]
     invalid_feedback = next(message for message in message_snapshots[1] if message.get("tool_call_id") == "call_final_invalid")
     invalid_payload = json.loads(invalid_feedback["content"])
     assert invalid_payload["success"] is True
@@ -1028,25 +1041,14 @@ async def test_inline_candidate_argument_error_is_audited_once_and_repairable(
 
     repaired = _inline_pipeline_args(tmp_path)
     responses = [
-        _tool_turn(f"call_{case}", "set_pipeline", invalid),
-        _tool_turn(f"call_{case}_repaired", "set_pipeline", repaired),
-        _fake_llm_response(content="The repaired inline proposal is pending approval."),
+        _raw_tool_turn(f"call_{case}", "set_pipeline", invalid),
+        _raw_tool_turn(f"call_{case}_repaired", "set_pipeline", repaired),
+        _raw_fake_llm_response(content="The repaired inline proposal is pending approval."),
     ]
-    message_snapshots: list[list[dict[str, Any]]] = []
     invalid_turn_outcomes: list[Any] = []
 
-    async def _llm(
-        messages: list[dict[str, Any]],
-        _tools: Any,
-        *,
-        provider_custody: object | None = None,
-        credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-    ) -> Any:
-        message_snapshots.append(deepcopy(messages))
-        if len(message_snapshots) == 2:
+    async def _llm(**_kwargs: Any) -> _FakeLLMResponse:
+        if sdk.await_count == 2:
             invalid_turn_outcomes.extend(outcome_batches[0])
             assert builder.call_count == expected_invalid_builder_calls
             assert _count_rows(harness.engine, composition_proposals_table) == 0
@@ -1055,7 +1057,7 @@ async def test_inline_candidate_argument_error_is_audited_once_and_repairable(
         return responses.pop(0)
 
     with (
-        patch.object(harness.service._provider_gateway, "_call_llm", new=_llm),
+        patch("litellm.acompletion", side_effect=_llm) as sdk,
         _record_phase3_outcomes(harness.service) as outcome_batches,
         patch(
             "elspeth.web.composer.tool_batch.build_set_pipeline_candidate",
@@ -1091,6 +1093,7 @@ async def test_inline_candidate_argument_error_is_audited_once_and_repairable(
     assert arg_error_invocation.version_after is None
     inline_content = invalid["source"]["inline_blob"]["content"]
     assert inline_content not in arg_error_invocation.arguments_canonical
+    message_snapshots = [call.kwargs["messages"] for call in sdk.call_args_list]
     assert inline_content not in json.dumps(message_snapshots[1])
 
     arg_error_outcomes = [outcome for outcome in invalid_turn_outcomes if outcome.error_class == "ToolArgumentError"]
@@ -1133,12 +1136,12 @@ async def test_malformed_inline_blob_never_survives_full_compose_surfaces(
         raise AssertionError(malformed_shape)
 
     repaired = _inline_pipeline_args(tmp_path)
-    llm = _ScriptedLLM(
-        _tool_turn(f"call_malformed_{malformed_shape}", "set_pipeline", invalid),
-        _tool_turn(f"call_repaired_{malformed_shape}", "set_pipeline", repaired),
-        _fake_llm_response(content="The repaired inline proposal is pending approval."),
+    llm = _ScriptedProvider(
+        _raw_tool_turn(f"call_malformed_{malformed_shape}", "set_pipeline", invalid),
+        _raw_tool_turn(f"call_repaired_{malformed_shape}", "set_pipeline", repaired),
+        _raw_fake_llm_response(content="The repaired inline proposal is pending approval."),
     )
-    with patch.object(harness.service._provider_gateway, "_call_llm", new=llm):
+    with patch("litellm.acompletion", new=llm.complete):
         result = await harness.service.compose(
             "Build a reviewed inline pipeline.",
             [],
@@ -1187,25 +1190,14 @@ async def test_surrogate_inline_content_fails_closed_at_canonicalization_and_is_
     invalid["source"]["inline_blob"]["content"] = rejected_content
     repaired = _inline_pipeline_args(tmp_path)
     responses = [
-        _tool_turn("call_surrogate", "set_pipeline", invalid),
-        _tool_turn("call_surrogate_repaired", "set_pipeline", repaired),
-        _fake_llm_response(content="The repaired inline proposal is pending approval."),
+        _raw_tool_turn("call_surrogate", "set_pipeline", invalid),
+        _raw_tool_turn("call_surrogate_repaired", "set_pipeline", repaired),
+        _raw_fake_llm_response(content="The repaired inline proposal is pending approval."),
     ]
-    message_snapshots: list[list[dict[str, Any]]] = []
     invalid_turn_outcomes: list[Any] = []
 
-    async def _llm(
-        messages: list[dict[str, Any]],
-        _tools: Any,
-        *,
-        provider_custody: object | None = None,
-        credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-    ) -> Any:
-        message_snapshots.append(deepcopy(messages))
-        if len(message_snapshots) == 2:
+    async def _llm(**_kwargs: Any) -> _FakeLLMResponse:
+        if sdk.await_count == 2:
             invalid_turn_outcomes.extend(outcome_batches[0])
             assert builder.call_count == 0
             assert _count_rows(harness.engine, composition_proposals_table) == 0
@@ -1214,7 +1206,7 @@ async def test_surrogate_inline_content_fails_closed_at_canonicalization_and_is_
         return responses.pop(0)
 
     with (
-        patch.object(harness.service._provider_gateway, "_call_llm", new=_llm),
+        patch("litellm.acompletion", side_effect=_llm) as sdk,
         _record_phase3_outcomes(harness.service) as outcome_batches,
         patch(
             "elspeth.web.composer.tool_batch.build_set_pipeline_candidate",
@@ -1253,6 +1245,7 @@ async def test_surrogate_inline_content_fails_closed_at_canonicalization_and_is_
         "error_class": "JsonBoundaryError",
     }
     assert private_canary not in arg_error_invocation.arguments_canonical
+    message_snapshots = [call.kwargs["messages"] for call in sdk.call_args_list]
     assert private_canary not in json.dumps(message_snapshots[1])
 
     arg_error_outcomes = [outcome for outcome in invalid_turn_outcomes if outcome.error_class == "JsonBoundaryError"]
@@ -1631,10 +1624,10 @@ async def test_unapplied_incremental_feedback_then_repair_stages_once(
     harness.service._planner_dialect = dialect
     state = _incremental_base_state(tmp_path)
     repair = {"patch": {"name": "local-repair"}}
-    llm = _ScriptedLLM(
-        _tool_turn("call_unapplied", tool_name, encode_semantic_arguments(tool_name, dialect, arguments)),
-        _tool_turn("call_repair", "set_metadata", encode_semantic_arguments("set_metadata", dialect, repair)),
-        _fake_llm_response(content="The repair awaits approval."),
+    llm = _ScriptedProvider(
+        _raw_tool_turn("call_unapplied", tool_name, encode_semantic_arguments(tool_name, dialect, arguments)),
+        _raw_tool_turn("call_repair", "set_metadata", encode_semantic_arguments("set_metadata", dialect, repair)),
+        _raw_fake_llm_response(content="The repair awaits approval."),
     )
     progress = []
 
@@ -1642,7 +1635,7 @@ async def test_unapplied_incremental_feedback_then_repair_stages_once(
         progress.append(event)
 
     with (
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch("litellm.acompletion", new=llm.complete),
         _record_phase3_outcomes(harness.service) as batches,
         patch("elspeth.web.composer.tool_batch.execute_tool", wraps=real_execute_tool) as execution,
     ):
@@ -1928,14 +1921,14 @@ async def test_noop_between_failures_neither_clears_nor_increments_anti_anchor(t
     harness = _harness(tmp_path)
     state = _incremental_base_state(tmp_path)
     refusal = {"node_id": "absent", "patch": {}}
-    llm = _ScriptedLLM(
-        _tool_turn("call_failure_1", "patch_node_options", refusal),
-        _tool_turn("call_noop", "set_metadata", {"patch": {}}),
-        _tool_turn("call_failure_2", "patch_node_options", refusal),
-        _tool_turn("call_failure_3", "patch_node_options", refusal),
-        _fake_llm_response(content="A target must be configured."),
+    llm = _ScriptedProvider(
+        _raw_tool_turn("call_failure_1", "patch_node_options", refusal),
+        _raw_tool_turn("call_noop", "set_metadata", {"patch": {}}),
+        _raw_tool_turn("call_failure_2", "patch_node_options", refusal),
+        _raw_tool_turn("call_failure_3", "patch_node_options", refusal),
+        _raw_fake_llm_response(content="A target must be configured."),
     )
-    with patch.object(harness.service._provider_gateway, "_call_llm", new=llm):
+    with patch("litellm.acompletion", new=llm.complete):
         result = await harness.service.compose(
             "Update an existing node.",
             [],
@@ -2292,12 +2285,12 @@ async def test_durable_blob_mutations_admit_and_stage_without_executing_effect_h
     arguments = {"blob_id": uuid_spelling(str(blob.id), spelling)}
     if tool_name == "update_blob":
         arguments["content"] = content
-    llm = _ScriptedLLM(
-        _tool_turn("call_durable", tool_name, encode_semantic_arguments(tool_name, dialect, arguments)),
-        _fake_llm_response(content="The blob change awaits approval."),
+    llm = _ScriptedProvider(
+        _raw_tool_turn("call_durable", tool_name, encode_semantic_arguments(tool_name, dialect, arguments)),
+        _raw_fake_llm_response(content="The blob change awaits approval."),
     )
     with (
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch("litellm.acompletion", new=llm.complete),
         patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=AssertionError("Durable tool must never be previewed")),
     ):
         result = await harness.service.compose(
@@ -2359,14 +2352,14 @@ async def test_blob_admission_refuses_known_ineligible_effect_once_without_propo
     arguments = {"blob_id": uuid_spelling(str(uuid4()) if refusal == "missing" else str(blob.id), spelling)}
     if tool_name == "update_blob":
         arguments["content"] = "replacement bytes"
-    llm = _ScriptedLLM(
-        _tool_turn("call_refused_blob", tool_name, encode_semantic_arguments(tool_name, dialect, arguments)),
-        _tool_turn(
+    llm = _ScriptedProvider(
+        _raw_tool_turn("call_refused_blob", tool_name, encode_semantic_arguments(tool_name, dialect, arguments)),
+        _raw_tool_turn(
             "call_repair", "set_metadata", encode_semantic_arguments("set_metadata", dialect, {"patch": {"name": "repaired draft"}})
         ),
-        _fake_llm_response(content="The repair awaits approval."),
+        _raw_fake_llm_response(content="The repair awaits approval."),
     )
-    with patch.object(harness.service._provider_gateway, "_call_llm", new=llm), _record_phase3_outcomes(harness.service) as batches:
+    with patch("litellm.acompletion", new=llm.complete), _record_phase3_outcomes(harness.service) as batches:
         result = await harness.service.compose(
             "Review this blob change.",
             [],
@@ -2396,16 +2389,16 @@ async def test_malformed_model_supplied_blob_ref_is_an_audited_repairable_refusa
     harness = _harness(tmp_path)
     state = _incremental_base_state(tmp_path)
     output = _valid_pipeline_args(tmp_path)["outputs"][0]
-    llm = _ScriptedLLM(
-        _tool_turn(
+    llm = _ScriptedProvider(
+        _raw_tool_turn(
             "call_bad_ref",
             "set_output",
             {**output, "options": {**output["options"], "schema": {"mode": "observed", "blob_ref": malformed}}},
         ),
-        _tool_turn("call_repair", "set_metadata", {"patch": {"name": "repaired draft"}}),
-        _fake_llm_response(content="The repair awaits approval."),
+        _raw_tool_turn("call_repair", "set_metadata", {"patch": {"name": "repaired draft"}}),
+        _raw_fake_llm_response(content="The repair awaits approval."),
     )
-    with patch.object(harness.service._provider_gateway, "_call_llm", new=llm), _record_phase3_outcomes(harness.service) as batches:
+    with patch("litellm.acompletion", new=llm.complete), _record_phase3_outcomes(harness.service) as batches:
         result = await harness.service.compose(
             "Review this source change.",
             [],
@@ -2945,10 +2938,10 @@ async def test_publication_resource_race_refuses_once_then_allows_valid_repair(t
     repair_ids = tuple(call["id"] for call in repair_calls)
     if repair_batch == "same":
         # The refusal and the admitted proposal share one batch and one counter.
-        responses = (_fake_llm_response(tool_calls=({"id": "call_raced", "name": tool_name, "arguments": arguments}, *repair_calls)),)
+        responses = (_raw_fake_llm_response(tool_calls=({"id": "call_raced", "name": tool_name, "arguments": arguments}, *repair_calls)),)
     else:
-        responses = (_tool_turn("call_raced", tool_name, arguments), _fake_llm_response(tool_calls=repair_calls))
-    llm = _ScriptedLLM(*responses, _fake_llm_response(content="The repair awaits approval."))
+        responses = (_raw_tool_turn("call_raced", tool_name, arguments), _raw_fake_llm_response(tool_calls=repair_calls))
+    llm = _ScriptedProvider(*responses, _raw_fake_llm_response(content="The repair awaits approval."))
     dispatches = []
     dispatch = harness.service._dispatch_tool_batch
 
@@ -2958,7 +2951,7 @@ async def test_publication_resource_race_refuses_once_then_allows_valid_repair(t
         return dispatched
 
     with (
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch("litellm.acompletion", new=llm.complete),
         patch.object(
             harness.sessions,
             "create_composition_proposal" if publisher == "ordinary" else "create_pipeline_composition_proposal",

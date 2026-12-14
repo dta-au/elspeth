@@ -21,7 +21,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import litellm
@@ -32,17 +32,23 @@ from sqlalchemy import func, select
 
 from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.composer_progress import CONTEXT_BUDGET_PROVIDER_REFUSAL_DETAIL, ComposerProgressReason
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.composer import hint_projection, pipeline_planner
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, diagnostic_evidence_identity
-from elspeth.web.composer.pipeline_planner import _PROSE_NUDGE_BUDGET
+from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
+from elspeth.web.composer.pipeline_planner import _HATCH_TRANSCRIPT_HEADER, _PROSE_NUDGE_BUDGET
 from elspeth.web.composer.progress import ComposerProgressRegistry
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.config import WebSettings
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
@@ -55,6 +61,7 @@ from elspeth.web.sessions.models import (
     composition_proposals_table,
     composition_states_table,
 )
+from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -63,7 +70,9 @@ from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers.advisor_review import parse_advisor_publication_review
 from tests.helpers.composer_operations import install_composer_async_worker, settle_sync
+from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
+from tests.unit.web.composer.test_operation_outcome_persistence import _web_dispatch
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # Distinctive token planted in every scripted provider payload / error so the
@@ -1023,6 +1032,283 @@ def test_send_message_freeform_planner_failure_is_translated(
         )
 
 
+def test_hatch_integrity_failure_is_publicly_static_and_session_can_continue_and_revert(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    canary = "sample hatch integrity detail 719"
+    fail_completion = _malformed_completion()
+    continue_completion = _conversational_completion()
+    following_turn = False
+
+    async def completion(**kwargs: Any) -> _Response:
+        if not following_turn:
+            return await fail_completion(**kwargs)
+        if "response_format" in kwargs:
+            return _Response(
+                choices=[
+                    _Choice(
+                        message=_Message(
+                            content=json.dumps(
+                                {
+                                    "verdict": "CLEAN",
+                                    "category": "other",
+                                    "steps": [],
+                                    "findings": "",
+                                    "note": None,
+                                    "publication_verdict": "ADMIT",
+                                }
+                            )
+                        )
+                    )
+                ],
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
+            )
+        return await continue_completion(**kwargs)
+
+    hatch_projection = Mock(spec=hint_projection.project_hatch_transcript, side_effect=AuditIntegrityError(canary))
+    client, _engine, sessions = _build_app(tmp_path, monkeypatch, completion)
+    session = client.post("/api/sessions", json={"title": "Planner integrity recovery"})
+    assert session.status_code == 201, session.text
+    session_id = session.json()["id"]
+
+    async def seed_versions() -> tuple[str, str]:
+        version_ids = []
+        for name in ("Earlier checkpoint", "Current checkpoint"):
+            record = await sessions.save_composition_state(
+                UUID(session_id),
+                CompositionStateData(metadata_={"name": name, "description": ""}),
+                provenance="session_seed",
+            )
+            version_ids.append(str(record.id))
+        earlier_id, current_id = version_ids
+        return earlier_id, current_id
+
+    earlier_id, current_id = asyncio.run(seed_versions())
+    session_path = f"/api/sessions/{session_id}"
+    with monkeypatch.context() as hatch_patch:
+        hatch_patch.setattr(hint_projection, "project_hatch_transcript", hatch_projection)
+        failed = settle_sync(
+            client,
+            client.app,
+            path=f"{session_path}/messages",
+            body={"content": _EMPTY_INTENT, "operation_id": str(uuid4()), "state_id": current_id},
+        )
+
+    hatch_projection.assert_called_once()
+    status, body = failed.error()
+    assert failed.final.json()["status"] == "failed"
+    assert status == 500
+    assert body["error_type"] == "audit_integrity_error"
+    assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
+    assert canary not in failed.final.text
+
+    following_turn = True
+    following = settle_sync(
+        client,
+        client.app,
+        path=f"{session_path}/messages",
+        body={"content": "What is in this pipeline?", "operation_id": str(uuid4()), "state_id": current_id},
+    )
+    assert following.final.json()["status"] == "completed", following.final.text
+    assert following.result()["message"]["content"] == "No pipeline changes were requested."
+
+    reverted = client.post(f"{session_path}/state/revert", json={"operation_id": str(uuid4()), "state_id": earlier_id})
+    assert reverted.status_code == 200, reverted.text
+    restored = reverted.json()
+    assert restored["version"] == 3
+    assert restored["derived_from_state_id"] == earlier_id
+    assert restored["metadata"]["name"] == "Earlier checkpoint"
+
+
+def test_hatch_session_fence_loss_reaches_worker_as_lease_lapsed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fit_request = pipeline_planner._fit_planner_context_budget
+    hatch_attempts = 0
+
+    def fit_with_fence_loss(**kwargs: Any) -> Any:
+        nonlocal hatch_attempts
+        if kwargs["surface"] == "hatch":
+            hatch_attempts += 1
+            raise SessionOperationFenceLost(FenceLossReason.TOKEN_MISMATCH)
+        return fit_request(**kwargs)
+
+    monkeypatch.setattr(pipeline_planner, "_fit_planner_context_budget", fit_with_fence_loss)
+    client, _engine, _sessions = _build_app(tmp_path, monkeypatch, _malformed_completion())
+    created = client.post("/api/sessions", json={"title": "Planner session lease"})
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+
+    settled = settle_sync(
+        client,
+        client.app,
+        path=f"/api/sessions/{session_id}/messages",
+        body={"content": _EMPTY_INTENT, "operation_id": str(uuid4())},
+    )
+
+    assert hatch_attempts == 1
+    assert settled.final.json()["status"] == "failed"
+    status, body = settled.error()
+    assert status == 503, settled.final.text
+    assert body["detail"]["error_type"] == "operation_failed"
+    assert body["detail"]["detail"] == (
+        "This request stopped because the server was too busy to keep its hold on the session. Reload to see what was saved, then resubmit."
+    )
+
+
+@pytest.mark.parametrize("stored_shape", ["earlier-release", "current", "invalid-variant"])
+def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_shape: str,
+) -> None:
+    fail_completion = _malformed_completion()
+    ordinary_completion = _conversational_completion()
+    requests: list[dict[str, Any]] = []
+
+    async def completion(**kwargs: Any) -> _Response:
+        assert stored_shape != "earlier-release", "Earlier-release history must fail before provider dispatch"
+        if "response_format" in kwargs:
+            return _Response(
+                choices=[
+                    _Choice(
+                        message=_Message(
+                            content=json.dumps(
+                                {
+                                    "verdict": "CLEAN",
+                                    "category": "other",
+                                    "steps": [],
+                                    "findings": "",
+                                    "note": None,
+                                    "publication_verdict": "ADMIT",
+                                }
+                            )
+                        )
+                    )
+                ],
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
+            )
+        requests.append(deepcopy(kwargs))
+        if len(requests) <= _PROSE_NUDGE_BUDGET + 1:
+            return await fail_completion(**kwargs)
+        return await ordinary_completion(**kwargs)
+
+    client, engine, sessions = _build_app(tmp_path, monkeypatch, completion)
+    created = client.post("/api/sessions", json={"title": "Stored discovery evidence"})
+    assert created.status_code == 201, created.text
+    session_id = UUID(created.json()["id"])
+    path = f"/api/sessions/{session_id}/messages"
+
+    async def seed() -> tuple[str, str, str, list[dict[str, object]]]:
+        result, invocation = await _web_dispatch("list_sources")
+        content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+        selected = serialize_admitted_discovery_result(admit_discovery_result("list_sources", result))
+        with fenced_operation_context(engine, session_id) as context:
+            visible = VisibleToolEvent.capture(
+                context=context,
+                request_id=None,
+                tool_call_id=invocation.tool_call_id,
+                tool_name=invocation.tool_name,
+                received_arguments="{}",
+                effective_arguments="{}",
+                selected_result=selected,
+                result_variant=ToolResultVariant.COMPLETED,
+                display_arguments=envelope["invocation"]["arguments_canonical"],
+                display_result=content,
+            )
+            payload = json.loads(visible.payload_json)
+            selected_result = payload["selected_result"]
+            assert type(selected_result) is str
+            envelopes = [envelope, visible.to_envelope()]
+            row = await sessions.add_message(
+                session_id,
+                "audit",
+                content,
+                tool_calls=envelopes,
+                writer_principal="compose_loop",
+                session_operation_context=context,
+            )
+        if stored_shape == "earlier-release":
+            del envelope["invocation"]["result_variant"], envelope["invocation"]["display_result_variant"]
+            with engine.begin() as conn:
+                conn.execute(chat_messages_table.update().where(chat_messages_table.c.id == str(row.id)).values(tool_calls=envelopes))
+        elif stored_shape == "invalid-variant":
+            invalid = visible.to_envelope()
+            payload = json.loads(visible.payload_json)
+            payload["result_variant"] = "unknown"
+            serialized = json.dumps(payload, ensure_ascii=False)
+            invalid.update(payload_json=serialized, payload_hash=hashlib.sha256(serialized.encode()).hexdigest())
+            with engine.begin() as conn:
+                conn.execute(
+                    chat_messages_table.update().where(chat_messages_table.c.id == str(row.id)).values(tool_calls=[envelope, invalid])
+                )
+        return str(row.id), selected_result, content, envelopes
+
+    event_id, selected, display, envelopes = asyncio.run(seed())
+    settled = settle_sync(client, client.app, path=path, body={"content": _EMPTY_INTENT, "operation_id": str(uuid4())})
+    if stored_shape == "earlier-release":
+        assert settled.final.json()["status"] == "failed", settled.final.text
+        status, body = settled.error()
+        assert status == 409
+        assert body["detail"]["code"] == "session_conversation_earlier_release"
+        assert body["detail"]["message"] == (
+            "This session was recorded by an earlier release. Start a new session to continue in this release."
+        )
+        assert requests == []
+        return
+    if stored_shape == "invalid-variant":
+        status, body = settled.error()
+        assert status == 500 and body["error_type"] == "audit_integrity_error"
+        assert not any(
+            message["role"] == "user" and message["content"].startswith(_HATCH_TRANSCRIPT_HEADER)
+            for request in requests
+            for message in request["messages"]
+        )
+        return
+
+    assert settled.final.json()["status"] == "completed", settled.final.text
+    assert settled.result()["message"]["content"] == "No pipeline changes were requested."
+    assert len(requests) == _PROSE_NUDGE_BUDGET + 2
+    hatch_request = requests[-1]
+    (hatch_message,) = (
+        message["content"]
+        for message in hatch_request["messages"]
+        if message["role"] == "user" and message["content"].startswith(_HATCH_TRANSCRIPT_HEADER)
+    )
+    packet = json.loads(hatch_message.removeprefix(_HATCH_TRANSCRIPT_HEADER))
+    (event,) = (event for event in packet["events"] if event["event_id"] == event_id)
+    assert event["tool_name"] == "list_sources"
+    (invocation,) = event["legacy_invocations"]
+    assert invocation["arguments_canonical"] == "{}"
+    assert invocation["result_hash"] == hashlib.sha256(display.encode()).hexdigest()
+
+    def csv_hints(result: str) -> list[Any]:
+        return next(card["composer_hints"] for card in json.loads(result)["data"]["available"] if card["name"] == "csv")
+
+    offered = {tool["function"]["name"] for tool in hatch_request["tools"]}
+    assert "list_sources" in offered
+    selected_hints = csv_hints(selected)
+    excluded_hints = [hint for hint in selected_hints if not set(hint["requires_tools"]) <= offered]
+    assert excluded_hints
+    assert all(json.dumps(hint["text"], ensure_ascii=False)[1:-1] not in hatch_message for hint in excluded_hints)
+    with engine.connect() as conn:
+        stored = conn.execute(
+            select(chat_messages_table.c.content, chat_messages_table.c.tool_calls).where(chat_messages_table.c.id == event_id)
+        ).one()
+    assert stored.content == display
+    assert stored.tool_calls == envelopes
+
+    assert event["history_availability"] == "ordinary_visible_event_secret_redacted"
+    assert csv_hints(event["content"]) == [hint["text"] for hint in selected_hints if set(hint["requires_tools"]) <= offered]
+    assert invocation["result_canonical"] == display
+    canonical = json.loads(invocation["result_canonical"])
+    assert canonical["success"] is True
+    assert "_unknown_response" in canonical
+    assert "data" not in canonical
+
+
 _CONTEXT_BUDGET_DETAIL = "This conversation is too large for the composer to continue. Start a new session, or shorten your request."
 
 
@@ -1791,7 +2077,6 @@ def test_freeform_auto_commit_surfaces_interpretation_reviews(
         token_usage_ledger_table,
     )
     from elspeth.web.sessions.pending_interpretation import _interpretation_hash_domain_v2
-    from elspeth.web.sessions.protocol import CompositionStateData
 
     # This test scripts only the physical planner SDK boundary. No provider
     # bootstrap, credential discovery, socket connect, or row execution is

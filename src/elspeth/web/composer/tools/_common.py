@@ -1514,10 +1514,9 @@ def build_plugin_schemas_for_failure(
     through message text because no text is read.
 
     Every distinct ``(kind, plugin)`` pair is resolved through
-    ``catalog.get_schema`` and dumped to a plain dict via
-    ``PluginSchemaInfo.model_dump()`` so the payload is byte-identical to
-    what the LLM would otherwise receive from a discrete
-    ``get_plugin_schema`` tool call. When ``schema_unavailable_message`` is
+    ``catalog.get_schema`` and dumped with owned hint objects for storage
+    and offer-specific projection, as with a discrete ``get_plugin_schema``
+    tool call. When ``schema_unavailable_message`` is
     supplied, plugins hidden by the same availability gate as
     ``get_plugin_schema`` are omitted rather than inlining a forbidden
     schema. Keys are ``"<kind>/<plugin>"``, sorted, deduplicated.

@@ -1001,6 +1001,21 @@ describe("ChatInput — compose timeout readiness gate (bootstrap race)", () => 
     ).toBeInTheDocument();
     expect(screen.getByLabelText(/send message/i)).toBeDisabled();
   });
+
+  it("disables composition with the earlier-release reason instead of the loading status", () => {
+    const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+    useSessionStore.setState({ compositionStateLoaded: false, earlierReleaseConversation: message });
+    const onSend = vi.fn();
+    renderInput(onSend);
+
+    const input = screen.getByRole("textbox", { name: "Message input" });
+    expect(input).toBeDisabled();
+    expect(input).toHaveAccessibleDescription(message);
+    expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+    expect(screen.queryByText(/loading this session/i)).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+  });
 });
 
 describe("ChatInput — rare-action overflow (elspeth-8fa71e6d15)", () => {

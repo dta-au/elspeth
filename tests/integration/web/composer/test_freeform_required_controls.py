@@ -12,12 +12,14 @@ from uuid import UUID
 import pytest
 from pydantic import SecretBytes
 
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.plugins.transforms.aws.guardrail_profiles import BedrockGuardrailProfileSettings
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.composer.hint_projection import project_request_messages
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import ToolResult, execute_tool
 from elspeth.web.composer.tools._common import _serialize_set_pipeline_arguments
@@ -312,8 +314,34 @@ async def _fixture_graph(
     return complete, arguments
 
 
-async def _compose(harness: _Harness, view: PolicyCatalogView, before: CompositionState, tool: str, arguments: dict[str, Any]) -> Any:
-    result, _llm = await _compose_seen_by_model(harness, view, before, tool, arguments)
+async def _compose(
+    harness: _Harness,
+    view: PolicyCatalogView,
+    before: CompositionState,
+    tool: str,
+    arguments: dict[str, Any],
+    *,
+    expect_refusal: bool = False,
+) -> Any:
+    projected_requests: list[list[dict[str, Any]]] = []
+
+    def capture_projection(messages: list[dict[str, Any]], offered: frozenset[str]) -> list[dict[str, Any]]:
+        projected = project_request_messages(messages, offered)
+        projected_requests.append(deepcopy(projected))
+        return projected
+
+    with patch("elspeth.web.composer.service.project_request_messages", side_effect=capture_projection):
+        result, _llm = await _compose_seen_by_model(harness, view, before, tool, arguments)
+    if expect_refusal:
+        refusal_rows = [
+            message
+            for messages in projected_requests
+            for message in messages
+            if message["role"] == "tool" and message["tool_call_id"] == "call_control_admission"
+        ]
+        assert refusal_rows
+        for row in refusal_rows:
+            assert row[TOOL_RESULT_ORIGIN_KEY] == ToolResultOrigin(tool, ToolResultVariant.COMPLETED)
     return result
 
 
@@ -392,7 +420,7 @@ async def test_set_pipeline_admits_only_edits_without_new_required_control_gaps(
     await harness.sessions.update_composer_preferences(
         UUID(harness.session_id), trust_mode=mode, density_default="high", actor="user:proposal-prevalidation-user"
     )
-    result = await _compose(harness, view, before, "set_pipeline", args)
+    result = await _compose(harness, view, before, "set_pipeline", args, expect_refusal=case == "new-gap")
     assert args == authored
     await _assert_outcome(harness, before, result, mode, case, "set_pipeline", args, {node["id"] for node in args["nodes"]})
 
@@ -427,7 +455,7 @@ async def test_incremental_admission_preserves_the_planner_call_and_node_ids(
     await harness.sessions.update_composer_preferences(
         UUID(harness.session_id), trust_mode=mode, density_default="high", actor="user:proposal-prevalidation-user"
     )
-    result = await _compose(harness, view, before, tool, arguments)
+    result = await _compose(harness, view, before, tool, arguments, expect_refusal=case == "new-gap")
     await _assert_outcome(harness, before, result, mode, case, tool, arguments, {node.id for node in before.nodes})
 
 
@@ -477,7 +505,7 @@ async def test_adding_an_llm_step_without_its_controls_is_refused_at_propose(
     await harness.sessions.update_composer_preferences(
         UUID(harness.session_id), trust_mode=mode, density_default="high", actor="user:proposal-prevalidation-user"
     )
-    result = await _compose(harness, view, before, "splice_transform", arguments)
+    result = await _compose(harness, view, before, "splice_transform", arguments, expect_refusal=True)
     await _assert_outcome(harness, before, result, mode, "new-gap", "splice_transform", arguments, {node.id for node in before.nodes})
 
 
@@ -491,7 +519,7 @@ async def test_auto_commit_refuses_new_required_control_gap_even_on_an_incomplet
     await harness.sessions.update_composer_preferences(
         UUID(harness.session_id), trust_mode="auto_commit", density_default="high", actor="user:proposal-prevalidation-user"
     )
-    result = await _compose(harness, view, before, "set_pipeline", args)
+    result = await _compose(harness, view, before, "set_pipeline", args, expect_refusal=True)
     await _assert_outcome(harness, before, result, "auto_commit", "new-gap", "set_pipeline", args, set())
 
 

@@ -47,6 +47,7 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerInformationClass,
 )
 from elspeth.contracts.composer_progress import ComposerProgressSink, ProviderSizeReason
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json as _primitive_canonical_json
@@ -106,6 +107,7 @@ from elspeth.web.composer.context_budget import (
 from elspeth.web.composer.context_budget_apply import (
     CONTEXT_BUDGET_OMISSION_ALLOWANCE_BYTES,
     CONTEXT_BUDGET_TRANSCRIPT_GAP_ALLOWANCE_BYTES,
+    detached_request_wire_bytes,
     first_history_shed_of_turn,
     held_after_provider_rejection,
     largest_component,
@@ -202,6 +204,7 @@ from elspeth.web.composer.state import (
     route_destination_facts,
 )
 from elspeth.web.composer.tool_error_payloads import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, wire_argument_repair_message
+from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIAS_SET,
     COMPONENTS_WITHHELD_KEY,
@@ -230,6 +233,7 @@ from elspeth.web.composer.tools.wire_projection import (
 )
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview, BlobDeliveryAttempt, TurnEvidence
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
+from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.credential_guard import (
     CredentialMaterialRefused,
     require_no_credential_material,
@@ -238,8 +242,10 @@ from elspeth.web.credential_guard import (
 )
 from elspeth.web.interpretation_state import server_staged_review_preservation_error
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.required_work import required_failure_leaves
 from elspeth.web.resource_identity import canonical_resource_uuid
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
+from elspeth.web.sessions.composer_operations import ComposerOperationFenceLost
 from elspeth.web.sessions.protocol import SessionOperationAuthority, SessionServiceProtocol
 
 _PLANNER_DISCOVERY_TOOL_NAME_SET: Final[frozenset[str]] = frozenset(PLANNER_DISCOVERY_TOOL_NAMES)
@@ -805,6 +811,13 @@ def _planner_error(
 ) -> PipelinePlannerError:
     """Build an owned failure while keeping its outward code an exact string."""
     return PipelinePlannerError(message, code=code, detail_codes=detail_codes, provider_size_reason=provider_size_reason)
+
+
+def _carries_integrity_or_fence_failure(exc: BaseException) -> bool:
+    return isinstance(exc, (AuditIntegrityError, SessionOperationFenceLost, ComposerOperationFenceLost)) or any(
+        isinstance(leaf, (AuditIntegrityError, SessionOperationFenceLost, ComposerOperationFenceLost))
+        for leaf in required_failure_leaves(exc)
+    )
 
 
 class PlannerDeclined(PipelinePlannerError):
@@ -2778,9 +2791,12 @@ def _serialize_provider_discovery_result(
     call: _ParsedToolCall,
     result: ToolResult | AdmittedDiscoveryResult | _PlannerArgumentRejection,
     schema_contract_budget_remaining: int | None = None,
+    variant_sink: list[ToolResultVariant] | None = None,
 ) -> str:
     """Serialize admitted discovery data for the ordinary planner."""
     if isinstance(result, _PlannerArgumentRejection):
+        if variant_sink is not None:
+            variant_sink.append(ToolResultVariant.ARGUMENT_ERROR)
         argument_payload = result.response.to_wire()
         assert isinstance(argument_payload, dict)
         envelope = replace(result.result, data=argument_payload).to_dict()
@@ -2789,6 +2805,8 @@ def _serialize_provider_discovery_result(
         payload: _PlannerArgumentRejectionPayload = {**envelope, "message": result.repair_message}
         return json.dumps(payload)
     admitted = result if isinstance(result, AdmittedDiscoveryResult) else admit_discovery_result(call.name, result)
+    if variant_sink is not None:
+        variant_sink.append(ToolResultVariant.COMPLETED)
     result = admitted.result
     if call.name == "get_plugin_schema" and result.success:
         contract, projection_available = _project_discovery_plugin_contract(admitted)
@@ -2804,6 +2822,8 @@ def _serialize_provider_discovery_result(
             # attachment. Supply the admitted canonical contract; the exact
             # whole-request physical bound still applies before the next call.
             return serialize_admitted_discovery_result(admitted)
+        if variant_sink is not None:
+            variant_sink[-1] = ToolResultVariant.PLANNER_SCHEMA
         return serialize_tool_result(replace(result, data=contract_payload))
     return serialize_admitted_discovery_result(admitted)
 
@@ -3094,7 +3114,7 @@ def _hatch_transcript_message(transcript: AdvisorVisibleTranscript) -> dict[str,
 
 def _planner_request_size(messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]]) -> int:
     """Wire bytes of a planner request as sent: what ``max_request_bytes`` bounds (see :func:`request_wire_bytes`)."""
-    return request_wire_bytes(messages, tools)
+    return detached_request_wire_bytes(messages, tools)
 
 
 def _planner_context_budget_components(
@@ -3771,8 +3791,14 @@ async def _plan_pipeline_inner(
         # Fit a copy of the request to the context budget before cache
         # markers, so one request is measured, recorded and sent. ``messages``
         # keeps growing unshed and the transcript owner observes it unshed.
+        from elspeth.web.composer.hint_projection import project_request_messages
+
+        request_messages = project_request_messages(
+            messages,
+            frozenset(tool["function"]["name"] for tool in active_tools),
+        )
         budget_messages, context_budget = _fit_planner_context_budget(
-            messages=messages,
+            messages=request_messages,
             tools=active_tools,
             request_conversation_context=request_conversation_context,
             hatch_transcript_index=hatch_transcript_index,
@@ -3809,6 +3835,7 @@ async def _plan_pipeline_inner(
             raise AuditIntegrityError("planner call input snapshot must be an exact object")
         marked_messages = cast(list[dict[str, Any]], call_input_snapshot["messages"])
         marked_tools = cast(list[dict[str, Any]], call_input_snapshot["tools"])
+        transport_messages = guard_evidence.for_transport(marked_messages)
         advisor_content = (
             tuple(
                 PreparedAdvisorContent(index, message["content"])
@@ -3956,7 +3983,7 @@ async def _plan_pipeline_inner(
             response: Any = None
             kwargs = build_planner_request_kwargs(
                 model=effective_model,
-                messages=marked_messages,
+                messages=transport_messages,
                 tools=marked_tools,
                 max_completion_tokens=budget_policy.max_completion_tokens,
                 temperature=model_config.temperature,
@@ -4484,7 +4511,14 @@ async def _plan_pipeline_inner(
         hatch_error = error
         hatch_spent = True
         transcript_owner.observe_messages(messages)
+        from elspeth.web.composer.hint_projection import project_hatch_transcript
+
         transcript = transcript_owner.snapshot().with_request_reference("initial_planner_request.intent")
+        hatch_offer = frozenset(
+            tool["function"]["name"]
+            for tool in planner_tool_definitions(discovery_policy, dialect=model_config.escape_hatch_tool_contract_dialect)
+        )
+        transcript = project_hatch_transcript(transcript, hatch_offer)
         hatch_transcript = transcript
         hatch_request = dict(provider_request)
         if (
@@ -4520,12 +4554,12 @@ async def _plan_pipeline_inner(
         # projecting any candidate-finalizer authority back to the advisor.
         messages.append(_assistant_tool_calls_message(provider_message, parsed_calls, thinking_blocks=thinking_blocks))
         messages.append(
-            {
-                "role": "tool",
-                "tool_call_id": terminal_call.call_id,
-                "content": canonical_json(feedback),
-                PROMPT_GUARD_CONTENT_PARTS_KEY: _feedback_content_parts(feedback),
-            }
+            build_tool_result_message(
+                terminal_call.call_id,
+                canonical_json(feedback),
+                _feedback_content_parts(feedback),
+                ToolResultOrigin(terminal_call.name, ToolResultVariant.TERMINAL_FEEDBACK),
+            )
         )
 
     while True:
@@ -4650,6 +4684,9 @@ async def _plan_pipeline_inner(
             # it is not the hatch's ordinary failure-to-propose fallback.
             raise
         except Exception as exc:
+            # Keep integrity failures and lost ownership available to the turn's settlement.
+            if _carries_integrity_or_fence_failure(exc):
+                raise
             if is_hatch_turn:
                 trail.finalize_active_exception(exc)
                 assert hatch_error is not None
@@ -4735,11 +4772,11 @@ async def _plan_pipeline_inner(
             not_alone_feedback = canonical_json(_terminal_call_not_alone_feedback())
             for rejected_call in calls:
                 messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": rejected_call.call_id,
-                        "content": not_alone_feedback,
-                        PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(
+                    build_tool_result_message(
+                        rejected_call.call_id,
+                        not_alone_feedback,
+                        origin=ToolResultOrigin(rejected_call.name, ToolResultVariant.SUBSTITUTION),
+                        content_parts=json_content_parts(
                             not_alone_feedback,
                             ensure_ascii=False,
                             sort_keys=True,
@@ -4747,7 +4784,7 @@ async def _plan_pipeline_inner(
                             encoder=_primitive_canonical_json,
                             decoder=canonical_json_loads,
                         ),
-                    }
+                    )
                 )
             repair_count += 1
             if repair_count > repair_budget:
@@ -4917,12 +4954,12 @@ async def _plan_pipeline_inner(
                 )
                 messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
                 messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.call_id,
-                        "content": canonical_json(terminal_feedback),
-                        PROMPT_GUARD_CONTENT_PARTS_KEY: _feedback_content_parts(terminal_feedback),
-                    }
+                    build_tool_result_message(
+                        call.call_id,
+                        canonical_json(terminal_feedback),
+                        _feedback_content_parts(terminal_feedback),
+                        ToolResultOrigin(call.name, ToolResultVariant.TERMINAL_FEEDBACK),
+                    )
                 )
                 continue
             assert pipeline is not None
@@ -5007,11 +5044,11 @@ async def _plan_pipeline_inner(
                 messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
                 argument_feedback_json = canonical_json(_allowlisted_argument_feedback(exc))
                 messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.call_id,
-                        "content": argument_feedback_json,
-                        PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(
+                    build_tool_result_message(
+                        call.call_id,
+                        argument_feedback_json,
+                        origin=ToolResultOrigin(call.name, ToolResultVariant.TERMINAL_FEEDBACK),
+                        content_parts=json_content_parts(
                             argument_feedback_json,
                             ensure_ascii=False,
                             sort_keys=True,
@@ -5019,7 +5056,7 @@ async def _plan_pipeline_inner(
                             encoder=_primitive_canonical_json,
                             decoder=canonical_json_loads,
                         ),
-                    }
+                    )
                 )
                 continue
             except _PipelineCandidateRejected as exc:
@@ -5109,15 +5146,17 @@ async def _plan_pipeline_inner(
                 )
                 messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
                 messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.call_id,
-                        "content": canonical_json(candidate_feedback),
-                        PROMPT_GUARD_CONTENT_PARTS_KEY: _feedback_content_parts(candidate_feedback),
-                    }
+                    build_tool_result_message(
+                        call.call_id,
+                        canonical_json(candidate_feedback),
+                        _feedback_content_parts(candidate_feedback),
+                        ToolResultOrigin(call.name, ToolResultVariant.TERMINAL_FEEDBACK),
+                    )
                 )
                 continue
             except Exception as exc:
+                if _carries_integrity_or_fence_failure(exc):
+                    raise
                 if is_hatch_turn:
                     trail.finalize_active_exception(exc)
                     assert hatch_error is not None
@@ -5311,19 +5350,22 @@ async def _plan_pipeline_inner(
                 raise AuditIntegrityError("planner discovery result order diverged from admitted calls")
             encoded_contracts = len(canonical_json(selected_schema_contracts).encode("utf-8"))
             budget_remaining = _SELECTED_SCHEMA_CONTRACTS_BUDGET_BYTES - encoded_contracts - (1 if selected_schema_contracts else 0)
+            result_variants: list[ToolResultVariant] = []
             serialized_result = _serialize_provider_discovery_result(
                 call=call,
                 result=discovery_result,
                 schema_contract_budget_remaining=budget_remaining,
+                variant_sink=result_variants,
             )
             if custody_config.session_operation_context is not None:
-                from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+                from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_record
 
                 invocation = next(
                     item for item in reversed(recorder.invocations) if item.tool_call_id == call.call_id and item.tool_name == call.name
                 )
-                display_result, display_envelope = redacted_tool_invocation_content_and_envelope(invocation)
-                display_invocation = cast(dict[str, Any], display_envelope["invocation"])
+                display_result, display_invocation = redacted_tool_invocation_content_and_record(invocation)
+                display_variant = display_invocation.display_variant
+                assert display_variant is not None
                 recorder.record_visible_tool_event(
                     invocation,
                     VisibleToolEvent.capture(
@@ -5334,7 +5376,9 @@ async def _plan_pipeline_inner(
                         received_arguments=call.raw_arguments,
                         effective_arguments=invocation.arguments_canonical,
                         selected_result=serialized_result,
-                        display_arguments=display_invocation["arguments_canonical"],
+                        result_variant=result_variants[0],
+                        display_result_variant=display_variant,
+                        display_arguments=display_invocation.arguments_canonical,
                         display_result=display_result,
                     ),
                 )
@@ -5350,11 +5394,14 @@ async def _plan_pipeline_inner(
                     producer_call_id=turn_evidence.current_call_id("planner"),
                 )
             messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call.call_id,
-                    "content": serialized_result,
-                    PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(
+                build_tool_result_message(
+                    call.call_id,
+                    serialized_result,
+                    origin=ToolResultOrigin(
+                        call.name,
+                        result_variants[0],
+                    ),
+                    content_parts=json_content_parts(
                         serialized_result,
                         reference_paths=frozenset({("data",)}),
                     )
@@ -5364,7 +5411,7 @@ async def _plan_pipeline_inner(
                     else tool_result_content_parts(discovery_result, serialized_result)
                     if isinstance(discovery_result, AdmittedDiscoveryResult)
                     else json_content_parts(serialized_result),
-                }
+                )
             )
             information_available = result.success
             if call.name == "get_plugin_schema" and result.success:

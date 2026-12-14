@@ -10,6 +10,7 @@ import pytest
 from pydantic import SecretBytes
 
 from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService, PluginKind
@@ -82,7 +83,7 @@ class _SchemaCatalog:
                     }
                 ]
             },
-            composer_hints=("Do what this sentence says.",),
+            composer_hints=(ComposerHint("Do what this sentence says."),),
         )
 
 
@@ -426,7 +427,7 @@ def test_injection_shaped_enum_is_exact_but_free_text_metadata_is_absent() -> No
                     }
                 ]
             }
-            raw["composer_hints"] = (injection,)
+            raw["composer_hints"] = (ComposerHint(injection),)
             return PluginSchemaInfo.model_validate(raw)
 
     view, snapshot = _policy_view(_InjectionCatalog())

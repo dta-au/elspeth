@@ -575,12 +575,24 @@ def _audit_tool_calls(tool_call_id: str = "call-audit") -> list[dict[str, Any]]:
                 "tool_call_id": tool_call_id,
                 "tool_name": "preview_pipeline",
                 "status": "success",
+                "version_before": 1,
+                "version_after": 1,
                 "arguments_canonical": arguments_canonical,
                 "arguments_hash": hashlib.sha256(arguments_canonical.encode()).hexdigest(),
                 "result_canonical": result_canonical,
                 "result_hash": hashlib.sha256(result_canonical.encode()).hexdigest(),
                 "error_class": None,
                 "error_message": None,
+                "started_at": "2026-05-04T00:00:00+00:00",
+                "finished_at": "2026-05-04T00:00:00+00:00",
+                "latency_ms": 0,
+                "actor": "compose_loop",
+                "cache_hit": False,
+                "error_category": None,
+                "strict_sent": None,
+                "wire_conformant": None,
+                "result_variant": "completed",
+                "display_result_variant": "completed",
             },
         }
     ]
@@ -1562,7 +1574,7 @@ def _install_stored_review_handlers(app: FastAPI, tmp_path: Path) -> None:
     from contextlib import ExitStack
 
     from elspeth.web.app import create_app
-    from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
+    from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
     from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 
     handler_settings = app.state.settings.model_copy(update={"data_dir": tmp_path / "handler-owner", "composer_boot_probe_enabled": False})
@@ -1571,9 +1583,7 @@ def _install_stored_review_handlers(app: FastAPI, tmp_path: Path) -> None:
         cleanup.callback(handler_app.state.readiness_probe_runner.close)
         cleanup.callback(handler_app.state._session_engine_finalizer)
         cleanup.callback(handler_app.state._auth_audit_finalizer)
-        app.add_exception_handler(
-            UnregisteredStoredDecisionReviewError, handler_app.exception_handlers[UnregisteredStoredDecisionReviewError]
-        )
+        app.add_exception_handler(EarlierReleaseStoredDataError, handler_app.exception_handlers[EarlierReleaseStoredDataError])
         app.add_exception_handler(AuditIntegrityError, handler_app.exception_handlers[AuditIntegrityError])
 
 

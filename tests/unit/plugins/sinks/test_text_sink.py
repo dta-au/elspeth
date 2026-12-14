@@ -94,7 +94,7 @@ def test_text_sink_assistance_pins_strict_line_and_resume_contract() -> None:
     assistance = TextSink.get_agent_assistance(issue_code=None)
 
     assert assistance is not None
-    hints = " ".join(assistance.composer_hints)
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
     assert "configured field" in hints
     assert "string" in hints
     assert "CR or LF" in hints

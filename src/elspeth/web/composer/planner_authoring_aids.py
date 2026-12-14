@@ -36,10 +36,12 @@ from threading import Lock
 from types import MappingProxyType
 from typing import Any, Final, NotRequired, Required, TypedDict, cast, get_args
 
+from pydantic import JsonValue
 from rfc8785 import CanonicalizationError
 
 from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.value_source import get_catalog_values
@@ -1216,10 +1218,12 @@ class PlannerPluginContract:
     schema_hash: str
     json_schema: Mapping[str, object]
     knob_schema: Mapping[str, object]
-    composer_hints: tuple[str, ...]
+    composer_hints: tuple[ComposerHint, ...]
     aggregation_output_modes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if any(type(hint) is not ComposerHint for hint in self.composer_hints):
+            raise TypeError("composer_hints must contain ComposerHint instances")
         freeze_fields(self, "json_schema", "knob_schema", "composer_hints")
 
     def to_dict(self) -> dict[str, object]:
@@ -1228,9 +1232,45 @@ class PlannerPluginContract:
             "schema_hash": self.schema_hash,
             "json_schema": deep_thaw(self.json_schema),
             "knob_schema": deep_thaw(self.knob_schema),
-            "composer_hints": list(self.composer_hints),
+            "composer_hints": [hint.to_wire() for hint in self.composer_hints],
             "aggregation_output_modes": list(self.aggregation_output_modes),
         }
+
+
+def read_planner_plugin_contract_wire(value: JsonValue) -> PlannerPluginContract:
+    """Read exactly the JSON form emitted by PlannerPluginContract."""
+    if type(value) is not dict or set(value) != {
+        "plugin_id",
+        "schema_hash",
+        "json_schema",
+        "knob_schema",
+        "composer_hints",
+        "aggregation_output_modes",
+    }:
+        raise ValueError("planner plugin contract has an invalid wire shape")
+    if (
+        type(value["plugin_id"]) is not str
+        or type(value["schema_hash"]) is not str
+        or type(value["json_schema"]) is not dict
+        or type(value["knob_schema"]) is not dict
+        or type(value["composer_hints"]) is not list
+        or type(value["aggregation_output_modes"]) is not list
+    ):
+        raise ValueError("planner plugin contract has invalid fields")
+    modes: list[str] = []
+    for mode in value["aggregation_output_modes"]:
+        if type(mode) is not str:
+            raise ValueError("planner plugin contract has invalid fields")
+        modes.append(mode)
+    hints = tuple(admit_composer_hint(hint) for hint in value["composer_hints"])
+    return PlannerPluginContract(
+        plugin_id=value["plugin_id"],
+        schema_hash=value["schema_hash"],
+        json_schema=value["json_schema"],
+        knob_schema=value["knob_schema"],
+        composer_hints=hints,
+        aggregation_output_modes=tuple(modes),
+    )
 
 
 def planner_plugin_contract(schema: PluginSchemaInfo) -> PlannerPluginContract:
@@ -1261,12 +1301,12 @@ def _planner_plugin_contract(
     name: str,
     raw_json_schema: Mapping[str, object],
     raw_knob_schema: Mapping[str, object],
-    composer_hints: tuple[str, ...],
+    composer_hints: tuple[ComposerHint, ...],
     aggregation_output_modes: tuple[str, ...] = (),
 ) -> PlannerPluginContract:
     _assert_projection_input_bounds(raw_json_schema)
     _assert_projection_input_bounds(raw_knob_schema)
-    _assert_projection_input_bounds(composer_hints)
+    _assert_projection_input_bounds([hint.to_wire() for hint in composer_hints])
     _assert_projection_input_bounds(aggregation_output_modes)
     json_schema = _contract_json_schema(raw_json_schema)
     knob_schema = _contract_knob_schema(raw_knob_schema)
@@ -1276,7 +1316,7 @@ def _planner_plugin_contract(
         "plugin_id": f"{plugin_type}/{name}",
         "json_schema": json_schema,
         "knob_schema": knob_schema,
-        "composer_hints": list(composer_hints),
+        "composer_hints": [hint.to_wire() for hint in composer_hints],
         "aggregation_output_modes": list(aggregation_output_modes),
     }
     try:
@@ -1884,7 +1924,7 @@ def discovery_digest(
         # KnobSchema key and "required" a required KnobField key, so direct
         # access is the honest read — a malformed schema crashes rather than
         # publishing an incomplete required_options set.
-        public_required = [field["name"] for field in public_schema.knob_schema["fields"] if field["required"]]
+        public_required = [name for name, field in public_schema.named_knob_fields() if field["required"]]
         for entry in digest_by_kind[plugin_id.kind]:
             if entry["name"] == plugin_id.name:
                 entry["profile_aliases"] = sorted(aliases)

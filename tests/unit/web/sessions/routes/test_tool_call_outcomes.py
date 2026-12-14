@@ -227,15 +227,35 @@ class TestFallbackWriterRows:
     """
 
     def _envelope(self, **overrides: object) -> dict[str, object]:
+        status = overrides.pop("status", "success")
+        if status not in {"success", "cancelled", "plugin_crash"}:
+            raise AssertionError("unsupported fallback fixture status")
+        result = overrides.pop("result_canonical", json.dumps({"success": True}) if status == "success" else None)
+        assert result is None or isinstance(result, str)
         invocation: dict[str, object] = {
             "tool_call_id": "call-1",
             "tool_name": "set_pipeline",
-            "status": "success",
+            "status": status,
             "version_before": 1,
             "version_after": 1,
             "error_class": None,
-            "result_canonical": json.dumps({"success": True}),
+            "error_message": None,
+            "arguments_canonical": "{}",
+            "arguments_hash": hashlib.sha256(b"{}").hexdigest(),
+            "result_canonical": result,
+            "result_hash": hashlib.sha256(result.encode()).hexdigest() if result is not None else None,
+            "display_result_variant": "completed" if result is not None else "substitution",
+            "started_at": _NOW.isoformat(),
+            "finished_at": _NOW.isoformat(),
+            "latency_ms": 1,
+            "actor": "compose_loop",
+            "cache_hit": False,
+            "error_category": None,
+            "strict_sent": None,
+            "wire_conformant": None,
         }
+        if result is not None:
+            invocation["result_variant"] = "completed"
         invocation.update(overrides)
         return {"_kind": "audit", "invocation": invocation}
 

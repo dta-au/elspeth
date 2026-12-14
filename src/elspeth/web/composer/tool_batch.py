@@ -25,10 +25,10 @@ from pydantic import JsonValue
 from elspeth.contracts.composer_audit import PrivateToolAuthoring, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_CONTENT_PARTS_KEY,
     PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
     PromptGuardToolArgumentParts,
 )
@@ -153,6 +153,7 @@ from elspeth.web.composer.tool_error_payloads import (
 from elspeth.web.composer.tool_error_payloads import (
     arg_error_payload as _arg_error_payload,
 )
+from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.tools import (
     RuntimePreflight,
     ToolContext,
@@ -185,6 +186,7 @@ from elspeth.web.credential_guard import (
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
+    EarlierReleaseStoredDataError,
     interpretation_sites,
     server_staged_review_preservation_error,
 )
@@ -1034,6 +1036,9 @@ async def run_tool_batch(
     last_validation = acc.last_validation
     last_runtime_preflight = acc.last_runtime_preflight
     advisor_calls_used = acc.advisor_calls_used
+    from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
+
+    offered_tools = frozenset(tool["function"]["name"] for tool in composer_loop_tool_definitions(ctx.tool_contract_dialect))
 
     completion = call_model.completion
     assistant_message = completion.message
@@ -1278,12 +1283,12 @@ async def run_tool_batch(
             )
             tool_feedback_json = json.dumps(payload)
             llm_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": tool_feedback_json,
-                    PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                }
+                build_tool_result_message(
+                    tool_call.id,
+                    tool_feedback_json,
+                    json_content_parts(tool_feedback_json),
+                    ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
+                )
             )
             turn_has_discovery = True
             all_cache_hits = False
@@ -1362,12 +1367,12 @@ async def run_tool_batch(
             anti_anchor.record_failure(tool_name, audit.arguments_hash)
             tool_feedback_json = json.dumps(error_payload)
             llm_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": tool_feedback_json,
-                    PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                }
+                build_tool_result_message(
+                    tool_call.id,
+                    tool_feedback_json,
+                    json_content_parts(tool_feedback_json),
+                    ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
+                )
             )
             all_cache_hits = False
             continue
@@ -1441,12 +1446,12 @@ async def run_tool_batch(
             anti_anchor.record_failure(tool_name, audit.arguments_hash)
             tool_feedback_json = json.dumps(error_payload)
             llm_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": tool_feedback_json,
-                    PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                }
+                build_tool_result_message(
+                    tool_call.id,
+                    tool_feedback_json,
+                    json_content_parts(tool_feedback_json),
+                    ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
+                )
             )
             all_cache_hits = False
             continue
@@ -1506,12 +1511,12 @@ async def run_tool_batch(
                 anti_anchor.record_failure(tool_name, audit.arguments_hash)
                 tool_feedback_json = json.dumps(error_payload)
                 llm_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": tool_feedback_json,
-                        PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                    }
+                    build_tool_result_message(
+                        tool_call.id,
+                        tool_feedback_json,
+                        json_content_parts(tool_feedback_json),
+                        ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
+                    )
                 )
                 all_cache_hits = False
                 continue
@@ -1591,12 +1596,12 @@ async def run_tool_batch(
             anti_anchor.record_failure(tool_name, audit.arguments_hash)
             tool_feedback_json = json.dumps(error_payload)
             llm_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": tool_feedback_json,
-                    PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                }
+                build_tool_result_message(
+                    tool_call.id,
+                    tool_feedback_json,
+                    json_content_parts(tool_feedback_json),
+                    ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
+                )
             )
             all_cache_hits = False
             continue
@@ -1648,12 +1653,12 @@ async def run_tool_batch(
             anti_anchor.record_failure(tool_name, audit.arguments_hash)
             tool_feedback_json = _serialize_tool_result(blocked)
             llm_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": tool_feedback_json,
-                    PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                }
+                build_tool_result_message(
+                    tool_call.id,
+                    tool_feedback_json,
+                    json_content_parts(tool_feedback_json),
+                    ToolResultOrigin(tool_name, ToolResultVariant.COMPLETED),
+                )
             )
             await emit_progress(progress, tool_completed_progress_event(tool_name, False))
             turn_has_mutation = True
@@ -1662,7 +1667,7 @@ async def run_tool_batch(
 
         # Check discovery cache before executing
         if is_cacheable_discovery_tool(tool_name):
-            cache_key = _make_cache_key(tool_name, arguments)
+            cache_key = _make_cache_key(tool_name, arguments, offered_tools)
             if cache_key in discovery_cache:
                 # Cache hit — return cached result, no budget charge.
                 # Audit-recorded with cache_hit=True so the trail
@@ -1727,14 +1732,12 @@ async def run_tool_batch(
                 # The §7.7 anchor is broken only by mutation
                 # progress, so tracker stays untouched here.
                 llm_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": cached_json,
-                        PROMPT_GUARD_CONTENT_PARTS_KEY: tool_result_content_parts(
-                            cached_admitted if cached_admitted is not None else cached_result, cached_json
-                        ),
-                    }
+                    build_tool_result_message(
+                        tool_call.id,
+                        cached_json,
+                        tool_result_content_parts(cached_admitted if cached_admitted is not None else cached_result, cached_json),
+                        ToolResultOrigin(tool_name, ToolResultVariant.COMPLETED),
+                    )
                 )
                 continue
 
@@ -1781,12 +1784,12 @@ async def run_tool_batch(
             anti_anchor.record_failure(tool_name, audit.arguments_hash)
             tool_feedback_json = json.dumps(error_payload)
             llm_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": tool_feedback_json,
-                    PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                }
+                build_tool_result_message(
+                    tool_call.id,
+                    tool_feedback_json,
+                    json_content_parts(tool_feedback_json),
+                    ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
+                )
             )
             continue
 
@@ -2434,12 +2437,12 @@ async def run_tool_batch(
                 anti_anchor.record_success()
                 tool_feedback_json = _serialize_tool_result(proposal_result)
                 llm_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": tool_feedback_json,
-                        PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                    }
+                    build_tool_result_message(
+                        tool_call.id,
+                        tool_feedback_json,
+                        json_content_parts(tool_feedback_json),
+                        ToolResultOrigin(tool_name, ToolResultVariant.SUBSTITUTION),
+                    )
                 )
                 turn_has_mutation = True
                 continue
@@ -2503,12 +2506,12 @@ async def run_tool_batch(
                 anti_anchor.record_failure(tool_name, audit.arguments_hash, category=advisor_arg_error.category)
                 tool_feedback_json = json.dumps(advisor_feedback_payload(advisor_rejection_payload))
                 llm_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": tool_feedback_json,
-                        PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                    }
+                    build_tool_result_message(
+                        tool_call.id,
+                        tool_feedback_json,
+                        json_content_parts(tool_feedback_json),
+                        ToolResultOrigin(tool_name, ToolResultVariant.SUBSTITUTION),
+                    )
                 )
                 turn_has_discovery = True
                 continue
@@ -2547,12 +2550,12 @@ async def run_tool_batch(
                 # operator's policy refusing further hints.
                 tool_feedback_json = json.dumps(advisor_feedback_payload(budget_payload))
                 llm_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": tool_feedback_json,
-                        PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                    }
+                    build_tool_result_message(
+                        tool_call.id,
+                        tool_feedback_json,
+                        json_content_parts(tool_feedback_json),
+                        ToolResultOrigin(tool_name, ToolResultVariant.SUBSTITUTION),
+                    )
                 )
                 turn_has_discovery = True
                 continue
@@ -2608,12 +2611,12 @@ async def run_tool_batch(
                 )
                 tool_feedback_json = json.dumps(advisor_feedback_payload(deadline_payload))
                 llm_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": tool_feedback_json,
-                        PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                    }
+                    build_tool_result_message(
+                        tool_call.id,
+                        tool_feedback_json,
+                        json_content_parts(tool_feedback_json),
+                        ToolResultOrigin(tool_name, ToolResultVariant.SUBSTITUTION),
+                    )
                 )
                 turn_has_discovery = True
                 continue
@@ -2718,12 +2721,12 @@ async def run_tool_batch(
                 anti_anchor.record_failure(tool_name, audit.arguments_hash)
                 tool_feedback_json = json.dumps(advisor_feedback_payload(advisor_error_payload))
                 llm_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": tool_feedback_json,
-                        PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                    }
+                    build_tool_result_message(
+                        tool_call.id,
+                        tool_feedback_json,
+                        json_content_parts(tool_feedback_json),
+                        ToolResultOrigin(tool_name, ToolResultVariant.SUBSTITUTION),
+                    )
                 )
                 turn_has_discovery = True
                 continue
@@ -2791,12 +2794,12 @@ async def run_tool_batch(
                     anti_anchor.record_failure(tool_name, audit.arguments_hash)
                     tool_feedback_json = json.dumps(advisor_feedback_payload(request_rejection_payload))
                 llm_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": tool_feedback_json,
-                        PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                    }
+                    build_tool_result_message(
+                        tool_call.id,
+                        tool_feedback_json,
+                        json_content_parts(tool_feedback_json),
+                        ToolResultOrigin(tool_name, ToolResultVariant.SUBSTITUTION),
+                    )
                 )
                 turn_has_discovery = True
                 continue
@@ -2904,12 +2907,12 @@ async def run_tool_batch(
             # stale advisor anchor count.
             anti_anchor.record_success()
             tool_feedback_json = json.dumps(advisor_feedback_payload(success_payload))
-            feedback_message = {
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": tool_feedback_json,
-                PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-            }
+            feedback_message = build_tool_result_message(
+                tool_call.id,
+                tool_feedback_json,
+                json_content_parts(tool_feedback_json),
+                ToolResultOrigin(tool_name, ToolResultVariant.SUBSTITUTION),
+            )
             if abandonment_context is not None and ctx.turn_evidence is not None:
                 ctx.turn_evidence.seal_abandonment_feedback(abandonment_context, feedback_message)
             llm_messages.append(feedback_message)
@@ -2972,8 +2975,8 @@ async def run_tool_batch(
                 # handler below: interpreter/Tier-1 invariant states must
                 # unwind, never be laundered into a recoverable envelope.
                 raise
-            except AuditIntegrityError:
-                # Tier-1 audit invariant — same passthrough as the sync path.
+            except (AuditIntegrityError, EarlierReleaseStoredDataError):
+                # Stored-data failures keep their own session-level response.
                 raise
             except Exception as tool_exc:
                 # elspeth-9c01c943a5: the session-aware dispatch converts
@@ -3401,12 +3404,12 @@ async def run_tool_batch(
             anti_anchor.record_failure(tool_name, audit.arguments_hash, category=exc.category)
             tool_feedback_json = json.dumps(arg_error_payload)
             llm_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": tool_feedback_json,
-                    PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                }
+                build_tool_result_message(
+                    tool_call.id,
+                    tool_feedback_json,
+                    json_content_parts(tool_feedback_json),
+                    ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
+                )
             )
             continue
         except (AssertionError, MemoryError, RecursionError, SystemError):
@@ -3472,9 +3475,8 @@ async def run_tool_batch(
                 llm_calls=recorder.llm_calls,
                 failed_turn=preflight_exc.failed_turn,
             ) from preflight_exc.original_exc
-        except AuditIntegrityError:
-            # Tier-1 audit invariant. Do not let the plugin-bug
-            # catch-all below launder it into ComposerPluginCrashError.
+        except (AuditIntegrityError, EarlierReleaseStoredDataError):
+            # Stored-data failures keep their own session-level response.
             raise
         except SessionOperationFenceLost:
             # The turn no longer holds its session (for example, file custody
@@ -3684,18 +3686,16 @@ async def run_tool_batch(
 
         # Cached payloads omit rejection entries; only successful discovery is reusable.
         if is_cacheable_discovery_tool(tool_name) and result.success:
-            cache_key = _make_cache_key(tool_name, arguments)
+            cache_key = _make_cache_key(tool_name, arguments, offered_tools)
             discovery_cache[cache_key] = _cached_discovery_payload(admitted_result if admitted_result is not None else result)
 
         llm_messages.append(
-            {
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": result_json,
-                PROMPT_GUARD_CONTENT_PARTS_KEY: tool_result_content_parts(
-                    admitted_result if admitted_result is not None else result, result_json
-                ),
-            }
+            build_tool_result_message(
+                tool_call.id,
+                result_json,
+                tool_result_content_parts(admitted_result if admitted_result is not None else result, result_json),
+                ToolResultOrigin(tool_name, ToolResultVariant.COMPLETED),
+            )
         )
 
         if not is_discovery_tool(tool_name):

@@ -591,7 +591,7 @@ def test_search_public_schema_hides_every_private_binding() -> None:
     knob_names = {knob["name"] for knob in public.knob_schema["fields"]}
     assert knob_names == set(properties)
     assert public.secret_requirements == ()
-    assert any("Azure RAG" in hint for hint in public.composer_hints)
+    assert any("Azure RAG" in hint.text for hint in public.composer_hints)
     Draft202012Validator.check_schema(public.json_schema)
 
 
@@ -997,7 +997,7 @@ def test_textract_profile_summary_and_assistance_speak_profile_and_relative_keys
 
     assert "profile: acceptance-docs" in (summary.example_use or "")
     assert "bucket_field" not in (summary.example_use or "")
-    rendered_hints = " ".join(assistance.composer_hints)
+    rendered_hints = " ".join(hint.text for hint in assistance.composer_hints)
     assert "bucket_field" not in rendered_hints
     assert "key" in rendered_hints
 

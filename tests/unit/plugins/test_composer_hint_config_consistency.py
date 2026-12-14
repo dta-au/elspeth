@@ -99,7 +99,7 @@ def test_composer_hints_only_name_real_enum_literals() -> None:
         if not literal_fields:
             continue
 
-        strings = list(assistance.composer_hints)
+        strings = [hint.text for hint in assistance.composer_hints]
         if assistance.summary:
             strings.append(assistance.summary)
 

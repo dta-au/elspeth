@@ -33,8 +33,8 @@ _TOOL = "request_interpretation_review"
 _INVENTED_TERM = "staged_csv_term"
 _INVENTED_DRAFT = "name\nAda\n"
 _REVIEWS = [
-    pytest.param(11, "source_data_contract", SOURCE_DATA_CONTRACT_USER_TERM, id="source-data-contract"),
-    pytest.param(17, "invented_source", _INVENTED_TERM, id="invented-source"),
+    pytest.param(12, "source_data_contract", SOURCE_DATA_CONTRACT_USER_TERM, id="source-data-contract"),
+    pytest.param(18, "invented_source", _INVENTED_TERM, id="invented-source"),
 ]
 _DIALECTS = [ToolContractDialect.NONE, ToolContractDialect.OPENAI_STRICT]
 
@@ -43,7 +43,7 @@ def _csv_hint(index: int) -> str:
     result = execute_tool("list_sources", {}, _empty_state(), create_catalog_service(), validate_arguments=True)
     assert result.success
     [card] = [source for source in _wire("list_sources", result)["data"]["available"] if source["name"] == "csv"]
-    return card["composer_hints"][index]
+    return card["composer_hints"][index]["text"]
 
 
 def _review_arguments(kind: str, term: str) -> dict[str, str]:

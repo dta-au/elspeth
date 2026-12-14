@@ -53,6 +53,6 @@ def test_database_if_exists_replace_is_refused_at_config_validation() -> None:
 def test_database_guidance_does_not_name_replace() -> None:
     assistance = DatabaseSink.get_agent_assistance()
     assert assistance is not None
-    text = " ".join(assistance.composer_hints).lower()
+    text = " ".join(hint.text for hint in assistance.composer_hints).lower()
     assert "replace" not in text, "composer hints still describe the removed 'replace' value"
     assert DatabaseSink.get_post_call_hints(tool_name="patch_output_options", config_snapshot={"if_exists": "replace"}) == ()

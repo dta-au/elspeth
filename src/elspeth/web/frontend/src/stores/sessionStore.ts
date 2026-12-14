@@ -26,6 +26,7 @@ import * as api from "@/api/client";
 import {
   COMPOSE_CONTEXT_BUDGET_EXCEEDED,
   COMPOSE_USER_CANCEL_ABORT_REASON,
+  EARLIER_RELEASE_CONVERSATION,
   isComposeRefreshOnlyFailureCode,
   isComposePermanentRefusal,
 } from "@/config/composer";
@@ -498,8 +499,12 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
   let proposals: CompositionProposal[] | null = null;
   let refreshed = false;
   const error = failure as ApiError | null;
-  const errorText = error === null ? null : error.error_type === "audit_integrity_error" ? formatAuditIntegrityError(error) : error.error_type === "llm_unavailable" ? formatLlmUnavailableError(error) : error.error_type === "llm_auth_error" ? formatLlmAuthError(error) : error.error_type === "convergence" ? formatConvergenceError(error) : error.detail ?? (failure instanceof Error ? failure.message : "Composer action failed.");
   const terminalFailure = failure instanceof ComposerActiveAttachment ? failure.terminal.status === "failed" ? failure.terminal.error : null : error;
+  const earlierReleaseConversation = earlierReleaseConversationMessage(terminalFailure);
+  const localFailureCode = earlierReleaseConversation !== null
+    ? EARLIER_RELEASE_CONVERSATION
+    : terminalFailure?.error_type === "stale_compose_state" ? "stale_compose_state" : terminalFailure?.failure_code ?? terminalFailure?.error_type;
+  const errorText = error === null ? null : error.error_type === "audit_integrity_error" ? formatAuditIntegrityError(error) : error.error_type === "llm_unavailable" ? formatLlmUnavailableError(error) : error.error_type === "llm_auth_error" ? formatLlmAuthError(error) : error.error_type === "convergence" ? formatConvergenceError(error) : error.detail ?? (failure instanceof Error ? failure.message : "Composer action failed.");
   const terminalIdentity = terminalFailure?.composer_operation;
   const observedFailure: ComposerOperationFailureNotice | null = terminalFailure === null || terminalIdentity === undefined ? null : {
     session_id: sessionId, operation_id: terminalIdentity.operation_id, kind: terminalIdentity.kind, user_message_id: null,
@@ -531,7 +536,7 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
     }
     messages = messages.map((row, index) => {
       if (!(row.id === localMessageId || (row.role === "user" && row.operation_id === descriptor.operationId))) return row;
-      if (error && error.error_type !== "audit_integrity_error" && (failure instanceof ComposerActiveAttachment || !hasGenuineReplyForUser(messages, index))) return { ...row, local_status: "failed", local_error: errorText ?? undefined, local_failure_code: error.error_type === "stale_compose_state" ? "stale_compose_state" : error.failure_code ?? error.error_type };
+      if (error && error.error_type !== "audit_integrity_error" && (failure instanceof ComposerActiveAttachment || !hasGenuineReplyForUser(messages, index))) return { ...row, local_status: "failed", local_error: errorText ?? undefined, local_failure_code: localFailureCode };
       return { ...row, local_status: undefined, local_error: undefined, local_failure_code: undefined };
     });
     const savedPartial = error?.partial_state_save_failed !== true ? error?.partial_state : null;
@@ -552,7 +557,17 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
     if (surface === "messages") return { messages };
     if (surface === "state") return { ...head, ...(nextUnavailableHead !== null && state.error === null ? { error: GRAPH_UNAVAILABLE_MESSAGE } : {}) };
     if (surface === "proposals") return { compositionProposals: nextProposals };
-    return { messages, ...head, compositionProposals: nextProposals, composerFailureOutcomes: observedFailure === null ? state.composerFailureOutcomes : mergeComposerFailureOutcomes(state.composerFailureOutcomes, [observedFailure]), isComposing: composerSessionHasCustody(sessionId), error: composerCustodyRecoveryNotice() ?? (reconciliationOnly ? state.error : terminalErrorText ?? (nextUnavailableHead === null ? null : GRAPH_UNAVAILABLE_MESSAGE)), lastComposeChangedPipeline: reconciliationOnly ? state.lastComposeChangedPipeline : failure === null ? changed : null, ...recovery };
+    return {
+      messages,
+      ...head,
+      compositionProposals: nextProposals,
+      composerFailureOutcomes: observedFailure === null ? state.composerFailureOutcomes : mergeComposerFailureOutcomes(state.composerFailureOutcomes, [observedFailure]),
+      isComposing: composerSessionHasCustody(sessionId),
+      earlierReleaseConversation: earlierReleaseConversation ?? state.earlierReleaseConversation,
+      error: earlierReleaseConversation !== null ? null : composerCustodyRecoveryNotice() ?? (reconciliationOnly ? state.error : terminalErrorText ?? (nextUnavailableHead === null ? null : GRAPH_UNAVAILABLE_MESSAGE)),
+      lastComposeChangedPipeline: reconciliationOnly ? state.lastComposeChangedPipeline : failure === null ? changed : null,
+      ...recovery,
+    };
   });
   }
   // An authenticated terminal is already known. Optional reads may enrich it,
@@ -1298,7 +1313,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   async sendMessage(content: string, signal?: AbortSignal, retryLocalMessageId?: string) {
     const state = get();
-    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded) return;
+    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.earlierReleaseConversation !== null) return;
     const scope = composerCustodyScope();
     if (scope === null) { set({ error: "Authenticate before composing." }); return; }
     const operationId = crypto.randomUUID();
@@ -1770,7 +1785,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   async retryMessage(messageId: string, signal?: AbortSignal) {
     const state = get();
-    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded) return;
+    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.earlierReleaseConversation !== null) return;
     const message = state.messages.find((row) => row.id === messageId);
     if (!message || message.role !== "user") return;
     if (isComposePermanentRefusal(message.local_failure_code)) return;

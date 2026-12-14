@@ -45,12 +45,14 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerCode,
     ComposerPlannerInformationClass,
 )
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_MAX_TEXT_CHARACTERS,
     PromptGuardCall,
     PromptGuardCallResult,
+    PromptGuardContentPart,
     PromptGuardDecision,
     PromptGuardMode,
     PromptGuardRequest,
@@ -60,12 +62,13 @@ from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
-from elspeth.web.composer import pipeline_planner
+from elspeth.web.composer import advisor_transcript, pipeline_planner
 from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope, planner_attempt_audit_envelope
 from elspeth.web.composer.audit_storage import private_diagnostic_drafts
 from elspeth.web.composer.capability_skill import load_pipeline_capability_core
 from elspeth.web.composer.context_budget import ContextBudgetPolicy
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
+from elspeth.web.composer.discovery_response import admit_discovery_result
 from elspeth.web.composer.pipeline_planner import (
     PLANNER_DISCOVERY_TOOL_NAMES,
     PipelinePlannerError,
@@ -135,6 +138,7 @@ from elspeth.web.required_work import (
     RequiredWorkCoordinator,
     RequiredWorkRole,
 )
+from elspeth.web.sessions.composer_operations import ComposerOperationFenceLost
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     blobs_table,
@@ -1879,10 +1883,94 @@ async def test_discovery_round_uses_real_read_only_tool_then_terminal(
     result_index = next(index for index, message in enumerate(messages) if message["role"] == "tool")
     assert messages[result_index - 1]["tool_calls"][0]["id"] == messages[result_index]["tool_call_id"]
     assert json.loads(messages[result_index]["content"])["success"] is True
+    source_cards = json.loads(messages[result_index]["content"])["data"]["available"]
+    csv_card = next(card for card in source_cards if card["name"] == "csv")
+    from elspeth.web.dependencies import create_catalog_service
+
+    csv_hints = create_catalog_service().get_schema("source", "csv").composer_hints
+    offered = {tool["function"]["name"] for tool in completion.requests[1]["tools"]}
+    assert csv_card["composer_hints"] == [hint.text for hint in csv_hints if hint.requires_tools <= offered]
+    assert csv_hints[2].text in csv_card["composer_hints"]
+    assert csv_hints[12].text not in csv_card["composer_hints"]
     assert messages[result_index + 1]["content"] == ("All declared information gaps are closed; emit the terminal proposal now.")
     assert len(recorder.invocations) == 1
     assert recorder.invocations[0].tool_name == "list_sources"
     assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receiving_path", ["normal", "repair_retry", "senior_hatch"])
+@pytest.mark.parametrize("inspect_offered", [False, True], ids=["inspect-withheld", "inspect-offered"])
+async def test_csv_discovery_hints_match_intercepted_planner_offer(
+    tmp_path: Path, tool_context: ToolContext, receiving_path: str, inspect_offered: bool
+) -> None:
+    """The real planner request carries only CSV guidance actionable with its sent tools."""
+    from elspeth.web.dependencies import create_catalog_service
+
+    csv_hints = create_catalog_service().get_schema("source", "csv").composer_hints
+    inspect_text = csv_hints[2].text
+    review_text = next(hint.text for hint in csv_hints if hint.requires_tools == frozenset({"request_interpretation_review"}))
+
+    responses = [_response(("list_sources", {}))]
+    overrides: dict[str, object] = {}
+    if receiving_path == "repair_retry":
+        responses.append(_response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})))
+    elif receiving_path == "senior_hatch":
+        responses.extend(
+            [
+                _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+                _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+            ]
+        )
+        overrides = {
+            "escape_hatch_model": "openrouter/advisor-under-test",
+            "escape_hatch_provider": "openrouter",
+            "escape_hatch_tool_contract_dialect": ToolContractDialect.OPENAI_STRICT,
+        }
+    responses.append(_response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
+    completion = _ScriptedCompletion(*responses)
+
+    real_definitions = pipeline_planner.planner_tool_definitions
+
+    def _selected_definitions(
+        policy: pipeline_planner.PlannerDiscoveryPolicy | None = None, *, dialect: ToolContractDialect
+    ) -> list[dict[str, Any]]:
+        tools = real_definitions(policy, dialect=dialect)
+        # Give the senior request the opposite offer for the same discovery result.
+        includes_inspect = not inspect_offered if dialect is ToolContractDialect.OPENAI_STRICT else inspect_offered
+        return [tool for tool in tools if includes_inspect or tool["function"]["name"] != "inspect_source"]
+
+    with patch.object(pipeline_planner, "planner_tool_definitions", new=_selected_definitions):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=1,
+            model_overrides=overrides,
+        )
+
+    assert len(completion.requests) == len(responses)
+    for index, request in enumerate(completion.requests[1:], start=1):
+        is_hatch = receiving_path == "senior_hatch" and index == len(completion.requests) - 1
+        assert (request["model"] == "openrouter/advisor-under-test") is is_hatch
+        records = _hatch_visible_events(request) if is_hatch else request["messages"]
+        offered = {tool["function"]["name"] for tool in request["tools"]}
+        assert ("inspect_source" in offered) is (inspect_offered != is_hatch)
+        assert "request_interpretation_review" not in offered
+        tool_payloads = [json.loads(record["content"]) for record in records if record["role"] == "tool"]
+        csv_cards = [
+            card
+            for payload in tool_payloads
+            if type(payload) is dict and type(payload.get("data")) is dict and type(payload["data"].get("available")) is list
+            for card in payload["data"]["available"]
+            if card["name"] == "csv"
+        ]
+        assert csv_cards, "the intercepted request must contain the actual list_sources card"
+        for card in csv_cards:
+            texts = card["composer_hints"]
+            assert (inspect_text in texts) is (inspect_offered != is_hatch)
+            assert review_text not in texts
+            assert texts == [hint.text for hint in csv_hints if hint.requires_tools <= offered]
 
 
 @pytest.mark.asyncio
@@ -2198,6 +2286,40 @@ def test_blob_discovery_information_is_operation_specific_and_order_sensitive() 
     assert inspected.discovery_tool_names == policy.discovery_tool_names
 
 
+def _assert_contract_matches_tool_offer(
+    actual: Mapping[str, Any],
+    catalogue: Mapping[str, Any],
+    request: Mapping[str, Any],
+    *,
+    unoffered_tool: str | None = None,
+) -> None:
+    offered = {tool["function"]["name"] for tool in request["tools"]}
+    catalogue_hints = catalogue["composer_hints"]
+    if unoffered_tool is not None:
+        assert unoffered_tool not in offered
+        (unoffered_hint,) = [hint for hint in catalogue_hints if hint["requires_tools"] == [unoffered_tool]]
+        assert unoffered_hint["text"] not in actual["composer_hints"]
+
+    expected = {**catalogue, "composer_hints": [hint["text"] for hint in catalogue_hints if set(hint["requires_tools"]) <= offered]}
+    assert actual == expected
+
+
+def test_contract_comparison_rejects_hint_for_unoffered_tool() -> None:
+    offered_hint = {"text": "Inspect the source columns.", "requires_tools": ["inspect_source"]}
+    unoffered_hint = {
+        "text": "Inspect the source columns before saving the pipeline.",
+        "requires_tools": ["inspect_source", "set_pipeline"],
+    }
+    catalogue = {"plugin_id": "source/csv", "composer_hints": [offered_hint, unoffered_hint]}
+    request = {"tools": [{"function": {"name": "inspect_source"}}]}
+    actual = {**catalogue, "composer_hints": [offered_hint["text"]]}
+    _assert_contract_matches_tool_offer(actual, catalogue, request)
+
+    actual_with_extra_hint = {**actual, "composer_hints": [offered_hint["text"], unoffered_hint["text"]]}
+    with pytest.raises(AssertionError):
+        _assert_contract_matches_tool_offer(actual_with_extra_hint, catalogue, request)
+
+
 def _generic_document_abstract_pipeline(data_dir: Path) -> dict[str, Any]:
     return {
         "source": {
@@ -2332,21 +2454,25 @@ async def test_generic_linear_plan_receives_every_targeted_schema_contract(
     mapper = pipeline["nodes"][2]["options"]
     assert mapper["select_only"] is True
     assert mapper["mapping"] == {"document_uri": "document_uri", "abstract": "abstract"}
-    schema_messages = completion.requests[1]["messages"]
+    request = completion.requests[1]
+    schema_messages = request["messages"]
     assert sum(message["role"] == "tool" for message in schema_messages) == 3
     contracts = [json.loads(message["content"]) for message in schema_messages if message["role"] == "tool"]
     catalog = create_catalog_service()
     for plugin_name, payload in zip(("web_scrape", "llm", "field_mapper"), contracts, strict=True):
         assert payload["success"] is True
         contract = payload["data"]
-        expected = catalog.get_schema("transform", plugin_name)
-        if "plugin_id" in contract:
-            assert contract == planner_plugin_contract(expected).to_dict()
-        else:
-            assert contract["name"] == plugin_name
-            assert contract["plugin_type"] == "transform"
-            assert contract["json_schema"] == expected.json_schema
-            assert contract["knob_schema"] == expected.knob_schema
+        schema = catalog.get_schema("transform", plugin_name)
+        from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
+
+        catalogue_contract = (
+            planner_plugin_contract(schema).to_dict()
+            if "plugin_id" in contract
+            else PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(schema).to_wire()
+        )
+        _assert_contract_matches_tool_offer(
+            contract, catalogue_contract, request, unoffered_tool="set_pipeline" if plugin_name == "field_mapper" else None
+        )
     assert any(
         message.get("content") == "All declared information gaps are closed; emit the terminal proposal now." for message in schema_messages
     )
@@ -2964,7 +3090,7 @@ async def test_parallel_discovery_results_remain_correlated_by_tool_call_id(
         if tool_name != first_completed_tool:
             assert first_recorded.wait(timeout=5), "first completion must be audited before the second finishes"
         result = original(*args, **kwargs)
-        expected_data[tool_name] = json.loads(pipeline_planner.serialize_tool_result(result))["data"]
+        expected_data[tool_name] = admit_discovery_result(tool_name, result).to_dict()["data"]
         return result
 
     monkeypatch.setattr(planner_module, "execute_discovery_tool_with_context", synchronized_discovery)
@@ -2980,12 +3106,24 @@ async def test_parallel_discovery_results_remain_correlated_by_tool_call_id(
         first_completed_tool,
         "list_sinks" if first_completed_tool == "list_sources" else "list_sources",
     ]
-    tool_messages = [message for message in completion.requests[1]["messages"] if message["role"] == "tool"]
+    request = completion.requests[1]
+    tool_messages = [message for message in request["messages"] if message["role"] == "tool"]
     assert expected_data["list_sources"] != expected_data["list_sinks"], "correlation witness must discriminate the two payloads"
-    assert [(message["tool_call_id"], json.loads(message["content"])["data"]) for message in tool_messages] == [
-        ("call-1", expected_data["list_sources"]),
-        ("call-2", expected_data["list_sinks"]),
-    ]
+    assert [message["tool_call_id"] for message in tool_messages] == ["call-1", "call-2"]
+    assert any(card["name"] == "csv" for card in expected_data["list_sources"]["available"])
+    for message, tool in zip(tool_messages, ("list_sources", "list_sinks"), strict=True):
+        actual = json.loads(message["content"])["data"]
+        catalogue = expected_data[tool].copy()
+        actual_cards = actual.pop("available")
+        catalogue_cards = catalogue.pop("available")
+        assert actual == catalogue
+        for actual_card, catalogue_card in zip(actual_cards, catalogue_cards, strict=True):
+            _assert_contract_matches_tool_offer(
+                actual_card,
+                catalogue_card,
+                request,
+                unoffered_tool="set_source_from_blob" if tool == "list_sources" and catalogue_card["name"] == "csv" else None,
+            )
     assert {call.tool_call_id: call.tool_name for call in recorder.invocations} == {
         "call-1": "list_sources",
         "call-2": "list_sinks",
@@ -3634,10 +3772,25 @@ async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_au
     assert all(attempt.rejection_codes == ("profile_unavailable",) for attempt in rejected)
 
 
+@pytest.fixture
+def observed_planner_tool_rows(monkeypatch: pytest.MonkeyPatch) -> list[Mapping[str, Any]]:
+    """Capture the Composer rows that the real transcript reader observes."""
+    rows: list[Mapping[str, Any]] = []
+    wire_event = advisor_transcript._wire_event
+
+    def observe(message: Mapping[str, Any], event_id: str) -> dict[str, Any]:
+        if message["role"] == "tool":
+            rows.append(deepcopy(message))
+        return wire_event(message, event_id)
+
+    monkeypatch.setattr(advisor_transcript, "_wire_event", observe)
+    return rows
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["repair-new-gap", "unrelated", "covered"])
 async def test_planner_repairs_new_required_control_gaps_without_rewriting_candidates(
-    tmp_path: Path, tool_context: ToolContext, case: str
+    tmp_path: Path, tool_context: ToolContext, case: str, observed_planner_tool_rows: list[Mapping[str, Any]]
 ) -> None:
     from elspeth.web.composer.planning_application import _required_controls_candidate_finalizer
     from tests.integration.web.composer.test_freeform_proposal_prevalidation import _stored_pipeline_state
@@ -3685,7 +3838,10 @@ async def test_planner_repairs_new_required_control_gaps_without_rewriting_candi
     if case == "repair-new-gap":
         assert accepted.proposal.repair_count == 1
         assert len(completion.requests) == 2
-        feedback = json.loads(completion.requests[1]["messages"][-1]["content"])
+        wire_row = completion.requests[1]["messages"][-1]
+        (row,) = [message for message in observed_planner_tool_rows if message["tool_call_id"] == wire_row["tool_call_id"]]
+        assert row[TOOL_RESULT_ORIGIN_KEY] == ToolResultOrigin("emit_pipeline_proposal", ToolResultVariant.TERMINAL_FEEDBACK)
+        feedback = json.loads(wire_row["content"])
         (error,) = feedback["validation"]["errors"]
         assert error["error_code"] == "required_control_coverage"
         assert error["missing_controls"] == [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY]
@@ -3703,7 +3859,9 @@ async def test_planner_repairs_new_required_control_gaps_without_rewriting_candi
 
 
 @pytest.mark.asyncio
-async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(tmp_path: Path, tool_context: ToolContext) -> None:
+async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(
+    tmp_path: Path, tool_context: ToolContext, observed_planner_tool_rows: list[Mapping[str, Any]]
+) -> None:
     # The escape-hatch request is a second planner surface (S2): the advisor reads
     # the refused call's feedback and repairs from the same authoring aids.
     from elspeth.web.composer.planning_application import _required_controls_candidate_finalizer
@@ -3746,6 +3904,8 @@ async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(tm
     result = next(
         event for event in _hatch_visible_events(hatch) if event["role"] == "tool" and event["tool_call_id"] == "refused-proposal"
     )
+    (row,) = [message for message in observed_planner_tool_rows if message["tool_call_id"] == result["tool_call_id"]]
+    assert row[TOOL_RESULT_ORIGIN_KEY] == ToolResultOrigin("emit_pipeline_proposal", ToolResultVariant.TERMINAL_FEEDBACK)
     (error,) = json.loads(result["content"])["validation"]["errors"]
     assert error["error_code"] == "required_control_coverage"
     assert error["missing_controls"] == [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY]
@@ -8099,24 +8259,230 @@ async def test_invalid_escape_hatch_candidate_preserves_original_exhaustion(
 
 
 @pytest.mark.asyncio
-async def test_escape_hatch_finalizer_integrity_error_preserves_original_exhaustion(
+async def test_escape_hatch_model_call_propagates_integrity_error(
     tmp_path: Path,
     tool_context: ToolContext,
 ) -> None:
-    finalizer_attempts = 0
+    failure = AuditIntegrityError("advisor model call integrity failure")
+    completion = _ScriptedCompletion(
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+        failure,
+    )
 
-    def finalizer(_before: CompositionState, candidate: CompositionState) -> None:
-        nonlocal finalizer_attempts
-        finalizer_attempts += 1
-        if finalizer_attempts == 1:
-            raise AuditIntegrityError("PRIVATE-HATCH-FINALIZER-CANARY")
+    with pytest.raises(AuditIntegrityError) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides={
+                "escape_hatch_model": "openrouter/advisor-under-test",
+                "escape_hatch_provider": "openrouter",
+            },
+        )
+
+    assert caught.value is failure
+    assert not isinstance(caught.value, PipelinePlannerError)
+    assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
+
+
+@pytest.mark.asyncio
+async def test_escape_hatch_model_call_propagates_group_with_integrity_error(
+    tmp_path: Path,
+    tool_context: ToolContext,
+) -> None:
+    failure = ExceptionGroup(
+        "advisor call outcomes",
+        [
+            ServiceUnavailableError(message="controlled outage", llm_provider="test-provider", model="openrouter/advisor-under-test"),
+            AuditIntegrityError("advisor model call integrity failure"),
+        ],
+    )
+    completion = _ScriptedCompletion(
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+        failure,
+    )
+
+    with pytest.raises(ExceptionGroup) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides={
+                "escape_hatch_model": "openrouter/advisor-under-test",
+                "escape_hatch_provider": "openrouter",
+            },
+        )
+
+    assert caught.value is failure
+    assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
+
+
+@pytest.mark.asyncio
+async def test_escape_hatch_request_rejects_corrupt_discovery_result(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from elspeth.web.composer import hint_projection
+
+    build_result = pipeline_planner.build_tool_result_message
+    project_messages = hint_projection.project_request_messages
+    stored_content = '{"_redaction_status": ["sample stored result"]}'
+    call_id = "advisor-discovery"
+    row_index: int | None = None
+
+    def corrupt_advisor_result(
+        tool_call_id: str, content: str, content_parts: tuple[PromptGuardContentPart, ...], origin: ToolResultOrigin
+    ) -> dict[str, Any]:
+        if tool_call_id == call_id:
+            content = stored_content
+        return build_result(tool_call_id, content, content_parts, origin)
+
+    def observe_projection(messages: list[dict[str, Any]], offered: frozenset[str]) -> list[dict[str, Any]]:
+        nonlocal row_index
+        for index, message in enumerate(messages):
+            if message.get("tool_call_id") == call_id:
+                row_index = index
+        return project_messages(messages, offered)
+
+    monkeypatch.setattr(pipeline_planner, "build_tool_result_message", corrupt_advisor_result)
+    monkeypatch.setattr(hint_projection, "project_request_messages", observe_projection)
+    completion = _ScriptedCompletion(
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+        _response_with_call_id(call_id, "list_sources", {}),
+    )
+
+    with pytest.raises(hint_projection.CorruptDiscoveryResultError, match=r"list_sources.*unrecognized redaction status") as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides={
+                "escape_hatch_model": "openrouter/advisor-under-test",
+                "escape_hatch_provider": "openrouter",
+            },
+        )
+
+    assert isinstance(caught.value, AuditIntegrityError)
+    assert row_index is not None
+    assert f"request messages[{row_index}]" in str(caught.value)
+    assert call_id not in str(caught.value)
+    assert "sample stored result" not in str(caught.value)
+    assert len(completion.requests) == 2
+    assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
+
+
+@pytest.mark.asyncio
+async def test_escape_hatch_transcript_rejects_corrupt_discovery_event(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from elspeth.web.composer.hint_projection import CorruptDiscoveryResultError
+
+    snapshot = advisor_transcript.AdvisorTranscriptOwner.snapshot
+    event_index: int | None = None
+
+    def corrupt_transcript(owner: advisor_transcript.AdvisorTranscriptOwner) -> advisor_transcript.AdvisorVisibleTranscript:
+        nonlocal event_index
+        transcript = snapshot(owner)
+        payload = json.loads(transcript.provider_json)
+        (event_index,) = [index for index, event in enumerate(payload["events"]) if event.get("tool_call_id") == "primary-discovery"]
+        payload["events"][event_index]["content"] = '{"unexpected": "sample stored event"}'
+        return replace(transcript, provider_json=json.dumps(payload))
+
+    monkeypatch.setattr(advisor_transcript.AdvisorTranscriptOwner, "snapshot", corrupt_transcript)
+    completion = _ScriptedCompletion(
+        _response_with_call_id("primary-discovery", "list_sources", {}),
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+    )
+
+    with pytest.raises(CorruptDiscoveryResultError, match=r"list_sources.*outcome") as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides={
+                "escape_hatch_model": "openrouter/advisor-under-test",
+                "escape_hatch_provider": "openrouter",
+            },
+        )
+
+    assert isinstance(caught.value, AuditIntegrityError)
+    assert event_index is not None
+    assert f"events[{event_index}]" in str(caught.value)
+    assert "sample stored event" not in str(caught.value)
+    assert len(completion.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grouped", [False, True], ids=["plain", "grouped"])
+async def test_escape_hatch_provider_failure_preserves_original_exhaustion(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    grouped: bool,
+) -> None:
+    first_failure = ServiceUnavailableError(
+        message="controlled outage", llm_provider="test-provider", model="openrouter/advisor-under-test"
+    )
+    failure = (
+        ExceptionGroup(
+            "advisor provider failures",
+            [
+                first_failure,
+                ServiceUnavailableError(message="second outage", llm_provider="test-provider", model="openrouter/advisor-under-test"),
+            ],
+        )
+        if grouped
+        else first_failure
+    )
+    completion = _ScriptedCompletion(
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+        failure,
+    )
+
+    with pytest.raises(PipelinePlannerError, match="planner repair budget exhausted") as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides={
+                "escape_hatch_model": "openrouter/advisor-under-test",
+                "escape_hatch_provider": "openrouter",
+            },
+        )
+
+    assert caught.value.code == "REPAIR_EXHAUSTED"
+    assert caught.value.detail_codes == ("source_on_success_dangling",)
+    assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grouped", [False, True], ids=["plain", "grouped"])
+async def test_escape_hatch_finalizer_propagates_integrity_error(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    grouped: bool,
+) -> None:
+    integrity_error = AuditIntegrityError("advisor finalizer integrity failure")
+    failure = (
+        ExceptionGroup("advisor finalizer outcomes", [ValueError("candidate rejected"), integrity_error]) if grouped else integrity_error
+    )
+
+    def finalizer(_before: CompositionState, _candidate: CompositionState) -> None:
+        raise failure
 
     completion = _ScriptedCompletion(
         _response_with_call_id("rejected-proposal", "emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)}),
         _response_with_call_id("hatch-proposal", "emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}),
     )
 
-    with pytest.raises(PipelinePlannerError) as excinfo:
+    with pytest.raises(type(failure)) as caught:
         await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,
@@ -8129,9 +8495,56 @@ async def test_escape_hatch_finalizer_integrity_error_preserves_original_exhaust
             },
         )
 
-    assert excinfo.value.code == "REPAIR_EXHAUSTED"
-    assert excinfo.value.detail_codes == ("source_on_success_dangling",)
-    assert "PRIVATE-HATCH-FINALIZER-CANARY" not in str(excinfo.value)
+    assert caught.value is failure
+    assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fence_kind", ["session", "composer"])
+@pytest.mark.parametrize("boundary", ["model-call", "candidate-build"])
+@pytest.mark.parametrize("grouped", [False, True], ids=["plain", "grouped"])
+async def test_escape_hatch_fence_loss_propagates_unchanged(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    fence_kind: str,
+    boundary: str,
+    grouped: bool,
+) -> None:
+    fence = (
+        SessionOperationFenceLost(FenceLossReason.TOKEN_MISMATCH)
+        if fence_kind == "session"
+        else ComposerOperationFenceLost(session_id=UUID(_TEST_SESSION_ID), operation_id="test-operation", attempt=1)
+    )
+    failure = ExceptionGroup("hatch outcomes", [ValueError("secondary failure"), fence]) if grouped else fence
+    candidate_finalizer = None
+    hatch_response: _Response | Exception = failure
+    if boundary == "candidate-build":
+        hatch_response = _response_with_call_id("hatch-proposal", "emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})
+
+        def finalizer(_before: CompositionState, _candidate: CompositionState) -> None:
+            raise failure
+
+        candidate_finalizer = finalizer
+    completion = _ScriptedCompletion(
+        _response_with_call_id("rejected-proposal", "emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)}),
+        hatch_response,
+    )
+
+    with pytest.raises(type(failure)) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            candidate_finalizer=candidate_finalizer,
+            model_overrides={
+                "escape_hatch_model": "openrouter/advisor-under-test",
+                "escape_hatch_provider": "openrouter",
+            },
+        )
+
+    assert caught.value is failure
+    assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
 
 
 @pytest.mark.asyncio
@@ -8293,8 +8706,8 @@ async def test_plugin_options_rejection_carries_the_violated_plugin_contract(
     bytes the server already held while writing the rejection
     (elspeth-1d8fc3da83). The freeform surface has inlined the same schema on
     the same failure class since the option-shape augmentation landed; this
-    closes the planner half. Zero new egress: ``get_plugin_schema`` is on this
-    palette and returns the same policy-view projection.
+    closes the planner half. The repair request carries the policy-view
+    contract with hints for the tools it offers.
     """
     completion = _ScriptedCompletion(
         _response(("emit_pipeline_proposal", {"pipeline": _pipeline_with_bogus_source_option(tmp_path)})),
@@ -8310,18 +8723,18 @@ async def test_plugin_options_rejection_carries_the_violated_plugin_contract(
     )
 
     assert proposal.proposal.repair_count == 1
-    feedback = json.loads(completion.requests[1]["messages"][-1]["content"])
+    request = completion.requests[1]
+    feedback = json.loads(request["messages"][-1]["content"])
     options_entry = next(e for e in feedback["validation"]["errors"] if e["error_code"] == "plugin_options_invalid")
     assert "bogus_option" in options_entry["detail"]
     contracts = options_entry["plugin_contracts"]
     assert [contract["plugin_id"] for contract in contracts] == ["source/csv"]
-    # The contract is the SAME bounded projection a get_plugin_schema
-    # discovery turn would have produced — this is a turn saved, not a new
-    # disclosure surface.
     full_catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(full_catalog)
-    expected = planner_plugin_contract(PolicyCatalogView.for_trained_operator(full_catalog, snapshot).get_schema("source", "csv"))
-    assert contracts[0] == expected.to_dict()
+    schema = PolicyCatalogView.for_trained_operator(full_catalog, snapshot).get_schema("source", "csv")
+    _assert_contract_matches_tool_offer(
+        contracts[0], planner_plugin_contract(schema).to_dict(), request, unoffered_tool="set_source_from_blob"
+    )
     # Entries whose code is not the option-shape class stay contract-free.
     assert all("plugin_contracts" not in e for e in feedback["validation"]["errors"] if e is not options_entry)
 

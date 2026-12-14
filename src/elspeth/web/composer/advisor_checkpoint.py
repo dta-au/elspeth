@@ -695,6 +695,13 @@ class AdvisorCheckpointOwner:
         if abandonment_review and private_request.disposition != "retained":
             raise AdvisorAbandonmentContextUnavailable("Abandonment evidence exceeds an existing safe-input boundary")
         try:
+            prepared_content: list[PreparedAdvisorContent] = []
+            for index, request_message in enumerate(guard_evidence.messages):
+                if request_message["role"] != "user":
+                    continue
+                if "content" not in request_message or type(content := request_message["content"]) is not str:
+                    raise AuditIntegrityError("Advisor user message lacks its complete text")
+                prepared_content.append(PreparedAdvisorContent(index, content))
             response = await asyncio.wait_for(
                 provider_gateway._litellm_acompletion(
                     provider_custody=provider_custody,
@@ -704,11 +711,7 @@ class AdvisorCheckpointOwner:
                     prompt_guard_role="advisor",
                     prompt_guard_trusted_message_indexes=trusted_indexes,
                     prompt_guard_content_parts=guard_evidence.content_parts,
-                    prepared_advisor_content=tuple(
-                        PreparedAdvisorContent(index, message["content"])
-                        for index, message in enumerate(messages)
-                        if message["role"] == "user"
-                    ),
+                    prepared_advisor_content=tuple(prepared_content),
                     **kwargs,
                 ),
                 timeout=effective_timeout,

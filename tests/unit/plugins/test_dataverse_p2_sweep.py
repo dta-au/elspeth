@@ -355,8 +355,8 @@ def test_sink_guidance_matches_what_a_row_level_4xx_does(status_code: int) -> No
     assistance = DataverseSink.get_agent_assistance()
     assert assistance is not None
     hints = assistance.composer_hints
-    assert not any("divert" in hint for hint in hints), "guidance promises a row diversion that cannot happen"
-    status_hints = [hint for hint in hints if str(status_code) in hint]
+    assert not any("divert" in hint.text for hint in hints), "guidance promises a row diversion that cannot happen"
+    status_hints = [hint.text for hint in hints if str(status_code) in hint.text]
     assert status_hints, f"no guidance covers HTTP {status_code}"
     assert all("raise" in hint for hint in status_hints)
 

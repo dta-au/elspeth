@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import Any
+from typing import Any, get_type_hints
 
 import pytest
 
 from elspeth.contracts.plugin_assistance import (
+    ComposerHint,
     PluginAssistance,
     PluginAssistanceExample,
 )
@@ -144,18 +145,27 @@ class TestPluginAssistanceFreeze:
         # rather than a live list reference back to caller-mutable state.
         suggested = ["fix-a", "fix-b"]
         examples = [PluginAssistanceExample(title="t")]
-        hints = ["hint-a"]
+        annotated = ComposerHint("Read the source.", frozenset({"inspect_source"}))
+        hints = ["hint-a", annotated]
         assistance = PluginAssistance(
             plugin_name="p",
             issue_code=None,
             summary="s",
             suggested_fixes=suggested,  # type: ignore[arg-type]
             examples=examples,  # type: ignore[arg-type]
-            composer_hints=hints,  # type: ignore[arg-type]
+            composer_hints=hints,
         )
         assert isinstance(assistance.suggested_fixes, tuple)
         assert isinstance(assistance.examples, tuple)
-        assert isinstance(assistance.composer_hints, tuple)
+        assert assistance.composer_hints == (ComposerHint("hint-a"), annotated)
         # Mutating the original list MUST NOT affect the frozen field.
         suggested.append("fix-c")
         assert "fix-c" not in assistance.suggested_fixes
+
+    def test_stored_composer_hints_have_the_normalized_type(self) -> None:
+        assert get_type_hints(PluginAssistance)["composer_hints"] == tuple[ComposerHint, ...]
+
+    def test_constructor_refuses_an_invalid_composer_hint_entry(self) -> None:
+        kwargs: dict[str, Any] = {"composer_hints": (False,)}
+        with pytest.raises(TypeError, match="composer hint must have text and requires_tools"):
+            PluginAssistance("p", None, "Summary", **kwargs)

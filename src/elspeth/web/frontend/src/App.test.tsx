@@ -397,6 +397,13 @@ describe("App banner roles", () => {
     if (blocked) {
       expect(screen.queryByText(message)?.closest('[role="alert"]')).toBeTruthy();
       expect(screen.queryByText(/please refresh the page/i)).not.toBeInTheDocument();
+      const artifactIntent = vi.fn();
+      window.addEventListener(REQUEST_ARTIFACT_VIEW_EVENT, artifactIntent, { once: true });
+      onTestFinished(() => window.removeEventListener(REQUEST_ARTIFACT_VIEW_EVENT, artifactIntent));
+      await userEvent.click(screen.getByRole("button", { name: "Export pipeline (YAML)" }));
+      expect(artifactIntent).toHaveBeenCalledWith(expect.objectContaining({
+        detail: expect.objectContaining({ tab: "yaml", sessionId }),
+      }));
       await userEvent.click(screen.getByRole("button", { name: "Start a new session" }));
       expect(createSession).toHaveBeenCalledOnce();
     } else {
@@ -404,6 +411,44 @@ describe("App banner roles", () => {
       expect(screen.queryByText(message)).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Start a new session" })).not.toBeInTheDocument();
     }
+  });
+
+  it("offers the earlier-release actions when an accepted send fails in an already open session", async () => {
+    const sessionId = "20000000-0000-4000-8000-000000000001";
+    const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+    authenticateComposerCustody({ principalId: "test-001", authProvider: "local" });
+    onTestFinished(purgeComposerCustody);
+    vi.mocked(api.submitComposerOperation).mockImplementationOnce(async (descriptor) => ({
+      operation_id: descriptor.operationId, kind: descriptor.kind, status: "queued", poll_after_ms: 1000,
+    }));
+    vi.mocked(api.fetchComposerOperationStream).mockRejectedValueOnce(new Error("stream unavailable"));
+    vi.mocked(api.fetchComposerOperation).mockImplementationOnce(async (_sessionId, operationId) => ({
+      operation_id: operationId, kind: "compose_message", status: "failed", cancel_requested: false,
+      poll_after_ms: 1000, deadline_at: new Date().toISOString(), deadline_remaining_ms: 0, result: null,
+      error: {
+        http_status: 409, failure_code: "http_error", error_type: "session_conversation_earlier_release", diagnostic_id: null,
+        body: { detail: { code: "session_conversation_earlier_release", message, request_id: "request-reference" } },
+      },
+    }));
+    vi.mocked(api.fetchMessages).mockResolvedValueOnce([]);
+    vi.spyOn(api, "fetchCompositionState").mockResolvedValueOnce(null);
+    vi.spyOn(api, "fetchCompositionProposals").mockResolvedValueOnce([]);
+    useSessionStore.setState({ activeSessionId: sessionId, compositionStateLoaded: true });
+    render(<App />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Send compose" }));
+
+    const start = await screen.findByRole("button", { name: "Start a new session" });
+    expect(api.fetchComposerOperation).toHaveBeenCalledWith(sessionId, expect.any(String));
+    const banner = start.closest('[role="alert"]');
+    expect(banner).toHaveTextContent(message);
+    expect(within(banner as HTMLElement).getByRole("button", { name: "Export pipeline (YAML)" })).toBeEnabled();
+    expect(within(screen.getByTestId("chat-panel-stub")).queryByRole("alert")).toBeNull();
+    expect(useSessionStore.getState().messages).toEqual([
+      expect.objectContaining({
+        content: "compose", local_status: "failed", local_failure_code: "session_conversation_earlier_release",
+      }),
+    ]);
   });
 
   it("mounts mailbox, library and People & access from the account menu", async () => {

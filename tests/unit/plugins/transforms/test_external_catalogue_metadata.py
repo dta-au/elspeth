@@ -215,7 +215,7 @@ _BLOB_PARSER_NAME = re.compile(r"blob_[a-z0-9_]+_expand")
 def _composer_hints(name: str) -> str:
     assistance = EXTERNAL_BY_NAME[name].plugin_cls.get_agent_assistance(issue_code=None)
     assert assistance is not None
-    return " ".join(assistance.composer_hints).casefold()
+    return " ".join(hint.text for hint in assistance.composer_hints).casefold()
 
 
 def _assert_example_credentials_are_safe(reference: BuiltinReference) -> None:

@@ -52,7 +52,7 @@ def test_advertises_itself_as_rag() -> None:
     assistance = AzureAISearchTransform.get_agent_assistance()
     assert assistance is not None
     assert "RAG" in assistance.summary
-    assert any("Azure RAG plugin" in hint for hint in assistance.composer_hints)
+    assert any("Azure RAG plugin" in hint.text for hint in assistance.composer_hints)
     assert "RAG" in AzureAISearchTransform.usage_when_to_use
 
 

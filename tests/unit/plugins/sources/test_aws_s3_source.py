@@ -726,7 +726,7 @@ class TestAWSS3SourceRegistrationAndParsing:
         assistance = AWSS3Source.get_agent_assistance()
         assert assistance is not None and assistance.summary
         assert assistance.composer_hints
-        assert all(len(hint) <= 280 for hint in assistance.composer_hints)
+        assert all(len(hint.text) <= 280 for hint in assistance.composer_hints)
 
     def test_aws_s3_endpoint_url_is_not_a_secret_ref_field(self) -> None:
         from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields

@@ -36,6 +36,7 @@ vi.mock("@/api/client", () => ({
         example_use: null,
         capability_tags: [],
         audit_characteristics: [],
+        composer_hints: [],
       },
     ],
     snapshotFingerprint: "catalog-test-snapshot",
@@ -52,6 +53,7 @@ vi.mock("@/api/client", () => ({
         example_use: null,
         capability_tags: [],
         audit_characteristics: [],
+        composer_hints: [],
       },
     ],
     snapshotFingerprint: "catalog-test-snapshot",
@@ -68,6 +70,7 @@ vi.mock("@/api/client", () => ({
         example_use: null,
         capability_tags: [],
         audit_characteristics: [],
+        composer_hints: [],
       },
     ],
     snapshotFingerprint: "catalog-test-snapshot",
@@ -82,6 +85,7 @@ vi.mock("@/api/client", () => ({
         required: ["path"],
       },
       knob_schema: { fields: [] },
+      composer_hints: [],
     },
     snapshotFingerprint: "catalog-test-snapshot",
   }),
@@ -230,6 +234,7 @@ describe("CatalogDrawer", () => {
             example_use: null,
             capability_tags: [],
             audit_characteristics: [],
+            composer_hints: [],
           },
         ],
         snapshotFingerprint: "catalog-test-snapshot",
@@ -372,6 +377,7 @@ const csv = {
   example_use: null,
   capability_tags: ["csv", "file"],
   audit_characteristics: ["io_read", "quarantine"],
+  composer_hints: [],
 };
 const azure = {
   name: "azure_blob",
@@ -383,6 +389,7 @@ const azure = {
   example_use: null,
   capability_tags: ["azure", "blob", "network"],
   audit_characteristics: ["io_read", "external_call"],
+  composer_hints: [],
 };
 
 describe("CatalogDrawer — Phase 7B reshape", () => {
@@ -503,6 +510,7 @@ describe("CatalogDrawer — Phase 7B reshape", () => {
           example_use: null,
           capability_tags: ["string"],
           audit_characteristics: ["deterministic"],
+          composer_hints: [],
         },
       ],
       snapshotFingerprint: "catalog-test-snapshot",
@@ -679,6 +687,7 @@ describe("CatalogDrawer — internal plugins", () => {
           example_use: null,
           capability_tags: [],
           audit_characteristics: [],
+          composer_hints: [],
         },
         {
           name: "null",
@@ -690,6 +699,7 @@ describe("CatalogDrawer — internal plugins", () => {
           example_use: null,
           capability_tags: [],
           audit_characteristics: [],
+          composer_hints: [],
         },
       ],
       snapshotFingerprint: "catalog-test-snapshot",

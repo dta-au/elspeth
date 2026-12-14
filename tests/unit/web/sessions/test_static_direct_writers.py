@@ -1850,6 +1850,19 @@ _REVIEWED_ALLOWLIST: tuple[ReviewedWriter, ...] = (
             "seeding that partial shape requires a direct insert"
         ),
     ),
+    ReviewedWriter(
+        path="tests/unit/web/sessions/test_messages_route_tool_outcomes.py",
+        enclosing_symbol="stored_tool_history_client.seed",
+        table="chat_messages",
+        operation="sqlalchemy_insert_call",
+        count=2,
+        purpose=(
+            "stored tool-history fixture: seeds an assistant row and its tool "
+            "row carrying an earlier release's tool companion (no result "
+            "variant fields), a shape the session service refuses to write by "
+            "design; the earlier-release 409 is the case under test"
+        ),
+    ),
     # ------ tests/unit/web/sessions/test_routes.py — OperationalError canaries ------
     ReviewedWriter(
         path="tests/unit/web/sessions/test_routes.py",

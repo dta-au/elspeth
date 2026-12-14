@@ -39,6 +39,9 @@ def _web_dispatch(arguments: dict[str, str], state: CompositionState, catalog: C
 
 @pytest.mark.parametrize("published", [True, False], ids=["projected-example", "absent"])
 def test_assistance_producer_output_keeps_order_and_open_examples(tmp_path: Path, published: bool) -> None:
+    from elspeth.contracts.composer_result_origin import ToolResultVariant
+    from elspeth.web.composer.hint_projection import project_wire_result
+
     catalog = create_catalog_service()
     state = _empty_state()
     arguments = {"plugin_type": "transform", "plugin_name": "passthrough", "issue_code": " request.issue "}
@@ -76,10 +79,12 @@ def test_assistance_producer_output_keeps_order_and_open_examples(tmp_path: Path
         ]
         if published
         else [],
-        "composer_hints": ["Consider the second example."] if published else [],
+        "composer_hints": [{"text": "Consider the second example.", "requires_tools": []}] if published else [],
     }
     assert json.dumps(web_payload["data"]) == json.dumps(expected_data)
     assert json.dumps(mcp) == json.dumps({**web_payload, "state": state.to_dict()})
+    returned = project_wire_result(mcp, frozenset(), _TOOL, ToolResultVariant.COMPLETED)
+    assert returned["data"]["composer_hints"] == (["Consider the second example."] if published else [])
 
     admitted = admit_discovery_result(_TOOL, web)
     assert serialize_admitted_discovery_result(admitted) == json.dumps(web_payload)

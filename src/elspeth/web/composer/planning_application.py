@@ -46,7 +46,7 @@ from elspeth.web.composer.audit import (
 from elspeth.web.composer.audit_storage import (
     private_diagnostic_drafts,
     private_tool_invocation_draft,
-    redacted_tool_invocation_content_and_envelope,
+    redacted_tool_invocation_content_and_record,
 )
 from elspeth.web.composer.availability import ComposerAvailability
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
@@ -398,19 +398,19 @@ class PlanningApplication:
             drafts.append(
                 private_tool_invocation_draft(invocation, session_id=str(session_id), session_operation_context=session_operation_context)
             )
-            content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+            content, stored = redacted_tool_invocation_content_and_record(invocation)
+            envelope = stored.to_envelope()
             companions = [event for recorded, event in visible_tool_events if recorded is invocation]
             if len(companions) > 1:
                 raise AuditIntegrityError("Planner tool event repeats its ordinary visible companion")
             if companions:
                 visible = companions[0]
-                display_invocation = cast(dict[str, Any], envelope["invocation"])
                 visible.validate(
                     context=session_operation_context,
                     session_id=str(session_id),
                     tool_call_id=invocation.tool_call_id,
                     tool_name=invocation.tool_name,
-                    display_arguments=display_invocation["arguments_canonical"],
+                    display_arguments=stored.arguments_canonical,
                     display_result=content,
                 )
             drafts.append(

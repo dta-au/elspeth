@@ -385,7 +385,7 @@ def _source3_local_transfers(units):
 # hashes bind structural ASTs, not import identity or physical custody; those
 # remain explicit common-boundary obligations in the returned receipt.
 _REVIEWED_METHOD_SHAPES = {
-    TURN: "0179f709211849e6d0780dbe1574b9f65f18b8b637c0b20fae1d8d2e854af655",
+    TURN: "ceb8c6592f175b5eca8d949196d606906f713c6ee9c559b7068e766bdafd7e71",
     SERVICE: "c1acc67efe6299670d4b5eddba67a474857ae2bc46b28ee652efab15ea11d251",
     PROPOSALS: "881a209fd700e5b07b1994c1135984240b57f78034cf7a3e9d9186d84c93e76e",
     SETTLEMENT: "7c7465be32aeab7821c08a1a511541f23bb394aa39cd756b2f2215cda3cde599",

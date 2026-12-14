@@ -688,7 +688,8 @@ describe("PluginCard", () => {
       example_use: "source:\n  plugin: csv\n  options:\n    path: data.csv",
       capability_tags: ["csv", "file"],
       audit_characteristics: ["io_read", "quarantine"],
-    } as PluginSummary;
+      composer_hints: [],
+    };
     const { container } = render(
       <PluginCard plugin={plugin} schema={null} onExpand={() => {}} />,
     );

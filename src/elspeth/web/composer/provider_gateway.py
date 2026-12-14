@@ -491,8 +491,8 @@ async def _litellm_acompletion(
     # Endpoint credentials are purpose-specific transport configuration and
     # intentionally excluded.  The dynamic messages are the Web/Composer
     # control content that crosses the provider boundary.
+    evidence = detach_prompt_guard_evidence(kwargs.pop("messages"))
     kwargs = deepcopy(kwargs)
-    evidence = detach_prompt_guard_evidence(kwargs["messages"])
     kwargs["messages"] = evidence.messages
     content_parts = evidence.content_parts
     argument_parts = evidence.tool_argument_parts
@@ -706,7 +706,7 @@ class ProviderGateway:
 
     async def _call_text_llm(
         self,
-        messages: list[PromptGuardTextMessage],
+        messages: list[dict[str, object]],
         *,
         provider_custody: ProviderCallCustody | None = None,
         prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
@@ -838,6 +838,7 @@ class ProviderGateway:
             wire_tools = tools_or_none if tools_or_none is not None else wire_tools
 
         private_request = capture_provider_context(messages=wire_messages, tools=wire_tools or None)
+        transport_messages = evidence.for_transport(wire_messages)
 
         started_at = datetime.now(UTC)
         started_ns = time.monotonic_ns()
@@ -851,7 +852,7 @@ class ProviderGateway:
         try:
             if any(parts is not None for parts in evidence.thinking_parts):
                 completion_call = self._call_llm(
-                    wire_messages,
+                    transport_messages,
                     wire_tools,
                     provider_custody=provider_custody,
                     credential_state=credential_state,
@@ -862,7 +863,7 @@ class ProviderGateway:
                 )
             elif any(parts is not None for parts in evidence.tool_argument_parts):
                 completion_call = self._call_llm(
-                    wire_messages,
+                    transport_messages,
                     wire_tools,
                     provider_custody=provider_custody,
                     credential_state=credential_state,
@@ -872,7 +873,7 @@ class ProviderGateway:
                 )
             elif any(parts is not None for parts in evidence.content_parts):
                 completion_call = self._call_llm(
-                    wire_messages,
+                    transport_messages,
                     wire_tools,
                     provider_custody=provider_custody,
                     credential_state=credential_state,
@@ -881,14 +882,14 @@ class ProviderGateway:
                 )
             elif provider_custody is not None or credential_state is not None or trusted_indexes:
                 completion_call = self._call_llm(
-                    wire_messages,
+                    transport_messages,
                     wire_tools,
                     provider_custody=provider_custody,
                     credential_state=credential_state,
                     prompt_guard_trusted_message_indexes=trusted_indexes,
                 )
             else:
-                completion_call = self._call_llm(wire_messages, wire_tools)
+                completion_call = self._call_llm(transport_messages, wire_tools)
             completion = await asyncio.wait_for(completion_call, timeout=timeout)
             completion = _require_no_credential_material_in_completion(
                 completion,
@@ -1053,8 +1054,8 @@ class ProviderGateway:
     ) -> str:
         """Call the diagnostics text model and record one redacted audit row."""
         evidence = detach_prompt_guard_evidence(messages)
-        messages, trusted_indexes = evidence.messages, evidence.trusted_message_indexes
-        private_request = capture_provider_context(messages=messages, tools=None)
+        wire_messages, trusted_indexes = evidence.messages, evidence.trusted_message_indexes
+        private_request = capture_provider_context(messages=wire_messages, tools=None)
         started_at = datetime.now(UTC)
         started_ns = time.monotonic_ns()
         status: ComposerLLMCallStatus | None = None
@@ -1066,17 +1067,17 @@ class ProviderGateway:
         try:
             if any(parts is not None for parts in evidence.content_parts):
                 response_call = self._call_text_llm(
-                    messages,
+                    wire_messages,
                     provider_custody=provider_custody,
                     prompt_guard_trusted_message_indexes=trusted_indexes,
                     prompt_guard_content_parts=evidence.content_parts,
                 )
             elif provider_custody is not None or trusted_indexes:
                 response_call = self._call_text_llm(
-                    messages, provider_custody=provider_custody, prompt_guard_trusted_message_indexes=trusted_indexes
+                    wire_messages, provider_custody=provider_custody, prompt_guard_trusted_message_indexes=trusted_indexes
                 )
             else:
-                response_call = self._call_text_llm(messages)
+                response_call = self._call_text_llm(wire_messages)
             provider_response = await asyncio.wait_for(response_call, timeout=timeout)
             choice = provider_response.choices[0] if provider_response.choices else None
             message = choice.message if choice is not None else None
@@ -1174,7 +1175,7 @@ class ProviderGateway:
                         call = build_llm_call_record(
                             model_requested=self._model,
                             pricing_model=self._settings.composer_pricing_model,
-                            messages=messages,
+                            messages=wire_messages,
                             tools=None,
                             status=status,
                             started_at=started_at,

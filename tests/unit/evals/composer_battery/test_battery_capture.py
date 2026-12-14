@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -110,10 +111,43 @@ def test_tool_outcomes_agree_with_the_server_projection() -> None:
     from datetime import UTC, datetime
     from uuid import uuid4
 
+    from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+    from elspeth.web.composer.audit import begin_dispatch, finish_arg_error, finish_cancelled, finish_success
+    from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
     from elspeth.web.sessions.protocol import ChatMessageRecord
     from elspeth.web.sessions.routes._helpers import _tool_call_outcomes_by_call_id
 
     state_id = uuid4()
+    upsert_args = {
+        "id": "step",
+        "node_type": "transform",
+        "plugin": "passthrough",
+        "input": "raw",
+        "on_success": "out",
+        "on_error": "discard",
+        "options": {},
+    }
+    failed_content, failed_envelope = redacted_tool_invocation_content_and_envelope(
+        finish_arg_error(
+            begin_dispatch("failed", "set_pipeline", {}, version_before=1, actor="composer"),
+            error_class="ToolArgumentError",
+            error_category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
+            error_message="Tool arguments were rejected.",
+        )
+    )
+    cancelled_content, cancelled_envelope = redacted_tool_invocation_content_and_envelope(
+        finish_cancelled(
+            begin_dispatch("cancelled", "set_pipeline", {}, version_before=1, actor="composer"),
+            exc=asyncio.CancelledError(),
+        )
+    )
+    applied_content, applied_envelope = redacted_tool_invocation_content_and_envelope(
+        finish_success(
+            begin_dispatch("env_applied", "upsert_node", upsert_args, version_before=1, actor="composer"),
+            result_payload={"success": True},
+            version_after=2,
+        )
+    )
     rows = [
         tg.assistant_row(
             1,
@@ -123,34 +157,16 @@ def test_tool_outcomes_agree_with_the_server_projection() -> None:
                 tg.call("failed", "set_pipeline", {}),
                 tg.call("cancelled", "set_pipeline", {}),
                 tg.call("completed", "get_plugin_schema", {}),
-                tg.call("env_applied", "upsert_node", {}),
+                tg.call("env_applied", "upsert_node", upsert_args),
                 tg.call("err_cancelled", "set_output", {}),
             ],
         ),
         tg.tool_row(2, "applied_pair", "as1", content={"success": True}, state_id=str(state_id)),
         tg.tool_row(3, "rejected", "as1", content={"success": False, "error": "no"}),
-        tg.tool_row(
-            4,
-            "failed",
-            "as1",
-            content={"success": True},
-            envelope={"_kind": "audit", "invocation": {"status": "arg_error", "version_before": 1, "version_after": 1}},
-        ),
-        tg.tool_row(
-            5,
-            "cancelled",
-            "as1",
-            content={"success": True},
-            envelope={"_kind": "audit", "invocation": {"status": "cancelled", "version_before": 1, "version_after": 1}},
-        ),
+        tg.tool_row(4, "failed", "as1", content=json.loads(failed_content), envelope=failed_envelope),
+        tg.tool_row(5, "cancelled", "as1", content=json.loads(cancelled_content), envelope=cancelled_envelope),
         tg.tool_row(6, "completed", "as1", content={"success": True, "schema": {}}),
-        tg.tool_row(
-            7,
-            "env_applied",
-            "as1",
-            content={"success": True},
-            envelope={"_kind": "audit", "invocation": {"status": "success", "version_before": 1, "version_after": 2}},
-        ),
+        tg.tool_row(7, "env_applied", "as1", content=json.loads(applied_content), envelope=applied_envelope),
         tg.tool_row(8, "err_cancelled", "as1", content={"error_class": "ToolCancelled", "_redaction_status": "cancelled"}),
     ]
     ours = tool_outcomes(tg.capture(rows, state=None, is_valid=None))

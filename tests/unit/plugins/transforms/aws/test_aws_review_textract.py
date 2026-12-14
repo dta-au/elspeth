@@ -355,7 +355,7 @@ def test_f1_inline_non_retryable_service_error_stays_a_row_error() -> None:
 def test_f1_inline_hint_states_engine_retries_are_conditional_on_retry_policy() -> None:
     assistance = AWSTextractInlineAnalysis.get_agent_assistance()
     assert assistance is not None
-    [hint] = [hint for hint in assistance.composer_hints if "idempotency" in hint]
+    [hint] = [hint.text for hint in assistance.composer_hints if "idempotency" in hint.text]
 
     assert "when the pipeline configures retry" in hint
 

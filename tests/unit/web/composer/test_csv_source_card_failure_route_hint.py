@@ -7,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sources.csv_source import CSVSource
+from elspeth.web.composer.hint_projection import project_wire_result
 from elspeth.web.composer.protocol import SchemaViolationCode, ToolArgumentError
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.web.composer.test_fork_repair_suggestion_size import _wire
@@ -20,10 +22,8 @@ from tests.unit.web.composer.test_tools import (
     execute_tool,
 )
 
-_HINT = (
-    "Raw CSV config and set_pipeline require on_validation_failure (a quarantine sink name or 'discard' for audited drops). "
-    "With set_source_from_blob, provide it for a new source or omit it to keep the existing source's route."
-)
+_PIPELINE_HINT = "Raw CSV config submitted through set_pipeline requires on_validation_failure"
+_BLOB_HINT = "With set_source_from_blob, provide on_validation_failure"
 
 _CSV_OPTIONS = {"path": "rows.csv", "schema": {"mode": "observed"}}
 
@@ -50,8 +50,15 @@ def _pipeline_arguments(route: str | None = None) -> dict[str, object]:
 def test_list_sources_serves_the_csv_failure_route_hint() -> None:
     result = execute_tool("list_sources", {}, _empty_state(), create_catalog_service(), validate_arguments=True)
     assert result.success
-    [card] = [source for source in _wire("list_sources", result)["data"]["available"] if source["name"] == "csv"]
-    assert _HINT in card["composer_hints"]
+    stored = _wire("list_sources", result)
+    for tool, expected, excluded in (
+        ("set_pipeline", _PIPELINE_HINT, _BLOB_HINT),
+        ("set_source_from_blob", _BLOB_HINT, _PIPELINE_HINT),
+    ):
+        returned = project_wire_result(stored, frozenset({tool}), "list_sources", ToolResultVariant.COMPLETED)
+        (card,) = (source for source in returned["data"]["available"] if source["name"] == "csv")
+        assert any(expected in hint for hint in card["composer_hints"])
+        assert all(excluded not in hint for hint in card["composer_hints"])
 
 
 def test_raw_csv_config_requires_a_route_and_accepts_explicit_discard() -> None:

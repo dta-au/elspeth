@@ -52,6 +52,7 @@ from elspeth.web.composer.reviewed_source_authority import (
     resolve_owned_composition_source_authority,
 )
 from elspeth.web.composer.state import CompositionState, MissingRequiredControl
+from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
 from elspeth.web.composer.tools._common import RuntimePreflight, ToolContext, ToolResult
 from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
@@ -199,46 +200,32 @@ class PipelineDispatchAuditBinding:
     )
     def from_persisted_envelope(cls, envelope: Mapping[str, Any]) -> PipelineDispatchAuditBinding:
         """Restore the binding from the exact redacted envelope written to chat audit."""
-        if type(envelope) is not dict or envelope.get("_kind") != "audit":
-            raise AuditIntegrityError("persisted pipeline dispatch envelope is malformed")
-        invocation = envelope.get("invocation")
-        if type(invocation) is not dict:
-            raise AuditIntegrityError("persisted pipeline dispatch invocation is malformed")
-        arguments_canonical = invocation.get("arguments_canonical")
-        arguments_hash = invocation.get("arguments_hash")
-        authority_arguments_canonical = invocation.get("authority_arguments_canonical")
-        authority_arguments_hash = invocation.get("authority_arguments_hash")
-        result_canonical = invocation.get("result_canonical")
-        raw_status = invocation.get("status")
-        tool_call_id = invocation.get("tool_call_id")
-        tool_name = invocation.get("tool_name")
-        if type(arguments_canonical) is not str or type(arguments_hash) is not str or type(result_canonical) is not str:
+        return cls.from_stored_invocation(StoredToolInvocation.from_envelope(envelope))
+
+    @classmethod
+    def from_stored_invocation(cls, invocation: StoredToolInvocation) -> PipelineDispatchAuditBinding:
+        """Verify the additional pipeline authority and canonical JSON bindings."""
+        if invocation.result_canonical is None or invocation.result_hash is None:
             raise AuditIntegrityError("persisted successful pipeline dispatch canonical payloads are malformed")
-        if type(raw_status) is not str or type(tool_call_id) is not str or type(tool_name) is not str:
-            raise AuditIntegrityError("persisted pipeline dispatch scalar fields are malformed")
         try:
             _stored_authority_hash, restored_arguments = _validate_pipeline_authority_binding(
-                arguments_canonical=arguments_canonical,
-                arguments_hash=arguments_hash,
-                authority_arguments_canonical=authority_arguments_canonical,
-                authority_arguments_hash=authority_arguments_hash,
+                arguments_canonical=invocation.arguments_canonical,
+                arguments_hash=invocation.arguments_hash,
+                authority_arguments_canonical=invocation.authority_arguments_canonical,
+                authority_arguments_hash=invocation.authority_arguments_hash,
             )
-            _validate_exact_canonical_json(result_canonical)
-            result_hash = hashlib.sha256(result_canonical.encode("utf-8")).hexdigest()
-            status = ComposerToolStatus(raw_status)
+            _validate_exact_canonical_json(invocation.result_canonical)
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             raise AuditIntegrityError("persisted pipeline dispatch payload is malformed") from exc
-        if invocation.get("result_hash") != result_hash:
-            raise AuditIntegrityError("persisted pipeline dispatch canonical hashes are malformed")
         if type(restored_arguments) is not dict:
             raise AuditIntegrityError("persisted pipeline dispatch arguments are malformed")
         semantic_arguments_hash = semantic_redacted_pipeline_arguments_hash(restored_arguments)
         return cls(
-            tool_call_id=tool_call_id,
-            tool_name=tool_name,
-            status=status,
+            tool_call_id=invocation.tool_call_id,
+            tool_name=invocation.tool_name,
+            status=invocation.status,
             arguments_hash=semantic_arguments_hash,
-            result_hash=result_hash,
+            result_hash=invocation.result_hash,
         )
 
     def to_dict(self) -> PipelineDispatchAuditPayload:

@@ -122,8 +122,8 @@ def test_tool_row_as_chat_storage_projects_it_reads_for_every_dispatch_status(st
     assert stored["status"] == status
     assert stored["tool_name"] == invocation.tool_name
     has_result = invocation.result_canonical is not None
-    assert (stored["result_canonical"] is not None) is has_result
-    assert (stored["result_hash"] is not None) is has_result
+    assert ("result_canonical" in stored) is has_result
+    assert ("result_hash" in stored) is has_result
     # The reader shows what the row stored: the result itself, or the closed failure projection.
     shown = tool_event["content"] if "content" in tool_event else stored[tool_event["content_ref"].removeprefix("legacy_invocations[0].")]
     assert shown == content

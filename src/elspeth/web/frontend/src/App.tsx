@@ -774,14 +774,28 @@ function App() {
         {activeSessionId !== null && earlierReleaseConversation !== null && (
           <AlertBanner
             action={
-              <Button
-                variant="bare"
-                type="button"
-                className="alert-banner-action"
-                onClick={() => void createSession()}
-              >
-                Start a new session
-              </Button>
+              <>
+                <Button
+                  variant="bare"
+                  type="button"
+                  className="alert-banner-action"
+                  onClick={() => void createSession()}
+                >
+                  Start a new session
+                </Button>
+                <Button
+                  variant="bare"
+                  type="button"
+                  className="alert-banner-action"
+                  onClick={() => dispatchArtifactViewIntent({
+                    tab: "yaml",
+                    focusMode: false,
+                    sessionId: activeSessionId,
+                  })}
+                >
+                  Export pipeline (YAML)
+                </Button>
+              </>
             }
           >
             {earlierReleaseConversation}

@@ -25,7 +25,7 @@ from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.credential_guard import CredentialMaterialRefused
-from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError, UnregisteredStoredDecisionReviewError
 from elspeth.web.middleware.request_id import MAX_REQUEST_ID_LENGTH
 from elspeth.web.preferences.service import CorruptPreferencesError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
@@ -128,9 +128,10 @@ def test_create_app_wires_existing_session_service_into_composer(tmp_path: Path)
 async def test_audit_integrity_error_handler_returns_degraded_body_without_failed_turn(tmp_path: Path) -> None:
     app = create_app(_settings(tmp_path))
     handler = app.exception_handlers[AuditIntegrityError]
+    canary = "sample hatch integrity detail 719"
 
     with capture_logs() as logs:
-        response = await handler(_audit_request("req-no-ft-1"), AuditIntegrityError("outside compose loop"))
+        response = await handler(_audit_request("req-no-ft-1"), AuditIntegrityError(canary))
 
     assert isinstance(response, JSONResponse)
     assert response.status_code == 500
@@ -141,12 +142,13 @@ async def test_audit_integrity_error_handler_returns_degraded_body_without_faile
     assert body["diagnostic"] == "no_failed_turn_metadata"
     assert body["reason"] == "originated outside compose-loop annotation scope"
     assert "failed_turn" not in body
+    assert canary not in response.body.decode()
     events = [log for log in logs if log["event"] == "http_audit_integrity_error"]
     assert len(events) == 1
     event = events[0]
     assert event["request_id"] == "req-no-ft-1"
     assert event["exc_class"] == "AuditIntegrityError"
-    assert event["message"] == "outside compose loop"
+    assert event["message"] == canary
     assert event["failed_turn_present"] is False
 
 
@@ -696,13 +698,13 @@ async def test_every_composer_error_envelope_carries_a_request_id(tmp_path: Path
         StarletteHTTPException,
         RequestValidationError,
         WebSocketRequestValidationError,
-        UnregisteredStoredDecisionReviewError,
+        EarlierReleaseStoredDataError,
         *_NONLEAKING_HANDLERS,
     )
     structured = {key for key in app.exception_handlers if isinstance(key, type) and issubclass(key, Exception) and key not in excluded}
     assert structured == {case[0] for case in cases} | set(_ISSUED_CARRIER_HANDLERS)
 
-    earlier_release = await app.exception_handlers[UnregisteredStoredDecisionReviewError](
+    earlier_release = await app.exception_handlers[EarlierReleaseStoredDataError](
         _audit_request("req-invariant-1"), UnregisteredStoredDecisionReviewError(component_id="node", user_term="term")
     )
     assert json.loads(earlier_release.body)["detail"]["request_id"] == "req-invariant-1"
