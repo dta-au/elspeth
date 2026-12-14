@@ -326,25 +326,34 @@ class GroupLossRepository:
         """Whether another member is already scheduled at this closer or parked awaiting intake."""
         work = token_work_items_table.c
         frame = token_lineage_frames_table.c
+        # Read the group's frames before probing work by token so SQLite
+        # can stop at the first pending sibling without scanning the journal.
         pending = (
             select(1)
-            .select_from(
-                token_work_items_table.join(token_lineage_frames_table, and_(work.run_id == frame.run_id, work.token_id == frame.token_id))
-            )
+            .select_from(token_lineage_frames_table)
             .where(
-                work.run_id == loss.run_id,
+                frame.run_id == loss.run_id,
                 frame.group_id == loss.group_id,
                 frame.member_key != loss.member_key,
-                or_(
-                    and_(
-                        or_(work.node_id == node_id, work.coalesce_node_id == node_id),
-                        work.status.in_((TokenWorkStatus.READY, TokenWorkStatus.LEASED)),
-                        work.pending_sink_name.is_(None),
+                select(work.work_item_id)
+                .where(
+                    work.run_id == frame.run_id,
+                    work.token_id == frame.token_id,
+                    or_(
+                        and_(
+                            or_(work.node_id == node_id, work.coalesce_node_id == node_id),
+                            work.status.in_((TokenWorkStatus.READY, TokenWorkStatus.LEASED)),
+                            work.pending_sink_name.is_(None),
+                        ),
+                        and_(
+                            work.barrier_key == loss.closer_name,
+                            work.status == TokenWorkStatus.BLOCKED,
+                            work.barrier_adopted_epoch.is_(None),
+                        ),
                     ),
-                    and_(
-                        work.barrier_key == loss.closer_name, work.status == TokenWorkStatus.BLOCKED, work.barrier_adopted_epoch.is_(None)
-                    ),
-                ),
+                )
+                .correlate(token_lineage_frames_table)
+                .exists(),
             )
         )
         with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:

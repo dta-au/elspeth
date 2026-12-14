@@ -6204,9 +6204,11 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "GroupLossRepository.has_pending_coalesce_sibling",
         "<non-session-write-connection>",
         "write_connection",
-        "4dbdcff523e01cea",
+        "f275d2e403b5b827",
         1,
         None,
+        # The SELECT seeks group frames before probing work by token. The
+        # connection acquisition and read-only authority are unchanged.
     ),
     # Re-pinned: the read gains optional group, unadopted and lineage-frame
     # predicates; same acquisition, same read-only SELECT, no event.

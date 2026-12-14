@@ -22,7 +22,7 @@ import sqlite3
 import threading
 from collections import Counter
 from collections.abc import Callable, Sequence
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,7 +31,7 @@ from typing import Any, NoReturn
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import delete, event, select, update
+from sqlalchemy import and_, delete, event, func, select, update
 
 import elspeth.engine.orchestrator.resume as resume_module
 from elspeth.config_loading import load_settings_from_yaml_string
@@ -74,6 +74,7 @@ from elspeth.engine.orchestrator.preflight import (
     sink_effect_modes_from_runtime_bindings,
     validate_pipeline_sink_effect_capabilities,
 )
+from elspeth.engine.orchestrator.run_state import ResumeState
 from elspeth.engine.orchestrator.run_status import assert_bound_groups_settled_from_audit
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
@@ -95,6 +96,7 @@ from tests.integration.pipeline.test_stop_probe_sweep import (
     sweep_stops,
     tally,
 )
+from tests.unit.core.landscape.test_scheduler_repository_group_losses import _capture_sqlite_reads, _replay_sqlite_read
 
 _HEAD = """
 sources:
@@ -1229,9 +1231,9 @@ def test_resume_work_decision_checks_unadopted_loss_lineage(tmp_path: Path, monk
     decision_read = False
     decision_losses: list[str] | None = None
 
-    def reconstruct_and_change_loss(*args: Any, **kwargs: Any) -> resume_module.ResumeState:
+    def reconstruct_and_change_loss(*args: Any, **kwargs: Any) -> ResumeState:
         nonlocal at_decision
-        state = reconstruct(*args, **kwargs)
+        state: ResumeState = reconstruct(*args, **kwargs)
         # The resume entry gates have run. The decision must verify the row it now reads.
         assert not state.has_restored_barrier_work
         assert state.factory.scheduler.count_active_work(run_id=target.run_id) == 0
@@ -1413,6 +1415,126 @@ def test_resume_runs_group_failure_page_once_per_caller(tmp_path: Path, monkeypa
         assert calls == {"has_owed_group_failure": 1, "_repark_restored_group_failures": 1}
     finally:
         fresh["db"].close()
+
+
+# Measured on SQLite 3.46.1 over 4, 12 and 36 rows: the fixed tree's second-to-first
+# secant ratio is 1.0005 at width 2 and 0.9945 at width 8; with the arrival read driven
+# from the run's work items it is 2.3719 and 2.2702. The bound sits between the two.
+_SETTLED_RESUME_MAX_SECANT_RATIO = 1.5
+
+
+def _settled_resume_shape(width: int) -> tuple[str, Loses]:
+    branches = range(1, width + 1)
+    fork = _INNER_FORK.replace("fork_to: [inner_a1, inner_a2]", "fork_to: [" + ", ".join(f"inner_a{i}" for i in branches) + "]")
+    coalesce = _INNER_COALESCE.replace(
+        "branches: {{inner_a1: in_a1, inner_a2: in_a2}}",
+        "branches: {{" + ", ".join(f"inner_a{i}: in_a{i}" for i in branches) + "}}",
+    )
+    marks = "".join(_mark(f"mark_a{i}", f"inner_a{i}", f"in_a{i}", f"a{i}") for i in branches)
+    sibling = _LATE_BRANCH + "\ncollectors:" + _LATE_CLOSER + "\nscopes:" + _LATE_SCOPE
+    settings = _HEAD.rstrip("\n") + fork + marks + sibling + coalesce + _OUTER_COALESCE.replace("INNER", "merge_inner")
+    lost = frozenset(repr(f"a{i}") for i in branches)
+    return settings, lambda transform, _row: transform._operations[0].expression in lost
+
+
+def _settled_carrier_frames(db: LandscapeDB, *, rows: int, width: int) -> int:
+    frames = token_lineage_frames_table.c
+    groups = group_records_table.c
+    losses = group_losses_table.c
+    with db.connection() as conn:
+        delivered = conn.execute(
+            select(func.count(func.distinct(frames.member_key)), func.count())
+            .select_from(
+                token_lineage_frames_table.join(
+                    group_records_table, and_(frames.run_id == groups.run_id, frames.group_id == groups.group_id)
+                ).join(group_losses_table, and_(groups.run_id == losses.run_id, groups.opener_token_id == losses.token_id))
+            )
+            .where(
+                groups.kind == FrameKind.FORK.value,
+                losses.closer_name == "merge_outer",
+                losses.reason == "group_failed",
+                losses.adopted_epoch.is_not(None),
+            )
+            .group_by(frames.run_id, frames.group_id)
+        ).all()
+        undelivered = conn.execute(select(func.count()).select_from(group_losses_table).where(losses.adopted_epoch.is_(None))).scalar_one()
+    assert len(delivered) == rows
+    assert all(members == width for members, _ in delivered)
+    assert undelivered == 0
+    return sum(count for _, count in delivered)
+
+
+def _plan_reads_a_table(conn: sqlite3.Connection, read: tuple[str, tuple[object, ...]]) -> bool:
+    statement, parameters = read
+    plan = conn.execute(f"EXPLAIN QUERY PLAN {statement}", parameters).fetchall()
+    return any(str(row[3]).startswith(("SCAN ", "SEARCH ")) and str(row[3]) != "SCAN CONSTANT ROW" for row in plan)
+
+
+@pytest.mark.parametrize("width", [2, 8])
+def test_whole_resume_vm_steps_scale_with_settled_carrier_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], width: int
+) -> None:
+    shape = f"settled-width-{width}"
+    settings, loses = _settled_resume_shape(width)
+    if width == 2:
+        assert settings == _SHAPES[_HELD_NOTHING][0]
+    monkeypatch.setitem(_SHAPES, shape, (settings, loses))
+    monkeypatch.setattr(ValueTransform, "process", _lose(loses, ValueTransform.process))
+
+    samples: list[tuple[int, int]] = []
+    for rows in (4, 12, 36):
+        root = tmp_path / str(rows)
+        docs = [dict(_DOCS[0], id=index) for index in range(1, rows + 1)]
+        cut = _cut_at_last_read(root, shape, docs=docs)
+        try:
+            frame_count = _settled_carrier_frames(cut["db"], rows=rows, width=width)
+        finally:
+            cut["db"].close()
+
+        cut_root = root / "cut"
+        # Replay on the pre-resume snapshot so writes during resume cannot
+        # hide the cost of reads over the original history.
+        with closing(sqlite3.connect(":memory:")) as snapshot:
+            with closing(sqlite3.connect((cut_root / "audit.db").as_uri() + "?mode=ro", uri=True)) as disk:
+                disk.backup(snapshot)
+            snapshot.execute("PRAGMA query_only = ON")
+            fresh = _build(cut_root, shape, purpose=SinkEffectExecutionPurpose.RESUME, docs=docs)
+            try:
+                with _capture_sqlite_reads(fresh["db"]) as reads:
+                    assert _resume(fresh) is None
+                assert _status(fresh) == RunStatus.COMPLETED_WITH_FAILURES
+                assert _undecided_tokens(fresh) == []
+            finally:
+                fresh["db"].close()
+            assert sum("AS failure_witness" in sql and "AS member_path" in sql for sql, _ in reads) == 1
+            assert sum("barrier_blocked_at IS NOT NULL" in sql and "token_lineage_frames" in sql for sql, _ in reads) >= rows
+            record_property(
+                f"pending_sibling_reads_at_{rows}",
+                sum("barrier_adopted_epoch IS NULL" in sql and "token_lineage_frames" in sql for sql, _ in reads),
+            )
+            # Replay only reads whose plan touches a table. A table-free read such
+            # as the database clock costs the same at every size, and running it
+            # twice can return two different instants.
+            table_reads = []
+            table_free = 0
+            for statement, parameters in reads:
+                if _plan_reads_a_table(snapshot, (statement, parameters)):
+                    table_reads.append((statement, parameters))
+                else:
+                    table_free += 1
+                    assert len(snapshot.execute(statement, parameters).fetchall()) == 1, statement
+            record_property(f"table_free_reads_at_{rows}", table_free)
+            assert sum("barrier_blocked_at IS NOT NULL" in sql and "token_lineage_frames" in sql for sql, _ in table_reads) >= rows
+            samples.append((frame_count, sum(_replay_sqlite_read(snapshot, read)[1] for read in table_reads)))
+
+    (frames1, vm1), (frames2, vm2), (frames3, vm3) = samples
+    assert frames1 < frames2 < frames3 and vm1 < vm2 < vm3, samples
+    first_secant = (vm2 - vm1) / (frames2 - frames1)
+    second_secant = (vm3 - vm2) / (frames3 - frames2)
+    ratio = second_secant / first_secant
+    record_property("settled_resume_vm_samples", samples)
+    record_property("settled_resume_secant_ratio", ratio)
+    assert ratio <= _SETTLED_RESUME_MAX_SECANT_RATIO, (width, samples, ratio)
 
 
 def _count_settlement_reads(db: LandscapeDB, read: Callable[[], bool]) -> tuple[bool, int, int]:

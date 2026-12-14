@@ -402,33 +402,37 @@ def _group_member_is_settled_or_live(
     if live is not None:
         return True
 
+    # Seek the member's frames before probing its work items. An inner join
+    # can make SQLite walk the entire run's journal before finding a frame.
+    work = token_work_items_table.c
     arrived = conn.execute(
-        select(token_work_items_table.c.work_item_id)
-        .select_from(
-            token_work_items_table.join(
-                frames,
-                (token_work_items_table.c.token_id == frames.c.token_id) & (token_work_items_table.c.run_id == frames.c.run_id),
-            )
-        )
+        select(frames.c.token_id)
         .where(
-            token_work_items_table.c.run_id == run_id,
+            frames.c.run_id == run_id,
             frames.c.group_id == group_id,
             frames.c.member_key == member_key,
-            token_work_items_table.c.barrier_blocked_at.is_not(None),
-            or_(
-                token_work_items_table.c.coalesce_name == closer_name,
-                token_work_items_table.c.row_union_name == closer_name,
-                # Collector rows: collector_name is the address column; their
-                # barrier_key is the compound "collector:<name>:<group-id>"
-                # (WS4 Task 6), so the bare-equality barrier_key disjunct
-                # below cannot match them — do not drop this disjunct.
-                token_work_items_table.c.collector_name == closer_name,
-                token_work_items_table.c.barrier_key == closer_name,
-                # The compound collector address itself, built by THE single
-                # construction site (never re-derived inline; the interlock
-                # canary pins this call).
-                token_work_items_table.c.barrier_key == collector_barrier_key(closer_name, group_id),
-            ),
+            select(work.work_item_id)
+            .where(
+                work.run_id == frames.c.run_id,
+                work.token_id == frames.c.token_id,
+                work.barrier_blocked_at.is_not(None),
+                or_(
+                    work.coalesce_name == closer_name,
+                    work.row_union_name == closer_name,
+                    # Collector rows: collector_name is the address column; their
+                    # barrier_key is the compound "collector:<name>:<group-id>"
+                    # (WS4 Task 6), so the bare-equality barrier_key disjunct
+                    # below cannot match them — do not drop this disjunct.
+                    work.collector_name == closer_name,
+                    work.barrier_key == closer_name,
+                    # The compound collector address itself, built by THE single
+                    # construction site (never re-derived inline; the interlock
+                    # canary pins this call).
+                    work.barrier_key == collector_barrier_key(closer_name, group_id),
+                ),
+            )
+            .correlate(frames)
+            .exists(),
         )
         .limit(1)
     ).fetchone()
