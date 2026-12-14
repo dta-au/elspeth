@@ -809,8 +809,8 @@ _SETTLED_CARRIER_WIDTHS = (2, 8)
 # The spread is between a width's two secants, so per-group fixed cost cannot hide a steeper
 # later interval. The per-frame cap is the measured maximum, 152.35 at 5 groups of width 2,
 # with 5% headroom.
-_MAX_VM_STEP_SLOPE_SPREAD_PER_CARRIER_FRAME: float | None = 1.0
-_MAX_VM_STEPS_PER_CARRIER_FRAME: float | None = 160.0
+_MAX_VM_STEP_SLOPE_SPREAD_PER_CARRIER_FRAME = 1.0
+_MAX_VM_STEPS_PER_CARRIER_FRAME = 160.0
 
 
 @dataclass(frozen=True)
@@ -881,7 +881,6 @@ def test_delivered_group_member_check_work_scales_with_members(tmp_path: Path) -
     # each group's fixed probe cost is spread over a different carrier count.
     max_spread = _MAX_VM_STEP_SLOPE_SPREAD_PER_CARRIER_FRAME
     max_steps = _MAX_VM_STEPS_PER_CARRIER_FRAME
-    assert max_spread is not None and max_steps is not None, f"Set VM pins from the TYPEFIX probe: {samples=}, {slopes=}"
     for width, width_slopes in slopes.items():
         assert min(width_slopes) > 0, (width, samples, slopes)
         assert max(width_slopes) - min(width_slopes) <= max_spread, (width, samples, slopes)
