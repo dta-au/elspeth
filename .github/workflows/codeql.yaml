@@ -16,10 +16,17 @@ on:
   schedule:
     - cron: "23 4 * * 1"
 
-# Let a release PR update cancel qualification for the previous head.
+# Let a release PR update cancel qualification for the previous head. An update
+# to a draft release PR that starts no job (see release-gate in ci.yaml) has a
+# group of its own, so it never cancels a qualification run.
 concurrency:
   group: >-
     ${{ format('{0}-{1}{2}', github.workflow, github.ref,
+    github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+    startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && github.event.pull_request.draft &&
+    github.event.action != 'ready_for_review' &&
+    !(github.event.action == 'labeled' && github.event.label.name == 'ci:run-release') &&
+    '-draft-hold' ||
     github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') && github.base_ref == 'main' &&
     (github.event.action == 'synchronize' || github.event.action == 'ready_for_review' ||
     (github.event.action == 'labeled' && github.event.label.name == 'ci:run-release')) &&
