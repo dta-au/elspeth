@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.prompt_guard import detach_prompt_guard_messages
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.context_budget import (
@@ -29,7 +29,9 @@ from elspeth.web.composer.context_budget import (
 )
 from elspeth.web.composer.context_budget_apply import detached_request_wire_bytes, message_bytes, stubbed_tool_message
 from elspeth.web.composer.context_budget_history import request_anchor
+from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_context import capture_provider_context
+from elspeth.web.composer.tool_result_message import build_tool_result_message
 from tests.unit.web.composer.test_compose_loop_context_budget import (
     _advisor_end_gate_clean as _advisor_end_gate_clean_fixture,
 )
@@ -51,6 +53,7 @@ from tests.unit.web.composer.test_provider_context import _messages, _tools
 _advisor_end_gate_clean = _advisor_end_gate_clean_fixture
 
 _TOOL_RESULT_INDEX = 3
+_STATE_ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
 
 
 def _with_result(content: object, *, arguments: str = "{}") -> list[dict[str, Any]]:
@@ -62,9 +65,12 @@ def _with_result(content: object, *, arguments: str = "{}") -> list[dict[str, An
 
 def _stubbed_request() -> list[dict[str, Any]]:
     """The fixture request after the real stub producer replaced its tool result."""
-    messages: list[dict[str, Any]] = _messages("{}", '{"rows":"original result text"}')
-    messages[_TOOL_RESULT_INDEX] = stubbed_tool_message(messages[_TOOL_RESULT_INDEX])
-    return messages
+    # The real tool-result producer serializes with json.dumps defaults (tool_batch.py, session_tool.py).
+    content = json.dumps({"rows": "original result text"})
+    messages = _messages("{}", content)
+    message = build_tool_result_message("call-1", content, json_content_parts(content), _STATE_ORIGIN)
+    messages[_TOOL_RESULT_INDEX] = stubbed_tool_message(message)
+    return detach_prompt_guard_messages(messages)[0]
 
 
 def test_a_request_with_a_stubbed_tool_result_is_retained() -> None:
@@ -176,17 +182,19 @@ async def test_the_reply_stage_request_under_pressure_quotes_every_result_whole_
 
 
 def _wire(message: dict[str, Any]) -> int:
-    return len(canonical_json(message).encode("utf-8"))
+    (detached,) = detach_prompt_guard_messages([message])[0]
+    return len(canonical_json(detached).encode("utf-8"))
 
 
 def _round(call_id: str, result: str) -> list[dict[str, Any]]:
+    content = json.dumps({"rows": result})
     return [
         {
             "role": "assistant",
             "content": None,
             "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
         },
-        {"role": "tool", "tool_call_id": call_id, "content": json.dumps({"rows": result})},
+        build_tool_result_message(call_id, content, json_content_parts(content), _STATE_ORIGIN),
     ]
 
 
@@ -242,15 +250,13 @@ def _expected_a2_tokens(size: int, anchor_tokens: int, anchor_wire_bytes: int, s
 def _decide_across_a_stub(case: str, bytes_per_token: int) -> dict[str, int]:
     """Run the real capture, anchor and budget decision for one case; only the tokenizer is a stand-in."""
     anchor_request, candidate, mutable, held, shared_messages = _ACROSS_A_STUB[case]
-    private_request = capture_provider_context(messages=anchor_request, tools=None)
+    private_request = capture_provider_context(messages=detach_prompt_guard_messages(anchor_request)[0], tools=None)
     assert private_request.disposition == "retained"
     anchor_call = replace(
         _earlier_call(()), prompt_tokens=_provider_count(anchor_request, bytes_per_token), private_request=private_request
     )
-    origin = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
-    attributed = [{**message, TOOL_RESULT_ORIGIN_KEY: origin} if message["role"] == "tool" else message for message in candidate]
     anchor = request_anchor(
-        calls=[anchor_call], model=anchor_call.model_requested, dialect=None, messages=attributed, tools=None, mutable_positions=mutable
+        calls=[anchor_call], model=anchor_call.model_requested, dialect=None, messages=candidate, tools=None, mutable_positions=mutable
     )
     assert anchor.tokens == anchor_call.prompt_tokens
     segments = [
@@ -261,7 +267,7 @@ def _decide_across_a_stub(case: str, bytes_per_token: int) -> dict[str, int]:
         )
         for index in sorted(mutable)
     ]
-    request_bytes = detached_request_wire_bytes(candidate, None)
+    request_bytes = detached_request_wire_bytes(detach_prompt_guard_messages(candidate)[0], None)
     # Price the unshed request under A2 so the high mark forces a shed even when
     # its all-byte arm is cheaper than the anchored arm.
     unshed_estimate = _expected_a2_tokens(request_bytes, anchor.tokens, anchor.wire_bytes, anchor.shared_bytes)
@@ -287,7 +293,7 @@ def _decide_across_a_stub(case: str, bytes_per_token: int) -> dict[str, int]:
         "expected_shared_bytes": sum(_wire(message) for message in shared_messages) + len("[]"),
         "stubs_sent": sum(m["role"] == "tool" and m["content"] == CONTEXT_BUDGET_TOOL_RESULT_STUB for m in sent),
         "bytes_after": decision.request_bytes_after,
-        "sent_wire_bytes": detached_request_wire_bytes(sent, None),
+        "sent_wire_bytes": detached_request_wire_bytes(detach_prompt_guard_messages(sent)[0], None),
         "estimated_tokens_after": decision.estimated_tokens_after,
         "provider_count_of_sent": _provider_count(sent, bytes_per_token),
     }

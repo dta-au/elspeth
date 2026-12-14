@@ -181,7 +181,7 @@ def require_profile(fullname, spec, loaded_file=None, *, module=None, finder=Non
                 and vars(module).get("__spec__") is spec
                 and vars(module).get("__loader__") is importer
             )
-        admitted = bound and spec.loader is importer
+        admitted = bound and spec.loader is importer and importer.find_spec(fullname) is not None
     elif origin is not None:
         admitted = file_is_admitted(origin)
     elif spec is not None and spec.loader is not None and type(spec.loader) is not NamespaceLoader:
@@ -256,6 +256,10 @@ def require_loaded_profile(name, module):
             loaded_file = module.__file__
         except AttributeError:
             pass
+    if spec is not None and spec.origin in ("built-in", "frozen") and sys.modules.get(spec.name) is module:
+        # The stdlib registers aliases such as os.path for an already-loaded
+        # module. Ask the importer about the canonical name of that same object.
+        name = spec.name
     require_profile(name, spec, loaded_file, module=module)
 
 def check_loaded_modules():
@@ -271,17 +275,26 @@ if preloaded_module is not None:
     sys.modules[module.__name__] = module
 if fileless_child is not None:
     module = ModuleType(fileless_child)
-    sys.modules[fileless_child] = module
     if fileless_loader == "fileless-definition":
         owner = ModuleType(f"{fileless_child}_loader")
         exec("class ControlLoader: pass", vars(owner))
         loader = owner.ControlLoader()
         module.__spec__ = ModuleSpec(fileless_child, loader)
         module.__loader__ = loader
-        sys.modules[owner.__name__] = owner
     elif fileless_loader == "builtin-mismatch":
+        assert BuiltinImporter.find_spec(fileless_child) is not None
+        module.__spec__ = ModuleSpec(fileless_child, FrozenImporter, origin="built-in")
+        module.__loader__ = BuiltinImporter
+    elif fileless_loader == "builtin-unknown":
+        assert BuiltinImporter.find_spec(fileless_child) is None
         module.__spec__ = ModuleSpec(fileless_child, BuiltinImporter, origin="built-in")
-        module.__loader__ = FrozenImporter
+        module.__loader__ = BuiltinImporter
+    if fileless_loader in ("builtin-mismatch", "builtin-unknown"):
+        require_profile(fileless_child, module.__spec__, module=module)
+    else:
+        sys.modules[fileless_child] = module
+        if fileless_loader == "fileless-definition":
+            sys.modules[owner.__name__] = owner
 check_loaded_modules()
 original_finders = tuple(sys.meta_path)
 sys.meta_path[:] = [ProfileImportFinder()]
@@ -381,7 +394,7 @@ def _run_startup(
     preloaded_module: Path | None = None,
     stdlib_symlink: Path | None = None,
     fileless_child: str | None = None,
-    fileless_loader: Literal["fileless-definition", "builtin-mismatch"] | None = None,
+    fileless_loader: Literal["fileless-definition", "builtin-mismatch", "builtin-unknown"] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if target in {"catalog", "app"}:
         distributions = _profile_distributions(_lean_extras())
@@ -504,6 +517,20 @@ def test_lean_startup_refuses_fileless_module_without_file_backed_creator(
     tmp_path: Path, loader: Literal["fileless-definition"] | None
 ) -> None:
     name = "lean_profile_fileless_control"
+    result = _run_startup(tmp_path, "cli-list", fileless_child=name, fileless_loader=loader)
+    assert result.returncode != 0
+    assert f"outside dependency profile: {name}\n" in result.stderr
+    assert "lean_startup_completed" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("name", "loader"),
+    [("sys", "builtin-mismatch"), ("lean_profile_unknown_builtin", "builtin-unknown")],
+    ids=["mismatched-spec-loader", "name-absent-from-importer"],
+)
+def test_lean_startup_checks_builtin_name_and_both_loaders(
+    tmp_path: Path, name: str, loader: Literal["builtin-mismatch", "builtin-unknown"]
+) -> None:
     result = _run_startup(tmp_path, "cli-list", fileless_child=name, fileless_loader=loader)
     assert result.returncode != 0
     assert f"outside dependency profile: {name}\n" in result.stderr

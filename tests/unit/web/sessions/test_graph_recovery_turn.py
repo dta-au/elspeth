@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from dataclasses import replace
+from functools import partial
 from unittest.mock import create_autospec
 from uuid import uuid4
 
@@ -13,16 +16,23 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, update
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.availability import ComposerAvailability
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
 from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
 from elspeth.web.composer.protocol import ComposerResult, ComposerService, GraphRecoveryResponse
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.sessions.graph_recovery import checkpoint_data
-from elspeth.web.sessions.models import composition_states_table
+from elspeth.web.sessions.models import chat_messages_table, composition_states_table
 from elspeth.web.sessions.schemas import MessageWithStateResponse
 from tests.fixtures.resource_identity import PARK_UUID_SPELLINGS, case_bearing_uuid, park_uuid_spelling
+from tests.helpers.composer_operations import SettledComposerOperation, message_body, settle_composer_operation
+from tests.helpers.session_fences import fenced_operation_context
+from tests.integration.web.conftest import _build_audit_readiness_app, _lifespan_test_client, _seed_session_with_state_async
 from tests.unit.web.composer._helpers import _make_settings
 from tests.unit.web.composer.test_compose_loop_interpretation_review_dispatch import _build_composer
 from tests.unit.web.composer.test_compose_loop_persistence import _tool_batch_response
@@ -30,6 +40,80 @@ from tests.unit.web.composer.test_pipeline_planner import _response_with_call_id
 from tests.unit.web.sessions.test_composer_recovery_security import _park
 from tests.unit.web.sessions.test_routes import _EMPTY_STATE, _make_app
 from tests.unit.web.sessions.test_run_composer_turn import _run, _running_job, _seed_output_only_draft
+
+
+async def _seed_recovery_tool_history(app, service, session_id):
+    invocation = finish_success(
+        begin_dispatch("stored-call", "get_pipeline_state", {}, version_before=1, actor="composer"),
+        result_payload={"success": True},
+        version_after=1,
+    )
+    content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    with fenced_operation_context(app.state.session_engine, session_id) as context:
+        stored = await service.add_message(
+            session_id, "audit", content, writer_principal="compose_loop", tool_calls=[envelope], session_operation_context=context
+        )
+    return stored, envelope
+
+
+def test_route_recovers_malformed_head_even_with_corrupt_tool_history(tmp_path):
+    app = _build_audit_readiness_app(tmp_path, authed_user_id="alice")
+    service = app.state.session_service
+    composer = create_autospec(ComposerService, instance=True)
+    intent = GraphRecoveryIntent("reset_to_safe_checkpoint", "Please choose the input.", None, "recover-call")
+    composer.compose_recovery.return_value = GraphRecoveryResponse(intent=intent, llm_calls=(), tool_invocations=())
+
+    async def seed():
+        session_id = await _seed_session_with_state_async(app, user_id="alice")
+        initial = await service.get_current_state(session_id)
+        assert initial is not None
+        stored, envelope = await _seed_recovery_tool_history(app, service, session_id)
+        envelope["invocation"]["display_result_variant"] = "unexpected_variant"
+        with app.state.session_engine.begin() as conn:
+            conn.execute(update(chat_messages_table).where(chat_messages_table.c.id == str(stored.id)).values(tool_calls=[envelope]))
+        return session_id, initial.id
+
+    with _lifespan_test_client(app) as client:
+        app.state.composer_service = composer
+        session_id, initial_id = asyncio.run(seed())
+        path = f"/api/sessions/{session_id}/messages"
+
+        def send(content: str) -> SettledComposerOperation:
+            body = message_body(content, state_id=initial_id)
+            accepted = client.post(path, json=body)
+            assert accepted.status_code == 202, accepted.text
+            terminal = client.run_in_one_loop(partial(settle_composer_operation, session_id=session_id, operation_id=body["operation_id"]))
+            # The owner keeps custody for a moment after the row reads terminal (watcher join, lease release).
+            # Leaving the lifespan inside that window cancels a live owner, so wait for the worker to own no job.
+            deadline = time.monotonic() + 10.0
+            while app.state.composer_async_worker._jobs:
+                assert time.monotonic() < deadline, "the composer worker still owns the operation"
+                time.sleep(0.005)
+            return SettledComposerOperation(accepted, terminal)
+
+        ordinary = send("Continue the draft.")
+        assert ordinary.final.json()["status"] == "failed"
+        status, error = ordinary.error()
+        assert status == 500
+        assert error["error_type"] == "audit_integrity_error"
+        composer.compose.assert_not_awaited()
+        composer.compose_recovery.assert_not_awaited()
+
+        with app.state.session_engine.begin() as conn:
+            conn.execute(
+                update(composition_states_table)
+                .where(composition_states_table.c.id == str(initial_id))
+                .values(nodes={"invalid": "not a state envelope"})
+            )
+        recovery = send("Recover the draft.")
+        assert recovery.final.json()["status"] == "completed"
+        result = recovery.result()
+        assert result["message"]["content"] == intent.message
+        assert result["recovery_notice"] is not None
+        assert result["state"]["id"] != str(initial_id)
+        composer.compose.assert_not_awaited()
+        composer.compose_recovery.assert_awaited_once()
+        assert composer.compose_recovery.await_args.kwargs["recovery_context"].malformed_head
 
 
 @pytest.mark.asyncio
@@ -77,6 +161,48 @@ async def test_malformed_head_reaches_recovery_and_commits_chat_without_validati
     messages = await service.get_messages(session.id, limit=None)
     assert len([row for row in messages if str(row.id) == response.message.id]) == 1
     assert len([row for row in messages if str(row.id) == response.recovery_notice.id]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed_head", [True, False], ids=["recovery", "ordinary-refuses"])
+@pytest.mark.parametrize("damage", ["earlier-release", "corrupt"])
+async def test_only_ordinary_turn_requires_advisor_history_tool_variants(tmp_path, malformed_head, damage):
+    app, service = _make_app(tmp_path)
+    session = await service.create_session("alice", "Stored tool history", "local")
+    initial = await service.save_composition_state(session.id, checkpoint_data(_EMPTY_STATE), provenance="session_seed")
+    stored, envelope = await _seed_recovery_tool_history(app, service, session.id)
+
+    composer = create_autospec(ComposerService, instance=True)
+    intent = GraphRecoveryIntent("reset_to_safe_checkpoint", "Please choose the input.", None, "recover-call")
+    composer.compose_recovery.return_value = GraphRecoveryResponse(intent=intent, llm_calls=(), tool_invocations=())
+    app.state.composer_service = composer
+
+    async with _running_job(app, service, session.id, kind="compose_message", content="Help with the draft.") as job:
+        if damage == "earlier-release":
+            del envelope["invocation"]["display_result_variant"]
+        else:
+            envelope["invocation"]["display_result_variant"] = "unexpected_variant"
+        with app.state.session_engine.begin() as conn:
+            conn.execute(update(chat_messages_table).where(chat_messages_table.c.id == str(stored.id)).values(tool_calls=[envelope]))
+            if malformed_head:
+                conn.execute(
+                    update(composition_states_table)
+                    .where(composition_states_table.c.id == str(initial.id))
+                    .values(nodes={"invalid": "not a state envelope"})
+                )
+        if malformed_head:
+            record = await _run(app, job)
+            assert record.status == "completed"
+            response = MessageWithStateResponse.model_validate_json(record.result_json)
+            assert response.message.content == intent.message
+            assert response.recovery_notice is not None
+            composer.compose_recovery.assert_awaited_once()
+        else:
+            expected_error = EarlierReleaseStoredToolInvocationError if damage == "earlier-release" else AuditIntegrityError
+            with pytest.raises(expected_error):
+                await _run(app, job)
+            composer.compose_recovery.assert_not_awaited()
+        composer.compose.assert_not_awaited()
 
 
 @pytest.mark.asyncio

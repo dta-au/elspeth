@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, Literal, NotRequired, TypedDict, final
+from typing import TYPE_CHECKING, Final, Literal, NotRequired, TypedDict, final
+from uuid import UUID
 
 from pydantic import JsonValue
 
@@ -14,6 +15,9 @@ from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToo
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+
+if TYPE_CHECKING:
+    from elspeth.web.sessions.protocol import ChatMessageRecord
 
 _DISPLAY_VARIANTS: Final = MappingProxyType(
     {
@@ -128,6 +132,20 @@ def read_stored_tool_outcome(envelope: object) -> StoredToolOutcome:
     """Read listing metadata and variant attribution without decoding result bytes."""
     invocation = _decode_invocation(envelope, verify_canonical_hashes=False)
     return StoredToolOutcome(invocation.status, invocation.version_before, invocation.version_after)
+
+
+def require_readable_stored_tool_invocations(messages: Iterable[ChatMessageRecord], *, before: UUID | None = None) -> None:
+    """Check audit invocations in ordered transcript rows, stopping at the fork target.
+
+    The transcript read already admits ordinary visible companions. Audit
+    invocations use the same reader here as the conversation listing.
+    """
+    for row in messages:
+        if row.id == before:
+            break
+        for envelope in row.tool_calls or ():
+            if is_stored_tool_invocation_envelope(envelope):
+                read_stored_tool_outcome(envelope)
 
 
 @final

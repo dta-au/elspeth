@@ -400,13 +400,15 @@ def test_invalid_origin_names_the_request_row_and_unregistered_tool() -> None:
     assert call_id not in message
 
 
-def test_hatch_event_uses_the_server_result_origin() -> None:
+def test_advisor_and_hatch_events_use_the_server_result_origin() -> None:
     owner = AdvisorTranscriptOwner(request="request")
     owner.observe_messages([_message("get_plugin_schema", _completed(success=False))])
-    event = json.loads(owner.snapshot().provider_json)["events"][0]
-    assert event["tool_name"] == "get_plugin_schema"
-    assert event["result_variant"] == ToolResultVariant.COMPLETED.value
-    assert TOOL_RESULT_ORIGIN_KEY not in event
+    snapshot = owner.snapshot()
+    for projected in (project_advisor_transcript(snapshot), project_hatch_transcript(snapshot, frozenset())):
+        (event,) = json.loads(projected.provider_json)["events"]
+        assert event["tool_name"] == "get_plugin_schema"
+        assert event["result_variant"] == ToolResultVariant.COMPLETED.value
+        assert TOOL_RESULT_ORIGIN_KEY not in event
 
 
 @pytest.mark.parametrize("construction", ["dict", "unpack", "update", "copy"])
@@ -814,6 +816,23 @@ def test_mcp_attributed_corrupt_result_fails_closed() -> None:
 def test_hatch_attributed_corrupt_result_fails_closed() -> None:
     with pytest.raises(CorruptDiscoveryResultError, match="outcome"):
         project_hatch_transcript(_transcript("get_plugin_schema", {"unexpected": "row"}), frozenset())
+
+
+def test_unrecognized_redaction_status_is_refused_even_with_a_valid_outcome() -> None:
+    result = _completed(success=False) | {"_redaction_status": "unexpected_status"}
+    transcript = _transcript("emit_pipeline_proposal", result)
+    with pytest.raises(CorruptDiscoveryResultError, match="unrecognized redaction status"):
+        project_advisor_transcript(transcript)
+    with pytest.raises(CorruptDiscoveryResultError, match="unrecognized redaction status"):
+        project_hatch_transcript(transcript, frozenset())
+
+
+@pytest.mark.parametrize("origin_fields", [{}, {TOOL_RESULT_ORIGIN_KEY: "get_pipeline_state"}], ids=["missing", "invalid"])
+def test_stubbing_refuses_missing_or_invalid_tool_origin(origin_fields: dict[str, object]) -> None:
+    row = {"role": "tool", "tool_call_id": "call_1", "content": "result", **origin_fields}
+
+    with pytest.raises(AuditIntegrityError, match=r"tool result.*origin"):
+        stubbed_tool_message(row)
 
 
 def test_schema_owned_wire_reader_round_trips() -> None:

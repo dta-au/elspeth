@@ -15,6 +15,18 @@
   },
   {
    "surface": "tool-data",
+   "tool": "get_plugin_assistance",
+   "key": "data.composer_hints[].text",
+   "reason": "Pre-projection storage form only: hint_projection._project_hints rewrites get_plugin_assistance composer_hints to the plain text of the hints whose requires_tools this request offers before any provider, advisor, hatch or MCP delivery, so neither key ever reaches the planner."
+  },
+  {
+   "surface": "tool-data",
+   "tool": "get_plugin_assistance",
+   "key": "data.composer_hints[].requires_tools",
+   "reason": "Pre-projection storage form only: hint_projection._project_hints rewrites get_plugin_assistance composer_hints to the plain text of the hints whose requires_tools this request offers before any provider, advisor, hatch or MCP delivery, so neither key ever reaches the planner."
+  },
+  {
+   "surface": "tool-data",
    "tool": "patch_node_options",
    "key": "data.prompt_unchanged_note",
    "reason": "The note is itself the teaching: it is the one sentence that explains prompt_unchanged_node_ids in the same result."

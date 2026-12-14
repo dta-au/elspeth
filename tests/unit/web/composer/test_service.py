@@ -6516,7 +6516,7 @@ class TestPluginBugCrashesFromToolExecution:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        valid_call = _make_raw_llm_response(
+        valid_call = _make_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -6713,7 +6713,7 @@ class TestPluginBugCrashesFromToolExecution:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",

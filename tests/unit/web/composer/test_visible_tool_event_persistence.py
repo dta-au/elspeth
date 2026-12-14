@@ -18,8 +18,10 @@ from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, Ad
 from elspeth.web.composer.audit import begin_dispatch, finish_arg_error
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
+from elspeth.web.composer.hint_projection import project_advisor_transcript, project_hatch_transcript
 from elspeth.web.composer.planner_authoring_aids import planner_plugin_contract
 from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
+from elspeth.web.composer.tool_error_payloads import unknown_tool_response_redaction
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions._persist_payload import RedactedToolRow
@@ -58,7 +60,7 @@ def visible_writer(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def _kwargs(session, context):
+def _kwargs(session, context, *, retain_selected=True):
     original = ' { "content": "ordinary authored text" } '
     effective = '{"content":"ordinary authored text"}'
     selected = json.dumps({"success": True, "data": {"rule": "A generic rule. " * 2000 + "DURABLE_TAIL_CANARY"}})
@@ -70,7 +72,7 @@ def _kwargs(session, context):
         tool_name="create_blob",
         received_arguments=original,
         effective_arguments=effective,
-        selected_result=selected,
+        selected_result=selected if retain_selected else None,
         result_variant=ToolResultVariant.COMPLETED,
         display_arguments=display_arguments,
         display_result=display_result,
@@ -311,8 +313,6 @@ async def test_invocation_only_writers_reload_with_result_variant(visible_writer
 
 
 async def _assert_retained_invocation_reaches_hatch(service, session, context, name, *, success):
-    from elspeth.web.composer.hint_projection import project_hatch_transcript
-
     rows, _ = await _history(service, session, context)
     current = rows[-1]
     (stored,) = (
@@ -326,15 +326,79 @@ async def _assert_retained_invocation_reaches_hatch(service, session, context, n
         session_id=str(session.id), actor_user_id="alice", current_request_id=str(current.id), request=current.content, records=rows
     )
     transcript = AdvisorTranscriptOwner(request=current.content, history=history).snapshot()
-    (event,) = (
-        event
-        for event in json.loads(project_hatch_transcript(transcript, frozenset()).provider_json)["events"]
-        if event.get("tool_name") == name
+    for projected in (project_advisor_transcript(transcript), project_hatch_transcript(transcript, frozenset())):
+        (event,) = (event for event in json.loads(projected.provider_json)["events"] if event.get("tool_name") == name)
+        assert event["content_ref"] == "legacy_invocations[0].result_canonical"
+        (canonical,) = event["legacy_invocations"]
+        assert canonical["result_variant"] == ToolResultVariant.COMPLETED.value
+        assert json.loads(canonical["result_canonical"])["success"] is success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arg_error", [False, True], ids=["completed", "argument-error"])
+async def test_planner_only_tool_outside_palette_lists_and_projects_stored_refusal(visible_writer, arg_error):
+    from tests.unit.web.composer.test_operation_outcome_persistence import _web_dispatch
+
+    service, session, _, holder = visible_writer
+    context = holder["context"]
+    name = "emit_pipeline_proposal"
+    if arg_error:
+        invocation = finish_arg_error(
+            begin_dispatch("out-of-palette", name, {}, version_before=1, actor="composer"),
+            error_class="ToolArgumentError",
+            error_category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+            error_message="Tool arguments were rejected.",
+            error_payload={"error": "Tool arguments were rejected."},
+        )
+        variant = ToolResultVariant.ARGUMENT_ERROR
+    else:
+        result, invocation = await _web_dispatch(name)
+        assert result.success is False
+        variant = ToolResultVariant.COMPLETED
+    content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    assistant = await service.add_message(
+        session.id,
+        "assistant",
+        "",
+        writer_principal="compose_loop",
+        tool_calls=[
+            {
+                "id": invocation.tool_call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": envelope["invocation"]["arguments_canonical"]},
+            }
+        ],
+        session_operation_context=context,
     )
-    assert event["content_ref"] == "legacy_invocations[0].result_canonical"
-    (canonical,) = event["legacy_invocations"]
-    assert canonical["result_variant"] == ToolResultVariant.COMPLETED.value
-    assert json.loads(canonical["result_canonical"])["success"] is success
+    stored = await service.add_message(
+        session.id,
+        "tool",
+        content,
+        writer_principal="compose_loop",
+        tool_calls=[envelope],
+        tool_call_id=invocation.tool_call_id,
+        parent_assistant_id=assistant.id,
+        session_operation_context=context,
+    )
+    current = await service.add_message(
+        session.id, "user", "Continue", writer_principal="route_user_message", session_operation_context=context
+    )
+    rows = await service.get_messages(session.id, limit=None, include_private_evidence=False)
+    stored_row = next(row for row in rows if row.id == stored.id)
+    listed = _message_response(stored_row)
+    assert listed.content == content
+    (listed_envelope,) = listed.tool_calls
+    assert json.loads(listed_envelope["invocation"]["result_canonical"]) == unknown_tool_response_redaction()
+    history = AdvisorTranscriptHistory.from_records(
+        session_id=str(session.id), actor_user_id="alice", current_request_id=str(current.id), request=current.content, records=rows
+    )
+    transcript = AdvisorTranscriptOwner(request=current.content, history=history).snapshot()
+    for projected in (project_advisor_transcript(transcript), project_hatch_transcript(transcript, frozenset())):
+        (event,) = (row for row in json.loads(projected.provider_json)["events"] if row["event_id"] == str(stored.id))
+        (canonical,) = event["legacy_invocations"]
+        assert event["tool_name"] == name
+        assert canonical["result_variant"] == variant.value
+        assert json.loads(canonical["result_canonical"]) == unknown_tool_response_redaction()
 
 
 @pytest.mark.asyncio
@@ -781,9 +845,56 @@ async def test_actual_fork_retains_source_binding_as_explicit_gap_not_child_auth
         request=current.content,
         records=rows,
     )
-    value = AdvisorTranscriptOwner(request=current.content, history=history).snapshot().provider_json
-    assert "unavailable_original_session_or_operation_binding" in value
-    assert "DURABLE_TAIL_CANARY" not in value
+    snapshot = AdvisorTranscriptOwner(request=current.content, history=history).snapshot()
+    for projected in (project_advisor_transcript(snapshot), project_hatch_transcript(snapshot, frozenset())):
+        (event,) = (event for event in json.loads(projected.provider_json)["events"] if event["role"] == "tool")
+        assert event["visible_event_availability"] == "unavailable_original_session_or_operation_binding"
+        assert event["display_variant"] == ToolResultVariant.COMPLETED.value
+        assert event["tool_name"] == "create_blob"
+        assert event["content"] == "{}"
+        assert "DURABLE_TAIL_CANARY" not in projected.provider_json
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "evidence", ["selected", "display", "writer-gap", "absent"], ids=["same-session", "display-only", "writer-gap", "absent"]
+)
+async def test_same_session_companion_supplies_projection_fields(visible_writer, evidence):
+    service, session, _, holder = visible_writer
+    context = holder["context"]
+    kwargs, _, _, selected = _kwargs(session, context, retain_selected=evidence != "display")
+    await service.persist_compose_turn_async(**kwargs)
+    current = await service.add_message(
+        session.id, "user", "Continue", writer_principal="route_user_message", session_operation_context=context
+    )
+    rows = await service.get_messages(session.id, limit=None, include_private_evidence=False)
+    if evidence == "writer-gap":
+        # Model the stored writer-gap branch with neither row attesting to compose-loop custody.
+        rows = [replace(row, writer_principal="session_fork") if row.role in {"assistant", "tool"} else row for row in rows]
+    elif evidence == "absent":
+        rows = [replace(row, tool_calls=None) if row.role == "tool" else row for row in rows]
+    history = AdvisorTranscriptHistory.from_records(
+        session_id=str(session.id), actor_user_id="alice", current_request_id=str(current.id), request=current.content, records=rows
+    )
+    snapshot = AdvisorTranscriptOwner(request=current.content, history=history).snapshot()
+    if evidence == "absent":
+        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+            project_advisor_transcript(snapshot)
+        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+            project_hatch_transcript(snapshot, frozenset())
+        return
+    for projected in (project_advisor_transcript(snapshot), project_hatch_transcript(snapshot, frozenset())):
+        (event,) = (event for event in json.loads(projected.provider_json)["events"] if event["role"] == "tool")
+        assert event["tool_name"] == "create_blob"
+        assert event["display_variant"] == ToolResultVariant.COMPLETED.value
+        if evidence == "selected":
+            assert event["selected_variant"] == ToolResultVariant.COMPLETED.value
+            assert event["content"] == selected
+        else:
+            assert "selected_variant" not in event
+            assert event["content"] == "{}"
+            if evidence == "writer-gap":
+                assert event["visible_event_availability"] == "unavailable_writer_custody"
 
 
 @pytest.mark.asyncio

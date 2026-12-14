@@ -147,7 +147,7 @@ class PluginAssistanceExample:
             freeze_fields(self, "after")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class PluginAssistance:
     """Deterministic, side-effect-free guidance for a plugin.
 
@@ -187,16 +187,29 @@ class PluginAssistance:
     summary: str
     suggested_fixes: tuple[str, ...] = ()
     examples: tuple[PluginAssistanceExample, ...] = ()
-    composer_hints: tuple[ComposerHint | str, ...] = ()
+    composer_hints: tuple[ComposerHint, ...] = ()
 
-    def __post_init__(self) -> None:
-        _assert_safe_assistance_value(self.plugin_name, "PluginAssistance.plugin_name")
-        _assert_safe_assistance_value(self.issue_code, "PluginAssistance.issue_code")
-        _assert_safe_assistance_value(self.summary, "PluginAssistance.summary")
-        _assert_safe_assistance_value(self.suggested_fixes, "PluginAssistance.suggested_fixes")
-        object.__setattr__(self, "composer_hints", normalize_composer_hints(self.composer_hints))
+    def __init__(
+        self,
+        plugin_name: str,
+        issue_code: str | None,
+        summary: str,
+        suggested_fixes: tuple[str, ...] = (),
+        examples: tuple[PluginAssistanceExample, ...] = (),
+        composer_hints: tuple[ComposerHint | str, ...] | list[ComposerHint | str] = (),
+    ) -> None:
+        _assert_safe_assistance_value(plugin_name, "PluginAssistance.plugin_name")
+        _assert_safe_assistance_value(issue_code, "PluginAssistance.issue_code")
+        _assert_safe_assistance_value(summary, "PluginAssistance.summary")
+        _assert_safe_assistance_value(suggested_fixes, "PluginAssistance.suggested_fixes")
+        object.__setattr__(self, "plugin_name", plugin_name)
+        object.__setattr__(self, "issue_code", issue_code)
+        object.__setattr__(self, "summary", summary)
+        object.__setattr__(self, "suggested_fixes", suggested_fixes)
+        object.__setattr__(self, "examples", examples)
+        object.__setattr__(self, "composer_hints", normalize_composer_hints(composer_hints))
         # The type annotations name tuples, but Python does not enforce that —
         # callers can pass lists. freeze_fields coerces list -> tuple
         # (identity-preserving when already a tuple). Element-level dict
         # freezing is handled by PluginAssistanceExample.__post_init__.
-        freeze_fields(self, "suggested_fixes", "examples", "composer_hints")
+        freeze_fields(self, "suggested_fixes", "examples")

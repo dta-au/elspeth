@@ -21,6 +21,7 @@ import pytest
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.freeze import deep_freeze
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlMode, PluginCapability
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
@@ -82,7 +83,7 @@ class StubCatalog:
                 description="CSV source",
                 plugin_type="source",
                 config_fields=[],
-                composer_hints=("Declare headerless CSV columns before routing by field.",),
+                composer_hints=(ComposerHint("Declare headerless CSV columns before routing by field."),),
             )
         ]
 
@@ -104,7 +105,7 @@ class StubCatalog:
                 description="CSV sink",
                 plugin_type="sink",
                 config_fields=[],
-                composer_hints=("Prefer json format=jsonl when the user asks for one record per line.",),
+                composer_hints=(ComposerHint("Prefer json format=jsonl when the user asks for one record per line."),),
             )
         ]
 
@@ -160,7 +161,9 @@ class PromptShieldCatalog(StubCatalog):
                 plugin_type="transform",
                 config_fields=[],
                 composer_hints=(
-                    "Recommend an available authorized prompt-injection shield; use azure_prompt_shield only when discovery lists it.",
+                    ComposerHint(
+                        "Recommend an available authorized prompt-injection shield; use azure_prompt_shield only when discovery lists it."
+                    ),
                 ),
             ),
             PluginSummary(

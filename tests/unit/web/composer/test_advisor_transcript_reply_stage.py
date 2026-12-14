@@ -602,21 +602,19 @@ def _assert_csv_hints_on_sent_offer(request: dict[str, Any], *, expected_present
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("receiving_path", ["ordinary_web", "last_chance"])
-@pytest.mark.parametrize("inspect_offered", [False, True], ids=["inspect-withheld", "inspect-offered"])
-async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: str, inspect_offered: bool) -> None:
+@pytest.mark.parametrize("selected_tool", ["inspect_source", "request_interpretation_review"], ids=["inspect-only", "review-only"])
+async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: str, selected_tool: str) -> None:
     """The ordinary and final Web request use their actual registrar offer."""
     catalog = create_catalog_service()
     csv_hints = catalog.get_schema("source", "csv").composer_hints
     inspect_text = csv_hints[2].text
-    plain_text = next(hint.text for hint in csv_hints if not hint.requires_tools)
     review_text = next(hint.text for hint in csv_hints if hint.requires_tools == frozenset({"request_interpretation_review"}))
     settings = _make_settings(composer_max_composition_turns=1 if receiving_path == "last_chance" else 15)
     service, session_id = _composer_service_with_session(catalog, settings)
     real_definitions = service_module.composer_loop_tool_definitions
 
-    excluded_tools = {"request_interpretation_review"}
-    if not inspect_offered:
-        excluded_tools.add("inspect_source")
+    candidate_tools = {"inspect_source", "request_interpretation_review"}
+    excluded_tools = candidate_tools - {selected_tool}
 
     def _selected_definitions(dialect: Any) -> list[dict[str, Any]]:
         return [tool for tool in real_definitions(dialect) if tool["function"]["name"] not in excluded_tools]
@@ -636,13 +634,11 @@ async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: s
     requests = [call.kwargs for call in transport.call_args_list]
     assert len(requests) == len(responses)
     assert all("_elspeth_tool_result_origin" not in message for request in requests for message in request["messages"])
-    request = requests[-1] if receiving_path == "last_chance" else requests[1]
-    offered = {tool["function"]["name"] for tool in request["tools"]}
-    assert ("inspect_source" in offered) is inspect_offered
-    assert "request_interpretation_review" not in offered
-    _assert_csv_hints_on_sent_offer(
-        request, expected_present=inspect_text if inspect_offered else plain_text, expected_absent=review_text, expect_quote=False
-    )
+    for request in requests[1:]:
+        offered = {tool["function"]["name"] for tool in request["tools"]}
+        assert offered & candidate_tools == {selected_tool}
+        included, excluded = (inspect_text, review_text) if selected_tool == "inspect_source" else (review_text, inspect_text)
+        _assert_csv_hints_on_sent_offer(request, expected_present=included, expected_absent=excluded, expect_quote=False)
 
 
 @pytest.mark.asyncio

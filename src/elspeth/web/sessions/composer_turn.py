@@ -1476,13 +1476,6 @@ async def _run_composer_turn(
             # Awaited inline in the turn task: attach_llm_calls rides on the
             # CancelledError instance and a task boundary would drop it.
             result: ComposerResult | GraphRecoveryResponse
-            advisor_history = AdvisorTranscriptHistory.from_records(
-                session_id=str(turn.session_id),
-                actor_user_id=turn.actor_user_id,
-                current_request_id=str(turn_user_message_id),
-                request=message_text,
-                records=records,
-            )
             if recovery_context.malformed_head:
                 result = await composer.compose_recovery(
                     message=message_text,
@@ -1512,7 +1505,13 @@ async def _run_composer_turn(
                     recovery_context=recovery_context,
                     retained_operation_context=retained_operation_context,
                     context_budget_history=ContextBudgetHistory.from_records(records),
-                    advisor_history=advisor_history,
+                    advisor_history=AdvisorTranscriptHistory.from_records(
+                        session_id=str(turn.session_id),
+                        actor_user_id=turn.actor_user_id,
+                        current_request_id=str(turn_user_message_id),
+                        request=message_text,
+                        records=records,
+                    ),
                 )
             # F-B2/C2: first statement after compose() returns.
             observation.compose_result = result

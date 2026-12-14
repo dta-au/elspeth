@@ -18,7 +18,8 @@ export const COMPOSE_CONTEXT_BUDGET_EXCEEDED = "context_budget_exceeded";
 /** The server's detail for that refusal, for surfaces that carry only its code. */
 export const COMPOSE_CONTEXT_BUDGET_EXCEEDED_DETAIL =
   "This conversation is too large for the composer to continue. Start a new session, or shorten your request.";
+export const EARLIER_RELEASE_CONVERSATION = "session_conversation_earlier_release";
 
 export function isComposePermanentRefusal(code: string | undefined): boolean {
-  return ["policy_blocked", "admission_refused", "token_accounting_unavailable", "composer_operation_conflict", "recompose_user_message_mismatch", COMPOSE_CONTEXT_BUDGET_EXCEEDED].includes(code ?? "");
+  return ["policy_blocked", "admission_refused", "token_accounting_unavailable", "composer_operation_conflict", "recompose_user_message_mismatch", COMPOSE_CONTEXT_BUDGET_EXCEEDED, EARLIER_RELEASE_CONVERSATION].includes(code ?? "");
 }

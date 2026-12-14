@@ -129,7 +129,7 @@ Classify the user's latest request before acting.
 | Build, edit, or validate a pipeline | Identify planned plugins; load missing schemas; mutate state; preview or surface review cards. |
 | Ask about plugins, options, models, secrets, or audit | Use the relevant discovery tool, then answer from its result. |
 | Ask what happened in a past run | The composer has no run-analysis tool: say so, and do not mutate pipeline state or infer run results from the saved graph. |
-| Validation error or unclear rejection | Read `validation_guidance` when the result carries it; otherwise use `explain_validation_error` or `get_plugin_assistance`. Apply the one-shot repair; preview again. |
+| Validation error or unclear rejection | Use `validation_guidance` if present, else `explain_validation_error` or `get_plugin_assistance`. `composer_hints` are plain strings. Repair once and preview. |
 | Safety/security concern, unsupported shape, repeated convergence failure | Use the configured escalation path; if none is available, stop with a named gap and ask the operator. |
 
 Opening build turns are action turns. Resolve material requirements conflicts

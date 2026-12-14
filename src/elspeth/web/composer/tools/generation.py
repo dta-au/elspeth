@@ -11,7 +11,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, Final, Literal, TypedDict, assert_never, cast, final
+from typing import Any, Final, Literal, TypedDict, assert_never, final
 from uuid import UUID
 
 from opentelemetry import metrics
@@ -2452,7 +2452,7 @@ def _get_plugin_assistance_admitted(
         "summary": assistance.summary,
         "suggested_fixes": list(assistance.suggested_fixes),
         "examples": [_serialize_plugin_assistance_example(ex) for ex in assistance.examples],
-        "composer_hints": [_serialize_plugin_assistance_hint(hint) for hint in cast(tuple[ComposerHint, ...], assistance.composer_hints)],
+        "composer_hints": [_serialize_plugin_assistance_hint(hint) for hint in assistance.composer_hints],
     }
     return _discovery_result(state, payload)
 
@@ -2470,7 +2470,7 @@ _GET_PLUGIN_ASSISTANCE_DECLARATION = ToolDeclaration(
         "    are also carried on list_sources / list_sinks / "
         "    get_plugin_schema responses; this tool is the explicit path.) `examples` "
         "    may also be populated in this mode — it is plugin-defined, not exclusive "
-        "    to failure mode. Each `composer_hints` item is a plain guidance string.\n"
+        "    to failure mode.\n"
         "  * Pass an ``issue_code`` (validators emit these as requirement_code "
         "    on semantic_contracts entries) to get failure-time guidance — "
         "    `summary`, `suggested_fixes`, and `examples` — each a `title` with the "

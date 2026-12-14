@@ -11,31 +11,45 @@ envelopes — server-authenticated, never name-derived.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
+import litellm
 import pytest
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import insert, select
+from sqlalchemy import func, insert, select
 
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, StoredToolInvocationEnvelope
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
-from elspeth.web.sessions.models import chat_messages_table, composition_states_table
+from elspeth.web.sessions._persist_payload import AuditMessageDraft
+from elspeth.web.sessions.models import (
+    chat_messages_table,
+    composer_async_operations_table,
+    composition_states_table,
+    sessions_table,
+)
 from elspeth.web.sessions.routes._helpers import _tool_call_outcomes_by_call_id
-from tests.helpers.session_fences import make_compose_context
+from tests.helpers.composer_operations import SettledComposerOperation, settle_composer_operation
+from tests.helpers.session_fences import fenced_operation_context, make_compose_context
+from tests.integration.web.conftest import _build_audit_readiness_app, _lifespan_test_client, _seed_session_with_state_async
 from tests.unit.web.conftest import _make_session
-from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
+from tests.unit.web.sessions.test_routes import _install_stored_review_handlers, _make_composer_mock
 
 
 async def _get(test_client: TestClient, url: str) -> Response:
@@ -483,6 +497,244 @@ async def test_get_messages_refuses_earlier_tool_history(test_client: TestClient
     else:
         assistant = next(row for row in response.json() if row["role"] == "assistant")
         assert assistant["tool_calls"][1]["outcome"] == "completed"
+
+
+@pytest.fixture(params=["visible-companion", "audit-only"])
+def stored_tool_history_client(tmp_path: Path, request: pytest.FixtureRequest):
+    app = _build_audit_readiness_app(tmp_path, authed_user_id="alice")
+    composer = _make_composer_mock()
+    engine = app.state.session_engine
+
+    async def seed():
+        service = app.state.session_service
+        session_id = await _seed_session_with_state_async(app, user_id="alice")
+        head = await service.get_current_state(session_id)
+        with fenced_operation_context(engine, session_id) as context:
+            first_user = await service.add_message(
+                session_id,
+                "user",
+                "Build it",
+                writer_principal="route_user_message",
+                composition_state_id=head.id,
+                session_operation_context=context,
+            )
+            dispatch = begin_dispatch("call_lookup", "list_transforms", {}, version_before=1, actor="compose_loop")
+            result = {"success": True, "data": {"transforms": []}}
+            if request.param in ("audit-only", "corrupt-audit"):
+                invocation = finish_success(dispatch, result_payload=result, version_after=1)
+                content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+                if request.param == "audit-only":
+                    del envelope["invocation"]["result_variant"], envelope["invocation"]["display_result_variant"]
+                else:
+                    envelope["invocation"]["display_result_variant"] = "unexpected_variant"
+                await service.add_messages_atomic(
+                    session_id,
+                    (AuditMessageDraft(role="audit", content=content, tool_calls=(envelope,)),),
+                    writer_principal="compose_loop",
+                    session_operation_context=context,
+                )
+            else:
+                assistant_id = str(uuid4())
+                content = json.dumps(result)
+                companion = (
+                    VisibleToolEvent.capture(
+                        context=context,
+                        request_id=None,
+                        tool_call_id="call_lookup",
+                        tool_name="list_transforms",
+                        received_arguments="{}",
+                        effective_arguments="{}",
+                        selected_result=content,
+                        result_variant=ToolResultVariant.COMPLETED,
+                        display_arguments="{}",
+                        display_result=content,
+                    )
+                    .with_parent(assistant_id)
+                    .to_envelope()
+                )
+                # Seed the earlier writer's payload at insert time with its own body binding.
+                payload = json.loads(companion["payload_json"])
+                del payload["result_variant"], payload["display_result_variant"]
+                companion["payload_json"] = json.dumps(payload)
+                companion["payload_hash"] = hashlib.sha256(companion["payload_json"].encode()).hexdigest()
+                common = {"session_id": str(session_id), "created_at": datetime.now(UTC), "writer_principal": "compose_loop"}
+                assert first_user.sequence_no == 1
+                with engine.begin() as conn:
+                    conn.execute(
+                        insert(chat_messages_table).values(
+                            **common,
+                            id=assistant_id,
+                            sequence_no=2,
+                            role="assistant",
+                            content="Checking the catalog",
+                            tool_calls=[
+                                {"id": "call_lookup", "type": "function", "function": {"name": "list_transforms", "arguments": "{}"}}
+                            ],
+                        )
+                    )
+                    conn.execute(
+                        insert(chat_messages_table).values(
+                            **common,
+                            id=str(uuid4()),
+                            sequence_no=3,
+                            role="tool",
+                            content=content,
+                            tool_call_id="call_lookup",
+                            parent_assistant_id=assistant_id,
+                            tool_calls=[companion],
+                        )
+                    )
+            last_user = await service.add_message(
+                session_id,
+                "user",
+                "Continue",
+                writer_principal="route_user_message",
+                composition_state_id=head.id,
+                session_operation_context=context,
+            )
+        return session_id, head.id, first_user.id, last_user.id
+
+    with _lifespan_test_client(app) as client:
+        app.state.composer_service = composer
+        yield client, engine, composer, *asyncio.run(seed())
+
+
+def _assert_earlier_tool_history_refusal(post: Response, listing: Response) -> None:
+    assert listing.status_code == 409
+    assert post.status_code == 409
+    detail = listing.json()["detail"]
+    assert detail["code"] == "session_conversation_earlier_release"
+    assert post.json()["detail"]["code"] == detail["code"]
+    assert post.json()["detail"]["message"] == detail["message"]
+
+
+def test_fork_refuses_earlier_tool_history_before_creating_child(stored_tool_history_client) -> None:
+    client, engine, _, session_id, _, _, last_user_id = stored_tool_history_client
+    url = f"/api/sessions/{session_id}"
+    listing = client.get(f"{url}/messages")
+    with engine.connect() as conn:
+        count_before = conn.scalar(select(func.count()).select_from(sessions_table))
+
+    response = client.post(
+        f"{url}/fork",
+        json={
+            "operation_id": str(uuid4()),
+            "from_message_id": str(last_user_id),
+            "new_message_content": "Try a new design",
+        },
+    )
+
+    _assert_earlier_tool_history_refusal(response, listing)
+    with engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(sessions_table)) == count_before
+
+
+@pytest.mark.parametrize("stored_tool_history_client", ["audit-only"], indirect=True)
+def test_fork_excludes_earlier_tool_history_after_the_target(stored_tool_history_client) -> None:
+    client, _, _, session_id, _, first_user_id, _ = stored_tool_history_client
+    response = client.post(
+        f"/api/sessions/{session_id}/fork",
+        json={"operation_id": str(uuid4()), "from_message_id": str(first_user_id), "new_message_content": "Try a new design"},
+    )
+    assert response.status_code == 201, response.text
+    child = client.get(f"/api/sessions/{response.json()['session_id']}/messages")
+    assert child.status_code == 200, child.text
+    assert not any(row["role"] in {"assistant", "tool", "audit"} for row in child.json())
+    assert [row["content"] for row in child.json() if row["role"] == "user"] == ["Try a new design"]
+
+
+@pytest.mark.parametrize("stored_tool_history_client", ["corrupt-audit"], indirect=True)
+def test_fork_answers_typed_integrity_error_without_child_for_corrupt_tool_history(stored_tool_history_client) -> None:
+    """No admission path answers an untranslated 500 or writes on unreadable stored tool history.
+
+    Fork is synchronous: a corrupt current-shape row gets the application's typed
+    audit-integrity answer (the same one the transcript listing gives), and no child
+    session is created.
+    """
+    client, engine, _, session_id, _, _, last_user_id = stored_tool_history_client
+    with engine.connect() as conn:
+        count_before = conn.scalar(select(func.count()).select_from(sessions_table))
+
+    response = client.post(
+        f"/api/sessions/{session_id}/fork",
+        json={"operation_id": str(uuid4()), "from_message_id": str(last_user_id), "new_message_content": "Try a new design"},
+    )
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body["error_type"] == "audit_integrity_error"
+    assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
+    assert body["diagnostic"] == "no_failed_turn_metadata"
+    assert body["request_id"]
+    with engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(sessions_table)) == count_before
+
+
+@pytest.mark.parametrize(
+    ("stored_tool_history_client", "expected_status"),
+    [("visible-companion", 409), ("audit-only", 409), ("corrupt-audit", 500)],
+    indirect=["stored_tool_history_client"],
+    ids=["visible-companion", "audit-only", "corrupt-audit"],
+)
+@pytest.mark.parametrize("endpoint", ["messages", "recompose"])
+def test_compose_accepts_then_fails_for_unreadable_tool_history(
+    stored_tool_history_client, expected_status: int, endpoint: str, monkeypatch
+) -> None:
+    """No admission path answers an untranslated 500 on unreadable stored tool history.
+
+    Send and recompose are queued: admission answers 202 and the turn's own decode
+    fails the operation with the typed answer (earlier-release 409 or audit integrity).
+    Nothing is written beyond the operation's bound user row (send appends it,
+    recompose reuses the existing one), and no provider call is made.
+    """
+    client, engine, composer, session_id, state_id, _, last_user_id = stored_tool_history_client
+    url = f"/api/sessions/{session_id}"
+    listing = client.get(f"{url}/messages")
+    provider = AsyncMock(side_effect=AssertionError("Unreadable tool history must fail before provider dispatch"))
+    monkeypatch.setattr(litellm, "acompletion", provider)
+    user_rows = (
+        select(chat_messages_table.c.id, chat_messages_table.c.content)
+        .where(
+            chat_messages_table.c.session_id == str(session_id),
+            chat_messages_table.c.role == "user",
+        )
+        .order_by(chat_messages_table.c.sequence_no)
+    )
+    with engine.connect() as conn:
+        users_before = conn.execute(user_rows).all()
+    operation_id = str(uuid4())
+    inputs = {"content": "Add a filter"} if endpoint == "messages" else {"expected_user_message_id": str(last_user_id)}
+
+    accepted = client.post(f"{url}/{endpoint}", json={"operation_id": operation_id, "state_id": str(state_id), **inputs})
+    assert accepted.status_code == 202, accepted.text
+    terminal = client.run_in_one_loop(partial(settle_composer_operation, session_id=session_id, operation_id=operation_id))
+    settled = SettledComposerOperation(accepted, terminal)
+    assert settled.final.json()["status"] == "failed"
+    status, body = settled.error()
+    assert status == listing.status_code == expected_status
+    if expected_status == 409:
+        assert body["detail"]["code"] == "session_conversation_earlier_release"
+        assert body["detail"]["message"] == (
+            "This session was recorded by an earlier release. Start a new session to continue in this release."
+        )
+    else:
+        assert body["error_type"] == "audit_integrity_error"
+        assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
+    with engine.connect() as conn:
+        users_after = conn.execute(user_rows).all()
+        operation_user_id = conn.execute(
+            select(composer_async_operations_table.c.user_message_id).where(composer_async_operations_table.c.operation_id == operation_id)
+        ).scalar_one()
+    if endpoint == "messages":
+        assert operation_user_id is not None
+        assert users_after == [*users_before, (operation_user_id, "Add a filter")]
+    else:
+        # Recompose owns the existing user row and must not append a duplicate.
+        assert operation_user_id == str(last_user_id)
+        assert users_after == users_before
+        assert users_after[-1] == (str(last_user_id), "Continue")
+    composer.compose.assert_not_awaited()
+    provider.assert_not_awaited()
 
 
 @pytest.mark.asyncio

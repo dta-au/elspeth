@@ -21,12 +21,14 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 from pydantic import ValidationError as PydanticValidationError
 
-from elspeth.composer_mcp.server import create_server
+from elspeth.composer_mcp.server import _build_tool_defs, create_server
 from elspeth.composer_mcp.session import SessionManager
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
+from elspeth.web.composer.hint_projection import project_wire_result
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools._dispatch import execute_tool
@@ -207,7 +209,9 @@ async def test_assistance_wire_and_mcp_audit_keep_the_restored_state_version(tmp
     web = execute_tool(name, args, state, policy_catalog, plugin_snapshot=snapshot, validate_arguments=True)
     assert web.success and web.updated_state is state
     disclosed = json.loads(serialize_admitted_discovery_result(admit_discovery_result(name, web)))
-    assert wire == {**disclosed, "state": state.to_dict()}
+    offered = frozenset(definition["name"] for definition in _build_tool_defs())
+    projected = project_wire_result(disclosed, offered, name, ToolResultVariant.COMPLETED)
+    assert wire == {**projected, "state": state.to_dict()}
     assert type(wire["version"]) is type(disclosed["version"]) is int
     assert wire["version"] == disclosed["version"] == 17
 

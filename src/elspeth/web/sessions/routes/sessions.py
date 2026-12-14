@@ -23,6 +23,7 @@ from elspeth.web.blobs.protocol import (
 )
 from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.stored_tool_invocation import require_readable_stored_tool_invocations
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.coordination.composer_progress_authority import ComposerProgressIdentityInactive
 from elspeth.web.coordination.contracts import (
@@ -982,6 +983,7 @@ def register_session_routes(router: APIRouter) -> None:
         if fork_target.composition_state_id is not None:
             fork_point = await service.get_state_in_session(fork_target.composition_state_id, session_id)
             require_readable_stored_state(fork_point)
+        require_readable_stored_tool_invocations(parent_messages, before=fork_target.id)
 
         async def _replay(result: object) -> ForkSessionResponse:
             if type(result) is not SessionForkReceiptResult:

@@ -474,11 +474,20 @@ class AdvisorTranscriptHistory:
                     payload = json.loads(visible.payload_json)
                     if public_record is not None and public_record.display_variant.value != payload["display_result_variant"]:
                         raise AuditIntegrityError("Visible and public display result variants disagree")
-                    if row.writer_principal != "compose_loop":
+                    writer_has_custody = row.writer_principal == "compose_loop"
+                    has_original_binding = visible.session_id == session_id and (
+                        row.role != "tool" or visible.parent_assistant_id == str(row.parent_assistant_id)
+                    )
+                    if (not writer_has_custody or not has_original_binding) and visible.display_result_hash != hashlib.sha256(
+                        row.content.encode("utf-8")
+                    ).hexdigest():
+                        raise AuditIntegrityError("Visible tool event differs from its recorded display row")
+                    # Display bytes can still be used when selected bytes lack custody.
+                    event["display_variant"] = payload["display_result_variant"]
+                    event["tool_name"] = visible.tool_name
+                    if not writer_has_custody:
                         event["visible_event_availability"] = "unavailable_writer_custody"
-                    elif visible.session_id != session_id or (
-                        row.role == "tool" and visible.parent_assistant_id != str(row.parent_assistant_id)
-                    ):
+                    elif not has_original_binding:
                         # Fork copies retain source envelopes. They are source
                         # provenance, never live child-session authority.
                         event["visible_event_availability"] = "unavailable_original_session_or_operation_binding"
@@ -516,8 +525,6 @@ class AdvisorTranscriptHistory:
                         )
                         linked.pop("effective_arguments_ref", None)
                         linked["argument_provenance"] = "ordinary_received_and_effective_event"
-                        event["tool_name"] = visible.tool_name
-                        event["display_variant"] = payload["display_result_variant"]
                         if payload["selected_result"] is not None:
                             event["content"] = payload["selected_result"]
                             event.pop("content_ref", None)

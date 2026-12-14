@@ -26,6 +26,7 @@ from elspeth.web.composer.stored_tool_invocation import (
     project_tool_invocation_listing,
     read_recorded_variant,
 )
+from elspeth.web.composer.tool_error_payloads import UNKNOWN_TOOL_REDACTION_STATUS
 from elspeth.web.composer.tools._generation_responses import PLUGIN_ASSISTANCE_RESPONSE_CONTRACT
 from elspeth.web.composer.tools._generation_schema_response import read_plugin_schema_wire
 from elspeth.web.composer.tools._registry import response_contract_for, should_augment_with_plugin_schemas
@@ -198,14 +199,17 @@ def _project_result(
 ) -> tuple[JsonValue, bool]:
     if not _card_tool(tool_name):
         return result, False
-    if type(result) is dict and result.get("_redaction_status") in (
-        "arg_error",
-        "plugin_crash",
-        "cancelled",
-        "failure",
-        "response_projection_limit",
-    ):
-        return result, False
+    if type(result) is dict and "_redaction_status" in result:
+        if result["_redaction_status"] in (
+            "arg_error",
+            "plugin_crash",
+            "cancelled",
+            "failure",
+            "response_projection_limit",
+            UNKNOWN_TOOL_REDACTION_STATUS,
+        ):
+            return result, False
+        raise CorruptDiscoveryResultError(f"{record} has an unrecognized redaction status")
     if variant is ToolResultVariant.ARGUMENT_ERROR:
         if type(result) is not dict:
             raise CorruptDiscoveryResultError(f"{record} has an invalid discovery argument envelope")
@@ -213,7 +217,6 @@ def _project_result(
         if not (
             type(result.get("error")) is str
             or result.get("status") == "ARG_ERROR"
-            or result.get("_redaction_status") == "arg_error"
             or ("success" in result and result["success"] is False and type(data) is dict and "argument_error" in data)
         ):
             raise CorruptDiscoveryResultError(f"{record} has an invalid discovery argument envelope")

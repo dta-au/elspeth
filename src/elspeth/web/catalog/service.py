@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from inspect import cleandoc
 from typing import Any, cast
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from elspeth.contracts.enums import AuditCharacteristic, DerivedAuditCharacteristics, Determinism
 from elspeth.contracts.plugin_assistance import ComposerHint
@@ -310,7 +310,7 @@ class CatalogServiceImpl:
             plugin_type=plugin_type,
             description=description,
             json_schema=json_schema,
-            knob_schema=cast(dict[str, Any], knob_schema),
+            knob_schema=cast(dict[str, JsonValue], knob_schema),
             usage_when_not_to_use=plugin_cls.usage_when_not_to_use,
             composer_hints=self._discovery_composer_hints(plugin_cls),
             secret_requirements=self._secret_requirements(plugin_cls, schema=json_schema),
@@ -346,7 +346,7 @@ class CatalogServiceImpl:
         if assistance is None:
             return ()
 
-        hints = cast(tuple[ComposerHint, ...], assistance.composer_hints)
+        hints = assistance.composer_hints
         validate_hint_requirements(hints)
         return hints
 

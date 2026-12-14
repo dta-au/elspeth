@@ -8,6 +8,7 @@ from jsonschema import Draft202012Validator
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.composer.planner_authoring_aids import PlannerPluginContract
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.provider_discovery_response import (
@@ -75,13 +76,20 @@ def test_fixed_failure_projections(factory, code):
 
 
 def test_projected_plugin_contract_preserves_owned_encoding_bytes():
-    contract = PlannerPluginContract("transform/example", "known-hash", {"type": "object", "properties": {}}, {"fields": []}, ("hint é",))
+    contract = PlannerPluginContract(
+        "transform/example", "known-hash", {"type": "object", "properties": {}}, {"fields": []}, (ComposerHint("hint é"),)
+    )
     response = projected_plugin_contract_response(contract)
     assert json.dumps(response.to_wire()) == json.dumps(contract.to_dict())
     response.to_wire()["json_schema"]["properties"]["extra"] = {"type": "string"}
     assert json.dumps(response.to_wire()) == json.dumps(contract.to_dict())
     with pytest.raises(FrameworkBugError, match="cannot be cached"):
         response.readmit(None)
+
+
+def test_planner_plugin_contract_rejects_string_hints_at_construction() -> None:
+    with pytest.raises(TypeError, match="composer_hints must contain ComposerHint instances"):
+        PlannerPluginContract("transform/example", "known-hash", {"type": "object", "properties": {}}, {"fields": []}, ("hint é",))
 
 
 @pytest.mark.parametrize(

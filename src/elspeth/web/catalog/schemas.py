@@ -9,10 +9,10 @@ reaching the UI.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, PlainSerializer
+from pydantic import BaseModel, BeforeValidator, ConfigDict, JsonValue, PlainSerializer
 
 from elspeth.contracts.enums import DerivedAuditCharacteristics
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, admit_composer_hint
@@ -129,11 +129,13 @@ class _PluginSchemaFields[HintsT](_StrictResponse):
     (e.g., the ``null`` source).
     """
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     name: str
     plugin_type: PluginKind
     description: str
     json_schema: dict[str, Any]
-    knob_schema: dict[str, Any]
+    knob_schema: dict[str, JsonValue]
     """Lowered composer knob schema, computed once at catalog load."""
     # The plugin's own stated prohibition, the same text (and the same
     # operator-profile projection) as PluginSummary.usage_when_not_to_use.
@@ -160,6 +162,16 @@ class PluginSchemaInfo(_PluginSchemaFields[_CatalogHints]):
     """Owned plugin schema with its discovery guidance."""
 
     composer_hints: _CatalogHints = ()
+
+    def named_knob_fields(self) -> Iterator[tuple[str, dict[str, JsonValue]]]:
+        """Read the named fields common to catalog and policy-view knob schemas."""
+        fields = self.knob_schema["fields"]
+        if type(fields) is not list:
+            raise TypeError("Catalog knob schema fields must be a list")
+        for field in fields:
+            if type(field) is not dict or type(name := field["name"]) is not str:
+                raise TypeError("Catalog knob fields must be objects with string names")
+            yield name, field
 
 
 class PluginPolicyCapabilityGroup(_StrictResponse):

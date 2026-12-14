@@ -1222,6 +1222,8 @@ class PlannerPluginContract:
     aggregation_output_modes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if any(type(hint) is not ComposerHint for hint in self.composer_hints):
+            raise TypeError("composer_hints must contain ComposerHint instances")
         freeze_fields(self, "json_schema", "knob_schema", "composer_hints")
 
     def to_dict(self) -> dict[str, object]:
@@ -1922,7 +1924,7 @@ def discovery_digest(
         # KnobSchema key and "required" a required KnobField key, so direct
         # access is the honest read — a malformed schema crashes rather than
         # publishing an incomplete required_options set.
-        public_required = [field["name"] for field in public_schema.knob_schema["fields"] if field["required"]]
+        public_required = [name for name, field in public_schema.named_knob_fields() if field["required"]]
         for entry in digest_by_kind[plugin_id.kind]:
             if entry["name"] == plugin_id.name:
                 entry["profile_aliases"] = sorted(aliases)

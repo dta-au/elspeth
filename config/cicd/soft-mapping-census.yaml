@@ -717,7 +717,7 @@ files:
   src/elspeth/web/catalog/schema_parse.py:
     dict[str, Any]: 3
   src/elspeth/web/catalog/schemas.py:
-    dict[str, Any]: 2
+    dict[str, Any]: 1
   src/elspeth/web/catalog/service.py:
     Mapping[str, object]: 1
     dict[str, Any]: 8
@@ -987,7 +987,7 @@ files:
     Mapping[str, object]: 3
   src/elspeth/web/plugin_policy/profiles.py:
     Mapping[str, object]: 2
-    dict[str, Any]: 21
+    dict[str, Any]: 16
     dict[str, object]: 11
   src/elspeth/web/plugin_policy/validation.py:
     Mapping[str, object]: 1
@@ -1069,6 +1069,6 @@ totals:
   Mapping[str, object]: 310
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 967
+  dict[str, Any]: 961
   dict[str, object]: 386
-  soft: 2426
+  soft: 2420

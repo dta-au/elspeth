@@ -15,6 +15,7 @@ import pytest_asyncio
 from sqlalchemy import select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.composer import provider_gateway, tool_batch
@@ -26,6 +27,7 @@ from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
 from elspeth.web.composer.service import ComposerServiceImpl, _reply_only_messages
 from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata
+from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.prompt_guard_config import PromptGuardSettings
@@ -309,7 +311,14 @@ async def test_session_feedback_boundary_still_refuses_credentials_and_whole_ove
         "atomic_oversize": "界" * 10_001,
     }[kind]
     content = json.dumps({"error": value})
-    messages = [{"role": "tool", "tool_call_id": _TOOL_ID, "content": content, PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(content)}]
+    messages = [
+        build_tool_result_message(
+            _TOOL_ID,
+            content,
+            json_content_parts(content),
+            ToolResultOrigin("request_interpretation_review", ToolResultVariant.ARGUMENT_ERROR),
+        )
+    ]
     if reply_only:
         messages = _reply_only_messages(messages)
 
