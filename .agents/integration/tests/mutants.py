@@ -569,6 +569,51 @@ REGISTER_EDIT_MUT = [
         'while end < stop and lines[end].startswith("|"):',
         'while end < stop and (lines[end].startswith("|") or not lines[end].strip()):',
     ),
+    (
+        "REM16 caller text may contain a pipe",
+        "RE20-pipe-in-caller-text",
+        'if "|" in value:',
+        "if False:",
+    ),
+    (
+        "REM17 symlink file is followed",
+        "RE21-symlink-file-refused",
+        "if path.is_symlink():",
+        "if False:",
+    ),
+    (
+        "REM18 rows need no outer pipes",
+        "RE23-row-without-closing-pipe",
+        "if len(parts) < 3 or parts[0] or parts[-1]:",
+        "if len(parts) < 3:",
+    ),
+    (
+        "REM19 separator accepts one dash",
+        "RE24-short-separator-is-not-a-table",
+        'SEPARATOR = re.compile(r":?-{3,}:?")',
+        'SEPARATOR = re.compile(r":?-+:?")',
+    ),
+    (
+        "REM20 rewrite prefix has no closing pipe",
+        "RE25-rewrite-prefix-needs-closing-pipe",
+        'startswith(f"| {args.key} |")',
+        'startswith(f"| {args.key}")',
+    ),
+    (
+        "REM21 rows printed before the replace",
+        "RE26-no-output-when-replace-fails",
+        "            os.replace(temp_path, path)\n"
+        "        except BaseException:\n"
+        "            temp_path.unlink(missing_ok=True)\n"
+        "            raise\n"
+        "    # printed only once the replace has happened, so a caller's log never shows a change that was not written\n"
+        '    print(*output, sep="\\n")',
+        '            print(*output, sep="\\n")\n'
+        "            os.replace(temp_path, path)\n"
+        "        except BaseException:\n"
+        "            temp_path.unlink(missing_ok=True)\n"
+        "            raise",
+    ),
 ]
 
 

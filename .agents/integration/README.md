@@ -51,10 +51,21 @@ section when the file has multiple tables.
 `--key-column NAME` overrides the first column as the key. `set --key-token K`
 and `add --after-token K` match a whole whitespace-separated token instead of
 the full cell. Only the header and the edited row are validated because a
-register can contain unrelated malformed rows. A literal pipe in a cell is
-escaped as `\|` and read back as `|`. An exclusive lock on `PATH.lock` protects
-the atomic edit. Each operation prints the old and new row only after the file
-has been replaced.
+register can contain unrelated malformed rows. `--cell COL=` writes an empty
+cell; `--value` must be nonempty.
+
+Supplied text must not contain a pipe: `--value`, `--replace`, `--with`, each
+`--cell` value, and every key or anchor (`--key`, `--key-token`, `--after`,
+`--after-token`). A pipe, a newline or a carriage return is a usage error
+(exit 2). `branch-drift.sh`, `scheduler.py` and `checkins.py` read the same
+registers and split cells on every pipe, so an escaped pipe written by this
+tool would give them an extra cell. A cell that already holds `\|` is read as
+a literal pipe and written back escaped, so editing another cell of its row
+leaves it intact.
+
+`--file` must not be a symlink (exit 3, before the lock is taken). An
+exclusive lock on `PATH.lock` protects the atomic edit. Each operation prints
+the old and new row only after the file has been replaced.
 
 Exit 0 means success, 2 means a usage error, and 3 means a refused edit, an
 unreadable file, or a tool error.

@@ -20,8 +20,17 @@ match the whole cell and token keys match a whitespace-separated token.
 Only the header and the edited row are validated because the registers hold
 malformed rows that must remain untouched and allow edits to other rows.
 Rewrite uses the line number and a literal "| K |" prefix to repair a row.
-Writes escape literal pipes as \| and preserve the row's line ending.
+--cell COL= writes an empty cell; --value must be nonempty.
 
+Supplied text (--value, --replace, --with, --cell values and every key or
+anchor) must not contain a pipe, a newline or a carriage return. Exit 2.
+branch-drift.sh, scheduler.py and checkins.py read the same registers and
+split cells on every pipe, so an escaped pipe written here would give them
+an extra cell. A cell that already holds \| is decoded on read and written
+back escaped, so editing another cell of its row leaves it intact.
+Writes preserve the row's line ending.
+
+--file must not be a symlink (exit 3, refused before the lock).
 An exclusive lock on F.lock protects the read, edit and atomic replacement.
 The old and new rows are printed only after the replacement has succeeded.
 Exit 0 means success, 2 means usage error, and 3 means refusal or file/tool error.
@@ -251,6 +260,8 @@ def replace_file(path, lines, output):
 
 def edit_register(args):
     path = args.file
+    if path.is_symlink():
+        raise RegisterError(f"{path}: is a symlink; give the register file itself")
     with Path(f"{path}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with path.open(encoding="utf-8", errors="surrogateescape", newline="") as source:
@@ -266,7 +277,14 @@ def edit_register(args):
     return 0
 
 
+def no_pipe(value):
+    if "|" in value:
+        raise argparse.ArgumentTypeError("text must contain no pipe: other register readers split cells on every pipe")
+    return value
+
+
 def text_argument(value, *, allow_empty=False):
+    no_pipe(value)
     if "\r" in value or "\n" in value or (not value and not allow_empty):
         requirement = "contain no newline or carriage return"
         if not allow_empty:
@@ -279,13 +297,13 @@ def cell_argument(assignment):
     name, equals, value = assignment.partition("=")
     if not equals:
         raise argparse.ArgumentTypeError("use --cell COL=VAL")
-    return name, text_argument(value)
+    return name, text_argument(value, allow_empty=True)
 
 
 def nonempty_replace(value):
     if not value:
         raise argparse.ArgumentTypeError("--replace must be nonempty")
-    return value
+    return no_pipe(value)
 
 
 def main():
@@ -301,8 +319,8 @@ def main():
         command.set_defaults(operation=operation)
 
     key = setter.add_mutually_exclusive_group(required=True)
-    key.add_argument("--key")
-    key.add_argument("--key-token")
+    key.add_argument("--key", type=no_pipe)
+    key.add_argument("--key-token", type=no_pipe)
     setter.add_argument("--column", required=True)
     value = setter.add_mutually_exclusive_group(required=True)
     value.add_argument("--value", type=text_argument)
@@ -311,11 +329,11 @@ def main():
     setter.add_argument("--with", dest="replacement", type=lambda text: text_argument(text, allow_empty=True))
 
     anchor = add.add_mutually_exclusive_group(required=True)
-    anchor.add_argument("--after")
-    anchor.add_argument("--after-token")
+    anchor.add_argument("--after", type=no_pipe)
+    anchor.add_argument("--after-token", type=no_pipe)
     add.add_argument("--cell", action="append", type=cell_argument, default=[])
     rewrite.add_argument("--line", type=int, required=True)
-    rewrite.add_argument("--key", required=True)
+    rewrite.add_argument("--key", type=no_pipe, required=True)
     rewrite.add_argument("--cell", action="append", type=cell_argument, default=[])
 
     args = parser.parse_args()

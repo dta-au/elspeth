@@ -23,8 +23,9 @@ BUG_CLOSED = "| R1 | review | closed | runner | stale result | fixed |"
 BUG_SHORT = "| L-23 | review | open | parser | dropped cell |"
 BUG_TINY = "| R2 | review | open |"
 BUG_PIPE = "| R3 | review | queued | parser | literal `__required|optional__` | investigate |"
-BUG_NEW = r"| R4 | review | queued | parser | first \| second | investigate |"
-BUG_REPAIRED = r"| R3 | review | queued | parser | literal __required\|optional__ | fixed |"
+BUG_NEW = "| R4 | review | queued | parser | first or second | investigate |"
+BUG_REPAIRED = "| R3 | review | queued | parser | literal __required or optional__ | fixed |"
+BUG_ESCAPED = r"| B-47 | review | open | runner | a \| b | investigate |"
 BRANCH_HEADER = "| Branch | Tip | Owner | Base | State | Files | Notes |"
 BRANCH_ROW = "| tooling/example | 1234567890 | W | line | FLYING | 3 | note |"
 BRANCH_REGISTER = (
@@ -63,11 +64,11 @@ def cell_flags(*values):
 
 
 def new_bug(key="R4"):
-    return cell_flags(key, "review", "queued", "parser", "first | second", "investigate")
+    return cell_flags(key, "review", "queued", "parser", "first or second", "investigate")
 
 
 def repaired_bug(key="R3", status="queued"):
-    return cell_flags(key, "review", status, "parser", "literal __required|optional__", "fixed")
+    return cell_flags(key, "review", status, "parser", "literal __required or optional__", "fixed")
 
 
 class Fixture:
@@ -275,23 +276,23 @@ def _(fx):
 
 @case("RE11-escape-round-trip")
 def _(fx):
-    before = fx.bugs(BUG_OPEN, BUG_CLOSED)
-    text = "a | b \\| c \\"
-    escaped = "a \\| b \\\\| c \\"
-    first = BUG_OPEN.replace("missing result", escaped)
-    result = fx.run("set", "--key", "B-47", "--column", "symptom + repro", "--value", text)
-    ok, why = fx.updated(result, before.replace(BUG_OPEN.encode(), first.encode()), BUG_OPEN, first)
+    # An existing escaped pipe survives an edit to another cell and a --keep-before of its own cell.
+    before = fx.bugs(BUG_ESCAPED, BUG_CLOSED)
+    first = BUG_ESCAPED.replace(" | open |", " | closed |")
+    result = fx.run("set", "--key", "B-47", "--column", "status", "--value", "closed")
+    updated = before.replace(BUG_ESCAPED.encode(), first.encode())
+    ok, why = fx.updated(result, updated, BUG_ESCAPED, first)
     if not ok:
         return ok, why
 
-    second = BUG_OPEN.replace("missing result", f"X Before: {escaped}")
+    second = first.replace(r" | a \| b |", r" | X Before: a \| b |")
     result = fx.run("set", "--key", "B-47", "--column", "symptom + repro", "--value", "X", "--keep-before")
-    ok, why = fx.updated(result, before.replace(BUG_OPEN.encode(), second.encode()), first, second)
+    ok, why = fx.updated(result, updated.replace(first.encode(), second.encode()), first, second)
     if not ok:
         return ok, why
     row = fx.file.read_text(encoding="utf-8").splitlines()[4]
     parts = [cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", row)[1:-1]]
-    return len(parts) == len(BUG_COLUMNS) and parts[4:] == [f"X Before: {text}", "investigate"], f"decoded cells={parts!r}"
+    return len(parts) == len(BUG_COLUMNS) and parts[4:] == ["X Before: a | b", "investigate"], f"decoded cells={parts!r}"
 
 
 @case("RE12-invalid-text-and-key-edit")
@@ -310,7 +311,7 @@ def _(fx):
         ok, why = fx.refused(before, 2, "set", *flags)
         if not ok:
             return ok, why
-    for value in ("", "new\nline", "new\rline"):
+    for value in ("new\nline", "new\rline"):
         ok, why = fx.refused(before, 2, "add", "--after", "B-47", "--cell", f"id={value}")
         if not ok:
             return ok, why
@@ -433,6 +434,117 @@ def _(fx):
 def _(fx):
     before = fx.write(f"{BUG_HEADER}\n{BUG_SEPARATOR}\n{BUG_OPEN}\n\n{BUG_CLOSED}\n")
     return fx.refused(before, 3, "set", "--key", "R1", "--column", "status", "--value", "done", diagnostics=("no row with key R1",))
+
+
+@case("RE20-pipe-in-caller-text")
+def _(fx):
+    before = fx.bugs(BUG_OPEN, BUG_CLOSED)
+    target = ("--key", "B-47", "--column", "status")
+    new_row = cell_flags("R4", "review", "queued", "a|b", "first or second", "investigate")
+    repaired_row = cell_flags("R1", "review", "closed", "a|b", "stale result", "fixed")
+    # Each command is valid apart from the pipe, so exit 2 can only come from the pipe refusal.
+    commands = (
+        ("set", *target, "--value", "a|b"),
+        ("set", *target, "--replace", "a|b", "--with", "x"),
+        ("set", *target, "--replace", "open", "--with", "a|b"),
+        ("add", "--after", "B-47", *new_row),
+        ("rewrite", "--line", "6", "--key", "R1", *repaired_row),
+        ("set", "--key", "a|b", "--column", "status", "--value", "x"),
+        ("set", "--key-token", "a|b", "--column", "status", "--value", "x"),
+        ("add", "--after", "a|b", *new_bug()),
+        ("add", "--after-token", "a|b", *new_bug()),
+        ("rewrite", "--line", "6", "--key", "a|b", *cell_flags("a|b", "review", "closed", "runner", "stale result", "fixed")),
+    )
+    for operation, *args in commands:
+        ok, why = fx.refused(before, 2, operation, *args, diagnostics=("contain no pipe",))
+        if not ok:
+            return ok, f"{operation} {args}: {why}"
+    return True, f"all {len(commands)} pipe-bearing arguments were refused with exit 2"
+
+
+@case("RE21-symlink-file-refused")
+def _(fx):
+    target = fx.dir / "target.md"
+    target.write_bytes(f"{BUG_HEADER}\n{BUG_SEPARATOR}\n{BUG_OPEN}\n".encode())
+    before = target.read_bytes()
+    fx.file.symlink_to(target.name)
+    result = fx.run("set", "--key", "B-47", "--column", "status", "--value", "done")
+    link = fx.file.is_symlink()
+    same = target.read_bytes() == before
+    lock = Path(f"{fx.file}.lock").exists()
+    ok = result.returncode == 3 and link and same and not lock and "symlink" in result.stderr
+    return ok, f"exit={result.returncode}, still a symlink={link}, target unchanged={same}, lock taken={lock}"
+
+
+@case("RE22-empty-cell-allowed")
+def _(fx):
+    before = fx.bugs(BUG_OPEN, BUG_PIPE)
+    blank = "| R4 | review | queued | parser | first or second |  |"
+    result = fx.run("add", "--after", "B-47", *new_bug()[:-1], "disposition=")
+    updated = before.replace((BUG_OPEN + "\n").encode(), (BUG_OPEN + "\n" + blank + "\n").encode())
+    ok, why = fx.updated(result, updated, "after line 5:", blank)
+    if not ok:
+        return ok, why
+    repaired = BUG_REPAIRED.replace(" | fixed |", " |  |")
+    result = fx.run("rewrite", "--line", "7", "--key", "R3", *repaired_bug()[:-1], "disposition=")
+    ok, why = fx.updated(result, updated.replace(BUG_PIPE.encode(), repaired.encode()), BUG_PIPE, repaired)
+    counts = [len(re.split(r"(?<!\\)\|", row)) - 2 for row in (blank, repaired)]
+    return ok and counts == [len(BUG_COLUMNS)] * 2, f"{why}, cell counts={counts}"
+
+
+@case("RE23-row-without-closing-pipe")
+def _(fx):
+    # text after the last pipe: a parser that ignored the outer-pipe rule would see six cells and write the row
+    before = fx.bugs(BUG_OPEN, "| R5 | review | open | x | y | z | trailing")
+    return fx.refused(before, 3, "set", "--key", "R5", "--column", "status", "--value", "done", diagnostics=("no row with key R5",))
+
+
+@case("RE24-short-separator-is-not-a-table")
+def _(fx):
+    before = fx.write("| key | value |\n|-|-|\n| k | 1 |\n")
+    return fx.refused(before, 3, "set", "--key", "k", "--column", "value", "--value", "2", diagnostics=("0 tables",))
+
+
+@case("RE25-rewrite-prefix-needs-closing-pipe")
+def _(fx):
+    # no row is keyed R3, so a prefix without its closing pipe would let rewrite re-key R30 as R3 and write it
+    r30 = BUG_OPEN.replace("B-47", "R30")
+    before = fx.bugs(BUG_OPEN, r30)
+    return fx.refused(before, 3, "rewrite", "--line", "6", "--key", "R3", *repaired_bug(), diagnostics=("expected prefix",))
+
+
+@case("RE26-no-output-when-replace-fails")
+def _(fx):
+    fx.bugs(BUG_OPEN, BUG_CLOSED)
+    hold = fx.dir / "hold"
+    held = fx.dir / "hold.held"
+    child = None
+    hold.touch()
+    try:
+        child = fx.start_set("B-47", "done", hold=hold)
+        deadline = time.monotonic() + 10
+        while not held.exists():
+            if child.poll() is not None:
+                return False, f"writer exited {child.returncode} before reaching the hold"
+            if time.monotonic() >= deadline:
+                return False, "writer did not reach the hold within 10 seconds"
+            time.sleep(0.05)
+        # The final os.replace fails because the register is now a non-empty directory.
+        fx.file.unlink()
+        fx.file.mkdir()
+        (fx.file / "inner").write_text("kept\n")
+        hold.unlink()
+        out, err = child.communicate(timeout=30)
+        fx.output.append(out + err)
+        directory = fx.file.is_dir() and (fx.file / "inner").read_text() == "kept\n"
+        ok = child.returncode == 3 and out == "" and directory
+        return ok, f"exit={child.returncode}, stdout={out!r}, directory kept={directory}"
+    finally:
+        hold.unlink(missing_ok=True)
+        if child is not None and not child.stdout.closed:
+            if child.poll() is None:
+                child.kill()
+            fx.collect(child)
 
 
 def main():
