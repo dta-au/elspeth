@@ -1,21 +1,37 @@
 # Integration tools
 
-Two read-only tools that the integration lead and the register keeper run against a
-lane folder. They measure; they never merge, push, fetch, write a ref or edit a
-register. Neither is part of the product: `.dockerignore` keeps this folder out of
-the image, and the default `pytest tests/` selection does not reach it.
+These tools support the integration lead, register keeper, and agents reporting
+their check-ins. `.dockerignore` keeps this folder out of the product image, and
+the default `pytest tests/` selection does not reach it.
 
 | Tool | What it does |
 |---|---|
 | `scheduler.py` | Landing scheduler. Reads the branch and work-package registers and the `scheduler/*.tsv` side files, runs trial merges in a private object store, and writes `REPORT.md`, `ALERTS.tsv`, `TRANSITIONS.txt` and `last-run.json` into `<lane>/scheduler/`. |
 | `branch-drift.sh` | Compares `BRANCH-REGISTER.md` with local branches and worktrees and writes `BRANCH-DRIFT.md` beside the register. The scheduler runs it on a private copy of the register and folds its sections in as `DRIFT-*` alerts. |
+| `checkins.py` | Updates a named agent's check-in row or lists overdue check-ins. |
 
-The inputs and the exit codes are described in each tool's own header
-(`scheduler.py --help`, the comment block at the top of `branch-drift.sh`).
+The inputs and the exit codes are described in each tool's own header.
+
+## checkins.py
+
+`set --file PATH --agent NAME --doing TEXT [--every MIN]` updates the agent's
+work and check-in times and prints the row before and after. Both times come
+from the local clock. The next check-in is due in 30 minutes by default.
+`--stood-down WORD` in place of `--doing` records a stand-down and its reason.
+An exclusive `PATH.lock` protects the read, edit, and atomic replacement.
+
+`overdue --file PATH` reads without a lock, skips stood-down agents, and lists
+overdue or unreadable deadlines and a summary. A deadline cell starts with
+`YYYY-MM-DD HH:MM` and a zone word, read as local time; a note may follow it
+after a space. Anything else is unreadable. It uses the local clock by
+default. The controls can give it `--now ISO`.
+
+Exit 0 means success, 1 means overdue rows, 2 means a usage error, and 3 means
+an unreadable or invalid file or deadline, or a tool error.
 
 ## The integration line
 
-Both tools find the line from one git config key in the main checkout:
+The scheduler and branch drift tools find the line from one git config key in the main checkout:
 
 ```bash
 git config elspeth.integrationBranch integration/<version>
@@ -124,10 +140,11 @@ From the repository root:
 python -m pytest .agents/integration/tests -n 0
 ```
 
-This runs, in about 35 seconds on two cores:
+This runs:
 
 - `test_scheduler.py`: the scheduler's control harness (`scheduler_controls.py`), then its mutants;
 - `test_branch_drift.py`: the drift control harness (`drift_controls.py`), then its mutants;
+- `test_checkins.py`: the check-in control harness (`checkins_controls.py`), then its mutants;
 - `test_private_text.py`: tracked text under this folder and `docs/maintainer` names no
   home path, runtime `$HOME`, or concrete lane or worktree folder.
 
@@ -140,7 +157,7 @@ another directory. From the repository root, for example:
 "$PWD/.agents/integration/scheduler.py" --drift
 "$PWD/.agents/integration/branch-drift.sh" --work <empty dir> [--only CASE]`. Every
 harness lists its names with `--list`, and `tests/mutants.py` takes
-`--tool scheduler|drift`. A mutant whose anchor is not found exactly once, or whose
+`--tool scheduler|drift|checkins`. A mutant whose anchor is not found exactly once, or whose
 kill is a crash, counts as surviving. A crash is read from the whole output of every
 run in the control case (a Python traceback, a compile error, or the tool's
 crash-handler line), not from the tail the harness prints; a run that drives the tool
