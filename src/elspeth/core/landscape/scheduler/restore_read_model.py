@@ -216,6 +216,72 @@ def collector_scoped_completion_conflict(
     return None
 
 
+def _completed_group_pairs(run_id: str, node_ids: frozenset[str]) -> Select[tuple[str, str]]:
+    """Enumerate every frame of each completed token at the requested nodes."""
+    states = node_states_table.c
+    frames = token_lineage_frames_table.c
+    # Keep run equality as a residual test. Otherwise SQLite can choose
+    # the covering group index's run prefix for every state. Token identity
+    # leads the frame primary key and is globally unique in tokens.
+    return (
+        select(states.node_id, frames.group_id)
+        .join_from(
+            node_states_table,
+            token_lineage_frames_table,
+            and_(states.token_id == frames.token_id, (states.run_id == frames.run_id).is_(True)),
+        )
+        .where(states.run_id == run_id, states.node_id.in_(node_ids), states.completed_at.is_not(None))
+        .distinct()
+    )
+
+
+def _group_carriers(run_id: str, group_ids: Sequence[str]) -> Subquery:
+    """The distinct carrier tokens of the requested groups."""
+    frames = token_lineage_frames_table.c
+    return (
+        select(frames.run_id, frames.token_id, frames.group_id)
+        .where(frames.run_id == run_id, frames.group_id.in_(group_ids))
+        .distinct()
+        .subquery()
+    )
+
+
+def _carrier_states(carriers: Subquery) -> ColumnElement[bool]:
+    """Join a carrier to its node states by token and run."""
+    states = node_states_table.c
+    return and_(states.token_id == carriers.c.token_id, states.run_id == carriers.c.run_id)
+
+
+def _completions_for_groups(run_id: str, group_ids: Sequence[str]) -> Select[tuple[str, str]]:
+    """Start from the distinct carriers of the requested groups, then look up their states."""
+    carriers = _group_carriers(run_id, group_ids)
+    return (
+        select(node_states_table.c.node_id, carriers.c.group_id)
+        .join_from(carriers, node_states_table, _carrier_states(carriers))
+        .where(node_states_table.c.completed_at.is_not(None))
+        .distinct()
+    )
+
+
+def _settled_tokens(run_id: str, node_id: str, group_id: str | ColumnElement[str], *, released_only: bool = False) -> Select[tuple[str]]:
+    """Probe a single node by carrier token, stopping at the first qualifying attempt."""
+    frames = token_lineage_frames_table.c
+    states = node_states_table.c
+    completion = select(states.state_id).where(
+        states.token_id == frames.token_id,
+        states.run_id == frames.run_id,
+        states.node_id == node_id,
+        states.completed_at.is_not(None),
+    )
+    if released_only:
+        completion = completion.where(states.status == NodeStateStatus.COMPLETED.value)
+    return select(frames.token_id).where(
+        frames.run_id == run_id,
+        frames.group_id == group_id,
+        completion.correlate(token_lineage_frames_table).exists(),
+    )
+
+
 class _ReleaseGroupLookup(Protocol):
     def __call__(self, *, run_id: str, group_id: str) -> bool: ...
 
@@ -456,19 +522,11 @@ class BarrierRestoreReadModel:
                 terminals.update(str(row.token_id) for row in rows)
             for chunk in bind_budget_chunks(tuple(group_ids), binds_per_item=2):
                 if node_ids:
+                    carriers = _group_carriers(run_id, chunk)
                     rows = snapshot.select_all(
-                        select(node_states_table.c.node_id, token_lineage_frames_table.c.group_id)
-                        .select_from(
-                            node_states_table.join(
-                                token_lineage_frames_table,
-                                (node_states_table.c.run_id == token_lineage_frames_table.c.run_id)
-                                & (node_states_table.c.token_id == token_lineage_frames_table.c.token_id),
-                            )
-                        )
-                        .where(node_states_table.c.run_id == run_id)
-                        .where(node_states_table.c.node_id.in_(node_ids))
-                        .where(node_states_table.c.completed_at.isnot(None))
-                        .where(token_lineage_frames_table.c.group_id.in_(chunk))
+                        select(node_states_table.c.node_id, carriers.c.group_id)
+                        .join_from(carriers, node_states_table, _carrier_states(carriers))
+                        .where(node_states_table.c.completed_at.is_not(None), node_states_table.c.node_id.in_(node_ids))
                         .distinct()
                     )
                     settled.update((str(row.node_id), str(row.group_id)) for row in rows)
@@ -644,23 +702,7 @@ class BarrierRestoreReadModel:
             lost = func.count(func.distinct(group_losses_table.c.member_key)).label("lost")
             adopted = func.count(group_losses_table.c.adopted_epoch).label("adopted")
             invalid = func.sum(case((group_loss_has_frame(kind=FrameKind.EXPAND), 0), else_=1)).label("invalid")
-            completed_here = (
-                select(node_states_table.c.state_id)
-                .select_from(
-                    node_states_table.join(
-                        token_lineage_frames_table,
-                        (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                        & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                    )
-                )
-                .where(
-                    node_states_table.c.run_id == run_id,
-                    node_states_table.c.node_id == collector_node_id,
-                    token_lineage_frames_table.c.group_id == group_losses_table.c.group_id,
-                    node_states_table.c.completed_at.isnot(None),
-                )
-                .exists()
-            )
+            completed_here = _settled_tokens(run_id, collector_node_id, group_losses_table.c.group_id).exists()
             query = (
                 select(group_losses_table.c.group_id, group_records_table.c.member_count, lost, adopted, invalid)
                 # Outer: a loss whose group has no record must reach the check
@@ -803,23 +845,7 @@ class BarrierRestoreReadModel:
         this method answers "did SOME token carrying this group_id complete
         here", not "did THIS group's own closer complete here".
         """
-        query = (
-            select(node_states_table.c.state_id)
-            .select_from(
-                node_states_table.join(
-                    token_lineage_frames_table,
-                    (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                    & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                )
-            )
-            .where(
-                node_states_table.c.run_id == run_id,
-                node_states_table.c.node_id == node_id,
-                token_lineage_frames_table.c.group_id == group_id,
-                node_states_table.c.completed_at.isnot(None),
-            )
-            .limit(1)
-        )
+        query = _settled_tokens(run_id, node_id, group_id).limit(1)
         return self._ops.execute_fetchone(query) is not None
 
     def resolve_group_collector_node(self, *, run_id: str, group_id: str) -> frozenset[str]:
@@ -851,22 +877,7 @@ class BarrierRestoreReadModel:
         :class:`~elspeth.engine.journal_restore.CollectorJournalRestorer`'s
         cross-check.
         """
-        query = (
-            select(node_states_table.c.node_id)
-            .select_from(
-                node_states_table.join(
-                    token_lineage_frames_table,
-                    (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                    & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                )
-            )
-            .where(
-                node_states_table.c.run_id == run_id,
-                token_lineage_frames_table.c.group_id == group_id,
-                node_states_table.c.completed_at.isnot(None),
-            )
-            .distinct()
-        )
+        query = _completions_for_groups(run_id, (group_id,)).with_only_columns(node_states_table.c.node_id)
         return frozenset(str(row.node_id) for row in self._ops.execute_fetchall(query))
 
     def get_settled_member_token_ids(self, *, run_id: str, node_id: str, group_id: str) -> frozenset[str]:
@@ -888,23 +899,7 @@ class BarrierRestoreReadModel:
         that carries it (T4-5 prep's B-8) — do not "helpfully" convert to
         member_keys.
         """
-        query = (
-            select(node_states_table.c.token_id)
-            .select_from(
-                node_states_table.join(
-                    token_lineage_frames_table,
-                    (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                    & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                )
-            )
-            .where(
-                node_states_table.c.run_id == run_id,
-                node_states_table.c.node_id == node_id,
-                token_lineage_frames_table.c.group_id == group_id,
-                node_states_table.c.completed_at.isnot(None),
-            )
-            .distinct()
-        )
+        query = _settled_tokens(run_id, node_id, group_id).distinct()
         return frozenset(row.token_id for row in self._ops.execute_fetchall(query))
 
     def has_released_group_for_node(self, *, run_id: str, node_id: str, group_id: str) -> bool:
@@ -917,31 +912,8 @@ class BarrierRestoreReadModel:
         terminal-but-non-COMPLETED node_state with ``completed_at`` set
         satisfies ``has_completed_group_for_node`` but not this method.
         """
-        return (
-            self._ops.execute_fetchone(self._released_group_query(run_id=run_id, node_id=node_id, group_id=group_id).limit(1)) is not None
-        )
-
-    @staticmethod
-    def _released_group_query(*, run_id: str, node_id: str | ColumnElement[str], group_id: str | ColumnElement[str]) -> Select[tuple[str]]:
-        frames = token_lineage_frames_table
-        states = node_states_table
-        # Seek the completed state's token before checking its path for the group.
-        has_frame = (
-            select(1)
-            .where(
-                frames.c.token_id == states.c.token_id,
-                case((frames.c.run_id == states.c.run_id, frames.c.group_id)) == group_id,
-            )
-            .correlate_except(frames)
-            .exists()
-        )
-        return select(states.c.state_id).where(
-            states.c.run_id == run_id,
-            states.c.node_id == node_id,
-            states.c.completed_at.isnot(None),
-            states.c.status == NodeStateStatus.COMPLETED.value,
-            has_frame,
-        )
+        query = _settled_tokens(run_id, node_id, group_id, released_only=True).limit(1)
+        return self._ops.execute_fetchone(query) is not None
 
     def groups_opened_under(self, *, run_id: str, group_id: str, member_key: str) -> tuple[GroupRecordRow, ...]:
         """Fork and expand groups whose opener token carries one member's frame.
@@ -1303,9 +1275,14 @@ class BarrierRestoreReadModel:
             .exists()
         )
         closer_node = case(dict(coalesce_closer_nodes), value=candidates.c.closer_name)
+        # Build the released set once per page, independent of the candidate.
+        released = _completed_group_pairs(run_id, frozenset(coalesce_closer_nodes.values())).where(
+            node_states_table.c.status == NodeStateStatus.COMPLETED.value
+        )
         return (
-            self._released_group_query(run_id=run_id, node_id=closer_node, group_id=candidates.c.group_id)
+            select(1)
             .where(
+                tuple_(closer_node, candidates.c.group_id).in_(released),
                 records.c.run_id == run_id,
                 records.c.group_id == candidates.c.group_id,
                 records.c.kind == FrameKind.FORK.value,
@@ -1375,22 +1352,7 @@ class BarrierRestoreReadModel:
         """
         if not node_ids:
             return set()
-        query = (
-            select(node_states_table.c.node_id, token_lineage_frames_table.c.group_id)
-            .select_from(
-                node_states_table.join(
-                    token_lineage_frames_table,
-                    (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                    & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                )
-            )
-            .where(
-                node_states_table.c.run_id == run_id,
-                node_states_table.c.node_id.in_(node_ids),
-                node_states_table.c.completed_at.isnot(None),
-            )
-            .distinct()
-        )
+        query = _completed_group_pairs(run_id, node_ids)
         rows = self._ops.execute_fetchall(query)
         return {(row.node_id, row.group_id) for row in rows}
 
@@ -1414,23 +1376,7 @@ class BarrierRestoreReadModel:
         """
         if not node_ids:
             return set()
-        query = (
-            select(node_states_table.c.node_id, token_lineage_frames_table.c.group_id)
-            .select_from(
-                node_states_table.join(
-                    token_lineage_frames_table,
-                    (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                    & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                )
-            )
-            .where(
-                node_states_table.c.run_id == run_id,
-                node_states_table.c.node_id.in_(node_ids),
-                node_states_table.c.completed_at.isnot(None),
-                node_states_table.c.status == NodeStateStatus.COMPLETED.value,
-            )
-            .distinct()
-        )
+        query = _completed_group_pairs(run_id, node_ids).where(node_states_table.c.status == NodeStateStatus.COMPLETED.value)
         rows = self._ops.execute_fetchall(query)
         return {(row.node_id, row.group_id) for row in rows}
 
