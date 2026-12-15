@@ -125,6 +125,9 @@ The full history is in the repository's releases and commit history.
   written even if the session lease is lost; a failed archive of a half-built import is counted.
 - A cancelled fork or import no longer hides the cancellation behind an earlier error; any integrity failure that
   occurs with it is still logged.
+- Resuming a run whose pipeline forks into many groups now reads the audit trail in time proportional to the number of
+  groups. Restore previously probed every lineage frame in the run for each completed node state, so resume time grew
+  with the square of the group count.
 
 ### Dependencies
 
