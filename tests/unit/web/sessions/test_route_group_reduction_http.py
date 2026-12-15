@@ -138,7 +138,7 @@ def take_over_fence(operation_store):
         replacements.append(replacement)
         assert replacement.fence.operation_epoch == context.fence.operation_epoch + 1
 
-    yield take_over
+    yield take_over, replacements
 
     for replacement in replacements:
         repository.release_at_close(replacement)
@@ -224,11 +224,12 @@ async def test_r1_accept_groups_expired_write_and_renewal(operation_store, group
 @pytest.mark.asyncio
 async def test_r2_accept_after_sqlite_takeover(operation_store, group_route_app, accept_request, take_over_fence):
     """The dispatch audit write at service.py:10480 and close at proposals.py:397 give 500 on base."""
-    _, _, _, service, _ = operation_store
+    _, _, _, service, sid = operation_store
+    take_over, replacements = take_over_fence
     persist_dispatch = service.add_messages_atomic
 
     async def take_over_before_dispatch(*args, session_operation_context: SessionOperationContext, **kwargs):
-        take_over_fence(session_operation_context)
+        take_over(session_operation_context)
         return await persist_dispatch(*args, session_operation_context=session_operation_context, **kwargs)
 
     url, body = accept_request
@@ -236,6 +237,7 @@ async def test_r2_accept_after_sqlite_takeover(operation_store, group_route_app,
         async with _client(group_route_app) as client:
             response = await client.post(url, json=body)
 
+    assert [replacement.fence.session_id for replacement in replacements] == [str(sid)]
     _assert_fence_response(response)
 
 
@@ -243,16 +245,18 @@ async def test_r2_accept_after_sqlite_takeover(operation_store, group_route_app,
 async def test_r2_patch_after_sqlite_takeover(operation_store, group_route_app, take_over_fence):
     """The title write and lease exit at routes/sessions.py:877 give 500 on base."""
     _, _, _, service, sid = operation_store
+    take_over, replacements = take_over_fence
     update_title = service.update_session_title
 
     async def take_over_before_title(*args, session_operation_context: SessionOperationContext, **kwargs):
-        take_over_fence(session_operation_context)
+        take_over(session_operation_context)
         return await update_title(*args, session_operation_context=session_operation_context, **kwargs)
 
     with patch.object(service, "update_session_title", new=take_over_before_title):
         async with _client(group_route_app) as client:
             response = await client.patch(f"/api/sessions/{sid}", json={"title": _TITLE})
 
+    assert [replacement.fence.session_id for replacement in replacements] == [str(sid)]
     _assert_fence_response(response)
 
 

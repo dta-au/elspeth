@@ -23,6 +23,7 @@ from elspeth.web.coordination.library_authority import RepositoryLibraryAuthorit
 from elspeth.web.sessions.models import identities_table, identity_roles_table, library_entries_table, sessions_table
 from elspeth.web.sessions.protocol import SessionNotFoundError, SessionRecord
 from elspeth.web.sessions.routes.workflow.library import create_library_router
+from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.integration.web.conftest import _seed_session_with_state
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
@@ -421,6 +422,51 @@ def test_fork_archives_new_session_if_seed_raises_internal_error(
     with pytest.raises(SessionNotFoundError):
         asyncio.run(client.app.state.session_service.get_session(created[0]))
     assert client.get("/api/sessions").json() == before
+
+
+def test_fork_archive_cancellation_escapes_unchanged(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancellation raised while archiving a failed fork escapes as itself.
+
+    The seed failure does not replace it, and it is not counted as an
+    archive failure.
+    """
+    client, actor, _events = library_client
+    _session_id, published = _publish(client)
+    actor.identity_id = "carol"
+    assert client.post(f"/api/library/{published['entry_id']}/accept", json={}).status_code == 200
+    actor.identity_id = "bob"
+    seed_error = RuntimeError("seed failed after session creation")
+    cancellation = asyncio.CancelledError("archive cancelled")
+    archived: list[UUID] = []
+    telemetry = build_sessions_telemetry()
+    counter = telemetry.import_archive_failed_total
+
+    async def failing_seed(**_kwargs: object) -> None:
+        raise seed_error
+
+    async def cancelled_archive(session_id: UUID) -> None:
+        archived.append(session_id)
+        raise cancellation
+
+    client.app.state.library_state_seeder = failing_seed
+    client.app.state.sessions_telemetry = telemetry
+    monkeypatch.setattr(client.app.state.session_service, "archive_session", cancelled_archive)
+
+    async def post_fork(http_client: AsyncClient) -> BaseException:
+        try:
+            await http_client.post(f"/api/library/{published['entry_id']}/fork")
+        except BaseException as error:
+            return error
+        raise AssertionError("fork completed normally")
+
+    error = client.run_in_one_loop(post_fork)
+
+    assert error is cancellation
+    assert error.__cause__ is None
+    assert len(archived) == 1
+    assert counter.calls == []
 
 
 def test_cancelled_library_fork_creation_archives_completed_session(

@@ -39,6 +39,7 @@ from elspeth.web.sessions.archive_quarantine import ArchiveQuarantineIntegrityEr
 from elspeth.web.sessions.composer_app_services import composer_app_services
 from elspeth.web.sessions.models import blobs_table, sessions_table
 from elspeth.web.sessions.protocol import CompositionStateData, SessionNotFoundError
+from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.shareable_reviews import importer as importer_module
 from elspeth.web.shareable_reviews.signer import ShareTokenSigner
 from tests.fixtures.identities import wire_test_pipeline_user_authority
@@ -850,6 +851,46 @@ def test_import_seed_failure_archives_the_new_session(
     assert response.json()["detail"]["plugin_id"] == str(blob_rows)
     _assert_matches_frontend_fixture(response, "plugin_policy")
     _assert_one_session_created_and_archived(client, actor, created_sessions, listed_before=listed_before)
+
+
+def test_import_archive_cancellation_escapes_unchanged(client: SyncASGITestClient, actor: _Actor, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cancellation raised while archiving a failed import escapes as itself.
+
+    The import failure does not replace it, and it is not counted as an
+    archive failure.
+    """
+    shared = _tom_shares(client, actor)
+    actor.identity_id = _CHRIS
+    import_error = RuntimeError("seed failed after session creation")
+    cancellation = asyncio.CancelledError("archive cancelled")
+    archived: list[UUID] = []
+    telemetry = build_sessions_telemetry()
+    counter = telemetry.import_archive_failed_total
+
+    async def failing_seed(**_kwargs: object) -> None:
+        raise import_error
+
+    async def cancelled_archive(session_id: UUID) -> None:
+        archived.append(session_id)
+        raise cancellation
+
+    monkeypatch.setattr(client.app.state, "library_state_seeder", failing_seed)
+    monkeypatch.setattr(client.app.state, "sessions_telemetry", telemetry)
+    monkeypatch.setattr(client.app.state.session_service, "archive_session", cancelled_archive)
+
+    async def post_import(http_client: Any) -> BaseException:
+        try:
+            await http_client.post(f"/api/sessions/shared/{shared.token}/import")
+        except BaseException as error:
+            return error
+        raise AssertionError("import completed normally")
+
+    error = client.run_in_one_loop(post_import)
+
+    assert error is cancellation
+    assert error.__cause__ is None
+    assert len(archived) == 1
+    assert counter.calls == []
 
 
 def test_import_blank_pipeline_name_uses_fallback_title(client: SyncASGITestClient, actor: _Actor) -> None:

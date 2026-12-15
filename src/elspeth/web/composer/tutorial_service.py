@@ -835,8 +835,8 @@ async def cleanup_tutorial_orphans(
                     )
                 except (SessionOperationConflictError, SessionOperationFenceLost):
                     continue
-                # A fence can also vanish after acquisition, before the
-                # rename or during close. Skip this item in either case.
+                # Count once the rename commits. Losing the fence during
+                # close cannot undo that write.
                 try:
                     async with route_session_operation(lease, method=method, route=route) as compose_operation_lease:
                         await session_service.update_session_title(
@@ -844,9 +844,9 @@ async def cleanup_tutorial_orphans(
                             abandoned_title,
                             session_operation_context=compose_operation_lease.context,
                         )
+                        deleted_count += 1
                 except SessionOperationFenceLost:
                     continue
-                deleted_count += 1
         if len(sessions) < limit:
             break
         offset += limit

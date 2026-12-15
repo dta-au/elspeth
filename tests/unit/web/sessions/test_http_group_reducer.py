@@ -115,11 +115,17 @@ def test_http_304_and_409_preserve_group() -> None:
     assert reduce_for_http(group, method="POST", route=_ROUTE) is group
 
 
-@pytest.mark.parametrize("status", [409, 599])
-def test_durable_http_refusal_reduces_group_with_fence_loss(status: int) -> None:
-    refusal = HTTPException(status_code=status, detail="controlled durable refusal")
+@pytest.mark.parametrize("status", [400, 422, 499])
+def test_http_4xx_refusal_reduces_group_with_fence_loss(status: int) -> None:
+    refusal = HTTPException(status_code=status, detail="client refusal")
     group = ExceptionGroup("originals", [refusal, SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)])
     assert reduce_for_http(group, method="POST", route=_ROUTE) is refusal
+
+
+@pytest.mark.parametrize("statuses", [(503, 422), (422, 503), (422, 599)])
+def test_http_5xx_and_refusal_preserve_group(statuses: tuple[int, int]) -> None:
+    group = ExceptionGroup("originals", [HTTPException(status_code=status, detail="HTTP error") for status in statuses])
+    assert reduce_for_http(group, method="POST", route=_ROUTE) is group
 
 
 def test_first_tier_1_leaf_wins() -> None:
@@ -136,6 +142,34 @@ def test_first_fence_loss_wins_and_both_reasons_are_recorded() -> None:
         assert reduce_for_http(group, method="POST", route=_ROUTE) is first_fence
     (record,) = logs
     assert record["fence_reasons"] == ("lease_expired", "stale_epoch")
+    assert record["fence_loss_count"] == 2
+
+
+def test_reduction_record_deduplicates_fence_reasons_and_counts_every_leaf() -> None:
+    reasons = (FenceLossReason.LEASE_EXPIRED, FenceLossReason.STALE_EPOCH)
+    fences = [SessionOperationFenceLost(reason) for reason in reasons * 5]
+    group = ExceptionGroup("originals", [fences[0], ExceptionGroup("nested", fences[1:])])
+
+    with capture_logs() as logs:
+        assert reduce_for_http(group, method="POST", route=_ROUTE) is fences[0]
+
+    (record,) = logs
+    assert record["fence_reasons"] == tuple(reason.value for reason in reasons)
+    assert record["fence_loss_count"] == len(fences)
+
+
+def test_fence_reason_record_is_bounded_by_the_enum() -> None:
+    assert len(FenceLossReason) <= 6, "The reduction record keeps every distinct reason. Re-examine this bound if the enum grows past six."
+    reasons = tuple(FenceLossReason)
+    fences = [SessionOperationFenceLost(reason) for reason in reasons]
+    group = ExceptionGroup("originals", fences)
+
+    with capture_logs() as logs:
+        assert reduce_for_http(group, method="POST", route=_ROUTE) is fences[0]
+
+    (record,) = logs
+    assert record["fence_reasons"] == tuple(reason.value for reason in reasons)
+    assert record["fence_loss_count"] == len(reasons)
 
 
 def test_fault_only_group_preserves_identity() -> None:
@@ -291,6 +325,7 @@ def test_reduction_record_has_exact_fields() -> None:
         "loser_count",
         "tier1_loser_sites",
         "fence_reasons",
+        "fence_loss_count",
         "method",
         "route",
     }
@@ -302,6 +337,7 @@ def test_reduction_record_has_exact_fields() -> None:
         "loser_count": 4,
         "tier1_loser_sites": (),
         "fence_reasons": ("token_mismatch", "stale_epoch"),
+        "fence_loss_count": 2,
         "method": "POST",
         "route": _ROUTE,
     }

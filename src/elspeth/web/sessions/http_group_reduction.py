@@ -16,7 +16,6 @@ from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
-from elspeth.web.sessions.composer_operations import is_durable_error_http_status
 from elspeth.web.sessions.prompt_file_approval import PromptFileApprovalStale
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import (
@@ -166,9 +165,119 @@ CALL_PLACES: tuple[HttpGroupReductionCallPlace, ...] = (
         kind=3,
         test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_revert_guard_reduces_final_escape[fence]",
     ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.execution.routes",
+        qualname="create_execution_router.validate_session_pipeline",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[validate]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.composer.state",
+        qualname="import_state_yaml",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_seed_close_presents_integrity_leaf[seed-import-yaml]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.workflow.library",
+        qualname="create_library_router.fork_entry",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_seed_close_presents_integrity_leaf[seed-library-fork]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.shareable_reviews.routes",
+        qualname="create_shareable_reviews_router.import_shared_pipeline",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_seed_close_presents_integrity_leaf[seed-shared-import]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.composer.state",
+        qualname="seed_state_for_e2e",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[e2e-seed]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.composer.state",
+        qualname="get_state_yaml",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[yaml-export]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.blobs.routes",
+        qualname="create_blobs_router.create_blob_upload",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[blob-upload]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.blobs.routes",
+        qualname="create_blobs_router.create_blob_inline",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[blob-inline]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.blobs.routes",
+        qualname="create_blobs_router.get_blob_metadata",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[blob-metadata]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.blobs.routes",
+        qualname="create_blobs_router.download_blob_content",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[blob-download]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.blobs.routes",
+        qualname="create_blobs_router.preview_blob_content",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[blob-preview]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.blobs.routes",
+        qualname="create_blobs_router.delete_blob",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[blob-delete]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.blobs.prompt_text_routes",
+        qualname="create_prompt_text_router.save_prompt_text",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[prompt-save]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.audit_readiness.routes",
+        qualname="create_audit_readiness_router.snapshot",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[audit-readiness]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.shareable_reviews.routes",
+        qualname="create_shareable_reviews_router.mark_ready_for_review",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[share-ready]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.shareable_reviews.routes",
+        qualname="create_shareable_reviews_router.get_shareable_files",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[share-files]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.workflow.approvals",
+        qualname="create_approvals_router.request_approval",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_explicit_lease_close_presents_integrity_leaf[approval]",
+    ),
+    HttpGroupReductionCallPlace(
+        module="elspeth.web.sessions.routes.sessions",
+        qualname="_close_fork_operation_leases",
+        kind=3,
+        test="tests/unit/web/sessions/test_route_final_raise_reduction.py::test_fork_cleanup_records_original_nonintegrity_group_before_reduction",
+    ),
 )
 
 _MAX_NAMED_LOSERS = 8
+_MIN_PUBLIC_HTTP_STATUS = 400
+_MAX_PUBLIC_HTTP_STATUS = 499
 
 
 def http_route_template(request: Request) -> str:
@@ -210,19 +319,30 @@ def _record_reduction(
     """Retain bounded HTTP recovery diagnostics after original outcome recording."""
     try:
         tier_1_errors = contract_errors.TIER_1_ERRORS
+        loser_classes: dict[str, None] = {}
         tier1_loser_sites: dict[str, None] = {}
         for loser in losers:
-            if isinstance(loser, tier_1_errors):
+            if len(loser_classes) < _MAX_NAMED_LOSERS:
+                loser_classes[type(loser).__name__] = None
+            if len(tier1_loser_sites) < _MAX_NAMED_LOSERS and isinstance(loser, tier_1_errors):
                 tier1_loser_sites[_tier1_loser_site(loser)] = None
-                if len(tier1_loser_sites) == _MAX_NAMED_LOSERS:
-                    break
+            if len(loser_classes) == len(tier1_loser_sites) == _MAX_NAMED_LOSERS:
+                break
+        fence_reasons: dict[str, None] = {}
+        fence_loss_count = 0
+        for leaf in leaves:
+            if isinstance(leaf, SessionOperationFenceLost):
+                fence_loss_count += 1
+                # FenceLossReason bounds the distinct reasons.
+                fence_reasons[leaf.reason.value] = None
         structlog.get_logger(__name__).warning(
             "http_exception_group_reduced",
             winner=type(winner).__name__,
-            losers=tuple(dict.fromkeys(type(leaf).__name__ for leaf in losers))[:_MAX_NAMED_LOSERS],
+            losers=tuple(loser_classes),
             loser_count=len(losers),
             tier1_loser_sites=tuple(tier1_loser_sites),
-            fence_reasons=tuple(leaf.reason.value for leaf in leaves if isinstance(leaf, SessionOperationFenceLost)),
+            fence_reasons=tuple(fence_reasons),
+            fence_loss_count=fence_loss_count,
             method=method,
             route=route,
         )
@@ -237,7 +357,7 @@ def _record_reduction(
 
 def _is_public_refusal(leaf: BaseException) -> bool:
     if isinstance(leaf, StarletteHTTPException):
-        return is_durable_error_http_status(leaf.status_code)
+        return _MIN_PUBLIC_HTTP_STATUS <= leaf.status_code <= _MAX_PUBLIC_HTTP_STATUS
     return isinstance(leaf, PUBLIC_REFUSALS)
 
 

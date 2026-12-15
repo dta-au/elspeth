@@ -1396,7 +1396,12 @@ async def import_state_yaml(
 ) -> CompositionStateResponse:
     """Seed a session's composition state from exported runtime YAML."""
     session = await _verify_session_ownership(session_id, user, request)
-    return await seed_state_from_runtime_yaml(session=session, body=body, request=request, user=user)
+    try:
+        return await seed_state_from_runtime_yaml(session=session, body=body, request=request, user=user)
+    except BaseExceptionGroup as error:
+        seed_error = error
+    with preserve_http_exception_context(seed_error):
+        raise reduce_for_http(seed_error, method=request.method, route=http_route_template(request))
 
 
 async def seed_state_from_runtime_yaml(
@@ -1952,7 +1957,14 @@ async def seed_state_for_e2e(
             )
             return _state_response(state_record, policy_catalog=catalog)
     finally:
-        await lease.close()
+        close_error: BaseExceptionGroup[BaseException] | None = None
+        try:
+            await lease.close()
+        except BaseExceptionGroup as error:
+            close_error = error
+        if close_error is not None:
+            with preserve_http_exception_context(close_error):
+                raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
 
 async def _require_yaml_export_preflight(
@@ -2195,4 +2207,11 @@ async def get_state_yaml(
             }
         return response
     finally:
-        await lease.close()
+        close_error: BaseExceptionGroup[BaseException] | None = None
+        try:
+            await lease.close()
+        except BaseExceptionGroup as error:
+            close_error = error
+        if close_error is not None:
+            with preserve_http_exception_context(close_error):
+                raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))

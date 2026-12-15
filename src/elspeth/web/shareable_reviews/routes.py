@@ -40,9 +40,16 @@ from elspeth.web.middleware.rate_limit import (
     get_rate_limiter,
     get_write_rate_limiter,
 )
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.protocol import SessionServiceProtocol
-from elspeth.web.shareable_reviews.importer import ImportNotAllowedError, import_shared_snapshot, unreadable_shared_composition
+from elspeth.web.sessions.telemetry import record_import_archive_failed
+from elspeth.web.shareable_reviews.importer import (
+    ImportArchiveFailed,
+    ImportNotAllowedError,
+    import_shared_snapshot,
+    unreadable_shared_composition,
+)
 from elspeth.web.shareable_reviews.models import (
     MarkReadyForReviewRequest,
     MarkReadyForReviewResponse,
@@ -145,7 +152,14 @@ def create_shareable_reviews_router() -> APIRouter:
                 headers={"Cache-Control": _NO_STORE},
             )
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
     @router.get(
         "/api/sessions/{session_id}/shareable-link",
@@ -213,7 +227,14 @@ def create_shareable_reviews_router() -> APIRouter:
         try:
             result = await service.preview_shareable_files(session_id=session_id, session_operation_context=lease.context)
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
         return JSONResponse(
             content=result.model_dump(mode="json"),
             headers={"Cache-Control": _NO_STORE},
@@ -289,19 +310,33 @@ def create_shareable_reviews_router() -> APIRouter:
         await rate_limiter.check(user.user_id)
         try:
             result = await import_shared_snapshot(token=token, request=request, user=user)
-        except InvalidToken:
-            raise HTTPException(status_code=401, detail="Invalid or expired share token") from None
-        except ImportNotAllowedError:
-            raise HTTPException(status_code=403, detail="This share link does not allow import") from None
-        except PayloadNotFoundError:
-            raise HTTPException(
-                status_code=404,
-                detail="Shared snapshot is no longer available; ask the sender for a fresh link",
-            ) from None
-        return JSONResponse(
-            status_code=201,
-            content=result.model_dump(mode="json"),
-            headers={"Cache-Control": _NO_STORE},
-        )
+        except BaseException as error:
+            archive_failure = error.__cause__
+            if isinstance(archive_failure, ImportArchiveFailed):
+                record_import_archive_failed(
+                    request.app.state.sessions_telemetry,
+                    route=http_route_template(request),
+                    archive_error=archive_failure.archive_error,
+                )
+            if isinstance(error, InvalidToken):
+                raise HTTPException(status_code=401, detail="Invalid or expired share token") from None
+            if isinstance(error, ImportNotAllowedError):
+                raise HTTPException(status_code=403, detail="This share link does not allow import") from None
+            if isinstance(error, PayloadNotFoundError):
+                raise HTTPException(
+                    status_code=404,
+                    detail="Shared snapshot is no longer available; ask the sender for a fresh link",
+                ) from None
+            if not isinstance(error, BaseExceptionGroup):
+                raise
+            import_group = error
+        else:
+            return JSONResponse(
+                status_code=201,
+                content=result.model_dump(mode="json"),
+                headers={"Cache-Control": _NO_STORE},
+            )
+        with preserve_http_exception_context(import_group):
+            raise reduce_for_http(import_group, method=request.method, route=http_route_template(request))
 
     return router

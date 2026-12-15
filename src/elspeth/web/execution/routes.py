@@ -1014,7 +1014,14 @@ def create_execution_router() -> APIRouter:
                 completion_gates=parse_completion_gates(state_record.composer_meta),
             )
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
     @router.post(
         "/api/sessions/{session_id}/execute",

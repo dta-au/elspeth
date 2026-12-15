@@ -46,6 +46,7 @@ from elspeth.web.middleware.rate_limit import (
     get_audit_readiness_rate_limiter,
 )
 from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.protocol import SessionServiceProtocol
 from elspeth.web.sessions.telemetry import _SessionsTelemetry
@@ -111,7 +112,14 @@ def create_audit_readiness_router() -> APIRouter:
                 headers={"Cache-Control": _NO_STORE},
             )
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
     @router.get(
         "/api/sessions/{session_id}/audit-readiness/explain",

@@ -10,7 +10,7 @@ from collections import Counter
 from importlib.util import resolve_name
 from pathlib import Path
 from textwrap import dedent
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
 from fastapi import APIRouter, FastAPI
@@ -32,6 +32,8 @@ from tests.unit.web.test_app import _settings
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
 
+    from elspeth.web.sessions.http_group_reduction import HttpGroupReductionCallPlace
+
 _ROOT = Path(__file__).resolve().parents[4]
 _SRC = _ROOT / "src"
 _APP = "elspeth.web.app"
@@ -41,6 +43,15 @@ _WORKER = "elspeth.web.sessions.composer_async_worker"
 _REDUCTION = "elspeth.web.sessions.http_group_reduction"
 _LEASE = "elspeth.web.coordination.lifecycle.SessionOperationLease"
 _PROPOSALS = "elspeth.web.sessions.routes.composer.proposals"
+_STATE = "elspeth.web.sessions.routes.composer.state"
+_FORK = (_SESSIONS, "register_session_routes.fork_from_message")
+_SEEDER = (_STATE, "seed_state_from_runtime_yaml")
+_PROPOSAL_DRAIN = (_PROPOSALS, "_drain_proposal_lease_close")
+_SEEDER_CALLERS = (
+    (_STATE, "import_state_yaml"),
+    ("elspeth.web.sessions.routes.workflow.library", "create_library_router.fork_entry"),
+    ("elspeth.web.shareable_reviews.routes", "create_shareable_reviews_router.import_shared_pipeline"),
+)
 _CANCEL_GROUP = "Manual rejection preparation original cancellations"
 _STATUS_KEY = (_REDUCTION, "_is_public_refusal")
 _GROUP_EXEMPTIONS = {
@@ -49,7 +60,8 @@ _GROUP_EXEMPTIONS = {
     (_APP, "_service_lifespan"): "Service lifespan joins its primary and shutdown failures.",
     (_APP, "create_app"): "Factory cleanup retains construction and finalizer failures.",
     (_SESSIONS, "_close_fork_operation_leases"): (
-        "Builds the Tier-1 cleanup group only as reduce_for_http's input at a ruled kind-3 raise; clause (iv) proves the reducer."
+        "Joins Tier-1 outcomes from both reverse closes for the integrity reduction. "
+        "A separate kind-3 raise handles any non-integrity close group after the cleanup diagnostics."
     ),
 }
 _ORIGINAL_EXEMPTIONS = {
@@ -62,7 +74,38 @@ _LEASE_ALLOWLIST = {
     (_EXECUTION, "create_execution_router.evaluate_run_diagnostics"): "A7 persists diagnostic audit before the final kind-3 reduction.",
 }
 _STATUS_EXEMPTIONS = {
-    _STATUS_KEY: "StarletteHTTPException preserves its status, checked at runtime by is_durable_error_http_status.",
+    _STATUS_KEY: "StarletteHTTPException preserves its status. The reducer classifies only 4xx statuses as public refusals.",
+}
+type _Key = tuple[str, str]
+
+
+class _RouteCloseExemption(NamedTuple):
+    count: int
+    reason: str
+    callers: tuple[_Key, ...] = ()
+
+
+_ROUTE_CLOSE_EXEMPTIONS = {
+    _SEEDER: _RouteCloseExemption(
+        1,
+        "The shared helper leaves presentation to its caller routes. Library fork and shared import archive first. "
+        "Proven by test_seed_close_presents_integrity_leaf[seed-import-yaml], "
+        "test_seed_close_presents_integrity_leaf[seed-library-fork], and "
+        "test_seed_close_presents_integrity_leaf[seed-shared-import].",
+        callers=_SEEDER_CALLERS,
+    ),
+    _PROPOSAL_DRAIN: _RouteCloseExemption(
+        1,
+        "_close_proposal_lease_before_commit records the close outcome on the primary failure. "
+        "_close_proposal_lease_after_commit classifies cleanup after settlement. "
+        "The proposal-family kind-1 CALL_PLACES cover reduction after custody in accept_composition_proposal, "
+        "reject_composition_proposal and raise_required_proposal_failure. "
+        "Proven by test_precommit_conflict_records_cleanup_failure_outside_http_exception_notes, "
+        "test_committed_ordinary_reject_logs_cleanup_fault_without_masking_success, "
+        "test_committed_ordinary_accept_logs_cleanup_fault_without_masking_success, "
+        "test_committed_reject_propagates_cleanup_integrity_failure, and "
+        "test_r4_accept_without_draft_hash_and_with_expired_lease.",
+    ),
 }
 _FAULTS = (
     OperationalError,
@@ -75,8 +118,13 @@ _FAULTS = (
 _HTTP_EXCEPTION_TYPES = (FastAPIHTTPException, StarletteHTTPException)
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SCOPE_BOUNDARIES = (*_FUNCTIONS, ast.ClassDef, ast.Lambda)
-type _Key = tuple[str, str]
 type _Scope = ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
+
+
+class _LeaseSite(NamedTuple):
+    key: _Key
+    line: int
+    form: str
 
 
 @pytest.fixture(scope="module")
@@ -203,6 +251,8 @@ def _bound_values(nodes: Iterable[ast.AST], matches: Callable[[ast.expr, set[str
             bindings.extend((target, node.value) for target in node.targets)
         elif isinstance(node, ast.NamedExpr) or (isinstance(node, ast.AnnAssign) and node.value is not None):
             bindings.append((node.target, node.value))
+        elif isinstance(node, ast.For | ast.AsyncFor) and isinstance(node.iter, ast.Tuple | ast.List):
+            bindings.extend((node.target, element) for element in node.iter.elts)
     known = set() if names is None else set(names)
     while True:
         expanded = known | {ast.unparse(target) for target, value in bindings if matches(value, known)}
@@ -271,14 +321,24 @@ def _lease_value(value: ast.expr, names: set[str], imports: dict[str, str]) -> b
     return isinstance(value, ast.Name | ast.Attribute) and ast.unparse(value) in names
 
 
-def _bare_lease_scopes(module: str, tree: ast.Module) -> Iterator[str]:
-    if not any(isinstance(node, ast.AsyncWith) for node in ast.walk(tree)):
-        return
+def _lease_sites(module: str, tree: ast.Module, *, bare_only: bool = False) -> Iterator[_LeaseSite]:
+    """Find lease contexts and `.close()` calls on recognized lease values within each lexical scope.
+
+    Close calls count regardless of their surrounding expression, including task scheduling.
+    Receiver recognition comes from annotations, known constructors and local bindings.
+    """
     imports = _imports(module, _scope_nodes(tree))
     for qualname, scope in _scopes(tree):
         nodes = list(_scope_nodes(scope))
-        contexts = [item.context_expr for node in nodes if isinstance(node, ast.AsyncWith) for item in node.items]
-        if not contexts:
+        contexts = [item for node in nodes if isinstance(node, ast.AsyncWith) for item in node.items]
+        closes = []
+        if not bare_only:
+            closes = [
+                node.func
+                for node in nodes
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "close"
+            ]
+        if not (contexts or closes):
             continue
         names = imports | _imports(module, nodes)
         annotated = {node.arg for node in nodes if isinstance(node, ast.arg) and _lease_annotation(node.annotation, names)}
@@ -289,10 +349,30 @@ def _bare_lease_scopes(module: str, tree: ast.Module) -> Iterator[str]:
         def matches(value: ast.expr, bound: set[str], names: dict[str, str] = names) -> bool:
             return _lease_value(value, bound, names)
 
+        def wraps(value: ast.expr, bound: set[str], names: dict[str, str] = names) -> bool:
+            if not isinstance(value, ast.Call) or _symbol(value.func, names) != f"{_REDUCTION}.route_session_operation":
+                return False
+            lease = value.args[0] if value.args else next((keyword.value for keyword in value.keywords if keyword.arg == "lease"), None)
+            return lease is not None and matches(lease, bound)
+
         bound = _bound_values(nodes, matches, annotated)
-        for context in contexts:
+        wrapped = _bound_values(nodes, lambda value, aliases, leases=bound: wraps(value, leases) or ast.unparse(value) in aliases)
+        key = module, qualname
+        for item in contexts:
+            context = item.context_expr
             if matches(context, bound):
-                yield qualname
+                yield _LeaseSite(key, context.lineno, "bare async with")
+            elif not bare_only and (wraps(context, bound) or ast.unparse(context) in wrapped):
+                yield _LeaseSite(key, context.lineno, "wrapped async with")
+            else:
+                continue
+            if item.optional_vars is not None:
+                annotated.add(ast.unparse(item.optional_vars))
+        if closes:
+            bound = _bound_values(nodes, matches, bound | annotated)
+            for close in closes:
+                if matches(close.value, bound):
+                    yield _LeaseSite(key, close.lineno, "explicit close")
 
 
 def _tree_sources() -> Iterator[tuple[str, ast.Module]]:
@@ -308,17 +388,20 @@ def _bare_lease_failures(sources: Iterable[tuple[str, ast.Module]]) -> list[str]
     for module, tree in sources:
         if module in allowance_modules:
             allowance_sources[module] = tree
-        for qualname in _bare_lease_scopes(module, tree):
-            key = module, qualname
-            if key not in _LEASE_ALLOWLIST:
-                failures.append(f"bare SessionOperationLease async with in {_label(key)}")
+        if any(isinstance(node, ast.AsyncWith) for node in ast.walk(tree)):
+            for site in _lease_sites(module, tree, bare_only=True):
+                if site.key not in _LEASE_ALLOWLIST:
+                    failures.append(f"bare SessionOperationLease async with in {_label(site.key)}")
     return [*failures, *_stale(allowance_sources, _LEASE_ALLOWLIST)]
 
 
-def _kind3_failures(sources: dict[str, ast.Module]) -> list[str]:
-    required = Counter((place.module, place.qualname) for place in CALL_PLACES if place.kind == 3)
+def _kind3_failures(sources: dict[str, ast.Module], places: tuple[HttpGroupReductionCallPlace, ...] = CALL_PLACES) -> list[str]:
+    required = Counter((place.module, place.qualname) for place in places if place.kind == 3)
     failures = []
     for key, expected in required.items():
+        if key == _FORK:
+            # The fork has separate raises for reservation and both settled closes.
+            expected += 1
         node = _at(sources, key)
         if node is None:
             failures.append(f"unresolved kind-3 call place {_label(key)}")
@@ -332,6 +415,40 @@ def _kind3_failures(sources: dict[str, ast.Module]) -> list[str]:
         )
         if actual < expected:
             failures.append(f"missing kind-3 raise reduce_for_http in {_label(key)} (found {actual}, expected {expected})")
+    return failures
+
+
+def _route_lease_failures(
+    sources: dict[str, ast.Module],
+    places: tuple[HttpGroupReductionCallPlace, ...] = CALL_PLACES,
+) -> list[str]:
+    failures = _kind3_failures(sources, places)
+    available = Counter(((place.module, place.qualname), place.kind) for place in places)
+    # Both explicit fork success closes feed one reduction under the fork's
+    # kind-3 entry. Keep their accounting separate from other lease sites.
+    fork_success_closes = 2 * available.pop((_FORK, 3), 0)
+    close_exemptions = Counter({key: exemption.count for key, exemption in _ROUTE_CLOSE_EXEMPTIONS.items()})
+    failures.extend(
+        f"explicit close exemption {_label(helper)} requires one kind-3 call place in {_label(caller)}"
+        for helper, exemption in _ROUTE_CLOSE_EXEMPTIONS.items()
+        for caller in exemption.callers
+        if available[(caller, 3)] != 1
+    )
+    for module, tree in sources.items():
+        for site in _lease_sites(module, tree):
+            if site.form == "explicit close" and close_exemptions[site.key]:
+                close_exemptions[site.key] -= 1
+                continue
+            if site.form == "explicit close" and site.key == _FORK and fork_success_closes:
+                fork_success_closes -= 1
+                continue
+            kind = 2 if site.form == "wrapped async with" else 3
+            entry = (site.key, kind)
+            if available[entry]:
+                available[entry] -= 1
+            else:
+                failures.append(f"unlisted {site.form} in {_label(site.key)}:{site.line} (requires kind {kind})")
+    failures.extend(f"stale explicit close exemption {_label(key)} ({count} unused)" for key, count in close_exemptions.items() if count)
     return failures
 
 
@@ -436,8 +553,8 @@ def test_bare_session_operation_leases_are_allowlisted() -> None:
     assert _bare_lease_failures(_tree_sources()) == []
 
 
-def test_kind3_call_places_raise_the_reduced_exception(route_sources: dict[str, ast.Module]) -> None:
-    assert _kind3_failures(route_sources) == []
+def test_route_lease_sites_have_call_places_and_kind3_raises(route_sources: dict[str, ast.Module]) -> None:
+    assert _route_lease_failures(route_sources) == []
 
 
 def test_public_refusal_tuple_members_have_http_evidence(app: FastAPI, route_sources: dict[str, ast.Module]) -> None:
@@ -534,13 +651,17 @@ def test_bare_lease_control(route_sources: dict[str, ast.Module]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("module", "qualname"),
+    ("module", "qualname", "argument", "remaining", "expected"),
     [
-        pytest.param(_EXECUTION, "create_execution_router.evaluate_run_diagnostics", id="diagnostics"),
-        pytest.param(_SESSIONS, "_close_fork_operation_leases", id="fork-cleanup"),
+        pytest.param(_EXECUTION, "create_execution_router.evaluate_run_diagnostics", "unwind_error", 0, 1, id="diagnostics"),
+        pytest.param(_SESSIONS, "_close_fork_operation_leases", "integrity_error", 1, 2, id="fork-cleanup-integrity"),
+        pytest.param(_SESSIONS, "_close_fork_operation_leases", "close_group", 1, 2, id="fork-cleanup-diagnostic"),
+        pytest.param(*_FORK, "close_error", 1, 2, id="fork-settled-close"),
     ],
 )
-def test_kind3_raise_control(route_sources: dict[str, ast.Module], module: str, qualname: str) -> None:
+def test_kind3_raise_control(
+    route_sources: dict[str, ast.Module], module: str, qualname: str, argument: str, remaining: int, expected: int
+) -> None:
     key = module, qualname
     tree = _source(module)
     node = _at({module: tree}, key)
@@ -552,10 +673,105 @@ def test_kind3_raise_control(route_sources: dict[str, ast.Module], module: str, 
         and isinstance(candidate.exc, ast.Call)
         and isinstance(candidate.exc.func, ast.Name)
         and candidate.exc.func.id == "reduce_for_http"
+        and ast.unparse(candidate.exc.args[0]) == argument
     )
     raised.exc = raised.exc.args[0]
     assert _kind3_failures(route_sources | {module: tree}) == [
-        f"missing kind-3 raise reduce_for_http in {_label(key)} (found 0, expected 1)"
+        f"missing kind-3 raise reduce_for_http in {_label(key)} (found {remaining}, expected {expected})"
+    ]
+
+
+def test_lease_discovery_finds_real_close_and_ignores_nonlease_close(route_sources: dict[str, ast.Module]) -> None:
+    sites = list(_lease_sites(_EXECUTION, route_sources[_EXECUTION]))
+    assert [(site.key[1], site.form) for site in sites if site.form == "explicit close"] == [
+        ("create_execution_router.validate_session_pipeline", "explicit close")
+    ]
+    endpoint = _at(route_sources, (_EXECUTION, "create_execution_router.websocket_run_progress"))
+    assert endpoint is not None
+    assert any(
+        isinstance(node, ast.Await) and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == "websocket.close"
+        for node in _scope_nodes(endpoint)
+    )
+    assert any(
+        site.key == (_SESSIONS, "_close_fork_operation_leases") and site.form == "explicit close"
+        for site in _lease_sites(_SESSIONS, route_sources[_SESSIONS])
+    )
+
+
+def test_unlisted_explicit_close_control(route_sources: dict[str, ast.Module]) -> None:
+    tree = _source(_EXECUTION)
+    tree.body.extend(
+        ast.parse(
+            dedent("""\
+            async def planted(lease: SessionOperationLease):
+                alias = lease
+                await alias.close()
+            """)
+        ).body
+    )
+    assert _route_lease_failures(route_sources | {_EXECUTION: tree}) == [
+        f"unlisted explicit close in {_EXECUTION}:planted:3 (requires kind 3)"
+    ]
+
+
+@pytest.mark.parametrize("scheduler", ["ensure_future", "create_task"])
+def test_unlisted_scheduled_close_control(route_sources: dict[str, ast.Module], scheduler: str) -> None:
+    tree = _source(_EXECUTION)
+    tree.body.extend(
+        ast.parse(
+            dedent(f"""\
+            async def planted(lease: SessionOperationLease):
+                asyncio.{scheduler}(lease.close())
+            """)
+        ).body
+    )
+    assert _route_lease_failures(route_sources | {_EXECUTION: tree}) == [
+        f"unlisted explicit close in {_EXECUTION}:planted:2 (requires kind 3)"
+    ]
+
+
+def test_proposal_drain_requires_close_exemption(route_sources: dict[str, ast.Module], monkeypatch: pytest.MonkeyPatch) -> None:
+    (site,) = (site for site in _lease_sites(_PROPOSALS, route_sources[_PROPOSALS]) if site.key == _PROPOSAL_DRAIN)
+    assert site.form == "explicit close"
+    monkeypatch.delitem(_ROUTE_CLOSE_EXEMPTIONS, _PROPOSAL_DRAIN)
+    assert _route_lease_failures(route_sources) == [f"unlisted explicit close in {_label(_PROPOSAL_DRAIN)}:{site.line} (requires kind 3)"]
+
+
+def test_deleting_close_entry_and_reducer_control(route_sources: dict[str, ast.Module]) -> None:
+    key = _EXECUTION, "create_execution_router.validate_session_pipeline"
+    tree = _source(_EXECUTION)
+    node = _at({_EXECUTION: tree}, key)
+    assert node is not None
+    (raised,) = (
+        candidate
+        for candidate in _scope_nodes(node)
+        if isinstance(candidate, ast.Raise) and isinstance(candidate.exc, ast.Call) and ast.unparse(candidate.exc.func) == "reduce_for_http"
+    )
+    raised.exc = raised.exc.args[0]
+    places = tuple(place for place in CALL_PLACES if (place.module, place.qualname) != key)
+    assert len(places) == len(CALL_PLACES) - 1
+    (site,) = (site for site in _lease_sites(_EXECUTION, tree) if site.key == key)
+    assert _route_lease_failures(route_sources | {_EXECUTION: tree}, places) == [
+        f"unlisted explicit close in {_label(key)}:{site.line} (requires kind 3)"
+    ]
+
+
+def test_fork_success_closes_require_shared_kind3_entry(route_sources: dict[str, ast.Module]) -> None:
+    sites = [site for site in _lease_sites(_SESSIONS, route_sources[_SESSIONS]) if site.key == _FORK]
+    assert [site.form for site in sites] == ["explicit close", "explicit close"]
+    places = tuple(place for place in CALL_PLACES if (place.module, place.qualname) != _FORK)
+    assert len(places) == len(CALL_PLACES) - 1
+    assert _route_lease_failures(route_sources, places) == [
+        f"unlisted explicit close in {_label(_FORK)}:{site.line} (requires kind 3)" for site in sites
+    ]
+
+
+@pytest.mark.parametrize("caller", _SEEDER_CALLERS, ids=["seed-import-yaml", "seed-library-fork", "seed-shared-import"])
+def test_seeder_close_exemption_requires_caller_call_place(route_sources: dict[str, ast.Module], caller: _Key) -> None:
+    places = tuple(place for place in CALL_PLACES if (place.module, place.qualname) != caller)
+    assert len(places) == len(CALL_PLACES) - 1
+    assert _route_lease_failures(route_sources, places) == [
+        f"explicit close exemption {_label(_SEEDER)} requires one kind-3 call place in {_label(caller)}"
     ]
 
 
