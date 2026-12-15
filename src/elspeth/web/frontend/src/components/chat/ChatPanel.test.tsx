@@ -370,6 +370,28 @@ describe("ChatPanel", () => {
     expect(container.querySelector(".chat-panel-history-controls")).toBeNull();
   });
 
+  it("disables Load earlier outcomes during a quiet refresh", () => {
+    const loadOutcomes = vi.fn().mockResolvedValue(undefined);
+    useSessionStore.setState({
+      activeSessionId: "11111111-1111-4111-8111-111111111111",
+      composerFailureNextCursor: "earlier-page",
+      composerFailureHistoryLoading: false,
+      composerFailureHistoryRefreshing: true,
+      loadComposerFailureOutcomes: loadOutcomes,
+    });
+    render(<ChatPanel />);
+    const earlier = screen.getByRole("button", { name: "Load earlier outcomes" });
+    expect(screen.queryByText("Loading saved operation outcomes…")).not.toBeInTheDocument();
+    expect(earlier).toBeDisabled();
+    fireEvent.click(earlier);
+    expect(loadOutcomes).not.toHaveBeenCalled();
+
+    act(() => useSessionStore.setState({ composerFailureHistoryRefreshing: false }));
+    expect(earlier).toBeEnabled();
+    fireEvent.click(earlier);
+    expect(loadOutcomes).toHaveBeenCalledWith(true);
+  });
+
   it("does not mount run results in the freeform authoring pane", () => {
     useSessionStore.setState({
       activeSessionId: "session-1",

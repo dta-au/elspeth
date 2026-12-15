@@ -128,6 +128,7 @@ The full history is in the repository's releases and commit history.
 - Resuming a run whose pipeline forks into many groups now reads the audit trail in time proportional to the number of
   groups. Restore previously probed every lineage frame in the run for each completed node state, so resume time grew
   with the square of the group count.
+- Opening a session no longer leaves a stale "Jump to latest" control showing.
 
 ### Dependencies
 
