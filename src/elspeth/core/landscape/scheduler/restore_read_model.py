@@ -220,9 +220,9 @@ def _completed_group_pairs(run_id: str, node_ids: frozenset[str]) -> Select[tupl
     """Enumerate every frame of each completed token at the requested nodes."""
     states = node_states_table.c
     frames = token_lineage_frames_table.c
-    # Keep run equality as a residual test. Otherwise SQLite can choose
-    # the covering group index's run prefix for every state. Token identity
-    # leads the frame primary key and is globally unique in tokens.
+    # Here and in _carrier_states, keep run equality as a residual test so
+    # SQLite probes by token, not by a run prefix. Without statistics the
+    # planner otherwise breaks that tie by index creation order.
     return (
         select(states.node_id, frames.group_id)
         .join_from(
@@ -249,7 +249,7 @@ def _group_carriers(run_id: str, group_ids: Sequence[str]) -> Subquery:
 def _carrier_states(carriers: Subquery) -> ColumnElement[bool]:
     """Join a carrier to its node states by token and run."""
     states = node_states_table.c
-    return and_(states.token_id == carriers.c.token_id, states.run_id == carriers.c.run_id)
+    return and_(states.token_id == carriers.c.token_id, (states.run_id == carriers.c.run_id).is_(True))
 
 
 def _completions_for_groups(run_id: str, group_ids: Sequence[str]) -> Select[tuple[str, str]]:

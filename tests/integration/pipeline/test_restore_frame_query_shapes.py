@@ -392,7 +392,16 @@ def _steps(conn: sqlite3.Connection, query: _Query) -> int:
     return steps
 
 
-def test_restore_frame_steps_per_group(tmp_path: Path, record_property: Callable[[str, object], None]) -> None:
+@pytest.mark.parametrize(
+    "index_order",
+    [
+        pytest.param(("ix_node_states_run", "ix_node_states_token"), id="fresh"),
+        pytest.param(("ix_node_states_token", "ix_node_states_run"), id="adverse"),
+    ],
+)
+def test_restore_frame_steps_per_group(
+    tmp_path: Path, record_property: Callable[[str, object], None], index_order: tuple[str, str]
+) -> None:
     small, large = 50, 500
     samples: dict[int, dict[str, int]] = {}
     for size in (small, large):
@@ -401,6 +410,16 @@ def test_restore_frame_steps_per_group(tmp_path: Path, record_property: Callable
             _seed(db, size, all_released=True)
             queries = _queries(db, include_multi_node=True)
         with closing(sqlite3.connect(path)) as conn:
+            # create_all iterates a set, so force the last index in both cases.
+            last = index_order[-1]
+            (ddl,) = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", (last,)).fetchone()
+            conn.execute(f"DROP INDEX {last}")
+            conn.execute(ddl)
+            indexes = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'node_states' AND name IN (?, ?) ORDER BY rowid",
+                index_order,
+            )
+            assert tuple(name for (name,) in indexes) == index_order
             samples[size] = {name: _steps(conn, query) for name, query in queries.items()}
 
     # A point probe repeats once per group. Sweeps read all groups in one call.
