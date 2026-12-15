@@ -2007,9 +2007,13 @@ class BaseTransform(ABC):
         * ``issue_code is None`` — discovery-time guidance for an LLM
           or operator selecting this plugin. Override to return a
           ``PluginAssistance`` with a one-line ``summary`` of what the
-          plugin does and 1-5 short ``composer_hints`` imperatives
-          (≤140 chars each). ``suggested_fixes`` and ``examples`` may
-          be empty.
+          plugin does and ``composer_hints``. Each hint is a short piece
+          of guidance for the composer: a few lines at most. Hint text
+          is fixed when the plugin is written and never includes
+          pipeline or graph content, so a hint's size does not grow
+          with the pipeline. Fuller detail about a plugin belongs in
+          its single-plugin description, never in a listing.
+          ``suggested_fixes`` and ``examples`` may be empty.
         * ``issue_code is not None`` — failure-time guidance. The
           validator attached the code; the plugin owns the prose.
           Return a ``PluginAssistance`` with ``suggested_fixes`` and,

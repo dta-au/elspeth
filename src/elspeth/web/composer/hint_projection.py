@@ -15,7 +15,7 @@ from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY
 from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
-from elspeth.web.composer.discovery_response import HINT_DISCOVERY_RESPONSE_CONTRACTS
+from elspeth.web.composer.discovery_response import PLUGIN_DISCOVERY_RESPONSE_CONTRACTS
 from elspeth.web.composer.hint_requirements import COMPOSER_TOOL_NAMES, validate_hint_requirements
 from elspeth.web.composer.inventory_response_contracts import parse_plugin_inventory
 from elspeth.web.composer.planner_authoring_aids import read_planner_plugin_contract_wire
@@ -76,7 +76,7 @@ def _card_tool(tool_name: str) -> bool:
     if tool_name == "emit_pipeline_proposal":
         return True
     try:
-        return response_contract_for(tool_name) in HINT_DISCOVERY_RESPONSE_CONTRACTS or should_augment_with_plugin_schemas(tool_name)
+        return response_contract_for(tool_name) in PLUGIN_DISCOVERY_RESPONSE_CONTRACTS or should_augment_with_plugin_schemas(tool_name)
     except KeyError:
         return False
 
@@ -138,19 +138,13 @@ def _project_completed(
             raise CorruptDiscoveryResultError(f"{record} lacks its successful discovery data contract")
         if tool_name in {"list_sources", "list_sinks"}:
             try:
-                inventory = parse_plugin_inventory(data)
+                parse_plugin_inventory(data)
             except (TypeError, ValueError, FrameworkBugError):
                 raise CorruptDiscoveryResultError(f"{record} has inventory outside its owned wire contract") from None
             available = data["available"]
-            if type(available) is not list:
-                raise CorruptDiscoveryResultError(f"{record} has no available inventory list")
-            changed = False
-            for index, plugin in enumerate(inventory.available):
-                card = available[index]
-                if type(card) is not dict:
-                    raise CorruptDiscoveryResultError(f"{record} has an invalid inventory plugin card")
-                changed = _project_hints(card, plugin.composer_hints, select_hints) or changed
-            return changed
+            if type(available) is not list or any(type(card) is not dict for card in available):
+                raise CorruptDiscoveryResultError(f"{record} has an invalid inventory list")
+            return False
         if tool_name == "get_plugin_assistance":
             try:
                 assistance = PLUGIN_ASSISTANCE_RESPONSE_CONTRACT.parse(data)

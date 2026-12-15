@@ -1783,7 +1783,7 @@ def _digest_entries(plugins: list[PluginSummary]) -> list[_PluginDigestEntry]:
     largest of the reference fields. ``usage_when_to_use`` is not carried
     either — ``purpose`` and ``capability_tags`` already say what a plugin is
     for. Both stay reachable through ``list_sources``/``list_sinks``, which
-    return the whole ``PluginSummary``; the ``list_transforms`` selection index
+    return both fields in each inventory row. The ``list_transforms`` selection index
     carries neither.
     """
     entries: list[_PluginDigestEntry] = []
@@ -1806,8 +1806,8 @@ def _digest_entries(plugins: list[PluginSummary]) -> list[_PluginDigestEntry]:
     return entries
 
 
-# Where each omitted prose fact is returned whole. list_sources/list_sinks echo
-# every PluginSummary. list_transforms is a selection index: it carries the
+# Where each omitted prose fact is returned whole. list_sources/list_sinks carry
+# both prose fields. list_transforms is a selection index: it carries the
 # purpose (``description``) verbatim but not the prohibition, which only the
 # chosen plugin's get_plugin_schema result carries. A get_plugin_schema
 # omission is per-text only (one oversized prohibition, one gap); the over-cap

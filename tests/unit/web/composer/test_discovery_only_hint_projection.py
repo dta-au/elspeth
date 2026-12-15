@@ -817,19 +817,15 @@ async def test_mcp_schema_hints_follow_advertised_offer(
     assert visible == [hint.text for hint in schema.composer_hints if hint.requires_tools <= offered]
 
 
-@pytest.mark.parametrize(("tool", "kind"), [("list_sources", "source"), ("list_sinks", "sink")])
-def test_mcp_dispatch_projects_inventory_hints(tmp_path: Path, tool: str, kind: PluginKind) -> None:
+@pytest.mark.parametrize("tool", ["list_sources", "list_sinks", "list_transforms"])
+def test_mcp_inventory_omits_hints_before_and_after_projection(tmp_path: Path, tool: str) -> None:
     from elspeth.composer_mcp.server import _dispatch_tool
 
     catalog = create_catalog_service()
-    schema = catalog.get_schema(kind, "csv")
-    offer = frozenset()
     wire = _dispatch_tool(tool, {}, _empty_state(), catalog, tmp_path)
-    projected = project_wire_result(json.loads(json.dumps(wire)), offer, tool, ToolResultVariant.COMPLETED)
-    csv = next(card for card in projected["data"]["available"] if card["name"] == "csv")
-    expected = [hint.text for hint in schema.composer_hints if hint.requires_tools <= offer]
-    assert expected
-    assert csv["composer_hints"] == expected
+    assert wire["data"]["available"]
+    assert all("composer_hints" not in row for row in wire["data"]["available"])
+    assert project_wire_result(json.loads(json.dumps(wire)), frozenset(), tool, ToolResultVariant.COMPLETED) == wire
 
 
 def test_mcp_attributed_corrupt_result_fails_closed() -> None:

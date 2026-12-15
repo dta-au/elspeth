@@ -19,7 +19,7 @@ from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA
 from elspeth.web.composer.tools._registry import response_contract_for
 from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, ProofUnavailable, _admit_source_proof_claims
 
-HINT_DISCOVERY_RESPONSE_CONTRACTS: Final = frozenset(
+PLUGIN_DISCOVERY_RESPONSE_CONTRACTS: Final = frozenset(
     {PLUGIN_INVENTORY_RESPONSE_CONTRACT, PLUGIN_ASSISTANCE_RESPONSE_CONTRACT, PLUGIN_SCHEMA_RESPONSE_CONTRACT}
 )
 

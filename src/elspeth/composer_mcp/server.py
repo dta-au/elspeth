@@ -56,7 +56,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.audit import CREDENTIAL_REFUSAL_ERROR_MESSAGE
-from elspeth.web.composer.discovery_response import HINT_DISCOVERY_RESPONSE_CONTRACTS, admit_discovery_result
+from elspeth.web.composer.discovery_response import PLUGIN_DISCOVERY_RESPONSE_CONTRACTS, admit_discovery_result
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import redact_source_storage_path
@@ -354,9 +354,9 @@ def _dispatch_tool(
         )
         if result_sink is not None:
             result_sink.append(ToolResultVariant.COMPLETED)
-        # Encode hint-bearing discovery through its owned contract before the
-        # delivery projector selects hints for MCP's advertised tools.
-        if response_contract_for(tool_name) in HINT_DISCOVERY_RESPONSE_CONTRACTS:
+        # Inventory contracts omit catalog hints. Detail contracts retain
+        # requirements until projection against MCP's advertised tools.
+        if response_contract_for(tool_name) in PLUGIN_DISCOVERY_RESPONSE_CONTRACTS:
             response = dict(admit_discovery_result(tool_name, result).to_dict())
         else:
             response = dict(result.to_dict())

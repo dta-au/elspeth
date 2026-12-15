@@ -898,7 +898,9 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
 # unchanged (3.621675 B/token, rate 3.2595075). The offer projection writes the two em dashes in the web_scrape
 # result as UTF-8, saving 8 wire B in the second call (162,240 decision bytes), so the estimate falls 2 tokens; the
 # parent measures 49,777.
-@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_775)])
+# Listings without plugin hints (0.8.21): 49,780 measured. The list_sources, list_sinks and get_plugin_assistance
+# descriptions changed, so both requests' tool declarations change and the repriced estimate rises 5 tokens.
+@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_780)])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
     tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, minimum: int
 ) -> None:

@@ -47,16 +47,18 @@ def _pipeline_arguments(route: str | None = None) -> dict[str, object]:
     }
 
 
-def test_list_sources_serves_the_csv_failure_route_hint() -> None:
-    result = execute_tool("list_sources", {}, _empty_state(), create_catalog_service(), validate_arguments=True)
+def test_plugin_schema_serves_the_csv_failure_route_hint() -> None:
+    result = execute_tool(
+        "get_plugin_schema", {"plugin_type": "source", "name": "csv"}, _empty_state(), create_catalog_service(), validate_arguments=True
+    )
     assert result.success
-    stored = _wire("list_sources", result)
+    stored = _wire("get_plugin_schema", result)
     for tool, expected, excluded in (
         ("set_pipeline", _PIPELINE_HINT, _BLOB_HINT),
         ("set_source_from_blob", _BLOB_HINT, _PIPELINE_HINT),
     ):
-        returned = project_wire_result(stored, frozenset({tool}), "list_sources", ToolResultVariant.COMPLETED)
-        (card,) = (source for source in returned["data"]["available"] if source["name"] == "csv")
+        returned = project_wire_result(stored, frozenset({tool}), "get_plugin_schema", ToolResultVariant.COMPLETED)
+        card = returned["data"]
         assert any(expected in hint for hint in card["composer_hints"])
         assert all(excluded not in hint for hint in card["composer_hints"])
 

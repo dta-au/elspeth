@@ -376,7 +376,7 @@ def build_context_string(
     """Build the session-varying context message: state, progress, evidence.
 
     The deployment-constant catalog blocks (available plugins, policy, and
-    the authoring aids that carry the per-plugin composer hints) live in
+    authoring aids for plugin selection) live in
     ``build_catalog_context_string`` — this message carries only what
     changes within a session, and
     ``build_messages`` places it AFTER the chat history so the cacheable

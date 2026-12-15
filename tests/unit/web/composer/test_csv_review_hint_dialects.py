@@ -40,9 +40,11 @@ _DIALECTS = [ToolContractDialect.NONE, ToolContractDialect.OPENAI_STRICT]
 
 
 def _csv_hint(index: int) -> str:
-    result = execute_tool("list_sources", {}, _empty_state(), create_catalog_service(), validate_arguments=True)
+    result = execute_tool(
+        "get_plugin_schema", {"plugin_type": "source", "name": "csv"}, _empty_state(), create_catalog_service(), validate_arguments=True
+    )
     assert result.success
-    [card] = [source for source in _wire("list_sources", result)["data"]["available"] if source["name"] == "csv"]
+    card = _wire("get_plugin_schema", result)["data"]
     return card["composer_hints"][index]["text"]
 
 

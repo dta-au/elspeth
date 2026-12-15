@@ -1,6 +1,6 @@
 """Immutable response contracts for the plugin inventories.
 
-``list_sources`` and ``list_sinks`` share the full inventory contract.
+``list_sources`` and ``list_sinks`` share a configuration inventory without hints.
 ``list_transforms`` is a selection index: five facts per plugin, the
 prohibited section, and the per-plugin details tool.
 """
@@ -16,7 +16,6 @@ from pydantic import JsonValue
 
 from elspeth.contracts.enums import AuditCharacteristic
 from elspeth.contracts.errors import FrameworkBugError
-from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlRole, PluginCapability, WebConfigAuthority
 from elspeth.web.catalog.schemas import AggregationOutputMode, ConfigFieldSummary, PluginSecretRequirement, PluginSummary
 from elspeth.web.composer._response_json import FrozenResponseJSON, encode_response_json, parse_frozen_response_json, parse_response_json
@@ -91,7 +90,6 @@ class InventoryPlugin:
     web_config_authority: WebConfigAuthority
     policy_capabilities: tuple[CapabilityDeclaration, ...]
     audit_characteristics: tuple[AuditCharacteristic, ...]
-    composer_hints: tuple[ComposerHint, ...]
     secret_requirements: tuple[InventorySecretRequirement, ...]
 
 
@@ -194,14 +192,14 @@ _PLUGIN_FIELDS = (
     "web_config_authority",
     "policy_capabilities",
     "audit_characteristics",
-    "composer_hints",
     "secret_requirements",
 )
 
 
 def _plugin(value: object) -> InventoryPlugin:
     if type(value) is PluginSummary:
-        value = dict(value)
+        # Only the catalog DTO carries hints. A wire row with this key is invalid.
+        value = {key: field for key, field in value if key != "composer_hints"}
     elif type(value) is InventoryPlugin:
         if any(
             type(items) is not tuple
@@ -211,7 +209,6 @@ def _plugin(value: object) -> InventoryPlugin:
                 value.aggregation_output_modes,
                 value.policy_capabilities,
                 value.audit_characteristics,
-                value.composer_hints,
                 value.secret_requirements,
             )
         ):
@@ -237,7 +234,6 @@ def _plugin(value: object) -> InventoryPlugin:
             "web_config_authority": value.web_config_authority,
             "policy_capabilities": value.policy_capabilities,
             "audit_characteristics": value.audit_characteristics,
-            "composer_hints": value.composer_hints,
             "secret_requirements": value.secret_requirements,
         }
     row = _record(value, _PLUGIN_FIELDS)
@@ -272,7 +268,6 @@ def _plugin(value: object) -> InventoryPlugin:
         authority,
         tuple(_capability(item) for item in _items(row["policy_capabilities"])),
         tuple(characteristics),
-        tuple(admit_composer_hint(item) for item in _items(row["composer_hints"])),
         tuple(_secret(item) for item in _items(row["secret_requirements"])),
     )
 
@@ -335,7 +330,6 @@ def _plugin_wire(value: InventoryPlugin) -> dict[str, JsonValue]:
             for item in value.policy_capabilities
         ],
         "audit_characteristics": [item.value for item in value.audit_characteristics],
-        "composer_hints": [cast(JsonValue, hint.to_wire()) for hint in value.composer_hints],
         "secret_requirements": [{"field": item.field, "candidates": list(item.candidates)} for item in value.secret_requirements],
     }
 

@@ -1202,17 +1202,17 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
     path = f"/api/sessions/{session_id}/messages"
 
     async def seed() -> tuple[str, str, str, list[dict[str, object]]]:
-        result, invocation = await _web_dispatch("list_sources")
+        result, invocation = await _web_dispatch("get_plugin_schema")
         content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
-        selected = serialize_admitted_discovery_result(admit_discovery_result("list_sources", result))
+        selected = serialize_admitted_discovery_result(admit_discovery_result("get_plugin_schema", result))
         with fenced_operation_context(engine, session_id) as context:
             visible = VisibleToolEvent.capture(
                 context=context,
                 request_id=None,
                 tool_call_id=invocation.tool_call_id,
                 tool_name=invocation.tool_name,
-                received_arguments="{}",
-                effective_arguments="{}",
+                received_arguments=invocation.arguments_canonical,
+                effective_arguments=invocation.arguments_canonical,
                 selected_result=selected,
                 result_variant=ToolResultVariant.COMPLETED,
                 display_arguments=envelope["invocation"]["arguments_canonical"],
@@ -1279,16 +1279,18 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
     )
     packet = json.loads(hatch_message.removeprefix(_HATCH_TRANSCRIPT_HEADER))
     (event,) = (event for event in packet["events"] if event["event_id"] == event_id)
-    assert event["tool_name"] == "list_sources"
+    assert event["tool_name"] == "get_plugin_schema"
     (invocation,) = event["legacy_invocations"]
-    assert invocation["arguments_canonical"] == "{}"
+    assert json.loads(invocation["arguments_canonical"]) == {"plugin_type": "source", "name": "csv"}
     assert invocation["result_hash"] == hashlib.sha256(display.encode()).hexdigest()
 
     def csv_hints(result: str) -> list[Any]:
-        return next(card["composer_hints"] for card in json.loads(result)["data"]["available"] if card["name"] == "csv")
+        card = json.loads(result)["data"]
+        assert card["name"] == "csv"
+        return card["composer_hints"]
 
     offered = {tool["function"]["name"] for tool in hatch_request["tools"]}
-    assert "list_sources" in offered
+    assert "get_plugin_schema" in offered
     selected_hints = csv_hints(selected)
     excluded_hints = [hint for hint in selected_hints if not set(hint["requires_tools"]) <= offered]
     assert excluded_hints

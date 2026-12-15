@@ -564,21 +564,21 @@ def test_control_every_ledger_call_the_planner_makes_gives_the_same_values() -> 
 
 
 def _transport_csv_cards(request: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Read native and quoted list_sources cards from one intercepted provider request."""
+    """Read native and quoted CSV schemas from one intercepted provider request."""
     native: list[dict[str, Any]] = []
     quoted: list[dict[str, Any]] = []
     for message in request["messages"]:
         if message["role"] == "tool":
             payload = json.loads(message["content"])
-            if type(payload) is dict and type(payload.get("data")) is dict and type(payload["data"].get("available")) is list:
-                native.extend(card for card in payload["data"]["available"] if card["name"] == "csv")
+            if type(payload) is dict and type(payload.get("data")) is dict and payload["data"].get("name") == "csv":
+                native.append(payload["data"])
         if type(message.get("content")) is str:
             for record in service_module._reply_only_protocol_records(message["content"]):
                 if record["role"] != "tool":
                     continue
                 payload = json.loads(record["content"])
-                if type(payload) is dict and type(payload.get("data")) is dict and type(payload["data"].get("available")) is list:
-                    quoted.extend(card for card in payload["data"]["available"] if card["name"] == "csv")
+                if type(payload) is dict and type(payload.get("data")) is dict and payload["data"].get("name") == "csv":
+                    quoted.append(payload["data"])
     return native, quoted
 
 
@@ -589,7 +589,7 @@ def _assert_csv_hints_on_sent_offer(request: dict[str, Any], *, expected_present
         assert quoted, "the recovery request must carry the quoted tool record"
         cards = quoted
     else:
-        assert native, "the intercepted request must contain the real list_sources card"
+        assert native, "the intercepted request must contain the CSV schema"
         assert quoted == []
         cards = native
     hints = create_catalog_service().get_schema("source", "csv").composer_hints
@@ -619,7 +619,11 @@ async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: s
     def _selected_definitions(dialect: Any) -> list[dict[str, Any]]:
         return [tool for tool in real_definitions(dialect) if tool["function"]["name"] not in excluded_tools]
 
-    responses = [_fake_response_with_tool_call(tool_call_id="call_sources", tool_name="list_sources", arguments={})]
+    responses = [
+        _fake_response_with_tool_call(
+            tool_call_id="call_sources", tool_name="get_plugin_schema", arguments={"plugin_type": "source", "name": "csv"}
+        )
+    ]
     if receiving_path == "last_chance":
         responses.append(
             _fake_response_with_tool_call(tool_call_id="call_metadata", tool_name="set_metadata", arguments={"patch": {"name": "Works"}})
@@ -629,7 +633,7 @@ async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: s
         patch.object(service_module, "composer_loop_tool_definitions", side_effect=_selected_definitions),
         patch("litellm.acompletion", new_callable=AsyncMock, side_effect=responses) as transport,
     ):
-        await service.compose("List sources", [], _empty_state(), session_id=session_id)
+        await service.compose("Describe the CSV source", [], _empty_state(), session_id=session_id)
 
     requests = [call.kwargs for call in transport.call_args_list]
     assert len(requests) == len(responses)
@@ -653,7 +657,9 @@ async def test_csv_discovery_hints_match_intercepted_recovery_offer_and_preserve
     inspect_text = csv_hints[2] if isinstance(csv_hints[2], str) else csv_hints[2].text
     service, session_id = _composer_service_with_session(catalog, _make_settings())
     responses = [
-        _fake_response_with_tool_call(tool_call_id="call_sources", tool_name="list_sources", arguments={}),
+        _fake_response_with_tool_call(
+            tool_call_id="call_sources", tool_name="get_plugin_schema", arguments={"plugin_type": "source", "name": "csv"}
+        ),
         _fake_response_with_tool_call(
             tool_call_id="call_set_pipeline", tool_name="set_pipeline", arguments=_set_pipeline_with_pending_interpretation_args()
         ),

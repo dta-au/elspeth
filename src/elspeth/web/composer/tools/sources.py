@@ -194,12 +194,12 @@ _LIST_SOURCES_DECLARATION = ToolDeclaration(
     description=(
         "List available source plugins. Each entry carries its full `config_fields` "
         "(name, type, required, description, default per option), usage guidance, "
-        "`composer_hints`, and `secret_requirements` — not just a name and blurb. "
+        "and `secret_requirements`. "
         "The result's `prohibited` array names any source categorically banned from "
         "the web authoring surface by security policy, with its closed reason and "
         "explanation — cite it when a user asks why a specific plugin is unavailable. "
         "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
-        "only for a fact it lacks. get_plugin_schema gives a chosen plugin's option contract."
+        "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
     ),
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
     cacheable=True,

@@ -201,10 +201,10 @@ def test_real_source_discovery_is_projected_for_each_receiving_offer(path: str) 
     from tests.unit.web.composer.test_tools import _empty_state, execute_tool
 
     catalog = create_catalog_service()
-    result = execute_tool("list_sources", {}, _empty_state(), catalog)
-    original_wire = serialize_admitted_discovery_result(admit_discovery_result("list_sources", result))
+    result = execute_tool("get_plugin_schema", {"plugin_type": "source", "name": "csv"}, _empty_state(), catalog)
+    original_wire = serialize_admitted_discovery_result(admit_discovery_result("get_plugin_schema", result))
     payload = json.loads(original_wire)
-    csv_card = next(card for card in payload["data"]["available"] if card["name"] == "csv")
+    csv_card = payload["data"]
     # A planner-only direction exercises absence on the broad Web palette.
     canary = {"text": "Use the proposal tool for this canary.", "requires_tools": ["emit_pipeline_proposal"]}
     csv_card["composer_hints"].append(canary)
@@ -223,14 +223,14 @@ def test_real_source_discovery_is_projected_for_each_receiving_offer(path: str) 
         "role": "tool",
         "tool_call_id": "call_1",
         "content": json.dumps(payload),
-        TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("list_sources", ToolResultVariant.COMPLETED),
+        TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED),
     }
     if path == "mcp":
-        projected = module.project_wire_result(payload, offered, "list_sources", ToolResultVariant.COMPLETED)
+        projected = module.project_wire_result(payload, offered, "get_plugin_schema", ToolResultVariant.COMPLETED)
     else:
         message = module.project_request_messages([original], offered)[0]
         projected = json.loads(message["content"])
-    hints = next(card for card in projected["data"]["available"] if card["name"] == "csv")["composer_hints"]
+    hints = projected["data"]["composer_hints"]
     expected = [hint["text"] for hint in csv_card["composer_hints"] if set(hint["requires_tools"]) <= offered]
     assert hints == expected
     assert any(not hint["requires_tools"] and hint["text"] in hints for hint in csv_card["composer_hints"])

@@ -977,11 +977,14 @@ async def test_actual_planner_tools_and_public_call_gaps_survive_joined_cohort_r
         if "legacy_invocations" in event
     )
     data = json.loads(filtered["content"])["data"]
-    card = data if compact else next(card for card in data["available"] if card["name"] == "csv")
-    assert card["composer_hints"]
     stored_data = json.loads(restored["content"])["data"]
-    stored_card = stored_data if compact else next(card for card in stored_data["available"] if card["name"] == "csv")
-    assert card["composer_hints"] == [hint["text"] for hint in stored_card["composer_hints"] if not hint["requires_tools"]]
+    if compact:
+        assert data["composer_hints"]
+        assert data["composer_hints"] == [hint["text"] for hint in stored_data["composer_hints"] if not hint["requires_tools"]]
+    else:
+        assert data == stored_data
+        assert any(card["name"] == "csv" for card in data["available"])
+        assert all("composer_hints" not in card for card in data["available"])
     assert filtered["legacy_invocations"][0]["result_hash"] == restored["legacy_invocations"][0]["result_hash"]
     evidence = TurnEvidence(
         session_id=str(session.id),
