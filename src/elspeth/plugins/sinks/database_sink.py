@@ -30,7 +30,7 @@ from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     ResolvedSinkEffectMode,
@@ -277,7 +277,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:60b571281f29b6ef"
+    source_file_hash: str | None = "sha256:91e736a181a659b5"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -1185,12 +1185,29 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
                 issue_code=None,
                 summary="Append rows to an operator-provisioned PostgreSQL table (SQLite also for command-line runs) via SQLAlchemy, exactly once through a required target-side effect_ledger.",
                 composer_hints=(
-                    "Web runs accept only PostgreSQL URLs, and composer preview refuses any SQLite URL it can read; command-line runs accept SQLite or PostgreSQL. Any other dialect fails validation.",
-                    "The target table must already exist with compatible columns: the sink performs no DDL and refuses a missing table. Ask the operator for a provisioned table name.",
-                    "effect_ledger is REQUIRED: declare the operator-provisioned ledger (table, schema_version, permissions insert/select) on the same database, or validation fails.",
-                    "if_exists accepts only 'append' (the default); there is no insert/upsert mode.",
-                    "url is sanitised and audit-recorded — never put credentials inline; use the secrets store.",
-                    "on_write_failure routes per-row constraint violations (UNIQUE / NOT NULL / CHECK / foreign-key) — the offending row is diverted and the rest of the batch commits. Batch-integrity failures (connection loss, lock timeout, bad SQL) are not row-attributable and crash the run.",
+                    ComposerHint(
+                        "Web runs accept only PostgreSQL URLs, and composer preview refuses any SQLite URL it can read; command-line runs accept SQLite or PostgreSQL. Any other dialect fails validation.",
+                        requires_tools=frozenset({"preview_pipeline"}),
+                    ),
+                    ComposerHint(
+                        "The target table must already exist with compatible columns: the sink performs no DDL and refuses a missing table. Ask the operator for a provisioned table name.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "effect_ledger is REQUIRED: declare the operator-provisioned ledger (table, schema_version, permissions insert/select) on the same database, or validation fails.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "if_exists accepts only 'append' (the default); there is no insert/upsert mode.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "url is sanitised and audit-recorded — never put credentials inline; use the secrets store.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "on_write_failure routes per-row constraint violations (UNIQUE / NOT NULL / CHECK / foreign-key) — the offending row is diverted and the rest of the batch commits. Batch-integrity failures (connection loss, lock timeout, bad SQL) are not row-attributable and crash the run.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

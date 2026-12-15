@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 from elspeth.contracts.enums import AuditCharacteristic, Determinism
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, WebConfigAuthority
 from elspeth.web.catalog.service import CatalogServiceImpl
 
@@ -51,7 +51,7 @@ class _BareTransform:
         return None
 
     @classmethod
-    def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[str, ...]:
+    def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[ComposerHint, ...]:
         return ()
 
 
@@ -93,7 +93,7 @@ class _FilledSource:
         return None
 
     @classmethod
-    def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[str, ...]:
+    def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[ComposerHint, ...]:
         return ()
 
 
@@ -175,7 +175,7 @@ class _HintedTransform:
         return None
 
     @classmethod
-    def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[str, ...]:
+    def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[ComposerHint, ...]:
         return ()
 
 

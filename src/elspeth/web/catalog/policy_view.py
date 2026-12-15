@@ -16,7 +16,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginI
 from elspeth.web.plugin_policy.profiles import LoweredPluginConfig, OperatorProfileRegistry
 
 if TYPE_CHECKING:
-    from elspeth.contracts.plugin_assistance import PluginAssistance
+    from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
     from elspeth.web.composer.state import CompositionState
     from elspeth.web.plugin_policy.validation import PluginPolicyValidationResult, ProfileAwareValidationResult
 
@@ -353,7 +353,7 @@ class PolicyCatalogView:
         plugin_name: str,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         plugin_id = PluginId(plugin_type, plugin_name)
         self._require_available(plugin_id)
         return self._full.post_call_hints(

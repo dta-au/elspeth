@@ -27,7 +27,7 @@ from elspeth.contracts import CallType, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_semantics import InputSemanticRequirements
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
@@ -100,7 +100,7 @@ class DocumentSink(BaseSink):
     name = "document"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:3863d7830213da2a"
+    source_file_hash: str | None = "sha256:aa86d1beef9b9759"
     config_model = DocumentSinkConfig
     supports_resume = False
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -442,21 +442,41 @@ class DocumentSink(BaseSink):
                 issue_code=None,
                 summary="Write one row's whole string value to a file byte-for-byte, line breaks and all.",
                 composer_hints=(
-                    "This is the sink for generated or multiline text — an LLM announcement, a report, an assembled "
-                    "markdown document. The value is written exactly as produced, with no quoting, no \\n escaping, and "
-                    "no trailing newline added.",
-                    "Set field to the field holding the whole document; its value must be a string.",
-                    "It publishes exactly one value per file, counted over the whole run, not per batch. If the run delivers "
-                    "more than one row here, every row the sink can still act on is diverted and no file is written — put "
-                    "report_assemble upstream to combine rows into one value first.",
-                    "The value must be a non-empty string: an empty one is diverted, because a zero-byte document cannot be "
-                    "published honestly — it would leave no file at all, or silently truncate an existing one.",
-                    "Use the text sink instead when each row is its own record and should become its own line; text "
-                    "rejects any value containing CR or LF, which is why it cannot carry a generated document.",
-                    "Choose only utf-8, ascii, latin-1, or cp1252; a value not representable in the configured encoding is "
-                    "diverted without leaking its content.",
-                    "There is no append mode and no resume: concatenating unframed documents would invent a record "
-                    "separator this sink exists to avoid.",
+                    ComposerHint(
+                        "This is the sink for generated or multiline text — an LLM announcement, a report, an assembled "
+                        "markdown document. The value is written exactly as produced, with no quoting, no \\n escaping, and "
+                        "no trailing newline added.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set field to the field holding the whole document; its value must be a string.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "It publishes exactly one value per file, counted over the whole run, not per batch. If the run delivers "
+                        "more than one row here, every row the sink can still act on is diverted and no file is written — put "
+                        "report_assemble upstream to combine rows into one value first.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "The value must be a non-empty string: an empty one is diverted, because a zero-byte document cannot be "
+                        "published honestly — it would leave no file at all, or silently truncate an existing one.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use the text sink instead when each row is its own record and should become its own line; text "
+                        "rejects any value containing CR or LF, which is why it cannot carry a generated document.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose only utf-8, ascii, latin-1, or cp1252; a value not representable in the configured encoding is "
+                        "diverted without leaking its content.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "There is no append mode and no resume: concatenating unframed documents would invent a record "
+                        "separator this sink exists to avoid.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

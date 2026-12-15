@@ -22,6 +22,7 @@ import pytest
 from sqlalchemy import func, insert, select
 
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService, PluginKind
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
@@ -91,7 +92,7 @@ class _CatalogDouble:
         plugin_name: str,
         tool_name: str,
         config_snapshot: Any,
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         return ()
 
 

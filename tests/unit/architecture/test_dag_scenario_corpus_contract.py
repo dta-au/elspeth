@@ -1097,7 +1097,13 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # reopen-resume projection (271723c6... -> e6aa920f...) was measured by the
 # production harness first, then this pin was captured from this file's
 # parity failure on that manifest (previous pin c6db9aca...).
-EXPECTED_CASE_REGISTRY_SHA256 = "cfb2c41293ff0c74a8bc7b3aa157181ce72da164b9af248690de2793d5ab70d6"
+# Typed post-call composer hints (0.8.21): the json_sink hash moves in
+# seventeen audit material strings, csv_source in fifteen, passthrough in two,
+# json_source and json_explode in one each; the reopen-resume projection
+# (e6aa920f... -> 7b9a7859...) was measured by the production harness first,
+# then this pin was captured from this file's parity failure on that manifest
+# (previous pin cfb2c412...).
+EXPECTED_CASE_REGISTRY_SHA256 = "f742d88b51cb0f8d237409083e61ee4e2081050af0b5359806b346d58c9f9d88"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

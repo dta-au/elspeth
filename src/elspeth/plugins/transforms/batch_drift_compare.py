@@ -13,7 +13,7 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -157,7 +157,7 @@ class BatchDriftCompare(BaseTransform):
     name = "batch_drift_compare"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:04ff6dd1e539b73f"
+    source_file_hash: str | None = "sha256:1ccc56183b1b6c0f"
     config_model = BatchDriftCompareConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -198,15 +198,32 @@ class BatchDriftCompare(BaseTransform):
                 issue_code=None,
                 summary="Compares baseline and current cohort distributions across a batch.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_drift_compare under aggregations with a trigger; it compares distributions after a batch flush.",
-                    f"An aggregation trigger count above {MAX_BATCH_ROWS} is refused before the run; a flush over "
-                    f"{MAX_BATCH_ROWS} buffered rows fails the whole batch (batch_too_large), so do not rely on an "
-                    "end-of-source flush (omitted trigger) when the input can exceed it.",
-                    "cohort_field and value_field must differ; baseline_cohort defaults to the first-seen cohort.",
-                    "Set value_type=numeric for mean and KS-style distance, or categorical for category shifts, total variation "
-                    "and a chi-square homogeneity statistic over every category seen in either cohort.",
-                    "Output is cohort comparison rows and does not preserve the original row shape.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_drift_compare under aggregations with a trigger; it compares distributions after a batch flush.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        f"An aggregation trigger count above {MAX_BATCH_ROWS} is refused before the run; a flush over "
+                        f"{MAX_BATCH_ROWS} buffered rows fails the whole batch (batch_too_large), so do not rely on an "
+                        "end-of-source flush (omitted trigger) when the input can exceed it.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "cohort_field and value_field must differ; baseline_cohort defaults to the first-seen cohort.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set value_type=numeric for mean and KS-style distance, or categorical for category shifts, total variation "
+                        "and a chi-square homogeneity statistic over every category seen in either cohort.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Output is cohort comparison rows and does not preserve the original row shape.", requires_tools=frozenset()
+                    ),
                 ),
             )
         return None

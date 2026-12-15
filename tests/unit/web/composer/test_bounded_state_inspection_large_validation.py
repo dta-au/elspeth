@@ -62,9 +62,10 @@ def _assert_bounded_summary(result: ToolResult, preview: ToolResult) -> None:
     assert all("contract" not in entry for entry in shown["errors"])
     assert shown["warnings"] == shown["suggestions"] == shown["semantic_contracts"] == shown["graph_repair_suggestions"] == []
     (hint,) = wire["post_call_hints"]
-    assert f"{len(preview.validation.errors)} errors" in hint
-    assert f"{len(preview.validation.warnings)} warnings" in hint
-    assert "preview_pipeline" in hint
+    assert hint["requires_tools"] == ["preview_pipeline"]
+    assert f"{len(preview.validation.errors)} errors" in hint["text"]
+    assert f"{len(preview.validation.warnings)} warnings" in hint["text"]
+    assert "preview_pipeline" in hint["text"]
 
 
 def test_one_field_read_returns_its_exact_value_under_large_validation(catalog: CatalogServiceImpl) -> None:

@@ -124,7 +124,7 @@ class BatchDistributionProfile(BaseTransform):
     name = "batch_distribution_profile"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7eda1973294bc95a"
+    source_file_hash: str | None = "sha256:226f5be6c01152d0"
     config_model = BatchDistributionProfileConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -231,7 +231,7 @@ class BatchDistributionProfile(BaseTransform):
         *,
         issue_code: str | None = None,
     ) -> PluginAssistance | None:
-        from elspeth.contracts.plugin_assistance import PluginAssistance
+        from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 
         if issue_code is None:
             return PluginAssistance(
@@ -239,12 +239,30 @@ class BatchDistributionProfile(BaseTransform):
                 issue_code=None,
                 summary="Aggregate numeric descriptive statistics — mean, stddev, quartiles, optionally per group. Numeric-only; categorical counts go to batch_top_k.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_distribution_profile under aggregations with a trigger; it summarizes a flushed batch.",
-                    "value_field must be int or float. Strings (theme/category names) belong in batch_top_k, not here.",
-                    "group_by partitions by a categorical field; omit it for a single distribution over all rows.",
-                    "Output is descriptive-statistic summary rows and does not preserve the original row shape.",
-                    "Words like 'distribution', 'theme frequency', 'category counts' usually mean batch_top_k unless the user clearly wants numeric stats.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_distribution_profile under aggregations with a trigger; it summarizes a flushed batch.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "value_field must be int or float. Strings (theme/category names) belong in batch_top_k, not here.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "group_by partitions by a categorical field; omit it for a single distribution over all rows.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Output is descriptive-statistic summary rows and does not preserve the original row shape.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Words like 'distribution', 'theme frequency', 'category counts' usually mean batch_top_k unless the user clearly wants numeric stats.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         if issue_code != "batch_distribution_profile.value_field.numeric":
@@ -262,7 +280,10 @@ class BatchDistributionProfile(BaseTransform):
                 "When grouping numeric profiles, set group_by to the categorical partition field and value_field to the numeric measure.",
             ),
             composer_hints=(
-                "Words like distribution, barrier counts, theme frequency, category counts, or categorical summary should map to batch_top_k unless the requested statistic is numeric.",
+                ComposerHint(
+                    "Words like distribution, barrier counts, theme frequency, category counts, or categorical summary should map to batch_top_k unless the requested statistic is numeric.",
+                    requires_tools=frozenset(),
+                ),
             ),
         )
 

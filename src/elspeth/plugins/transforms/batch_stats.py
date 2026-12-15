@@ -16,7 +16,7 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -132,7 +132,7 @@ class BatchStats(BaseTransform):
     name = "batch_stats"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7dd94ede3f04f5a9"
+    source_file_hash: str | None = "sha256:7e731014ca7d30b5"
     config_model = BatchStatsConfig
     is_batch_aware = True  # CRITICAL: Engine buffers rows for batch processing
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -173,11 +173,22 @@ class BatchStats(BaseTransform):
                 issue_code=None,
                 summary="Aggregates a numeric field into count, sum, and optional mean rows.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_stats under aggregations with a trigger; it is not a per-row transform.",
-                    "value_field must contain numeric int or float values; missing and non-finite values are skipped and reported.",
-                    "Output is derived summary row(s) and does not preserve original row fields.",
-                    "Set group_by only when you want one summary row per group; avoid names that collide with output fields.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_stats under aggregations with a trigger; it is not a per-row transform.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "value_field must contain numeric int or float values; missing and non-finite values are skipped and reported.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint("Output is derived summary row(s) and does not preserve original row fields.", requires_tools=frozenset()),
+                    ComposerHint(
+                        "Set group_by only when you want one summary row per group; avoid names that collide with output fields.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

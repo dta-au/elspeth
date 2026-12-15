@@ -22,7 +22,7 @@ from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.errors import SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
@@ -218,7 +218,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:29c149e78530f655"
+    source_file_hash: str | None = "sha256:38d72b2c1b309592"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -746,12 +746,30 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
                 issue_code=None,
                 summary="Write rows as CSV. Configurable delimiter, encoding, mode, collision_policy, and header-display overrides.",
                 composer_hints=(
-                    "delimiter (default ',', single character) is an operator concern — pick for the consuming tool (Excel: ','; analytics tools may prefer '\\t'). Quoting is fixed (standard csv quoting); only delimiter and encoding are configurable.",
-                    "collision_policy: 'fail_if_exists', 'auto_increment', or 'append_or_create' (only with mode: append). Unset is the default and OVERWRITES/truncates an existing file — set it deliberately to protect prior runs.",
-                    "To guarantee column order, set schema.mode='fixed' and order schema.fields explicitly, including quarantine sinks. 'observed' infers order from first-row keys. headers changes display names only. Resume appends must preserve established order.",
-                    "on_write_failure is REQUIRED (no default): set 'discard' (drop with an audit record) or a quarantine sink name for per-row write errors; omitting it fails validation.",
-                    "Cells are written verbatim by default, so text starting with =, +, -, @ or a tab can run as a formula in a spreadsheet. Set options.neutralize_formulas=true when output carries untrusted text (LLM output, scraped or uploaded data) bound for Excel; it quote-prefixes those cells.",
-                    "Set options.require_all_rows=true when every pipeline row must be retained: a row refusal then stops preparation before publication instead of routing or discarding it. Earlier publications are not rolled back.",
+                    ComposerHint(
+                        "delimiter (default ',', single character) is an operator concern — pick for the consuming tool (Excel: ','; analytics tools may prefer '\\t'). Quoting is fixed (standard csv quoting); only delimiter and encoding are configurable.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "collision_policy: 'fail_if_exists', 'auto_increment', or 'append_or_create' (only with mode: append). Unset is the default and OVERWRITES/truncates an existing file — set it deliberately to protect prior runs.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "To guarantee column order, set schema.mode='fixed' and order schema.fields explicitly, including quarantine sinks. 'observed' infers order from first-row keys. headers changes display names only. Resume appends must preserve established order.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "on_write_failure is REQUIRED (no default): set 'discard' (drop with an audit record) or a quarantine sink name for per-row write errors; omitting it fails validation.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Cells are written verbatim by default, so text starting with =, +, -, @ or a tab can run as a formula in a spreadsheet. Set options.neutralize_formulas=true when output carries untrusted text (LLM output, scraped or uploaded data) bound for Excel; it quote-prefixes those cells.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set options.require_all_rows=true when every pipeline row must be retained: a row refusal then stops preparation before publication instead of routing or discarding it. Earlier publications are not rolled back.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

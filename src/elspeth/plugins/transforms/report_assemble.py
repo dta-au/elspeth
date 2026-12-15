@@ -17,7 +17,7 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.emitted_option import EmittedToOutput
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_semantics import ContentKind, FieldSemanticFacts, OutputSemanticDeclaration, SemanticValueType, TextFraming
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
@@ -103,7 +103,7 @@ class ReportAssemble(BaseTransform):
     name = "report_assemble"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:73993d5a79b0013b"
+    source_file_hash: str | None = "sha256:e8c515adac0c085a"
     config_model = ReportAssembleConfig
     usage_when_to_use: str = (
         "Use in an aggregations node to assemble each flushed batch into a page or section of a "
@@ -146,12 +146,24 @@ class ReportAssemble(BaseTransform):
                 issue_code=None,
                 summary="Assembles a flushed batch of text rows into one paginated report row.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use report_assemble under aggregations with a trigger; it requires aggregation_batch context.",
-                    "text_field must be a string field present on every input row.",
-                    "Choose format as plain_text, markdown, or html_fragment; html_fragment escapes text before wrapping paragraphs.",
-                    "output_field must not collide with reserved report metadata fields such as report_index or line_count.",
-                    "Output is one report row per flush window, not the original text rows.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use report_assemble under aggregations with a trigger; it requires aggregation_batch context.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint("text_field must be a string field present on every input row.", requires_tools=frozenset()),
+                    ComposerHint(
+                        "Choose format as plain_text, markdown, or html_fragment; html_fragment escapes text before wrapping paragraphs.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "output_field must not collide with reserved report metadata fields such as report_index or line_count.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint("Output is one report row per flush window, not the original text rows.", requires_tools=frozenset()),
                 ),
             )
         return None

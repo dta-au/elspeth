@@ -94,6 +94,7 @@ class AdmittedDiscoveryResult:
         if "validation_delta" in envelope:
             payload["validation_delta"] = envelope["validation_delta"]
         if "post_call_hints" in envelope:
+            # Retain the requirements until projection against the recipient's tool offer.
             payload["post_call_hints"] = envelope["post_call_hints"]
         if "plugin_schemas" in envelope:
             payload["plugin_schemas"] = envelope["plugin_schemas"]

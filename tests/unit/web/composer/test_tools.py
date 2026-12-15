@@ -248,6 +248,7 @@ def _mock_catalog() -> MagicMock:
     not plain dicts. Mock return types must match the CatalogService protocol.
     """
     catalog = MagicMock(spec=CatalogService)
+    catalog.post_call_hints.return_value = ()
     catalog.list_sources.return_value = [
         PluginSummary(
             name="csv",

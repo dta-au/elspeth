@@ -50,6 +50,7 @@ from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.enums import CreationModality, is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES, template_size_refusal
@@ -553,25 +554,26 @@ _BLOB_LIST_LIMIT: Final[int] = 50
 _BLOB_LIST_INCOMPLETE_PREFIX: Final[str] = "Incomplete list: "
 
 
-def _blob_list_incomplete_hint(*, total: int, ready_only: bool) -> str:
+def _blob_list_incomplete_hint(*, total: int, ready_only: bool) -> ComposerHint:
     """Say plainly what a capped listing left out and how to reach it.
 
     Built from the server's own count only: no file name or other stored text.
     """
     kind = "ready files" if ready_only else "files"
-    return (
+    return ComposerHint(
         f"{_BLOB_LIST_INCOMPLETE_PREFIX}the {_BLOB_LIST_LIMIT} newest of {total} {kind} in this session are shown; "
         f"{total - _BLOB_LIST_LIMIT} older {kind} are not listed. A file that is not listed still exists and still works "
         "by its id. No tool finds a file by name. If you already have its id, use it. Otherwise do not conclude the "
         "file is absent and do not create a replacement: tell the user it is outside the 50 newest files you can see "
         "and ask for its id; a data file they can instead select as the pipeline input from their file list. Only if "
-        "neither is possible, ask them to upload it again."
+        "neither is possible, ask them to upload it again.",
+        requires_tools=frozenset(),
     )
 
 
 def blob_list_is_incomplete(result: ToolResult) -> bool:
     """Return whether a file-listing result carries the incomplete-list marker."""
-    return any(hint.startswith(_BLOB_LIST_INCOMPLETE_PREFIX) for hint in result.post_call_hints)
+    return any(hint.text.startswith(_BLOB_LIST_INCOMPLETE_PREFIX) for hint in result.post_call_hints)
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,7 +589,7 @@ class _BlobListRead:
     ready_only: bool
 
     @property
-    def incomplete_hint(self) -> str | None:
+    def incomplete_hint(self) -> ComposerHint | None:
         """The hint to send with this page, or ``None`` when it shows every matching file."""
         if self.matching_total <= len(self.records):
             return None

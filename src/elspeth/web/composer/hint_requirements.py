@@ -50,8 +50,10 @@ COMPOSER_TOOL_NAMES: Final = frozenset(
 
 
 def validate_hint_requirements(hints: tuple[ComposerHint, ...]) -> None:
-    """Fail catalog startup when a plugin declares an unavailable tool."""
+    """Reject malformed hints and unknown tools at discovery or after a call."""
     for hint in hints:
+        if type(hint) is not ComposerHint:
+            raise TypeError("expected a ComposerHint")
         unknown = hint.requires_tools - COMPOSER_TOOL_NAMES
         if unknown:
             raise ValueError(f"unknown composer tool in hint requirements: {sorted(unknown)}")

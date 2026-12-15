@@ -17,7 +17,7 @@ from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import FrameworkBugError
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
@@ -339,7 +339,7 @@ class BlobFetch(BaseTransform):
     name = "blob_fetch"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:9a34b36970aa9a49"
+    source_file_hash: str | None = "sha256:94b2237e1f245cf9"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True
@@ -430,10 +430,22 @@ class BlobFetch(BaseTransform):
                 issue_code=None,
                 summary="Fetch an HTTP(S) URL into the run payload store and emit a blob reference plus fetch metadata.",
                 composer_hints=(
-                    "Use blob_fetch when rows contain document URLs and downstream parser transforms should consume blob_ref, not raw bytes.",
-                    "blob_fetch does not parse content; chain a registered parser after it — blob_csv_expand for CSV, blob_json_expand for JSON or JSONL, blob_text_expand for plain text.",
-                    "allowed_content_types is a strict exact MIME allowlist; add operator-approved types explicitly.",
-                    "http.abuse_contact and http.fetch_reason are mandatory and sent as wire-visible headers.",
+                    ComposerHint(
+                        "Use blob_fetch when rows contain document URLs and downstream parser transforms should consume blob_ref, not raw bytes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "blob_fetch does not parse content; chain a registered parser after it — blob_csv_expand for CSV, blob_json_expand for JSON or JSONL, blob_text_expand for plain text.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "allowed_content_types is a strict exact MIME allowlist; add operator-approved types explicitly.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "http.abuse_contact and http.fetch_reason are mandatory and sent as wire-visible headers.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

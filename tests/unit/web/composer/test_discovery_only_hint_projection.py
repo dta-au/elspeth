@@ -1,4 +1,4 @@
-"""Only server-attributed discovery results receive offer projection."""
+"""Offer projection uses server-attributed cards and post-call envelopes."""
 
 from __future__ import annotations
 
@@ -84,6 +84,30 @@ def _transcript(name: str, result: object, variant: ToolResultVariant = ToolResu
     return AdvisorVisibleTranscript(
         request="request", binding="binding", provider_json=json.dumps({"events": [event]}), semantic_binding="semantic"
     )
+
+
+@pytest.mark.parametrize("tool", ["set_source", "diff_pipeline"])
+def test_post_call_hints_follow_each_offer_without_changing_nested_data(tool: str) -> None:
+    nested = {"post_call_hints": ["user data"]}
+    result = _completed(success=True, data=nested)
+    result["post_call_hints"] = [
+        {"text": "Always", "requires_tools": []},
+        {"text": "Both", "requires_tools": ["inspect_source", "preview_pipeline"]},
+    ]
+    message = _message(tool, result)
+    transcript = _transcript(tool, result)
+    partial = frozenset({"inspect_source"})
+    full = partial | {"preview_pipeline"}
+    [delivered] = project_request_messages([message], partial)
+    assert json.loads(delivered["content"]) == {**result, "post_call_hints": ["Always"]}
+    for projected, expected in (
+        (project_advisor_transcript(transcript), ["Always"]),
+        (project_hatch_transcript(transcript, full), ["Always", "Both"]),
+    ):
+        [event] = json.loads(projected.provider_json)["events"]
+        assert json.loads(event["content"]) == {**result, "post_call_hints": expected}
+    assert message == _message(tool, result)
+    assert transcript == _transcript(tool, result)
 
 
 @pytest.mark.parametrize("position", ["top", "nested", "content_string"])

@@ -60,6 +60,7 @@ from elspeth.contracts.coordination import (
 )
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, FollowerSeatDeadError, RunMembershipLostError, RunWorkerEvictedError
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_capabilities import WebConfigAuthority
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.dag.group_bindings import GroupBindingRegistry
@@ -187,7 +188,7 @@ class _UncalledBatchTransform:
         return None
 
     @classmethod
-    def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[str, ...]:
+    def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[ComposerHint, ...]:
         return ()
 
 

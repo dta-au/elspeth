@@ -33,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import AuditCharacteristic
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import PipelineRow
@@ -244,7 +244,7 @@ class AzureContentUnderstanding(AzureAnalyzeTransform):
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
     # Placeholder must be a sha256: literal so the hash normalizer matches it; recomputed by scripts/cicd/plugin_hash.
-    source_file_hash: str | None = "sha256:d22104c803766847"
+    source_file_hash: str | None = "sha256:611376ac73514c74"
     config_model = AzureContentUnderstandingConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -432,11 +432,26 @@ class AzureContentUnderstanding(AzureAnalyzeTransform):
                     "facets. Async analyze, fully audited."
                 ),
                 composer_hints=(
-                    "source_mode chooses how the file is read: 'url' (a reachable/SAS URL in source_field) or 'base64'.",
-                    "analyzer_id selects the analyzer: prebuilt-read/layout/documentSearch, prebuilt-invoice/receipt/idDocument, prebuilt-audioSearch/videoSearch, or a custom analyzer id.",
-                    "Configure at least one output: content_field (markdown), fields_field (extracted fields as plain values), metadata_field and/or extract.{tables,pages,...}.",
-                    "Generative analyzers need model deployments on the resource (or model_deployments); prebuilt-read and prebuilt-layout do not.",
-                    "Analysis is external and non-deterministic; route on_error to a quarantine sink. Malformed Azure responses fail closed.",
+                    ComposerHint(
+                        "source_mode chooses how the file is read: 'url' (a reachable/SAS URL in source_field) or 'base64'.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "analyzer_id selects the analyzer: prebuilt-read/layout/documentSearch, prebuilt-invoice/receipt/idDocument, prebuilt-audioSearch/videoSearch, or a custom analyzer id.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Configure at least one output: content_field (markdown), fields_field (extracted fields as plain values), metadata_field and/or extract.{tables,pages,...}.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Generative analyzers need model deployments on the resource (or model_deployments); prebuilt-read and prebuilt-layout do not.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Analysis is external and non-deterministic; route on_error to a quarantine sink. Malformed Azure responses fail closed.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

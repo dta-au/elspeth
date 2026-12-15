@@ -12,6 +12,7 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.composer.discovery_cache import make_cache_key
 from elspeth.web.composer.hint_requirements import COMPOSER_TOOL_NAMES, validate_hint_requirements
 from elspeth.web.composer.pipeline_planner import planner_tool_definitions
@@ -28,6 +29,19 @@ def test_csv_source_hints_declare_tool_requirements() -> None:
     assert type(assistance.composer_hints[2]) is not str
     assert assistance.composer_hints[2].requires_tools == frozenset({"inspect_source"})
     assert assistance.composer_hints[6].requires_tools == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("kind", "name", "phrase", "required"),
+    [
+        ("sink", "database", "composer preview", "preview_pipeline"),
+        ("transform", "web_scrape", "when discovery lists it", "list_transforms"),
+    ],
+)
+def test_catalog_guidance_declares_its_discovery_tool(kind: PluginKind, name: str, phrase: str, required: str) -> None:
+    card = create_catalog_service().get_schema(kind, name)
+    [hint] = [hint for hint in card.composer_hints if phrase in hint.text]
+    assert hint.requires_tools == frozenset({required})
 
 
 def test_unknown_required_tool_fails_closed() -> None:

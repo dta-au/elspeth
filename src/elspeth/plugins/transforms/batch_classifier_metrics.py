@@ -12,7 +12,7 @@ from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -177,7 +177,7 @@ class BatchClassifierMetrics(BaseTransform):
     name = "batch_classifier_metrics"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a249ce5e1eb62230"
+    source_file_hash: str | None = "sha256:444ccfe93d3a292a"
     config_model = BatchClassifierMetricsConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -216,11 +216,23 @@ class BatchClassifierMetrics(BaseTransform):
                 issue_code=None,
                 summary="Computes classifier accuracy, confusion counts, and precision/recall/F1 metrics for a batch.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_classifier_metrics under aggregations with a trigger; it emits metric summary rows.",
-                    "actual_field and predicted_field must be distinct scalar label fields.",
-                    "Set positive_label only for binary metrics; macro, micro, and weighted metrics are always computed.",
-                    "Output is classifier metrics, not per-row predictions; downstream fields should reference the metric keys.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_classifier_metrics under aggregations with a trigger; it emits metric summary rows.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint("actual_field and predicted_field must be distinct scalar label fields.", requires_tools=frozenset()),
+                    ComposerHint(
+                        "Set positive_label only for binary metrics; macro, micro, and weighted metrics are always computed.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Output is classifier metrics, not per-row predictions; downstream fields should reference the metric keys.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

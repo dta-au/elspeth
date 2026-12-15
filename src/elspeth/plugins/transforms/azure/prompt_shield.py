@@ -19,7 +19,7 @@ from pydantic import Field
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import (
     CapabilityDeclaration,
     ControlRole,
@@ -136,7 +136,7 @@ class AzurePromptShield(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f4b81d89abde328e"
+    source_file_hash: str | None = "sha256:9587ca6ce6a2d3ce"
     config_model = AzurePromptShieldConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "prompt-shield", "security")
@@ -169,12 +169,28 @@ class AzurePromptShield(BaseAzureSafetyTransform):
                 issue_code=None,
                 summary="Uses Azure Prompt Shield to detect jailbreak and prompt-injection attacks.",
                 composer_hints=(
-                    "Choose analysis_type deliberately: both requests two analyses and may incur both analysis costs, but sends one audited HTTP call.",
-                    "Use user_prompt for direct user text; use document for retrieved context or untrusted documents.",
-                    "Set fields to the string fields to inspect, or 'all' only when every string field should be scanned.",
-                    "A field-scoped shield proves coverage only for declared model inputs; required_input_fields omitted or [] is unprovable unless a dominating all-fields shield scans every field.",
-                    "Detected attacks return errors; route on_error to quarantine or security review.",
-                    "Malformed Azure responses fail closed instead of passing suspicious content through.",
+                    ComposerHint(
+                        "Choose analysis_type deliberately: both requests two analyses and may incur both analysis costs, but sends one audited HTTP call.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use user_prompt for direct user text; use document for retrieved context or untrusted documents.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set fields to the string fields to inspect, or 'all' only when every string field should be scanned.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "A field-scoped shield proves coverage only for declared model inputs; required_input_fields omitted or [] is unprovable unless a dominating all-fields shield scans every field.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Detected attacks return errors; route on_error to quarantine or security review.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "Malformed Azure responses fail closed instead of passing suspicious content through.", requires_tools=frozenset()
+                    ),
                 ),
             )
         return None

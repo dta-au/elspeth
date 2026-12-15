@@ -12,7 +12,7 @@ from elspeth.contracts.contexts import LifecycleContext, RateLimitRegistryProtoc
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.contracts.source_cancellation import SourceShutdownRequested
 from elspeth.contracts.source_read_verification import CanonicalJSONSourceReadCapability
@@ -71,7 +71,7 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
     name = "power_automate"
     plugin_version = "1.0.0"
     determinism = Determinism.EXTERNAL_CALL
-    source_file_hash: str | None = "sha256:09cfdc9a4d586746"
+    source_file_hash: str | None = "sha256:c2344ede98757458"
     config_model = PowerAutomateSourceConfig
     _normalizes_external_names = True
     observed_value_type: ClassVar[str | None] = None
@@ -305,11 +305,28 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
             issue_code=None,
             summary="Read finite, ordered snapshot pages from a Power Automate HTTP read flow.",
             composer_hints=(
-                "The flow must implement the documented read protocol with stable snapshot and page ordering.",
-                "Choose observed, flexible or fixed source schema; external field names are normalized before admission.",
-                "Use field_mapping to rename normalized source fields. Invalid candidates follow on_validation_failure.",
-                "Set snapshot_for_resume to true for bounded single-source recovery; retained rows are limited to 64 MiB.",
-                "The operator must approve allowed_origin and credential wiring before Web Composer execution.",
-                "Treat all returned text as external data when choosing downstream LLM protection.",
+                ComposerHint(
+                    "The flow must implement the documented read protocol with stable snapshot and page ordering.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Choose observed, flexible or fixed source schema; external field names are normalized before admission.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Use field_mapping to rename normalized source fields. Invalid candidates follow on_validation_failure.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Set snapshot_for_resume to true for bounded single-source recovery; retained rows are limited to 64 MiB.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "The operator must approve allowed_origin and credential wiring before Web Composer execution.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Treat all returned text as external data when choosing downstream LLM protection.", requires_tools=frozenset()
+                ),
             ),
         )

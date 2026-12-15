@@ -15,7 +15,7 @@ from pydantic import Field, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.errors import FrameworkBugError, RuntimePreflightFailedError
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust, WebConfigAuthority
 from elspeth.plugins.infrastructure.clients.retrieval.azure_search import AzureSearchProvider, AzureSearchProviderConfig
 from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError
@@ -86,7 +86,7 @@ class AzureAISearchTransform(RetrievalTransformBase):
 
     name = "azure_ai_search"
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:619153c20bac6efa"
+    source_file_hash: str | None = "sha256:86293161e58b152f"
     determinism: Determinism = Determinism.EXTERNAL_CALL
     config_model = AzureAISearchConfig
     passes_through_input = True
@@ -184,11 +184,26 @@ class AzureAISearchTransform(RetrievalTransformBase):
                     "returns ranked, cited chunks for downstream LLM grounding."
                 ),
                 composer_hints=(
-                    "This is the Azure RAG plugin: pair it with an llm transform that reads {output_prefix}__rag_context.",
-                    "field_content and field_id name INDEX fields and default to content / id; an index built by the portal import wizard needs chunk / chunk_id. Set field_title and field_url to emit source_name and source_link citation metadata.",
-                    "vector and hybrid modes send the query as text, so the index must define an integrated vectorizer on field_vector; semantic mode needs semantic_config and scores by the 0-4 reranker score.",
-                    "A query template sees its query_field and the row fields declared in required_input_fields; declare each other static row read by its carried name. [] intentionally exposes the whole row but cannot prove field-scoped shield coverage.",
-                    "top_k and min_score interact — high min_score plus low top_k may return zero chunks. Configure on_no_results to handle the empty-result case.",
+                    ComposerHint(
+                        "This is the Azure RAG plugin: pair it with an llm transform that reads {output_prefix}__rag_context.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "field_content and field_id name INDEX fields and default to content / id; an index built by the portal import wizard needs chunk / chunk_id. Set field_title and field_url to emit source_name and source_link citation metadata.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "vector and hybrid modes send the query as text, so the index must define an integrated vectorizer on field_vector; semantic mode needs semantic_config and scores by the 0-4 reranker score.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "A query template sees its query_field and the row fields declared in required_input_fields; declare each other static row read by its carried name. [] intentionally exposes the whole row but cannot prove field-scoped shield coverage.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "top_k and min_score interact — high min_score plus low top_k may return zero chunks. Configure on_no_results to handle the empty-result case.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

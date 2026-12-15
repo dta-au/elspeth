@@ -33,7 +33,7 @@ from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identifiers import validate_field_names
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import WebConfigAuthority
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
@@ -932,7 +932,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:00c2c6f9882a584a"
+    source_file_hash: str | None = "sha256:85af021e9d83a4c4"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -967,12 +967,27 @@ class AWSS3Source(BaseSource):
             issue_code=None,
             summary="Loads bounded CSV, JSON, or JSONL rows from a pre-existing AWS S3 object.",
             composer_hints=(
-                "Use the AWS default credential chain; never place access keys or session tokens in pipeline options.",
-                "Use endpoint_url only for trusted CLI or batch S3-compatible endpoints; web-authored endpoint overrides are rejected.",
-                "Choose format explicitly; csv uses csv_options, while json and jsonl use json_options.",
-                "Reference a real pre-existing S3 bucket and object key; this source does not create source data.",
-                "Use field_mapping only to override normalized field names at the source boundary.",
-                "Route validation failures to a quarantine sink unless deliberate discard is acceptable.",
+                ComposerHint(
+                    "Use the AWS default credential chain; never place access keys or session tokens in pipeline options.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Use endpoint_url only for trusted CLI or batch S3-compatible endpoints; web-authored endpoint overrides are rejected.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Choose format explicitly; csv uses csv_options, while json and jsonl use json_options.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Reference a real pre-existing S3 bucket and object key; this source does not create source data.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Use field_mapping only to override normalized field names at the source boundary.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Route validation failures to a quarantine sink unless deliberate discard is acceptable.", requires_tools=frozenset()
+                ),
             ),
         )
 

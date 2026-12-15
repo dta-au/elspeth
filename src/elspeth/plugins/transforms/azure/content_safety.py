@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import (
     CapabilityDeclaration,
     ControlRole,
@@ -163,7 +163,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:20e51c74725215d4"
+    source_file_hash: str | None = "sha256:1a3f712cad1ce477"
     config_model = AzureContentSafetyConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "content-safety", "moderation")
@@ -408,10 +408,22 @@ class AzureContentSafety(BaseAzureSafetyTransform):
                 issue_code=None,
                 summary="Score text against Azure Content Safety categories (hate, violence, sexual, self_harm). 0-6 severity scale; rows flagged when any threshold is exceeded.",
                 composer_hints=(
-                    "Thresholds use OR logic: a row is flagged when ANY category exceeds its threshold. Tighten thresholds individually, not globally.",
-                    "Every category threshold (hate, violence, sexual, self_harm) is required, with no default — set each one from the audit policy. Lower values are stricter.",
-                    "Category moderation can block remote text that exceeds configured severity thresholds, but remote content remains untrusted; apply prompt-injection defenses before sending it to an LLM.",
-                    "The transform records the full per-category response in audit, not just the flag — verify this is visible before declaring success.",
+                    ComposerHint(
+                        "Thresholds use OR logic: a row is flagged when ANY category exceeds its threshold. Tighten thresholds individually, not globally.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Every category threshold (hate, violence, sexual, self_harm) is required, with no default — set each one from the audit policy. Lower values are stricter.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Category moderation can block remote text that exceeds configured severity thresholds, but remote content remains untrusted; apply prompt-injection defenses before sending it to an LLM.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "The transform records the full per-category response in audit, not just the flag — verify this is visible before declaring success.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

@@ -15,6 +15,7 @@ import pytest
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService, PluginKind
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
@@ -225,7 +226,7 @@ class _Catalog:
         plugin_name: str,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         return ()
 
 

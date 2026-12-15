@@ -163,7 +163,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4c5a891d56eaf295"
+    source_file_hash: str | None = "sha256:b3cdafd5d5d1ffa3"
     # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -779,7 +779,7 @@ class CSVSource(BaseSource):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         # Trigger: operator/LLM declared a fixed schema without first
         # observing the actual columns. The validator can't catch this
         # because the schema is *structurally* valid — it's just likely
@@ -791,8 +791,11 @@ class CSVSource(BaseSource):
             return ()
         if "mode" in schema and schema["mode"] == "fixed":
             return (
-                "You declared schema.mode: 'fixed'. Did you call inspect_source first? "
-                "Fixed mode rejects nonconforming rows, including unexpected columns; "
-                "on_validation_failure selects quarantine or audited discard. It does not project columns away.",
+                ComposerHint(
+                    "You declared schema.mode: 'fixed'. Did you call inspect_source first? "
+                    "Fixed mode rejects nonconforming rows, including unexpected columns; "
+                    "on_validation_failure selects quarantine or audited discard. It does not project columns away.",
+                    requires_tools=frozenset({"inspect_source"}),
+                ),
             )
         return ()

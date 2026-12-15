@@ -3,11 +3,11 @@
 Done-bar item 3 for composer-jit-hints Phase 1 (see
 ``.claude/plans/composer-llm-drifting-hollerith.md``): the
 ``post_call_hints`` envelope is present on ``set_source`` /
-``upsert_node`` / ``patch_*_options`` responses for the 6 plugins that
+``upsert_node`` / ``patch_*_options`` responses for the plugins that
 override ``get_post_call_hints``, and absent otherwise.
 
 The unit-level test (``tests/unit/web/composer/test_post_call_hints.py``)
-drives ``_attach_post_call_hints`` with a MagicMock catalog — it
+drives ``_attach_post_call_hints`` with a stub catalog — it
 exercises the wiring but not the catalog→plugin dispatch. This
 integration test drives the same wiring through the *real* catalog
 (``CatalogServiceImpl`` with the production ``PluginManager``) against
@@ -22,8 +22,10 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.service import CatalogServiceImpl
+from elspeth.web.composer.hint_projection import project_wire_result
 from elspeth.web.composer.state import (
     CompositionState,
     PipelineMetadata,
@@ -135,7 +137,15 @@ def test_post_call_hints_envelope_populated_for_hinted_plugins(
     assert "post_call_hints" in payload, (
         f"to_dict() omitted post_call_hints despite a populated tuple for {plugin_type}/{plugin_name} — emission rule broken."
     )
-    serialised: list[str] = payload["post_call_hints"]
+    assert payload["post_call_hints"] == [hint.to_wire() for hint in result.post_call_hints]
+    without_inspect = project_wire_result(payload, frozenset(), tool_name, ToolResultVariant.COMPLETED)
+    delivered = project_wire_result(payload, frozenset({"inspect_source"}), tool_name, ToolResultVariant.COMPLETED)
+    if plugin_type == "source":
+        assert "post_call_hints" not in without_inspect
+    else:
+        assert without_inspect == delivered
+    serialised = delivered["post_call_hints"]
+    assert serialised == [hint.text for hint in result.post_call_hints]
     assert any(expected_substring in hint for hint in serialised), (
         f"{plugin_type}/{plugin_name} hint set {serialised!r} does not contain "
         f"the expected substring {expected_substring!r}; the override's hint text "

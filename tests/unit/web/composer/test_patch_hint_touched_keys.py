@@ -14,6 +14,7 @@ from typing import Literal
 
 import pytest
 
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.sources.json_source import JSONSource
@@ -75,13 +76,14 @@ def _call(surface: Surface, tool: str, arguments: dict[str, object], state: Comp
     return execute_tool(tool, arguments, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
 
 
-def _fixed_schema_hints(plugin_cls: type[CSVSource] | type[JSONSource]) -> tuple[str, ...]:
+def _fixed_schema_hints(plugin_cls: type[CSVSource] | type[JSONSource]) -> tuple[ComposerHint, ...]:
     hints = plugin_cls.get_post_call_hints(tool_name="patch_source_options", config_snapshot={"schema": _FIXED_SCHEMA})
     assert len(hints) == 1
+    assert hints[0].requires_tools == frozenset({"inspect_source"})
     return hints
 
 
-def _json_array_hints() -> tuple[str, ...]:
+def _json_array_hints() -> tuple[ComposerHint, ...]:
     hints = JSONSink.get_post_call_hints(
         tool_name="patch_output_options", config_snapshot={"format": "json", "on_write_failure": "discard"}
     )

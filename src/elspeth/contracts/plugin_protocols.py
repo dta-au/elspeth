@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.data import PluginSchema
     from elspeth.contracts.diversion import RowDiversion, SinkWriteResult
     from elspeth.contracts.field_spelling import SourceFieldRenames
-    from elspeth.contracts.plugin_assistance import PluginAssistance
+    from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
     from elspeth.contracts.results import SourceRow, TransformResult
     from elspeth.contracts.schema_contract import OutputFieldDeclaration, PipelineRow, SchemaContract
     from elspeth.contracts.sink import OutputValidationResult
@@ -137,7 +137,7 @@ class _PluginAssistanceHooks(Protocol):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple["ComposerHint", ...]:
         """Return forward-looking hints conditional on the just-set config."""
         ...
 

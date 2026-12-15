@@ -1733,15 +1733,23 @@ class TestSkillFollowsCurrentToolBehaviour:
 
     def test_unchanged_result_and_hints_are_taught_as_the_server_sends_them(self) -> None:
         # tool_batch._unapplied_admission appends a server-authored hint to a
-        # no-op result, so hints are not only plugin-authored.
-        from elspeth.web.composer import tool_batch
+        # no-op result, so hints are not only plugin-authored. The skill's rule for
+        # reading post-call hints must name the phrase that hint is built from, so
+        # the hint and the guidance cannot drift apart.
+        from scripts.cicd.composer_teaching import owned_teaching_text, teaching_blocks
+
+        from elspeth.web.composer.hint_requirements import COMPOSER_TOOL_NAMES
+        from elspeth.web.composer.tool_batch import NO_CHANGE_HINT_KEY_PHRASE, NO_CHANGE_HINT_TEXT
 
         flattened = " ".join(SYSTEM_PROMPT.split())
 
         assert "`post_call_hints` are plugin-authored next steps" not in flattened
         assert "advisory next-step notes from the plugin or the server" in flattened
-        assert "saying the pipeline is unchanged and no proposal was submitted" in flattened
-        assert "The pipeline is unchanged; no proposal was submitted for approval." in Path(tool_batch.__file__).read_text()
+        assert NO_CHANGE_HINT_KEY_PHRASE in NO_CHANGE_HINT_TEXT
+        blocks = teaching_blocks(build_system_prompt(None), COMPOSER_TOOL_NAMES, site="system-prompt")
+        hint_rule = " ".join(owned_teaching_text(blocks, "envelope", "*", "post_call_hints[].text").split())
+        assert hint_rule, "no taught passage owns post_call_hints[].text"
+        assert NO_CHANGE_HINT_KEY_PHRASE in hint_rule
 
     def test_edit_table_sends_an_edgeless_pipeline_to_splice(self) -> None:
         flattened = " ".join(SYSTEM_PROMPT.split())

@@ -220,8 +220,8 @@ async def test_diff_uses_request_start_and_resets_for_next_request(
     assert "post_call_hints" not in payloads[0]
     if explicit_approval:
         assert len(payloads[1]["post_call_hints"]) == 1
-        assert "not applied" in payloads[1]["post_call_hints"][0]
-        assert "pending approval" in payloads[1]["post_call_hints"][0]
+        assert "not applied" in payloads[1]["post_call_hints"][0]["text"]
+        assert "pending approval" in payloads[1]["post_call_hints"][0]["text"]
     else:
         assert "post_call_hints" not in payloads[1]
 

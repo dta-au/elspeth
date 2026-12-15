@@ -13,7 +13,7 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -87,7 +87,7 @@ class BatchTopK(BaseTransform):
     name = "batch_top_k"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1d3cfb23e9f4708c"
+    source_file_hash: str | None = "sha256:bdc950794558365f"
     config_model = BatchTopKConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -127,11 +127,24 @@ class BatchTopK(BaseTransform):
                 issue_code=None,
                 summary="Reports the most frequent scalar values in a batch.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_top_k under aggregations with a trigger; it summarizes a flushed batch.",
-                    "field must be scalar data such as str, int, float, bool, or None; arrays and objects are invalid.",
-                    "Set include_missing=True only when missing values should appear in top_values.",
-                    "Output is top-value summary row(s), not the original rows; group_by partitions the summary.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_top_k under aggregations with a trigger; it summarizes a flushed batch.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "field must be scalar data such as str, int, float, bool, or None; arrays and objects are invalid.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set include_missing=True only when missing values should appear in top_values.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "Output is top-value summary row(s), not the original rows; group_by partitions the summary.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

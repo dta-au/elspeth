@@ -14,7 +14,7 @@ from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
 from elspeth.contracts.field_collision import detect_field_collisions
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -176,7 +176,7 @@ class BatchOutlierAnnotator(BaseTransform):
     name = "batch_outlier_annotator"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d399987b55a5358a"
+    source_file_hash: str | None = "sha256:99414cdc794fe1cf"
     config_model = BatchOutlierAnnotatorConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -219,14 +219,32 @@ class BatchOutlierAnnotator(BaseTransform):
                 issue_code=None,
                 summary="Annotates finite numeric rows with batch z-score and robust-z outlier fields.",
                 composer_hints=(
-                    "Use batch_outlier_annotator under aggregations with a trigger; it needs the batch distribution.",
-                    f"An aggregation trigger count above {MAX_BATCH_ROWS} is refused before the run; a flush over "
-                    f"{MAX_BATCH_ROWS} buffered rows fails the whole batch (batch_too_large), so do not rely on an "
-                    "end-of-source flush (omitted trigger) when the input can exceed it.",
-                    "value_field must be numeric; missing and non-finite values are skipped and reported, and a present non-numeric value fails the whole batch.",
-                    "output_prefix creates many annotation fields, so choose a prefix that cannot collide with input fields; an input row already carrying one fails the whole batch.",
-                    "It emits one annotated row per finite input value and may drop skipped rows from success output.",
-                    "Use output_mode: transform; skipped invalid rows prevent the one-row-per-buffered-row guarantee required by passthrough. A failed batch applies on_error to all buffered rows; discard records quarantine outcomes.",
+                    ComposerHint(
+                        "Use batch_outlier_annotator under aggregations with a trigger; it needs the batch distribution.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        f"An aggregation trigger count above {MAX_BATCH_ROWS} is refused before the run; a flush over "
+                        f"{MAX_BATCH_ROWS} buffered rows fails the whole batch (batch_too_large), so do not rely on an "
+                        "end-of-source flush (omitted trigger) when the input can exceed it.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "value_field must be numeric; missing and non-finite values are skipped and reported, and a present non-numeric value fails the whole batch.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "output_prefix creates many annotation fields, so choose a prefix that cannot collide with input fields; an input row already carrying one fails the whole batch.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "It emits one annotated row per finite input value and may drop skipped rows from success output.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use output_mode: transform; skipped invalid rows prevent the one-row-per-buffered-row guarantee required by passthrough. A failed batch applies on_error to all buffered rows; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

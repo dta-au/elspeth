@@ -24,7 +24,7 @@ from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
@@ -353,7 +353,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5866ff265cf26788"
+    source_file_hash: str | None = "sha256:52a6495209ff2aca"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -415,12 +415,29 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
                 issue_code=None,
                 summary="Upserts rows into Microsoft Dataverse via OData using an alternate key.",
                 composer_hints=(
-                    "Dataverse sink supports upsert mode only; alternate_key must be one of the field_mapping target columns.",
-                    "field_mapping maps pipeline field names to Dataverse column names and must not produce duplicate targets.",
-                    "lookups map pipeline fields to navigation-property bindings; avoid collisions with field_mapping targets.",
-                    "environment_url must be HTTPS and within the allowed Dataverse domain patterns.",
-                    "Alternate-key values must be non-empty strings at write time; an empty or non-string key crashes the run (it cannot form a valid OData URL).",
-                    "Every failed write raises so the engine retries or aborts: row client errors (400/404/409/412/422), auth/authz (401/403), rate limit (429) and 5xx alike. Dataverse errors are not yet classified per row, so on_write_failure never routes them; fix the rows or mapping and rerun.",
+                    ComposerHint(
+                        "Dataverse sink supports upsert mode only; alternate_key must be one of the field_mapping target columns.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "field_mapping maps pipeline field names to Dataverse column names and must not produce duplicate targets.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "lookups map pipeline fields to navigation-property bindings; avoid collisions with field_mapping targets.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "environment_url must be HTTPS and within the allowed Dataverse domain patterns.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "Alternate-key values must be non-empty strings at write time; an empty or non-string key crashes the run (it cannot form a valid OData URL).",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Every failed write raises so the engine retries or aborts: row client errors (400/404/409/412/422), auth/authz (401/403), rate limit (429) and 5xx alike. Dataverse errors are not yet classified per row, so on_write_failure never routes them; fix the rows or mapping and rerun.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

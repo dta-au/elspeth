@@ -63,7 +63,7 @@ from elspeth.contracts.trust_boundary import trust_boundary
 if TYPE_CHECKING:
     from elspeth.contracts.contexts import LifecycleContext, SinkContext, SourceContext, TransformContext
     from elspeth.contracts.header_modes import HeaderMode
-    from elspeth.contracts.plugin_assistance import PluginAssistance
+    from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
     from elspeth.contracts.plugin_semantics import (
         InputSemanticRequirements,
         OutputSemanticDeclaration,
@@ -2027,7 +2027,7 @@ class BaseTransform(ABC):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         """Return forward-looking hints conditional on the just-set config.
 
         Called by the composer MCP tool layer after a successful
@@ -2043,8 +2043,9 @@ class BaseTransform(ABC):
         in the validator subsystem. Hints are local to the plugin's
         own config.
 
-        Default returns an empty tuple. Same audit-hash discipline as
-        ``get_agent_assistance``: advisory coaching, not contract.
+        Declare every tool a hint needs in ``requires_tools``. Composer
+        withholds the hint unless the recipient can use all of them.
+        The default empty tuple adds no hints.
         """
         return ()
 
@@ -2599,7 +2600,7 @@ class BaseSink(ABC, SinkEffectContract):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         """Return forward-looking hints conditional on the just-set sink config.
 
         See ``BaseTransform.get_post_call_hints`` for the full contract.
@@ -3012,7 +3013,7 @@ class BaseSource(ABC):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         """Return forward-looking hints conditional on the just-set source config.
 
         See ``BaseTransform.get_post_call_hints`` for the full contract.

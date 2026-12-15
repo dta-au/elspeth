@@ -19,7 +19,7 @@ from elspeth.contracts import Determinism, PluginSchema, SourceRow
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.json_parser import check_json_depth
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
@@ -149,7 +149,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c024cb21396eb80f"
+    source_file_hash: str | None = "sha256:20e5c5eccdcfbcf3"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -688,13 +688,34 @@ class JSONSource(BaseSource):
                 issue_code=None,
                 summary="Load rows from a JSON file. Supports JSON-array and JSONL (newline-delimited) formats; can target a nested array via data_key.",
                 composer_hints=(
-                    "Format auto-detects from extension (.json vs .jsonl); set 'format' explicitly only if extension is misleading.",
-                    "JSON arrays nested under a key require 'data_key'; otherwise the top-level value must be an array.",
-                    "Same schema-mode rules as csv: default to 'observed' unless the user asked to project to a smaller schema.",
-                    "JSON object keys are normalized to lowercase identifiers at the source boundary (TicketID -> ticketid). Declare the normalized form, or keep an original key via field_mapping: {normalized: Original}; other declared names are rejected at config time.",
-                    "JSONL is resumable, line-by-line; JSON-array is loaded into memory in one pass — pick JSONL for large inputs.",
-                    "If you have been asked to generate JSON rows yourself (the invented_source path): emit a top-level JSON array of objects (or JSONL with one object per line). Every object must carry the same keys you intend downstream nodes to consume.",
-                    'Declare generated JSON keys in `schema.fields` or `schema.guaranteed_fields`. Do not wrap generated content in `{"results": [...]}` or any other envelope — emit the bare array so `data_key` is unnecessary.',
+                    ComposerHint(
+                        "Format auto-detects from extension (.json vs .jsonl); set 'format' explicitly only if extension is misleading.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "JSON arrays nested under a key require 'data_key'; otherwise the top-level value must be an array.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Same schema-mode rules as csv: default to 'observed' unless the user asked to project to a smaller schema.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "JSON object keys are normalized to lowercase identifiers at the source boundary (TicketID -> ticketid). Declare the normalized form, or keep an original key via field_mapping: {normalized: Original}; other declared names are rejected at config time.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "JSONL is resumable, line-by-line; JSON-array is loaded into memory in one pass — pick JSONL for large inputs.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "If you have been asked to generate JSON rows yourself (the invented_source path): emit a top-level JSON array of objects (or JSONL with one object per line). Every object must carry the same keys you intend downstream nodes to consume.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        'Declare generated JSON keys in `schema.fields` or `schema.guaranteed_fields`. Do not wrap generated content in `{"results": [...]}` or any other envelope — emit the bare array so `data_key` is unnecessary.',
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None
@@ -705,7 +726,7 @@ class JSONSource(BaseSource):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         if "schema" not in config_snapshot:
             return ()
         schema = config_snapshot["schema"]
@@ -713,7 +734,10 @@ class JSONSource(BaseSource):
             return ()
         if "mode" in schema and schema["mode"] == "fixed":
             return (
-                "You declared schema.mode: 'fixed'. Did you call inspect_source first? "
-                "Fixed mode drops every row whose keys don't exactly match the declared fields.",
+                ComposerHint(
+                    "You declared schema.mode: 'fixed'. Did you call inspect_source first? "
+                    "Fixed mode drops every row whose keys don't exactly match the declared fields.",
+                    requires_tools=frozenset({"inspect_source"}),
+                ),
             )
         return ()

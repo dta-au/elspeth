@@ -1275,7 +1275,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9b92d678dd86b84e"
+    source_file_hash: str | None = "sha256:db9e682522c99d60"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -2293,7 +2293,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         # Manual _usage / _model field declared by hand → tell them it's automatic.
         if "response_field" not in config_snapshot:
             return ()
@@ -2304,7 +2304,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
         # The first schema alias that carries a `fields` member is the one the
         # author wrote; every read stays inside this loop body so the snapshot
         # is parsed where it is still the boundary's own input.
-        for schema_key, fields_location in (("schema", "schema.fields"), ("output_schema", "output_schema.fields")):
+        for schema_key in ("schema", "output_schema"):
             if schema_key not in config_snapshot:
                 continue
             schema_snapshot = config_snapshot[schema_key]
@@ -2315,7 +2315,10 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                 declared = {field.split(":", 1)[0].strip() if isinstance(field, str) else "" for field in fields}
                 if manual_appendix & declared:
                     return (
-                        f"You declared {sorted(manual_appendix & declared)!r} in the schema, but token-usage and model-ID fields are appended automatically. Remove them from {fields_location}.",
+                        ComposerHint(
+                            "The _usage and _model fields are appended automatically to the response field; remove any you declared by hand from the schema's fields.",
+                            requires_tools=frozenset(),
+                        ),
                     )
             return ()
         return ()

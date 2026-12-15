@@ -94,7 +94,7 @@ def _resend_node() -> dict[str, Any]:
 
 
 def _notices(result: ToolResult) -> list[str]:
-    return [hint for hint in result.post_call_hints if _MARK in hint]
+    return [hint.text for hint in result.post_call_hints if _MARK in hint.text]
 
 
 def test_mutation_on_a_graph_without_an_exact_form_says_the_echo_is_omitted() -> None:

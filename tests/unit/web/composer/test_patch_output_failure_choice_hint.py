@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata
@@ -26,7 +27,7 @@ from tests.helpers.composer_tool_calls import call_declared_tool
 _SINK = "battery_out"
 
 
-def _missing_choice_hints() -> tuple[str, ...]:
+def _missing_choice_hints() -> tuple[ComposerHint, ...]:
     """The hints the JSON sink emits when the choice is absent from the snapshot.
 
     Derived from the plugin rather than copied, so the test does not pin the

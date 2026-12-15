@@ -20,7 +20,7 @@ from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import TransformSuccessReason
 from elspeth.contracts.field_collision import detect_field_collisions
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.contracts.union_merge import join_batch_contracts
@@ -132,7 +132,7 @@ class BatchReplicate(BaseTransform):
     name = "batch_replicate"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:16baea08f1c1df3b"
+    source_file_hash: str | None = "sha256:d949496ebf42fd8a"
     config_model = BatchReplicateConfig
     is_batch_aware = True  # CRITICAL: Engine buffers rows for batch processing
     # Not passthrough-capable: each row asks for its own number of copies.
@@ -182,11 +182,25 @@ class BatchReplicate(BaseTransform):
                 issue_code=None,
                 summary="Replicates rows within an aggregation batch based on a copy-count field.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_replicate under aggregations with output_mode=transform so emitted copies become new tokens.",
-                    "copies_field must be an int when present: a row without the field uses default_copies, a present non-int value (null included) fails the whole batch, and integers outside 1..max_copies are quarantined.",
-                    "include_copy_index=True adds copy_index and an input row already carrying copy_index fails the whole batch, so avoid input fields with that name or disable it.",
-                    "This expands row count and can drop invalid source rows from the successful output.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_replicate under aggregations with output_mode=transform so emitted copies become new tokens.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "copies_field must be an int when present: a row without the field uses default_copies, a present non-int value (null included) fails the whole batch, and integers outside 1..max_copies are quarantined.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "include_copy_index=True adds copy_index and an input row already carrying copy_index fails the whole batch, so avoid input fields with that name or disable it.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "This expands row count and can drop invalid source rows from the successful output.", requires_tools=frozenset()
+                    ),
                 ),
             )
         return None

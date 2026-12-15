@@ -342,7 +342,7 @@ class LineExplode(BaseTransform):
     name = "line_explode"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:25cd21caa2c36295"
+    source_file_hash: str | None = "sha256:d3ee78457d2869af"
     config_model = LineExplodeConfig
     usage_when_to_use: str = (
         "Use to split one newline-framed text field into rows while preserving the rest of the input "
@@ -430,7 +430,7 @@ class LineExplode(BaseTransform):
         *,
         issue_code: str | None = None,
     ) -> PluginAssistance | None:
-        from elspeth.contracts.plugin_assistance import PluginAssistance
+        from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 
         if issue_code is None:
             return PluginAssistance(
@@ -438,10 +438,22 @@ class LineExplode(BaseTransform):
                 issue_code=None,
                 summary="Deaggregate a string field by splitting on line boundaries — emits one row per line; blank lines are retained.",
                 composer_hints=(
-                    "source_field must contain newline-framed, line-compatible, or unconstrained free text — compact text yields a single row with the whole content.",
-                    "Producer compatibility: web_scrape with format: 'markdown' or text_separator: '\\n' works; format: 'text' with whitespace separator does NOT.",
-                    "Generated text qualifies: put line_explode between an llm producer and a text sink, because the text sink writes one line per row and diverts any value containing CR or LF.",
-                    "If you need to split on a non-newline delimiter, use field_mapper + value_transform first to insert newlines.",
+                    ComposerHint(
+                        "source_field must contain newline-framed, line-compatible, or unconstrained free text — compact text yields a single row with the whole content.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Producer compatibility: web_scrape with format: 'markdown' or text_separator: '\\n' works; format: 'text' with whitespace separator does NOT.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Generated text qualifies: put line_explode between an llm producer and a text sink, because the text sink writes one line per row and diverts any value containing CR or LF.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "If you need to split on a non-newline delimiter, use field_mapper + value_transform first to insert newlines.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         if issue_code != "line_explode.source_field.line_framed_text":

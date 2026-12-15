@@ -21,6 +21,7 @@ from elspeth.contracts.enums import CreationModality, is_llm_authored_creation_m
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.plugins.sources.blob_rows import _ROW_FIELDS as _BLOB_ROWS_ROW_FIELDS
 from elspeth.plugins.sources.field_normalization import declarable_field_name
@@ -1174,11 +1175,16 @@ def _execute_set_source(
     return _mutation_result(new_state, affected, data=data)
 
 
-def _kept_description_hints(source_name: str, source: SourceSpec) -> tuple[str, ...]:
+def _kept_description_hints(source_name: str, source: SourceSpec) -> tuple[ComposerHint, ...]:
     """One fact line when a rebind kept the source's stored description; its text is never quoted."""
     if source.description is None:
         return ()
-    return (f"Source '{source_name}' kept its stored description; it may still describe the earlier file.",)
+    return (
+        ComposerHint(
+            f"Source '{source_name}' kept its stored description; it may still describe the earlier file.",
+            requires_tools=frozenset(),
+        ),
+    )
 
 
 def _execute_set_source_from_blob(
