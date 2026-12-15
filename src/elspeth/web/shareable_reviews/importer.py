@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Final, Literal, TypedDict, cast
 
 from fastapi import HTTPException, Request
 from pydantic import ValidationError
@@ -67,12 +67,14 @@ from elspeth.web.sessions.routes.composer.state import (
     SinkPathBindingRequest,
     SourceBlobRowsBindingRequest,
 )
-from elspeth.web.sessions.routes.workflow.library import LibraryStateSeeder
 from elspeth.web.shareable_reviews.file_manifest import SinkPathEntry, file_binding_from_json
 from elspeth.web.shareable_reviews.models import SharedImportResponse
 from elspeth.web.shareable_reviews.service import ShareableReviewService, ShareFileEntry
 
-__all__ = ["ImportNotAllowedError", "import_shared_snapshot"]
+if TYPE_CHECKING:
+    from elspeth.web.sessions.routes.workflow.library import LibraryStateSeeder
+
+__all__ = ["ImportArchiveFailed", "ImportNotAllowedError", "import_shared_snapshot"]
 
 _FALLBACK_TITLE = "Copy of shared pipeline"
 
@@ -97,6 +99,15 @@ class SharedImportErrorDetail(TypedDict):
 
 class ImportNotAllowedError(Exception):
     """The share link is view-only: its sharer did not allow import."""
+
+
+class ImportArchiveFailed(Exception):
+    """Mark an import error whose partially built session could not be archived."""
+
+    def __init__(self, archive_error: BaseException) -> None:
+        super().__init__("Failed to archive a partially imported session")
+        self.archive_error = archive_error
+        self.__cause__ = archive_error
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,10 +401,11 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
         )
     except BaseException as import_exc:
         # A failed import must not leave a live, half-built session behind.
-        # Preserve the original failure even if cleanup also fails.
+        # Preserve the original failure even if cleanup also fails. A
+        # cancellation or exit raised while archiving propagates unchanged.
         try:
             await session_service.archive_session(session.id)
-        except BaseException as archive_exc:
-            raise import_exc from archive_exc
+        except Exception as archive_exc:
+            raise import_exc from ImportArchiveFailed(archive_exc)
         raise
     return SharedImportResponse(session_id=session.id, state_id=seeded.id)

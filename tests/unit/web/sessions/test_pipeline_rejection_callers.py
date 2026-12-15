@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import httpx
@@ -338,7 +339,16 @@ async def test_actual_manual_rejection_keeps_authority_read_outer_cancellations_
             session_id=sid,
             proposal_id=expected.authority.row.id,
             body=RejectProposalRequest(),
-            request=Request({"type": "http", "app": app, "state": {"request_id": str(uuid4())}}),
+            request=Request(
+                {
+                    "type": "http",
+                    "app": app,
+                    "method": "POST",
+                    "path": f"/api/sessions/{sid}/proposals/{expected.authority.row.id}/reject",
+                    "route": SimpleNamespace(path="/api/sessions/{session_id}/proposals/{proposal_id}/reject"),
+                    "state": {"request_id": str(uuid4())},
+                }
+            ),
             user=UserIdentity(user_id="alice", username="alice"),
         )
     )
@@ -467,6 +477,7 @@ def proposal_events(engine, proposal_id):
         ("NO_CHANGE", "no_change"),
         ("ARGUMENT_ERROR", "validation_failed"),
         ("REQUIRED_CONTROLS_CHANGED", "policy_changed"),
+        ("BASE_CONFLICT", "base_conflict"),
     ],
 )
 async def test_actual_canonical_failure_rejects_under_registered_child_and_keeps_body(
@@ -504,7 +515,10 @@ async def test_actual_canonical_failure_rejects_under_registered_child_and_keeps
                 f"/api/sessions/{sid}/proposals/{expected.authority.row.id}/accept",
                 json={"draft_hash": expected.authority.proposal.draft_hash},
             )
-        assert response.status_code == 422
+        expected_status = 409 if code == "BASE_CONFLICT" else 422
+        assert response.status_code == expected_status
+        if code == "BASE_CONFLICT":
+            assert response.json()["detail"] == str(body)
         public_error_types = {
             "NO_CHANGE": "proposal_no_change",
             "ARGUMENT_ERROR": "proposal_argument_invalid",

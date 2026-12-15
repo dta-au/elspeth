@@ -8,6 +8,7 @@ import inspect
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from textwrap import indent
 from typing import get_type_hints
 from uuid import uuid4
 
@@ -239,6 +240,9 @@ _ENDPOINT_DECORATOR_AST_SHA256 = {
     "preview_blob_content": "c5897bd5a2da575273c9c73df0ae501968a318cb4bbd9a619a637a97bcfca192",
     "delete_blob": "38b47f8d4e607636275395970fd5db2094c5f38b30ea2d7f97bf5bf053bbeb69",
 }
+_CLOSE_REDUCTION_MODULE = "elspeth.web.sessions.http_group_reduction"
+_CLOSE_REDUCTION_CALLABLES = ("http_route_template", "preserve_http_exception_context", "reduce_for_http")
+_CLOSE_REDUCTION_IMPORT_SOURCE = f"from {_CLOSE_REDUCTION_MODULE} import {', '.join(_CLOSE_REDUCTION_CALLABLES)}\n"
 _CALLABLE_IMPORTS = {
     "binary_document_signature_matches": "elspeth.contracts.binary_documents",
     "detect_binary_document_signature": "elspeth.contracts.binary_documents",
@@ -254,6 +258,7 @@ _CALLABLE_IMPORTS = {
     "sanitize_filename": "elspeth.web.blobs.service",
     "detect_mime_type": "elspeth.web.blobs.sniff",
     "require_no_credential_material": "elspeth.web.credential_guard",
+    **dict.fromkeys(_CLOSE_REDUCTION_CALLABLES, _CLOSE_REDUCTION_MODULE),
 }
 _LOCAL_CALLABLE_AST_SHA256 = {
     "_blob_response": "2e27d8812ee67db3f2a1cfce5b254acfd7c473a5f5ea5a0da3e5738e2fd0485e",
@@ -314,10 +319,10 @@ _PRODUCTION_ENDPOINT_PREAMBLE_AST_SHA256 = {
     # delete_blob: the docstring names the idempotent, cleanup-capable contract.
     "delete_blob": "24bded45619a8b1ff30e436119136e59b1a8e8427fd205cac69cd09d3a96a04e",
 }
-_PRODUCTION_IMPORTS_AST_SHA256 = "25877b524134859c5fb7062d4d069f2916def9ecd3394cff80061bb44fb11a8b"
+_PRODUCTION_IMPORTS_AST_SHA256 = "0d004f387fd8f53f5208432d638b61309797967b4775e3768574e6344261a769"
 _DOWNLOAD_REGISTRATION = '@router.get("/{blob_id}/content", response_class=Response, responses={200: BLOB_DOWNLOAD_RESPONSE})'
-_SYNTHETIC_IMPORTS_AST_SHA256 = "94033e0618e2844484fe405c1390874e190827ea0928d790784c88ca22422c20"
-_SYNTHETIC_DELETE_IMPORTS_AST_SHA256 = "495d568047a365b64f2ea5b19dc4f628b0a881f9580b622a6b524913ed180b99"
+_SYNTHETIC_IMPORTS_AST_SHA256 = "bf22ef9fa736a3b377459ffb25425e51850ed2d339a2c51f72351e5375010eff"
+_SYNTHETIC_DELETE_IMPORTS_AST_SHA256 = "7625db99226ad98f7265fe66e5e3458a8b99c48ed3f3fc7e94783280228c0a0a"
 _ROUTER_FACTORY_SIGNATURE_AST_SHA256 = "6662cca5c620abce45dd4871654fd02fea18f10e2ebfcb15db05f466dd165115"
 _PRODUCTION_TOP_LEVEL_DEFINITIONS = (
     (ast.FunctionDef, "_blob_response"),
@@ -327,18 +332,18 @@ _PRODUCTION_TOP_LEVEL_DEFINITIONS = (
 )
 _PRODUCTION_ENDPOINT_POST_ACQUIRE_AST_SHA256 = {
     # Exact decimal quota response fields changed; lease custody and effects did not.
-    "create_blob_upload": "87a53ffacd366127e3cde8a2888f01219dae7a6480f57f1412b1b3d7ff71ebbb",
-    "create_blob_inline": "68af41a0ab9906e42c27deee68be72cc87c40732ae79f4ad292e1bd6c74b4ae1",
-    "get_blob_metadata": "6f5fecde5c973519d1f0f19cd46daa3c95365844275ad8802eb6a1963e5907e1",
+    "create_blob_upload": "9cafc3eaaf3ee766287e9d18bd7c2a07e8736ad7b6acecedf4fdf4afb75a2c43",
+    "create_blob_inline": "fe5ccc6ab61a059fa352073a40eba738d07a36bea600c1d600e9383d9f234950",
+    "get_blob_metadata": "adb9f4e1d2d73c3acf7783031fcc1b70ba31776e277458cd0d51f753284356aa",
     # The download response exposes a digest of the same fenced bytes the editor shows.
-    "download_blob_content": "8d6c7af9f77c4d1d7a8fbd44ff215ca59321781cecf2e801d4c19010bc81e465",
-    "preview_blob_content": "7ccaecad1d53f7b5db494ff1d06e9f23ead181d5b9eca977cae4eab8be957468",
-    "delete_blob": "baec4f40f5b083e876f15bace5f21536939eb9522fc1627ffc5aa02b38509a28",
+    "download_blob_content": "bae2531d9f7a98b3df3008d6cfe4efba236a83a29cc3615b1cc947db799505bc",
+    "preview_blob_content": "d81dc87f1aadd083f1e2ea6a0a3f356f2ffb1e30d4894a2216156c8d66971619",
+    "delete_blob": "bf8f97c75d40cb75d7bf6d0438e3eb9ca319b9f9970aff95e25f79841682101b",
 }
 _SYNTHETIC_ENDPOINT_POST_ACQUIRE_AST_SHA256 = {
-    "create_blob_inline": "969cd7474df122b2bf6bb171dc1854298bf4ee6ca7592f49ca4fe9f52209c3bf",
-    "download_blob_content": "8465f67db3c0f607de782d08c27bf7c04a3831acca3682f46b5ffe46a535ee01",
-    "delete_blob": "baec4f40f5b083e876f15bace5f21536939eb9522fc1627ffc5aa02b38509a28",
+    "create_blob_inline": "69a6e0df36c98eaf15ea158515a566979f587024d0c7082aaa3d78fad8a8bba4",
+    "download_blob_content": "bca11d7b1855626ebe15ce50add95e3c3c7d788b33887d984d49a7c0edcf0b21",
+    "delete_blob": "bf8f97c75d40cb75d7bf6d0438e3eb9ca319b9f9970aff95e25f79841682101b",
 }
 _ALLOWED_ROUTE_CALLABLES = {
     "create_blob_upload": frozenset(
@@ -426,6 +431,17 @@ _ALLOWED_ROUTE_CALLABLES = {
 _TRUSTED_IMPORT_SOURCE = """\
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+"""
+_SYNTHETIC_IMPORT_SOURCE = _CLOSE_REDUCTION_IMPORT_SOURCE + _TRUSTED_IMPORT_SOURCE
+_CLOSE_FINALLY_SOURCE = """\
+close_error: BaseExceptionGroup[BaseException] | None = None
+try:
+    await lease.close()
+except BaseExceptionGroup as error:
+    close_error = error
+if close_error is not None:
+    with preserve_http_exception_context(close_error):
+        raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 """
 
 _NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
@@ -882,10 +898,23 @@ def _endpoint_definition_call_violations(endpoint: ast.AsyncFunctionDef) -> list
 
 def _implicit_execution_violations(tree: ast.AST) -> list[str]:
     parents = _parent_map(tree)
+    endpoint_names = {contract.name for contract in _ENDPOINTS}
+    approved_close_contexts: set[ast.With] = set()
+    for endpoint in ast.walk(tree):
+        if not isinstance(endpoint, ast.AsyncFunctionDef) or endpoint.name not in endpoint_names:
+            continue
+        protected = _lease_protecting_try(endpoint)
+        if protected is None:
+            continue
+        lease_name, protecting_try = protected
+        if _matches_close_finally(protecting_try.finalbody, lease_name):
+            approved_close_contexts.update(node for node in _nodes_in_statements(protecting_try.finalbody) if isinstance(node, ast.With))
     violations: list[str] = []
     comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
     for candidate in ast.walk(tree):
         if isinstance(candidate, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.Yield, ast.YieldFrom)):
+            if isinstance(candidate, ast.With) and candidate in approved_close_contexts:
+                continue
             violations.append("standalone blob routes must not use unapproved implicit protocol execution")
         elif isinstance(candidate, ast.Await) and not isinstance(candidate.value, ast.Call):
             violations.append("standalone blob routes must not await non-call attacker-controlled objects")
@@ -1149,6 +1178,17 @@ def _bound_acquire(node: ast.AsyncFunctionDef) -> list[tuple[str, ast.Call, ast.
     return acquisitions
 
 
+def _lease_protecting_try(endpoint: ast.AsyncFunctionDef) -> tuple[str, ast.Try] | None:
+    acquisitions = _bound_acquire(endpoint)
+    if len(acquisitions) != 1:
+        return None
+    lease_name, _, assignment = acquisitions[0]
+    following = endpoint.body[endpoint.body.index(assignment) + 1 :]
+    if following and isinstance(following[0], ast.Try):
+        return lease_name, following[0]
+    return None
+
+
 def _effect_calls(node: ast.AsyncFunctionDef, method_name: str) -> list[ast.Call]:
     calls: list[ast.Call] = []
     for candidate in _runtime_nodes(node, root_is_scope=True):
@@ -1163,6 +1203,15 @@ def _effect_calls(node: ast.AsyncFunctionDef, method_name: str) -> list[ast.Call
 
 def _nodes_in_statements(statements: list[ast.stmt]) -> set[ast.AST]:
     return {node for statement in statements for node in _runtime_nodes(statement)}
+
+
+def _matches_close_finally(finalbody: list[ast.stmt], lease_name: str) -> bool:
+    """Require one direct close and the exact HTTP reduction of any caught group."""
+    actual = ast.Module(body=finalbody, type_ignores=[])
+    expected = ast.parse(_CLOSE_FINALLY_SOURCE)
+    expected_lease = next(node for node in ast.walk(expected) if isinstance(node, ast.Name) and node.id == "lease")
+    expected_lease.id = lease_name
+    return stable_ast_dump(actual) == stable_ast_dump(expected)
 
 
 def _directly_awaited_calls(nodes: set[ast.AST]) -> set[ast.Call]:
@@ -1469,10 +1518,11 @@ def _route_violations(tree: ast.AST, contract: _EndpointContract) -> list[str]:
         required_inputs.add("limit")
     violations.extend(_endpoint_input_binding_violations(endpoint, required_inputs))
     body_nodes = _nodes_in_statements(endpoint.body)
+    allowed_callables = _ALLOWED_ROUTE_CALLABLES[contract.name].union(_CLOSE_REDUCTION_CALLABLES)
     unexpected_callables = {
         ast.unparse(candidate.func)
         for candidate in body_nodes
-        if isinstance(candidate, ast.Call) and ast.unparse(candidate.func) not in _ALLOWED_ROUTE_CALLABLES[contract.name]
+        if isinstance(candidate, ast.Call) and ast.unparse(candidate.func) not in allowed_callables
     }
     if unexpected_callables:
         violations.append(
@@ -1689,15 +1739,7 @@ def _route_violations(tree: ast.AST, contract: _EndpointContract) -> list[str]:
     ]
     finally_nodes = _nodes_in_statements(protecting_try.finalbody)
     directly_awaited_finally = _directly_awaited_calls(finally_nodes)
-    canonical_finally = (
-        len(protecting_try.finalbody) == 1
-        and isinstance(protecting_try.finalbody[0], ast.Expr)
-        and isinstance(protecting_try.finalbody[0].value, ast.Await)
-        and isinstance(protecting_try.finalbody[0].value.value, ast.Call)
-        and _dotted_name(protecting_try.finalbody[0].value.value.func) == f"{lease_name}.close"
-        and not protecting_try.finalbody[0].value.value.args
-        and not protecting_try.finalbody[0].value.value.keywords
-    )
+    canonical_finally = _matches_close_finally(protecting_try.finalbody, lease_name)
     if len(total_closes) != 1:
         violations.append(f"{contract.name}: expected exactly one total exact {lease_name}.close() call; found {len(total_closes)}")
     elif total_closes[0].args or total_closes[0].keywords:
@@ -1705,15 +1747,8 @@ def _route_violations(tree: ast.AST, contract: _EndpointContract) -> list[str]:
     elif total_closes[0] not in directly_awaited_finally:
         violations.append(f"{contract.name}: finally must directly await exact {lease_name}.close() once")
     if not canonical_finally:
-        violations.append(f"{contract.name}: finally body must solely be exact await {lease_name}.close()")
-    canonical_close_call = (
-        protecting_try.finalbody[0].value.value
-        if canonical_finally
-        and isinstance(protecting_try.finalbody[0], ast.Expr)
-        and isinstance(protecting_try.finalbody[0].value, ast.Await)
-        and isinstance(protecting_try.finalbody[0].value.value, ast.Call)
-        else None
-    )
+        violations.append(f"{contract.name}: finally body must match the exact {lease_name} close and HTTP reduction")
+    canonical_close_call = next((call for call in total_closes if canonical_finally and call in directly_awaited_finally), None)
     if len(close_references) != 1 or canonical_close_call is None or close_references[0] is not canonical_close_call.func:
         violations.append(f"{contract.name}: {lease_name}.close reference must occur only as the canonical finally callable")
     elif isinstance(canonical_close_call.func, ast.Attribute) and isinstance(canonical_close_call.func.value, ast.Name):
@@ -1775,6 +1810,15 @@ def _prompt_text_route_violations(source: str) -> list[str]:
         ("elspeth.web.coordination.contracts", "SessionOperationKind"),
     }
     violations = [f"missing canonical import {item}" for item in sorted(required_imports - imports)]
+    reduction_imports = [
+        statement for statement in ast.walk(tree) if isinstance(statement, ast.ImportFrom) and statement.module == _CLOSE_REDUCTION_MODULE
+    ]
+    if (
+        len(reduction_imports) != 1
+        or reduction_imports[0] not in tree.body
+        or stable_ast_dump(reduction_imports[0]) != stable_ast_dump(ast.parse(_CLOSE_REDUCTION_IMPORT_SOURCE).body[0])
+    ):
+        violations.append("save_prompt_text: requires the exact canonical close reduction import")
     endpoints = _endpoint_definitions(tree, "save_prompt_text")
     if len(endpoints) != 1:
         return [*violations, "save_prompt_text must have exactly one definition"]
@@ -1806,6 +1850,14 @@ def _prompt_text_route_violations(source: str) -> list[str]:
         for statement in endpoint.body
     ):
         violations.append("lease.close must run in a finally clause")
+    protected = _lease_protecting_try(endpoint)
+    if protected is None or not _matches_close_finally(protected[1].finalbody, protected[0]):
+        violations.append("save_prompt_text: finally must match the exact lease close and HTTP reduction")
+    close_references = [
+        candidate for candidate in ast.walk(endpoint) if isinstance(candidate, ast.Attribute) and _dotted_name(candidate) == "lease.close"
+    ]
+    if len(close_references) != 1:
+        violations.append("save_prompt_text: lease.close reference must occur only as the canonical finally callable")
     return violations
 
 
@@ -1825,6 +1877,75 @@ def test_prompt_text_editor_route_gate_rejects_broken_custody(before: str, after
     source = _PROMPT_TEXT_ROUTES.read_text(encoding="utf-8")
     assert before in source
     assert _prompt_text_route_violations(source.replace(before, after, 1))
+
+
+_DELETE_CLOSE_VIOLATION = "delete_blob: finally body must match the exact lease close and HTTP reduction"
+_CLOSE_REDUCTION_RAISE = "raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))"
+_CLOSE_REDUCTION_CONTROLS = (
+    pytest.param(
+        "            if close_error is not None:\n"
+        "                with preserve_http_exception_context(close_error):\n"
+        f"                    {_CLOSE_REDUCTION_RAISE}\n",
+        "",
+        _DELETE_CLOSE_VIOLATION,
+        id="swallow_without_if",
+    ),
+    pytest.param(_CLOSE_REDUCTION_RAISE, "return", _DELETE_CLOSE_VIOLATION, id="swallow_with_return"),
+    pytest.param(_CLOSE_REDUCTION_RAISE, "pass", _DELETE_CLOSE_VIOLATION, id="swallow_with_pass"),
+    pytest.param(
+        "            try:\n                await lease.close()",
+        "            log_it()\n            try:\n                await lease.close()",
+        _DELETE_CLOSE_VIOLATION,
+        id="call_before_inner_try",
+    ),
+    pytest.param(
+        "                await lease.close()",
+        "                log_it()\n                await lease.close()",
+        _DELETE_CLOSE_VIOLATION,
+        id="call_before_await",
+    ),
+    pytest.param(
+        _CLOSE_REDUCTION_RAISE,
+        f"log_it(close_error)\n                    {_CLOSE_REDUCTION_RAISE}",
+        "delete_blob: endpoint call targets must come from the exact callable allowlist; found ['log_it']",
+        id="fourth_tail_callable",
+    ),
+    pytest.param(
+        _CLOSE_REDUCTION_IMPORT_SOURCE,
+        _CLOSE_REDUCTION_IMPORT_SOURCE.rstrip() + ", log_it\n",
+        "standalone blob routes require an exact closed canonical import inventory",
+        id="fourth_reducer_import",
+    ),
+    pytest.param("except BaseExceptionGroup as error:", "except Exception as error:", _DELETE_CLOSE_VIOLATION, id="catch_exception"),
+    pytest.param(
+        "except BaseExceptionGroup as error:", "except BaseException as error:", _DELETE_CLOSE_VIOLATION, id="catch_base_exception"
+    ),
+    pytest.param("| None = None\n", "| None = log_it()\n", _DELETE_CLOSE_VIOLATION, id="call_in_none_binding"),
+)
+
+
+def _mutate_last_occurrence(source: str, before: str, after: str) -> str:
+    # DELETE is the last standalone endpoint. Keep the other five finally bodies intact.
+    head, match, tail = source.rpartition(before)
+    assert match, f"missing mutation anchor: {before!r}"
+    return head + after + tail
+
+
+@pytest.mark.parametrize(("before", "after", "expected_violation"), _CLOSE_REDUCTION_CONTROLS)
+def test_blob_route_gates_reject_noncanonical_close_reduction(before: str, after: str, expected_violation: str) -> None:
+    source = _BLOB_ROUTES.read_text(encoding="utf-8")
+    contract = next(item for item in _ENDPOINTS if item.name == "delete_blob")
+    violations = _route_violations(ast.parse(_mutate_last_occurrence(source, before, after)), contract)
+    assert expected_violation in violations
+
+    prompt_source = _PROMPT_TEXT_ROUTES.read_text(encoding="utf-8")
+    prompt_violations = _prompt_text_route_violations(_mutate_last_occurrence(prompt_source, before, after))
+    expected_prompt_violation = (
+        "save_prompt_text: requires the exact canonical close reduction import"
+        if before == _CLOSE_REDUCTION_IMPORT_SOURCE
+        else "save_prompt_text: finally must match the exact lease close and HTTP reduction"
+    )
+    assert expected_prompt_violation in prompt_violations
 
 
 @pytest.mark.parametrize(
@@ -2056,7 +2177,7 @@ def _delete_endpoint_source(*, preliminary_get: bool) -> str:
         if preliminary_get
         else ""
     )
-    return f"""{_TRUSTED_IMPORT_SOURCE}from fastapi import HTTPException
+    return f"""{_SYNTHETIC_IMPORT_SOURCE}from fastapi import HTTPException
 @router.delete("/{{blob_id}}", status_code=204)
 async def delete_blob(session_id, blob_id, request, user):
     session_service = request.app.state.session_service
@@ -2075,8 +2196,7 @@ async def delete_blob(session_id, blob_id, request, user):
     except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     finally:
-        await lease.close()
-"""
+{indent(_CLOSE_FINALLY_SOURCE, "        ")}"""
 
 
 def test_delete_gate_accepts_direct_cleanup_capable_shape() -> None:
@@ -2106,11 +2226,13 @@ def test_delete_gate_rejects_cleanup_blocking_or_forged_shapes(mutation: str) ->
             "",
         )
     elif mutation == "qualified_preget":
+        # Only the outer try: the close tail has its own inner try.
         source = source.replace(
             "    try:\n",
             "    try:\n"
             "        await blob_routes._get_owned_blob("
             "blob_service, session_id, blob_id, session_operation_context=lease.context)\n",
+            1,
         )
     elif mutation == "wrapper_precheck":
         source = source.replace(
@@ -2130,7 +2252,7 @@ def test_delete_gate_rejects_cleanup_blocking_or_forged_shapes(mutation: str) ->
 
 def _inline_create_endpoint_source(*, unreachable: bool) -> str:
     effect_indent = "        if False:\n            " if unreachable else "        "
-    return f"""{_TRUSTED_IMPORT_SOURCE}
+    return f"""{_SYNTHETIC_IMPORT_SOURCE}
 @router.post("/inline", status_code=201, response_model=BlobMetadataResponse)
 async def create_blob_inline(session_id, body, request, user):
     session_service = request.app.state.session_service
@@ -2154,8 +2276,7 @@ async def create_blob_inline(session_id, body, request, user):
         )
         return record
     finally:
-        await lease.close()
-"""
+{indent(_CLOSE_FINALLY_SOURCE, "        ")}"""
 
 
 @pytest.mark.parametrize(
@@ -2461,12 +2582,12 @@ def test_route_gate_rejects_adversarial_decoys(mutation: str) -> None:
     ]
     protected_lines = ["await blob_service.read_blob_content(blob_id, session_operation_context=lease.context)"]
     pre_try: list[str] = []
-    close_lines = ["await lease.close()"]
+    close_body = _CLOSE_FINALLY_SOURCE
     tail: list[str] = []
     if mutation == "double_acquire":
         acquire += [line.replace("lease =", "decoy =") for line in acquire]
     elif mutation == "unawaited_close":
-        close_lines = ["lease.close()"]
+        close_body = close_body.replace("await lease.close()", "lease.close()")
     elif mutation == "wrong_receiver_and_context":
         protected_lines = ["await decoy_service.read_blob_content(blob_id, session_operation_context=decoy.context)"]
     elif mutation == "decoy_and_unfenced":
@@ -2490,11 +2611,11 @@ def test_route_gate_rejects_adversarial_decoys(mutation: str) -> None:
     elif mutation == "unawaited_content_read":
         protected_lines = ["blob_service.read_blob_content(blob_id, session_operation_context=lease.context)"]
     elif mutation == "invalid_arg_close_before_valid_close":
-        close_lines = ["lease.close('invalid')", "await lease.close()"]
+        close_body = f"lease.close('invalid')\n{close_body}"
     elif mutation == "pre_close_raise":
-        close_lines = ["raise RuntimeError('before close')", "await lease.close()"]
+        close_body = f"raise RuntimeError('before close')\n{close_body}"
     elif mutation == "pre_close_return":
-        close_lines = ["return", "await lease.close()"]
+        close_body = f"return\n{close_body}"
     elif mutation == "lease_reassignment_inside_try":
         protected_lines.append("lease = replacement_lease")
     elif mutation == "decoy_direct_and_aliased_post_close":
@@ -2858,8 +2979,7 @@ def test_route_gate_rejects_adversarial_decoys(mutation: str) -> None:
         ]
 
     source_lines = [
-        "from elspeth.web.coordination.contracts import SessionOperationKind",
-        "from elspeth.web.coordination.lifecycle import SessionOperationLease",
+        *_SYNTHETIC_IMPORT_SOURCE.splitlines(),
         _DOWNLOAD_REGISTRATION,
         "async def download_blob_content(session_id, blob_id, request, user):",
         *(f"    {line}" for line in pre_initialization),
@@ -2891,7 +3011,7 @@ def test_route_gate_rejects_adversarial_decoys(mutation: str) -> None:
         ),
         *(f"        {line}" for line in protected_lines),
         "    finally:",
-        *(f"        {line}" for line in close_lines),
+        indent(close_body, "        ").rstrip("\n"),
     ]
     source_lines.extend(f"    {line}" for line in tail)
     source = "\n".join(source_lines)
@@ -3225,7 +3345,7 @@ def _blob_read_endpoint_source(*, annotated: bool = False, injected_services: bo
         )
     )
     annotation = ": SessionOperationLease" if annotated else ""
-    return f"""{_TRUSTED_IMPORT_SOURCE}
+    return f"""{_SYNTHETIC_IMPORT_SOURCE}
 {_DOWNLOAD_REGISTRATION}
 async def download_blob_content({parameters}):
 {initializers}    lease{annotation} = await SessionOperationLease.acquire(
@@ -3239,8 +3359,7 @@ async def download_blob_content({parameters}):
         await _get_owned_blob(blob_service, session_id, blob_id, session_operation_context=lease.context)
         await blob_service.read_blob_content(blob_id, session_operation_context=lease.context)
     finally:
-        await lease.close()
-"""
+{indent(_CLOSE_FINALLY_SOURCE, "        ")}"""
 
 
 @pytest.mark.parametrize("contract_name", ("create_blob_inline", "download_blob_content"))

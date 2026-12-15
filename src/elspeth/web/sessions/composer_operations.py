@@ -80,9 +80,18 @@ def require_canonical_operation_id(value: object) -> str:
     return value
 
 
+_DURABLE_ERROR_HTTP_STATUS_MIN: Final = 400
+_DURABLE_ERROR_HTTP_STATUS_MAX: Final = 599
+
+
+def is_durable_error_http_status(status: int) -> bool:
+    """Return whether a status fits the durable composer error DTO."""
+    return _DURABLE_ERROR_HTTP_STATUS_MIN <= status <= _DURABLE_ERROR_HTTP_STATUS_MAX
+
+
 class ComposerOperationError(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    http_status: int = Field(ge=400, le=599)
+    http_status: int = Field(ge=_DURABLE_ERROR_HTTP_STATUS_MIN, le=_DURABLE_ERROR_HTTP_STATUS_MAX)
     failure_code: ComposerOperationFailureCode
     error_type: str | None
     body: dict[str, JsonValue]

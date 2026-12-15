@@ -33,6 +33,7 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import require_no_credential_material
 from elspeth.web.interpretation_state import parse_interpretation_requirements, prompt_review_draft_from_options
 from elspeth.web.sessions.converters import require_copyable_state
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.models import composition_states_table, interpretation_events_table
 from elspeth.web.sessions.pending_interpretation import (
     _refresh_resolved_prompt_template_review,
@@ -464,6 +465,13 @@ def create_prompt_text_router() -> APIRouter:
                 raise _prompt_save_refusal(413, "prompt_file_too_large", "This save exceeds the session storage limit.") from exc
             return SavePromptFileResponse(changed=True, content_sha256=replacement.content_hash)
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
     return router

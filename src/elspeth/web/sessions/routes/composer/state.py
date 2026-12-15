@@ -85,6 +85,12 @@ from elspeth.web.paths import (
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
 from elspeth.web.sessions.converters import require_readable_stored_state
+from elspeth.web.sessions.http_group_reduction import (
+    http_route_template,
+    preserve_http_exception_context,
+    reduce_for_http,
+    route_session_operation,
+)
 from elspeth.web.sessions.inline_blob_preflight import (
     InlinePreflightState,
     inline_blob_refs,
@@ -197,6 +203,8 @@ async def _surface_reverted_interpretation_reviews(
     *,
     session_id: UUID,
     state_record: Any,
+    method: str = "POST",
+    route: str | None = None,
 ) -> None:
     """Repair review-card debt for a fresh or replayed revert result."""
     from elspeth.web.composer.interpretation_surfacing import (
@@ -222,12 +230,16 @@ async def _surface_reverted_interpretation_reviews(
     # guard has already closed by the time it reaches here, so the repair
     # writes hold their own short COMPOSE authority (fenced by analogy with
     # the settling attempt).
-    async with await SessionOperationLease.acquire(
-        service.session_operation_authority,
-        session_id=session_id,
-        operation_kind=SessionOperationKind.COMPOSE,
-        owner_instance_id=service.session_operation_owner_instance_id,
-        lease_seconds=service.session_operation_lease_seconds,
+    async with route_session_operation(
+        await SessionOperationLease.acquire(
+            service.session_operation_authority,
+            session_id=session_id,
+            operation_kind=SessionOperationKind.COMPOSE,
+            owner_instance_id=service.session_operation_owner_instance_id,
+            lease_seconds=service.session_operation_lease_seconds,
+        ),
+        method=method,
+        route=route,
     ) as repair_lease:
         await surface_pending_interpretation_reviews_for_state(
             state,
@@ -1183,6 +1195,9 @@ async def revert_state(
     session = await _verify_session_ownership(session_id, user, request)
     service = request.app.state.session_service
 
+    method = request.method
+    route = http_route_template(request)
+
     async def _replay(result: object) -> CompositionStateResponse:
         """Project the stored response for an already-terminal revert.
 
@@ -1229,6 +1244,8 @@ async def revert_state(
             service,
             session_id=session.id,
             state_record=replay_state,
+            method=method,
+            route=route,
         )
 
     # ``after_verified`` rides BOTH lookups. This one is the terminal-replay
@@ -1267,14 +1284,22 @@ async def revert_state(
         if expected_current is None:
             raise AuditIntegrityError("State revert session unexpectedly has no current checkpoint")
 
-    reserved = await reserve_or_replay_operation_receipt(
-        service=service,
-        session_id=session.id,
-        kind="state_revert",
-        request=body,
-        replay=_replay,
-        after_verified=_repair_reverted_surfacing_debt,
-    )
+    reservation_error: BaseException | None = None
+    try:
+        reserved = await reserve_or_replay_operation_receipt(
+            service=service,
+            session_id=session.id,
+            kind="state_revert",
+            request=body,
+            replay=_replay,
+            after_verified=_repair_reverted_surfacing_debt,
+        )
+    except BaseException as error:
+        reserved = None
+        reservation_error = error
+    if reservation_error is not None:
+        with preserve_http_exception_context(reservation_error):
+            raise reduce_for_http(reservation_error, method=method, route=route)
     if reserved is None:  # pragma: no cover - reserve_if_absent defaults true
         raise AuditIntegrityError("State revert operation was not reserved")
     if not isinstance(reserved, OperationReceiptLease):
@@ -1304,12 +1329,21 @@ async def revert_state(
                 )
                 raise_operation_receipt_failure(failure)
     finally:
-        await lease_guard.finish_active_exception()
+        guard_error: BaseException | None = None
+        try:
+            await lease_guard.finish_active_exception()
+        except BaseException as error:
+            guard_error = error
+        if guard_error is not None:
+            with preserve_http_exception_context(guard_error):
+                raise reduce_for_http(guard_error, method=method, route=route)
 
     await _surface_reverted_interpretation_reviews(
         service,
         session_id=session.id,
         state_record=new_state,
+        method=method,
+        route=route,
     )
 
     return _state_response(new_state)
@@ -1362,7 +1396,12 @@ async def import_state_yaml(
 ) -> CompositionStateResponse:
     """Seed a session's composition state from exported runtime YAML."""
     session = await _verify_session_ownership(session_id, user, request)
-    return await seed_state_from_runtime_yaml(session=session, body=body, request=request, user=user)
+    try:
+        return await seed_state_from_runtime_yaml(session=session, body=body, request=request, user=user)
+    except BaseExceptionGroup as error:
+        seed_error = error
+    with preserve_http_exception_context(seed_error):
+        raise reduce_for_http(seed_error, method=request.method, route=http_route_template(request))
 
 
 async def seed_state_from_runtime_yaml(
@@ -1918,7 +1957,14 @@ async def seed_state_for_e2e(
             )
             return _state_response(state_record, policy_catalog=catalog)
     finally:
-        await lease.close()
+        close_error: BaseExceptionGroup[BaseException] | None = None
+        try:
+            await lease.close()
+        except BaseExceptionGroup as error:
+            close_error = error
+        if close_error is not None:
+            with preserve_http_exception_context(close_error):
+                raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
 
 async def _require_yaml_export_preflight(
@@ -2161,4 +2207,11 @@ async def get_state_yaml(
             }
         return response
     finally:
-        await lease.close()
+        close_error: BaseExceptionGroup[BaseException] | None = None
+        try:
+            await lease.close()
+        except BaseExceptionGroup as error:
+            close_error = error
+        if close_error is not None:
+            with preserve_http_exception_context(close_error):
+                raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))

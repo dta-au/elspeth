@@ -45,10 +45,18 @@ from elspeth.web.credential_guard import require_no_credential_material_in_state
 from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.creation import create_session_with_cancellation_cleanup
+from elspeth.web.sessions.http_group_reduction import (
+    http_route_template,
+    preserve_http_exception_context,
+    reduce_for_http,
+    route_session_operation,
+)
 from elspeth.web.sessions.protocol import SessionRecord, SessionServiceProtocol
 from elspeth.web.sessions.routes._helpers import _verify_session_ownership
 from elspeth.web.sessions.routes.composer.state import ComposerSeedMetaUpdates, ImportStateYamlRequest
 from elspeth.web.sessions.schemas import CompositionStateResponse
+from elspeth.web.sessions.telemetry import record_import_archive_failed
+from elspeth.web.shareable_reviews.importer import ImportArchiveFailed
 from elspeth.web.validation import reject_credential_material
 
 LibraryView = Literal["accepted", "queue", "mine"]
@@ -340,7 +348,11 @@ def create_library_router() -> APIRouter:
                 status_code=409,
                 detail={"error_type": "session_operation_conflict", "detail": "The session is being changed"},
             ) from exc
-        async with lease:
+        async with route_session_operation(
+            lease,
+            method=request.method,
+            route=http_route_template(request),
+        ):
             # The exclusive COMPOSE fence keeps the state current until the
             # exact public projection is stored and its audit callback runs.
             state_record = await service.get_current_state(session.id)
@@ -499,13 +511,27 @@ def create_library_router() -> APIRouter:
             )
         except BaseException as seed_exc:
             # A failed import must not leave a live, empty session behind.
-            # Preserve the original failure even if cleanup also fails.
+            # Preserve the original failure even if cleanup also fails. A
+            # cancellation or exit raised while archiving propagates unchanged.
             try:
                 await service.archive_session(session.id)
-            except BaseException as archive_exc:
-                raise seed_exc from archive_exc
-            raise
-        _uncacheable(response)
-        return LibraryForkResponse(session_id=session.id, state_id=seeded.id)
+            except Exception as archive_exc:
+                archive_failure = ImportArchiveFailed(archive_exc)
+                record_import_archive_failed(
+                    request.app.state.sessions_telemetry,
+                    route=http_route_template(request),
+                    archive_error=archive_failure.archive_error,
+                )
+                if not isinstance(seed_exc, BaseExceptionGroup):
+                    raise seed_exc from archive_failure
+                seed_exc.__cause__ = archive_failure
+            if not isinstance(seed_exc, BaseExceptionGroup):
+                raise
+            seed_group = seed_exc
+        else:
+            _uncacheable(response)
+            return LibraryForkResponse(session_id=session.id, state_id=seeded.id)
+        with preserve_http_exception_context(seed_group):
+            raise reduce_for_http(seed_group, method=request.method, route=http_route_template(request))
 
     return router

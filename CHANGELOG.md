@@ -117,6 +117,14 @@ The full history is in the repository's releases and commit history.
 - Resume and group settlement accept a recorded group loss only when the member's stored lineage matches it, and check
   every member's lineage against the group opener's recorded path. Stored lineage frames are read through one strict
   loader, and the query that skips already-delivered group failures applies the same checks.
+- Routes that close a session operation now answer with one error when closing fails in more than one way: the client
+  refusal, the original integrity failure, or a server error, instead of a generic server error.
+- A fork whose new session was created is reported as created, never as failed, and is no longer undone when a later
+  step fails; when the outcome cannot be read, the original error is returned and nothing is undone.
+- Run diagnostics keep their recorded model calls when admission is refused; tutorial cleanup counts a rename that was
+  written even if the session lease is lost; a failed archive of a half-built import is counted.
+- A cancelled fork or import no longer hides the cancellation behind an earlier error; any integrity failure that
+  occurs with it is still logged.
 
 ### Dependencies
 

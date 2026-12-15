@@ -27,7 +27,7 @@ from elspeth.web.required_work import (
     reduce_composer_failures,
     required_failure_leaves,
 )
-from elspeth.web.sessions.composer_operations import ComposerOperationError
+from elspeth.web.sessions.composer_operations import ComposerOperationError, is_durable_error_http_status
 
 
 class ComposerManualProposalFailure(Exception):
@@ -291,10 +291,10 @@ def issue_manual_proposal_failure(
         if selected_category[0] in (60, 70, 80):
             return None
         witnesses = (*reduction.witnesses, *(leaf for leaf in extra if _category(leaf, key) == selected_category))
-        # The shared durable error DTO accepts only 400..599. A manual
-        # original outside that domain remains the unchanged full root;
+        # is_durable_error_http_status checks the shared durable error DTO's
+        # domain. A manual original outside it remains the unchanged full root;
         # a sole HTTP original can use the existing global HTTP handler.
-        if any(isinstance(witness, HTTPException) and not 400 <= witness.status_code <= 599 for witness in witnesses):
+        if any(isinstance(witness, HTTPException) and not is_durable_error_http_status(witness.status_code) for witness in witnesses):
             return None
         policy = project_composer_failure_witnesses(key, reduction.category_rank, witnesses, request_id=None, timeout_seconds=0)
         observation = ManualProposalFailureObservation(

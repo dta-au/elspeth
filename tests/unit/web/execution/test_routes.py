@@ -27,12 +27,19 @@ from jsonschema import Draft202012Validator
 from starlette.requests import Request
 from starlette.routing import Route
 
+from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.credential_material import CredentialMaterialFinding
+from elspeth.contracts.prompt_guard import PromptGuardDecision
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorSignoffGateFact
 from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing
-from elspeth.web.composer.protocol import ComposerService
+from elspeth.web.composer.llm_response_parsing import build_llm_call_record
+from elspeth.web.composer.prompt_guard import PromptGuardRefused
+from elspeth.web.composer.protocol import ComposerAdmissionRefused, ComposerService, ComposerServiceError
+from elspeth.web.composer.provider_gateway import _BadRequestLLMError
 from elspeth.web.composer.provider_quota import ProviderCallCustody
+from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.execution.accounting import RunAccountingBatch
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.protocol import ExecutionService
@@ -198,6 +205,20 @@ def _composition_state_record(
 
 def _request_for_app(app: FastAPI) -> Request:
     return Request({"type": "http", "app": app, "headers": [], "method": "GET", "path": "/"})
+
+
+def _diagnostics_evaluation_request(app: FastAPI, run_id: UUID) -> Request:
+    route = next(route for route in app.routes if isinstance(route, Route) and route.name == "evaluate_run_diagnostics")
+    return Request(
+        {
+            "type": "http",
+            "app": app,
+            "headers": [],
+            "method": "POST",
+            "path": f"/api/runs/{run_id}/diagnostics/evaluate",
+            "route": route,
+        }
+    )
 
 
 def _route_endpoint(app: FastAPI, name: str) -> Callable[..., Awaitable[Any]]:
@@ -1829,7 +1850,7 @@ class TestRunDiagnosticsEndpoint:
             with pytest.raises(RuntimeError, match="diagnostics crashed mid-flight"):
                 await endpoint(
                     run_id,
-                    _request_for_app(app),
+                    _diagnostics_evaluation_request(app, run_id),
                     limit=50,
                     user=UserIdentity(user_id=_TEST_USER_ID, username="testuser"),
                     service=svc,
@@ -1993,14 +2014,13 @@ class TestRunDiagnosticsEndpoint:
         assert not compose_lock.locked()
 
     @staticmethod
-    def _diagnostics_evaluation_app(monkeypatch: pytest.MonkeyPatch, *, fail_llm: bool) -> tuple[Any, Any, UUID, UUID, UUID, UUID]:
+    def _diagnostics_evaluation_app(
+        monkeypatch: pytest.MonkeyPatch, *, llm_error: Exception | None = None
+    ) -> tuple[Any, Any, UUID, UUID, UUID, UUID]:
         """Minimal evaluate-diagnostics app whose composer records one LLM call."""
         import time
 
-        from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
         from elspeth.web.composer.audit import BufferingRecorder
-        from elspeth.web.composer.llm_response_parsing import build_llm_call_record
-        from elspeth.web.composer.protocol import ComposerServiceError
 
         run_id = uuid4()
         session_id = uuid4()
@@ -2055,22 +2075,34 @@ class TestRunDiagnosticsEndpoint:
                 assert provider_custody.context is session_operation_context
                 assert provider_custody.service is app.state.session_service
                 assert recorder is not None
+                status = ComposerLLMCallStatus.SUCCESS
+                error_class = None
+                error_message = None
+                if isinstance(llm_error, CredentialMaterialRefused):
+                    status = ComposerLLMCallStatus.MALFORMED_RESPONSE
+                    error_class = type(llm_error).__name__
+                    error_message = "credential_material_rejected"
+                elif llm_error is not None:
+                    status = ComposerLLMCallStatus.TIMEOUT
+                    error_class = "TimeoutError"
+                    error_message = "timed out"
                 recorder.record_llm_call(
                     build_llm_call_record(
                         model_requested="test/diagnostics",
                         messages=[{"role": "user", "content": "prompt"}],
                         tools=None,
-                        status=ComposerLLMCallStatus.TIMEOUT if fail_llm else ComposerLLMCallStatus.SUCCESS,
+                        status=status,
                         started_at=datetime.now(UTC),
                         started_ns=time.monotonic_ns(),
                         temperature=None,
                         seed=None,
-                        error_class="TimeoutError" if fail_llm else None,
-                        error_message="timed out" if fail_llm else None,
+                        error_class=error_class,
+                        error_message=error_message,
+                        failure=llm_error,
                     )
                 )
-                if fail_llm:
-                    raise ComposerServiceError("Run diagnostics explanation timed out")
+                if llm_error is not None:
+                    raise llm_error
                 return '{"headline":"Run active","evidence":[],"meaning":"Work continues.","next_steps":[]}'
 
         app = _create_test_app(execution_service=svc)
@@ -2094,7 +2126,7 @@ class TestRunDiagnosticsEndpoint:
         unaudited explanation rather than degrade to an unattributed write."""
         from fastapi import HTTPException
 
-        app, svc, run_id, _session_id, _state_id, _ = self._diagnostics_evaluation_app(monkeypatch, fail_llm=False)
+        app, svc, run_id, _session_id, _state_id, _ = self._diagnostics_evaluation_app(monkeypatch)
         endpoint = _route_endpoint(app, "evaluate_run_diagnostics")
 
         with pytest.raises(HTTPException) as exc_info:
@@ -2119,7 +2151,9 @@ class TestRunDiagnosticsEndpoint:
         the primary LLM failure the client needs to see."""
         from fastapi import HTTPException
 
-        app, svc, run_id, _session_id, _state_id, _ = self._diagnostics_evaluation_app(monkeypatch, fail_llm=True)
+        app, svc, run_id, _session_id, _state_id, _ = self._diagnostics_evaluation_app(
+            monkeypatch, llm_error=ComposerServiceError("Run diagnostics explanation timed out")
+        )
         endpoint = _route_endpoint(app, "evaluate_run_diagnostics")
 
         with pytest.raises(HTTPException) as exc_info:
@@ -2133,6 +2167,84 @@ class TestRunDiagnosticsEndpoint:
 
         assert exc_info.value.status_code == 502
         assert exc_info.value.detail["error_type"] == "run_diagnostics_explanation_failed"
+
+    @pytest.mark.parametrize(
+        ("llm_error", "expected_http_status", "expected_error_type"),
+        [
+            pytest.param(
+                PromptGuardRefused(decision=PromptGuardDecision("blocked", "policy_blocked"), audit_id="test-prompt-guard"),
+                422,
+                "prompt_guard_blocked",
+                id="prompt-guard",
+            ),
+            pytest.param(
+                _BadRequestLLMError("LLM request rejected (BadRequestError)"),
+                502,
+                "run_diagnostics_explanation_failed",
+                id="bad-request",
+            ),
+            pytest.param(
+                CredentialMaterialRefused(
+                    surface="composer_provider_response",
+                    finding=CredentialMaterialFinding(category="token_shape", location="mapping_value"),
+                ),
+                422,
+                "credential_material_rejected",
+                id="credential-refusal",
+            ),
+            pytest.param(ComposerAdmissionRefused("Composer admission refused"), 403, "composer_admission_refused", id="admission-refusal"),
+            pytest.param(ComposerServiceError("Composer failed"), 502, "run_diagnostics_explanation_failed", id="service-error"),
+            pytest.param(RuntimeError("Unexpected diagnostics failure"), None, None, id="runtime-error"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_evaluate_diagnostics_persists_buffered_call_on_unwind(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        llm_error: Exception,
+        expected_http_status: int | None,
+        expected_error_type: str | None,
+    ) -> None:
+        from fastapi import HTTPException
+
+        refusal_message_marker = "diagnostics-refusal-message-canary-816a4e"
+        if isinstance(llm_error, CredentialMaterialRefused):
+            # Set the exception message independently of its public detail.
+            llm_error.args = (refusal_message_marker,)
+
+        app, svc, run_id, _session_id, _state_id, _ = self._diagnostics_evaluation_app(monkeypatch, llm_error=llm_error)
+        persist = app.state.session_service.add_run_diagnostics_audit_messages_atomic
+        persist.side_effect = None
+        persist.return_value = ()
+        endpoint = _route_endpoint(app, "evaluate_run_diagnostics")
+
+        with pytest.raises(RuntimeError if expected_http_status is None else HTTPException) as exc_info:
+            await endpoint(
+                run_id,
+                _diagnostics_evaluation_request(app, run_id),
+                limit=50,
+                user=UserIdentity(user_id=_TEST_USER_ID, username="testuser"),
+                service=svc,
+            )
+
+        if isinstance(exc_info.value, HTTPException):
+            assert exc_info.value.status_code == expected_http_status
+            assert exc_info.value.detail["error_type"] == expected_error_type
+        else:
+            assert exc_info.value is llm_error
+
+        persist.assert_awaited_once()
+        (draft,) = persist.await_args.args[1]
+        (envelope,) = draft.tool_calls
+        assert envelope["run_id"] == str(run_id)
+        if isinstance(llm_error, CredentialMaterialRefused):
+            call = envelope["call"]
+            assert call["status"] == ComposerLLMCallStatus.MALFORMED_RESPONSE.value
+            assert call["error_message"] == "credential_material_rejected"
+            response_fields = {"content", "response", "response_content", "reasoning_content", "reasoning_details", "thinking_blocks"}
+            assert response_fields.isdisjoint(envelope)
+            assert response_fields.isdisjoint(call)
+            assert refusal_message_marker not in repr(envelope)
 
     @pytest.mark.asyncio
     async def test_evaluate_diagnostics_redacts_error_payloads_before_llm_prompt(self, monkeypatch: pytest.MonkeyPatch) -> None:

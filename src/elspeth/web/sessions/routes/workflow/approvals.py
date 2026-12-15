@@ -46,6 +46,7 @@ from elspeth.web.execution.errors import (
 )
 from elspeth.web.execution.http_errors import pipeline_validation_http_exception
 from elspeth.web.execution.protocol import StateAccessError
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import CompositionStateNotFoundError, SessionServiceProtocol
 from elspeth.web.sessions.routes._helpers import _verify_session_ownership
@@ -275,7 +276,14 @@ def create_approvals_router() -> APIRouter:
             except ExecuteRequestValidationError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
         recorder: AuthAuditWriter = request.app.state.auth_audit_recorder
         provider = _settings(request).auth_provider

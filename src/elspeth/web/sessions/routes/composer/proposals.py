@@ -25,6 +25,7 @@ from elspeth.web.required_work import (
 )
 from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
 from elspeth.web.sessions.composer_app_services import composer_app_services
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.pipeline_rejection import PipelineRejectionExpected
 from elspeth.web.sessions.pipeline_rejection_custody import (
     close_required_proposal_lease,
@@ -328,6 +329,8 @@ async def accept_composition_proposal(
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
     body: AcceptProposalRequest | None = None,
 ) -> CompositionProposalResponse:
+    method = request.method
+    route = http_route_template(request)
     session = await _verify_session_ownership(session_id, user, request)
     compose_lock = await _get_session_compose_lock_registry(request).get_lock(str(session.id))
     async with compose_lock:
@@ -372,7 +375,9 @@ async def accept_composition_proposal(
                 )
                 cleanup = await close_required_proposal_lease(lease, coordinator=required_work)
                 if cleanup:
-                    raise original_outcome_group("Manual acceptance refusal and exact close originals", request_error, *cleanup)
+                    failure = original_outcome_group("Manual acceptance refusal and exact close originals", request_error, *cleanup)
+                    with preserve_http_exception_context(failure):
+                        raise reduce_for_http(failure, method=method, route=route)
                 raise request_error
             try:
                 route_settlement = await settle_pipeline_proposal_under_compose_lock(
@@ -388,11 +393,12 @@ async def accept_composition_proposal(
             except ComposerRuntimePreflightError as preflight_error:
                 preflight_failure = _accept_runtime_preflight_failure(proposal)
                 cleanup = await close_required_proposal_lease(lease, coordinator=required_work)
-                if cleanup:
-                    raise original_outcome_group(
-                        "Manual acceptance preflight and exact close originals", preflight_error, preflight_failure, *cleanup
-                    ) from preflight_error
-                raise preflight_failure from preflight_error
+                if not cleanup:
+                    raise preflight_failure from preflight_error
+                failure = original_outcome_group(
+                    "Manual acceptance preflight and exact close originals", preflight_error, preflight_failure, *cleanup
+                )
+                preflight_cause = preflight_error
             except BaseException as primary:
                 cleanup = await close_required_proposal_lease(lease, coordinator=required_work)
                 if cleanup:
@@ -400,16 +406,23 @@ async def accept_composition_proposal(
                         required_work,
                         original_outcome_group("Manual acceptance original and required lease close", primary, *cleanup),
                         lease=lease,
+                        method=method,
+                        route=route,
                     )
-                raise_required_proposal_failure(required_work, primary, lease=lease)
-            cleanup = await close_required_proposal_lease(lease, coordinator=required_work)
-            if cleanup:
-                raise_required_proposal_failure(
-                    required_work,
-                    original_outcome_group("Manual accepted publication and exact lease close originals", *cleanup),
-                    lease=lease,
-                )
-            return _composition_proposal_response(route_settlement.settlement.proposal)
+                raise_required_proposal_failure(required_work, primary, lease=lease, method=method, route=route)
+            else:
+                cleanup = await close_required_proposal_lease(lease, coordinator=required_work)
+                if cleanup:
+                    raise_required_proposal_failure(
+                        required_work,
+                        original_outcome_group("Manual accepted publication and exact lease close originals", *cleanup),
+                        lease=lease,
+                        method=method,
+                        route=route,
+                    )
+                return _composition_proposal_response(route_settlement.settlement.proposal)
+            with preserve_http_exception_context(failure, group_cause=preflight_cause):
+                raise reduce_for_http(failure, method=method, route=route)
 
         durable_transition = False
         cancellation_deferred = False
@@ -896,6 +909,8 @@ async def reject_composition_proposal(
     request: Request,
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
 ) -> CompositionProposalResponse:
+    method = request.method
+    route = http_route_template(request)
     session = await _verify_session_ownership(session_id, user, request)
     compose_lock = await _get_session_compose_lock_registry(request).get_lock(str(session.id))
     async with compose_lock:
@@ -918,6 +933,7 @@ async def reject_composition_proposal(
         lease.bind_required_work(required_work)
         binding = RequiredWorkBinding(required_work, 0, 0, RequiredWorkRole.TURN)
         preparation_failure: BaseException | None = None
+        preparation_cause: BaseException | None = None
         try:
             authority, preparation_cancellations = await read_composition_rejection_authority(
                 service,
@@ -931,14 +947,17 @@ async def reject_composition_proposal(
                 preparation_failure = original_outcome_group(
                     "Manual rejection preparation and required close originals", preparation_error, *cleanup
                 )
-                if isinstance(preparation_failure, BaseExceptionGroup):
-                    raise preparation_failure from preparation_error
+                preparation_cause = preparation_error
             else:
                 if isinstance(preparation_error, KeyError):
                     raise HTTPException(status_code=404, detail="Proposal not found") from preparation_error
                 raise
+        if isinstance(preparation_failure, BaseExceptionGroup):
+            with preserve_http_exception_context(preparation_failure, group_cause=preparation_cause):
+                raise reduce_for_http(preparation_failure, method=method, route=route)
         if preparation_failure is not None:
-            raise preparation_failure
+            with preserve_http_exception_context(preparation_failure):
+                raise reduce_for_http(preparation_failure, method=method, route=route)
         if authority.pipeline is None:
             try:
                 proposal, was_cancelled = await _await_with_deferred_cancellation(
@@ -962,7 +981,9 @@ async def reject_composition_proposal(
                 session_id=session.id,
             )
             if preparation_cancellations:
-                raise original_outcome_group("Manual nonpipeline preparation original cancellations", *preparation_cancellations)
+                failure = original_outcome_group("Manual nonpipeline preparation original cancellations", *preparation_cancellations)
+                with preserve_http_exception_context(failure):
+                    raise reduce_for_http(failure, method=method, route=route)
             if was_cancelled or cleanup_cancelled:
                 raise asyncio.CancelledError
             return response
@@ -1017,13 +1038,19 @@ async def reject_composition_proposal(
                     required_work,
                     original_outcome_group("Manual rejection original and actual lease close", primary, *cleanup),
                     lease=lease,
+                    method=method,
+                    route=route,
                 )
             if isinstance(primary, ValueError):
                 raise HTTPException(status_code=409, detail=str(primary)) from primary
-            raise_required_proposal_failure(required_work, primary, lease=lease)
+            raise_required_proposal_failure(required_work, primary, lease=lease, method=method, route=route)
         if cleanup:
             raise_required_proposal_failure(
-                required_work, original_outcome_group("Manual rejection actual close originals", *cleanup), lease=lease
+                required_work,
+                original_outcome_group("Manual rejection actual close originals", *cleanup),
+                lease=lease,
+                method=method,
+                route=route,
             )
         if pipeline_proposal is None:
             raise AuditIntegrityError("Manual rejection lost its validated actual row")
