@@ -274,6 +274,7 @@ export function ChatPanelContent({
   const allFailureOutcomes = useSessionStore((s) => s.composerFailureOutcomes);
   const failureNextCursor = useSessionStore((s) => s.composerFailureNextCursor);
   const failureHistoryLoading = useSessionStore((s) => s.composerFailureHistoryLoading);
+  const failureHistoryRefreshing = useSessionStore((s) => s.composerFailureHistoryRefreshing);
   const failureHistoryError = useSessionStore((s) => s.composerFailureHistoryError);
   const loadFailureOutcomes = useSessionStore((s) => s.loadComposerFailureOutcomes);
   const failureOutcomes = useMemo(() => allFailureOutcomes.filter((item) => item.session_id === activeSessionId), [allFailureOutcomes, activeSessionId]);
@@ -1204,7 +1205,7 @@ export function ChatPanelContent({
             <div className="chat-panel-history-controls">
               {failureHistoryLoading && <p role="status">Loading saved operation outcomes…</p>}
               {failureHistoryError !== null && <div role="status"><p>{failureHistoryError}</p><Button onClick={() => void loadFailureOutcomes()}>Retry outcomes</Button></div>}
-              {failureNextCursor !== null && <Button disabled={failureHistoryLoading} onClick={() => void loadFailureOutcomes(true)}>Load earlier outcomes</Button>}
+              {failureNextCursor !== null && <Button disabled={failureHistoryLoading || failureHistoryRefreshing} onClick={() => void loadFailureOutcomes(true)}>Load earlier outcomes</Button>}
             </div>
           )}
           {/* Standalone fallback for the inline-source summary: only painted
