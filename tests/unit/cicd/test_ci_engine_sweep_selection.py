@@ -100,7 +100,10 @@ def _write_fixture(root: Path, *, omit: str | None = None) -> set[str]:
 def test_engine_sweeps_remain_in_the_local_default_selection() -> None:
     engine_ids = _anchored(_collected(_collect(ROOT)))
     weights = load_duration_profile(ROOT).weights_ms
-    assert all(weights[nodeid] > 10_000 for nodeid in engine_ids)
+    missing = sorted(nodeid for nodeid in engine_ids if nodeid not in weights)
+    assert not missing, f"The duration profile has no weight for these engine-sweep IDs: {missing}"
+    light = sorted(nodeid for nodeid in engine_ids if weights[nodeid] <= 10_000)
+    assert not light, f"These engine-sweep weights are not above 10 s: {light}"
 
 
 def test_integration_excludes_exactly_the_resolved_anchors() -> None:
