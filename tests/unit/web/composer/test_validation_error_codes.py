@@ -726,7 +726,7 @@ class TestClosedCodeCatalogueInvariants:
         assert nested_fork is not None
         assert nested_fork not in (intrinsic, downstream, branch_aggregation)
         assert "nested fork" in nested_fork[0].lower()
-        assert "before" in nested_fork[1] or "terminate" in nested_fork[1]
+        assert "before" in nested_fork[1]
 
         invalid_name = explain_validation_code("row_union_name_invalid")
         assert invalid_name is not None

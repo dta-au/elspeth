@@ -9989,12 +9989,18 @@ class CompositionState:
         for branch_alias, claimants in barrier_claimants.items():
             if len(claimants) < 2:
                 continue
+            # Name two claimants and count the rest: the message must not grow with the graph.
+            named = f"'{claimants[0]}' and '{claimants[1]}'"
+            if len(claimants) > 2:
+                named = f"'{claimants[0]}', '{claimants[1]}' and {len(claimants) - 2} more"
             errors.append(
                 _err(
                     f"node:{claimants[1]}",
-                    f"Fork branch '{branch_alias}' is claimed by more than one barrier: {claimants}. "
-                    "Each fork branch may join at exactly one coalesce or row_union. "
-                    "Drop the branch from every barrier but one, or fork a distinct branch name per barrier.",
+                    f"Fork branch '{branch_alias}' is claimed by more than one barrier: {named}. "
+                    "Resubmit the complete set_pipeline proposal with each barrier closing one bound fork's complete roster "
+                    "of at least two branches. Remove or replace each stray claim. Set row_union.input to the first branch connection. "
+                    "For separate barriers sharing a fork, use an unbound fan-out outside all bound regions. Give each arm its own fork gate "
+                    "with globally unique branch names and preserve its processing.",
                     "high",
                     "fork_branch_multiple_barriers",
                 )
@@ -10340,9 +10346,10 @@ class CompositionState:
                                 _err(
                                     f"node:{node.id}",
                                     f"Fork gate '{nested_fork.id}' is nested inside fork branch '{branch_alias}' that "
-                                    f"feeds row_union '{node.id}'. A nested fork replaces the enclosing branch identity, "
-                                    "so the union group can never be satisfied. Move the nested fork before the fork "
-                                    f"that produces '{branch_alias}', or terminate that branch at a sink.",
+                                    f"feeds row_union '{node.id}', replacing the enclosing branch identity. Resubmit the complete "
+                                    "set_pipeline proposal with fan-out outside all bound regions, before the row_union fork. "
+                                    f"Keep every branch of that fork wired to '{node.id}'. Repeat bypassed processing that supplies "
+                                    "readers' required fields.",
                                     "high",
                                     "row_union_nested_fork_invalid",
                                 )

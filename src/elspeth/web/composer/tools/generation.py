@@ -458,6 +458,41 @@ _LEGACY_PLUGIN_UNAVAILABLE_REASONS: Final = (
 )
 
 
+_DUPLICATE_NODE_FIX: Final = (
+    "Resubmit the complete set_pipeline proposal with unique node ids. Keep each pending review's node id, type and plugin. "
+    "Update every reference to the renamed node, including routes, edges and scope_opener. In a saved pipeline without "
+    "reviews, removal by id removes every node with that id. Restore intended nodes and wiring."
+)
+_DUPLICATE_OUTPUT_FIX: Final = (
+    "Resubmit the complete set_pipeline proposal with unique sink_name values and retarget routes and edges. "
+    "In a saved pipeline, removing an output by sink_name removes every output with that sink_name. "
+    "Restore the intended outputs, routes and edges."
+)
+_DUPLICATE_EDGE_FIX: Final = (
+    "Resubmit the complete set_pipeline proposal with unique edge ids and preserve the intended routes. "
+    "In a saved pipeline, removing an edge by id removes every edge with that id and can clear a mirrored sink route."
+)
+_SEPARATE_FORKS_FIX: Final = (
+    "For separate barriers sharing a fork, place an unbound fan-out outside all bound regions. Give each barrier "
+    "its own fork gate on a separate arm. Preserve each arm's processing and use globally unique branch names."
+)
+_SOURCE_GUARANTEES_FIX: Final = (
+    "Check the candidate's producers. Without explicit guaranteed_fields, declare the field as required in fields (fixed or flexible). "
+    "required_fields alone gives no guarantee. Use flexible mode for uploads or paths. You must not author "
+    "guaranteed_fields from samples. Header inference needs observed Composer-authored CSV (text/csv, UTF-8), "
+    "skip_rows=0 and no columns, field_mapping, fields or guaranteed_fields overrides."
+)
+_AGGREGATION_TRIGGER_FIX: Final = (
+    "For EOF omit trigger or use {} (required for EOF-only plugins). If allowed, set trigger.count only to a "
+    "positive integer. Respect get_plugin_schema's composer_hints row cap even at EOF."
+)
+_CONSUMER_REWIRE: Final = (
+    "Update the input or mapped branch value and both sides of {x: x} for renamed branches. "
+    "Match row_union input to its first branch connection. Update or remove affected edges, keeping genuine sink references. "
+    "Keep downstream field requirements satisfied, including renamed nested fields."
+)
+
+
 _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"diff_baseline_unavailable|No baseline available",
@@ -487,17 +522,17 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"Duplicate node ID: '(.+)'",
         "Two nodes have the same ID. Each node must have a unique identifier.",
-        "Rename one of the duplicate nodes using upsert_node with a different id.",
+        _DUPLICATE_NODE_FIX,
     ),
     (
         r"Duplicate output name: '(.+)'",
         "Two outputs have the same name. Each output must have a unique name.",
-        "Rename one of the duplicate outputs using set_output with a different sink_name.",
+        _DUPLICATE_OUTPUT_FIX,
     ),
     (
         r"Duplicate edge ID: '(.+)'",
         "Two edges have the same ID. Each edge must have a unique identifier.",
-        "Remove the duplicate edge with remove_edge and re-add with a unique id.",
+        _DUPLICATE_EDGE_FIX,
     ),
     (
         r"Gate '(.+)' is missing required field '(.+)'",
@@ -517,7 +552,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"coalesce_config_invalid|Coalesce '(.+)' does not accept options",
         "A coalesce is a built-in structural node; it has no runtime options contract, so authored options cannot be preserved.",
-        "Remove options from the coalesce and author only its input, branches, policy, merge, and optional timeout_seconds.",
+        "Resubmit the complete set_pipeline proposal without coalesce options. Keep its input, branches, policy, "
+        "merge, optional timeout_seconds and any on_success sink route.",
     ),
     (
         r"row_union_config_invalid",
@@ -579,7 +615,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"row_union_nested_fork_invalid",
         "A nested fork inside a row_union branch replaces the enclosing branch identity, so the require-all group cannot complete.",
-        "Move the nested fork before the fork that feeds the row_union, or terminate the nested branch at a sink.",
+        "Resubmit the complete set_pipeline proposal with fan-out outside all bound regions, before the row_union fork. "
+        "Keep every branch of that fork wired to the union. Repeat bypassed processing that supplies readers' required fields.",
     ),
     (
         r"row_union_downstream_group_invalid",
@@ -591,32 +628,20 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"row_union_schema_incompatible",
-        "Row_union branch schemas cannot feed one long-format stream: fixed schemas must share the same complete declared "
-        "shape; flexible schemas may add branch-only fields but not conflicting types on shared fields. "
-        "'row_union_schema' facts, when present, describe the first incompatible pair. 'branches' holds exactly two "
-        "records, distinct from the row_union's branches option; each record's 'branch' is the node's branch label. "
-        "'mode' ('fixed' or 'flexible') and complete 'fields' come from the schema resolved for that branch's connection "
-        "— declared, or computed from a transform's or aggregation's options, never from the row_union itself. Each "
-        "'fields' entry carries 'name', 'field_type' (str, int, float, bool or any), 'required' and 'nullable'. "
-        "'conflicting_fields' names the fields to fix: for fixed pairs, every field on only one branch plus every field "
-        "whose 'field_type', 'required' or 'nullable' differ; for flexible pairs, only shared fields with differing "
-        "'field_type' ('any' never conflicts).",
-        "Use the row_union_schema facts; the branches option only names inputs. Resolve each 'branch' to its connection "
-        "(list entry, or mapping value), then to its publisher: on_success, on_error, a routes value, a fork_to entry, "
-        "or, for an aggregation that omits on_success, its own node id. From a gate, walk upstream from its input to that "
-        "producer and edit its schema — declared, or a transform's/aggregation's output computed from options. Both "
-        "'mode' 'fixed': for 'conflicting_fields' names missing from one branch's 'fields', add or remove; for names in "
-        "both, make 'field_type', 'required' and 'nullable' identical. Either 'mode' 'flexible': change only 'field_type' "
-        "of those names to agree, or use 'any'; disjoint flexible-only fields stay. Only the first pair is reported — "
-        "repeat per branch. Only without 'row_union_schema' facts: call preview_pipeline where it is offered — its errors "
-        "on the saved state carry the same facts — else apply these rules to each producer's schema in your candidate.",
+        "For the first long-format conflict, check 'row_union_schema' when present. Compare 'conflicting_fields' across "
+        "'branches' by 'branch' and 'mode'. Fixed schemas need mutual structural compatibility (identical declarations suffice). "
+        "Compare 'fields' by 'name', 'field_type', 'required' and 'nullable'. With either flexible, only different concrete "
+        "types on shared fields conflict ('any' is compatible).",
+        "Resubmit the complete set_pipeline proposal after tracing row_union_schema conflicts to candidate producers. "
+        "Change the producing option or data, use a supported declaration matching the values, or convert before the union. "
+        "Distinct names work if shapes agree. Check every branch pair.",
     ),
     (
         r"fork_branch_multiple_barriers",
-        "One fork branch is declared by two barriers (coalesce and/or row_union). A fork branch delivers its arrival to "
-        "exactly one barrier, so the engine rejects the second claim at graph build time.",
-        "Keep the branch on a single barrier: delete it from the other barrier's branches, or give each barrier its own "
-        "fork branch name in the gate's fork_to and wire that branch to it.",
+        "Multiple barriers claim the same branch name. Each branch can join only one barrier.",
+        "Resubmit the complete set_pipeline proposal with each barrier closing one bound fork's complete roster of at least two "
+        "branches. Remove or replace each stray claim. Set row_union.input to the first branch connection. "
+        f"{_SEPARATE_FORKS_FIX}",
     ),
     (
         r"fork_mixed_closure_invalid",
@@ -627,8 +652,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"fork_multiple_closers_invalid",
-        "One fork's branches close at two different barriers, so no single roster can settle the group.",
-        "Give each barrier its own fork: split into nested forks, each closing whole-roster at one barrier.",
+        "One fork's branches close at multiple barriers.",
+        f"Resubmit the complete set_pipeline proposal with each bound fork's whole roster closing at one barrier. {_SEPARATE_FORKS_FIX}",
     ),
     (
         r"fork_roster_mismatch",
@@ -644,10 +669,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"bound_region_undeclared_expand|Multi-row transform '(.+)' inside bound region",
-        "A row-expanding transform sits inside a bound group without being a declared scope, so the "
-        "group's roster cannot account for its children.",
-        "Add a scopes: entry: name the expanding transform as opener and bind a collector that closes "
-        "before the enclosing group's closer (coalesce/row_union/collector).",
+        "A bound group cannot account for rows expanded without a declared scope.",
+        "Resubmit the complete set_pipeline proposal with a batch-aware collector needing no flush window. Set scope_name, "
+        "scope_opener (expander id) and scope_policy. Feed the expanding arm to the collector input. Retarget the enclosing "
+        "closer to the collector's on_success. Match row_union input to its first branch connection.",
     ),
     (
         # Ordered before the unbound-fork entry: both headlines start
@@ -824,7 +849,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"node_input_not_reachable|input '(.+)' is not reachable",
         "A node's input connection point is not produced by the runtime routing fields.",
-        "Set source.on_success or an upstream node's on_success/on_error/route/fork_to so it matches this node's input.",
+        "Resubmit the complete set_pipeline proposal feeding this input from source.on_success, an upstream success "
+        "connection or a gate route. A coalesce or aggregation without on_success publishes its id. Explicit coalesce "
+        "on_success must name a sink. An unbound fork_to branch may feed a transform or gate input, or terminate at a matching sink. "
+        "Update or remove affected edges.",
     ),
     (
         r"Unknown .+ plugin '(.+)'",
@@ -932,96 +960,31 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"coalesce_union_type_incompatible|[Ii]ncompatible types for field",
-        "A union coalesce merges its branches into one row, so a field carried by more than one branch must have the same "
-        "type on each; here two branches carry the same field with different types. 'any' is a distinct type, NOT a "
-        "wildcard: 'any' against 'int' conflicts. A branch can also carry a field it never declared: a transform "
-        "contributes its own output fields to a branch's schema — a value_transform target uses its authored type or the type its expression proves over declared inputs, and 'any' only when unresolved. "
-        "A field_mapper adds a target as 'any' only when neither the target nor, for a rename, the "
-        "renamed source is declared (a rename inherits the source's type when the source is declared). So the named field "
-        "may appear in neither branch's authored schema. The rejection's 'coalesce_union_type' facts name the conflict, "
-        "when present: 'field' is the shared field name; 'branch_a' and 'branch_b' are the two branch names as declared "
-        "on branches, and 'type_a'/'type_b' are the type (str, int, float, bool, or any) each branch's producer carries "
-        "for it.",
-        "Read the field and branch names off the rejection's facts, not your schemas. Resolve each branch name to its "
-        "connection (its branches entry), then to the producer publishing it: on_success, on_error, a routes value, a "
-        "fork_to entry, or, for an aggregation with no on_success, its own node id; if that producer is a gate (it has no "
-        "schema), repeat from its input. That producer's schema, never the coalesce's branches, is where type_a/type_b "
-        "come from; when that schema is observed, the type is still fixed before any row: the one the producer stamps on "
-        "a value it computes (derived from declared inputs where provable, otherwise 'any') or, for a field it passes through or renames, the declaration it "
-        "carries from upstream (often the source's) — the rejection message names each declaring node. Declare the "
-        "merged type on EVERY branch's producer (mode: flexible); the declaration wins over the type a transform would "
-        "otherwise contribute. Authored types must admit actual results; a provably incompatible value_transform target is refused at build, and residual value-dependent mismatches route at runtime. "
-        "Three producers need another move: a type_coerce conversion's type is its 'to', so retype 'to'; a "
-        "value_transform that rewrites a field arriving with another type reads that declaration as its input "
-        "contract too, so write the result under a new name instead; for a field_mapper rename you may instead declare "
-        "its SOURCE field upstream. If the branches genuinely carry different kinds of value, rename one, or convert "
-        "the diverging branch's type before the coalesce. Only without "
-        "'coalesce_union_type' facts: call preview_pipeline where it is offered — its errors carry the same facts against "
-        "the current saved state.",
+        "Union merge requires identical types for a shared field, including 'any'. When present, 'coalesce_union_type' "
+        "names the 'field' and compares 'branch_a' and 'type_a' with 'branch_b' and 'type_b'.",
+        "Resubmit the complete set_pipeline proposal with matching types or distinct field names. Trace each branch "
+        "to its producer in your candidate. Change the producing option or data, use a supported declaration matching "
+        "the values, or convert before the coalesce. Removing a declaration can leave a computed field in place.",
     ),
     (
         r"sink_contract_violation|Schema contract violation: '.*' -> 'output:[^']+'",
-        "A sink schema requires fields that its upstream producer does not guarantee. The rejection's 'contract' facts, "
-        "when present, name that edge: 'producer' ('source', 'source:<name>', or a node id) is the guaranteeing end, "
-        "'consumer' is the sink written as 'output:<sink name>', and 'missing_fields' are the field names the sink "
-        "requires that the producer does not guarantee — required by the sink's schema block or by a sink option that "
-        "names the field it writes from (e.g. a text or document sink's 'field').",
-        "Fix 'consumer' (sink_name = after 'output:') via patch_output_options, resending the full 'schema': remove each "
-        "'missing_fields' name from required_fields and, if declared in fields, append '?' to its type; or make "
-        "'producer' guarantee it via patch_source_options ('source'/'source:<name>'; source_name is the part after "
-        "'source:') or, for a transform, aggregation or collector id, patch_node_options. A queue, row_union or "
-        "non-require_all union coalesce guarantees the INTERSECTION of its arms — find them in your own candidate (the "
-        "nodes whose routing publishes into it, or its branches' producers) and patch every one. A nested coalesce "
-        "guarantees its branch NAMES only under require_all — repoint there; else it guarantees nothing: use union merge "
-        "or require_all. Call preview_pipeline until the violation is gone: that edge_contracts row stops being a "
-        "violation once EVERY 'missing_fields' name is gone from what the sink REQUIRES — it then reads satisfied "
-        "true, or disappears entirely where the sink is left requiring nothing. Emptying required_fields is not the "
-        "whole repair: a name the sink still requires through its 'fields', or through a writing option such as a "
-        "text or document sink's 'field', keeps the violation standing. For uploaded or path-bound sources, you "
-        "must not author schema.guaranteed_fields from sample headers: patch_source_options with schema.mode "
-        "'flexible' and non-optional 'fields' to enforce the required columns per row ('fixed' only for a required "
-        "closed schema), or retain observed mode and request_interpretation_review(kind='source_data_contract', "
-        "affected_node_id='source' or 'source:<name>', user_term='source_data_contract'), omitting llm_draft, and "
-        "let the user acknowledge the server-computed field promise. This review requires the intended source "
-        "and demanding consumers to be saved already; it cannot review a rejected candidate or a scaffold "
-        "without those consumers. For a rejected full replacement, prefer an explicit runtime contract. "
-        "Composer-authored source content receives "
-        "its complete verified guarantee through source binding. Only "
-        "without 'contract' facts: get_pipeline_state on the sink, then reconcile its required fields upstream.",
+        "The sink lacks upstream guarantees. Check 'contract' when present for 'producer', 'consumer' (output:<name>) and 'missing_fields'.",
+        "Resubmit the complete set_pipeline proposal after supplying missing fields or revising sink requirements and writing options. "
+        "To make a field optional, remove it from required_fields and guaranteed_fields. Set required=false "
+        "or, in shorthand, append '?' only if absent. "
+        f"{_SOURCE_GUARANTEES_FIX} "
+        "For saved pipelines, edit sink options, source options or node options and preview the pipeline, "
+        "or have the user acknowledge an eligible source_data_contract review.",
     ),
     (
         r"schema_contract_violation|Schema contract violation:",
-        "A downstream node requires fields that its upstream producer does not guarantee. An observed-mode source "
-        "guarantees only its declared guaranteed_fields (text and llm sources add their own output fields); a plugin-free "
-        "gate only passes through what its upstream guarantees. The rejection's 'contract' facts, when present, name the "
-        "edge in YOUR rejected candidate: 'producer' ('source', 'source:<name>', or a node id — transform, aggregation, "
-        "collector, queue, row_union, or coalesce), 'consumer' (the requiring node's id), and 'missing_fields' — the "
-        "names the consumer requires (explicitly, via a fixed/flexible schema's non-optional fields, or via an option "
-        "naming an input column) that the producer does not guarantee. A queue or row_union guarantees only the "
-        "INTERSECTION of its arms; a union coalesce the intersection of its participating branches, or their UNION under "
-        "policy require_all. A nested coalesce guarantees only its branch NAMES, only under require_all, never their "
-        "inner fields.",
-        "First check whether the consumer creates the missing field itself. For batch_replicate with "
-        "include_copy_index=true, copy_index is an OUTPUT field: remove it from the consumer's input schema "
-        "(fields, required_fields, and guaranteed_fields) via patch_node_options, resending the full schema; "
-        "do not add it to the source. Otherwise, make 'producer' guarantee every 'missing_fields' name "
-        "(patch_source_options for a source — source_name is the "
-        "part after 'source:', bare 'source' is the default; patch_node_options for a transform, aggregation or "
-        "collector). A queue, row_union, or non-require_all union coalesce is named only by its id: find its arms in your "
-        "candidate and add the field to EVERY arm (one for a require_all union). Nested coalesce with policy require_all: "
-        "repoint the requirement at a branch name; otherwise it guarantees nothing: switch it to merge: union, or set "
-        "policy: require_all AND repoint at a branch name. Where preview_pipeline is offered, re-preview until the error "
-        "is gone. For uploaded or path-bound sources, you must not author schema.guaranteed_fields from sample "
-        "headers. Use patch_source_options with schema.mode 'flexible' and non-optional 'fields' for a runtime "
-        "contract ('fixed' only for a required closed schema), or retain observed mode and "
-        "request_interpretation_review(kind='source_data_contract', affected_node_id='source' or 'source:<name>', "
-        "user_term='source_data_contract'), omitting llm_draft, and let the user acknowledge the server-computed "
-        "promise. This review requires the intended source and demanding consumers to be saved already; "
-        "it cannot review a rejected candidate or a scaffold without those consumers. For a rejected full "
-        "replacement, prefer an explicit runtime contract. Composer-authored source content receives its "
-        "verified guarantee through source binding. "
-        "Only without 'contract' facts: take 'from', 'to' and "
-        "'missing_fields' from preview_pipeline's unsatisfied edge_contracts row or errors.",
+        "A node lacks upstream guarantees. Check 'contract' when present for 'producer', 'consumer' and 'missing_fields'.",
+        "Resubmit the complete set_pipeline proposal after supplying missing inputs or correcting requirements. "
+        "If batch_replicate creates copy_index, do not add it to the source. Remove it from the input schema and dependent "
+        "lists including audit_fields. Keep a real input field in fixed or flexible mode. "
+        f"{_SOURCE_GUARANTEES_FIX} "
+        "For saved pipelines, edit source options or node options and preview the pipeline, "
+        "or have the user acknowledge an eligible source_data_contract review.",
     ),
     # ── Closed structural node-shape codes ──────────────────────────────────
     # The planner repair feedback strips validation messages; these codes are
@@ -1245,22 +1208,24 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"duplicate_node_id|Duplicate node ID",
         "Two nodes share the same id; node ids must be unique.",
-        "Rename one of the nodes and update the routing fields that reference it.",
+        _DUPLICATE_NODE_FIX,
     ),
     (
         r"duplicate_output_name|Duplicate output name",
         "Two outputs share the same sink name; sink names must be unique.",
-        "Rename one of the outputs and update any on_success/on_error/route that targets it.",
+        _DUPLICATE_OUTPUT_FIX,
     ),
     (
         r"duplicate_edge_id|Duplicate edge ID",
         "Two edges share the same id.",
-        "Edges are UI-only; drop the duplicate edge entry (runtime routing uses the connection fields, not edges).",
+        _DUPLICATE_EDGE_FIX,
     ),
     (
         r"edge_unknown_node|references unknown node",
-        "An edge names a from_node or to_node that does not exist in the pipeline.",
-        "Edges are UI-only; drop the stale edge or fix its node reference — runtime routing uses the connection fields.",
+        "An endpoint is missing or invalid for the edge's direction.",
+        "Resubmit the complete set_pipeline proposal with the edge corrected or dropped. Use existing endpoints, "
+        "sources only as origins (from_node) and sinks only as destinations (to_node). For a saved pipeline, "
+        "correct the edge's from_node or to_node, or remove the edge by id. Check mirrored sink routes.",
     ),
     (
         r"duplicate_connection_producer|Duplicate producer for connection",
@@ -1270,13 +1235,19 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"duplicate_connection_consumer|Duplicate consumer for connection",
-        "Two or more nodes read the same connection as their input; every connection has exactly one consumer.",
-        "Give each consumer its own input connection (fan out with a gate fork_to if they need the same rows).",
+        "Multiple inputs or mapped branches claim the same connection, even if both belong to one barrier.",
+        "Resubmit the complete set_pipeline proposal with distinct connections per input or mapped branch. "
+        "For copies use a fork_to gate outside all bound regions, before the barrier's originating fork when one exists. "
+        "Use a transform or gate "
+        "per arm. Repeat bypassed processing needed for readers' required fields. Keep mappings on their own arms and "
+        "row_union input equal to its first branch connection.",
     ),
     (
         r"connection_sink_name_overlap|Connection names overlap with sink names|collides with a sink of the same name",
-        "A connection name and a sink name are identical; connection and sink names must be disjoint so routing is unambiguous.",
-        "Rename the connection (the node id or on_success value) so it no longer matches any outputs[].sink_name.",
+        "A connection and a sink share a name, making routing ambiguous.",
+        "Resubmit the complete set_pipeline proposal with an unused connection name. Update matching on_success, routes or implicit ids. "
+        "Rename a queue's id and own input together. For branches update fork_to and the barrier branch key or list entry. "
+        f"{_CONSUMER_REWIRE}",
     ),
     (
         r"gate_condition_invalid",
@@ -1297,16 +1268,12 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"batch_transform_misplaced",
-        "A batch-aware plugin sits in a node kind it cannot run in. Three placements carry this code: a batch-only "
-        "plugin as node_type='transform' (it processes a whole batch, never one row); a plugin that reads the "
-        "aggregation flush window (report_assemble) as a collector, whose end-of-group flush has no window; and "
-        "a batch plugin under passthrough whose flush does not emit one row per buffered row (such as batch_stats, batch_replicate, or an annotator that skips rows).",
-        "Choose the correction for the rejected candidate's node_type and output_mode. A transform: re-emit the node with "
-        "node_type='aggregation' and a trigger (e.g. trigger={'count': N}), or pick a row-level transform plugin. "
-        "A collector: keep the collector, close the scope with a batch-aware plugin that reads no flush window "
-        "(list_transforms, then get_plugin_schema), and if the refused plugin is still wanted, run it as an aggregation "
-        "downstream of the collector. Turning the collector itself into an aggregation leaves the scope without a "
-        "closer. For a non-1:1 batch plugin use output_mode: 'transform' (the default), or choose a plugin whose catalogue aggregation_output_modes includes passthrough.",
+        "The plugin cannot use this node type, trigger or output mode. A collector has no aggregation flush window.",
+        "Check list_transforms and get_plugin_schema. Resubmit the complete set_pipeline proposal using row-level transforms. "
+        "Keep collector scope and wiring. Use a batch-aware collector needing no flush window and omit trigger, output_mode and on_error. "
+        "To retain the refused plugin, wire it downstream outside all bound regions as an aggregation with explicit on_error. "
+        "Use output_mode='transform' unless aggregation_output_modes lists passthrough (one row per buffered row). "
+        f"{_AGGREGATION_TRIGGER_FIX}",
     ),
     (
         r"batch_required_fields_invalid",
@@ -1338,12 +1305,14 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"queue_name_collision|collides with a source of the same name",
         "A queue's id collides with a source name; source and queue names must be globally unique.",
-        "Rename the queue node (its id and the consumer's input) so it no longer matches any source name.",
+        "Resubmit the complete set_pipeline proposal with an unused queue name distinct from source and sink names. Set the queue's "
+        "id and its own input to that name and retarget every producer feeding the queue. "
+        f"{_CONSUMER_REWIRE}",
     ),
     (
         r"aggregation_trigger_invalid|trigger is invalid",
         "An aggregation's trigger failed to parse.",
-        "Set trigger to a valid shape, e.g. trigger={'count': N} to aggregate every N rows, or omit it to aggregate at end of source.",
+        f"Resubmit the complete set_pipeline proposal with a valid trigger or omit it. {_AGGREGATION_TRIGGER_FIX}",
     ),
     (
         r"web_scrape_http_identity_invalid",
