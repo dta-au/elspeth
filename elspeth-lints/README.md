@@ -28,10 +28,10 @@ The built-in registry currently covers:
 
 ## Local Usage
 
-Run the active static rule set through `uv` from the repository root:
+Run every registered rule through `uv` from the repository root:
 
 ```bash
-uv run elspeth-lints check --rule-set static --root . --repo-root .
+uv run elspeth-lints check --rules all --root src/elspeth --repo-root .
 ```
 
 For a smaller local smoke check, pass changed files explicitly:
