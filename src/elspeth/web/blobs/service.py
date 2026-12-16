@@ -26,6 +26,16 @@ from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from elspeth.contracts.blobs import BlobAtomicDeletionObligation, BlobCreationObligation, BlobDeletionPlan, blob_record_snapshot_hash
+from elspeth.contracts.composer_effect_receipts import (
+    ComposerToolCall,
+    EffectArgumentsDigest,
+    EffectKind,
+    EffectOrigin,
+    EffectResultSnapshot,
+    ForkCopy,
+    SnapshotImport,
+    UserRequest,
+)
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
@@ -1521,6 +1531,8 @@ def _persist_blob_content(
     creating_composer_skill_hash: str | None,
     creating_arguments_hash: str | None,
     idempotent: bool,
+    origin: EffectOrigin,
+    effect_arguments: EffectArgumentsDigest,
     fork_write_fence: BlobForkWriteFence | None = None,
     write_guard: Callable[[], None] | None = None,
     session_operation_authority: SessionOperationAuthority | None = None,
@@ -1642,8 +1654,10 @@ def _persist_blob_content(
             content,
             session_operation_context,
             idempotent=idempotent,
+            origin=origin,
+            effect_arguments=effect_arguments,
         )
-    if fork_write_fence is None:
+    if fork_write_fence is None or type(origin) is not ForkCopy:
         raise AuditIntegrityError("blob persistence requires exact session-operation or composite fork authority")
     with _blob_custody_session_lock(engine, session_id_str) as held_connection:
         created_reservation = False
@@ -2033,6 +2047,9 @@ def persist_inline_custody_blob_on_connection(
     *,
     staged: StagedInlineCustody,
     max_storage_per_session: int,
+    session_operation_context: SessionOperationContext,
+    origin: ComposerToolCall,
+    effect_arguments: EffectArgumentsDigest,
     quota_exceeded_recorder: Callable[[QuotaExceeded], None] = refuse_unrecorded_quota_exceeded,
 ) -> tuple[Row[Any], InlineCustodyPublication]:
     """Insert pre-staged metadata into the originating message/proposal cohort.
@@ -2042,6 +2059,8 @@ def persist_inline_custody_blob_on_connection(
     message insert in this transaction. The existing exact operation and
     session-operation proof is repeated by the cohort and this boundary.
     """
+    from elspeth.web.sessions.composer_effect_receipts import insert_composer_effect_receipt, validate_effect_origin
+
     if type(staged) is not StagedInlineCustody:
         raise TypeError("staged must be an exact StagedInlineCustody")
     if type(max_storage_per_session) is not int or max_storage_per_session <= 0:
@@ -2049,6 +2068,9 @@ def persist_inline_custody_blob_on_connection(
     record = staged.record
     blob_id = str(record.id)
     session_id = str(record.session_id)
+    if type(origin) is not ComposerToolCall or origin.binding.fence.session_id != session_id:
+        raise AuditIntegrityError("Pre-staged inline custody requires its Composer origin")
+    validate_effect_origin(conn, session_operation_context, origin)
     storage = Path(record.storage_path)
     if record.content_hash is None:
         raise AuditIntegrityError("pre-staged inline custody lacks its content hash")
@@ -2070,11 +2092,6 @@ def persist_inline_custody_blob_on_connection(
     }
     _acquire_blob_phase_lock(conn, session_id)
     _lock_session_for_blob_quota(conn, session_id)
-    _require_live_blob_write_fence(
-        conn,
-        session_id=session_id,
-        fork_write_fence=None,
-    )
     row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).first()
     if row is None:
         _enforce_session_blob_quota(
@@ -2094,10 +2111,20 @@ def persist_inline_custody_blob_on_connection(
         row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).one()
     _validate_reusable_blob_row(row, expected=expected, blob_id=blob_id, storage_path=storage)
     if row.status == "pending":
-        conn.execute(
+        updated = conn.execute(
             blobs_table.update()
-            .where(blobs_table.c.id == blob_id)
+            .where(blobs_table.c.id == blob_id, blobs_table.c.session_id == session_id, blobs_table.c.status == "pending")
             .values(status="ready", custody_operation_id=None, custody_operation_epoch=None, custody_operation_kind=None)
+        )
+        if updated.rowcount != 1:
+            raise AuditIntegrityError("Pre-staged inline custody lost its pending blob")
+        insert_composer_effect_receipt(
+            conn,
+            context=session_operation_context,
+            origin=origin,
+            effect_kind=EffectKind.APPROVAL_CUSTODY if origin.binding.proposal_locator is not None else EffectKind.CUSTODY,
+            arguments=effect_arguments,
+            snapshot=EffectResultSnapshot(blob_id, record.content_hash, record.size_bytes, "ready"),
         )
     final_row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).one()
     _guard_blob_row_literals(final_row)
@@ -2675,6 +2702,7 @@ class BlobServiceImpl:
         source_description: str | None = None,
         *,
         session_operation_context: SessionOperationContext,
+        origin: UserRequest | SnapshotImport,
     ) -> BlobRecord:
         """Create a blob from content bytes under the caller's CREATE/COMPOSE fence.
 
@@ -2689,6 +2717,8 @@ class BlobServiceImpl:
         serialises same-session filesystem effects.
         """
         _require_blob_operation_context(session_operation_context, allowed_kinds=_CREATE_BLOB_OPERATION_KINDS)
+        if type(origin) not in (UserRequest, SnapshotImport):
+            raise AuditIntegrityError("Blob upload requires a user request or snapshot import origin")
         if type(session_id) is not UUID:
             raise TypeError(f"session_id must be UUID, got {type(session_id).__name__}")
         if str(session_id) != session_operation_context.fence.session_id:
@@ -2733,7 +2763,14 @@ class BlobServiceImpl:
         )
 
         return await self._run_sync(
-            lambda: self._persist_fenced_blob_record(reservation, content, session_operation_context, idempotent=False)
+            lambda: self._persist_fenced_blob_record(
+                reservation,
+                content,
+                session_operation_context,
+                idempotent=False,
+                origin=origin,
+                effect_arguments=EffectArgumentsDigest.empty(),
+            )
         )
 
     def _persist_fenced_blob_record(
@@ -2743,8 +2780,12 @@ class BlobServiceImpl:
         session_operation_context: SessionOperationContext,
         *,
         idempotent: bool,
+        origin: EffectOrigin,
+        effect_arguments: EffectArgumentsDigest,
     ) -> BlobRecord:
         """Share exact-context reservation, publication and commit recovery."""
+        from elspeth.web.sessions.composer_effect_receipts import validate_blob_creation_origin
+
         _require_blob_operation_context(session_operation_context, allowed_kinds=_CREATE_BLOB_OPERATION_KINDS)
         session_id = reservation.session_id
         blob_id = reservation.id
@@ -2756,6 +2797,8 @@ class BlobServiceImpl:
             self._session_operation_authority.compare_and_swap(session_operation_context)
 
         def _sync() -> BlobRecord:
+            with self._engine.connect() as connection:
+                validate_blob_creation_origin(connection, session_operation_context, origin)
             with _blob_custody_session_lock(self._engine, str(session_id)):
                 self._reconcile_blob_deletions_locked(session_operation_context)
                 self._reconcile_abandoned_creations_locked(session_operation_context)
@@ -2778,6 +2821,7 @@ class BlobServiceImpl:
                             record=reservation,
                             max_storage_per_session=self._max_storage_per_session,
                             idempotent=idempotent,
+                            origin=origin,
                         ),
                     )
                     reserved = self._fenced_blob_record(blob_id, session_operation_context)
@@ -2797,6 +2841,8 @@ class BlobServiceImpl:
                         session_operation_context,
                         lambda transaction: transaction.blobs.mark_blob_ready(
                             blob_id=blob_id,
+                            origin=origin,
+                            effect_arguments=effect_arguments,
                         ),
                     )
                 except BaseException as primary_exc:
@@ -2852,6 +2898,8 @@ class BlobServiceImpl:
         request: InlineCustodyRequest,
         *,
         session_operation_context: SessionOperationContext,
+        origin: EffectOrigin,
+        effect_arguments: EffectArgumentsDigest,
     ) -> BlobRecord:
         """Idempotently materialize one composer inline source."""
         fields = _normalized_inline_custody_fields(request)
@@ -2876,6 +2924,8 @@ class BlobServiceImpl:
                 creating_composer_skill_hash=fields["creating_composer_skill_hash"],
                 creating_arguments_hash=fields["creating_arguments_hash"],
                 idempotent=True,
+                origin=origin,
+                effect_arguments=effect_arguments,
                 session_operation_context=session_operation_context,
                 session_operation_authority=self._session_operation_authority,
             )
@@ -3192,7 +3242,7 @@ class BlobServiceImpl:
         *,
         context: SessionOperationContext,
         plan: BlobDeletionPlan,
-        accepting_proposal_id: UUID | None = None,
+        origin: EffectOrigin,
     ) -> BlobDeletionPlan:
         storage, tombstone, _temp = self._validated_blob_deletion_paths(plan)
         self._session_operation_authority.compare_and_swap(context)
@@ -3210,7 +3260,7 @@ class BlobServiceImpl:
                 context,
                 lambda transaction: transaction.blobs.commit_blob_deletion(
                     plan=plan,
-                    accepting_proposal_id=accepting_proposal_id,
+                    origin=origin,
                 ),
             )
         except Exception as exc:
@@ -3283,12 +3333,15 @@ class BlobServiceImpl:
         *,
         blob_id: UUID,
         context: SessionOperationContext,
-        accepting_proposal_id: UUID | None = None,
+        origin: EffectOrigin,
     ) -> None:
         """Drive one idempotent deletion state machine without holding DB over FS."""
         from elspeth.plugins.sinks._local_file_effects import local_file_storage_bytes
         from elspeth.web.coordination.repository import SessionDerivedCustodyError
+        from elspeth.web.sessions.composer_effect_receipts import validate_effect_origin
 
+        with self._engine.connect() as connection:
+            validate_effect_origin(connection, context, origin)
         atomic = self._session_operation_authority.mutate(
             context,
             lambda transaction: transaction.blobs.read_atomic_blob_deletion(blob_id=blob_id),
@@ -3356,7 +3409,7 @@ class BlobServiceImpl:
                         expected_file_present=expected_file_present,
                         expected_file_size=expected_file_size,
                         expected_file_hash=expected_file_hash,
-                        accepting_proposal_id=accepting_proposal_id,
+                        origin=origin,
                     ),
                 )
             except Exception as exc:
@@ -3376,7 +3429,7 @@ class BlobServiceImpl:
                 plan = self._stage_blob_deletion_plan(context=context, plan=plan)
                 continue
             if plan.phase == "staged":
-                plan = self._commit_blob_deletion_plan(context=context, plan=plan, accepting_proposal_id=accepting_proposal_id)
+                plan = self._commit_blob_deletion_plan(context=context, plan=plan, origin=origin)
                 continue
             if plan.phase == "purge_pending":
                 self._purge_blob_deletion_plan(context=context, plan=plan)
@@ -3389,18 +3442,24 @@ class BlobServiceImpl:
         blob_id: UUID,
         *,
         session_operation_context: SessionOperationContext,
+        origin: EffectOrigin,
     ) -> None:
         """Delete one blob through its durable operation-qualified ledger."""
+        from elspeth.web.sessions.composer_effect_receipts import validate_effect_origin
+
         _require_blob_operation_context(session_operation_context, allowed_kinds=_DELETE_BLOB_OPERATION_KINDS)
         if type(blob_id) is not UUID:
             raise TypeError("blob_id must be an exact UUID")
 
         def _sync() -> None:
+            with self._engine.connect() as connection:
+                validate_effect_origin(connection, session_operation_context, origin)
             with _blob_custody_session_lock(self._engine, session_operation_context.fence.session_id):
                 self._reconcile_blob_deletions_locked(session_operation_context, exclude_blob_id=blob_id)
                 self._delete_blob_with_ledger(
                     blob_id=blob_id,
                     context=session_operation_context,
+                    origin=origin,
                 )
 
         await self._run_sync(_sync)
@@ -4293,6 +4352,8 @@ class BlobServiceImpl:
                     creating_composer_skill_hash=source_blob.creating_composer_skill_hash,
                     creating_arguments_hash=source_blob.creating_arguments_hash,
                     idempotent=True,
+                    origin=ForkCopy(),
+                    effect_arguments=EffectArgumentsDigest.empty(),
                     fork_write_fence=write_fence,
                     write_guard=authority.require,
                     quota_exceeded_recorder=self._quota_exceeded_recorder,

@@ -79,6 +79,7 @@ from elspeth.web.sessions.models import chat_messages_table, composition_proposa
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _structured_llm_args, _trained_context
@@ -310,6 +311,7 @@ def _call(env: dict[str, Any], tool_name: str, arguments: dict[str, Any], state:
             data_dir=env["data_dir"],
             session_engine=env["engine"],
             session_id=env["session_id"],
+            effect_origin=effect_binder(env["engine"], context, tool_name, "user-message-1"),
             session_operation_context=context,
             session_operation_authority=SQLiteLocalSessionOperationAuthority(env["engine"]),
             user_message_id="user-message-1",

@@ -11,9 +11,10 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Engine, event, select, update
 
 from elspeth.contracts.blobs import BlobDeletionPlan, BlobIntegrityError, BlobReplacementPlan
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, ProposalAcceptance, SnapshotImport, UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.blobs import replacement as replacement_module
@@ -21,7 +22,7 @@ from elspeth.web.blobs import service as service_module
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
-from elspeth.web.composer.tools import blobs
+from elspeth.web.composer.tools import blobs, execute_tool
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.repository import _RepositoryBlobMutations
@@ -33,13 +34,16 @@ from elspeth.web.sessions.models import (
     blob_run_links_table,
     blobs_table,
     chat_messages_table,
+    composer_tool_effect_receipts_table,
     output_storage_reservations_table,
     proposal_blob_effect_receipts_table,
     session_operation_fences_table,
     session_operation_receipts_table,
 )
+from tests.helpers.composer_effect_origins import composer_origin
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import seed_live_operation_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.blobs import test_service as service_fixtures
 from tests.unit.web.blobs.test_atomic_deletion_recovery import _fork_cleanup_obligation
 from tests.unit.web.blobs.test_composer_replacement_recovery import _proposed_record
@@ -92,6 +96,7 @@ def _resources(engine: Engine, root: Path) -> tuple[Any, ...]:
         output_storage_reservations_table,
         blob_inline_resolutions_table,
         proposal_blob_effect_receipts_table,
+        composer_tool_effect_receipts_table,
         session_operation_fences_table,
     )
     with engine.connect() as connection:
@@ -186,7 +191,9 @@ def _forbid_effects(monkeypatch: pytest.MonkeyPatch, engine: Engine) -> Callable
 async def test_admission_is_stageable_without_any_resource_effect(
     blob_service, db_engine, session_id, compose_context, tmp_path, monkeypatch, tool_name, content
 ) -> None:
-    record = await blob_service.create_blob(session_id, "admit.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "admit.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     context = replace(_context(blob_service, db_engine, compose_context, tmp_path), user_message_content=content.decode())
     arguments = {"blob_id": str(record.id), **({"content": content.decode()} if tool_name == "update_blob" else {})}
     before = _resources(db_engine, tmp_path)
@@ -213,22 +220,22 @@ class _ProcessStopped(BaseException):
 async def _interrupt(service, engine, context, data_dir, monkeypatch, producer, phase):
     if producer == "atomic":
         return await _fork_cleanup_obligation(service, engine, context, data_dir, monkeypatch)
-    record = await service.create_blob(UUID(context.fence.session_id), "debt.csv", b"old", "text/csv", session_operation_context=context)
+    record = await service.create_blob(
+        UUID(context.fence.session_id), "debt.csv", b"old", "text/csv", session_operation_context=context, origin=UserRequest()
+    )
     original = service._session_operation_authority.mutate
-    stopped = False
 
     def stop_after[T](operation, mutation) -> T:
-        nonlocal stopped
         result = original(operation, mutation)
         if isinstance(result, (BlobReplacementPlan, BlobDeletionPlan)) and result.phase == phase:
-            stopped = True
+            entered()
             raise _ProcessStopped
         return result
 
     replacement = _proposed_record(record, engine) if producer == "replacement" else None
     with monkeypatch.context() as faults:
         faults.setattr(service._session_operation_authority, "mutate", stop_after)
-        with pytest.raises(_ProcessStopped):
+        with require_stage_entry() as entered, pytest.raises(_ProcessStopped):
             if producer == "replacement":
                 BlobReplacementCoordinator(
                     engine=engine, data_dir=data_dir, session_operation_authority=service._session_operation_authority
@@ -238,12 +245,196 @@ async def _interrupt(service, engine, context, data_dir, monkeypatch, producer, 
                     content=b"new",
                     context=context,
                     max_storage_per_session=1000,
-                    accepting_proposal_id=None,
+                    origin=UserRequest(),
+                    effect_arguments=EffectArgumentsDigest.empty(),
                 )
             else:
-                await service.delete_blob(record.id, session_operation_context=context)
-    assert stopped
+                await service.delete_blob(record.id, session_operation_context=context, origin=UserRequest())
     return record
+
+
+@pytest.mark.asyncio
+async def test_upload_refuses_non_upload_origin_before_writing(blob_service, db_engine, compose_context, tmp_path, session_id):
+    """blobs/service.py:2720 restricts public uploads even under an admissible COMPOSE fence."""
+    origin = composer_origin(db_engine, compose_context, "create_blob", None)
+    before = _resources(db_engine, tmp_path)
+    with pytest.raises(AuditIntegrityError, match="Blob upload requires a user request or snapshot import origin"):
+        await blob_service.create_blob(
+            session_id, "test.csv", b"value", "text/csv", session_operation_context=compose_context, origin=origin
+        )
+    assert _resources(db_engine, tmp_path) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "writer",
+    [
+        _RepositoryBlobMutations.reserve_blob,
+        _RepositoryBlobMutations.mark_blob_ready,
+        _RepositoryBlobMutations.prepare_blob_replacement,
+        _RepositoryBlobMutations.commit_blob_replacement,
+        _RepositoryBlobMutations.prepare_blob_deletion,
+        _RepositoryBlobMutations.commit_blob_deletion,
+    ],
+)
+async def test_repository_writer_rechecks_origin_before_dml(
+    writer, blob_service, db_engine, compose_context, tmp_path, session_id, monkeypatch
+):
+    """coordination/repository.py:3110,3252,2683,2835,3698,3911 must each recheck the supplied origin."""
+
+    async def upload():
+        return await blob_service.create_blob(
+            session_id, "writer.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
+
+    # Allow all earlier phases to commit. Swap only the origin at the named
+    # writer so an upstream guard or a later rollback cannot satisfy this pin.
+    record = None if writer in (_RepositoryBlobMutations.reserve_blob, _RepositoryBlobMutations.mark_blob_ready) else await upload()
+    calls = []
+
+    checking = False
+
+    def forbid_write(_conn, _cursor, statement, _parameters, _context, _many):
+        if checking:
+            assert statement.lstrip().split()[0].upper() not in {"INSERT", "UPDATE", "DELETE", "REPLACE"}, statement
+
+    def wrong_origin(repository, **kwargs):
+        nonlocal checking
+        assert type(kwargs["origin"]) is UserRequest
+        calls.append(writer.__name__)
+        kwargs["origin"] = SnapshotImport()
+        checking = True
+        try:
+            return writer(repository, **kwargs)
+        finally:
+            checking = False
+
+    monkeypatch.setattr(_RepositoryBlobMutations, writer.__name__, wrong_origin)
+    event.listen(db_engine, "before_cursor_execute", forbid_write)
+    try:
+        with pytest.raises(AuditIntegrityError, match="Blob effect origin does not have the required operation custody"):
+            if record is None:
+                await upload()
+            elif writer.__name__ in ("prepare_blob_deletion", "commit_blob_deletion"):
+                await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
+            else:
+                BlobReplacementCoordinator(
+                    engine=db_engine, data_dir=tmp_path, session_operation_authority=blob_service._session_operation_authority
+                ).replace_blob(
+                    expected=record,
+                    replacement=_proposed_record(record, db_engine),
+                    content=b"new",
+                    context=compose_context,
+                    max_storage_per_session=1000,
+                    origin=UserRequest(),
+                    effect_arguments=EffectArgumentsDigest.empty(),
+                )
+    finally:
+        event.remove(db_engine, "before_cursor_execute", forbid_write)
+        assert calls == [writer.__name__]
+
+
+async def _unrelated_recovery_debt(service, engine, context, root, monkeypatch, kind, tool):
+    target = await service.create_blob(
+        UUID(context.fence.session_id), "target.csv", b"old", "text/csv", session_operation_context=context, origin=UserRequest()
+    )
+    replacing = tool == "update_blob"
+    phase = "swap_pending" if replacing else "staged"
+    debt = await _interrupt(service, engine, context, root, monkeypatch, "replacement" if replacing else "deletion", phase)
+    assert target.id != debt.id
+    ledger = blob_replacement_cleanups_table if replacing else blob_deletion_cleanups_table
+    with engine.connect() as conn:
+        row = conn.execute(select(ledger)).one()
+        assert row.phase == phase and row.blob_id == str(debt.id)
+        artifact = Path(row.staging_path if replacing else row.tombstone_path)
+        assert artifact.read_bytes() == (b"new" if replacing else b"old")
+    authority = service._session_operation_authority
+    authority.release(context)
+    successor = authority.acquire(session_id=target.session_id, operation_kind=kind, owner_instance_id="recovery-owner", lease_seconds=120)
+
+    def recover():
+        if replacing:
+            BlobReplacementCoordinator(engine=engine, data_dir=root, session_operation_authority=authority).reconcile(context=successor)
+        else:
+            with service_module._blob_custody_session_lock(engine, successor.fence.session_id):
+                service._reconcile_blob_deletions_locked(successor)
+        with engine.connect() as conn:
+            assert conn.execute(select(ledger)).first() is None
+        assert not artifact.exists()
+        assert Path(debt.storage_path).read_bytes() == Path(target.storage_path).read_bytes() == b"old"
+        authority.release(successor)
+
+    return target, successor, recover
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["update_blob", "delete_blob"])
+async def test_missing_effect_origin_precedes_blob_recovery(
+    blob_service, db_engine, compose_context, tmp_path, monkeypatch, tool_name
+) -> None:
+    """tools/blobs.py:2471,2565 must precede reconciliation of another file."""
+    target, operation, recover = await _unrelated_recovery_debt(
+        blob_service, db_engine, compose_context, tmp_path, monkeypatch, SessionOperationKind.COMPOSE, tool_name
+    )
+    context = _context(blob_service, db_engine, operation, tmp_path)
+    arguments = {"blob_id": str(target.id)}
+    if tool_name == "update_blob":
+        arguments["content"] = "new"
+    before = _resources(db_engine, tmp_path)
+    with pytest.raises(AuditIntegrityError, match="Composer blob mutation requires an exact effect origin"):
+        execute_tool(
+            tool_name,
+            arguments,
+            _empty_state(),
+            context.catalog,
+            plugin_snapshot=context.plugin_snapshot,
+            session_id=context.session_id,
+            session_engine=db_engine,
+            data_dir=context.data_dir,
+            session_operation_context=operation,
+            session_operation_authority=context.session_operation_authority,
+            user_message_id=context.user_message_id,
+            user_message_content=context.user_message_content,
+        )
+    assert _resources(db_engine, tmp_path) == before
+    recover()
+
+
+@pytest.mark.asyncio
+async def test_public_delete_validates_origin_before_recovery(blob_service, db_engine, compose_context, tmp_path, monkeypatch) -> None:
+    """blobs/service.py:3451 must reject an import on ARCHIVE before restoring a tombstone."""
+    target, operation, recover = await _unrelated_recovery_debt(
+        blob_service, db_engine, compose_context, tmp_path, monkeypatch, SessionOperationKind.ARCHIVE, "delete_blob"
+    )
+    before = _resources(db_engine, tmp_path)
+    with pytest.raises(AuditIntegrityError, match="Blob effect origin does not have the required operation custody"):
+        await blob_service.delete_blob(target.id, session_operation_context=operation, origin=SnapshotImport())
+    assert _resources(db_engine, tmp_path) == before
+    recover()
+
+
+@pytest.mark.asyncio
+async def test_replacement_validates_origin_before_recovery(blob_service, db_engine, compose_context, tmp_path, monkeypatch) -> None:
+    """blobs/replacement.py:265 must reject the wrong kind before touching the interrupted swap."""
+    target, operation, recover = await _unrelated_recovery_debt(
+        blob_service, db_engine, compose_context, tmp_path, monkeypatch, SessionOperationKind.COMPOSE, "update_blob"
+    )
+    driver = BlobReplacementCoordinator(
+        engine=db_engine, data_dir=tmp_path, session_operation_authority=blob_service._session_operation_authority
+    )
+    before = _resources(db_engine, tmp_path)
+    with pytest.raises(AuditIntegrityError, match="Blob effect origin does not have the required operation custody"):
+        driver.replace_blob(
+            expected=target,
+            replacement=replace(target, content_hash=service_module.content_hash(b"new")),
+            content=b"new",
+            context=operation,
+            max_storage_per_session=1000,
+            origin=SnapshotImport(),
+            effect_arguments=EffectArgumentsDigest.empty(),
+        )
+    assert _resources(db_engine, tmp_path) == before
+    recover()
 
 
 @pytest.mark.asyncio
@@ -296,7 +487,7 @@ async def test_admission_refuses_actual_interrupted_debt_without_recovery(
             engine=db_engine, data_dir=tmp_path, session_operation_authority=blob_service._session_operation_authority
         ).reconcile(context=compose_context)
     else:
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
     assert _resources(db_engine, tmp_path) != before
 
 
@@ -400,7 +591,9 @@ async def test_admission_keeps_corrupt_interrupted_evidence_an_integrity_fault(
 async def test_admission_preserves_source_specific_file_and_readiness_contracts(
     blob_service, db_engine, session_id, compose_context, tmp_path, monkeypatch, tool_name, fault
 ) -> None:
-    record = await blob_service.create_blob(session_id, "admit.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "admit.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     path = Path(record.storage_path)
     if fault in {"absent", "symlink", "directory"}:
         path.unlink()
@@ -448,7 +641,9 @@ async def test_admission_preserves_source_specific_file_and_readiness_contracts(
 async def test_proposal_readiness_does_not_remove_direct_nonready_deletion(
     blob_service, db_engine, session_id, compose_context, tmp_path, status, present
 ):
-    record = await blob_service.create_blob(session_id, "nonready.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "nonready.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     with db_engine.begin() as connection:
         connection.execute(update(blobs_table).where(blobs_table.c.id == str(record.id)).values(status=status, content_hash=None))
     if not present:
@@ -460,7 +655,7 @@ async def test_proposal_readiness_does_not_remove_direct_nonready_deletion(
     assert result is not None
     assert not result.success
     assert _resources(db_engine, tmp_path) == before
-    await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+    await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
     assert not Path(record.storage_path).exists()
     assert _resources(db_engine, tmp_path) != before
 
@@ -471,7 +666,9 @@ async def test_proposal_readiness_does_not_remove_direct_nonready_deletion(
 async def test_admission_requires_exact_live_mutation_authority_before_reading_files(
     blob_service, db_engine, session_id, compose_context, tmp_path, monkeypatch, tool_name, fence
 ):
-    record = await blob_service.create_blob(session_id, "authority.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "authority.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     authority = blob_service._session_operation_authority
     operation = compose_context
     if fence == "blob_read":
@@ -514,7 +711,9 @@ async def test_admission_requires_exact_live_mutation_authority_before_reading_f
 async def test_final_admission_rechecks_metadata_and_live_fence_after_file_io(
     blob_service, db_engine, session_id, compose_context, tmp_path, monkeypatch, tool_name, race
 ):
-    record = await blob_service.create_blob(session_id, "raced.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "raced.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     original_read = BlobServiceImpl._read_deletion_content
     original_replace_read = BlobReplacementCoordinator._read_bytes
     active_transactions = 0
@@ -543,12 +742,16 @@ async def test_final_admission_rechecks_metadata_and_live_fence_after_file_io(
                     update(blobs_table).where(blobs_table.c.id == str(record.id)).values(source_description="raced metadata")
                 )
 
+    reads = []
+
     def read_delete(path, *, directory_fd):
+        reads.append("delete_blob")
         data = original_read(path, directory_fd=directory_fd)
         inject()
         return data
 
     def read_replace(path, directory_fd):
+        reads.append("update_blob")
         data = original_replace_read(path, directory_fd)
         inject()
         return data
@@ -569,6 +772,7 @@ async def test_final_admission_rechecks_metadata_and_live_fence_after_file_io(
     finally:
         for name, callback in (("begin", begin), ("commit", end), ("rollback", end)):
             event.remove(db_engine, name, callback)
+        assert set(reads) == {tool_name}
     with db_engine.connect() as connection:
         assert connection.execute(select(blob_deletion_cleanups_table)).all() == []
         assert connection.execute(select(blob_replacement_cleanups_table)).all() == []
@@ -582,7 +786,9 @@ async def test_final_admission_rechecks_metadata_and_live_fence_after_file_io(
 async def test_admission_retains_every_relational_edge_and_admits_settled_edges(
     blob_service, db_engine, session_id, compose_context, tmp_path, tool_name, edge, active
 ):
-    record = await blob_service.create_blob(session_id, "retained.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "retained.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     if edge == "fork_receipt":
         now = datetime.now(UTC)
         values = {
@@ -660,7 +866,9 @@ async def test_admission_preserves_pending_proposal_retention_without_invented_e
     from elspeth.web.sessions.service import SessionServiceImpl
     from elspeth.web.sessions.telemetry import build_sessions_telemetry
 
-    record = await blob_service.create_blob(session_id, "pending.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "pending.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     sessions = SessionServiceImpl(db_engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test.admission"))
     arguments = {"source": {"blob_id": str(record.id)}} if proposal_tool == "set_pipeline" else {"blob_id": str(record.id)}
     proposal = await sessions.create_composition_proposal(
@@ -693,7 +901,7 @@ async def test_admission_preserves_pending_proposal_retention_without_invented_e
             tool_name,
             {"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})},
             _empty_state(),
-            replace(context, executing_proposal_id=str(proposal.id)),
+            replace(context, effect_origin=ProposalAcceptance(proposal.id)),
         )
 
 
@@ -702,7 +910,9 @@ async def test_admission_preserves_pending_proposal_retention_without_invented_e
 async def test_admission_effect_oracle_detects_destructive_dispatch_and_changed_fence(
     blob_service, db_engine, session_id, compose_context, tmp_path, monkeypatch, mutation
 ):
-    record = await blob_service.create_blob(session_id, "oracle.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "oracle.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     before = _resources(db_engine, tmp_path)
     from sqlalchemy import event
 
@@ -747,12 +957,13 @@ async def test_admission_faults_if_both_incompatible_real_producer_ledgers_exist
     def stop_after(operation, mutation):
         result = original(operation, mutation)
         if isinstance(result, BlobReplacementPlan):
+            entered()
             raise _ProcessStopped
         return result
 
     with monkeypatch.context() as faults:
         faults.setattr(blob_service._session_operation_authority, "mutate", stop_after)
-        with pytest.raises(_ProcessStopped):
+        with require_stage_entry() as entered, pytest.raises(_ProcessStopped):
             BlobReplacementCoordinator(
                 engine=db_engine, data_dir=tmp_path, session_operation_authority=blob_service._session_operation_authority
             ).replace_blob(
@@ -761,7 +972,8 @@ async def test_admission_faults_if_both_incompatible_real_producer_ledgers_exist
                 content=b"new",
                 context=compose_context,
                 max_storage_per_session=1000,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
+                effect_arguments=EffectArgumentsDigest.empty(),
             )
     with db_engine.begin() as connection:
         connection.execute(blob_deletion_cleanups_table.insert().values(**deletion))
@@ -821,7 +1033,9 @@ async def test_recovery_needed_disposition_rechecks_exact_debt_after_observation
 async def test_admission_accepts_driver_supported_interrupted_artifact_alternatives(
     blob_service, db_engine, session_id, compose_context, tmp_path, monkeypatch, interruption
 ):
-    record = await blob_service.create_blob(session_id, "alternatives.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "alternatives.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     proposed = _proposed_record(record, db_engine)
     driver = BlobReplacementCoordinator(
         engine=db_engine, data_dir=tmp_path, session_operation_authority=blob_service._session_operation_authority
@@ -834,16 +1048,19 @@ async def test_admission_accepts_driver_supported_interrupted_artifact_alternati
         original_rename(source, target, directory_fd, context)
         renames += 1
         if renames == (1 if interruption == "first_swap" else 2):
+            entered()
             raise _ProcessStopped
 
     def stop_cleanup(path, directory_fd, context):
         original_remove(path, directory_fd, context)
         if path.name.endswith(".backup"):
+            entered()
             raise _ProcessStopped
 
     def stop_delete_rename(source, target, *args, **kwargs):
         original_replace(source, target, *args, **kwargs)
         if Path(target).name.startswith(f".{record.id}.delete-"):
+            entered()
             raise _ProcessStopped
 
     with monkeypatch.context() as faults:
@@ -853,9 +1070,9 @@ async def test_admission_accepts_driver_supported_interrupted_artifact_alternati
             faults.setattr(driver, "_remove", stop_cleanup)
         else:
             faults.setattr(driver, "_rename", stop_swap)
-        with pytest.raises(_ProcessStopped):
+        with require_stage_entry() as entered, pytest.raises(_ProcessStopped):
             if interruption == "delete_rename":
-                await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+                await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
             else:
                 driver.replace_blob(
                     expected=record,
@@ -863,7 +1080,8 @@ async def test_admission_accepts_driver_supported_interrupted_artifact_alternati
                     content=b"new",
                     context=compose_context,
                     max_storage_per_session=1000,
-                    accepting_proposal_id=None,
+                    origin=UserRequest(),
+                    effect_arguments=EffectArgumentsDigest.empty(),
                 )
     before = _resources(db_engine, tmp_path)
     from sqlalchemy import event
@@ -881,7 +1099,7 @@ async def test_admission_accepts_driver_supported_interrupted_artifact_alternati
     assert any("recovery" in error.message.lower() for error in result.validation.errors)
     assert _resources(db_engine, tmp_path) == before
     if interruption == "delete_rename":
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
     else:
         driver.reconcile(context=compose_context)
     assert _resources(db_engine, tmp_path) != before
@@ -893,13 +1111,16 @@ async def test_admission_accepts_driver_supported_interrupted_artifact_alternati
 async def test_absent_file_deletion_debt_never_acquires_unrecorded_bytes(
     blob_service, db_engine, session_id, compose_context, tmp_path, monkeypatch, phase, corrupt
 ):
-    record = await blob_service.create_blob(session_id, "absent.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "absent.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     Path(record.storage_path).unlink()
     original = blob_service._session_operation_authority.mutate
 
     def stop_after(operation, mutation):
         result = original(operation, mutation)
         if isinstance(result, BlobDeletionPlan) and result.phase == phase:
+            entered()
             assert result.expected_file_present is False
             assert result.expected_file_size is result.expected_file_hash is None
             raise _ProcessStopped
@@ -907,8 +1128,8 @@ async def test_absent_file_deletion_debt_never_acquires_unrecorded_bytes(
 
     with monkeypatch.context() as faults:
         faults.setattr(blob_service._session_operation_authority, "mutate", stop_after)
-        with pytest.raises(_ProcessStopped):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        with require_stage_entry() as entered, pytest.raises(_ProcessStopped):
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
     if corrupt:
         Path(record.storage_path).write_bytes(b"new unrecorded bytes")
     before = _resources(db_engine, tmp_path)
@@ -934,7 +1155,9 @@ async def test_absent_file_deletion_debt_never_acquires_unrecorded_bytes(
 async def test_deletion_facet_admission_preserves_exact_prepare_file_evidence_contract(
     blob_service, db_engine, session_id, compose_context, tmp_path, evidence, error
 ):
-    record = await blob_service.create_blob(session_id, "evidence.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "evidence.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     with db_engine.begin() as connection:
         connection.execute(update(blobs_table).where(blobs_table.c.id == str(record.id)).values(status="pending", content_hash=None))
     authority = blob_service._session_operation_authority

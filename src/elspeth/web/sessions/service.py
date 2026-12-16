@@ -39,6 +39,7 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionRefused,
     ChargeableOperation,
 )
+from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFinding, EffectKind, SessionAuditExport
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
@@ -226,6 +227,7 @@ from elspeth.web.sessions.models import (
     blobs_table,
     chat_messages_table,
     composer_async_operations_table,
+    composer_tool_effect_receipts_table,
     composition_graph_parks_table,
     composition_proposals_table,
     composition_rejection_events_table,
@@ -336,6 +338,7 @@ from elspeth.web.sessions.proposal_authority import (
     _validated_pipeline_rejection_reason,
     _verify_pipeline_lifecycle_authority,
 )
+from elspeth.web.sessions.proposal_blob_refs import approval_custody_blob_ids
 from elspeth.web.sessions.protocol import (
     AUDIT_GRADE_VIEW_QUERY_ARG_ALLOWLIST,
     COMPOSER_TRUST_MODE_VALUES,
@@ -3245,6 +3248,7 @@ class SessionServiceImpl:
         user_message_id: UUID | None = None,
         session_operation_context: SessionOperationContext,
         required_work: RequiredWorkTicket | None = None,
+        preallocated_proposal_id: UUID | None = None,
     ) -> CompositionProposalRecord:
         with _required_sql_preflight(required_work):
             redacted_pipeline_arguments = RedactedPipelineArguments(arguments_redacted_json)
@@ -3262,6 +3266,7 @@ class SessionServiceImpl:
             user_message_id=user_message_id,
             session_operation_context=session_operation_context,
             required_work=required_work,
+            preallocated_proposal_id=preallocated_proposal_id,
         )
         if type(result) is not CompositionProposalRecord:
             raise AuditIntegrityError("legacy creation returned a required handoff")
@@ -3324,6 +3329,7 @@ class SessionServiceImpl:
         required_work: RequiredWorkTicket | None = None,
         finish_once: bool = False,
         running: ComposerOperationRunning | None = None,
+        preallocated_proposal_id: UUID | None = None,
     ) -> CompositionProposalRecord | PipelineCreationFinishOnce:
         """Atomically create one canonical pipeline row + bound event."""
         try:
@@ -3342,6 +3348,8 @@ class SessionServiceImpl:
                         raise AuditIntegrityError("creation handoff supplied foreign running claim")
                 if type(plan) is not PipelinePlanResult:
                     raise TypeError("plan must be an exact PipelinePlanResult")
+                if preallocated_proposal_id is not None and type(preallocated_proposal_id) is not UUID:
+                    raise AuditIntegrityError("Pipeline proposal locator must be an exact UUID")
                 if type(arguments_redacted_json) is not RedactedPipelineArguments:
                     raise TypeError("arguments_redacted_json must be exact RedactedPipelineArguments")
                 private_pipeline_arguments = deep_thaw(plan.proposal.pipeline)
@@ -3385,7 +3393,7 @@ class SessionServiceImpl:
             required_work.observe_finish_once_handoff(refused)
             return PipelineCreationRaised(refused)
         sid = str(session_id)
-        proposal_id = str(uuid.uuid4())
+        proposal_id = str(preallocated_proposal_id if preallocated_proposal_id is not None else uuid.uuid4())
         event_id = str(uuid.uuid4())
 
         def _sync() -> CompositionProposalRecord:
@@ -3406,6 +3414,42 @@ class SessionServiceImpl:
                     actor=actor,
                     running=running,
                 )
+                receipts = composer_tool_effect_receipts_table.c
+                receipt_owner = and_(receipts.session_id == sid, receipts.tool_call_id == plan.tool_call_id)
+                related_receipts = receipt_owner
+                if preallocated_proposal_id is not None:
+                    related_receipts = or_(receipt_owner, receipts.proposal_locator == proposal_id)
+                approval_receipts = conn.execute(
+                    select(
+                        receipts.session_id,
+                        receipts.tool_call_id,
+                        receipts.blob_id,
+                        receipts.proposal_locator,
+                        receipts.operation_id,
+                        receipts.operation_epoch,
+                        receipts.user_message_id,
+                        receipts.arguments_hash,
+                    ).where(related_receipts, receipts.effect_kind == EffectKind.APPROVAL_CUSTODY.value)
+                ).all()
+                # Every receipt must name a proposed file. Reused files need no new receipt.
+                referenced_ids = approval_custody_blob_ids(proposal) if approval_receipts else frozenset()
+                fence = session_operation_context.fence
+                for receipt in approval_receipts:
+                    if (
+                        preallocated_proposal_id is None
+                        or binding is None
+                        or plan.custody_result != "ready"
+                        or receipt.session_id != sid
+                        or receipt.tool_call_id != plan.tool_call_id
+                        or receipt.proposal_locator != proposal_id
+                        or receipt.operation_id != fence.operation_id
+                        or receipt.operation_epoch != fence.operation_epoch
+                        or receipt.user_message_id != str(user_message_id)
+                        or receipt.arguments_hash != normalized["tool_arguments_hash"]
+                    ):
+                        raise AuditIntegrityError("Pipeline proposal locator does not match its committed custody")
+                    if receipt.blob_id not in referenced_ids:
+                        raise AuditIntegrityError("Approval custody receipt names a blob outside the proposed pipeline")
                 if required_work is not None:
                     scope = required_work.key.authority
                     if binding is None:
@@ -6111,6 +6155,7 @@ class SessionServiceImpl:
         session_id: UUID,
         actor: str,
         kind: InterpretationKind,
+        tool_call_id: str,
         model_identifier: str,
         model_version: str,
         provider: str,
@@ -6128,10 +6173,11 @@ class SessionServiceImpl:
         surface was produced (interpretation surface fields NULL).
 
         Validates against ``ck_interpretation_events_no_surfaces_shape``:
-        the five interpretation-surface fields (composition_state_id,
-        affected_node_id, tool_call_id, user_term, llm_draft) MUST be
-        NULL; kind and the four LLM provenance fields (model_identifier,
-        model_version, provider, composer_skill_hash) MUST be NOT NULL.
+        the interpretation-surface fields (composition_state_id,
+        affected_node_id, user_term, llm_draft) MUST be NULL. The call ID
+        identifies the rate-capped invocation. Kind and the four LLM
+        provenance fields (model_identifier, model_version, provider,
+        composer_skill_hash) MUST be NOT NULL.
 
         ``choice`` is set to ``OPTED_OUT`` because the resolve semantics
         are "no further user action required" — the rate cap is the
@@ -6163,6 +6209,7 @@ class SessionServiceImpl:
                     event_id=event_id,
                     actor=actor,
                     kind=kind,
+                    tool_call_id=tool_call_id,
                     model_identifier=model_identifier,
                     model_version=model_version,
                     provider=provider,
@@ -6508,6 +6555,37 @@ class SessionServiceImpl:
             parent_assistant_id=UUID(row.parent_assistant_id) if row.parent_assistant_id else None,
             operation_id=UUID(operation_id) if operation_id is not None else None,
         )
+
+    async def _read_composer_effect_receipts(self, session_id: UUID, *, unsettled_only: bool) -> tuple[ComposerEffectReceiptFinding, ...]:
+        from elspeth.web.sessions.composer_effect_receipts import read_composer_effect_receipts
+
+        def read() -> tuple[ComposerEffectReceiptFinding, ...]:
+            with self._engine.connect() as conn:
+                # Receipt, fence, and evidence reads must describe one snapshot.
+                if conn.dialect.name == "postgresql":
+                    conn.execution_options(isolation_level="REPEATABLE READ")
+                with conn.begin():
+                    return read_composer_effect_receipts(conn, session_id, unsettled_only=unsettled_only)
+
+        return cast(tuple[ComposerEffectReceiptFinding, ...], await self._run_sync(read))
+
+    async def read_composer_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]:
+        return await self._read_composer_effect_receipts(session_id, unsettled_only=False)
+
+    async def unsettled_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]:
+        return await self._read_composer_effect_receipts(session_id, unsettled_only=True)
+
+    async def export_session_audit(self, session_id: UUID) -> SessionAuditExport:
+        return SessionAuditExport(composer_effect_receipts=await self.read_composer_effect_receipts(session_id))
+
+    async def durable_composer_tool_call_ids(self, session_id: UUID) -> frozenset[str]:
+        from elspeth.web.sessions.composer_effect_receipts import durable_composer_tool_call_ids
+
+        def read() -> frozenset[str]:
+            with self._engine.connect() as conn:
+                return durable_composer_tool_call_ids(conn, session_id)
+
+        return cast(frozenset[str], await self._run_sync(read))
 
     async def get_messages(
         self,

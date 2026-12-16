@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Connection, desc, select
 
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES, template_size_refusal
@@ -451,7 +452,8 @@ def create_prompt_text_router() -> APIRouter:
                         content=new_bytes,
                         context=lease.context,
                         max_storage_per_session=request.app.state.settings.max_blob_storage_per_session_bytes,
-                        accepting_proposal_id=None,
+                        origin=UserRequest(),
+                        effect_arguments=EffectArgumentsDigest.empty(),
                         on_metadata_commit=approve_stored_bytes,
                     )
                 )

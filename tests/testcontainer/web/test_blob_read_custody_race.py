@@ -16,11 +16,13 @@ import structlog
 from sqlalchemy import Connection, Engine, event, select, text
 from tests.fixtures.identities import ensure_test_identity
 from tests.fixtures.resource_identity import uuid_spelling
+from tests.helpers.composer_effect_origins import composer_origin
 from tests.unit.web.blobs import test_fork_deletion_recovery_ack as fork_ack_proofs
 from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog
 
 from elspeth.contracts.advisory_locks import ELSPETH_BLOB_CUSTODY_LOCK_CLASSID, ELSPETH_SESSIONS_LOCK_CLASSID
 from elspeth.contracts.blobs import BlobNotFoundError
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl, _blob_custody_session_lock
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -171,7 +173,12 @@ def test_postgres_content_reader_waits_for_live_deletion_before_reconciliation(
         lease_seconds=60,
     )
     try:
-        blob = asyncio.run(writer.create_blob(session.id, "source.csv", b"x\n1\n", "text/csv", session_operation_context=context))
+        blob = asyncio.run(
+            writer.create_blob(session.id, "source.csv", b"x\n1\n", "text/csv", session_operation_context=context, origin=UserRequest())
+        )
+        deletion = composer_origin(writer_engine, context, "delete_blob", None)
+        message_id = deletion.binding.user_message_id
+        mutation = composer_origin(reader_engine, context, contender, message_id) if contender in {"update_blob", "delete_blob"} else None
         storage = Path(blob.storage_path)
         staged = threading.Event()
         resume_deletion = threading.Event()
@@ -199,7 +206,8 @@ def test_postgres_content_reader_waits_for_live_deletion_before_reconciliation(
                 data_dir=str(shared),
                 session_operation_context=context,
                 session_operation_authority=authority,
-                user_message_id=str(uuid4()),
+                user_message_id=message_id,
+                effect_origin=(lambda: mutation) if mutation is not None else None,
                 user_message_content="x\n2\n",
             )
 
@@ -225,7 +233,9 @@ def test_postgres_content_reader_waits_for_live_deletion_before_reconciliation(
         event.listen(reader_engine, "before_cursor_execute", observe_reader_lock)
         try:
             with ThreadPoolExecutor(max_workers=2) as workers:
-                delete_future = workers.submit(lambda: asyncio.run(writer.delete_blob(blob.id, session_operation_context=context)))
+                delete_future = workers.submit(
+                    lambda: asyncio.run(writer.delete_blob(blob.id, session_operation_context=context, origin=deletion))
+                )
                 try:
                     assert staged.wait(timeout=10), "deletion never reached the post-rename barrier"
                     assert not storage.exists()
@@ -297,8 +307,12 @@ def test_postgres_atomic_cleanup_producer_is_recoverable_by_public_delete(
         lease_seconds=60,
     )
     try:
-        blob = asyncio.run(writer.create_blob(session.id, "target.csv", b"x\n1\n", "text/csv", session_operation_context=context))
-        neighbor = asyncio.run(writer.create_blob(session.id, "neighbor.csv", b"x\n2\n", "text/csv", session_operation_context=context))
+        blob = asyncio.run(
+            writer.create_blob(session.id, "target.csv", b"x\n1\n", "text/csv", session_operation_context=context, origin=UserRequest())
+        )
+        neighbor = asyncio.run(
+            writer.create_blob(session.id, "neighbor.csv", b"x\n2\n", "text/csv", session_operation_context=context, origin=UserRequest())
+        )
         storage = Path(blob.storage_path)
         if not file_present:
             storage.unlink()
@@ -334,7 +348,7 @@ def test_postgres_atomic_cleanup_producer_is_recoverable_by_public_delete(
         assert obligation.created_at == obligation.updated_at
         assert obligation.created_at.tzinfo is not None
 
-        asyncio.run(recovery.delete_blob(blob.id, session_operation_context=context))
+        asyncio.run(recovery.delete_blob(blob.id, session_operation_context=context, origin=UserRequest()))
 
         with reader_engine.connect() as conn:
             assert conn.execute(select(blobs_table.c.id).where(blobs_table.c.id == str(blob.id))).first() is None

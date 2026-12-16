@@ -57,13 +57,18 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     """Current release guidance names its epochs and preservation policy."""
     version = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     readme = _readme_text()
+    candidate = _section(readme, "\n## Upgrading to 0.8.21 (unreleased)\n")
+    assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in candidate
+    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} adds the Composer tool effect receipt table" in candidate
+    assert "refuses Sessions stores from earlier releases on open" in candidate
+    assert f"Preserve the old store and provision a new epoch-{SESSION_SCHEMA_EPOCH} Sessions store" in candidate
+    assert f"There is no migration. Landscape remains at epoch {SQLITE_SCHEMA_EPOCH}" in candidate
     text = _section(readme, f"\n## What changed in {version}\n")
 
     assert f"{version} removes the per-row input cost estimate on LLM nodes" in text
     assert "The `/validate` response no longer carries `known_costs`" in text
-    assert f"Session epoch {SESSION_SCHEMA_EPOCH} and Landscape epoch {SQLITE_SCHEMA_EPOCH} are unchanged from 0.8.19" in text
-    assert "this release adds no schema-epoch cutover" in text
-    assert "existing 0.8.19 session and Landscape stores open unchanged" in text
+    assert "0.8.20 used Sessions epoch 79 and Landscape epoch 51. It introduced no schema cutover" in text
+    assert "Existing 0.8.19 session and Landscape stores opened unchanged under 0.8.20" in text
     assert "Resuming a run across a release is not supported: finish or abandon interrupted runs before upgrading" in text
     assert "every interrupted web run is refused, and so is a CLI run with an LLM step" in text
     assert "Upgrading from 0.8.18 or earlier means applying the 0.8.19 and 0.8.18 upgrade notes first" in text

@@ -70,7 +70,8 @@ from elspeth.web.sessions.composer_operations import COMPOSER_OPERATION_REQUEST_
 # reserves local run output storage before writing physical bytes.
 # Epoch 79 adds file-prompt review snapshots and approval evidence. Earlier
 # rows remain valid with no snapshot; older databases are preserved/refused.
-SESSION_SCHEMA_EPOCH = 79
+# Epoch 80 adds Composer tool effect receipts and their provider-attempt custody.
+SESSION_SCHEMA_EPOCH = 80
 
 _SQLITE_ASCII_WHITESPACE = "char(9) || char(10) || char(11) || char(12) || char(13) || char(32)"
 _POSTGRESQL_ASCII_WHITESPACE = "chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(32)"
@@ -1043,6 +1044,72 @@ proposal_blob_effect_receipts_table = Table(
     ).ddl_if(dialect="postgresql"),
 )
 
+# The resource stays addressable after deletion. The prospective proposal may
+# never commit, so neither the blob ID nor the locator has a foreign key.
+composer_tool_effect_receipts_table = Table(
+    "composer_tool_effect_receipts",
+    metadata,
+    Column("session_id", String, primary_key=True),
+    Column("tool_call_id", String, primary_key=True),
+    Column("blob_id", String, primary_key=True),
+    Column("operation_id", String, nullable=False),
+    Column("operation_epoch", Integer, nullable=False),
+    Column("user_message_id", String, nullable=False),
+    Column("provider_attempt_id", String, nullable=False),
+    Column("tool_name", String, nullable=False),
+    Column("effect_kind", String, nullable=False),
+    Column("arguments_hash", String, nullable=False),
+    Column("result_snapshot", JSON, nullable=False),
+    Column("result_hash", String, nullable=False),
+    Column("candidate_evidence_id", String),
+    Column("proposal_locator", String),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(
+        ["user_message_id", "session_id"],
+        ["chat_messages.id", "chat_messages.session_id"],
+        name="fk_composer_effect_receipts_user_session",
+        ondelete="RESTRICT",
+    ),
+    ForeignKeyConstraint(
+        ["provider_attempt_id", "session_id"],
+        ["quota_provider_attempts.attempt_id", "quota_provider_attempts.session_id"],
+        name="fk_composer_effect_receipts_attempt_session",
+        ondelete="RESTRICT",
+    ),
+    *_non_blank_text_constraints("tool_call_id", name="ck_composer_effect_receipts_call_nonblank"),
+    *_non_blank_text_constraints("blob_id", name="ck_composer_effect_receipts_blob_nonblank"),
+    *_non_blank_text_constraints("operation_id", name="ck_composer_effect_receipts_operation_nonblank"),
+    CheckConstraint("operation_epoch > 0", name="ck_composer_effect_receipts_epoch"),
+    CheckConstraint(
+        "(tool_name IN ('create_blob', 'report_composer_bug') AND effect_kind = 'create') OR "
+        "(tool_name = 'update_blob' AND effect_kind = 'replace') OR "
+        "(tool_name = 'delete_blob' AND effect_kind = 'delete') OR "
+        "(tool_name = 'set_pipeline' AND effect_kind IN ('custody', 'approval_custody')) OR "
+        "(tool_name = 'emit_pipeline_proposal' AND effect_kind = 'custody')",
+        name="ck_composer_effect_receipts_tool_kind",
+    ),
+    CheckConstraint(
+        "(candidate_evidence_id IS NOT NULL) = (tool_name = 'emit_pipeline_proposal')",
+        name="ck_composer_effect_receipts_candidate",
+    ),
+    CheckConstraint(
+        "(proposal_locator IS NOT NULL) = (effect_kind = 'approval_custody')",
+        name="ck_composer_effect_receipts_proposal_locator",
+    ),
+    CheckConstraint(_lower_sha256_check("arguments_hash", dialect="sqlite"), name="ck_composer_effect_receipts_arguments_hash").ddl_if(
+        dialect="sqlite"
+    ),
+    CheckConstraint(_lower_sha256_check("arguments_hash", dialect="postgresql"), name="ck_composer_effect_receipts_arguments_hash").ddl_if(
+        dialect="postgresql"
+    ),
+    CheckConstraint(_lower_sha256_check("result_hash", dialect="sqlite"), name="ck_composer_effect_receipts_result_hash").ddl_if(
+        dialect="sqlite"
+    ),
+    CheckConstraint(_lower_sha256_check("result_hash", dialect="postgresql"), name="ck_composer_effect_receipts_result_hash").ddl_if(
+        dialect="postgresql"
+    ),
+)
+
 interpretation_events_table = Table(
     "interpretation_events",
     metadata,
@@ -1232,16 +1299,16 @@ interpretation_events_table = Table(
         " surface_origin IS NOT NULL)",
         name="ck_interpretation_events_user_approved_required",
     ),
-    # auto_interpreted_no_surfaces rows: the five surface fields
-    # (composition_state_id, affected_node_id, tool_call_id, user_term,
-    # llm_draft) and surface_origin must be NULL (no surfacing occurred); kind
+    # auto_interpreted_no_surfaces rows: the four surface fields
+    # (composition_state_id, affected_node_id, user_term, llm_draft) and
+    # surface_origin must be NULL. The rejected call can retain its ID. Kind
     # and the four LLM provenance fields must be NOT NULL (the LLM was
     # consulted for the rate-cap fallback auto-interpretation). This is the
     # middle shape between session opt-out marker rows and user_approved rows.
     CheckConstraint(
         "(interpretation_source != 'auto_interpreted_no_surfaces') OR "
         "(composition_state_id IS NULL AND affected_node_id IS NULL AND "
-        " tool_call_id IS NULL AND user_term IS NULL AND kind IS NOT NULL AND llm_draft IS NULL AND "
+        " user_term IS NULL AND kind IS NOT NULL AND llm_draft IS NULL AND "
         " surface_origin IS NULL AND "
         " model_identifier IS NOT NULL AND model_version IS NOT NULL AND "
         " provider IS NOT NULL AND composer_skill_hash IS NOT NULL)",
@@ -3715,6 +3782,7 @@ quota_provider_attempts_table = Table(
         ondelete="RESTRICT",
     ),
     UniqueConstraint("ledger_entry_id", name="uq_quota_provider_attempts_ledger_entry"),
+    UniqueConstraint("attempt_id", "session_id", name="uq_quota_provider_attempts_attempt_session"),
     CheckConstraint(
         "(settled_at IS NULL AND ledger_entry_id IS NULL) OR (settled_at IS NOT NULL AND ledger_entry_id IS NOT NULL)",
         name="ck_quota_provider_attempts_settlement",

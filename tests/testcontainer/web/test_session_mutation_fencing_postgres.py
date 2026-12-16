@@ -22,9 +22,11 @@ import structlog
 from sqlalchemy import Engine, event, func, insert, select, update
 from sqlalchemy.engine import Connection
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.stage_entry import require_stage_entry
 
 from elspeth.contracts.advisory_locks import ELSPETH_BLOB_CUSTODY_LOCK_CLASSID, ELSPETH_SESSIONS_LOCK_CLASSID
 from elspeth.contracts.blobs import BlobForkWriteFence
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.web.blobs.protocol import BlobForkFenceLostError
 from elspeth.web.blobs.service import BlobServiceImpl, _require_live_fork_write_fence
 from elspeth.web.coordination import repository as coordination_repository
@@ -793,6 +795,7 @@ async def test_postgres_dual_fence_atomic_takeover_stale_refusal_and_fs_has_no_c
             b"a,b\n1,2\n",
             "text/csv",
             session_operation_context=create_lease.context,
+            origin=UserRequest(),
         )
     finally:
         await create_lease.close()
@@ -1060,6 +1063,7 @@ async def test_postgres_target_rename_holds_no_connection_and_release_cannot_dea
             b"x\n1\n",
             "text/csv",
             session_operation_context=create_lease.context,
+            origin=UserRequest(),
         )
     finally:
         await create_lease.close()
@@ -1191,6 +1195,7 @@ async def test_postgres_target_rename_paused_copy_reds_at_finalize_when_the_pare
             b"x\n1\n",
             "text/csv",
             session_operation_context=create_lease.context,
+            origin=UserRequest(),
         )
     finally:
         await create_lease.close()
@@ -1697,13 +1702,14 @@ async def test_postgres_postcommit_purge_failure_remains_discoverable(
     (blob_dir / "payload.csv").write_bytes(b"recover me\n")
 
     def fail_payload_rmtree(path: str | os.PathLike[str]) -> None:
+        entered()
         payload = Path(path)
         assert payload.name == "payload"
         assert payload.parent.parent.name == str(session.id)
         raise OSError("secret purge path detail")
 
     monkeypatch.setattr(shutil, "rmtree", fail_payload_rmtree)
-    with pytest.raises(QuarantineCleanupError) as exc_info:
+    with require_stage_entry() as entered, pytest.raises(QuarantineCleanupError) as exc_info:
         await first.archive_session(session.id)
 
     rendered = "\n".join(

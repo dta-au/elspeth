@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import Engine, event, select
 
 from elspeth.contracts.blobs import BlobRecord
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.blobs import service as blob_service_module
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -30,7 +31,12 @@ async def _fork_cleanup_obligation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> BlobRecord:
     record = await service.create_blob(
-        UUID(context.fence.session_id), "atomic.csv", b"committed deletion", "text/csv", session_operation_context=context
+        UUID(context.fence.session_id),
+        "atomic.csv",
+        b"committed deletion",
+        "text/csv",
+        session_operation_context=context,
+        origin=UserRequest(),
     )
     original_unlink = Path.unlink
     injected = False
@@ -96,7 +102,7 @@ async def test_atomic_retirement_retries_one_shot_commit_failure(
     event.listen(db_engine, "after_cursor_execute", arm_retirement)
     monkeypatch.setattr(db_engine.dialect, "do_commit", fail_commit)
     try:
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
     finally:
         event.remove(db_engine, "after_cursor_execute", arm_retirement)
     assert injected
@@ -127,7 +133,7 @@ async def test_atomic_retirement_persistent_failure_preserves_successor_retry(
     event.listen(db_engine, "before_cursor_execute", fail_retirement)
     try:
         with pytest.raises(OSError, match="retirement database unavailable"):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
     finally:
         event.remove(db_engine, "before_cursor_execute", fail_retirement)
     assert failures > 0
@@ -138,7 +144,7 @@ async def test_atomic_retirement_persistent_failure_preserves_successor_retry(
 
     successor = seed_live_compose_context(db_engine, session_id)
     restarted = BlobServiceImpl(db_engine, tmp_path)
-    await restarted.delete_blob(record.id, session_operation_context=successor)
+    await restarted.delete_blob(record.id, session_operation_context=successor, origin=UserRequest())
     with db_engine.connect() as connection:
         assert connection.execute(select(blob_deletion_cleanups_table.c.blob_id)).all() == []
 
@@ -164,7 +170,7 @@ async def test_atomic_retirement_custody_loss_preserves_obligation_for_successor
     with monkeypatch.context() as faults:
         faults.setattr(blob_service_module, "_finalize_staged_blob_deletion", purge_then_take_over)
         with pytest.raises(SessionOperationFenceLost):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
     assert successor is not None
     assert list(Path(record.storage_path).parent.iterdir()) == []
@@ -172,6 +178,6 @@ async def test_atomic_retirement_custody_loss_preserves_obligation_for_successor
         assert connection.execute(select(blobs_table.c.id)).all() == []
         assert connection.execute(select(blob_deletion_cleanups_table.c.blob_id)).scalar_one() == str(record.id)
     restarted = BlobServiceImpl(db_engine, tmp_path)
-    await restarted.delete_blob(record.id, session_operation_context=successor)
+    await restarted.delete_blob(record.id, session_operation_context=successor, origin=UserRequest())
     with db_engine.connect() as connection:
         assert connection.execute(select(blob_deletion_cleanups_table.c.blob_id)).all() == []

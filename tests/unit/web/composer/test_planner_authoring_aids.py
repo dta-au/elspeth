@@ -54,6 +54,7 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
 
 
@@ -612,6 +613,7 @@ def _create_real_blob(tmp_path: Path, *, filename: str, mime_type: str, content:
             session_id=session_id,
             user_message_id=message_id,
             user_message_content=message_content,
+            effect_origin=effect_binder(engine, operation, "create_blob", message_id),
             session_operation_context=operation,
             session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
         )

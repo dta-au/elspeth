@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -427,11 +428,11 @@ def test_shape_violation_summary_includes_lifecycle_field_offenders(
 
 def test_no_surfaces_record_requires_null_surfaces_and_provenance() -> None:
     """AUTO_INTERPRETED_NO_SURFACES mirrors ck_interpretation_events_no_surfaces_shape."""
-    kwargs = _no_surfaces_record_kwargs()
-    kwargs["tool_call_id"] = "tool-call-abc"
-    kwargs["model_identifier"] = None
-    with pytest.raises(ValueError, match=r"auto_interpreted_no_surfaces.*tool_call_id.*model_identifier"):
-        InterpretationEventRecord(**kwargs)  # type: ignore[arg-type]
+    kwargs = _no_surfaces_record_kwargs() | {"tool_call_id": "tool-call-abc"}
+    record = InterpretationEventRecord(**cast(dict[str, Any], kwargs))
+    assert record.tool_call_id == "tool-call-abc"
+    with pytest.raises(ValueError, match=r"auto_interpreted_no_surfaces.*user_term.*model_identifier"):
+        dataclasses.replace(record, user_term="term", model_identifier=None)
 
 
 @pytest.mark.parametrize(

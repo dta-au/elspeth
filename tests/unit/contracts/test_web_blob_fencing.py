@@ -3425,7 +3425,7 @@ def test_blob_read_vocabulary_is_present_in_epoch_51_without_protocol_bump() -> 
     # Epoch 76 requires effective graph-review facts from committed terminal cohorts.
     # Epoch 78 binds quota custody and output storage reservations, retaining blob_read.
     # Epoch 79 stores prompt file approval evidence and retains blob_read.
-    assert SESSION_SCHEMA_EPOCH == 79
+    assert SESSION_SCHEMA_EPOCH == 80
     assert WEB_COORDINATION_PROTOCOL_VERSION == 1
     kind_check = next(
         constraint for constraint in session_operation_fences_table.constraints if constraint.name == "ck_session_operation_fences_kind"

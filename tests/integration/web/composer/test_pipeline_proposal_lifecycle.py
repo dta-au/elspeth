@@ -14,6 +14,7 @@ from sqlalchemy import delete, event, func, insert, select, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -66,6 +67,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.session_fences import acquire_operation_context, fenced_operation_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 
@@ -765,11 +767,12 @@ async def test_settlement_rolls_back_state_event_and_status_when_interrupted_aft
     original = service._insert_composition_state
 
     def interrupt_after_insert(*args, **kwargs):
+        entered()
         original(*args, **kwargs)
         raise RuntimeError("settlement interruption")
 
     monkeypatch.setattr(service, "_insert_composition_state", interrupt_after_insert)
-    with pytest.raises(RuntimeError, match="settlement interruption"):
+    with require_stage_entry() as entered, pytest.raises(RuntimeError, match="settlement interruption"):
         await service.settle_pipeline_composition_proposal(
             session_id=session_id,
             proposal_id=row.id,
@@ -868,6 +871,7 @@ async def test_settlement_fails_closed_when_the_pending_cas_matches_no_row(
     original = service._insert_composition_state
 
     def terminalize_before_cas(conn, /, **kwargs):
+        entered()
         state_id = original(conn, **kwargs)
         # Same connection, so this lands inside the settling transaction and
         # is exactly what the CAS predicate exists to detect.
@@ -876,7 +880,7 @@ async def test_settlement_fails_closed_when_the_pending_cas_matches_no_row(
 
     monkeypatch.setattr(service, "_insert_composition_state", terminalize_before_cas)
 
-    with pytest.raises(AuditIntegrityError, match="pending"):
+    with require_stage_entry() as entered, pytest.raises(AuditIntegrityError, match="pending"):
         await service.settle_pipeline_composition_proposal(
             session_id=session_id,
             proposal_id=row.id,
@@ -1840,6 +1844,7 @@ async def test_prepare_pipeline_commit_bounds_owned_blob_source_db_without_block
             b"value\nreviewed\n",
             "text/csv",
             session_operation_context=create_context,
+            origin=UserRequest(),
         )
     source_options = {
         "schema": {"fields": ["value: str"], "mode": "flexible"},
@@ -2214,6 +2219,7 @@ async def test_pipeline_commit_preserves_accepted_proposal_transform_nodes(
             b"url\nhttps://example.gov.au/project-1.html\n",
             "text/csv",
             session_operation_context=create_context,
+            origin=UserRequest(),
         )
     source_options = {
         "schema": {"fields": ["url: str"], "mode": "flexible"},
@@ -2395,6 +2401,7 @@ async def test_prepare_pipeline_commit_detects_candidate_executor_mismatch_after
     original_execute = commit_module.execute_tool
 
     def mismatching_execute(*args, **kwargs):
+        entered()
         result = original_execute(*args, **kwargs)
         return replace(
             result,
@@ -2409,7 +2416,7 @@ async def test_prepare_pipeline_commit_detects_candidate_executor_mismatch_after
         )
 
     monkeypatch.setattr(commit_module, "execute_tool", mismatching_execute)
-    with pytest.raises(PipelineCommitMismatchError):
+    with require_stage_entry() as entered, pytest.raises(PipelineCommitMismatchError):
         async with acquire_operation_context(service, session_id, SessionOperationKind.PROPOSAL) as proposal_context:
             await prepare_pipeline_proposal_commit(
                 authority=authority,
@@ -2478,11 +2485,12 @@ async def test_owned_pipeline_executor_mismatch_binds_hash_and_supports_recovery
     original_execute = commit_module.execute_tool
 
     def mismatching_execute(*args, **kwargs):
+        entered()
         result = original_execute(*args, **kwargs)
         return replace(result, updated_state=replace(result.updated_state, metadata=PipelineMetadata(name="mismatch")))
 
     monkeypatch.setattr(commit_module, "execute_tool", mismatching_execute)
-    with pytest.raises(PipelineCommitMismatchError) as exc_info:
+    with require_stage_entry() as entered, pytest.raises(PipelineCommitMismatchError) as exc_info:
         async with acquire_operation_context(service, session_id, SessionOperationKind.PROPOSAL) as proposal_context:
             await prepare_pipeline_proposal_commit(
                 authority=authority,

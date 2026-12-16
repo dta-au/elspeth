@@ -56,6 +56,7 @@ from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale, resol
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
 from tests.helpers.session_fences import fenced_operation_context
@@ -518,6 +519,7 @@ def _resend_landed(approved: Any, writer: str, pre_move_export: dict[str, Any], 
             data_dir=str(Path(source_path).parents[2]),
             session_engine=approved.blob_service._engine,
             session_id=approved.session_id,
+            effect_origin=effect_binder(approved.blob_service._engine, operation, writer, None),
             session_operation_context=operation,
             session_operation_authority=approved.service.session_operation_authority,
         )

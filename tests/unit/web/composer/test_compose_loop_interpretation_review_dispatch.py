@@ -3674,8 +3674,8 @@ async def test_f6_rate_cap_branch_emits_telemetry_and_writes_audit_row(
     1. Emit the F-15 ``interpretation_rate_cap_exceeded`` telemetry signal
        with ``cap_type='per_term'`` and no tenant identifiers.
     2. Write the AUTO_INTERPRETED_NO_SURFACES audit row via
-       ``record_auto_interpreted_no_surfaces_event`` (NULL surface
-       fields; populated LLM provenance fields; choice=opted_out;
+       ``record_auto_interpreted_no_surfaces_event`` (call ID and LLM
+       provenance populated; NULL surface fields; choice=opted_out;
        interpretation_source=auto_interpreted_no_surfaces).
     3. Return the ARG_ERROR to the LLM so the skill's fallback nudge
        triggers (bake the interpretation directly into the prompt
@@ -3789,7 +3789,7 @@ async def test_f6_rate_cap_branch_emits_telemetry_and_writes_audit_row(
     # fields NULL, LLM provenance fields populated, choice = OPTED_OUT.
     assert auto.composition_state_id is None
     assert auto.affected_node_id is None
-    assert auto.tool_call_id is None
+    assert auto.tool_call_id == "call_capped"
     assert auto.user_term is None
     assert auto.llm_draft is None
     assert auto.kind is InterpretationKind.VAGUE_TERM

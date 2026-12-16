@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import Engine, insert, select, update
 
 from elspeth.contracts.blobs import BlobQuotaExceededError, IdentityStorageQuotaExceededError
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.sink_effects import SinkEffectInputKind, SinkEffectInspectionRequest
 from elspeth.plugins.sinks import _audit_export_bundle_effects as bundle_effects
@@ -29,6 +30,7 @@ from elspeth.web.blobs.service import BlobServiceImpl, content_hash
 from elspeth.web.coordination.quota_authority import storage_bytes_used_on_connection
 from elspeth.web.sessions.models import output_storage_reservations_table, quota_policies_table, runs_table
 from tests.helpers.session_fences import seed_live_compose_context, seed_live_operation_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.plugins.sinks.test_audit_export_bundle_effects import _prepare as prepare_bundle
 from tests.unit.plugins.sinks.test_local_file_sink_effects import _prepare as prepare_sink
 from tests.unit.web.blobs import test_service as fixtures
@@ -338,7 +340,7 @@ async def test_deleting_finalized_output_reclaims_capacity_after_physical_purge(
 ) -> None:
     pending, target, compose = await _finished_output(blob_service, db_engine, compose_context)
     assert _reserved(db_engine, target) == 5
-    await blob_service.delete_blob(pending.id, session_operation_context=compose)
+    await blob_service.delete_blob(pending.id, session_operation_context=compose, origin=UserRequest())
     assert not target.exists()
     with db_engine.connect() as connection:
         assert storage_bytes_used_on_connection(connection, identity_id="test-user") == 0
@@ -358,19 +360,20 @@ async def test_interrupted_output_delete_retains_charge_until_fresh_service_purg
 
     def fail_tombstone(path: Path, missing_ok: bool = False) -> None:
         if path.name.startswith(f".{pending.id}.delete-"):
+            entered()
             raise OSError("injected physical purge failure")
         unlink(path, missing_ok=missing_ok)
 
     with monkeypatch.context() as faults:
         faults.setattr(Path, "unlink", fail_tombstone)
-        with pytest.raises(OSError, match="physical purge"):
-            await blob_service.delete_blob(pending.id, session_operation_context=compose)
+        with require_stage_entry() as entered, pytest.raises(OSError, match="physical purge"):
+            await blob_service.delete_blob(pending.id, session_operation_context=compose, origin=UserRequest())
     assert not target.exists()
     assert list(target.parent.glob(f".{pending.id}.delete-*"))
     with db_engine.connect() as connection:
         assert storage_bytes_used_on_connection(connection, identity_id="test-user") == 5
     fresh = BlobServiceImpl(db_engine, tmp_path, quota_exceeded_recorder=lambda _event: None)
-    await fresh.delete_blob(pending.id, session_operation_context=compose)
+    await fresh.delete_blob(pending.id, session_operation_context=compose, origin=UserRequest())
     with db_engine.connect() as connection:
         assert storage_bytes_used_on_connection(connection, identity_id="test-user") == 0
     assert list(target.parent.glob(f".{pending.id}.delete-*")) == []
@@ -397,7 +400,8 @@ async def test_shrinking_generated_output_reclaims_capacity_after_backup_cleanup
         content=b"new",
         context=compose,
         max_storage_per_session=1024,
-        accepting_proposal_id=None,
+        origin=UserRequest(),
+        effect_arguments=EffectArgumentsDigest.empty(),
     )
     assert result == replacement
     assert target.read_bytes() == b"new"

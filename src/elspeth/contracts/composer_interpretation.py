@@ -261,9 +261,10 @@ class InterpretationEventRecord:
         row is born resolved with choice='opted_out'.
 
     auto_interpreted_no_surfaces rows — rate cap exhausted; LLM baked it in:
-        composition_state_id, affected_node_id, tool_call_id, user_term,
+        composition_state_id, affected_node_id, user_term,
         llm_draft are NULL (no surfacing occurred — the rejected request
-        never produced a draft or a composition-state binding)
+        never produced a draft or a composition-state binding). The rejected
+        request can retain its tool_call_id.
         kind MUST be populated (the rejected review request still had a
         closed interpretation class)
         model_identifier, model_version, provider, composer_skill_hash MUST be
@@ -342,7 +343,6 @@ class InterpretationEventRecord:
         surface_fields = (
             ("composition_state_id", self.composition_state_id),
             ("affected_node_id", self.affected_node_id),
-            ("tool_call_id", self.tool_call_id),
             ("user_term", self.user_term),
             ("llm_draft", self.llm_draft),
         )
@@ -356,7 +356,8 @@ class InterpretationEventRecord:
         origin_field = (("surface_origin", self.surface_origin),)
         # LLM provenance is not a per-source requirement for surfaced rows: it
         # follows surface_origin, checked once below.
-        surfaced_fields = (*surface_fields, *kind_field, *origin_field)
+        tool_call_field = (("tool_call_id", self.tool_call_id),)
+        surfaced_fields = (*surface_fields, *tool_call_field, *kind_field, *origin_field)
 
         if self.interpretation_source is InterpretationSource.USER_APPROVED:
             missing_required_fields = [name for name, value in surfaced_fields if value is None]
@@ -364,6 +365,7 @@ class InterpretationEventRecord:
             if self.kind is None:
                 marker_null_fields = (
                     *surface_fields,
+                    *tool_call_field,
                     *origin_field,
                     *llm_provenance_fields,
                     ("accepted_value", self.accepted_value),
@@ -374,6 +376,7 @@ class InterpretationEventRecord:
             else:
                 surface_opt_out_required_fields = (
                     *surface_fields,
+                    *tool_call_field,
                     *origin_field,
                     ("accepted_value", self.accepted_value),
                     ("arguments_hash", self.arguments_hash),

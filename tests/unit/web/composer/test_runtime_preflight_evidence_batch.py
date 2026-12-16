@@ -29,6 +29,7 @@ import structlog
 from sqlalchemy import Engine, event, text
 
 from elspeth.contracts.blobs import BlobNotFoundError
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -214,7 +215,11 @@ class _Rig:
             owner_instance_id=self.sessions.session_operation_owner_instance_id,
             lease_seconds=600,
         )
-        record = asyncio.run(self.blobs.create_blob(other.id, filename, b"foreign prompt", "text/plain", session_operation_context=context))
+        record = asyncio.run(
+            self.blobs.create_blob(
+                other.id, filename, b"foreign prompt", "text/plain", session_operation_context=context, origin=UserRequest()
+            )
+        )
         return record.id, context
 
 
@@ -255,6 +260,7 @@ def make_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
                     f"Judge the record against criterion {index:02d}.".encode(),
                     "text/plain",
                     session_operation_context=context,
+                    origin=UserRequest(),
                 )
             ).id
             for index in range(n_files)

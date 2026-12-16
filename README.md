@@ -89,6 +89,17 @@ ELSPETH supports audit export and optional signing. The
 [export settings and limits](docs/reference/configuration.md#export-settings)
 describe what is exported and how to configure it.
 
+## Upgrading to 0.8.21 (unreleased)
+
+Before upgrading, use the earlier application to finish interrupted runs and
+export what you need, including pipeline YAML.
+
+Sessions epoch 80 adds the Composer tool effect receipt table. ELSPETH refuses
+Sessions stores from earlier releases on open. Preserve the old store and
+provision a new epoch-80 Sessions store. There is no migration. Landscape
+remains at epoch 51. Check the [index requirements](CHANGELOG.md) before
+opening an existing Landscape store.
+
 ## What changed in 0.8.20
 
 0.8.20 removes the per-row input cost estimate on LLM nodes and fixes web
@@ -96,9 +107,11 @@ run recovery, cancellation and coalesce paths. The `/validate` response no
 longer carries `known_costs`. See the [release notes](CHANGELOG.md) for the
 specific behaviour and upgrade actions.
 
-Session epoch 79 and Landscape epoch 51 are unchanged from 0.8.19; this release
-adds no schema-epoch cutover, and existing 0.8.19 session and Landscape stores
-open unchanged. Resuming a run across a release is not supported: finish or
+0.8.20 used Sessions epoch 79 and Landscape epoch 51. It introduced no
+schema cutover. Existing 0.8.19 session and Landscape stores opened unchanged
+under 0.8.20.
+
+Resuming a run across a release is not supported: finish or
 abandon interrupted runs before upgrading. After this upgrade every interrupted
 web run is refused, and so is a CLI run with an LLM step, a config gate, a
 coalesce, a queue or a row union. Upgrading from 0.8.18 or earlier means

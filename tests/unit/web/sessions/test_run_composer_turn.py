@@ -33,6 +33,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from structlog.testing import capture_logs
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
@@ -74,6 +75,7 @@ from elspeth.web.sessions.schemas import MessageWithStateResponse, RecomposeRequ
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM, earlier_release_state_dict
 from tests.helpers.session_fences import fenced_operation_context, make_compose_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.sessions.test_routes import (
     _EMPTY_STATE,
     _cancelled_error_with_llm_call,
@@ -1252,7 +1254,7 @@ async def test_actual_inspection_review_controls_public_and_saved_equivalence_cl
     baseline = await _seed_output_only_draft(app, sessions, session.id) if route == "primary" else None
     with fenced_operation_context(app.state.session_engine, str(session.id)) as context:
         blob = await BlobServiceImpl(app.state.session_engine, app.state.settings.data_dir).create_blob(
-            session.id, "coverage.csv", content.encode(), "text/csv", session_operation_context=context
+            session.id, "coverage.csv", content.encode(), "text/csv", session_operation_context=context, origin=UserRequest()
         )
     candidate = (
         "PREFIX_SCOPE_CANARY: I inspected only the supplied prefix; the remainder is unreviewed."
@@ -1452,7 +1454,7 @@ async def _run_extra_round_turn(
     # A runnable seed (blob source -> json output), so the END review is reached.
     with fenced_operation_context(app.state.session_engine, str(session.id)) as context:
         blob = await BlobServiceImpl(app.state.session_engine, app.state.settings.data_dir).create_blob(
-            session.id, "orders.csv", b"order_id,customer\nO-1,Alice\n", "text/csv", session_operation_context=context
+            session.id, "orders.csv", b"order_id,customer\nO-1,Alice\n", "text/csv", session_operation_context=context, origin=UserRequest()
         )
         state = CompositionState(nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
         for name, arguments in (
@@ -1734,7 +1736,12 @@ async def test_actual_proof_exhaustion_reviews_or_withholds_public_and_saved_can
     session = await sessions.create_session("alice", "Existing title", "local")
     with fenced_operation_context(app.state.session_engine, str(session.id)) as context:
         blob = await BlobServiceImpl(app.state.session_engine, app.state.settings.data_dir).create_blob(
-            session.id, "proof.csv", b"order_id,customer,price\nO-1,Alice,49.95\n", "text/csv", session_operation_context=context
+            session.id,
+            "proof.csv",
+            b"order_id,customer,price\nO-1,Alice,49.95\n",
+            "text/csv",
+            session_operation_context=context,
+            origin=UserRequest(),
         )
         state = CompositionState(nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
         for name, arguments in (
@@ -2911,6 +2918,7 @@ async def test_post_compose_runtime_preflight_arm_persists_one_audit_row_per_cal
     session = await service.create_session("alice", "Preflight path 2", "local")
 
     async def _refuse_preflight(*args: Any, **kwargs: Any) -> Any:
+        entered()
         del args, kwargs
         raise ComposerRuntimePreflightError(original_exc=ValueError("preflight refused the saved state"), partial_state=None)
 
@@ -2919,7 +2927,7 @@ async def test_post_compose_runtime_preflight_arm_persists_one_audit_row_per_cal
     # partial-state save; the handler goes straight to its cohort write.
     monkeypatch.setattr(composer_turn, "_state_data_from_composer_state", _refuse_preflight)
     async with _running_job(app, service, session.id, kind="compose_message", content="Save it.") as job:
-        with pytest.raises(HTTPException) as refused:
+        with require_stage_entry() as entered, pytest.raises(HTTPException) as refused:
             await _run(app, job)
         assert refused.value.status_code == 500
         assert job.observation.compose_result is composer.compose.return_value
@@ -3534,11 +3542,12 @@ async def test_unknown_owned_terminal_child_failure_keeps_result_and_priority_ma
     session = await service.create_session("alice", "Owned terminal fault", "local")
 
     async def fail_terminal(*args: Any, **kwargs: Any) -> Any:
+        entered()
         raise RuntimeError("private terminal transaction fault")
 
     async with _running_job(app, service, session.id, kind="compose_message", content="Go.") as job:
         monkeypatch.setattr(service, "complete_composer_async_operation", fail_terminal)
-        with pytest.raises(ComposerOwnedSettlementFailure) as raised:
+        with require_stage_entry() as entered, pytest.raises(ComposerOwnedSettlementFailure) as raised:
             await _run(app, job)
         assert isinstance(raised.value.__cause__, RuntimeError)
         assert job.observation.compose_result is composer.compose.return_value

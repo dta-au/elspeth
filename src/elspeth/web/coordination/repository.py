@@ -50,6 +50,14 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionPolicy,
     ChargeableOperation,
 )
+from elspeth.contracts.composer_effect_receipts import (
+    ComposerToolCall,
+    EffectArgumentsDigest,
+    EffectKind,
+    EffectOrigin,
+    EffectResultSnapshot,
+    ProposalAcceptance,
+)
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
@@ -102,6 +110,11 @@ from elspeth.web.coordination.quota_authority import (
 )
 from elspeth.web.coordination.run_start_permit_authority import RepositoryRunStartPermitAuthority
 from elspeth.web.coordination.upkeep_engine import LeaseUpkeepSiblingRefusal, LeaseUpkeepSiblingRefused
+from elspeth.web.sessions.composer_effect_receipts import (
+    insert_composer_effect_receipt,
+    validate_blob_creation_origin,
+    validate_effect_origin,
+)
 from elspeth.web.sessions.composer_operation_preconditions import check_composer_operation_preconditions_on_connection
 from elspeth.web.sessions.composer_operations import (
     ComposerOperationClaim,
@@ -1650,6 +1663,7 @@ class _RepositoryInterpretationMutations:
         event_id: UUID,
         actor: str,
         kind: InterpretationKind,
+        tool_call_id: str,
         model_identifier: str,
         model_version: str,
         provider: str,
@@ -1661,6 +1675,8 @@ class _RepositoryInterpretationMutations:
         state._validate_uuid(event_id, field_name="event_id")
         if type(kind) is not InterpretationKind:
             raise TypeError("kind must be an exact InterpretationKind")
+        if type(tool_call_id) is not str or not tool_call_id.strip():
+            raise AuditIntegrityError("Rate-cap event requires its tool call identity")
         if type(created_at) is not datetime:
             raise TypeError("created_at must be an exact datetime")
         created_at = _ensure_utc(created_at)
@@ -1671,7 +1687,7 @@ class _RepositoryInterpretationMutations:
                 session_id=state._session_id,
                 composition_state_id=None,
                 affected_node_id=None,
-                tool_call_id=None,
+                tool_call_id=tool_call_id,
                 user_term=None,
                 kind=kind.value,
                 llm_draft=None,
@@ -2664,17 +2680,15 @@ class _RepositoryBlobMutations:
         staging_path: str,
         backup_path: str,
         max_storage_per_session: int,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
     ) -> BlobReplacementPlan:
         """Persist one exact replacement intent before any new bytes exist."""
         state = self.__state
         state._require_active()
         operation_context = self._require_operation_kinds(_BLOB_REPLACEMENT_OPERATION_KINDS)
-        if operation_context.operation_kind is SessionOperationKind.PROPOSAL:
-            if type(accepting_proposal_id) is not UUID:
-                raise AuditIntegrityError("proposal blob replacement requires an exact accepting proposal identity")
-        elif accepting_proposal_id is not None:
-            raise AuditIntegrityError("non-proposal blob replacement cannot exclude proposal retention")
+        connection = _resolve_mutation_connection(state._connection_token)
+        validate_effect_origin(connection, operation_context, origin)
+        accepting_proposal_id = origin.proposal_id if type(origin) is ProposalAcceptance else None
         state._validate_uuid(replacement_id, field_name="replacement_id")
         if type(expected) is not BlobRecord or type(replacement) is not BlobRecord:
             raise TypeError("expected and replacement must be exact BlobRecord values")
@@ -2702,7 +2716,6 @@ class _RepositoryBlobMutations:
             accepting_proposal_id=accepting_proposal_id,
         )
 
-        connection = _resolve_mutation_connection(state._connection_token)
         owner_instance_id = connection.execute(
             select(session_operation_fences_table.c.owner_instance_id)
             .where(
@@ -2817,18 +2830,17 @@ class _RepositoryBlobMutations:
         *,
         plan: BlobReplacementPlan,
         max_storage_per_session: int,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
+        effect_arguments: EffectArgumentsDigest,
         on_metadata_commit: Callable[[Connection], None] | None,
     ) -> BlobReplacementPlan:
         """Atomically replace exact blob metadata and record purge obligation."""
         state = self.__state
         state._require_active()
         operation_context = self._require_current_blob_replacement_owner(plan)
-        if operation_context.operation_kind is SessionOperationKind.PROPOSAL:
-            if type(accepting_proposal_id) is not UUID:
-                raise AuditIntegrityError("proposal blob replacement commit requires an exact accepting proposal identity")
-        elif accepting_proposal_id is not None:
-            raise AuditIntegrityError("non-proposal blob replacement commit cannot exclude proposal retention")
+        connection = _resolve_mutation_connection(state._connection_token)
+        validate_effect_origin(connection, operation_context, origin)
+        accepting_proposal_id = origin.proposal_id if type(origin) is ProposalAcceptance else None
         if type(max_storage_per_session) is not int or max_storage_per_session < 0:
             raise TypeError("max_storage_per_session must be a non-negative exact integer")
         deletion = self._read_blob_deletion_locked(blob_id=plan.blob_id)
@@ -2846,7 +2858,6 @@ class _RepositoryBlobMutations:
             max_storage_per_session=max_storage_per_session,
             accepting_proposal_id=accepting_proposal_id,
         )
-        connection = _resolve_mutation_connection(state._connection_token)
         advanced = connection.execute(
             update(blob_replacement_cleanups_table)
             .where(and_(*self._blob_replacement_plan_predicates(exact)))
@@ -2880,6 +2891,17 @@ class _RepositoryBlobMutations:
         )
         if replaced.rowcount != 1:
             raise AuditIntegrityError("ready blob changed during exact replacement commit")
+        if type(origin) is ComposerToolCall:
+            if replacement.content_hash is None:
+                raise AuditIntegrityError("Committed blob replacement requires a content hash")
+            insert_composer_effect_receipt(
+                connection,
+                context=operation_context,
+                origin=origin,
+                effect_kind=EffectKind.REPLACE,
+                arguments=effect_arguments,
+                snapshot=EffectResultSnapshot(str(replacement.id), replacement.content_hash, replacement.size_bytes, "ready"),
+            )
         # Keep recoverable sink-stage overhead for an edited generated output; shrinkage is released after backup cleanup.
         growth = max(replacement.size_bytes - actual.size_bytes, 0)
         connection.execute(
@@ -3075,6 +3097,7 @@ class _RepositoryBlobMutations:
         record: BlobRecord,
         max_storage_per_session: int,
         idempotent: bool,
+        origin: EffectOrigin,
     ) -> bool:
         """Reserve one pending row inside the exact fenced session UoW."""
         state = self.__state
@@ -3091,6 +3114,7 @@ class _RepositoryBlobMutations:
             raise TypeError("idempotent must be an exact bool")
         operation_context = self._require_operation_kinds(_BLOB_CREATION_OPERATION_KINDS)
         connection = _resolve_mutation_connection(state._connection_token)
+        validate_blob_creation_origin(connection, operation_context, origin)
         existing = connection.execute(select(blobs_table).where(blobs_table.c.id == str(record.id)).with_for_update()).one_or_none()
         if existing is not None:
             actual = self._blob_record(existing)
@@ -3225,10 +3249,14 @@ class _RepositoryBlobMutations:
         self,
         *,
         blob_id: UUID,
+        origin: EffectOrigin,
+        effect_arguments: EffectArgumentsDigest,
     ) -> BlobRecord:
         state = self.__state
         state._require_active()
         operation_context = self._require_operation_kinds(_BLOB_CREATION_OPERATION_KINDS)
+        connection = _resolve_mutation_connection(state._connection_token)
+        validate_blob_creation_origin(connection, operation_context, origin)
         row = state._require_blob(blob_id)
         if row.status == "ready":
             if row.custody_operation_id is not None or row.custody_operation_epoch is not None or row.custody_operation_kind is not None:
@@ -3241,7 +3269,7 @@ class _RepositoryBlobMutations:
             or row.custody_operation_kind != operation_context.operation_kind.value
         ):
             raise AuditIntegrityError("standalone blob finalization requires its pending reservation")
-        result = _resolve_mutation_connection(state._connection_token).execute(
+        result = connection.execute(
             update(blobs_table)
             .where(
                 blobs_table.c.id == str(blob_id),
@@ -3260,7 +3288,26 @@ class _RepositoryBlobMutations:
         )
         if result.rowcount != 1:
             raise SessionDerivedCustodyError
-        return self._blob_record(state._require_blob(blob_id))
+        ready = self._blob_record(state._require_blob(blob_id))
+        if type(origin) is ComposerToolCall:
+            if ready.content_hash is None:
+                raise AuditIntegrityError("Committed ready blob requires a content hash")
+            tool_name = origin.binding.tool_name
+            if tool_name in {"create_blob", "report_composer_bug"}:
+                effect_kind = EffectKind.CREATE
+            elif origin.binding.proposal_locator is not None:
+                effect_kind = EffectKind.APPROVAL_CUSTODY
+            else:
+                effect_kind = EffectKind.CUSTODY
+            insert_composer_effect_receipt(
+                connection,
+                context=operation_context,
+                origin=origin,
+                effect_kind=effect_kind,
+                arguments=effect_arguments,
+                snapshot=EffectResultSnapshot(str(ready.id), ready.content_hash, ready.size_bytes, "ready"),
+            )
+        return ready
 
     def discard_pending_blob(
         self,
@@ -3649,17 +3696,14 @@ class _RepositoryBlobMutations:
         expected_file_present: bool,
         expected_file_size: int | None,
         expected_file_hash: str | None,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
     ) -> BlobDeletionPlan:
         """Persist an exact delete intent after relational admission checks."""
         state = self.__state
         state._require_active()
         operation_context = self._require_operation_kinds(_BLOB_DELETION_OPERATION_KINDS)
-        if operation_context.operation_kind is SessionOperationKind.PROPOSAL:
-            if type(accepting_proposal_id) is not UUID:
-                raise AuditIntegrityError("proposal blob deletion requires an exact accepting proposal identity")
-        elif accepting_proposal_id is not None:
-            raise AuditIntegrityError("non-proposal blob deletion cannot exclude proposal retention")
+        validate_effect_origin(_resolve_mutation_connection(state._connection_token), operation_context, origin)
+        accepting_proposal_id = origin.proposal_id if type(origin) is ProposalAcceptance else None
         state._validate_uuid(blob_id, field_name="blob_id")
 
         existing = self._read_blob_deletion_locked(blob_id=blob_id)
@@ -3670,6 +3714,8 @@ class _RepositoryBlobMutations:
             return existing
 
         blob = self._blob_record(state._require_blob(blob_id))
+        if type(origin) is ComposerToolCall and blob.content_hash is None and expected_file_hash is None:
+            raise AuditIntegrityError("Composer blob deletion requires a pre-delete content hash")
         self._require_blob_deletion_prerequisites(
             blob=blob,
             blob_snapshot_hash=blob_snapshot_hash,
@@ -3862,17 +3908,15 @@ class _RepositoryBlobMutations:
         self,
         *,
         plan: BlobDeletionPlan,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
     ) -> BlobDeletionPlan:
         """Atomically remove exact blob metadata and record purge obligation."""
         state = self.__state
         state._require_active()
         operation_context = self._require_operation_kinds(_BLOB_DELETION_OPERATION_KINDS)
-        if operation_context.operation_kind is SessionOperationKind.PROPOSAL:
-            if type(accepting_proposal_id) is not UUID:
-                raise AuditIntegrityError("proposal blob deletion commit requires an exact accepting proposal identity")
-        elif accepting_proposal_id is not None:
-            raise AuditIntegrityError("non-proposal blob deletion commit cannot exclude proposal retention")
+        connection = _resolve_mutation_connection(state._connection_token)
+        validate_effect_origin(connection, operation_context, origin)
+        accepting_proposal_id = origin.proposal_id if type(origin) is ProposalAcceptance else None
         exact = self._require_exact_blob_deletion_locked(plan)
         replacement = self._read_blob_replacement_locked(blob_id=plan.blob_id)
         if replacement is not None:
@@ -3886,7 +3930,6 @@ class _RepositoryBlobMutations:
             accepting_proposal_id=accepting_proposal_id,
             accepting_tool_name="delete_blob" if accepting_proposal_id is not None else None,
         )
-        connection = _resolve_mutation_connection(state._connection_token)
         advanced = connection.execute(
             update(blob_deletion_cleanups_table)
             .where(and_(*self._blob_deletion_plan_predicates(exact)))
@@ -3902,6 +3945,18 @@ class _RepositoryBlobMutations:
         )
         if deleted.rowcount != 1:
             raise AuditIntegrityError("blob left session custody during deletion commit")
+        if type(origin) is ComposerToolCall:
+            digest = exact.blob.content_hash if exact.blob.content_hash is not None else exact.expected_file_hash
+            if digest is None:
+                raise AuditIntegrityError("Committed Composer blob deletion requires the pre-delete content hash")
+            insert_composer_effect_receipt(
+                connection,
+                context=operation_context,
+                origin=origin,
+                effect_kind=EffectKind.DELETE,
+                arguments=EffectArgumentsDigest.delete_blob(blob_id=exact.blob_id),
+                snapshot=EffectResultSnapshot(str(exact.blob_id), digest, exact.blob.size_bytes, "deleted"),
+            )
         self._record_applied_blob_proposal_effect(
             accepting_proposal_id=accepting_proposal_id,
             tool_name="delete_blob",

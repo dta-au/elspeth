@@ -7,6 +7,7 @@ from copy import deepcopy
 import pytest
 from pydantic import BaseModel
 
+from elspeth.contracts.composer_effect_receipts import ComposerToolCall
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
@@ -16,6 +17,7 @@ from elspeth.web.composer.tools._dispatch import execute_discovery_tool_with_con
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
 from elspeth.web.composer.tools.declarations import ToolEffects
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.unit.web.composer.tool_parity import (
     Admission,
     ArgumentErrorFields,
@@ -49,6 +51,17 @@ def _execute(
         flags.update(validate_arguments=True, require_data_dir_for_paths=True)
     if path is ToolPath.AUDITED:
         flags["raise_schema_argument_errors"] = True
+    origin = context.effect_origin
+    if type(origin) is ComposerToolCall:
+
+        def bound_origin() -> ComposerToolCall:
+            return origin
+
+        binder = bound_origin
+    elif origin is None:
+        binder = effect_binder(context.session_engine, context.session_operation_context, tool_name, context.user_message_id)
+    else:
+        binder = origin
     return execute_tool(
         tool_name,
         arguments,
@@ -78,7 +91,7 @@ def _execute(
         composer_skill_hash=context.composer_skill_hash,
         tool_arguments_hash=context.tool_arguments_hash,
         reviewed_source_authority=context.reviewed_source_authority,
-        executing_proposal_id=context.executing_proposal_id,
+        effect_origin=binder,
         mcp_root_authority=context.mcp_root_authority,
         **flags,
     )

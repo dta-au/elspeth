@@ -35,6 +35,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -764,7 +765,7 @@ async def test_resource_race_after_planner_admission_preserves_cohort_once_and_n
     state = CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
     async with acquire_compose_context(sessions, result_session_id) as context:
         blob = await BlobServiceImpl(sessions._engine, tmp_path).create_blob(
-            UUID(result_session_id), "input.csv", b"value\n1\n", "text/csv", session_operation_context=context
+            UUID(result_session_id), "input.csv", b"value\n1\n", "text/csv", session_operation_context=context, origin=UserRequest()
         )
         arguments = _valid_pipeline_args(tmp_path)
         arguments["source"]["blob_id"] = str(blob.id)

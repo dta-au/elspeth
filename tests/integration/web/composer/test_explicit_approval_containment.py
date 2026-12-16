@@ -21,6 +21,7 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -37,7 +38,9 @@ from tests.integration.web.composer.test_freeform_proposal_prevalidation import 
     _incremental_base_state,
     _inline_pipeline_args,
     _persisted_tool_content,
+    _raw_fake_llm_response,
     _ScriptedLLM,
+    _ScriptedProvider,
     _stored_pipeline_state,
     _tool_turn,
     _valid_pipeline_args,
@@ -50,7 +53,7 @@ def _metadata_call(call_id: str, name: str) -> dict[str, Any]:
     return {"id": call_id, "name": "set_metadata", "arguments": {"patch": {"name": name}}}
 
 
-def _tool_feedback(llm: _ScriptedLLM, snapshot_index: int, call_id: str) -> dict[str, Any]:
+def _tool_feedback(llm: _ScriptedLLM | _ScriptedProvider, snapshot_index: int, call_id: str) -> dict[str, Any]:
     matches = [m for m in llm.message_snapshots[snapshot_index] if m.get("role") == "tool" and m["tool_call_id"] == call_id]
     assert len(matches) == 1
     payload = json.loads(matches[0]["content"])
@@ -499,7 +502,12 @@ async def test_destructive_blob_proposals_keep_staging_beside_one_composition_pr
     for index in range(2):
         with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as operation:
             blob = await BlobServiceImpl(harness.engine, tmp_path).create_blob(
-                UUID(harness.session_id), f"retained-{index}.txt", b"original", "text/plain", session_operation_context=operation
+                UUID(harness.session_id),
+                f"retained-{index}.txt",
+                b"original",
+                "text/plain",
+                session_operation_context=operation,
+                origin=UserRequest(),
             )
         blob_ids.append(str(blob.id))
     llm = _ScriptedLLM(
@@ -538,11 +546,16 @@ async def test_pending_proposal_cap_still_bounds_blob_proposals_and_excludes_imm
     for index in range(10):
         with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as operation:
             blob = await BlobServiceImpl(harness.engine, tmp_path).create_blob(
-                UUID(harness.session_id), f"retained-{index}.txt", b"original", "text/plain", session_operation_context=operation
+                UUID(harness.session_id),
+                f"retained-{index}.txt",
+                b"original",
+                "text/plain",
+                session_operation_context=operation,
+                origin=UserRequest(),
             )
         deletions.append({"id": f"call_delete_{index}", "name": "delete_blob", "arguments": {"blob_id": str(blob.id)}})
-    llm = _ScriptedLLM(
-        _fake_llm_response(
+    llm = _ScriptedProvider(
+        _raw_fake_llm_response(
             tool_calls=(
                 {"id": "call_state", "name": "get_pipeline_state", "arguments": {}},
                 {
@@ -553,9 +566,12 @@ async def test_pending_proposal_cap_still_bounds_blob_proposals_and_excludes_imm
                 *deletions,
             )
         ),
-        _fake_llm_response(content="Awaiting approval."),
+        _raw_fake_llm_response(content="Awaiting approval."),
     )
-    result = await _compose(harness, llm, state)
+    with patch("litellm.acompletion", new=llm.complete):
+        result = await harness.service.compose(
+            "Change the pipeline.", [], state, session_id=harness.session_id, user_id=_USER, user_message_id=harness.user_message_id
+        )
     assert len(result.tool_invocations) == 12
     assert _tool_feedback(llm, 1, "call_create_blob")["success"] is True
     proposals = await harness.sessions.list_composition_proposals(UUID(harness.session_id))
@@ -572,7 +588,7 @@ async def test_pending_blob_only_proposal_does_not_block_a_composition_proposal(
     state = _incremental_base_state(tmp_path)
     with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as operation:
         blob = await BlobServiceImpl(harness.engine, tmp_path).create_blob(
-            UUID(harness.session_id), "retained.txt", b"original", "text/plain", session_operation_context=operation
+            UUID(harness.session_id), "retained.txt", b"original", "text/plain", session_operation_context=operation, origin=UserRequest()
         )
     llm = _ScriptedLLM(
         _tool_turn("call_blob", "delete_blob", {"blob_id": str(blob.id)}),

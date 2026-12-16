@@ -11,7 +11,7 @@ from __future__ import annotations
 from threading import Lock
 from typing import Any, NoReturn, final
 
-from sqlalchemy import Connection, Engine, insert, inspect, text
+from sqlalchemy import CheckConstraint, Connection, Engine, UniqueConstraint, insert, inspect, text
 from sqlalchemy.engine.reflection import Inspector
 
 from elspeth.core.schema_identity import (
@@ -31,6 +31,7 @@ from elspeth.web.sessions.models import (
 
 _SQLITE_INTERNAL_TABLES: frozenset[str] = frozenset({"sqlite_sequence"})
 _SESSION_METADATA_CREATE_LOCK = Lock()
+_UPGRADE_NOTES_POINTER = " See the upgrade notes for this release."
 
 # Coupled cut: sparse proposal display, structured stored validation errors,
 # timestamp-leading quota scan indexes, and durable fork failure diagnostics.
@@ -48,7 +49,7 @@ _SESSION_METADATA_CREATE_LOCK = Lock()
 # identity allowances, and fixes the active container policy singleton across
 # actors. Neither distinct epoch-76 predecessor is this combined contract.
 # Incompatible stores require a separately reviewed compatibility disposition.
-_COORDINATION_HARD_CUT_EPOCH = 79
+_COORDINATION_HARD_CUT_EPOCH = 80
 _COORDINATION_HARD_CUT_EXPIRY_INDEXES: dict[str, str] = {
     "auth_session_families": "ix_auth_session_families_expires_at",
     "web_instances": "ix_web_instances_lease_expires_at",
@@ -338,6 +339,7 @@ class SessionSchemaAuthority:
                     f"Expected {SESSION_DB_APPLICATION_ID:#010x} (ELSP) or 0 (new database). "
                     f"This SQLite file does not belong to ELSPETH. "
                     f"Preserve this store unchanged and configure an explicitly new session database."
+                    f"{_UPGRADE_NOTES_POINTER}"
                 )
             if user_ver not in {0, SESSION_SCHEMA_EPOCH}:
                 raise SessionSchemaError(
@@ -345,6 +347,7 @@ class SessionSchemaAuthority:
                     f"SESSION_SCHEMA_EPOCH={SESSION_SCHEMA_EPOCH}. Pre-release ELSPETH "
                     f"does not migrate session databases. "
                     f"Preserve this store unchanged and configure an explicitly new session database."
+                    f"{_UPGRADE_NOTES_POINTER}"
                 )
 
         if SCHEMA_IDENTITY_TABLE_NAME not in tables:
@@ -353,6 +356,7 @@ class SessionSchemaAuthority:
                     f"Session DB is missing {SCHEMA_IDENTITY_TABLE_NAME} for "
                     f"SESSION_SCHEMA_EPOCH={SESSION_SCHEMA_EPOCH}. Pre-release ELSPETH "
                     "does not migrate session databases. Preserve this store unchanged and configure an explicitly new session database."
+                    f"{_UPGRADE_NOTES_POINTER}"
                 )
             return
 
@@ -371,6 +375,7 @@ class SessionSchemaAuthority:
                 f"{', '.join(sorted(missing_identity_columns))} for "
                 f"SESSION_SCHEMA_EPOCH={SESSION_SCHEMA_EPOCH}. Pre-release ELSPETH "
                 "does not migrate session databases. Preserve this store unchanged and configure an explicitly new session database."
+                f"{_UPGRADE_NOTES_POINTER}"
             )
 
         rows = read_schema_identities(connection, schema_identity_table)
@@ -380,6 +385,7 @@ class SessionSchemaAuthority:
                 f"Session DB schema identity mismatch ({mismatch}) for "
                 f"SESSION_SCHEMA_EPOCH={SESSION_SCHEMA_EPOCH}. Pre-release ELSPETH "
                 "does not migrate session databases. Preserve this store unchanged and configure an explicitly new session database."
+                f"{_UPGRADE_NOTES_POINTER}"
             )
 
     def validate_required_triggers(self) -> None:
@@ -512,6 +518,7 @@ def _validate_current_schema(bind: Engine | Connection) -> None:
     # sqlite_where/postgresql_where declaration cannot be discovered by
     # inspecting only the current runtime dialect.
     _validate_coordination_hard_cut_metadata()
+    _validate_effect_receipt_metadata()
     _validate_partial_index_dialect_symmetry()
 
     inspector = inspect(bind)
@@ -575,6 +582,23 @@ def _validate_coordination_hard_cut_metadata() -> None:
                 expected=expiry_index_name,
                 actual=sorted(name for name in index_names if name is not None),
             )
+
+
+def _validate_effect_receipt_metadata() -> None:
+    table_name = "composer_tool_effect_receipts"
+    if table_name not in metadata.tables:
+        _schema_error("Composer effect receipt table declaration", expected=table_name, actual=None)
+    table = metadata.tables[table_name]
+    checks = {constraint.name for constraint in table.constraints if type(constraint) is CheckConstraint}
+    if "ck_composer_effect_receipts_proposal_locator" not in checks:
+        _schema_error("Composer effect receipt locator CHECK", expected="ck_composer_effect_receipts_proposal_locator", actual=None)
+    attempt_keys = {
+        tuple(constraint.columns.keys())
+        for constraint in metadata.tables["quota_provider_attempts"].constraints
+        if type(constraint) is UniqueConstraint
+    }
+    if ("attempt_id", "session_id") not in attempt_keys:
+        _schema_error("Composer effect receipt attempt custody UNIQUE", expected=("attempt_id", "session_id"), actual=sorted(attempt_keys))
 
 
 def _validate_required_triggers(bind: Engine | Connection) -> None:
@@ -679,4 +703,4 @@ def _schema_error(detail: str, *, expected: object | None = None, actual: object
         message = f"{message} Expected: {expected!r}."
     if actual is not None:
         message = f"{message} Found: {actual!r}."
-    raise SessionSchemaError(message)
+    raise SessionSchemaError(f"{message}{_UPGRADE_NOTES_POINTER}")

@@ -25,6 +25,7 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobServiceProtocol
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
@@ -49,6 +50,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers.async_rendezvous import RENDEZVOUS_HANG_GUARD_SECONDS, wait_for_event_or_producer
 from tests.helpers.prompt_review import accept_body
+from tests.helpers.stage_entry import require_mock_calls, require_stage_entry
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer import test_file_inject_upload_only_tool_parity as _file_inject_tool_parity
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -502,9 +504,12 @@ transforms:
             assert resolved.status_code == 200, resolved.text
         operation_id = str(uuid.uuid4())
 
-        with patch(
-            "elspeth.web.sessions.routes.composer.state._surface_reverted_interpretation_reviews",
-            side_effect=RuntimeError("surface interrupted"),
+        with (
+            patch(
+                "elspeth.web.sessions.routes.composer.state._surface_reverted_interpretation_reviews",
+                side_effect=RuntimeError("surface interrupted"),
+            ) as surface,
+            require_mock_calls(surface),
         ):
             first = client.post(
                 f"/api/sessions/{session.id}/state/revert",
@@ -616,7 +621,8 @@ transforms:
                 state_module,
                 "_surface_reverted_interpretation_reviews",
                 side_effect=_crash_between_settlement_and_surfacing,
-            ),
+            ) as surface,
+            require_mock_calls(surface),
             pytest.raises(_SurfacingWorkerCrash),
         ):
             client.post(f"/api/sessions/{session.id}/state/revert", json=revert_body)
@@ -869,7 +875,8 @@ transforms:
             patch(
                 "elspeth.web.sessions.routes.composer.state._surface_reverted_interpretation_reviews",
                 side_effect=RuntimeError("post-commit review publication interrupted"),
-            ),
+            ) as surface,
+            require_mock_calls(surface),
             pytest.raises(RuntimeError, match="post-commit review publication interrupted"),
         ):
             client.post(f"/api/sessions/{session.id}/state/revert", json=body)
@@ -2087,6 +2094,10 @@ sinks:
         failure: Exception,
     ) -> None:
         """The state and every review card are one durability cohort."""
+        from elspeth.contracts.composer_interpretation import InterpretationEventRecord
+        from elspeth.web.coordination.repository import _RepositoryInterpretationMutations
+        from elspeth.web.sessions.protocol import SessionPendingInterpretationCommand, SessionPendingInterpretationValidator
+
         app, service = _make_app(tmp_path)
         client = TestClient(app, raise_server_exceptions=False)
         session = await service.create_session("alice", "Atomic import", "local")
@@ -2101,28 +2112,28 @@ transforms:
     model: anthropic/claude-haiku-4.5
     prompt_template: 'Score this: {{ row.value }}'
 """
-        original_prepare = service._prepare_or_create_pending_interpretation_event
-        prepared_count = 0
+        original_writer = _RepositoryInterpretationMutations.create_or_reconcile_pending
+        writer_calls = 0
 
-        async def _inject_second_writer_failure(*args, **kwargs):
-            nonlocal prepared_count
-            writer = await original_prepare(*args, **kwargs)
-            prepared_count += 1
-            if prepared_count != 2:
-                return writer
-
-            def _fail(_connection):
+        def _inject_second_writer_failure(
+            mutations: _RepositoryInterpretationMutations,
+            command: SessionPendingInterpretationCommand,
+            validator: SessionPendingInterpretationValidator,
+        ) -> InterpretationEventRecord:
+            nonlocal writer_calls
+            writer_calls += 1
+            if writer_calls == 2:
+                entered()
                 raise failure
+            return original_writer(mutations, command, validator)
 
-            return _fail
-
-        with patch.object(
-            service,
-            "_prepare_or_create_pending_interpretation_event",
-            side_effect=_inject_second_writer_failure,
+        with (
+            patch.object(_RepositoryInterpretationMutations, "create_or_reconcile_pending", _inject_second_writer_failure),
+            require_stage_entry("create_or_reconcile_pending call 2") as entered,
         ):
             response = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": yaml_text})
 
+        assert writer_calls == 2
         assert response.status_code == 500
         assert await service.get_current_state(session.id) is None
         assert await service.list_interpretation_events(session.id, status="all") == []
@@ -2979,7 +2990,12 @@ sinks:
         app.state.blob_service = blobs
         with fenced_operation_context(service._engine, str(session.id), operation_kind=SessionOperationKind.CREATE) as upload_context:
             blob = await blobs.create_blob(
-                session.id, "customers.csv", b"customer_key\nC1\n", "text/csv", session_operation_context=upload_context
+                session.id,
+                "customers.csv",
+                b"customer_key\nC1\n",
+                "text/csv",
+                session_operation_context=upload_context,
+                origin=UserRequest(),
             )
         yaml_text = """
 sources:

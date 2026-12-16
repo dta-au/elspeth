@@ -24,6 +24,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretBytes
 
 from elspeth.contracts.blobs import BlobRecord
+from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFinding
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.secrets import SecretInventoryItem
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -98,6 +99,9 @@ class _ReadinessSessionService:
 
     async def list_interpretation_events(self, *args: object, **kwargs: object) -> list[object]:
         raise AssertionError("the memo test state has no LLM transform")
+
+    async def unsettled_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]:
+        return ()
 
 
 class _Inventory:

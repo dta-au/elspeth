@@ -42,6 +42,7 @@ from elspeth.contracts.prompt_guard import (
 )
 from elspeth.core.canonical import canonical_json
 from elspeth.web import async_workers
+from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import no_tool_policy as _no_tool_policy_module
@@ -85,6 +86,7 @@ from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
 from elspeth.web.composer.tools.binding import BoundToolCall
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview, TurnEvidence
 from elspeth.web.composer.withheld_replies import COMPOSER_WITHHELD_REPLY_KIND
+from elspeth.web.coordination.repository import _RepositorySessionMutations
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.preflight import runtime_preflight_settings_hash
 from elspeth.web.execution.schemas import (
@@ -129,9 +131,11 @@ from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.fixtures.required_executor import assert_owned_executor_fixture_settled
 from tests.helpers.advisor_review import parse_advisor_publication_review
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.litellm_dispatch import Failure, Route, provider_failure
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient, request_from_call
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.stage_entry import require_mock_calls
 from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import (
     FakeChoice,
@@ -453,6 +457,10 @@ def _execute_tool(
     **kwargs: Any,
 ) -> ToolResult:
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    if "effect_origin" not in kwargs:
+        kwargs["effect_origin"] = effect_binder(
+            kwargs.get("session_engine"), kwargs.get("session_operation_context"), tool_name, kwargs.get("user_message_id")
+        )
     return _strict_execute_tool(
         tool_name,
         arguments,
@@ -732,6 +740,8 @@ async def test_guard_refusal_retains_committed_effect_integrity(
 ) -> None:
     import litellm
 
+    from elspeth.contracts.composer_effect_receipts import UserRequest
+    from elspeth.contracts.session_operation import SessionOperationKind
     from elspeth.web.dependencies import create_catalog_service
 
     class CheckpointGuard(SingleCallPromptGuardClient):
@@ -766,9 +776,16 @@ async def test_guard_refusal_retains_committed_effect_integrity(
     sessions = service._require_sessions_service()
     engine = service._session_engine
     assert engine is not None
-    blob_id = _create_session_blob_for_test(
-        engine=engine, session_id=session_id, data_dir=tmp_path, filename="input.csv", content="name,score\nada,42\n"
-    )
+    with fenced_operation_context(engine, session_id, operation_kind=SessionOperationKind.CREATE) as upload_context:
+        upload = await BlobServiceImpl(engine, tmp_path).create_blob(
+            UUID(session_id),
+            "input.csv",
+            b"name,score\nada,42\n",
+            "text/csv",
+            session_operation_context=upload_context,
+            origin=UserRequest(),
+        )
+    blob_id = str(upload.id)
     with engine.connect() as connection:
         source_path = connection.execute(select(blobs_table.c.storage_path).where(blobs_table.c.id == blob_id)).scalar_one()
     source_arguments = {
@@ -1681,6 +1698,7 @@ class TestComposerSingleToolCall:
         composer_service_with_real_sessions: ComposerServiceImpl,
         result_session_id: str,
         fake_llm_create_blob_then_set_pipeline: Any,
+        tmp_path: Path,
     ) -> None:
         """Regression for staging session 986fabf6-a723-4eb3-84de-2db1b7ae4e96:
         under trust_mode=explicit_approve the previous behaviour intercepted
@@ -1697,7 +1715,21 @@ class TestComposerSingleToolCall:
         sessions_service = composer_service_with_real_sessions._sessions_service
         assert sessions_service is not None
         session_uuid = UUID(result_session_id)
-        state = _empty_state()
+        # Supply a draft so the user-anchored request reaches the ordinary tool loop.
+        source_path = tmp_path / "existing.csv"
+        source_path.write_text("id\n1\n")
+        state = replace(
+            _empty_state(),
+            sources={
+                "source": SourceSpec(plugin="csv", options={"path": str(source_path)}, on_success="rows", on_validation_failure="discard")
+            },
+        )
+        service = ComposerServiceImpl.for_trained_operator(
+            catalog=_mock_catalog(),
+            settings=_make_settings(data_dir=tmp_path),
+            sessions_service=sessions_service,
+            session_engine=sessions_service._engine,
+        )
 
         await sessions_service.update_composer_preferences(
             session_uuid,
@@ -1706,11 +1738,14 @@ class TestComposerSingleToolCall:
             actor="user:alice",
         )
 
-        await composer_service_with_real_sessions._run_one_turn_for_test(
-            llm=fake_llm_create_blob_then_set_pipeline,
-            session_id=result_session_id,
-            initial_state=state,
-        )
+        message = "Save the URLs in a file and propose a new pipeline."
+        message_id = _insert_user_message(sessions_service._engine, result_session_id, message)
+        with patch("litellm.acompletion", side_effect=fake_llm_create_blob_then_set_pipeline._responses):
+            await service.compose(message, [], state, session_id=result_session_id, user_id="phase3-test-user", user_message_id=message_id)
+        with sessions_service._engine.connect() as conn:
+            assert conn.execute(select(blobs_table.c.filename).where(blobs_table.c.session_id == result_session_id)).scalars().all() == [
+                "agency_urls.txt"
+            ]
 
         proposals = await sessions_service.list_composition_proposals(session_uuid)
         proposal_tools = sorted(p.tool_name for p in proposals)
@@ -1747,7 +1782,7 @@ class TestComposerSingleToolCall:
             density_default="high",
             actor="user:alice",
         )
-        turn = _make_llm_response(
+        turn = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_report_composer_bug",
@@ -1761,21 +1796,7 @@ class TestComposerSingleToolCall:
                 }
             ],
         )
-        done = _make_llm_response(content="Reported the mismatch.")
-        responses = [turn, done]
-
-        async def _llm(
-            _messages: Any,
-            _tools: Any,
-            *,
-            provider_custody: object | None = None,
-            credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-        ) -> Any:
-            return responses.pop(0)
-
+        done = _make_raw_llm_response(content="Reported the mismatch.")
         message = "Wire the query template file."
         message_id = _insert_user_message(engine, session_id, message)
         source_path = tmp_path / "input.csv"
@@ -1786,7 +1807,7 @@ class TestComposerSingleToolCall:
                 "source": SourceSpec(plugin="csv", options={"path": str(source_path)}, on_success="rows", on_validation_failure="discard")
             },
         )
-        monkeypatch.setattr(service._provider_gateway, "_call_llm", _llm)
+        monkeypatch.setattr(litellm, "acompletion", AsyncMock(spec=litellm.acompletion, side_effect=[turn, done]))
         result = await service.compose(
             message,
             [],
@@ -3841,7 +3862,8 @@ class TestComposerErrorHandling:
                     expected="a string",
                     actual_type="int",
                 ),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
             patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm,
         ):
             result = await service.compose("Set up the pipeline.", [], state, session_id=session_id)
@@ -4128,7 +4150,8 @@ class TestComposerErrorHandling:
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=KeyError("internal_state_key"),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
         ):
             mock_llm.return_value = valid_call
             with pytest.raises(ComposerPluginCrashError) as exc_info:
@@ -5345,7 +5368,8 @@ class TestComposeTimeout:
         with (
             patch.object(service, "_call_llm_before_deadline", new_callable=AsyncMock, side_effect=mutation_response),
             patch.object(service._advisor_checkpoint, "_call_advisor_with_audit", new_callable=AsyncMock) as advisor_call,
-            patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=mutate_source),
+            patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=mutate_source) as dispatch,
+            require_mock_calls(dispatch),
             pytest.raises(ComposerConvergenceError) as exc_info,
         ):
             await service.compose("Build a CSV pipeline", [], _empty_state(), session_id=session_id)
@@ -5413,7 +5437,8 @@ class TestComposeTimeout:
                 return_value=_make_llm_response(tool_calls=[{"id": "source-1", "name": "set_source", "arguments": source_arguments}]),
             ),
             patch.object(service._advisor_checkpoint, "_call_advisor_with_audit", new_callable=AsyncMock, side_effect=failure) as advisor,
-            patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=mutate_source),
+            patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=mutate_source) as dispatch,
+            require_mock_calls(dispatch),
             pytest.raises(error_type) as raised,
         ):
             await service.compose("Build a CSV pipeline", [], _empty_state(), session_id=session_id)
@@ -5512,7 +5537,8 @@ class TestComposeTimeout:
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=_slow_mutation_tool,
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
             pytest.raises(ComposerConvergenceError) as exc_info,
         ):
             await service.compose("Build pipeline", [], state, session_id=session_id)
@@ -6536,7 +6562,8 @@ class TestPluginBugCrashesFromToolExecution:
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ValueError("invalid expression syntax — plugin bug"),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
         ):
             mock_llm.return_value = valid_call
             with pytest.raises(ComposerPluginCrashError) as exc_info:
@@ -6574,7 +6601,8 @@ class TestPluginBugCrashesFromToolExecution:
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=TypeError("NoneType + int — plugin bug"),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
         ):
             mock_llm.return_value = valid_call
             with pytest.raises(ComposerPluginCrashError) as exc_info:
@@ -6611,7 +6639,8 @@ class TestPluginBugCrashesFromToolExecution:
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "plugin bug"),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
         ):
             mock_llm.return_value = valid_call
             with pytest.raises(ComposerPluginCrashError) as exc_info:
@@ -6738,7 +6767,8 @@ class TestPluginBugCrashesFromToolExecution:
                     expected="a string",
                     actual_type="int",
                 ),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
         ):
             result = await service.compose("Setup", [], state, session_id=session_id)
 
@@ -6895,8 +6925,46 @@ class TestPluginCrashSessionPersistence:
                 )
             )
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _fail_crash_breadcrumb(plugin_bug: ValueError, failure: Exception) -> Iterator[None]:
+        # Admission and audit persistence also use authority.mutate. Only the
+        # session writer inside the crash handler should see this failure.
+        def fail_write() -> None:
+            dispatch.assert_called_once()
+            raise failure
+
+        with (
+            patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=plugin_bug) as dispatch,
+            patch.object(_RepositorySessionMutations, "record_plugin_crash_breadcrumb", side_effect=fail_write) as breadcrumb,
+            require_mock_calls(dispatch, breadcrumb),
+        ):
+            yield
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _capture_audit_stamps() -> Iterator[list[datetime]]:
+        stamps: list[datetime] = []
+        original_mark = _RepositorySessionMutations.mark_session_updated
+
+        def capture_stamp(session: _RepositorySessionMutations, *, updated_at: datetime) -> None:
+            stamps.append(updated_at)
+            original_mark(session, updated_at=updated_at)
+
+        with (
+            patch.object(
+                _RepositorySessionMutations, "mark_session_updated", autospec=True, side_effect=capture_stamp
+            ) as mark_session_updated,
+            require_mock_calls(mark_session_updated),
+        ):
+            yield stamps
+
     @pytest.mark.asyncio
     async def test_plugin_crash_bumps_session_updated_at(self) -> None:
+        from sqlalchemy import Update, event
+        from sqlalchemy.engine.default import DefaultExecutionContext
+        from sqlalchemy.engine.interfaces import DBAPICursor
+
         from elspeth.web.sessions.models import sessions_table
 
         catalog = _mock_catalog()
@@ -6909,7 +6977,7 @@ class TestPluginCrashSessionPersistence:
         )
         state = _empty_state()
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -6924,16 +6992,48 @@ class TestPluginCrashSessionPersistence:
             ],
         )
 
+        # The turn audit can write the same timestamp. Observe only the breadcrumb's own UPDATE.
+        breadcrumb_updates: list[tuple[datetime, int]] = []
+        original_breadcrumb = _RepositorySessionMutations.record_plugin_crash_breadcrumb
+
+        def capture_update(
+            _conn: object, cursor: DBAPICursor, _statement: str, _parameters: object, context: DefaultExecutionContext, _many: bool
+        ) -> None:
+            if context.compiled is None:
+                return
+            statement = context.compiled.statement
+            if isinstance(statement, Update) and statement.table is sessions_table:
+                breadcrumb_updates.append((context.compiled_parameters[0]["updated_at"], cursor.rowcount))
+
+        def record_breadcrumb(session: _RepositorySessionMutations) -> None:
+            event.listen(self.engine, "after_cursor_execute", capture_update)
+            try:
+                original_breadcrumb(session)
+            finally:
+                event.remove(self.engine, "after_cursor_execute", capture_update)
+
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", new_callable=AsyncMock) as mock_llm,
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ValueError("plugin bug: /etc/secrets/bootstrap.key is bad"),
-            ),
+            ) as dispatch,
+            patch.object(
+                _RepositorySessionMutations,
+                "record_plugin_crash_breadcrumb",
+                autospec=True,
+                side_effect=record_breadcrumb,
+            ) as breadcrumb,
+            require_mock_calls(dispatch, breadcrumb),
+            self._capture_audit_stamps(),
         ):
             mock_llm.return_value = valid_call
             with pytest.raises(ComposerPluginCrashError) as exc_info:
                 await service.compose("Setup", [], state, session_id=self.session_id)
+        breadcrumb.assert_called_once()
+        assert len(breadcrumb_updates) == 1, "record_plugin_crash_breadcrumb must execute exactly one sessions UPDATE"
+        breadcrumb_stamp, rowcount = breadcrumb_updates[0]
+        assert rowcount == 1, "record_plugin_crash_breadcrumb must update exactly one session"
         # The underlying plugin exception is preserved on the wrapper.
         assert isinstance(exc_info.value.original_exc, ValueError)
         assert "plugin bug" in str(exc_info.value.original_exc)
@@ -6947,9 +7047,11 @@ class TestPluginCrashSessionPersistence:
         row_updated_at = row.updated_at
         if row_updated_at.tzinfo is None:
             seed_for_compare = self.seeded_at.replace(tzinfo=None)
+            breadcrumb_stamp = breadcrumb_stamp.replace(tzinfo=None)
         else:
             seed_for_compare = self.seeded_at
         assert row_updated_at > seed_for_compare, "crash path must bump updated_at as audit breadcrumb"
+        assert row_updated_at == breadcrumb_stamp, "updated_at must equal the stamp bound by record_plugin_crash_breadcrumb"
 
         # Assertion 2: NO column holds the exception message. Stringify
         # the entire row and verify secret fragments / class hints are
@@ -6999,7 +7101,7 @@ class TestPluginCrashSessionPersistence:
         )
         state = _empty_state()
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -7014,21 +7116,11 @@ class TestPluginCrashSessionPersistence:
             ],
         )
 
-        def fail_tool(*_args: Any, **_kwargs: Any) -> None:
-            mutation.side_effect = OperationalError("UPDATE sessions", {}, Exception("db unavailable"))
-            raise ValueError("original plugin bug")
-
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
-            patch(
-                "elspeth.web.composer.tool_batch.execute_tool",
-                side_effect=fail_tool,
+            patch("litellm.acompletion", new_callable=AsyncMock) as mock_llm,
+            self._fail_crash_breadcrumb(
+                ValueError("original plugin bug"), OperationalError("UPDATE sessions", {}, Exception("db unavailable"))
             ),
-            patch.object(
-                sessions_service.session_operation_authority,
-                "mutate",
-                wraps=sessions_service.session_operation_authority.mutate,
-            ) as mutation,
             capture_logs() as cap_logs,
         ):
             mock_llm.return_value = valid_call
@@ -7091,7 +7183,7 @@ class TestPluginCrashSessionPersistence:
         )
         state = _empty_state()
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -7107,11 +7199,12 @@ class TestPluginCrashSessionPersistence:
         )
 
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", new_callable=AsyncMock) as mock_llm,
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ValueError("plugin bug"),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
             capture_logs() as cap_logs,
         ):
             mock_llm.return_value = valid_call
@@ -7164,7 +7257,7 @@ class TestPluginCrashSessionPersistence:
         )
         state = _empty_state()
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -7179,17 +7272,10 @@ class TestPluginCrashSessionPersistence:
             ],
         )
 
+        failure = AttributeError("sessions_table has no attribute 'c'")
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
-            patch(
-                "elspeth.web.composer.tool_batch.execute_tool",
-                side_effect=ValueError("original plugin bug"),
-            ),
-            patch.object(
-                sessions_service.session_operation_authority,
-                "mutate",
-                side_effect=AttributeError("sessions_table has no attribute 'c'"),
-            ),
+            patch("litellm.acompletion", new_callable=AsyncMock) as mock_llm,
+            self._fail_crash_breadcrumb(ValueError("original plugin bug"), failure),
             capture_logs() as cap_logs,
         ):
             mock_llm.return_value = valid_call
@@ -7199,6 +7285,7 @@ class TestPluginCrashSessionPersistence:
             with pytest.raises(AttributeError) as exc_info:
                 await service.compose("Setup", [], state, session_id=self.session_id)
 
+        assert exc_info.value is failure
         assert "sessions_table" in str(exc_info.value)
 
         # No slog event — the catch did not fire, so the structured-logging
@@ -7241,15 +7328,14 @@ class TestPluginCrashSessionPersistence:
         event_loop_thread = threading.current_thread()
         persist_thread: threading.Thread | None = None
 
-        authority = sessions_service.session_operation_authority
-        original_mutate = authority.mutate
+        original_write = _RepositorySessionMutations.record_plugin_crash_breadcrumb
 
-        def capture_thread(context: Any, mutation: Any) -> Any:
+        def capture_thread(session: _RepositorySessionMutations) -> None:
             nonlocal persist_thread
             persist_thread = threading.current_thread()
-            return original_mutate(context, mutation)
+            original_write(session)
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -7265,12 +7351,15 @@ class TestPluginCrashSessionPersistence:
         )
 
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", new_callable=AsyncMock) as mock_llm,
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ValueError("plugin bug"),
-            ),
-            patch.object(authority, "mutate", side_effect=capture_thread),
+            ) as dispatch,
+            patch.object(
+                _RepositorySessionMutations, "record_plugin_crash_breadcrumb", autospec=True, side_effect=capture_thread
+            ) as breadcrumb,
+            require_mock_calls(dispatch, breadcrumb),
         ):
             mock_llm.return_value = valid_call
             with pytest.raises(ComposerPluginCrashError):
@@ -7368,10 +7457,10 @@ class TestPluginCrashSessionPersistence:
         longer holds the session fence, and the crash arm treats that like
         any other audit-path failure -- logged as
         ``composer_crash_persistence_failed`` with the fence-loss class,
-        the original plugin crash still propagating, and NO ``updated_at``
-        bump (nothing falls back to a raw-engine UPDATE).
+        and the original plugin crash still propagates. The crash arm adds
+        no ``updated_at`` bump beyond the turn audit's (no raw-engine UPDATE).
 
-        The loss is raised by the authority's ``mutate`` rather than by
+        The loss is raised inside the breadcrumb writer rather than by
         releasing a real lease mid-turn: the crashed tool's turn audit is
         persisted under the same fence BEFORE the crash arm runs, so a
         fence released inside the tool call is observed there first and
@@ -7394,9 +7483,8 @@ class TestPluginCrashSessionPersistence:
             session_engine=self.engine,
         )
         state = _empty_state()
-        authority = sessions_service.session_operation_authority
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -7411,14 +7499,10 @@ class TestPluginCrashSessionPersistence:
             ],
         )
 
-        def fail_tool(*_args: Any, **_kwargs: Any) -> None:
-            mutation.side_effect = SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)
-            raise ValueError("plugin bug")
-
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
-            patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=fail_tool),
-            patch.object(authority, "mutate", wraps=authority.mutate) as mutation,
+            patch("litellm.acompletion", new_callable=AsyncMock) as mock_llm,
+            self._fail_crash_breadcrumb(ValueError("plugin bug"), SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)),
+            self._capture_audit_stamps() as audit_stamps,
             capture_logs() as cap_logs,
         ):
             mock_llm.return_value = valid_call
@@ -7434,8 +7518,10 @@ class TestPluginCrashSessionPersistence:
         with self.engine.begin() as conn:
             row = conn.execute(sessions_table.select().where(sessions_table.c.id == self.session_id)).one()
         row_updated_at = row.updated_at
-        seeded = self.seeded_at.replace(tzinfo=None) if row_updated_at.tzinfo is None else self.seeded_at
-        assert row_updated_at == seeded, "a lost fence must not bump updated_at"
+        last_audit = audit_stamps[-1]
+        if row_updated_at.tzinfo is None:
+            last_audit = last_audit.replace(tzinfo=None)
+        assert row_updated_at == last_audit, "a lost fence must not bump updated_at"
 
 
 class TestToolExecutionThreadOffloading:

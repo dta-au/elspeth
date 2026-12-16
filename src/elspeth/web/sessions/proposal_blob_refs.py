@@ -11,7 +11,8 @@ from sqlalchemy.engine import Connection
 
 from elspeth.contracts.blobs import BLOB_REF_PATH_PREFIX, BLOB_STATUSES
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.web.composer.pipeline_proposal import is_owned_composition_state_authority
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.composer.pipeline_proposal import PipelineProposal, is_owned_composition_state_authority
 from elspeth.web.resource_identity import canonical_resource_uuid
 from elspeth.web.sessions.models import blobs_table, composition_proposals_table
 
@@ -153,7 +154,8 @@ def proposal_blob_reference_ids(tool_name: str, arguments: Mapping[str, Any]) ->
 
     if tool_name == "set_pipeline":
         collected: list[str] = []
-        if is_owned_composition_state_authority(arguments):
+        owned = is_owned_composition_state_authority(arguments)
+        if owned:
             sources = arguments["sources"] if "sources" in arguments else None
             if type(sources) is not dict:
                 raise ValueError("owned composition-state sources must be a mapping")
@@ -164,34 +166,30 @@ def proposal_blob_reference_ids(tool_name: str, arguments: Mapping[str, Any]) ->
                 if type(options) is not dict:
                     raise ValueError(f"owned composition-state source {source_name!r} options must be a mapping")
                 _collect_option_blob_references(options, position=f"sources[{source_name!r}].options", into=collected)
-            for collection_name in ("nodes", "outputs"):
-                collection = arguments[collection_name] if collection_name in arguments else None
-                if collection is None:
-                    continue
-                if type(collection) is not list:
-                    raise ValueError(f"owned composition-state {collection_name} must be a list")
-                for index, component in enumerate(collection):
-                    _collect_component_options_references(
-                        component,
-                        position=f"{collection_name}[{index}]",
-                        into=collected,
-                    )
-            return tuple(dict.fromkeys(canonical_resource_uuid(value) or value for value in collected))
-        source = arguments["source"] if "source" in arguments else None
-        if source is None:
-            return ()
-        if type(source) is not dict:
-            raise ValueError("set_pipeline source must be a mapping when present")
-        blob_id = source["blob_id"] if "blob_id" in source else None
-        if blob_id is not None:
-            if type(blob_id) is not str or not blob_id:
-                raise ValueError("set_pipeline source.blob_id must be a non-empty string when present")
-            collected.append(blob_id)
-        options = source["options"] if "options" in source else None
-        if options is not None:
-            if type(options) is not dict:
-                raise ValueError("set_pipeline source.options must be a mapping when present")
-            _collect_option_blob_references(options, position="source.options", into=collected)
+        elif "source" in arguments and arguments["source"] is not None:
+            source = arguments["source"]
+            if type(source) is not dict:
+                raise ValueError("set_pipeline source must be a mapping when present")
+            blob_id = source["blob_id"] if "blob_id" in source else None
+            if blob_id is not None:
+                if type(blob_id) is not str or not blob_id:
+                    raise ValueError("set_pipeline source.blob_id must be a non-empty string when present")
+                collected.append(blob_id)
+            options = source["options"] if "options" in source else None
+            if options is not None:
+                if type(options) is not dict:
+                    raise ValueError("set_pipeline source.options must be a mapping when present")
+                _collect_option_blob_references(options, position="source.options", into=collected)
+
+        for collection_name in ("nodes", "outputs"):
+            collection = arguments[collection_name] if collection_name in arguments else None
+            if collection is None:
+                continue
+            if type(collection) is not list:
+                authority = "owned composition-state" if owned else "set_pipeline"
+                raise ValueError(f"{authority} {collection_name} must be a list")
+            for index, component in enumerate(collection):
+                _collect_component_options_references(component, position=f"{collection_name}[{index}]", into=collected)
         return tuple(dict.fromkeys(canonical_resource_uuid(value) or value for value in collected))
 
     value = arguments["blob_id"] if "blob_id" in arguments else None
@@ -200,6 +198,14 @@ def proposal_blob_reference_ids(tool_name: str, arguments: Mapping[str, Any]) ->
     if type(value) is not str or not value:
         raise ValueError(f"{tool_name} blob_id must be a non-empty string when present")
     return (canonical_resource_uuid(value) or value,)
+
+
+def approval_custody_blob_ids(proposal: PipelineProposal) -> frozenset[str]:
+    """Read receipt membership from the private, hash-verified pipeline."""
+    try:
+        return frozenset(proposal_blob_reference_ids("set_pipeline", deep_thaw(proposal.pipeline)))
+    except ValueError as exc:
+        raise AuditIntegrityError("Approval custody has malformed pipeline blob references") from exc
 
 
 def validate_proposal_blob_references(

@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictInt, field_v
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, ProposalAcceptance
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
@@ -29,6 +30,7 @@ from elspeth.contracts.trust_boundary import observation_boundary, trust_boundar
 from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.protocol import BlobQuotaExceededError
+from elspeth.web.composer.authority_hashing import composer_authority_hash
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.path_canonicalization import canonical_sink_local_paths
 from elspeth.web.composer.pipeline_custody import finalize_pipeline_custody_sync, prepare_pipeline_custody, prompt_call_arguments_hash
@@ -2329,6 +2331,15 @@ def _execute_set_pipeline(
     if not result.success or (prepared_inline_blob is None and not candidate.prepared_prompt_blobs):
         return result
 
+    origin = context.require_effect_origin()
+    if type(origin) is ProposalAcceptance:
+        return _candidate_rejection_result(
+            state,
+            "Accepting a proposal cannot create source or prompt files. The composer must save them before proposing the pipeline.",
+            error_code="proposal_resource_unavailable",
+            rejected_component=None,
+        )
+
     session_engine = context.session_engine
     session_id = context.session_id
     if session_engine is None or session_id is None:
@@ -2339,23 +2350,42 @@ def _execute_set_pipeline(
             rejected_component="source",
         )
     original_arguments: dict[str, JsonValue] = deep_thaw(received.value)
+    custody_args = _custody_arguments(original_arguments, prepared_inline_blob)
+    max_storage = _resolve_blob_quota_bytes(context.max_blob_storage_per_session_bytes)
     prompt_arguments_hash = (
         prompt_call_arguments_hash(original_arguments, prepared_inline_blob)
         if prepared_inline_blob is not None and candidate.prepared_prompt_blobs
         else None
+    )
+    preparation = None
+    if candidate.prepared_prompt_blobs:
+        preparation = prepare_pipeline_custody(
+            custody_args,
+            None,
+            session_id=session_id,
+            max_storage_per_session=max_storage,
+            prompt_blobs=candidate.prepared_prompt_blobs,
+            prompt_arguments_hash=prompt_arguments_hash,
+        )
+    effect_arguments = (
+        preparation.arguments_digest
+        if preparation is not None
+        else EffectArgumentsDigest.set_pipeline(authority_hash=composer_authority_hash(custody_args))
     )
     if prepared_inline_blob is not None:
         quota_error = _persist_prepared_blob_create(
             prepared_inline_blob,
             session_engine=session_engine,
             session_id=session_id,
+            origin=origin,
+            effect_arguments=effect_arguments,
             max_blob_storage_per_session_bytes=context.max_blob_storage_per_session_bytes,
             session_operation_context=context.session_operation_context,
             session_operation_authority=context.session_operation_authority,
         )
         if quota_error is not None:
             return _candidate_rejection_result(state, quota_error, error_code="BLOB_QUOTA_EXCEEDED", rejected_component="source")
-    if not candidate.prepared_prompt_blobs:
+    if preparation is None:
         if prepared_inline_blob is None:
             raise AuditIntegrityError("inline source preparation missing after candidate acceptance")
         inline_payload = {"inline_blob": _blob_create_payload(prepared_inline_blob)}
@@ -2365,22 +2395,14 @@ def _execute_set_pipeline(
         return replace(result, data=data)
     if context.data_dir is None:
         raise AuditIntegrityError("inline pipeline custody requires data_dir")
-    custody_args = _custody_arguments(original_arguments, prepared_inline_blob)
-    max_storage = _resolve_blob_quota_bytes(context.max_blob_storage_per_session_bytes)
-    preparation = prepare_pipeline_custody(
-        custody_args,
-        None,
-        session_id=session_id,
-        max_storage_per_session=max_storage,
-        prompt_blobs=candidate.prepared_prompt_blobs,
-        prompt_arguments_hash=prompt_arguments_hash,
-    )
     try:
         finalize_pipeline_custody_sync(
             preparation,
             engine=session_engine,
             data_dir=context.data_dir,
             max_storage_per_session=max_storage,
+            origin=origin,
+            effect_arguments=effect_arguments,
             session_operation_context=context.session_operation_context,
             session_operation_authority=context.session_operation_authority,
         )

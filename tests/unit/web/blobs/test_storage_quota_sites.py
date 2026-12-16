@@ -17,12 +17,14 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import IdentityStorageQuotaExceededError
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
+from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs import service as blob_service_module
 from elspeth.web.blobs.routes import create_blobs_router
-from elspeth.web.blobs.service import BlobServiceImpl
+from elspeth.web.blobs.service import BlobServiceImpl, inline_custody_blob_id
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.quota_authority import QuotaExceeded
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
@@ -33,6 +35,7 @@ from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
+from tests.helpers.composer_effect_origins import composer_origin
 from tests.helpers.session_fences import seed_live_compose_context, seed_live_operation_context
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.blobs import test_service as blob_service_tests
@@ -142,12 +145,16 @@ async def test_upload_reservation_admits_identity_growth_before_file_write(
     context = seed_live_compose_context(db_engine, session_id)
     if refused:
         with pytest.raises(IdentityStorageQuotaExceededError):
-            await blob_service.create_blob(session_id, "upload.csv", b"x" * 11, "text/csv", session_operation_context=context)
+            await blob_service.create_blob(
+                session_id, "upload.csv", b"x" * 11, "text/csv", session_operation_context=context, origin=UserRequest()
+            )
         assert _rows(db_engine, session_id) == []
         assert not (tmp_path / "blobs" / str(session_id)).exists()
         assert [(row.operation, row.usage, row.cap) for row in recorded] == [("blob_create", 90, 100)]
     else:
-        result = await blob_service.create_blob(session_id, "upload.csv", b"x" * 11, "text/csv", session_operation_context=context)
+        result = await blob_service.create_blob(
+            session_id, "upload.csv", b"x" * 11, "text/csv", session_operation_context=context, origin=UserRequest()
+        )
         assert result.status == "ready"
         assert recorded == []
 
@@ -292,6 +299,7 @@ def test_inline_settlement_admits_on_held_connection(
     db_engine: Engine, session_id: UUID, recorded: list[QuotaExceeded], tmp_path: Path, cap: int, refused: bool
 ) -> None:
     request = blob_service_tests._custody_request(db_engine, session_id, content=b"x" * 11)
+    context = seed_live_compose_context(db_engine, session_id)
     staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
     _seed_cap(db_engine, cap)
     _occupy(db_engine, 90)
@@ -299,6 +307,9 @@ def test_inline_settlement_admits_on_held_connection(
         with pytest.raises(IdentityStorageQuotaExceededError), db_engine.begin() as conn:
             blob_service_module.persist_inline_custody_blob_on_connection(
                 conn,
+                session_operation_context=context,
+                origin=composer_origin(conn, context, "set_pipeline", staged.record.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(staged.record.id)}})),
                 staged=staged,
                 max_storage_per_session=10_000,
                 quota_exceeded_recorder=recorded.append,
@@ -309,6 +320,9 @@ def test_inline_settlement_admits_on_held_connection(
         with db_engine.begin() as conn:
             row, _publication = blob_service_module.persist_inline_custody_blob_on_connection(
                 conn,
+                session_operation_context=context,
+                origin=composer_origin(conn, context, "set_pipeline", staged.record.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(staged.record.id)}})),
                 staged=staged,
                 max_storage_per_session=10_000,
                 quota_exceeded_recorder=recorded.append,
@@ -328,11 +342,21 @@ async def test_composer_inline_custody_uses_shared_reservation_gate(
     _occupy(db_engine, 90)
     if refused:
         with pytest.raises(IdentityStorageQuotaExceededError):
-            await blob_service.reserve_inline_custody(request, session_operation_context=context)
+            await blob_service.reserve_inline_custody(
+                request,
+                origin=composer_origin(db_engine, context, "set_pipeline", request.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+                session_operation_context=context,
+            )
         assert _rows(db_engine, session_id) == []
         assert [(row.operation, row.usage, row.cap) for row in recorded] == [("blob_create", 90, 100)]
     else:
-        result = await blob_service.reserve_inline_custody(request, session_operation_context=context)
+        result = await blob_service.reserve_inline_custody(
+            request,
+            origin=composer_origin(db_engine, context, "set_pipeline", request.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+            session_operation_context=context,
+        )
         assert result.status == "ready"
         assert recorded == []
 
@@ -433,7 +457,7 @@ async def test_run_output_finalization_removes_bytes_when_accounting_fails(
 async def _fork_fixture(db_engine: Engine, session_id: UUID, blob_service: BlobServiceImpl):
     target = _insert_session(db_engine, archived=True, forked_from=session_id)
     compose = seed_live_compose_context(db_engine, session_id)
-    await blob_service.create_blob(session_id, "source.csv", b"x" * 11, "text/csv", session_operation_context=compose)
+    await blob_service.create_blob(session_id, "source.csv", b"x" * 11, "text/csv", session_operation_context=compose, origin=UserRequest())
     harness = blob_service_tests.TestCopyBlobsForFork
     plan = await harness._plan(blob_service, session_id, target)
     fence = await harness._authorize_copy(blob_service, session_id, target, plan)
@@ -519,7 +543,9 @@ async def test_replacement_prepare_checks_net_growth(
     db_engine: Engine, session_id: UUID, blob_service: BlobServiceImpl, recorded: list[QuotaExceeded], cap: int, refused: bool
 ) -> None:
     compose = seed_live_compose_context(db_engine, session_id)
-    expected = await blob_service.create_blob(session_id, "grow.csv", b"abc", "text/csv", session_operation_context=compose)
+    expected = await blob_service.create_blob(
+        session_id, "grow.csv", b"abc", "text/csv", session_operation_context=compose, origin=UserRequest()
+    )
     replacement = replace(expected, size_bytes=14, content_hash="b" * 64)
     _seed_cap(db_engine, cap)
     _occupy(db_engine, 87)
@@ -533,7 +559,7 @@ async def test_replacement_prepare_checks_net_growth(
             staging_path=f"{expected.storage_path}.quota.stage",
             backup_path=f"{expected.storage_path}.quota.backup",
             max_storage_per_session=10_000,
-            accepting_proposal_id=None,
+            origin=UserRequest(),
         )
 
     if refused:
@@ -552,7 +578,9 @@ async def test_replacement_commit_rechecks_net_growth(
     db_engine: Engine, session_id: UUID, blob_service: BlobServiceImpl, recorded: list[QuotaExceeded], cap: int, refused: bool
 ) -> None:
     compose = seed_live_compose_context(db_engine, session_id)
-    expected = await blob_service.create_blob(session_id, "grow.csv", b"abc", "text/csv", session_operation_context=compose)
+    expected = await blob_service.create_blob(
+        session_id, "grow.csv", b"abc", "text/csv", session_operation_context=compose, origin=UserRequest()
+    )
     replacement = replace(expected, size_bytes=14, content_hash="b" * 64)
     _seed_cap(db_engine, cap)
     _occupy(db_engine, 87)
@@ -566,7 +594,7 @@ async def test_replacement_commit_rechecks_net_growth(
             staging_path=f"{expected.storage_path}.quota.stage",
             backup_path=f"{expected.storage_path}.quota.backup",
             max_storage_per_session=10_000,
-            accepting_proposal_id=None,
+            origin=UserRequest(),
         ),
     )
     plan = authority.mutate(compose, lambda transaction: transaction.blobs.mark_blob_replacement_staged(plan=plan))
@@ -576,7 +604,11 @@ async def test_replacement_commit_rechecks_net_growth(
             authority.mutate(
                 compose,
                 lambda transaction: transaction.blobs.commit_blob_replacement(
-                    plan=plan, max_storage_per_session=10_000, accepting_proposal_id=None, on_metadata_commit=None
+                    plan=plan,
+                    max_storage_per_session=10_000,
+                    origin=UserRequest(),
+                    effect_arguments=EffectArgumentsDigest.empty(),
+                    on_metadata_commit=None,
                 ),
             )
         assert _rows(db_engine, session_id) == [("ready", 3)]
@@ -585,7 +617,11 @@ async def test_replacement_commit_rechecks_net_growth(
         result = authority.mutate(
             compose,
             lambda transaction: transaction.blobs.commit_blob_replacement(
-                plan=plan, max_storage_per_session=10_000, accepting_proposal_id=None, on_metadata_commit=None
+                plan=plan,
+                max_storage_per_session=10_000,
+                origin=UserRequest(),
+                effect_arguments=EffectArgumentsDigest.empty(),
+                on_metadata_commit=None,
             ),
         )
         assert result.phase == "purge_pending"

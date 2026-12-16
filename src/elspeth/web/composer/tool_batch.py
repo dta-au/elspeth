@@ -17,12 +17,14 @@ import asyncio
 import json
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import JsonValue
 
 from elspeth.contracts.composer_audit import PrivateToolAuthoring, ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ToolEffectBinding
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
@@ -74,7 +76,7 @@ from elspeth.web.composer.audit import (
     finish_success,
     rebind_dispatch_arguments,
 )
-from elspeth.web.composer.authority_hashing import composer_authority_canonical_json, composer_authority_hash
+from elspeth.web.composer.authority_hashing import canonical_json_and_hash, composer_authority_canonical_json, composer_authority_hash
 from elspeth.web.composer.batch_dependencies import Resource, has_unavailable_prerequisite, promised_resources, unavailable_resources
 from elspeth.web.composer.bounded_json import (
     JsonBoundaryError,
@@ -120,7 +122,7 @@ from elspeth.web.composer.pipeline_custody import (
     inline_custody_audit_projection,
     prepare_pipeline_custody,
 )
-from elspeth.web.composer.pipeline_planner import PipelinePlanResult
+from elspeth.web.composer.pipeline_planner import PipelinePlanResult, is_durable_tool_call_id
 from elspeth.web.composer.pipeline_proposal import (
     AbsentBase,
     PipelineProposal,
@@ -402,18 +404,8 @@ async def _preflight_session_tool_call_ids(
     if sessions_service is None or session_id is None:
         return
 
-    prior_messages = await sessions_service.get_messages(session_id, limit=None, include_private_evidence=False)
-    prior_tool_call_ids = {
-        message.tool_call_id for message in prior_messages if message.role == "tool" and message.tool_call_id is not None
-    }
-    prior_proposals = await sessions_service.list_composition_proposals(session_id)
-    prior_tool_call_ids.update(proposal.tool_call_id for proposal in prior_proposals)
-    prior_interpretations = await sessions_service.list_interpretation_events(
-        session_id,
-        status="all",
-    )
-    prior_tool_call_ids.update(event.tool_call_id for event in prior_interpretations if event.tool_call_id is not None)
-    if not batch.call_ids.isdisjoint(prior_tool_call_ids):
+    prior_tool_call_ids = await sessions_service.durable_composer_tool_call_ids(session_id)
+    if any(is_durable_tool_call_id(call_id, prior_tool_call_ids) for call_id in batch.call_ids):
         reused_id_error = AuditIntegrityError("Composer tool batch reuses a provider tool-call ID already persisted in this session")
         attach_llm_calls(reused_id_error, recorder)
         raise reused_id_error
@@ -534,12 +526,39 @@ def _pending_proposal_cap_error(
     )
 
 
+def _bind_composer_effect(
+    *,
+    session_id: str | None,
+    session_operation_context: SessionOperationContext | None,
+    provider_attempt_id: str | None,
+    user_message_id: str | None,
+    tool_call_id: str,
+    tool_name: str,
+    proposal_locator: UUID | None = None,
+) -> ComposerToolCall:
+    if provider_attempt_id is None:
+        raise AuditIntegrityError("Composer effect requires the current primary provider attempt")
+    if session_operation_context is None or session_operation_context.fence.session_id != session_id or user_message_id is None:
+        raise AuditIntegrityError("Composer effect requires its session fence and originating message")
+    return ComposerToolCall(
+        ToolEffectBinding(
+            fence=session_operation_context.fence,
+            provider_attempt_id=provider_attempt_id,
+            user_message_id=user_message_id,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            proposal_locator=proposal_locator,
+        )
+    )
+
+
 async def _try_finalize_proposal_custody(
     custody: PipelineCustodyPreparation,
     *,
     engine: Engine,
     data_dir: str | Path,
     max_storage_per_session: int,
+    origin: ComposerToolCall,
     session_operation_context: SessionOperationContext | None,
     session_operation_authority: SessionOperationAuthority | None,
 ) -> Literal["ready", "quota_exceeded"]:
@@ -550,6 +569,8 @@ async def _try_finalize_proposal_custody(
             engine=engine,
             data_dir=data_dir,
             max_storage_per_session=max_storage_per_session,
+            origin=origin,
+            effect_arguments=custody.arguments_digest,
             session_operation_context=session_operation_context,
             session_operation_authority=session_operation_authority,
         )
@@ -1799,6 +1820,7 @@ async def run_tool_batch(
         candidate_context: ToolContext | None = None
         candidate: Any = None
         pipeline_custody_result: Literal["not_required", "ready"] = "not_required"
+        preallocated_proposal_id: UUID | None = None
         interpretation_requirements_are_internal = False
         explicit_approval_required = (
             turn_sessions_service is not None
@@ -2053,7 +2075,16 @@ async def run_tool_batch(
                             # From this point forward every authority-bearing
                             # and externally visible copy uses source.blob_id.
                             arguments = cast(dict[str, Any], deep_thaw(custody.arguments))
-                            audit = rebind_dispatch_arguments(audit, arguments)
+                            # Only the generic JSON binding remains to be computed.
+                            # Custody already bound the ordered authority projection.
+                            arguments_canonical, arguments_hash = canonical_json_and_hash(arguments)
+                            audit = replace(
+                                audit,
+                                arguments_canonical=arguments_canonical,
+                                arguments_hash=arguments_hash,
+                                authority_arguments_canonical=custody.authority_arguments_canonical,
+                                authority_arguments_hash=custody.arguments_digest.value,
+                            )
                             decoded_args_by_call_id[tool_call.id] = arguments
                             # Authority retains the exact review draft. Only its
                             # redacted projection belongs in provider history.
@@ -2073,11 +2104,22 @@ async def run_tool_batch(
                                 candidate_context,
                                 tool_arguments_hash=audit.binding_arguments_hash,
                             )
+                            preallocated_proposal_id = uuid4()
+                            approval_custody_origin = _bind_composer_effect(
+                                session_id=session_id,
+                                session_operation_context=ctx.session_operation_context,
+                                provider_attempt_id=ctx.turn_evidence.current_call_id("primary") if ctx.turn_evidence is not None else None,
+                                user_message_id=user_message_id,
+                                tool_call_id=tool_call.id,
+                                tool_name=tool_name,
+                                proposal_locator=preallocated_proposal_id,
+                            )
                             custody_outcome = await _try_finalize_proposal_custody(
                                 custody,
                                 engine=ctx.custody.session_engine,
                                 data_dir=ctx.custody.data_dir,
                                 max_storage_per_session=ctx.custody.max_blob_storage_per_session_bytes,
+                                origin=approval_custody_origin,
                                 session_operation_context=ctx.session_operation_context,
                                 session_operation_authority=ctx.session_operation_authority,
                             )
@@ -2256,6 +2298,7 @@ async def run_tool_batch(
                         composer_provider=ctx.provenance.provider or "unknown",
                         composer_skill_hash=ctx.provenance.skill_hash,
                         tool_arguments_hash=audit.binding_arguments_hash,
+                        effect_origin=None,
                         validate_arguments=True,
                         require_data_dir_for_paths=True,
                         raise_schema_argument_errors=True,
@@ -2320,6 +2363,7 @@ async def run_tool_batch(
                             turn_sessions_service.create_pipeline_composition_proposal(
                                 session_id=turn_session_uuid,
                                 session_operation_context=ctx.session_operation_context,
+                                preallocated_proposal_id=preallocated_proposal_id,
                                 plan=PipelinePlanResult(
                                     proposal=pipeline_proposal,
                                     tool_call_id=tool_call.id,
@@ -3187,6 +3231,7 @@ async def run_tool_batch(
         # ``preview_preflight``.
         async def _do_dispatch(
             _tool_name: str = tool_name,
+            _effect_tool_call_id: str = tool_call.id,
             _arguments: dict[str, Any] = arguments,
             _state: CompositionState = state,
             _last_validation: ValidationSummary | None = last_validation,
@@ -3290,6 +3335,15 @@ async def run_tool_batch(
                 composer_provider=_composer_provider,
                 composer_skill_hash=_composer_skill_hash,
                 tool_arguments_hash=_tool_arguments_hash,
+                effect_origin=partial(
+                    _bind_composer_effect,
+                    session_id=session_id,
+                    session_operation_context=ctx.session_operation_context,
+                    provider_attempt_id=ctx.turn_evidence.current_call_id("primary") if ctx.turn_evidence is not None else None,
+                    user_message_id=_user_message_id,
+                    tool_call_id=_effect_tool_call_id,
+                    tool_name=_tool_name,
+                ),
                 validate_arguments=True,
                 require_data_dir_for_paths=True,
                 raise_schema_argument_errors=True,

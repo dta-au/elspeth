@@ -525,7 +525,10 @@ class TestPromoteSetPipelineArgErrorRouting:
             "outputs": [],
         }
 
-        with pytest.raises(AuditIntegrityError, match="missing: user_message_id"):
+        # A supplied blank ID fails receipt binding. With None the fixture
+        # creates a receipt identity, but the verbatim context still lacks its ID.
+        expected = "missing: user_message_id" if missing_user_message_id is None else "Composer effect receipt identity must be nonblank"
+        with pytest.raises(AuditIntegrityError, match=expected):
             call_declared_tool(
                 "set_pipeline",
                 args,

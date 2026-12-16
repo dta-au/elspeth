@@ -27,6 +27,7 @@ from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import insert
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -973,6 +974,7 @@ class TestSetSourceFromBlobDerivedGuarantees:
                     created_by="user",
                     source_description="uploaded",
                     session_operation_context=create_context,
+                    origin=UserRequest(),
                 )
             )
         ctx = ToolContext(

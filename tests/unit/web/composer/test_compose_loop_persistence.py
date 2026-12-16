@@ -18,6 +18,7 @@ import pytest
 from sqlalchemy import select, text, update
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_progress import ComposerProgressEvent
@@ -37,7 +38,7 @@ from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPlug
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion, _MalformedLLMResponseError
 from elspeth.web.composer.redaction import redact_tool_call_arguments, redact_tool_call_response
 from elspeth.web.composer.service import ComposerServiceImpl, _ComposeLoopDiagnostics
-from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata, ValidationSummary
+from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata, SourceSpec, ValidationSummary
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -56,6 +57,7 @@ from elspeth.web.sessions.models import (
 from elspeth.web.sessions.protocol import ComposerSessionPreferencesRecord, CompositionStateData
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.helpers.session_fences import acquire_compose_context, seed_live_compose_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
 
@@ -644,7 +646,12 @@ async def _blob_deletion_calls(
     for index in range(count):
         with fenced_operation_context(sessions_service._engine, session_id, operation_kind=SessionOperationKind.CREATE) as context:
             blob = await BlobServiceImpl(sessions_service._engine, data_dir).create_blob(
-                UUID(session_id), f"{prefix}-{index}.txt", b"must remain untouched", "text/plain", session_operation_context=context
+                UUID(session_id),
+                f"{prefix}-{index}.txt",
+                b"must remain untouched",
+                "text/plain",
+                session_operation_context=context,
+                origin=UserRequest(),
             )
         calls.append((f"{prefix}_{index}", "delete_blob", {"blob_id": str(blob.id)}))
     return tuple(calls)
@@ -691,14 +698,28 @@ async def test_private_evidence_keeps_original_inline_blob_content_before_audit_
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
     pipeline = arguments["pipeline"]
     content = "value\noriginal authored row\nsecond authored row\n"
+    base = CompositionState(
+        source=SourceSpec.from_dict(pipeline["source"]), nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1
+    )
     pipeline["source"]["options"].pop("path")
     pipeline["source"]["inline_blob"] = {"filename": "authored.csv", "mime_type": "text/csv", "content": content}
-    caught = await _capture_tool_batch_rejection(
-        composer_service_with_real_sessions,
-        session_id=result_session_id,
-        response=_tool_batch_response(("private-inline", "set_pipeline", arguments)),
-    )
-    assert caught is None
+    sessions_service = composer_service_with_real_sessions._sessions_service
+    assert sessions_service is not None
+    responses = [_tool_batch_response(("private-inline", "set_pipeline", arguments)), _raw_text_response("Done.")]
+    async with acquire_compose_context(sessions_service, UUID(result_session_id)) as context:
+        message = await sessions_service.add_message(
+            UUID(result_session_id), "user", "Replace the source.", writer_principal="route_user_message", session_operation_context=context
+        )
+        with patch("litellm.acompletion", autospec=True, side_effect=responses):
+            await composer_service_with_real_sessions.compose(
+                message.content,
+                [],
+                base,
+                session_id=result_session_id,
+                user_id="phase3-test-user",
+                user_message_id=str(message.id),
+                session_operation_context=context,
+            )
     evidence = _private_evidence_for_call(composer_service_with_real_sessions, result_session_id, "private-inline")
     assert evidence.arguments.content == canonical_json(pipeline)
     assert evidence.authority_arguments is not None
@@ -711,8 +732,6 @@ async def test_private_evidence_keeps_original_inline_blob_content_before_audit_
     result = json.loads(evidence.result.content)
     assert result["success"] is False
     assert "inline_blob requires session context" in result["validation"]["errors"][0]["message"]
-    sessions_service = composer_service_with_real_sessions._sessions_service
-    assert sessions_service is not None
     with cast(Any, sessions_service)._engine.connect() as conn:
         display_calls = conn.execute(
             select(chat_messages_table.c.tool_calls)
@@ -1637,7 +1656,12 @@ async def test_proposal_attempt_cap_includes_approval_required_blob_only_mutatio
     if blob_case != "invalid-at-cap":
         with fenced_operation_context(sessions_service._engine, result_session_id, operation_kind=SessionOperationKind.CREATE) as context:
             blob = await BlobServiceImpl(sessions_service._engine, tmp_path).create_blob(
-                UUID(result_session_id), "retained.txt", b"must remain untouched", "text/plain", session_operation_context=context
+                UUID(result_session_id),
+                "retained.txt",
+                b"must remain untouched",
+                "text/plain",
+                session_operation_context=context,
+                origin=UserRequest(),
             )
         arguments = {"blob_id": str(blob.id)}
     change_count = 9 if blob_case == "admitted-tenth" else 10
@@ -2340,6 +2364,7 @@ async def test_current_loop_schema_valid_semantic_arg_error_persists_only_closed
     }
 
     def _semantic_arg_error(*_args: Any, **_kwargs: Any) -> ToolResult:
+        entered()
         raise ToolArgumentError(argument="content", expected="semantic constraint", actual_type="str")
 
     monkeypatch.setattr("elspeth.web.composer.tool_batch.execute_tool", _semantic_arg_error)
@@ -2376,11 +2401,12 @@ async def test_current_loop_schema_valid_semantic_arg_error_persists_only_closed
     ) -> Any:
         return responses.pop(0)
 
-    result = await _run_one_turn(
-        composer_service_with_real_sessions,
-        llm=_llm,
-        session_id=result_session_id,
-    )
+    with require_stage_entry() as entered:
+        result = await _run_one_turn(
+            composer_service_with_real_sessions,
+            llm=_llm,
+            session_id=result_session_id,
+        )
 
     expected_arguments = {
         "_redaction_status": "invalid_tool_arguments",
@@ -2544,6 +2570,7 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
     plugin_error = type(error_class_canary, (RuntimeError,), {})
 
     def _plugin_crash(*_args: Any, **_kwargs: Any) -> ToolResult:
+        entered()
         raise plugin_error("RAW_PLUGIN_MESSAGE_/private/operator/path_sk-secret")
 
     monkeypatch.setattr("elspeth.web.composer.tool_batch.execute_tool", _plugin_crash)
@@ -2585,7 +2612,7 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
     ) -> Any:
         return responses.pop(0)
 
-    with pytest.raises(ComposerPluginCrashError):
+    with require_stage_entry() as entered, pytest.raises(ComposerPluginCrashError):
         await _run_one_turn(
             composer_service_with_real_sessions,
             llm=_llm,
@@ -3710,6 +3737,7 @@ async def test_plugin_crash_remains_primary_when_a_concurrent_writer_stales_the_
 
     async def _concurrent_advance_then_persist(**kwargs: Any) -> Any:
         if kwargs.get("plugin_crash_pending"):
+            entered()
             # The concurrent writer: advance the session's state head before
             # the unwind write reaches its expected-state check.
             #
@@ -3754,7 +3782,7 @@ async def test_plugin_crash_remains_primary_when_a_concurrent_writer_stales_the_
     monkeypatch.setattr(sessions_service, "persist_compose_turn_async", _concurrent_advance_then_persist)
     starting = observed_value(sessions_service._telemetry.tool_row_persist_failed_during_unwind_total)  # type: ignore[attr-defined]
 
-    with pytest.raises(ComposerPluginCrashError) as excinfo:
+    with require_stage_entry() as entered, pytest.raises(ComposerPluginCrashError) as excinfo:
         await _run_one_turn(
             composer_service_with_real_sessions,
             llm=fake_llm_runtime_error_on_second,
@@ -3830,14 +3858,16 @@ async def test_unwind_failure_retains_only_current_turn_after_committed_prefix(
     ) -> Any:
         return responses.pop(0)
 
-    with pytest.raises(ComposerPluginCrashError) as excinfo:
-        await _run_one_turn(
-            composer_service_with_real_sessions,
-            llm=_llm,
-            session_id=result_session_id,
-        )
-
-    assert persist_calls == 2
+    try:
+        with pytest.raises(ComposerPluginCrashError) as excinfo:
+            await _run_one_turn(
+                composer_service_with_real_sessions,
+                llm=_llm,
+                session_id=result_session_id,
+            )
+    finally:
+        assert execute_calls == 2
+        assert persist_calls == 2
     assert [invocation.tool_call_id for invocation in excinfo.value.tool_invocations] == ["call_unpersisted_crash"]
     with sessions_service._engine.connect() as conn:  # type: ignore[attr-defined]
         rows = conn.execute(

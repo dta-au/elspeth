@@ -16,6 +16,7 @@ import pytest
 from sqlalchemy import update
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.protocol import BlobContentMissingError, BlobNotFoundError
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -70,7 +71,9 @@ class TestReadBindsToItsBlobId:
     @pytest.mark.asyncio
     async def test_reader_sees_the_blob_it_named_while_a_writer_adds_another(self, authority, blob_service, session_id) -> None:
         compose = _acquire(authority, session_id, SessionOperationKind.COMPOSE, "writer")
-        original = await blob_service.create_blob(session_id, "data.csv", b"a,b\n1,2\n", "text/csv", session_operation_context=compose)
+        original = await blob_service.create_blob(
+            session_id, "data.csv", b"a,b\n1,2\n", "text/csv", session_operation_context=compose, origin=UserRequest()
+        )
         authority.release(compose)
 
         reader = _acquire(authority, session_id, SessionOperationKind.BLOB_READ, "reader")
@@ -78,7 +81,9 @@ class TestReadBindsToItsBlobId:
 
         # A writer works underneath the open reader and adds a newer blob.
         compose_again = _acquire(authority, session_id, SessionOperationKind.COMPOSE, "writer")
-        newer = await blob_service.create_blob(session_id, "data.csv", b"a,b\n9,9\n", "text/csv", session_operation_context=compose_again)
+        newer = await blob_service.create_blob(
+            session_id, "data.csv", b"a,b\n9,9\n", "text/csv", session_operation_context=compose_again, origin=UserRequest()
+        )
         assert newer.id != original.id
 
         after = await blob_service.get_blob(original.id, session_operation_context=reader)
@@ -98,7 +103,9 @@ class TestReadBindsToItsBlobId:
         self, authority, blob_service, session_id, tmp_path
     ) -> None:
         compose = _acquire(authority, session_id, SessionOperationKind.COMPOSE, "writer")
-        record = await blob_service.create_blob(session_id, "data.csv", b"a,b\n1,2\n", "text/csv", session_operation_context=compose)
+        record = await blob_service.create_blob(
+            session_id, "data.csv", b"a,b\n1,2\n", "text/csv", session_operation_context=compose, origin=UserRequest()
+        )
         authority.release(compose)
         reader = _acquire(authority, session_id, SessionOperationKind.BLOB_READ, "reader")
         Path(record.storage_path).unlink()
@@ -108,7 +115,9 @@ class TestReadBindsToItsBlobId:
     @pytest.mark.asyncio
     async def test_reader_loses_custody_when_the_session_archives(self, authority, blob_service, session_id, db_engine) -> None:
         compose = _acquire(authority, session_id, SessionOperationKind.COMPOSE, "writer")
-        record = await blob_service.create_blob(session_id, "data.csv", b"a,b\n1,2\n", "text/csv", session_operation_context=compose)
+        record = await blob_service.create_blob(
+            session_id, "data.csv", b"a,b\n1,2\n", "text/csv", session_operation_context=compose, origin=UserRequest()
+        )
         authority.release(compose)
         reader = _acquire(authority, session_id, SessionOperationKind.BLOB_READ, "reader")
         with db_engine.begin() as conn:

@@ -37,6 +37,7 @@ from sqlalchemy import func, select
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ToolContractDialect
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptLedTo,
@@ -161,6 +162,7 @@ from tests.helpers.prompt_guard_audit import (
 )
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 _TEST_SESSION_ID = "11111111-1111-4111-8111-111111111111"
@@ -1064,6 +1066,7 @@ async def _plan(
                 raise AssertionError("Planner fixture requires an actual COMPOSE operation context")
             custody = replace(
                 custody,
+                read_durable_tool_call_ids=lambda: provider_service.durable_composer_tool_call_ids(UUID(origin.session_id)),
                 session_operation_context=operation_context,
                 session_operation_authority=authority,
             )
@@ -1568,12 +1571,13 @@ async def test_unguarded_candidate_error_becomes_typed_planner_failure(
     import elspeth.web.composer.pipeline_planner as planner_module
 
     def _raise_unguarded(*_args: Any, **_kwargs: Any) -> Any:
+        entered()
         raise KeyError("status")
 
     monkeypatch.setattr(planner_module, "build_set_pipeline_candidate", _raise_unguarded)
     completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
 
-    with pytest.raises(PipelinePlannerError) as caught:
+    with require_stage_entry() as entered, pytest.raises(PipelinePlannerError) as caught:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
 
     assert caught.value.code == "CANDIDATE_CONSTRUCTION_ERROR"
@@ -2177,7 +2181,12 @@ async def test_alias_metadata_success_resolves_the_canonical_fact_in_the_next_pl
     try:
         with fenced_operation_context(engine, origin.session_id) as context:
             blob = await BlobServiceImpl(engine, tmp_path).create_blob(
-                UUID(origin.session_id), "identity.csv", b"name,score\nada,42\n", "text/csv", session_operation_context=context
+                UUID(origin.session_id),
+                "identity.csv",
+                b"name,score\nada,42\n",
+                "text/csv",
+                session_operation_context=context,
+                origin=UserRequest(),
             )
             pipeline = _inline_pipeline(tmp_path)
             del pipeline["source"]["inline_blob"]
@@ -4903,13 +4912,14 @@ async def test_discovery_crash_is_audited_from_preopened_envelope(
     raw_canary = "RAW_DISCOVERY_CRASH_CANARY"
 
     def crash(*_args: Any, **_kwargs: Any) -> Any:
+        entered()
         raise RuntimeError(raw_canary)
 
     monkeypatch.setattr("elspeth.web.composer.pipeline_planner.execute_discovery_tool_with_context", crash)
     recorder = BufferingRecorder()
     completion = _ScriptedCompletion(_response(("list_sources", {})))
 
-    with pytest.raises(RuntimeError, match=raw_canary):
+    with require_stage_entry() as entered, pytest.raises(RuntimeError, match=raw_canary):
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
     assert len(recorder.invocations) == 1
@@ -4931,6 +4941,7 @@ async def test_selected_response_corruption_is_audited_before_success(
     original = pipeline_planner.execute_discovery_tool_with_context
 
     def corrupt(*args: Any, **kwargs: Any) -> ToolResult:
+        entered()
         return replace(original(*args, **kwargs), data=data)
 
     monkeypatch.setattr(pipeline_planner, "execute_discovery_tool_with_context", corrupt)
@@ -4939,7 +4950,7 @@ async def test_selected_response_corruption_is_audited_before_success(
         _response(("get_expression_grammar", {})),
         _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
     )
-    with pytest.raises(FrameworkBugError):
+    with require_stage_entry() as entered, pytest.raises(FrameworkBugError):
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
     assert len(completion.requests) == 1
     assert len(recorder.invocations) == 1
@@ -4976,6 +4987,7 @@ async def test_discovery_state_change_is_classified_inside_audit_envelope(
     original = planner_module.execute_discovery_tool_with_context
 
     def return_changed_state(*args: Any, **kwargs: Any) -> Any:
+        entered()
         result = original(*args, **kwargs)
         return replace(result, updated_state=replace(result.updated_state, version=result.updated_state.version + 1))
 
@@ -4983,7 +4995,10 @@ async def test_discovery_state_change_is_classified_inside_audit_envelope(
     recorder = BufferingRecorder()
     completion = _ScriptedCompletion(_response(("list_sources", {})))
 
-    with pytest.raises(AuditIntegrityError, match="read-only planner discovery changed composition state"):
+    with (
+        require_stage_entry() as entered,
+        pytest.raises(AuditIntegrityError, match="read-only planner discovery changed composition state"),
+    ):
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
     assert len(recorder.invocations) == 1
@@ -5578,12 +5593,13 @@ async def test_pre_dispatch_failure_does_not_invent_provider_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def fail_request_construction(**_kwargs: Any) -> Any:
+        entered()
         raise ValueError("pre-dispatch")
 
     monkeypatch.setattr("elspeth.web.composer.pipeline_planner.build_planner_request_kwargs", fail_request_construction)
     completion = _ScriptedCompletion()
     recorder = BufferingRecorder()
-    with pytest.raises(ValueError, match="pre-dispatch"):
+    with require_stage_entry() as entered, pytest.raises(ValueError, match="pre-dispatch"):
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
     assert completion.requests == []
@@ -6213,12 +6229,13 @@ async def test_custody_fence_loss_leaves_a_turn_without_the_hatch_as_itself(
     lost = SessionOperationFenceLost(FenceLossReason.STALE_EPOCH)
 
     async def fence_losing_finalize(*_args: Any, **_kwargs: Any) -> object:
+        entered()
         raise lost
 
     monkeypatch.setattr("elspeth.web.composer.pipeline_planner.finalize_pipeline_custody", fence_losing_finalize)
     completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": _inline_pipeline(tmp_path)})))
 
-    with pytest.raises(SessionOperationFenceLost) as caught:
+    with require_stage_entry() as entered, pytest.raises(SessionOperationFenceLost) as caught:
         await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,
@@ -7135,7 +7152,12 @@ async def test_planner_blob_pages_require_owned_admitted_delivery(tmp_path: Path
     try:
         with fenced_operation_context(engine, origin.session_id) as context:
             blob = await BlobServiceImpl(engine, tmp_path).create_blob(
-                UUID(origin.session_id), "coverage.csv", content.encode(), "text/csv", session_operation_context=context
+                UUID(origin.session_id),
+                "coverage.csv",
+                content.encode(),
+                "text/csv",
+                session_operation_context=context,
+                origin=UserRequest(),
             )
             state = _empty_state()
             evidence = TurnEvidence(
@@ -7241,7 +7263,7 @@ async def test_planner_inspect_source_metadata_reaches_actual_end_only_after_del
     try:
         with fenced_operation_context(engine, origin.session_id) as context:
             blob = await BlobServiceImpl(engine, tmp_path).create_blob(
-                UUID(origin.session_id), "inspection.csv", body, "text/csv", session_operation_context=context
+                UUID(origin.session_id), "inspection.csv", body, "text/csv", session_operation_context=context, origin=UserRequest()
             )
             state = _empty_state()
             evidence = TurnEvidence(
@@ -7397,13 +7419,8 @@ async def test_blob_content_discovery_buffers_admitted_result_and_redacts_persis
     )
     blob_id = proposal.proposal.to_dict()["pipeline"]["source"]["blob_id"]
     second = _ScriptedCompletion(
-        _response(("get_blob_content", {"blob_id": blob_id})),
-        _response(
-            (
-                "emit_pipeline_proposal",
-                {"pipeline": proposal.proposal.to_dict()["pipeline"]},
-            )
-        ),
+        _response_with_call_id("read-content", "get_blob_content", {"blob_id": blob_id}),
+        _response_with_call_id("reuse-source", "emit_pipeline_proposal", {"pipeline": proposal.proposal.to_dict()["pipeline"]}),
     )
     recorder = BufferingRecorder()
     await _plan(

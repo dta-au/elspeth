@@ -35,15 +35,18 @@ import pytest
 import structlog
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
+from tests.helpers.composer_lease import install_fenced_compose_adapter
 from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import _clean_advisor_checkpoint
+from tests.unit.web.composer._helpers import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
-from tests.unit.web.composer.test_service import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_tools import _mock_catalog
 from tests.unit.web.sessions.test_blob_proposal_accept import _save_composition_state
 from tests.unit.web.sessions.test_routes import _make_app
 
 from elspeth.contracts.blobs import BlobNotFoundError, InlineBlobNotAdmittedError
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationEventRecord, InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
@@ -109,7 +112,7 @@ class _ScriptedProvider:
     def load(self, *responses: Any) -> None:
         self._responses = list(responses)
 
-    async def __call__(self, messages: list[dict[str, Any]], _tools: Any, **_kwargs: Any) -> Any:
+    async def __call__(self, *, messages: list[dict[str, Any]], **_kwargs: Any) -> Any:
         self.calls += 1
         if not self._responses:
             return _make_llm_response(content="Done.")
@@ -353,6 +356,8 @@ TOOL_ROWS = [
 
 async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: str, seed: Seed = _seed_resolved) -> _Harness:
     app, service = _make_app(tmp_path)
+    # Bind a fresh provider owner to each turn's existing COMPOSE context.
+    install_fenced_compose_adapter(monkeypatch)
     # One blob service behind both readers, as ``create_app`` wires it: the
     # composer's runtime preflight, and the session service's custody read
     # that a file-backed prompt card snapshots the file through.
@@ -376,7 +381,7 @@ async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: 
     provider = _ScriptedProvider()
     # The provider seam stays scripted for the whole test, so a provider call
     # made by ANY transition, the accept included, is counted.
-    monkeypatch.setattr(composer._provider_gateway, "_call_llm", provider)
+    monkeypatch.setattr("litellm.acompletion", provider)
 
     def trained_dispatch(name: str, arguments: dict[str, object], state: object, _route_catalog: object, **kwargs: Any) -> object:
         return production_execute_tool(name, arguments, state, policy_catalog, **{**kwargs, "plugin_snapshot": snapshot})
@@ -420,8 +425,9 @@ async def _compose_turn(harness: _Harness, script: Script, text: str = "Edit the
     state = state_from_record(head)
     message = await harness.service.add_message(harness.session_id, "user", text, writer_principal="route_user_message")
     harness.provider.load(*script(state, head.id))
+    calls_before = harness.provider.calls
     async with acquire_compose_context(harness.service, harness.session_id) as compose_context:
-        return await harness.composer.compose(
+        result = await harness.composer.compose(
             text,
             [],
             state,
@@ -431,12 +437,17 @@ async def _compose_turn(harness: _Harness, script: Script, text: str = "Edit the
             user_message_id=str(message.id),
             session_operation_context=compose_context,
         )
+    assert harness.provider.calls > calls_before, "compose did not reach litellm.acompletion"
+    return result
 
 
 async def _accept(harness: _Harness, proposal_id: UUID) -> Any:
+    calls_before = harness.provider.calls
     transport = ASGITransport(app=harness.app, raise_app_exceptions=False)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        return await client.post(f"/api/sessions/{harness.session_id}/proposals/{proposal_id}/accept")
+        response = await client.post(f"/api/sessions/{harness.session_id}/proposals/{proposal_id}/accept")
+    assert harness.provider.calls == calls_before, "proposal accept called litellm.acompletion"
+    return response
 
 
 async def _pending_cards(harness: _Harness) -> list[Any]:
@@ -467,6 +478,7 @@ async def _upload_prompt_file(harness: _Harness, content: bytes) -> UUID:
             mime_type="text/plain",
             created_by="user",
             session_operation_context=upload_context,
+            origin=UserRequest(),
         )
     return record.id
 
@@ -599,12 +611,14 @@ async def test_fault_while_recording_the_card_leaves_no_new_head(
     await _compose_turn(harness, _change_substring)
     proposal = await _only_pending_proposal(harness, "change_substring")
 
-    with monkeypatch.context() as injected:
-        injected.setattr(
-            _RepositoryInterpretationMutations,
-            "create_or_reconcile_pending",
-            fault(_RepositoryInterpretationMutations.create_or_reconcile_pending),
-        )
+    writer = fault(_RepositoryInterpretationMutations.create_or_reconcile_pending)
+
+    def failing_writer(*args: Any, **kwargs: Any) -> Any:
+        entered()
+        return writer(*args, **kwargs)
+
+    with monkeypatch.context() as injected, require_stage_entry("create_or_reconcile_pending") as entered:
+        injected.setattr(_RepositoryInterpretationMutations, "create_or_reconcile_pending", failing_writer)
         failed = await _accept(harness, proposal.id)
 
     assert failed.status_code == status_code, failed.text
@@ -658,10 +672,11 @@ async def test_prompt_file_unverifiable_at_accept_is_a_conflict_and_leaves_no_ne
             raise
 
     def unreadable(_context: object, blob_id: UUID) -> NoReturn:
+        entered()
         raise BlobNotFoundError(str(blob_id))
 
     monkeypatch.setattr(_RepositoryInterpretationMutations, "create_or_reconcile_pending", recording_writer)
-    with monkeypatch.context() as injected:
+    with monkeypatch.context() as injected, require_stage_entry("_inline_blob_read") as entered:
         injected.setattr(harness.service, "_inline_blob_read", unreadable)
         failed = await _accept(harness, proposal.id)
 

@@ -15,6 +15,7 @@ from sqlalchemy import Engine
 
 from elspeth.contracts.blobs import InlineCustodyRequest
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
@@ -46,6 +47,8 @@ from elspeth.web.sessions.protocol import AuthoritativePipelineProposal
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from tests.helpers.composer_effect_origins import composer_origin
+from tests.helpers.stage_entry import require_stage_entry
 
 
 @dataclass(frozen=True)
@@ -101,6 +104,8 @@ async def proposal(tmp_path: Path) -> AsyncIterator[_Proposal]:
                     creating_composer_skill_hash=stable_hash("test-skill"),
                     creating_arguments_hash=stable_hash("example-arguments"),
                 ),
+                origin=composer_origin(engine, create_context, "set_pipeline", str(message.id)),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"filename": "input.csv"}})),
                 session_operation_context=create_context,
             )
         finally:
@@ -465,6 +470,7 @@ async def test_executor_argument_error_persists_its_category_as_the_error_code(
     """
 
     def reject_schema(*_args: Any, **_kwargs: Any) -> Any:
+        entered()
         raise ToolArgumentError(
             argument="set_pipeline arguments",
             expected="object conforming to SetPipelineArgumentsModel (arguments contains unsupported properties)",
@@ -483,7 +489,7 @@ async def test_executor_argument_error_persists_its_category_as_the_error_code(
     )
     recorder = BufferingRecorder()
     try:
-        with pytest.raises(PipelineCommitError) as caught:
+        with require_stage_entry() as entered, pytest.raises(PipelineCommitError) as caught:
             await _prepare(proposal, context, recorder=recorder)
         assert caught.value.code == "ARGUMENT_ERROR"
         assert caught.value.invocation is None
@@ -515,6 +521,7 @@ async def test_candidate_argument_error_has_no_executor_or_success_binding(propo
     original = ToolArgumentError(argument="source", expected="an object", actual_type="str")
 
     def invalid_candidate(*_args: Any, **_kwargs: Any) -> Any:
+        entered()
         raise original
 
     monkeypatch.setattr(pipeline_commit, "build_set_pipeline_candidate", invalid_candidate)
@@ -527,7 +534,7 @@ async def test_candidate_argument_error_has_no_executor_or_success_binding(propo
     )
     recorder = BufferingRecorder()
     try:
-        with pytest.raises(PipelineCommitError) as caught:
+        with require_stage_entry() as entered, pytest.raises(PipelineCommitError) as caught:
             await _prepare(proposal, context, recorder=recorder)
         assert caught.value.code == "ARGUMENT_ERROR"
         assert str(caught.value) == original.safe_message
@@ -586,6 +593,7 @@ async def test_commit_refuses_candidate_with_unsettled_prompt_file(proposal: _Pr
     original = pipeline_commit.build_set_pipeline_candidate
 
     def unsettled(*args: Any, **kwargs: Any) -> Any:
+        entered()
         candidate = original(*args, **kwargs)
         return replace(candidate, prepared_prompt_blobs=(("node:classify.options.prompt_template", object()),))
 
@@ -598,7 +606,7 @@ async def test_commit_refuses_candidate_with_unsettled_prompt_file(proposal: _Pr
         lease_seconds=300,
     )
     try:
-        with pytest.raises(PipelineCommitError) as caught:
+        with require_stage_entry() as entered, pytest.raises(PipelineCommitError) as caught:
             await _prepare(proposal, context)
         assert caught.value.code == "VALIDATION_FAILED"
     finally:

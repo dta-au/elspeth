@@ -19,6 +19,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 from structlog.testing import capture_logs
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
@@ -205,7 +206,9 @@ async def test_explicit_lease_close_presents_integrity_leaf(
         )
     elif "{blob_id}" in path:
         async with _compose_session_operation_context(service, sid) as context:
-            blob = await blob_service.create_blob(sid, "test.txt", b"plain text", "text/plain", session_operation_context=context)
+            blob = await blob_service.create_blob(
+                sid, "test.txt", b"plain text", "text/plain", session_operation_context=context, origin=UserRequest()
+            )
         path = path.format(blob_id=blob.id)
     original_close = SessionOperationLease.close
     integrity = AuditIntegrityError("owned operation work failed during explicit close")

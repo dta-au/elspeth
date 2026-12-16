@@ -912,7 +912,7 @@ async def test_actual_planner_tools_and_public_call_gaps_survive_joined_cohort_r
         _inline_pipeline,
         _invalid_pipeline,
         _plan,
-        _response,
+        _response_with_call_id,
         _ScriptedCompletion,
     )
 
@@ -922,8 +922,10 @@ async def test_actual_planner_tools_and_public_call_gaps_survive_joined_cohort_r
     human = await service.add_message(session.id, "user", intent, writer_principal="route_user_message", session_operation_context=context)
     recorder = BufferingRecorder()
     completion = _ScriptedCompletion(
-        _response(("get_plugin_schema", {"plugin_type": "source", "name": "csv"}) if compact else ("list_sources", {})),
-        _response(("emit_pipeline_proposal", {"pipeline": _inline_pipeline(tmp_path)})),
+        _response_with_call_id("discover-schema", "get_plugin_schema", {"plugin_type": "source", "name": "csv"})
+        if compact
+        else _response_with_call_id("discover-sources", "list_sources", {}),
+        _response_with_call_id("initial-proposal", "emit_pipeline_proposal", {"pipeline": _inline_pipeline(tmp_path)}),
     )
     await _plan(
         tmp_path=tmp_path,
@@ -994,8 +996,8 @@ async def test_actual_planner_tools_and_public_call_gaps_survive_joined_cohort_r
         advisor_history=history,
     )
     retry = _ScriptedCompletion(
-        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
-        _response(("emit_pipeline_proposal", {"pipeline": _inline_pipeline(tmp_path)})),
+        _response_with_call_id("invalid-proposal", "emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)}),
+        _response_with_call_id("repaired-proposal", "emit_pipeline_proposal", {"pipeline": _inline_pipeline(tmp_path)}),
     )
     await _plan(
         tmp_path=tmp_path,

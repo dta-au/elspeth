@@ -12,6 +12,7 @@ from uuid import UUID
 import pytest
 from sqlalchemy import func, select
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -145,11 +146,11 @@ async def test_csv_schema_rejections_repair_without_replacing_prior_scaffold(
         with fenced_operation_context(sessions._engine, session_id, operation_kind=SessionOperationKind.CREATE) as upload_context:
             for filename, content in csv_files.items():
                 records[filename] = await blobs.create_blob(
-                    UUID(session_id), filename, content, "text/csv", session_operation_context=upload_context
+                    UUID(session_id), filename, content, "text/csv", session_operation_context=upload_context, origin=UserRequest()
                 )
             for filename, content in markdown_files.items():
                 records[filename] = await blobs.create_blob(
-                    UUID(session_id), filename, content, "text/plain", session_operation_context=upload_context
+                    UUID(session_id), filename, content, "text/plain", session_operation_context=upload_context, origin=UserRequest()
                 )
         with sessions._engine.connect() as conn:
             uploaded_rows = conn.execute(

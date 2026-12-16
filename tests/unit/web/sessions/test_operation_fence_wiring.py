@@ -38,6 +38,7 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionPolicy,
     ChargeableOperation,
 )
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationKind,
@@ -1044,7 +1045,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                 "commit_blob_deletion": (
                     (
                         ("plan", inspect.Parameter.KEYWORD_ONLY, BlobDeletionPlan),
-                        ("accepting_proposal_id", inspect.Parameter.KEYWORD_ONLY, UUID | None),
+                        ("origin", inspect.Parameter.KEYWORD_ONLY, EffectOrigin),
                     ),
                     BlobDeletionPlan,
                 ),
@@ -1052,7 +1053,8 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                     (
                         ("plan", inspect.Parameter.KEYWORD_ONLY, BlobReplacementPlan),
                         ("max_storage_per_session", inspect.Parameter.KEYWORD_ONLY, int),
-                        ("accepting_proposal_id", inspect.Parameter.KEYWORD_ONLY, UUID | None),
+                        ("origin", inspect.Parameter.KEYWORD_ONLY, EffectOrigin),
+                        ("effect_arguments", inspect.Parameter.KEYWORD_ONLY, EffectArgumentsDigest),
                         ("on_metadata_commit", inspect.Parameter.KEYWORD_ONLY, Callable[[Connection], None] | None),
                     ),
                     BlobReplacementPlan,
@@ -1134,7 +1136,11 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                     BlobReplacementPlan,
                 ),
                 "mark_blob_ready": (
-                    (("blob_id", inspect.Parameter.KEYWORD_ONLY, UUID),),
+                    (
+                        ("blob_id", inspect.Parameter.KEYWORD_ONLY, UUID),
+                        ("origin", inspect.Parameter.KEYWORD_ONLY, EffectOrigin),
+                        ("effect_arguments", inspect.Parameter.KEYWORD_ONLY, EffectArgumentsDigest),
+                    ),
                     BlobRecord,
                 ),
                 "mark_run_output_blob_error": (
@@ -1162,7 +1168,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                         ("expected_file_present", inspect.Parameter.KEYWORD_ONLY, bool),
                         ("expected_file_size", inspect.Parameter.KEYWORD_ONLY, int | None),
                         ("expected_file_hash", inspect.Parameter.KEYWORD_ONLY, str | None),
-                        ("accepting_proposal_id", inspect.Parameter.KEYWORD_ONLY, UUID | None),
+                        ("origin", inspect.Parameter.KEYWORD_ONLY, EffectOrigin),
                     ),
                     BlobDeletionPlan,
                 ),
@@ -1200,7 +1206,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                         ("staging_path", inspect.Parameter.KEYWORD_ONLY, str),
                         ("backup_path", inspect.Parameter.KEYWORD_ONLY, str),
                         ("max_storage_per_session", inspect.Parameter.KEYWORD_ONLY, int),
-                        ("accepting_proposal_id", inspect.Parameter.KEYWORD_ONLY, UUID | None),
+                        ("origin", inspect.Parameter.KEYWORD_ONLY, EffectOrigin),
                     ),
                     BlobReplacementPlan,
                 ),
@@ -1225,6 +1231,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                         ("record", inspect.Parameter.KEYWORD_ONLY, BlobRecord),
                         ("max_storage_per_session", inspect.Parameter.KEYWORD_ONLY, int),
                         ("idempotent", inspect.Parameter.KEYWORD_ONLY, bool),
+                        ("origin", inspect.Parameter.KEYWORD_ONLY, EffectOrigin),
                     ),
                     bool,
                 ),
@@ -1314,6 +1321,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                         ("event_id", inspect.Parameter.KEYWORD_ONLY, UUID),
                         ("actor", inspect.Parameter.KEYWORD_ONLY, str),
                         ("kind", inspect.Parameter.KEYWORD_ONLY, sessions_protocol.InterpretationKind),
+                        ("tool_call_id", inspect.Parameter.KEYWORD_ONLY, str),
                         ("model_identifier", inspect.Parameter.KEYWORD_ONLY, str),
                         ("model_version", inspect.Parameter.KEYWORD_ONLY, str),
                         ("provider", inspect.Parameter.KEYWORD_ONLY, str),

@@ -48,6 +48,7 @@ from elspeth.contracts.blobs import (
     StorageMimeType,
 )
 from elspeth.contracts.blobs_inline import ContentEncoding
+from elspeth.contracts.composer_effect_receipts import SnapshotImport
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -271,6 +272,7 @@ async def _copy_files(
                     created_by="user",
                     source_description=shared_import_description(payload_digest),
                     session_operation_context=lease.context,
+                    origin=SnapshotImport(),
                 )
             except IdentityStorageQuotaExceededError as exc:
                 raise HTTPException(

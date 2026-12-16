@@ -282,6 +282,7 @@ class _SessionServiceDouble:
     def __init__(self, record: Any, events_by_source_and_state: dict[str, list[InterpretationEventRecord]] | None = None) -> None:
         self.get_current_state = _AsyncCallRecorder(return_value=record)
         self.list_interpretation_events = _InterpretationEventRecordsDispatch(events_by_source_and_state or {})
+        self.unsettled_effect_receipts = _AsyncCallRecorder(return_value=())
 
 
 def _make_session_service(events_by_source_and_state=None, composer_meta=None):

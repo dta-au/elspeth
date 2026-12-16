@@ -9,13 +9,13 @@ from dataclasses import replace
 from uuid import UUID
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from elspeth.contracts.composer_audit import PrivateToolAuthoring, ToolArgumentErrorCategory
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationKind
-from elspeth.core.canonical import canonical_json
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessage, _AdmittedToolCall, _AdmittedToolFunction, _ToolOutcome
 from elspeth.web.composer.audit import (
     BufferingRecorder,
@@ -32,12 +32,17 @@ from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence,
 from elspeth.web.composer.pipeline_planner import PlannerCustodyConfig, PlannerOriginatingMessage
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
+from elspeth.web.composer.service import ComposerServiceImpl
+from elspeth.web.composer.state import SourceSpec
 from elspeth.web.composer.turn_audit import persist_turn_audit
+from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND, VisibleToolEvent
 from elspeth.web.sessions._persist_payload import AuditMessageDraft, RedactedToolRow
-from elspeth.web.sessions.models import chat_messages_table
+from elspeth.web.sessions.models import chat_messages_table, quota_provider_attempts_table
 from elspeth.web.sessions.routes import _helpers
 from tests.helpers.session_fences import acquire_compose_context
-from tests.unit.web.composer.test_compose_loop_persistence import _run_one_turn, _tool_batch_response
+from tests.unit.web.composer._helpers import _empty_state, _make_llm_response
+from tests.unit.web.composer.conftest import _make_settings, _mock_catalog
+from tests.unit.web.composer.test_compose_loop_persistence import _tool_batch_response
 from tests.unit.web.sessions.test_token_usage_adapters import _quota_service
 
 
@@ -659,6 +664,80 @@ def _private_rows(messages):
     ]
 
 
+# A Luhn-valid test card exercises visible redaction while keeping the follow-up request recordable.
+_TEST_CARD = "4242 4242 4242 4242"
+
+
+async def _assert_private_requests(service, session_id, messages, *, expected_attempts, hidden, visible_canaries):
+    """Check each provider checkpoint and return the tool rows and ordered requests separately."""
+    tool_rows = []
+    requests = []
+    for row in _private_rows(messages):
+        item = ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=str(session_id))
+        if item.status == "provider_request":
+            assert item.tool_name == "composer_provider_context"
+            requests.append(item)
+        else:
+            assert item.tool_name != "composer_provider_context"
+            tool_rows.append(row)
+
+    attempts = quota_provider_attempts_table.c
+    with service._engine.connect() as conn:
+        attempt_ids = conn.scalars(select(attempts.attempt_id).where(attempts.session_id == str(session_id))).all()
+    assert len(requests) == len(attempt_ids) == expected_attempts
+    assert {request.tool_call_id for request in requests} == set(attempt_ids)
+
+    display = await service.get_messages(session_id, limit=None, include_private_evidence=False)
+    assert not _private_rows(display)
+    display_json = json.dumps(deep_thaw([(row.content, row.raw_content, row.tool_calls) for row in display]))
+    assert "prepared_litellm_messages_and_tools" not in display_json
+    assistants = [row for row in display if row.role == "assistant"]
+    assistant_calls = json.dumps(deep_thaw([row.tool_calls for row in assistants]))
+    for canary in hidden:
+        assert canary not in assistant_calls
+
+    # Advisor evidence keeps ordinary authored text separately from the assistant projection.
+    events = [
+        (row, VisibleToolEvent.from_envelope(envelope))
+        for row in display
+        for envelope in row.tool_calls or ()
+        if envelope.get("_kind") == VISIBLE_TOOL_EVENT_KIND
+    ]
+    assert [event.tool_call_id for _, event in events] == list(visible_canaries)
+    for row, event in events:
+        assert row.role == "tool" and row.tool_call_id == event.tool_call_id
+        assert row.parent_assistant_id in {assistant.id for assistant in assistants if assistant.tool_calls}
+        # Authored tool arguments stay out of replayed provider dialogue and the assistant display projection
+        # (assistant rows' tool_calls). The session owner's audit-grade recovery view may include
+        # them in the visible tool event, so we expect the canary here with credential-shaped values redacted.
+        effective = json.loads(event.payload_json)["effective_arguments"]
+        assert visible_canaries[event.tool_call_id] in effective
+        assert "<redacted-sensitive:credit_card>" in effective
+        assert _TEST_CARD not in json.dumps(deep_thaw((row.content, row.raw_content, row.tool_calls)))
+
+    # The public call identifies the exact messages and tool definitions by hash.
+    calls = {}
+    for row in display:
+        if row.role == "audit" and row.tool_calls and row.tool_calls[0]["_kind"] == "llm_call_audit":
+            call = row.tool_calls[0]["call"]
+            calls[call["call_id"]] = call
+    for request in requests:
+        assert request.evidence_id == diagnostic_evidence_identity("provider-request", request.tool_call_id)
+        assert request.arguments.disposition == "retained"
+        context = json.loads(request.arguments.content)
+        assert set(context) == {"schema_version", "capture_boundary", "messages", "tools"}
+        assert context["capture_boundary"] == "prepared_litellm_messages_and_tools"
+        call = calls[request.tool_call_id]
+        assert stable_hash(context["messages"]) == call["messages_hash"]
+        assert stable_hash(context["tools"]) == call["tools_spec_hash"]
+        assert request.authority_arguments is None
+        assert request.result.disposition == "not_returned"
+        assert request.wire_arguments.disposition == "unavailable"
+        assert request.wire_arguments.reasons == ("not_recorded",)
+        assert request.wire_arguments.content is None
+    return tool_rows, requests
+
+
 def test_recorder_binds_owned_receipt_and_public_projection_never_carries_it():
     receipt = PrivateToolAuthoring(
         "receipt-call", "create_blob", canonical_json({"content": "PRIVATE RECEIPT CANARY"}), None, "original wire"
@@ -707,6 +786,44 @@ def test_recorder_binds_owned_receipt_and_public_projection_never_carries_it():
         recorder.record_private_tool_authoring(receipt)
 
 
+def _edit_state(state):
+    # A draft selects the ordinary editing loop even with a real originating
+    # message. Keep it in memory so a failed turn still has no saved head.
+    assert not state.sources
+    return state.with_source(
+        SourceSpec(plugin="csv", on_success="rows", options={"schema": {"mode": "observed"}}, on_validation_failure="discard")
+    )
+
+
+async def _compose_edit(composer, session_id, context):
+    message = await composer._require_sessions_service().add_message(
+        UUID(session_id), "user", "Edit this draft.", writer_principal="route_user_message", session_operation_context=context
+    )
+    return await composer.compose(
+        message.content,
+        [],
+        _edit_state(_empty_state()),
+        session_id=session_id,
+        user_message_id=str(message.id),
+        session_operation_context=context,
+    )
+
+
+def _install_route_edit_composer(app, service, tmp_path):
+    # Bind admission and audit to the worker's own service. As in the unit
+    # fixture, leave file storage unconfigured so the inline edit is rejected.
+    composer = ComposerServiceImpl.for_trained_operator(
+        catalog=_mock_catalog(), settings=_make_settings(tmp_path), sessions_service=service
+    )
+
+    class DraftComposer:
+        async def compose(self, message, messages, state, **kwargs):
+            return await composer.compose(message, messages, _edit_state(state), **kwargs)
+
+    app.state.composer_service = DraftComposer()
+    return composer
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["preflight_crash", "child_cancel"])
 async def test_aborted_batch_after_prior_checkpoint_retains_original_inline_receipt_in_alternate_sql(
@@ -721,10 +838,18 @@ async def test_aborted_batch_after_prior_checkpoint_retains_original_inline_rece
     pipeline["source"]["options"].pop("path")
     pipeline["source"]["inline_blob"] = {"filename": "original.csv", "mime_type": "text/csv", "content": inline_content}
     responses = [
-        _tool_batch_response(("prior-durable", "set_metadata", {"patch": {"name": "Prior durable mutation"}})),
+        _tool_batch_response(("prior-durable", "set_metadata", {"patch": {"name": "Prior durable mutation", "description": _TEST_CARD}})),
         _tool_batch_response(("failed-inline", "set_pipeline", arguments), ("failed-preview", "preview_pipeline", {})),
     ]
-    original_failure = RuntimeError("private primary preflight failure") if outcome == "preflight_crash" else asyncio.CancelledError()
+    visible_canaries = {"prior-durable": "Prior durable mutation"}
+    hidden: tuple[str, ...] = ("original failed batch receipt",)
+    original_failure: RuntimeError | asyncio.CancelledError
+    if outcome == "preflight_crash":
+        original_failure = RuntimeError("private primary preflight failure")
+        hidden += (str(original_failure),)
+    else:
+        # Cancellation records a closed reason code, without the caller's diagnostic text.
+        original_failure = asyncio.CancelledError()
 
     async def completion(**kwargs):
         return responses.pop(0)
@@ -734,12 +859,23 @@ async def test_aborted_batch_after_prior_checkpoint_retains_original_inline_rece
             raise original_failure
         raise ComposerRuntimePreflightError.capture(original_failure, state=state, initial_version=state.version)
 
-    monkeypatch.setattr("elspeth.web.composer.provider_gateway._litellm_acompletion", completion)
+    monkeypatch.setattr("litellm.acompletion", completion)
     monkeypatch.setattr(composer._preflight, "cached_runtime_preflight", fail_preflight)
     async with acquire_compose_context(service, UUID(result_session_id)) as context:
         with pytest.raises(ComposerRuntimePreflightError if outcome == "preflight_crash" else ComposerToolCancellation) as caught:
-            await _run_one_turn(composer, llm=None, session_id=result_session_id, session_operation_context=context)
-        before = _private_rows(await service.get_messages(UUID(result_session_id), limit=None))
+            await _compose_edit(composer, result_session_id, context)
+        session_id = UUID(result_session_id)
+        rows = await service.get_messages(session_id, limit=None)
+        before, requests = await _assert_private_requests(
+            service, session_id, rows, expected_attempts=2, hidden=hidden, visible_canaries=visible_canaries
+        )
+        # Both requests precede the failed inline response. Only the second has the prior edit.
+        assert "Prior durable mutation" not in requests[0].arguments.content
+        assert "Prior durable mutation" in requests[1].arguments.content
+        for request in requests:
+            assert "Edit this draft." in request.arguments.content
+            for canary in hidden:
+                assert canary not in request.arguments.content
         assert [row.tool_calls[0]["tool_call_id"] for row in before] == ["prior-durable"]
         prior_state_id = before[0].composition_state_id
         assert prior_state_id is not None
@@ -761,19 +897,25 @@ async def test_aborted_batch_after_prior_checkpoint_retains_original_inline_rece
             plugin_crash_pending=True,
             session_operation_context=context,
         )
-    rows = await service.get_messages(UUID(result_session_id), limit=None)
-    evidence = [
-        ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=result_session_id) for row in _private_rows(rows)
-    ]
-    assert sum(item.tool_call_id == "prior-durable" for item in evidence) == 1
-    assert (
-        next(row.composition_state_id for row in _private_rows(rows) if row.tool_calls[0]["tool_call_id"] == "prior-durable")
-        == prior_state_id
+    rows = await service.get_messages(session_id, limit=None)
+    tool_rows, after_requests = await _assert_private_requests(
+        service, session_id, rows, expected_attempts=2, hidden=hidden, visible_canaries=visible_canaries
     )
+    assert after_requests == requests
+    evidence = [ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=result_session_id) for row in tool_rows]
+    assert sum(item.tool_call_id == "prior-durable" for item in evidence) == 1
+    assert next(row.composition_state_id for row in tool_rows if row.tool_calls[0]["tool_call_id"] == "prior-durable") == prior_state_id
     inline = next(item for item in evidence if item.tool_call_id == "failed-inline")
     assert inline.arguments.content == canonical_json(pipeline)
     assert inline.authority_arguments.content == composer_authority_canonical_json(pipeline)
     assert inline.wire_arguments.content == json.dumps(arguments)
+    if outcome == "preflight_crash":
+        (diagnostic,) = [item for item in evidence if item.tool_call_id == "failed-preview" and item.status == "tool_failure"]
+        assert str(original_failure) in diagnostic.result.content
+    else:
+        (preview,) = [item for item in evidence if item.tool_call_id == "failed-preview"]
+        assert preview.status == "cancelled"
+        assert preview.result.disposition == "not_returned"
     public_rows = [row for row in rows if row not in _private_rows(rows)]
     assert inline_content not in json.dumps(deep_thaw([row.tool_calls for row in public_rows]))
     public_inline = next(
@@ -791,7 +933,7 @@ async def test_aborted_batch_after_prior_checkpoint_retains_original_inline_rece
 
 @pytest.mark.asyncio
 async def test_actual_child_cancellation_joins_private_display_cohort_before_route_reraise(
-    tmp_path, composer_service_with_real_sessions, fake_llm_one_set_pipeline_tool_call, monkeypatch
+    tmp_path, fake_llm_one_set_pipeline_tool_call, monkeypatch
 ):
     from elspeth.web.sessions import composer_turn
     from elspeth.web.sessions.composer_app_services import composer_app_services
@@ -799,8 +941,7 @@ async def test_actual_child_cancellation_joins_private_display_cohort_before_rou
     from tests.unit.web.sessions.test_run_composer_turn import _run, _running_job
 
     app, service = _make_app(tmp_path)
-    composer = composer_service_with_real_sessions
-    monkeypatch.setattr(composer, "_sessions_service", service)
+    composer = _install_route_edit_composer(app, service, tmp_path)
     session = await service.create_session("alice", "Child cancel receipt", "local")
     original = await fake_llm_one_set_pipeline_tool_call(None, None)
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
@@ -819,17 +960,7 @@ async def test_actual_child_cancellation_joins_private_display_cohort_before_rou
     async def fail_preflight(state, **kwargs):
         raise original_cancel
 
-    class ActualChildCancellingComposer:
-        async def compose(self, *args, **kwargs):
-            return await _run_one_turn(
-                composer,
-                llm=None,
-                session_id=kwargs["session_id"],
-                session_operation_context=kwargs["session_operation_context"],
-            )
-
-    app.state.composer_service = ActualChildCancellingComposer()
-    monkeypatch.setattr("elspeth.web.composer.provider_gateway._litellm_acompletion", completion)
+    monkeypatch.setattr("litellm.acompletion", completion)
     monkeypatch.setattr(composer._preflight, "cached_runtime_preflight", fail_preflight)
     async with _running_job(app, service, session.id, kind="compose_message", content="Build it.") as job:
         with pytest.raises(ComposerToolCancellation) as caught:
@@ -943,10 +1074,10 @@ async def test_open_async_dispatch_cancellation_records_current_received_tool(
     async def completion(**kwargs):
         return _tool_batch_response(*calls)
 
-    monkeypatch.setattr("elspeth.web.composer.provider_gateway._litellm_acompletion", completion)
+    monkeypatch.setattr("litellm.acompletion", completion)
     async with acquire_compose_context(service, UUID(result_session_id)) as context:
         with pytest.raises(ComposerToolCancellation) as caught:
-            await _run_one_turn(composer, llm=None, session_id=result_session_id, session_operation_context=context)
+            await _compose_edit(composer, result_session_id, context)
         assert hits == 1
         assert caught.value.original_cancellation is cancellation
         current = [invocation for invocation in caught.value.tool_invocations if invocation.tool_call_id == "current-cancel"]
@@ -974,15 +1105,14 @@ async def test_open_async_dispatch_cancellation_records_current_received_tool(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["fatal", "caller_cancel", "caller_cancel_audit_failure"])
 async def test_rejected_receipt_then_fatal_assertion_drains_private_audit_before_original_route_failure(
-    tmp_path, composer_service_with_real_sessions, fake_llm_one_set_pipeline_tool_call, monkeypatch, mode
+    tmp_path, fake_llm_one_set_pipeline_tool_call, monkeypatch, mode
 ):
     from elspeth.web.composer import tool_batch
     from tests.unit.web.sessions.test_routes import _make_app
     from tests.unit.web.sessions.test_run_composer_turn import _run, _running_job
 
     app, service = _make_app(tmp_path)
-    composer = composer_service_with_real_sessions
-    monkeypatch.setattr(composer, "_sessions_service", service)
+    _install_route_edit_composer(app, service, tmp_path)
     session = await service.create_session("alice", "Fatal receipt", "local")
     original = await fake_llm_one_set_pipeline_tool_call(None, None)
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
@@ -1012,20 +1142,14 @@ async def test_rejected_receipt_then_fatal_assertion_drains_private_audit_before
     async def completion(**kwargs):
         return _tool_batch_response(("fatal-inline", "set_pipeline", arguments), ("fatal-current", "get_pipeline_state", {}))
 
-    class ActualFatalComposer:
-        async def compose(self, *args, **kwargs):
-            return await _run_one_turn(
-                composer, llm=None, session_id=kwargs["session_id"], session_operation_context=kwargs["session_operation_context"]
-            )
-
-    app.state.composer_service = ActualFatalComposer()
     monkeypatch.setattr(tool_batch, "execute_tool", execute)
-    monkeypatch.setattr("elspeth.web.composer.provider_gateway._litellm_acompletion", completion)
+    monkeypatch.setattr("litellm.acompletion", completion)
     if mode == "caller_cancel_audit_failure":
         real_insert = service._insert_chat_message
 
         def insert(*args, **kwargs):
-            if kwargs.get("role") == "audit":
+            # Let the provider guard write its audit before faulting the failed tool cohort.
+            if hits and kwargs.get("role") == "audit":
                 raise AuditIntegrityError("controlled required audit failure")
             return real_insert(*args, **kwargs)
 
@@ -1055,12 +1179,19 @@ async def test_rejected_receipt_then_fatal_assertion_drains_private_audit_before
     rows = await service.get_messages(session.id, limit=None)
     assert not [row for row in rows if row.role in {"assistant", "tool"}]
     assert await service.get_current_state(session.id) is None
+    if mode == "caller_cancel_audit_failure":
+        hidden = ("fatal batch receipt", "private primary assertion detail", "original cause")
+        evidence, (request,) = await _assert_private_requests(
+            service, session.id, rows, expected_attempts=1, hidden=hidden, visible_canaries={}
+        )
+        assert "Build it." in request.arguments.content
+        for canary in hidden:
+            assert canary not in request.arguments.content
+        assert evidence == []
+        return
     evidence = [
         ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=str(session.id)) for row in _private_rows(rows)
     ]
-    if mode == "caller_cancel_audit_failure":
-        assert evidence == []
-        return
     failures = [item for item in evidence if item.status == "tool_failure"]
     assert len(failures) == 1
     assert "private primary assertion detail" in failures[0].result.content
@@ -1079,21 +1210,38 @@ async def test_rejected_receipt_then_fatal_assertion_drains_private_audit_before
 
 
 @pytest.mark.asyncio
-async def test_normal_tool_turn_retains_private_authored_content(
-    composer_service_with_real_sessions, fake_llm_with_sensitive_tool_call, result_session_id, monkeypatch
-):
+async def test_normal_tool_turn_retains_private_authored_content(composer_service_with_real_sessions, result_session_id, monkeypatch):
     from tests.unit.web.composer._helpers import _clean_advisor_checkpoint
 
     # This control owns P4 authoring privacy, not provider/END policy. Its
     # explicit stub still requires the actual candidate/evidence binding.
     monkeypatch.setattr(composer_service_with_real_sessions._advisor_checkpoint, "_run_advisor_checkpoint", _clean_advisor_checkpoint)
-    await _run_one_turn(
-        composer_service_with_real_sessions,
-        llm=fake_llm_with_sensitive_tool_call,
-        session_id=result_session_id,
+    replies = [
+        _tool_batch_response(
+            ("call_sensitive", "create_blob", {"filename": "secret.txt", "mime_type": "text/plain", "content": f"top-secret {_TEST_CARD}"})
+        ),
+        _make_llm_response(content="Done."),
+    ]
+
+    async def completion(**kwargs):
+        return replies.pop(0)
+
+    monkeypatch.setattr("litellm.acompletion", completion)
+    async with acquire_compose_context(composer_service_with_real_sessions._require_sessions_service(), UUID(result_session_id)) as context:
+        await _compose_edit(composer_service_with_real_sessions, result_session_id, context)
+    service = composer_service_with_real_sessions._sessions_service
+    messages = await service.get_messages(UUID(result_session_id), limit=None)
+    private, (first, follow_up) = await _assert_private_requests(
+        service,
+        UUID(result_session_id),
+        messages,
+        expected_attempts=2,
+        hidden=("top-secret",),
+        visible_canaries={"call_sensitive": "top-secret"},
     )
-    messages = await composer_service_with_real_sessions._sessions_service.get_messages(UUID(result_session_id), limit=None)
-    private = _private_rows(messages)
+    assert "Edit this draft." in first.arguments.content
+    assert "top-secret" not in first.arguments.content
+    assert "top-secret" in follow_up.arguments.content
     assert len(private) == 1
     assert "top-secret" in json.dumps(deep_thaw(private[0].tool_calls))
     display = [message for message in messages if message.role == "assistant"]

@@ -248,7 +248,7 @@ def test_current_session_schema_epoch() -> None:
     # 69: freeform message ingress receipts bind retry UUIDs to accepted user rows.
     # 71: ordinary fork/revert receipts move to a mode-neutral durable ledger.
     # Epoch 76 makes atomic terminal graph-review facts part of read semantics.
-    assert SESSION_SCHEMA_EPOCH == 79
+    assert SESSION_SCHEMA_EPOCH == 80
 
 
 def test_composition_proposal_composer_provenance_is_all_or_none(engine) -> None:
@@ -774,6 +774,22 @@ class TestSourceNullability:
         with engine.begin() as conn:
             _insert_session(conn, session_id)
             conn.execute(insert(interpretation_events_table).values(_no_surfaces_row(row_id=str(uuid.uuid4()), session_id=session_id)))
+
+    def test_no_surfaces_retains_the_rate_capped_call_id(self, engine) -> None:
+        session_id = str(uuid.uuid4())
+        row_id = str(uuid.uuid4())
+        call_id = "call_rate_capped"
+        with engine.begin() as conn:
+            _insert_session(conn, session_id)
+            conn.execute(
+                insert(interpretation_events_table).values(_no_surfaces_row(row_id=row_id, session_id=session_id, tool_call_id=call_id))
+            )
+            assert (
+                conn.execute(
+                    select(interpretation_events_table.c.tool_call_id).where(interpretation_events_table.c.id == row_id)
+                ).scalar_one()
+                == call_id
+            )
 
     def test_no_surfaces_with_null_model_identifier_raises(self, engine) -> None:
         session_id = str(uuid.uuid4())

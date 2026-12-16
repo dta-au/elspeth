@@ -13,10 +13,12 @@ import structlog
 from sqlalchemy import event, insert, select, update
 from sqlalchemy.engine import Connection, Engine, Transaction
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.conftest import _make_session
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 from elspeth.contracts.blobs import BlobRecord
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.coordination import repository as coordination_repository
@@ -496,10 +498,11 @@ def test_mutation_transaction_constructor_failure_does_not_leak_registry_entry(e
     before = set(coordination_repository._MUTATION_CONNECTION_REGISTRY)
 
     def fail_facet_initialization(_state) -> None:
+        entered()
         raise RuntimeError("facet initialization failed")
 
     monkeypatch.setattr(coordination_repository, "_RepositorySessionMutations", fail_facet_initialization)
-    with engine.begin() as conn, pytest.raises(RuntimeError, match="facet initialization failed"):
+    with engine.begin() as conn, require_stage_entry() as entered, pytest.raises(RuntimeError, match="facet initialization failed"):
         coordination_repository._RepositoryMutationTransaction(
             conn,
             session_id=str(uuid4()),
@@ -552,6 +555,7 @@ def test_blob_reservation_facets_are_kind_and_operation_scoped(service, engine, 
                 record=pending,
                 max_storage_per_session=1024,
                 idempotent=False,
+                origin=UserRequest(),
             ),
         )
     authority.release(read_context)
@@ -570,6 +574,7 @@ def test_blob_reservation_facets_are_kind_and_operation_scoped(service, engine, 
             record=pending,
             max_storage_per_session=1024,
             idempotent=False,
+            origin=UserRequest(),
         ),
     )
     authority.release(first)
@@ -584,6 +589,8 @@ def test_blob_reservation_facets_are_kind_and_operation_scoped(service, engine, 
             second,
             lambda transaction: transaction.blobs.mark_blob_ready(
                 blob_id=blob_id,
+                origin=UserRequest(),
+                effect_arguments=EffectArgumentsDigest.empty(),
             ),
         )
     assert (

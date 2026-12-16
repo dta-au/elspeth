@@ -18,7 +18,7 @@ only what this module defines (``execute_tool``, ``get_tool_definitions``,
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, Final, Literal, cast
 
@@ -27,6 +27,7 @@ from jsonschema.exceptions import ValidationError
 from sqlalchemy import Engine
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ProposalAcceptance
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.secrets import WebSecretResolver
@@ -837,7 +838,7 @@ def execute_tool(
     composer_skill_hash: str | None = None,
     tool_arguments_hash: str | None = None,
     reviewed_source_authority: ReviewedSourceAuthority | None = None,
-    executing_proposal_id: str | None = None,
+    effect_origin: ProposalAcceptance | Callable[[], ComposerToolCall] | None = None,
     validate_arguments: bool = False,
     require_data_dir_for_paths: bool = False,
     mcp_root_authority: McpConfiguredRootAuthority | None = None,
@@ -911,6 +912,8 @@ def execute_tool(
         tool_arguments_hash: Canonical audited arguments hash for this tool
             call. This is optional audit evidence only; its presence never
             controls argument admission or path-policy enforcement.
+        effect_origin: Exact proposal acceptance or a binding callback for
+            an admitted Composer blob mutation.
         validate_arguments: Enforce the declared closed JSON Schema before
             handler dispatch. Public LLM/MCP entry points must enable this.
         require_data_dir_for_paths: Fail closed when source-local paths are
@@ -989,12 +992,14 @@ def execute_tool(
             composer_skill_hash=composer_skill_hash,
             tool_arguments_hash=tool_arguments_hash,
             reviewed_source_authority=reviewed_source_authority,
-            executing_proposal_id=executing_proposal_id,
+            effect_origin=effect_origin if type(effect_origin) is ProposalAcceptance else None,
             _interpretation_requirements_are_internal=_interpretation_requirements_are_internal,
         )
 
         received = ReceivedToolArguments(arguments)
         bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
+        if EffectDomain.BLOB_STORE in bound.effects.domains and callable(effect_origin):
+            context = replace(context, effect_origin=effect_origin())
         result = bound.run(state, context)
         result = _enforce_composition_interpretation_gate(
             result,
@@ -1003,7 +1008,7 @@ def execute_tool(
             prior_state=state,
         )
 
-        if session_id is not None and executing_proposal_id is None and result.success:
+        if session_id is not None and context.executing_proposal_id is None and result.success:
             long_prompt = new_long_inline_prompt(state, result.updated_state)
             if long_prompt is not None:
                 node_id, field, words, characters = long_prompt

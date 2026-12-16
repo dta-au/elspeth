@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import delete, event, func, insert, select, text, update
 from sqlalchemy.engine import Connection, Engine, Transaction
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.stage_entry import require_stage_entry
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.errors import AuditIntegrityError
@@ -1204,6 +1205,7 @@ def test_interpretation_facet_is_thread_confined_and_closes_after_callback(engin
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(
                 facet.record_auto_interpreted_no_surfaces_event,
+                tool_call_id="call_thread_confined",
                 event_id=uuid4(),
                 actor="composer-llm",
                 kind=InterpretationKind.VAGUE_TERM,
@@ -1220,6 +1222,7 @@ def test_interpretation_facet_is_thread_confined_and_closes_after_callback(engin
     facet = captured["facet"]
     with pytest.raises(RuntimeError, match="closed"):
         facet.record_auto_interpreted_no_surfaces_event(
+            tool_call_id="call_rate_capped",
             event_id=uuid4(),
             actor="composer-llm",
             kind=InterpretationKind.VAGUE_TERM,
@@ -1796,10 +1799,11 @@ def test_fork_active_lock_scope_registry_cleans_up(engine, monkeypatch, outcome:
     if outcome == "constructor_failure":
 
         def fail_constructor(*_args, **_kwargs):
+            entered()
             raise ConstructorFailure
 
         monkeypatch.setattr(coordination_repository, "_ForkChildSessionMutations", fail_constructor)
-        with pytest.raises(ConstructorFailure):
+        with require_stage_entry() as entered, pytest.raises(ConstructorFailure):
             _mutate_fork(
                 authority,
                 engine,

@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import Connection, Engine, event, select
 
 from elspeth.contracts.blobs import BlobForkFenceLostError
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.sessions.models import blob_deletion_cleanups_table, blobs_table, session_operation_receipts_table
@@ -35,7 +36,7 @@ async def test_fork_cleanup_recovers_exact_deletion_commit_outcome(
     helper = fixtures.TestCopyBlobsForFork
     target_session = helper._insert_session(db_engine, forked_from_session_id=session_id)
     source = await blob_service.create_blob(
-        session_id, "source.csv", b"source bytes", "text/csv", session_operation_context=compose_context
+        session_id, "source.csv", b"source bytes", "text/csv", session_operation_context=compose_context, origin=UserRequest()
     )
     copied = await helper._copy(blob_service, session_id, target_session)
     operation = helper._fail_fork(blob_service, session_id, target_session)
@@ -125,7 +126,7 @@ async def test_fork_commit_ack_loss_with_takeover_preserves_stage_and_fence_erro
     helper = fixtures.TestCopyBlobsForFork
     target_session = helper._insert_session(db_engine, forked_from_session_id=session_id)
     source = await blob_service.create_blob(
-        session_id, "source.csv", b"source bytes", "text/csv", session_operation_context=compose_context
+        session_id, "source.csv", b"source bytes", "text/csv", session_operation_context=compose_context, origin=UserRequest()
     )
     plan = await helper._plan(blob_service, session_id, target_session)
     stale_fence = await helper._authorize_copy(blob_service, session_id, target_session, plan)

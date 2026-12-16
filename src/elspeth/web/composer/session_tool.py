@@ -324,6 +324,7 @@ class SessionToolOwner:
                 await sessions_service.record_auto_interpreted_no_surfaces_event(
                     session_id=UUID(session_id),
                     session_operation_context=session_operation_context,
+                    tool_call_id=tool_call_id,
                     # ``audit.actor`` is the loop-local ``composer-web:user-…``
                     # actor string assembled at the top of ``_compose_loop``;
                     # it is the truthful caller identity for this dispatch
