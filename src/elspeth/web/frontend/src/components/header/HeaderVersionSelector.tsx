@@ -9,7 +9,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
-import { Button } from "@/components/ui";
+import { Button, Icon } from "@/components/ui";
 import {
   buildVersionRows,
   type VersionListRow,
@@ -492,7 +492,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
         // literal min-height on .version-selector-trigger.
         className="version-selector-trigger"
       >
-        v{currentVersion} <span aria-hidden="true">▾</span>
+        v{currentVersion} <Icon name="chevron-down" width="1em" height="1em" />
       </Button>
 
       {isOpen && (
@@ -551,7 +551,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
                     <span className="version-selector-item-meta">
                       {relativeTime(row.versions[0].created_at)}
                     </span>
-                    <span aria-hidden="true">{row.expanded ? "▾" : "▸"}</span>
+                    <Icon name={row.expanded ? "chevron-down" : "chevron-right"} width="1em" height="1em" />
                   </span>
                   {row.expanded && (
                     <ul role="group" className="version-selector-group-members">

@@ -37,7 +37,7 @@ import type { JSX } from "react";
  * read as an ordinary phrase inside a sentence.
  */
 
-import { Button } from "@/components/ui";
+import { Button, Icon, type IconName } from "@/components/ui";
 import { useReadOnly } from "../../contexts/ReadOnlyContext";
 import type { ReadinessRowId, ReadinessStatus } from "../../types/api";
 
@@ -54,8 +54,8 @@ export interface RowPresentation {
   heading: string;
   /** Pre-resolved summary text (after any overrides). */
   summaryText: string;
-  /** Pre-resolved glyph character. */
-  glyph: string;
+  /** A null icon retains the em dash for inapplicable rows. */
+  icon: IconName | null;
   /** Accessible status label, read by SRs before the heading. */
   ariaStatusLabel: string;
   /** Backend-owned execution admission projected by the parent panel. */
@@ -108,6 +108,14 @@ export function AuditReadinessRow({
   // not appended to the heading string.
   const gateKind = row.blocksRun ? "blocks" : "advisory";
   const gateLabel = gateKind === "blocks" ? "Blocks run" : "Advisory";
+  const status = (
+    <>
+      <span className="audit-readiness-glyph" aria-hidden="true">
+        {row.icon === null ? "—" : <Icon name={row.icon} width="1em" height="1em" />}
+      </span>
+      <span className="sr-only">{row.ariaStatusLabel}.</span>
+    </>
+  );
   const label = (
     <span className="audit-readiness-row-label">
       <span className="audit-readiness-row-label-text">{row.heading}</span>{" "}
@@ -133,10 +141,7 @@ export function AuditReadinessRow({
           className="audit-readiness-row-btn"
           onClick={() => onSelect(row.id)}
         >
-          <span className="audit-readiness-glyph" aria-hidden="true">
-            {row.glyph}
-          </span>
-          <span className="sr-only">{row.ariaStatusLabel}.</span>
+          {status}
           {label}
           <span className="audit-readiness-row-summary">{row.summaryText}</span>
         </Button>
@@ -151,10 +156,7 @@ export function AuditReadinessRow({
         role="group"
         aria-label={row.heading}
       >
-        <span className="audit-readiness-glyph" aria-hidden="true">
-          {row.glyph}
-        </span>
-        <span className="sr-only">{row.ariaStatusLabel}.</span>
+        {status}
         {label}
         <span className="audit-readiness-row-summary">{row.summaryText}</span>
       </div>

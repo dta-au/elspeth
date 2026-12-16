@@ -14,7 +14,12 @@ function makeRow(
     status,
     heading: "Provenance",
     summaryText: `Provenance ${status}`,
-    glyph: status === "error" ? "✗" : status === "warning" ? "⚠" : "✓",
+    icon: ({
+      ok: "status-ready",
+      warning: "status-warning",
+      error: "status-error",
+      not_applicable: null,
+    } as const)[status],
     ariaStatusLabel:
       status === "error"
         ? "Error"
@@ -39,6 +44,8 @@ describe("AuditReadinessRow", () => {
       screen.queryByRole("button", { name: /provenance/i }),
     ).not.toBeInTheDocument();
     expect(screen.getByText("Provenance ok")).toBeInTheDocument();
+    expect(screen.getByText("OK.")).toBeInTheDocument();
+    expect(screen.getByRole("group").querySelector('[data-icon="status-ready"]')).toHaveAttribute("aria-hidden", "true");
   });
 
   it("renders an actionable button when status is warning AND onSelect is supplied", async () => {
@@ -49,6 +56,8 @@ describe("AuditReadinessRow", () => {
       </ul>,
     );
     const btn = screen.getByRole("button");
+    expect(btn).toHaveAccessibleName(/^Warning\./);
+    expect(btn.querySelector('[data-icon="status-warning"]')).toHaveAttribute("aria-hidden", "true");
     expect(btn).toHaveTextContent("Provenance");
     const user = userEvent.setup();
     await user.click(btn);

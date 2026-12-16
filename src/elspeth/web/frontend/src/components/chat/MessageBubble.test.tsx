@@ -154,7 +154,9 @@ describe("MessageBubble", () => {
           onFork={vi.fn()}
         />,
       );
-      fireEvent.click(screen.getByLabelText("Edit and fork from this message"));
+      const edit = screen.getByLabelText("Edit and fork from this message");
+      expect(edit.querySelector('[data-icon="edit"]')).toHaveAttribute("aria-hidden", "true");
+      fireEvent.click(edit);
       return screen.getByLabelText("Edit message");
     }
 
@@ -336,14 +338,8 @@ describe("MessageBubble", () => {
       expect(screen.getByLabelText("Copied to clipboard")).toBeInTheDocument();
     });
 
-    // elspeth-091695b241 — the confirmation must not change the control's
-    // FOOTPRINT. `.bubble-action-overlay` is `position: absolute; right: 0`
-    // over the prose with `min-width: 44px`, so any label wider than 44px can
-    // only grow leftward, over the message text the user just copied, for the
-    // full 2000ms window. jsdom has no layout engine, so this pins the
-    // mechanism that keeps the width inside the floor: the visible
-    // confirmation is a single glyph, never a word.
-    it("confirms with a single glyph, never a word that could outgrow the overlay", async () => {
+    // A wider confirmation would cover the message beneath the overlay.
+    it("keeps a single, equally sized icon while announcing copy confirmation", async () => {
       const user = userEvent.setup();
       const writeText = vi.fn().mockResolvedValue(undefined);
       Object.defineProperty(navigator, "clipboard", {
@@ -354,23 +350,40 @@ describe("MessageBubble", () => {
 
       render(<MessageBubble message={makeMessage({ content: "Test copy" })} />);
       const button = screen.getByLabelText("Copy message");
-      const idleGlyph = button.textContent ?? "";
+      const idle = button.querySelector('[data-icon="copy"]');
+      expect(idle).toHaveAttribute("aria-hidden", "true");
+      expect(button.querySelectorAll("[data-icon]")).toHaveLength(1);
+      expect(button.textContent).toBe("");
+      const width = idle?.getAttribute("width");
+      const height = idle?.getAttribute("height");
       await user.click(button);
 
       const confirmed = screen.getByLabelText("Copied to clipboard");
-      const confirmedGlyph = confirmed.textContent ?? "";
-      expect(confirmedGlyph).toBe("✓");
-      // Same visible footprint in both states: one character either way.
-      expect([...confirmedGlyph]).toHaveLength(1);
-      expect([...idleGlyph]).toHaveLength(1);
-      // And explicitly not the old word form, in either voice.
-      expect(confirmed.textContent).not.toMatch(/copied/i);
+      const check = confirmed.querySelector('[data-icon="check"]');
+      expect(check).toHaveAttribute("aria-hidden", "true");
+      expect(check).toHaveAttribute("width", width);
+      expect(check).toHaveAttribute("height", height);
+      expect(confirmed.querySelectorAll("[data-icon]")).toHaveLength(1);
+      expect(confirmed.textContent).toBe("");
     });
 
-    // The overlay's min-width floor is what makes a one-character
+    // The overlay's min-width floor is what makes a single-icon
     // confirmation footprint-neutral. That floor is pinned in
     // chatBubbleGutter.test.ts against --size-control-compact, together with
     // the gutter arithmetic that keeps the overlay off the prose entirely.
+  });
+
+  it("keeps the tool call count and chevron in sync with the disclosure", () => {
+    const message = makeMessage({
+      role: "assistant",
+      tool_calls: [{ id: "call-1", type: "function", function: { name: "validate", arguments: "{}" } }],
+    });
+    render(<MessageBubble message={message} />);
+    const toggle = screen.getByRole("button", { name: "Tool calls (1)", expanded: false });
+    expect(toggle.querySelector('[data-icon="chevron-right"]')).toHaveAttribute("aria-hidden", "true");
+    fireEvent.click(toggle);
+    const expanded = screen.getByRole("button", { name: "Tool calls (1)", expanded: true });
+    expect(expanded.querySelector('[data-icon="chevron-down"]')).toHaveAttribute("aria-hidden", "true");
   });
 
   describe("tool call exclusion from copy", () => {
