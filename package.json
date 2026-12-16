@@ -7,22 +7,16 @@
   },
   "packageManager": "npm@11.6.2",
   "devDependencies": {
-    "acorn": "^8.18.0",
-    "azurite": "^3.36.0",
-    "sprintf-js": "file:tools/tedious-formatter"
+    "azurite": "^3.36.0"
   },
   "scripts": {
-    "azurite": "azurite --silent",
-    "test:formatter": "node --test tools/tedious-formatter/index.test.cjs"
+    "azurite": "azurite --silent"
   },
   "dependencies": {
     "playwright": "^1.63.0"
   },
   "overrides": {
     "uuid": "^11.1.1",
-    "tedious": {
-      "sprintf-js": "$sprintf-js"
-    },
     "@opentelemetry/instrumentation-http": "^0.222.0"
   }
 }

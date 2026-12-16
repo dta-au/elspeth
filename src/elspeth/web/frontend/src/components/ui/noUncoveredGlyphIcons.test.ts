@@ -322,6 +322,7 @@ it("requires operands on both sides of a prose arrow", () => {
     "<div><Button>Back</Button><Button>→</Button><Button>Next</Button></div>",
     "<span>Next → <Button>Cancel</Button></span>",
     "<span><Button>Back</Button> → Next</span>",
+    "<div><span>Next →</span><Button>Cancel</Button><span>Help</span></div>",
   ]) {
     expect(uncoveredGlyphs("control.tsx", source), source).toEqual(["control.tsx:1 →"]);
   }
