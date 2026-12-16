@@ -8,9 +8,35 @@ The full history is in the repository's releases and commit history.
 
 ---
 
-## 0.8.21 (unreleased)
+## 0.8.21 - 2026-12-17
+
+The Web Composer no longer adds a required prompt-shield or content-safety
+control for you: an edit that would leave an LLM step without a control the
+deployment requires is refused and changes nothing. Composer conversations
+with tool calls recorded by an earlier release cannot show their transcript or
+continue in this release; the pipeline, its YAML export and its runs stay
+readable. Composer reads saved graphs only in the current snapshot format, and
+this release does not migrate stored graphs. Payload purge is not available in
+this release. The session epoch stays at 79 and the Landscape epoch at 51, so
+0.8.20 session stores open unchanged. A 0.8.20 Landscape store is refused on
+open until the index statements its refusal names have been run, and a store
+created or upgraded by 0.8.21 is refused by earlier releases. Resuming a run
+across a release is not supported; finish or abandon interrupted runs before
+upgrading. The dated entry does not establish qualification, a published tag
+or an image.
 
 ### Upgrade notes
+
+- **No schema epoch change.** The session epoch stays at 79 and the Landscape
+  epoch at 51, and no table, column or CHECK changes, so 0.8.20 session and
+  Landscape stores keep their epochs. A 0.8.20 Landscape store is refused on
+  open until the index statements below that its refusal names have been run.
+  Apart from those index statements, this authorizes no migration, reset,
+  restamping or downgrade.
+- **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
+  notes first.**
+- **Finish or abandon interrupted runs before upgrading.** Resuming a run across
+  a release is not supported.
 
 - Composer reads saved graphs using the current snapshot format. Sources are stored in the plural `sources` object. The reserved `source` column must decode to null. The single-source authoring form still writes a named entry in `sources`.
 - Restore checks the snapshot's fields and their types, including the positive integer version, text metadata, and component records. An optional field whose writer omits `None` must be absent when it has no value. Required nullable fields still accept `null`. Partially configured graphs can still be saved and reopened when their fields have the current shapes.
@@ -74,9 +100,6 @@ The full history is in the repository's releases and commit history.
 - Scripts: `scripts/worktree-cleanup.sh --execute --delete-branches` now refuses to run (exit 2) unless `--branch` or `--path` names what to delete; an unfiltered dry run still previews worktree removals and notes that branch deletion needs a filter. An IGNORED worktree shows `-` under AHEAD and its item count on the holds line, and an ignored directory that contains only directories no longer holds a tree.
 - Scripts: `scripts/worktree-cleanup.sh` now counts a branch as landed only when its tip is reachable from the base and off the base's first-parent chain. A branch cut from the line with no commits of its own (or landed by fast-forward) now classifies FRESH and is kept; a fast-forward landing is removed only with a `--superseded` verdict. Merged local branches with no worktree are listed as LANDED-REF and are deleted only when named with `--branch` together with `--delete-branches --execute`.
 - Scripts: the contracts check refuses to run unless given a census base (`--census-base REF`) or told to skip the increase-reason ratchet (`--no-census-base`). The full-suite gate's contracts stage passes the merge base with `refs/remotes/origin/main`, as CI does, and fails if it cannot resolve it. The pre-commit hook skips the ratchet explicitly.
-
-### Changed
-
 - Composer plugin hints now carry the tools they depend on. Model and MCP tool results include only the hints whose tools the request offers, as plain text; the catalog API and the `elspeth plugins` commands return every hint as text.
 - Knob schemas report defaults in their field's type (a float default authored as `90` is reported as `90.0`).
 - JSON-mode CLI output keeps stdout to JSON; `.env` warnings are written to stderr.
@@ -137,6 +160,13 @@ The full history is in the repository's releases and commit history.
 - filelock moves to 4.3.3 in the application and gateway locks, for published advisories. A `filelock>=4.3.0` floor in the application's dependency constraints keeps earlier releases out of its lock.
 - The gateway image requires sqlite-libs 3.54.1-r0 or later, for published advisories in the version its pinned base image ships.
 - The release image's runtime base moves to the current distroless Debian 13 image, which carries the fixed C library (libc6 2.41-12+deb13u6) for a published advisory.
+
+### Publication and acceptance
+
+Automatic image publication from main remains held. The 0.8.21 tag and
+container publication follow successful required checks and the protected
+merge. Operator signing, live-provider acceptance and deployment remain
+separate steps.
 
 ## 0.8.20 - 2026-12-01
 
