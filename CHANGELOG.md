@@ -12,13 +12,16 @@ The full history is in the repository's releases and commit history.
 
 The Web Composer no longer adds a required prompt-shield or content-safety
 control for you: an edit that would leave an LLM step without a control the
-deployment requires is refused and changes nothing. Composer conversations
-with tool calls recorded by an earlier release cannot show their transcript or
-continue in this release; the pipeline, its YAML export and its runs stay
-readable. Composer reads saved graphs only in the current snapshot format, and
-this release does not migrate stored graphs. Payload purge is not available in
-this release. The session epoch stays at 79 and the Landscape epoch at 51, so
-0.8.20 session stores open unchanged. A 0.8.20 Landscape store is refused on
+deployment requires is refused and changes nothing. In an admitted Sessions
+store, Composer conversations with tool calls recorded by an earlier release
+cannot show their transcript or continue in this release; the pipeline, its
+YAML export and its runs stay readable. Composer reads saved graphs only in the
+current snapshot format, and this release does not migrate stored graphs.
+Payload purge is not available in this release. The session epoch moves to 80
+for the Composer tool effect receipt table and the Landscape epoch stays at 51.
+ELSPETH refuses Sessions stores from earlier releases on open: preserve the old
+store with the application that recorded it and provision a new epoch-80
+Sessions store; there is no migration. A 0.8.20 Landscape store is refused on
 open until the index statements its refusal names have been run, and a store
 created or upgraded by 0.8.21 is refused by earlier releases. Resuming a run
 across a release is not supported; finish or abandon interrupted runs before
@@ -27,28 +30,34 @@ or an image.
 
 ### Upgrade notes
 
-- **No schema epoch change.** The session epoch stays at 79 and the Landscape
-  epoch at 51, and no table, column or CHECK changes, so 0.8.20 session and
-  Landscape stores keep their epochs. A 0.8.20 Landscape store is refused on
-  open until the index statements below that its refusal names have been run.
-  Apart from those index statements, this authorizes no migration, reset,
-  restamping or downgrade.
+- **Sessions epoch 80; Landscape stays at 51.** Sessions epoch 80 adds the
+  Composer tool effect receipt table (`composer_tool_effect_receipts`).
+  ELSPETH refuses Sessions stores from earlier releases on open. Preserve the
+  old store with the application that recorded it and provision a new epoch-80
+  Sessions store. There is no migration. Landscape remains at epoch 51. A
+  0.8.20 Landscape store is refused on open until the index statements below
+  that its refusal names have been run. Apart from those index statements,
+  this authorizes no migration, reset, restamping or downgrade.
 - **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
   notes first.**
 - **Finish or abandon interrupted runs before upgrading.** Resuming a run across
-  a release is not supported.
+  a release is not supported. Before upgrading, use the earlier application to
+  finish interrupted runs and export what you need, including pipeline YAML.
+  Drain in-flight web runs. Keep the earlier application available to read the
+  original conversations.
 
+- ELSPETH checks individual session records only after the Sessions store passes the startup checks.
 - Composer reads saved graphs using the current snapshot format. Sources are stored in the plural `sources` object. The reserved `source` column must decode to null. The single-source authoring form still writes a named entry in `sources`.
 - Restore checks the snapshot's fields and their types, including the positive integer version, text metadata, and component records. An optional field whose writer omits `None` must be absent when it has no value. Required nullable fields still accept `null`. Partially configured graphs can still be saved and reopened when their fields have the current shapes.
-- Inspect affected saved drafts and proposal snapshots before upgrading. Reconstruct records that use the retired singular storage form or malformed fields from their original authoring inputs. This release does not migrate stored graphs or refresh their hashes.
+- Inspect saved drafts and proposal snapshots with the earlier application before upgrading. For records that use the retired singular storage form or malformed fields, rebuild the graphs from their original authoring inputs in the new store. This release does not migrate stored graphs or refresh their hashes.
 - A shared import with a non-text pipeline name returns HTTP 422 before creating the recipient's session.
 - Web settings that authorise secret wiring (`secret_wiring_allowlist`) to an option a plugin declares as written to output, or to a key inside one, are refused when the settings load. Remove or retarget such a rule before upgrading.
 - Textract replay refuses archives whose Textract calls were recorded before this release, because they carry no record of which in-flight call each follower joined. Re-run the original pipeline to produce a replayable archive.
 - Execution refuses an existing unreadable saved graph with HTTP 500 (`audit_integrity_error`) before starting a run. A missing state still returns HTTP 404, and policy refusals for readable graphs keep their existing status.
-- Composer conversations with tool calls recorded by an earlier release (every such 0.8.16 to 0.8.20 session) cannot show their transcript or continue in this release. The message listing, new messages and forks answer HTTP 409 (`session_conversation_earlier_release`) with "This session was recorded by an earlier release. Start a new session to continue in this release.", and the session's banner offers the pipeline's YAML export. The pipeline, its YAML export and its runs stay readable. Keep the original store and use the release that recorded it to view that conversation. This release does not migrate those rows.
+- In an admitted Sessions store, a conversation with tool calls in an earlier format cannot be displayed or continued. Listing messages, sending a message or forking the conversation returns HTTP 409 (`session_conversation_earlier_release`). The banner offers to start a new session or open the pipeline's YAML view. Export still requires a readable pipeline that passes the export checks.
 - A stored Composer tool call whose recorded hashes no longer match its stored content is reported as an audit integrity error (HTTP 500 `audit_integrity_error`) by the message listing and by fork, where the listing showed it as a normal result before.
 - With `include_tool_rows=true`, the message listing's tool envelopes name their digests `stored_payload_hash`, `stored_display_arguments_hash` and `stored_display_result_hash` (on a fallback receipt, `stored_arguments_hash`, `stored_result_hash` and `stored_authority_arguments_hash`). API clients reading the earlier names must change.
-- Finish interrupted web runs before upgrading. This release changes plugin code, so the plugin policy hash of a deployment that authorises an affected plugin changes. A web run admitted under 0.8.20 is then refused on resume as `POLICY_CHANGED`: drain in-flight web runs before upgrading, or run them again afterwards.
+- This release changes the plugin policy hash for deployments that authorise an affected plugin. For a web run in an admitted Sessions store, resume is refused with `POLICY_CHANGED` if the recorded plugin policy hash differs from the current one.
 - Flat and stored semantic proposals with an explicit null metadata description are refused. Reconstruct a pending proposal that carries one before accepting it.
 - MCP clients must inspect prompt targets again after a change, checkout or server restart before an exact substring edit.
 - `change_substring` accepts only inline prompt targets. A stored or replayed call with a file target is refused at argument admission.
@@ -58,7 +67,7 @@ or an image.
 - A CSV source whose header cannot be encoded as UTF-8 is refused when the source starts, before any row is read. JSON and JSONL rows with such a key are quarantined individually.
 - Source schemas quarantine an otherwise valid row that contains text that is not valid UTF-8.
 - The Composer no longer adds a required prompt-shield or content-safety control for you. An edit that would leave an LLM step without a control this deployment requires is refused and changes nothing, both when it is proposed and when the proposal is accepted, unless that step already lacked the control before the edit and the edit does not widen that gap. The refusal lists each control the edit leaves missing, its role and plugin, and how many LLM steps are uncovered where the edit opens or widens a gap. Accepting such a proposal returns HTTP 422 (`proposal_required_controls_changed`), rejects it and applies nothing; ask the Composer to propose the change again with the control. A step that already lacked the control does not block other edits, and neither does a required control that has no plugin available in this deployment; in both cases the run is refused before it starts. Earlier releases inserted the missing control steps into the edit. A single change staged before the session had a saved state is now refused as stale (HTTP 409 `proposal_base_state_changed`, the proposal stays pending) once a state exists, before it runs, instead of failing later at commit.
-- Sessions recorded before 0.8.21 whose pipeline holds a review of a control the Composer added in an earlier release cannot be used while the pipeline holds that review. Sending a message, resolving a review, accepting a proposal, validating, running, requesting an approval, saving a prompt file, exporting YAML, publishing to the library, marking the session ready for review and the audit-readiness view each refuse it (HTTP 409) with the message that the session was recorded by an earlier release. Forking, reverting and attesting a review refuse it the same way when the saved version they fork from, revert to or attest holds such a review. Sending a message and reverting are also refused while such a review is still waiting for a decision. Start a new session to continue. This release does not migrate those reviews.
+- If a pipeline in an admitted Sessions store contains a review of a control that an earlier Composer version added automatically, operations on that pipeline return HTTP 409 (`session_conversation_earlier_release`). This affects messages, review decisions, proposal acceptance, validation, execution, approval requests, prompt file saves, YAML export, library publication, marking the session ready for review and the audit-readiness view. Forking, reverting and attesting a review return HTTP 409 when the selected version holds such a review. Sending a message and reverting are also refused while such a review awaits a decision. Start a new session to continue. This release does not migrate those reviews.
 - This release does not migrate or clean up records stored by earlier releases. These upgrade notes list the stored records it refuses.
 - Payload purge is not available in this release. `elspeth purge` prints an error, exits 1 and changes nothing, whatever options are given; its earlier options are no longer listed. Remove or disable scheduled purge jobs. Stored payloads are kept: `payload_store.retention_days` and the web setting `payload_store_retention_days` are still accepted but have no effect, so plan payload storage accordingly. The audit-readiness Retention row and the Explain narrative state that payload purge is not available instead of showing a retention period. Library callers: `PurgeManager.purge_payloads` raises `PurgeUnavailableError`, and `elspeth.core.retention` no longer re-exports `PurgeManager` or `PurgeResult`.
 - A Dataverse write already recorded as UNKNOWN before upgrading stays UNKNOWN when its run is resumed. Start a new run of the affected pipeline to perform the write.
@@ -112,8 +121,8 @@ or an image.
 ### Fixed
 
 - Resolving an interpretation for a plugin with composer hints no longer fails with a server error.
-- The YAML export from a refused session's banner now opens the YAML view and names the file after the session.
-- A turn refused for earlier-release stored data during its audit or settlement step now returns the earlier-release refusal instead of a server error, and the session shows the earlier-release banner when the refusal arrives through a running composer operation.
+- In an admitted Sessions store, the YAML export action on a refused conversation's banner now opens the YAML view and uses the session name for the file.
+- If audit or settlement encounters an unsupported earlier record format in an admitted Sessions store, the turn now returns the earlier-release refusal. The session shows the banner even when the refusal arrives through a running Composer operation.
 - Inline file custody now confirms, after it re-reads a settled file, that the composer still holds the session. When another server instance took the session over during that check, custody could report a file the new owner had legitimately changed or removed as an audit integrity failure, or report a file as settled for a request that no longer held the session. It now reports that the session was lost, and the request ends with the ordinary "reload and resubmit" message.
 - A quarantined source row holding a value the audit trail cannot store (invalid UTF-8 text, sets, non-text keys, unsupported objects, out-of-range numbers) no longer ends the run. The stored and sink copy holds null in place of that value, and the source quarantine record lists each replaced value's location, type and a bounded description.
 - Composer tool calls that complete with a refusal are recorded as failed operations, with their result kept and no revision change; MCP returns them with `isError`. Conversation history shows them as rejected, with guidance.
@@ -133,7 +142,7 @@ or an image.
 - The validation summary counts skipped checks as skipped rather than passed.
 - The database sink's guidance states that web runs accept only PostgreSQL URLs; command-line runs also accept SQLite.
 - A row whose inner coalesce lost every branch inside a require_all coalesce now fails only that row, and its enclosing group records the lost branch. When that row was released at the end of input, the run ended in an internal invariant error; it now completes with failures.
-- Accepting a proposal reports a broken internal invariant or unreadable stored data as a server error instead of a conflict. A proposal refused because the session moved on, because a review card or its prompt file no longer matches, or because the session was recorded by an earlier release, still returns HTTP 409.
+- In an admitted Sessions store, accepting a proposal reports a broken internal invariant or unreadable stored data as a server error. Acceptance still returns HTTP 409 if the session moved on, a review card or its prompt file no longer matches, or a record triggers the earlier-release refusal.
 - A session's run list no longer fails when one of its saved pipeline versions can no longer be opened; the list reads only each run's version number.
 - Forking from, reverting to or attesting a saved pipeline version that cannot be read is refused as an integrity error before anything is recorded, and a repeat of the same request gets the same answer, instead of recording a failed operation.
 - A run stopped or interrupted after a nested group failed, before the enclosing member's loss was recorded, can now be
