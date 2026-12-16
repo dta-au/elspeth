@@ -55,6 +55,7 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.protocol import ComposerSessionPreferencesRecord, CompositionStateData
 from elspeth.web.sessions.service import SessionServiceImpl
+from tests.helpers.async_rendezvous import at_worker_gate, drain_after_failure
 from tests.helpers.session_fences import acquire_compose_context, seed_live_compose_context
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
@@ -3467,18 +3468,21 @@ async def test_cancellation_during_sync_tool_waits_for_result_audit_persist(
             session_id=result_session_id,
         )
     )
-    await asyncio.wait_for(worker_started.wait(), timeout=2.0)
-    compose_task.cancel()
-    await asyncio.sleep(0)
+    async with at_worker_gate(compose_task, worker_started, release_worker.set, label="the synchronous tool start"):
+        compose_task.cancel()
+        await asyncio.sleep(0)
+        assert not compose_task.done(), "cancellation escaped while the synchronous tool still owned an in-flight side effect"
 
     try:
-        assert not compose_task.done(), "cancellation escaped while the synchronous tool still owned an in-flight side effect"
-    finally:
-        release_worker.set()
-        await run_sync_in_worker(worker_finished.wait, 5.0)
-
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(compose_task, timeout=5.0)
+        if worker_started.is_set():
+            await run_sync_in_worker(worker_finished.wait, 5.0)
+        # Only the compose task's own cancellation satisfies the assertion.
+        done, _ = await asyncio.wait({compose_task}, timeout=5.0)
+        assert compose_task in done, "compose turn did not finish within 5 seconds of the worker wait"
+        with pytest.raises(asyncio.CancelledError):
+            compose_task.result()
+    except BaseException as failure:
+        await drain_after_failure(compose_task, failure, label="the compose turn")
 
     assert worker_invocations == 1, "deferred cancellation must not start another tool"
     assert llm_calls == 1, "deferred cancellation must stop before another model turn"
