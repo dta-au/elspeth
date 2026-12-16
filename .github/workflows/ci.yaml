@@ -45,10 +45,12 @@ env:
   # uv can prefer a managed interpreter over the container's system Python.
   UV_PYTHON: "3.14"
   # Use only the container's or setup-python's interpreter, never a uv-managed
-  # download. Every uv job has one. The managed 3.13.12 and 3.14.3 builds that
-  # uv 0.10.2 fetches lack os.pidfd_open, which the web process watchdog needs.
+  # download. Every uv job has one. Some uv-managed builds (3.13.12 and 3.14.3
+  # among them) lack os.pidfd_open, which the web process watchdog needs.
   UV_PYTHON_PREFERENCE: only-system
-  UV_VERSION: "0.10.2"
+  UV_VERSION: "0.13.8"
+  # Pin the uv binary checksum (x86_64 Linux release archive) beside its version.
+  UV_SHA256: "5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"
 
 permissions:
   contents: read
@@ -161,6 +163,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -512,6 +515,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -701,6 +705,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -826,6 +831,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -915,6 +921,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -1017,6 +1024,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -1101,6 +1109,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -1157,6 +1166,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -1247,6 +1257,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -1285,6 +1296,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -1426,6 +1438,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -1598,6 +1611,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -1762,6 +1776,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
 
       - name: Check isolated lean profile install

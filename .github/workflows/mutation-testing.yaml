@@ -22,7 +22,8 @@ on:
         default: 'src/elspeth/core/canonical.py'
 
 env:
-  UV_VERSION: "0.10.2"
+  UV_VERSION: "0.13.8"
+  UV_SHA256: "5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"
 
 jobs:
   mutation-test:
@@ -51,6 +52,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 
@@ -112,6 +114,7 @@ jobs:
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 

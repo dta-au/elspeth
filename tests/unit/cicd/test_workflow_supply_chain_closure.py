@@ -24,6 +24,7 @@ LOCKS = (REPO_ROOT / "uv.lock", REPO_ROOT / "gateway" / "uv.lock")
 
 _DIGEST_IMAGE_RE = re.compile(r"^[^\s@]+(?::[^\s@]+)?@sha256:[0-9a-f]{64}$")
 _EXACT_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SETUP_UV_PREFIX = "astral-sh/setup-uv@"
 _TRIVY_ACTION_RE = re.compile(r"aquasecurity/trivy-action@[0-9a-f]{40}")
 TRIVY_IGNOREFILE = REPO_ROOT / ".trivyignore.yaml"
@@ -327,18 +328,27 @@ def test_container_pin_validator_controls_literal_and_matrix_references() -> Non
         )
 
 
-def _resolved_setup_uv_versions(workflow: dict[str, Any]) -> list[str]:
-    versions: list[str] = []
+def _resolved_setup_uv_inputs(workflow: dict[str, Any], name: str) -> list[str]:
+    """One resolved value of the named setup-uv input per setup-uv step ("" when the step omits it)."""
+    values: list[str] = []
     workflow_env = workflow.get("env", {})
     for _, job in _executable_jobs(workflow):
         job_env = {**workflow_env, **job.get("env", {})}
         for step in job["steps"]:
             if not str(step.get("uses", "")).startswith(_SETUP_UV_PREFIX):
                 continue
-            requested = str(step.get("with", {}).get("version", ""))
+            requested = str(step.get("with", {}).get(name, ""))
             env_match = re.fullmatch(r"\$\{\{ env\.([a-zA-Z0-9_]+) }}", requested)
-            versions.append(str(job_env.get(env_match.group(1), "")) if env_match is not None else requested)
-    return versions
+            values.append(str(job_env.get(env_match.group(1), "")) if env_match is not None else requested)
+    return values
+
+
+def _resolved_setup_uv_versions(workflow: dict[str, Any]) -> list[str]:
+    return _resolved_setup_uv_inputs(workflow, "version")
+
+
+def _resolved_setup_uv_checksums(workflow: dict[str, Any]) -> list[str]:
+    return _resolved_setup_uv_inputs(workflow, "checksum")
 
 
 def test_every_setup_uv_step_uses_one_full_exact_version() -> None:
@@ -363,6 +373,34 @@ def test_setup_uv_version_resolver_controls_direct_and_environment_versions() ->
 
     workflow["env"]["UV_VERSION"] = "0.5"
     assert not all(_EXACT_VERSION_RE.fullmatch(version) for version in _resolved_setup_uv_versions(workflow))
+
+
+def test_every_setup_uv_step_pins_the_binary_checksum() -> None:
+    pinned: list[tuple[str, str]] = []
+    for workflow in _workflows().values():
+        pinned.extend(zip(_resolved_setup_uv_versions(workflow), _resolved_setup_uv_checksums(workflow), strict=True))
+
+    assert pinned, "setup-uv checksum test was inert"
+    unpinned = [version for version, checksum in pinned if not _SHA256_RE.fullmatch(checksum)]
+    assert not unpinned, f"setup-uv steps pin a version without a sha256 binary checksum: {len(unpinned)} of {len(pinned)}"
+    assert len({checksum for _, checksum in pinned}) == 1, "one uv version must carry one binary checksum across workflows"
+
+
+def test_setup_uv_checksum_resolver_controls_direct_environment_and_missing_checksums() -> None:
+    checksum = "a" * 64
+    workflow = {
+        "env": {"UV_SHA256": checksum},
+        "jobs": {
+            "direct": {"steps": [{"uses": _SETUP_UV_PREFIX + "a" * 40, "with": {"version": "0.5.31", "checksum": checksum}}]},
+            "environment": {
+                "steps": [{"uses": _SETUP_UV_PREFIX + "a" * 40, "with": {"version": "0.5.31", "checksum": "${{ env.UV_SHA256 }}"}}]
+            },
+        },
+    }
+    assert _resolved_setup_uv_checksums(workflow) == [checksum, checksum]
+
+    del workflow["jobs"]["direct"]["steps"][0]["with"]["checksum"]
+    assert not all(_SHA256_RE.fullmatch(value) for value in _resolved_setup_uv_checksums(workflow))
 
 
 @pytest.mark.parametrize("lock", LOCKS, ids=lambda path: str(path.relative_to(REPO_ROOT)))
@@ -421,7 +459,7 @@ def test_local_proof_call_keeps_supply_chain_target_jobs_visible() -> None:
     assert _executable_jobs({"jobs": {"call": {"uses": PROOF_WORKFLOW_CALL}}}) == []
     assert _executable_jobs(proof) == [("proof", proof["jobs"]["proof"])]
     _assert_container_is_digest_pinned("proof", proof["jobs"]["proof"])
-    assert _resolved_setup_uv_versions(proof) == ["0.10.2"]
+    assert _resolved_setup_uv_versions(proof) == ["0.13.8"]
 
 
 def test_active_long_run_target_remains_in_executable_supply_chain_inventory() -> None:
@@ -432,7 +470,7 @@ def test_active_long_run_target_remains_in_executable_supply_chain_inventory() -
     assert _executable_jobs(workflow) == [("proof", job)]
     assert len(job["strategy"]["matrix"]["include"]) == 3
     _assert_container_is_digest_pinned("long-run proof", job)
-    assert _resolved_setup_uv_versions(workflow) == ["0.10.2"]
+    assert _resolved_setup_uv_versions(workflow) == ["0.13.8"]
     assert [step["uses"] for step in job["steps"] if "uses" in step] == [
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
         "astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7",
