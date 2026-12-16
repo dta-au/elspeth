@@ -24,7 +24,9 @@ import pytest
 def owned_test_telemetry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Give every app booted while active an isolated SDK provider with no exporter I/O.
 
-    Owners created while active are shut down on exit.
+    Owners created while active are shut down on exit. Every owner's shutdown is
+    attempted even when an earlier one raises; the failures are then raised
+    together (the single error, or a ``BaseExceptionGroup``).
     """
     from opentelemetry.sdk.metrics.export import MetricExporter, MetricExportResult, MetricsData
 
@@ -57,5 +59,13 @@ def owned_test_telemetry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     try:
         yield
     finally:
+        errors: list[BaseException] = []
         for owner in owners:
-            owner.shutdown_sync()
+            try:
+                owner.shutdown_sync()
+            except BaseException as error:
+                errors.append(error)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup("Owned test telemetry cleanup failed", errors)
