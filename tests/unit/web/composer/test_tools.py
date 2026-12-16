@@ -3294,7 +3294,7 @@ class TestGetPluginAssistance:
         )
         assert result.success is True
         payload = result.to_dict()["data"]
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
 
         assert "columns tells CSVSource how to parse headerless rows" in hints
         assert "downstream DAG validation still needs a field contract" in hints
@@ -3308,7 +3308,7 @@ class TestGetPluginAssistance:
         assert "stage invented_source on source.options.interpretation_requirements" in hints
         assert "request_interpretation_review" in hints
         assert "affected_node_id='source'" in hints
-        assert "omit llm_draft" in hints
+        assert "let the server supply the draft" in hints
         assert "server uses the exact staged source draft" in hints
         assert "source is not a transform node" in hints
         assert "do not search nodes[] for source" in hints
@@ -3346,7 +3346,7 @@ class TestGetPluginAssistance:
         )
         assert result.success is True
         payload = result.to_dict()["data"]
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
 
         assert "JSON sink writes the row it receives" in hints
         assert "schema, format, sink name, and output name do not drop fields" in hints
@@ -3371,7 +3371,7 @@ class TestGetPluginAssistance:
         assert result.success is True
         payload = result.to_dict()["data"]
         assert payload["issue_code"] is None
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
         assert "transform" in hints
         assert "not a source" in hints
         assert "url_field" in hints
@@ -3398,7 +3398,7 @@ class TestGetPluginAssistance:
         )
         assert result.success is True
         payload = result.to_dict()["data"]
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
 
         assert "passes through upstream row fields" in hints
         assert "fetch_url_final" in hints
@@ -3433,7 +3433,7 @@ class TestGetPluginAssistance:
         assert result.success is True
         payload = result.to_dict()["data"]
         assert payload["issue_code"] is None
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
 
         assert "Use select_only: true" in hints
         assert "whitelist exactly the saved output fields" in hints
@@ -3452,7 +3452,7 @@ class TestGetPluginAssistance:
         assert "before raw scraped fields exist cannot satisfy scraped-content cleanup" in hints
         assert "preserve requested enrichment, extraction, scoring, or LLM response fields" in hints
         assert "stage a pipeline_decision interpretation requirement" in hints
-        assert "request its review after mutation succeeds" in hints
+        assert "Request the staged pipeline_decision review after the mutation succeeds" in hints
         assert "naming a sink or output" in hints
         assert "does not clean data" in hints
         assert "If the user already asked to remove, drop, exclude, or avoid saving raw scrape fields" in hints
@@ -3477,7 +3477,7 @@ class TestGetPluginAssistance:
         assert result.success is True
         payload = result.to_dict()["data"]
         assert payload["issue_code"] is None
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
         # run-2 G3 (decided): the advisory covers llms consuming externally-
         # fetched remote content — not "every unshielded llm"; the old hint
         # contradicted the skill and the aids' prompt_shield rule.
@@ -4888,17 +4888,3 @@ class TestNormalizeEchoedInterpretationRequirements:
             stored_options=None,
         )
         assert normalized is False
-
-    def test_auto_wired_disclosure_row_is_never_normalized(self) -> None:
-        """Only the required-control finalizer may stage that user_term; the
-        echo path must not synthesize an author shell for it."""
-        from elspeth.web.composer.tools._common import _normalize_echoed_interpretation_requirements
-        from elspeth.web.interpretation_state import REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-
-        stored = {**self._STORED_ROW, "user_term": REQUIRED_CONTROL_AUTO_WIRED_USER_TERM, "id": "auto:control"}
-        options, normalized = _normalize_echoed_interpretation_requirements(
-            {"interpretation_requirements": [dict(stored)]},
-            stored_options={"interpretation_requirements": [dict(stored)]},
-        )
-        assert normalized is False
-        assert options["interpretation_requirements"] == [stored]

@@ -245,8 +245,7 @@ function _serverReason(exc: unknown): string | null {
   return detail.length > 0 && !BARE_STATUS_TEXT.has(detail) ? detail : null;
 }
 
-/** Copy for a seeder refusal: a 400, or a 422 the policy and size cases do
- *  not cover (the credential guard's, which carries its own text). */
+/** Copy for a 400, or a 422 that carries its own explanation. */
 function _refusedWithReason(exc: unknown): string {
   const reason = _serverReason(exc);
   return reason === null ? IMPORT_REFUSED : `${IMPORT_REFUSED}: ${reason}`;
@@ -257,7 +256,7 @@ function _refusedWithReason(exc: unknown): string {
  *  * the plugin-policy refusal, ``{detail: {error_code, component_id,
  *    plugin_id, snapshot_fingerprint, request_id}}`` with no text at all;
  *  * the YAML length cap, FastAPI's validation array on ``detail``;
- *  * the credential guard, ``{detail: {error_type, detail, ...}}``.
+ *  * the credential and stored-name checks, ``{detail: {error_type, detail, ...}}``.
  *
  *  The recorded bodies live in ``src/test/fixtures/shared-import-refusals.json``
  *  and the backend pins them. */

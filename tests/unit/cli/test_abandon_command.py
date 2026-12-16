@@ -15,9 +15,11 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select, update
+from sqlalchemy.exc import SQLAlchemyError
 from typer.testing import CliRunner
 
 from elspeth.cli import _emit_leaderless_run_guidance, _emit_not_resumable_event, app
@@ -29,6 +31,7 @@ from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import RunSourceLifecycleState, runs_table, token_outcomes_table
 from tests.fixtures.landscape import expire_leader_seat, leader_coordination_token, register_test_node, register_test_worker
 
@@ -184,6 +187,24 @@ class TestAbandonDryRun:
 
 
 class TestAbandonExecute:
+    @pytest.mark.parametrize("output_format", ["console", "json"])
+    def test_seat_release_failure_reports_durable_interruption(self, leaderless: tuple[Path, Path, list[str]], output_format: str) -> None:
+        settings_file, db_path, token_ids = leaderless
+        with patch.object(RunCoordinationRepository, "release_seat", autospec=True, side_effect=SQLAlchemyError("cannot release")):
+            result = runner.invoke(app, ["abandon", RUN_ID, "--settings", str(settings_file), "--execute", "--format", output_format])
+
+        assert result.exit_code == 1
+        assert _run_status(db_path) == "interrupted"
+        assert _abandoned_count(db_path) == len(token_ids)
+        if output_format == "json":
+            payload = json.loads(result.stderr)
+            assert payload["event"] == "abandon_seat_release_failed"
+            assert payload["run_status"] == "interrupted"
+            assert payload["run_id"] == RUN_ID
+        else:
+            assert "finalized as interrupted" in result.stderr
+            assert "seat release failed" in result.stderr
+
     def test_finalizes_interrupted_and_abandons_undecided_tokens(self, leaderless: tuple[Path, Path, list[str]]) -> None:
         settings_file, db_path, token_ids = leaderless
 

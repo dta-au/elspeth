@@ -441,10 +441,9 @@ class TestWebSettingsValidation:
             )
 
     def test_payload_store_retention_days_zero_rejected(self) -> None:
-        """The audit-readiness retention row reads this setting and surfaces
-        it to operators ("System retention: N days"). An accidental ``ge=0``
-        relaxation would render as "System retention: 0 days" — wire-valid
-        but semantically meaningless. The ``ge=1`` floor is load-bearing.
+        """The setting stays accepted in this release (it has no effect while
+        payload purge is not available), and a zero-day retention period is
+        not a meaningful value for it. The ``ge=1`` floor stays.
         """
         with pytest.raises(ValidationError):
             WebSettings(

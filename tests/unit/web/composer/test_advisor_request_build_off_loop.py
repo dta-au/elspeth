@@ -18,11 +18,13 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.composer import advisor_context
 from elspeth.web.composer import advisor_transcript as transcript_module
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
 from elspeth.web.composer.audit import BufferingRecorder
+from elspeth.web.composer.tool_result_message import build_tool_result_message
 from tests.unit.web.composer.test_advisor_transcript_budget import _arguments, _owner, _probe, _Session, _transport
 
 
@@ -95,7 +97,12 @@ def _observe_round(owner: AdvisorTranscriptOwner, n: int) -> None:
                 "content": f"THIS_TURN_PROSE_{n}",
                 "tool_calls": [{"id": f"call-now-{n}", "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
             },
-            {"role": "tool", "tool_call_id": f"call-now-{n}", "content": json.dumps({"success": True, "data": f"THIS_TURN_RESULT_{n}"})},
+            build_tool_result_message(
+                f"call-now-{n}",
+                json.dumps({"success": True, "data": f"THIS_TURN_RESULT_{n}"}),
+                (),
+                ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED),
+            ),
         ]
     )
 

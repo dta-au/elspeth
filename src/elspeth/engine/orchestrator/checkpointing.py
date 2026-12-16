@@ -163,7 +163,7 @@ class CheckpointCoordinator:
         self,
         *,
         coordination_token: CoordinationToken,
-        barrier_scalars: BarrierScalars | None,
+        barrier_scalars_source: BarrierScalarsSource | None,
     ) -> None:
         """Create checkpoint if configured.
 
@@ -177,10 +177,8 @@ class CheckpointCoordinator:
         Args:
             coordination_token: The run's current leader token; the run
                 being checkpointed is ``coordination_token.run_id``.
-            barrier_scalars: Composed barrier scalars from the live executors
-                (``processor.get_barrier_scalars()``, F1 Task 2.4). Passed to
-                ``create_checkpoint`` unconditionally — the manager serializes
-                NULL when ``has_state`` is False.
+            barrier_scalars_source: Supplies the live executors' barrier state
+                when this token is due for a checkpoint.
 
         F1: only scalar barrier metadata is persisted; buffered tokens live in
         journal BLOCKED rows.
@@ -211,6 +209,7 @@ class CheckpointCoordinator:
             should_checkpoint = (self._sequence_number % frequency) == 0  # every_n
 
         if should_checkpoint:
+            barrier_scalars = barrier_scalars_source.get_barrier_scalars() if barrier_scalars_source is not None else None
             manager.create_checkpoint(
                 draft=self._build_checkpoint_draft(
                     coordination_token=coordination_token,
@@ -263,7 +262,7 @@ class CheckpointCoordinator:
                 del token
                 coordinator.maybe_checkpoint(
                     coordination_token=coordination_token,
-                    barrier_scalars=barrier_scalars_source.get_barrier_scalars(),
+                    barrier_scalars_source=barrier_scalars_source,
                 )
 
             def flush(self) -> None:
@@ -271,11 +270,13 @@ class CheckpointCoordinator:
                 # batched, so there is no deferred work to flush.
                 return
 
+        callback = CheckpointProgressCallback()
+
         def factory(sink_node_id: str) -> CheckpointAfterSinkCallback:
             # sink_node_id is the factory's per-sink discriminator; the callback
             # itself no longer persists a per-sink anchor (F2).
             del sink_node_id
-            return CheckpointProgressCallback()
+            return callback
 
         return factory
 

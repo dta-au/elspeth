@@ -11,6 +11,22 @@ from unittest.mock import patch
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client import stdio
+from mcp.types import CallToolResult, TextContent
+
+
+def _probe_result(result: CallToolResult):
+    """Keep structured refusals and distinguish unstructured MCP errors."""
+    [content] = result.content
+    assert isinstance(content, TextContent)
+    if not result.isError:
+        return json.loads(content.text)
+    try:
+        payload = json.loads(content.text)
+    except json.JSONDecodeError:
+        return {"transport_error": content.text}
+    if type(payload) is dict and "success" in payload and payload["success"] is False:
+        return payload
+    return {"transport_error": content.text}
 
 
 def linux_owned_children(parent_pid: int) -> list[int]:
@@ -59,8 +75,7 @@ async def probe(directory: Path) -> dict:
 
             async def call(name, arguments):
                 result = await session.call_tool(name, arguments)
-                assert len(result.content) == 1
-                return json.loads(result.content[0].text) if not result.isError else {"transport_error": result.content[0].text}
+                return _probe_result(result)
 
             receipt["new"] = await call("new_session", {})
             source = {

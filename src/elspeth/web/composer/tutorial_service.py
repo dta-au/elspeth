@@ -58,6 +58,7 @@ from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import PolicyValidationStage, validate_plugin_policy
 from elspeth.web.preferences.service import PreferencesService
 from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.http_group_reduction import route_session_operation
 from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.protocol import (
     OPERATOR_COMPLETION_RUN_STATUS_VALUES,
@@ -769,6 +770,8 @@ async def cleanup_tutorial_orphans(
     *,
     request: Request,
     user: UserIdentity,
+    method: str,
+    route: str | None,
 ) -> TutorialOrphanCleanupResponse:
     """Soft-delete abandoned tutorial sessions by renaming them.
 
@@ -832,13 +835,18 @@ async def cleanup_tutorial_orphans(
                     )
                 except (SessionOperationConflictError, SessionOperationFenceLost):
                     continue
-                async with lease as compose_operation_lease:
-                    await session_service.update_session_title(
-                        session.id,
-                        abandoned_title,
-                        session_operation_context=compose_operation_lease.context,
-                    )
-                deleted_count += 1
+                # Count once the rename commits. Losing the fence during
+                # close cannot undo that write.
+                try:
+                    async with route_session_operation(lease, method=method, route=route) as compose_operation_lease:
+                        await session_service.update_session_title(
+                            session.id,
+                            abandoned_title,
+                            session_operation_context=compose_operation_lease.context,
+                        )
+                        deleted_count += 1
+                except SessionOperationFenceLost:
+                    continue
         if len(sessions) < limit:
             break
         offset += limit

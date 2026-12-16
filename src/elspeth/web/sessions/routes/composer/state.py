@@ -21,6 +21,7 @@ from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigi
 from elspeth.contracts.enums import is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.secrets import collect_credential_field_violations
@@ -30,7 +31,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginKind
 from elspeth.web.compartments import compartment_ingress_record, compartment_marking_header
 from elspeth.web.composer.invariants import InvariantError
-from elspeth.web.composer.state import CompositionState, SourceSpec
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, SourceSpec
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.composer.tools.blobs import (
     _apply_inline_blob_marker,
@@ -66,6 +67,7 @@ from elspeth.web.interpretation_state import (
     InterpretationReviewIntegrityError,
     InterpretationReviewSite,
     parse_interpretation_requirements,
+    refuse_unregistered_stored_decision_reviews,
 )
 from elspeth.web.paths import (
     MAX_SESSION_RELATIVE_PATH_CHARS,
@@ -82,6 +84,13 @@ from elspeth.web.paths import (
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
+from elspeth.web.sessions.converters import require_readable_stored_state
+from elspeth.web.sessions.http_group_reduction import (
+    http_route_template,
+    preserve_http_exception_context,
+    reduce_for_http,
+    route_session_operation,
+)
 from elspeth.web.sessions.inline_blob_preflight import (
     InlinePreflightState,
     inline_blob_refs,
@@ -91,6 +100,7 @@ from elspeth.web.sessions.inline_blob_preflight import (
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale, prompt_file_binding_paths
 from elspeth.web.sessions.protocol import (
+    CompositionStateNotFoundError,
     CompositionStateRecord,
     OperationReceiptResult,
     OperationReceiptSettlementConflictError,
@@ -193,20 +203,20 @@ async def _surface_reverted_interpretation_reviews(
     *,
     session_id: UUID,
     state_record: Any,
+    method: str = "POST",
+    route: str | None = None,
 ) -> None:
     """Repair review-card debt for a fresh or replayed revert result."""
-    # Historical minimal service-authored checkpoints can predate populated
-    # metadata and therefore cannot be promoted to CompositionState. They also
-    # predate structured interpretation requirements; preserve their existing
-    # revert compatibility instead of turning this additive repair into a 500.
-    if state_record.metadata_ is None:
-        return
     from elspeth.web.composer.interpretation_surfacing import (
         has_pending_interpretation_review_surfacing_debt,
         surface_pending_interpretation_reviews_for_state,
     )
 
     state = _state_from_record(state_record)
+    # A replayed revert's result is stored data. One holding a decision review
+    # this release does not register is an earlier release's session, refused
+    # before any debt is computed or any card is written from it.
+    refuse_unregistered_stored_decision_reviews(state)
     if not await has_pending_interpretation_review_surfacing_debt(
         state,
         sessions_service=service,
@@ -220,12 +230,16 @@ async def _surface_reverted_interpretation_reviews(
     # guard has already closed by the time it reaches here, so the repair
     # writes hold their own short COMPOSE authority (fenced by analogy with
     # the settling attempt).
-    async with await SessionOperationLease.acquire(
-        service.session_operation_authority,
-        session_id=session_id,
-        operation_kind=SessionOperationKind.COMPOSE,
-        owner_instance_id=service.session_operation_owner_instance_id,
-        lease_seconds=service.session_operation_lease_seconds,
+    async with route_session_operation(
+        await SessionOperationLease.acquire(
+            service.session_operation_authority,
+            session_id=session_id,
+            operation_kind=SessionOperationKind.COMPOSE,
+            owner_instance_id=service.session_operation_owner_instance_id,
+            lease_seconds=service.session_operation_lease_seconds,
+        ),
+        method=method,
+        route=route,
     ) as repair_lease:
         await surface_pending_interpretation_reviews_for_state(
             state,
@@ -1181,6 +1195,9 @@ async def revert_state(
     session = await _verify_session_ownership(session_id, user, request)
     service = request.app.state.session_service
 
+    method = request.method
+    route = http_route_template(request)
+
     async def _replay(result: object) -> CompositionStateResponse:
         """Project the stored response for an already-terminal revert.
 
@@ -1227,6 +1244,8 @@ async def revert_state(
             service,
             session_id=session.id,
             state_record=replay_state,
+            method=method,
+            route=route,
         )
 
     # ``after_verified`` rides BOTH lookups. This one is the terminal-replay
@@ -1253,23 +1272,34 @@ async def revert_state(
     # the target; the service repeats ownership validation in the write tx.
     async with compose_lock:
         try:
-            target_state = await service.get_state(body.state_id)
-        except ValueError:
+            revert_target = await service.get_state(body.state_id, visible_session_id=session.id)
+        except CompositionStateNotFoundError:
             raise HTTPException(status_code=404, detail="State not found") from None
-        if target_state.session_id != session.id:
-            raise HTTPException(status_code=404, detail="State not found")
+        # Check both the checkpoint to copy and the pending events before
+        # reserving a receipt. The copy check and sweep still run in the write
+        # transaction.
+        require_readable_stored_state(revert_target)
+        await service.refuse_unregistered_pending_decision_events(session.id)
         expected_current = await service.get_current_state(session.id)
         if expected_current is None:
             raise AuditIntegrityError("State revert session unexpectedly has no current checkpoint")
 
-    reserved = await reserve_or_replay_operation_receipt(
-        service=service,
-        session_id=session.id,
-        kind="state_revert",
-        request=body,
-        replay=_replay,
-        after_verified=_repair_reverted_surfacing_debt,
-    )
+    reservation_error: BaseException | None = None
+    try:
+        reserved = await reserve_or_replay_operation_receipt(
+            service=service,
+            session_id=session.id,
+            kind="state_revert",
+            request=body,
+            replay=_replay,
+            after_verified=_repair_reverted_surfacing_debt,
+        )
+    except BaseException as error:
+        reserved = None
+        reservation_error = error
+    if reservation_error is not None:
+        with preserve_http_exception_context(reservation_error):
+            raise reduce_for_http(reservation_error, method=method, route=route)
     if reserved is None:  # pragma: no cover - reserve_if_absent defaults true
         raise AuditIntegrityError("State revert operation was not reserved")
     if not isinstance(reserved, OperationReceiptLease):
@@ -1288,7 +1318,7 @@ async def revert_state(
                     response_hash_factory=lambda record: operation_receipt_response_hash(_state_response(record)),
                     session_operation_context=reserved.session_operation_context,
                 )
-            except ValueError:
+            except CompositionStateNotFoundError:
                 raise HTTPException(status_code=404, detail="State not found") from None
             except OperationReceiptSettlementConflictError:
                 failure = await service.fail_operation_receipt(
@@ -1299,12 +1329,21 @@ async def revert_state(
                 )
                 raise_operation_receipt_failure(failure)
     finally:
-        await lease_guard.finish_active_exception()
+        guard_error: BaseException | None = None
+        try:
+            await lease_guard.finish_active_exception()
+        except BaseException as error:
+            guard_error = error
+        if guard_error is not None:
+            with preserve_http_exception_context(guard_error):
+                raise reduce_for_http(guard_error, method=method, route=route)
 
     await _surface_reverted_interpretation_reviews(
         service,
         session_id=session.id,
         state_record=new_state,
+        method=method,
+        route=route,
     )
 
     return _state_response(new_state)
@@ -1357,7 +1396,12 @@ async def import_state_yaml(
 ) -> CompositionStateResponse:
     """Seed a session's composition state from exported runtime YAML."""
     session = await _verify_session_ownership(session_id, user, request)
-    return await seed_state_from_runtime_yaml(session=session, body=body, request=request, user=user)
+    try:
+        return await seed_state_from_runtime_yaml(session=session, body=body, request=request, user=user)
+    except BaseExceptionGroup as error:
+        seed_error = error
+    with preserve_http_exception_context(seed_error):
+        raise reduce_for_http(seed_error, method=request.method, route=http_route_template(request))
 
 
 async def seed_state_from_runtime_yaml(
@@ -1845,9 +1889,11 @@ async def seed_state_for_e2e(
     )
     try:
         async with compose_lock:
+            # Client-supplied JSON: a composition that cannot be restored is the
+            # caller's malformed input (400), not stored-data corruption.
             try:
                 seeded_state = CompositionState.from_dict(body.state)
-            except (KeyError, TypeError, ValueError) as exc:
+            except CompositionRestoreError as exc:
                 raise HTTPException(status_code=400, detail="Invalid composition state JSON") from exc
             _reject_imported_plugin_policy(seeded_state, catalog, plugin_snapshot)
 
@@ -1911,7 +1957,14 @@ async def seed_state_for_e2e(
             )
             return _state_response(state_record, policy_catalog=catalog)
     finally:
-        await lease.close()
+        close_error: BaseExceptionGroup[BaseException] | None = None
+        try:
+            await lease.close()
+        except BaseExceptionGroup as error:
+            close_error = error
+        if close_error is not None:
+            with preserve_http_exception_context(close_error):
+                raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
 
 async def _require_yaml_export_preflight(
@@ -1957,6 +2010,7 @@ async def _require_yaml_export_preflight(
             state,
             settings=request.app.state.settings,
             secret_service=None,
+            deferred_secret_values=DeferredSecretValueValidation(),
             user_id=None,
             session_id=session_id,
             plugin_snapshot=plugin_snapshot,
@@ -2085,6 +2139,10 @@ async def get_state_yaml(
         if state_record is None:
             raise HTTPException(status_code=404, detail="No composition state exists")
         state = _state_from_record(state_record)
+        # Public YAML drops review rows. A head holding a decision review this
+        # release does not register is an earlier release's session; refuse it
+        # before either export branch builds the document or writes the event.
+        refuse_unregistered_stored_decision_reviews(state)
         policy_catalog, plugin_snapshot = _request_plugin_policy_context(request, user)
         # Historical states must remain exportable in their authored, public form
         # even when a component is no longer enabled.  Do not instantiate or lower
@@ -2149,4 +2207,11 @@ async def get_state_yaml(
             }
         return response
     finally:
-        await lease.close()
+        close_error: BaseExceptionGroup[BaseException] | None = None
+        try:
+            await lease.close()
+        except BaseExceptionGroup as error:
+            close_error = error
+        if close_error is not None:
+            with preserve_http_exception_context(close_error):
+                raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))

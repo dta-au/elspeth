@@ -689,7 +689,7 @@ class TestTypeCoerceAssistance:
 
         assistance = TypeCoerce.get_agent_assistance()
         assert assistance is not None
-        shape_hints = [hint for hint in assistance.composer_hints if "conversions:" in hint]
+        shape_hints = [hint.text for hint in assistance.composer_hints if "conversions:" in hint.text]
         assert len(shape_hints) == 1, "composer_hints must carry exactly one conversions-shape hint"
         hint = shape_hints[0]
 
@@ -708,5 +708,5 @@ class TestTypeCoerceAssistance:
 
         assistance = TypeCoerce.get_agent_assistance()
         assert assistance is not None
-        joined = " ".join(assistance.composer_hints)
+        joined = " ".join(hint.text for hint in assistance.composer_hints)
         assert "mapping" in joined, "hints must name the rejected field-to-type mapping form"

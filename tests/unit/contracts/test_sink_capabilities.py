@@ -10,7 +10,6 @@ from elspeth.contracts.sink import (
     FILE_SINK_PLUGIN_SLASH_TEXT,
     FILE_SINK_PLUGIN_TEXT,
     FILE_SINK_PLUGINS,
-    FILE_SINK_REPAIR_EXTENSIONS,
     LOCAL_RECOVERY_SINK_PLUGINS,
     SINK_CAPABILITIES_BY_PLUGIN,
     SinkCapabilities,
@@ -36,7 +35,6 @@ def test_sink_capability_sets_are_derived_from_registry() -> None:
 
 def test_sink_capability_policy_is_immutable() -> None:
     assert isinstance(SINK_CAPABILITIES_BY_PLUGIN, MappingProxyType)
-    assert isinstance(FILE_SINK_REPAIR_EXTENSIONS, MappingProxyType)
     assert isinstance(SINK_CAPABILITIES_BY_PLUGIN["csv"], SinkCapabilities)
 
 
@@ -58,6 +56,5 @@ def test_sink_capability_message_text_is_shared() -> None:
 def test_text_sink_is_file_sink_but_not_lossless_failure_sink() -> None:
     capability = SINK_CAPABILITIES_BY_PLUGIN["text"]
     assert capability.requires_path_option is True
-    assert capability.default_file_extension == "txt"
     assert capability.eligible_as_failsink is False
     assert capability.local_recovery_file is False

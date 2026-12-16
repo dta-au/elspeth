@@ -105,7 +105,7 @@ class _EarlyCompletionResume:
         self.graph = ExecutionGraph()
         self.graph.add_node("source", node_type=NodeType.SOURCE, plugin_name="list_source", config={"source_name": "source"})
 
-    def drive(self, *, backstop: Any, derive: Any) -> Any:
+    def drive(self, *, backstop: Any, derive: Any, **guards: Any) -> Any:
         with (
             _admit_resume_point(self.orch, self.resume_point),
             patch.object(self.orch._resume_coordinator, "reconstruct_resume_state", return_value=self.resume_state),
@@ -115,7 +115,7 @@ class _EarlyCompletionResume:
             patch.object(self.orch._ceremony, "emit_telemetry"),
             patch.object(self.orch._checkpoints, "delete_checkpoints"),
         ):
-            return self.orch.resume(self.resume_point, self.config, self.graph, payload_store=MockPayloadStore())
+            return self.orch.resume(self.resume_point, self.config, self.graph, payload_store=MockPayloadStore(), **guards)
 
 
 def test_resume_finalize_asks_the_backstop_before_deriving_the_terminal_status() -> None:

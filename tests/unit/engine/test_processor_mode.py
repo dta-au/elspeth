@@ -38,6 +38,7 @@ import pytest
 from elspeth.contracts import RowResult
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.engine.admission import work_was_prevented
 from elspeth.engine.processor import SCHEDULER_MAINTENANCE_INTERVAL
 from elspeth.engine.scheduler_drain import ProcessorMode
@@ -132,6 +133,7 @@ def test_follower_mode_with_run_coordination_refuses_construction() -> None:
             run_id=setup.run_id,
             source_node_id=NodeID(setup.source_node_id),
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=DAGTraversalContext(
                 node_step_map={NodeID(setup.source_node_id): 0},
                 node_to_plugin={},
@@ -174,6 +176,7 @@ def _construct(setup: Any, clock: Any, **overrides: Any) -> None:
         "run_id": setup.run_id,
         "source_node_id": NodeID(setup.source_node_id),
         "source_on_success": "default",
+        "group_bindings": GroupBindingRegistry(bindings=()),
         "traversal": DAGTraversalContext(
             node_step_map={NodeID(setup.source_node_id): 0},
             node_to_plugin={},

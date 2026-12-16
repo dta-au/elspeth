@@ -357,11 +357,12 @@ class FakeBucketRegionCoordinator:
             source="response_header",
             http_status=200,
             cache_status="live",
+            flight_id="state-1",
         )
         self.calls: list[str] = []
 
-    def verify(self, bucket: str, live_verify: object) -> BucketRegionVerification:
-        del live_verify
+    def verify(self, bucket: str, live_verify: object, *, flight_id: str) -> BucketRegionVerification:
+        del live_verify, flight_id
         self.calls.append(bucket)
         if isinstance(self.outcome, Exception):
             raise self.outcome
@@ -455,14 +456,14 @@ def test_close_discards_bucket_region_cache_before_restart() -> None:
         source="response_header",
         http_status=200,
     )
-    assert original.verify("docs", lambda: proof).cache_status == "live"
+    assert original.verify("docs", lambda: proof, flight_id="state-before-close").cache_status == "live"
 
     transform.close()
 
     refreshed = transform._bucket_region_coordinator
     assert refreshed is not original
     live_calls: list[str] = []
-    verification = refreshed.verify("docs", lambda: live_calls.append("called") or proof)
+    verification = refreshed.verify("docs", lambda: live_calls.append("called") or proof, flight_id="state-after-close")
     assert verification.cache_status == "live"
     assert live_calls == ["called"]
 
@@ -566,6 +567,7 @@ def test_in_progress_then_succeeded_enriches() -> None:
         "proof_source": "response_header",
         "http_status": 200,
         "cache_status": "live",
+        "flight_id": "state-1",
     }
     assert len(client.get_calls) == 2
 
@@ -579,6 +581,7 @@ def test_bucket_region_mismatch_stops_before_request_token_or_textract() -> None
             source="error_header",
             http_status=403,
             cache_status="cached",
+            flight_id="state-1",
             provider_code="PermanentRedirect",
         )
     )
@@ -598,6 +601,7 @@ def test_bucket_region_mismatch_stops_before_request_token_or_textract() -> None
             "proof_source": "error_header",
             "http_status": 403,
             "cache_status": "cached",
+            "flight_id": "state-1",
             "provider_code": "PermanentRedirect",
         },
     }
@@ -617,6 +621,7 @@ def test_cached_bucket_region_verification_survives_submit_error() -> None:
             source="response_header",
             http_status=200,
             cache_status="cached",
+            flight_id="state-1",
         )
     )
 
@@ -630,6 +635,7 @@ def test_cached_bucket_region_verification_survives_submit_error() -> None:
         "proof_source": "response_header",
         "http_status": 200,
         "cache_status": "cached",
+        "flight_id": "state-1",
     }
 
 
@@ -644,6 +650,7 @@ def test_cached_bucket_region_verification_survives_poll_error_with_safe_provide
             source="error_header",
             http_status=403,
             cache_status="cached",
+            flight_id="state-1",
             provider_code="AccessDenied",
         )
     )
@@ -659,6 +666,7 @@ def test_cached_bucket_region_verification_survives_poll_error_with_safe_provide
         "proof_source": "error_header",
         "http_status": 403,
         "cache_status": "cached",
+        "flight_id": "state-1",
         "provider_code": "AccessDenied",
     }
     assert len(evidence["provider_code"]) <= 128
@@ -674,6 +682,7 @@ def test_semantic_403_region_proof_is_safe_success_metadata() -> None:
             source="error_header",
             http_status=403,
             cache_status="live",
+            flight_id="state-1",
             provider_code="AccessDenied",
         )
     )
@@ -687,6 +696,7 @@ def test_semantic_403_region_proof_is_safe_success_metadata() -> None:
         "proof_source": "error_header",
         "http_status": 403,
         "cache_status": "live",
+        "flight_id": "state-1",
         "provider_code": "AccessDenied",
     }
 
@@ -696,7 +706,7 @@ def test_unverified_bucket_region_stops_textract_and_routes_retryability_to_the_
     client = FakeTextractClient(pages=[])
     transform = _transform_for_client(client)
     transform._bucket_region_coordinator = FakeBucketRegionCoordinator(  # type: ignore[assignment]
-        BucketRegionUnverifiedError(code="transport_error" if retryable else "NoSuchBucket", retryable=retryable)
+        BucketRegionUnverifiedError(code="transport_error" if retryable else "NoSuchBucket", retryable=retryable, flight_id="state-1")
     )
     transform._client_request_token = lambda **_kwargs: (_ for _ in ()).throw(AssertionError("token computed too early"))  # type: ignore[method-assign]
 
@@ -707,7 +717,7 @@ def test_unverified_bucket_region_stops_textract_and_routes_retryability_to_the_
     else:
         result = _run(transform)
         assert result.status == "error"
-        assert result.reason == {"reason": "bucket_region_unverified", "error_type": "NoSuchBucket"}
+        assert result.reason == {"reason": "bucket_region_unverified", "error_type": "NoSuchBucket", "flight_id": "state-1"}
         assert result.retryable is False
     assert client.start_calls == []
 

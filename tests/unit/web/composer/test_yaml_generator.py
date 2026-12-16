@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 
 import pytest
@@ -33,6 +34,7 @@ from elspeth.web.composer.yaml_generator import (
     generate_yaml,
     public_export_redaction,
     public_export_redaction_header,
+    public_projection_digest,
 )
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY, SOURCE_AUTHORING_KEY
@@ -298,6 +300,115 @@ def _make_named_sources_pipeline() -> CompositionState:
     )
 
 
+def _make_blob_bound_named_sources_pipeline() -> CompositionState:
+    state = _make_named_sources_pipeline()
+    customers = state.sources["customers"]
+    bound_customers = replace(
+        customers,
+        options={**customers.options, "mode": "bind_source", "blob_ref": "98b1357d-5aab-4fb3-85b4-5ad643912e84"},
+    )
+    return replace(state, sources={**state.sources, "customers": bound_customers})
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        pytest.param(
+            _make_linear_pipeline(),
+            b"""sources:
+  source:
+    plugin: csv
+    on_success: transform_1
+    options:
+      schema:
+        fields:
+        - name
+        - age
+      on_validation_failure: quarantine
+transforms:
+- name: transform_1
+  plugin: passthrough
+  input: source_out
+  on_success: main_output
+  on_error: discard
+  options:
+    field: name
+sinks:
+  main_output:
+    plugin: csv
+    on_write_failure: quarantine
+""",
+            id="single-source",
+        ),
+        pytest.param(
+            _make_blob_bound_named_sources_pipeline(),
+            b"""sources:
+  customers:
+    plugin: csv
+    on_success: customer_rows
+    options:
+      schema:
+        mode: observed
+      on_validation_failure: discard
+  orders:
+    plugin: json
+    on_success: order_rows
+    options:
+      schema:
+        mode: observed
+      on_validation_failure: bad_orders
+sinks:
+  customer_rows:
+    plugin: json
+    on_write_failure: discard
+  order_rows:
+    plugin: json
+    on_write_failure: discard
+  bad_orders:
+    plugin: json
+    on_write_failure: discard
+""",
+            id="named-blob-bound-sources",
+        ),
+        pytest.param(
+            _make_fork_coalesce_pipeline(),
+            b"""sources:
+  source:
+    plugin: csv
+    on_success: fork_gate
+    options:
+      on_validation_failure: quarantine
+gates:
+- name: fork_gate
+  input: source_out
+  condition: 'True'
+  routes:
+    all: fork
+  fork_to:
+  - path_a
+  - path_b
+coalesce:
+- name: merge_point
+  branches:
+  - path_a
+  - path_b
+  policy: require_all
+  merge: nested
+  on_success: main_output
+sinks:
+  main_output:
+    plugin: csv
+    on_write_failure: discard
+""",
+            id="gate-fork-coalesce",
+        ),
+    ],
+)
+def test_public_yaml_bytes_and_digest(state: CompositionState, expected: bytes) -> None:
+    assert generate_public_yaml(state).encode("utf-8") == expected
+    assert public_projection_digest(state) == hashlib.sha256(expected).hexdigest()
+
+
 class TestGenerateYaml:
     def test_generate_pipeline_dict_matches_generate_yaml_shape(self) -> None:
         state = _make_fork_coalesce_pipeline()
@@ -394,30 +505,16 @@ class TestGenerateYaml:
         assert pipeline_dict["sources"]["orders"]["options"]["on_validation_failure"] == "bad_orders"
         assert yaml.safe_load(generate_yaml(state)) == pipeline_dict
 
-    def test_generate_pipeline_dict_rejects_unknown_node_type(self) -> None:
-        """YAML export must not silently drop nodes outside the closed set."""
-        state = _make_linear_pipeline().with_node(
-            NodeSpec.from_dict(
-                {
-                    "id": "mystery",
-                    "node_type": "bogus",
-                    "plugin": "passthrough",
-                    "input": "source_out",
-                    "on_success": "main_output",
-                    "on_error": "discard",
-                    "options": {},
-                    "condition": None,
-                    "routes": None,
-                    "fork_to": None,
-                    "branches": None,
-                    "policy": None,
-                    "merge": None,
-                }
-            )
-        )
+    def test_pipeline_lowering_backstop_rejects_unknown_node_type_in_a_projection(self) -> None:
+        """Even an internally malformed public projection is refused, never dropped."""
+        from elspeth.web.composer.yaml_generator import _generate_pipeline_dict, generate_public_composition_dict
 
-        with pytest.raises(ValueError, match="Unknown node_type 'bogus' for node 'mystery'"):
-            generate_pipeline_dict(state)
+        state = _make_linear_pipeline()
+        projected = generate_public_composition_dict(state)
+        node = projected["nodes"][0]
+        node["node_type"] = "bogus"
+        with pytest.raises(ValueError, match=f"Unknown node_type 'bogus' for node '{node['id']}'"):
+            _generate_pipeline_dict(state, omit_source_paths=True, state_dict=projected)
 
     def test_linear_pipeline(self) -> None:
         state = _make_linear_pipeline()

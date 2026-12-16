@@ -295,23 +295,23 @@ def _source3_local_transfers(units):
         return ["proposal settlement call universe changed"], None
     proposal_call = proposal_calls[0]
     if _executed_path(accept, proposal_call) != (
-        ("AsyncFunctionDef", "body", 2, "AsyncWith"),
+        ("AsyncFunctionDef", "body", 4, "AsyncWith"),
         ("AsyncWith", "body", 5, "If"),
         ("If", "body", 3, "Try"),
         ("Try", "body", 0, "Assign"),
         ("Assign", "value", None, "Await"),
         ("Await", "value", None, "Call"),
-    ) or _direct_prefix_has_terminal(accept, 2):
+    ) or _direct_prefix_has_terminal(accept, 4):
         return ["proposal call executed path or preceding terminal changed"], None
     if (
-        len(accept.body) < 3
-        or not isinstance(accept.body[2], ast.AsyncWith)
-        or len(accept.body[2].body) < 6
-        or not isinstance(accept.body[2].body[5], ast.If)
-        or _shape(accept.body[2].body[5].test) != _shape(ast.parse("pipeline_authority is not None", mode="eval").body)
+        len(accept.body) < 5
+        or not isinstance(accept.body[4], ast.AsyncWith)
+        or len(accept.body[4].body) < 6
+        or not isinstance(accept.body[4].body[5], ast.If)
+        or _shape(accept.body[4].body[5].test) != _shape(ast.parse("pipeline_authority is not None", mode="eval").body)
     ):
         return ["proposal route owned branch changed"], None
-    branch = accept.body[2].body[5]
+    branch = accept.body[4].body[5]
     if (
         len(branch.body) < 4
         or not _exact(
@@ -385,9 +385,9 @@ def _source3_local_transfers(units):
 # hashes bind structural ASTs, not import identity or physical custody; those
 # remain explicit common-boundary obligations in the returned receipt.
 _REVIEWED_METHOD_SHAPES = {
-    TURN: "0179f709211849e6d0780dbe1574b9f65f18b8b637c0b20fae1d8d2e854af655",
+    TURN: "ceb8c6592f175b5eca8d949196d606906f713c6ee9c559b7068e766bdafd7e71",
     SERVICE: "c1acc67efe6299670d4b5eddba67a474857ae2bc46b28ee652efab15ea11d251",
-    PROPOSALS: "a13a94d1865eb4563b50a18c3032b424b0645fa306e4356dd32097b701d87ae3",
+    PROPOSALS: "7b12730b5db7b86cb9618680ecbc50ef110580d7a55047a1129dd920caeaf69b",
     SETTLEMENT: "7c7465be32aeab7821c08a1a511541f23bb394aa39cd756b2f2215cda3cde599",
 }
 _REVIEWED_RECOVERY_METHOD_SHAPE = "3ae93045b40c4679440983c32f813a6d0ae75749e63adeaf01f2dffcdb7df89c"

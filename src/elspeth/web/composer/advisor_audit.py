@@ -38,13 +38,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NotRequired, TypedDict, final
+from typing import TYPE_CHECKING, Final, Literal, NotRequired, TypedDict, TypeIs, final
 from uuid import UUID
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.provider_rejection import SafeRequestRejection, SafeRequestRejectionData
 from elspeth.web.composer.advisor_checkpoint_telemetry import (
+    ADVISOR_CHECKPOINT_PHASE_VALUES,
     AdvisorCheckpointPhase,
     AdvisorCheckpointTelemetryVerdict,
     AdvisorCheckpointVerdictSource,
@@ -76,6 +78,7 @@ def _require_review_hash(value: object) -> None:
 
 
 type GraphReviewSource = Literal["model", "prescan", "unavailable", "request_rejected", "malformed", "budget_exhausted"]
+_GRAPH_REVIEW_SOURCES: Final = frozenset(literal_values(GraphReviewSource))
 
 
 @cache
@@ -94,6 +97,7 @@ def _graph_review_wording_bounds() -> tuple[int, int]:
             draft_has_content=draft_has_content,
         )
         for reason in _TERMINAL_BLOCK_REASONS
+        if _is_terminal_block_reason(reason)
         for category in ADVISOR_FINDING_CATEGORIES
         for backend in (False, True)
         for draft_has_content in (False, True)
@@ -117,7 +121,7 @@ class AdvisorGraphReviewIdentity:
     def __post_init__(self) -> None:
         _require_review_hash(self.binding)
         _require_review_hash(self.for_graph)
-        if self.source not in {"model", "prescan", "unavailable", "request_rejected", "malformed", "budget_exhausted"}:
+        if self.source not in _GRAPH_REVIEW_SOURCES:
             raise AuditIntegrityError("Unknown graph review identity source")
 
 
@@ -285,48 +289,27 @@ class AdvisorGraphReviewFact:
             raise AuditIntegrityError("Graph review payload is malformed") from exc
 
 
-_CHECKPOINT_PHASES: Final[frozenset[str]] = frozenset({"early", "end"})
-_CHECKPOINT_VERDICTS: Final[frozenset[str]] = frozenset({"clean", "flagged", "unavailable", "request_rejected", "malformed"})
-_CHECKPOINT_SOURCES: Final[frozenset[str]] = frozenset({"prescan", "model"})
-_PUBLICATION_BRANCHES: Final[frozenset[str]] = frozenset(
-    {
-        "terminal_block",
-        "repair_unverified",
-        "repair_success",
-        "repair_handoff_signoff_failed",
-        "repair_review_with_findings",
-        "repair_review",
-        "repair_preflight_failure",
-        "repair_signoff_pending",
-    }
-)
-_PREFLIGHT_SHAPES: Final[frozenset[str]] = frozenset({"absent", "green", "pending_handoff", "red"})
+_CHECKPOINT_VERDICTS: Final = frozenset(literal_values(AdvisorCheckpointTelemetryVerdict))
+_CHECKPOINT_SOURCES: Final = frozenset(literal_values(AdvisorCheckpointVerdictSource))
+_PUBLICATION_BRANCHES: Final = frozenset(literal_values(AdvisorTerminalPublicationBranch))
+_PREFLIGHT_SHAPES: Final = frozenset(literal_values(AdvisorPreflightShape))
+AdvisorReviewNotRunReason = Literal["budget_exhausted", "prior_call_cost_unknown"]
+AdvisorUnrenderedFailureClass = Literal["unavailable", "request_rejected", "malformed", AdvisorReviewNotRunReason]
+AdvisorOrdinaryFlagReason = Literal["flagged_final_pass", "flagged_no_repair"]
+ADVISOR_ORDINARY_FLAG_REASONS: Final = frozenset(literal_values(AdvisorOrdinaryFlagReason))
 # The END gate's blocked-terminal reasons (``_advisor_blocked_result``). Only
 # the ``terminal_block`` branch carries one; every repair branch passes None.
 AdvisorTerminalBlockReason = Literal[
-    "unavailable",
-    "request_rejected",
-    "malformed",
-    "budget_exhausted",
-    "prior_call_cost_unknown",
+    AdvisorUnrenderedFailureClass,
     "publication_withheld",
-    "flagged_final_pass",
-    "flagged_no_repair",
+    AdvisorOrdinaryFlagReason,
     "flagged_unrepairable",
 ]
-_TERMINAL_BLOCK_REASONS: Final[frozenset[str]] = frozenset(
-    {
-        "unavailable",
-        "request_rejected",
-        "malformed",
-        "budget_exhausted",
-        "prior_call_cost_unknown",
-        "publication_withheld",
-        "flagged_final_pass",
-        "flagged_no_repair",
-        "flagged_unrepairable",
-    }
-)
+_TERMINAL_BLOCK_REASONS: Final = frozenset(literal_values(AdvisorTerminalBlockReason))
+
+
+def _is_terminal_block_reason(reason: str) -> TypeIs[AdvisorTerminalBlockReason]:
+    return reason in _TERMINAL_BLOCK_REASONS
 
 
 class AdvisorCheckpointPassData(TypedDict):
@@ -416,7 +399,7 @@ class AdvisorCheckpointPassRecord:
         ):
             raise AuditIntegrityError("Checkpoint rejection evidence requires an owned model request-rejected verdict")
         vocabulary_fields: tuple[tuple[str, object, frozenset[str]], ...] = (
-            ("phase", self.phase, _CHECKPOINT_PHASES),
+            ("phase", self.phase, ADVISOR_CHECKPOINT_PHASE_VALUES),
             ("verdict", self.verdict, _CHECKPOINT_VERDICTS),
             ("source", self.source, _CHECKPOINT_SOURCES),
         )

@@ -890,13 +890,13 @@ def test_forward_invariant_probe_runs_the_production_path_offline() -> None:
 def test_assistance_names_the_authority_boundaries_and_the_multipage_on_ramp() -> None:
     assistance = AWSTextractInlineAnalysis.get_agent_assistance()
     assert assistance is not None
-    hints = " ".join(assistance.composer_hints)
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
     for required in ("blob_rows", "jpeg", "single-page", "aws_textract_document_analysis", "billable"):
         assert required in hints
     # A multipage PDF reaches this plugin only through pdf_rasterize; the hint must say so
     # AND name the two options the downstream node must set (a declaration test pins
     # existence, a claim test pins the advice).
-    on_ramp = [hint for hint in assistance.composer_hints if "pdf_rasterize" in hint]
+    on_ramp = [hint.text for hint in assistance.composer_hints if "pdf_rasterize" in hint.text]
     assert len(on_ramp) == 1
     assert "blob_ref_field: page_blob_ref" in on_ramp[0] and "document_format: png" in on_ramp[0]
     assert AWSTextractInlineAnalysis.get_agent_assistance(issue_code="anything") is None

@@ -37,14 +37,11 @@ I've got a handful of customer complaints - make up 6 realistic ones in a csv wi
 great - now use an LLM to read each complaint and assign a category: billing, outage, or other (one word). I also want a lookup table with an SLA attached: create a small reference csv mapping category to response_sla_hours (billing=24, outage=4, other=48) and use the lookup plugin to attach the right response_sla_hours to each complaint by its category. Save id, complaint, category, response_sla_hours as a csv.
 ```
 
-**What the case is testing**
-
-- 6 rows in, 6 rows out.
-- `category` is exactly one of `billing`, `outage`, `other`.
-- `response_sla_hours` agrees with the stated mapping (billing=24, outage=4,
-  other=48) for every row — i.e. the join keyed on the LLM field, and did not
-  default or discard.
-- The sink writes exactly `id, complaint, category, response_sla_hours`.
+Use this variant to inspect the two generated tables. Confirm that the saved
+source contains six invented complaints and that the authored join reads the
+generated SLA table. Check that all six source identities survive, with the
+columns and category-to-SLA mapping in the [automated case](../../tests/fixtures/composer_convergence/05_complaint_sla.json).
+Judge the category against each generated complaint's text.
 
 ---
 

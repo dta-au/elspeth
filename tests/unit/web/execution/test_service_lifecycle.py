@@ -31,6 +31,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.config import LandscapeExportSettings, load_bounded_pipeline_yaml
 from elspeth.web.auth.models import UserIdentity
@@ -48,6 +49,7 @@ from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, pr
 from elspeth.web.plugin_policy.models import PluginAvailability, PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import LEGAL_RUN_TRANSITIONS, IllegalRunTransitionError, RunAlreadyActiveError, SessionRunStatus
+from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import make_blob_read_context
@@ -186,6 +188,7 @@ class TestExecutionFlow:
             plugin_snapshot=with_generation("generation-before-queue"),
             executable_config={},
             audit_safe_config={},
+            admitted_secret_sites=AdmittedSecretSites(()),
         )
         service._plugin_snapshot_factory = lambda _user_id: with_generation("generation-after-queue")
 
@@ -208,6 +211,44 @@ class TestExecutionFlow:
 
         with pytest.raises(TypeError, match="must return str"):
             await _execute(service, session_id=uuid4(), execution_fixture=execution_fixture)
+
+    @pytest.mark.asyncio
+    async def test_restore_refuses_a_run_judged_under_another_secret_wiring_allowlist(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, execution_fixture: ExecutionTestCustody
+    ) -> None:
+        """A run's secret sites were judged under one wiring allowlist; it never restores under another."""
+        from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused
+        from elspeth.web.secrets.wiring_policy import (
+            EMPTY_SECRET_WIRING_POLICY,
+            SecretWiringRuleSettings,
+            runtime_secret_wiring_policy,
+        )
+
+        judged_under = runtime_secret_wiring_policy(
+            (SecretWiringRuleSettings(secret="ACCESS", component_type="transform", plugin="llm", option_key="api_key"),)
+        )
+        service._secret_wiring_policy = judged_under
+        session_id = uuid4()
+        authority = execution_fixture.observe_authority(session_id)
+        with patch.object(service, "_run_pipeline"):
+            await _execute(service, session_id=session_id, authority=authority, execution_fixture=execution_fixture)
+        execution_input = mock_session_service.create_run.await_args.kwargs["execution_input"]
+        # The run records the allowlist its sites were judged under, not some other one.
+        assert judged_under.canonical_hash != EMPTY_SECRET_WIRING_POLICY.canonical_hash
+        assert json.loads(execution_input.envelope_json)["secret_wiring_hash"] == judged_under.canonical_hash
+        mock_session_service.get_run_execution_input = AsyncMock(
+            spec=SessionServiceImpl.get_run_execution_input, return_value=execution_input
+        )
+        run = mock_session_service.create_run.return_value
+        (context,) = [context for name, context in authority.calls if name == "acquire"]
+
+        # Control: under the allowlist it was judged by, the run restores.
+        await service._restore_admitted_run(run, user_id=None, auth_provider_type=None, session_operation_context=context)
+
+        service._secret_wiring_policy = EMPTY_SECRET_WIRING_POLICY
+        with pytest.raises(ExecutionEnvelopeRefused) as refused:
+            await service._restore_admitted_run(run, user_id=None, auth_provider_type=None, session_operation_context=context)
+        assert refused.value.reason is EnvelopeRecoveryReason.POLICY_CHANGED
 
     @pytest.mark.asyncio
     async def test_execute_creates_run_via_session_service(
@@ -235,6 +276,7 @@ class TestExecutionFlow:
             "state_id": state_record.id,
             "pipeline_yaml": _RESOLVED_TEST_PIPELINE_YAML,
             "execution_input": execution_input,
+            "requested_run_id": None,
             # The exact context of the EXECUTE lease execute() was handed.
             "session_operation_context": acquired[0],
         }
@@ -589,13 +631,14 @@ class TestExecutionFlow:
     ) -> None:
         endpoint_sentinel = "https://provider-canary.attacker.invalid/private"
         state_record = mock_session_service.get_current_state.return_value
-        state_record.source = {
-            "plugin": "aws_s3",
-            "on_success": "out",
-            "options": {"endpoint_url": endpoint_sentinel},
-            "on_validation_failure": "discard",
+        state_record.sources = {
+            "source": {
+                "plugin": "aws_s3",
+                "on_success": "out",
+                "options": {"endpoint_url": endpoint_sentinel},
+                "on_validation_failure": "discard",
+            },
         }
-        state_record.sources = None
         state_record.nodes = []
         state_record.edges = []
         state_record.outputs = [
@@ -1541,11 +1584,13 @@ class TestCancelMechanism:
         # path must equal blob.storage_path to satisfy the Tier 1 read
         # guard for blob-backed sources.
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"blob_ref": blob_ref, "path": canonical_path},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"blob_ref": blob_ref, "path": canonical_path},
+                "on_validation_failure": "quarantine",
+            },
         }
 
         with patch.object(service, "_run_pipeline"):
@@ -1576,11 +1621,13 @@ class TestCancelMechanism:
         # path must equal blob.storage_path to satisfy the Tier 1 read
         # guard for blob-backed sources.
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"blob_ref": blob_ref, "path": canonical_path},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"blob_ref": blob_ref, "path": canonical_path},
+                "on_validation_failure": "quarantine",
+            },
         }
 
         with pytest.raises(RuntimeError, match="blob storage unavailable"):

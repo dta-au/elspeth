@@ -201,7 +201,7 @@ def test_mixed_disposition_predecessors_retain_each_original_cause(tmp_path: Pat
         db.close()
 
 
-@pytest.mark.parametrize("corruption", ["missing", "duplicate", "hash", "context", "event-mode", "reason-ref"])
+@pytest.mark.parametrize("corruption", ["missing", "duplicate", "hash", "context", "malformed-json", "event-mode", "reason-ref"])
 def test_gate_disposition_refuses_incomplete_or_contradictory_evidence(tmp_path: Path, payload_store, monkeypatch, corruption) -> None:
     target = tmp_path / "retained.csv"
     config, _ordinary = _configuration(target)
@@ -221,6 +221,8 @@ def test_gate_disposition_refuses_incomplete_or_contradictory_evidence(tmp_path:
             return [*rows, gate]
         if corruption == "hash":
             return [replace(state, output_hash="f" * 64) if state.state_id == gate.state_id else state for state in rows]
+        if corruption == "malformed-json":
+            return [replace(state, context_after_json="{") if state.state_id == gate.state_id else state for state in rows]
         if corruption == "context":
             context = json.loads(gate.context_after_json)
             assert context["result"] == "False"

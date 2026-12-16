@@ -54,6 +54,7 @@ from elspeth.web.composer.tools.discovery import (
 )
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.sessions.models import blobs_table, sessions_table
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer.test_tools import (
     _aws_s3_source_state,
     _blob_operation,
@@ -299,9 +300,9 @@ def test_file_limit_admits_exactly_the_limit_and_refuses_one_byte_more(tmp_path:
         assert len(render(over_limit, state, context).encode("utf-8")) == impl.max_bytes + 1
 
         with pytest.raises(ToolArgumentError):
-            impl.reports._execute_report_composer_bug(arguments=over_limit, state=state, context=context)
+            call_declared_tool("report_composer_bug", over_limit, state, context)
         assert _blob_rows(engine) == []
-        result = impl.reports._execute_report_composer_bug(arguments=at_limit, state=state, context=context)
+        result = call_declared_tool("report_composer_bug", at_limit, state, context)
         rows = _blob_rows(engine)
 
     assert result.success
@@ -457,7 +458,7 @@ def test_report_over_the_session_quota_fails_without_a_file(tmp_path: Path) -> N
 
 
 def test_handler_refuses_malformed_or_oversize_arguments_without_writing(tmp_path: Path) -> None:
-    """Trust-boundary honesty test for ``_execute_report_composer_bug``.
+    """Exercise admission and the report byte limit through the declaration.
 
     Malformed arguments and a report over the file limit both raise the
     model-readable ToolArgumentError before any file or row is written.
@@ -481,9 +482,9 @@ def test_handler_refuses_malformed_or_oversize_arguments_without_writing(tmp_pat
                 tool_arguments_hash=_ARGUMENTS_HASH,
             )
             with pytest.raises(ToolArgumentError, match="report_composer_bug arguments"):
-                impl.reports._execute_report_composer_bug(arguments={**_arguments(), "summary": 42}, state=_empty_state(), context=context)
+                call_declared_tool("report_composer_bug", {**_arguments(), "summary": 42}, _empty_state(), context)
             with pytest.raises(ToolArgumentError, match="report_composer_bug arguments"):
-                impl.reports._execute_report_composer_bug(arguments=_oversize_file_arguments(impl), state=_empty_state(), context=context)
+                call_declared_tool("report_composer_bug", _oversize_file_arguments(impl), _empty_state(), context)
         with engine.connect() as conn:
             assert conn.execute(select(blobs_table)).all() == []
         assert list(tmp_path.rglob("*")) == []

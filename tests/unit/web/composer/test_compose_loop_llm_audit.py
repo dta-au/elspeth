@@ -262,6 +262,13 @@ def test_provider_reasoning_cycle_degrades_to_fixed_sentinel() -> None:
     assert record.reasoning_details == "<provider-artifact-unavailable>"
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_provider_reasoning_non_finite_numbers_degrade_to_fixed_sentinel(value: float) -> None:
+    record = _record_with_reasoning_artifact({"finite": 1.5, "nested": [value]})
+
+    assert record.reasoning_details == "<provider-artifact-unavailable>"
+
+
 def _nested_json_lists(depth: int) -> object:
     value: object = 0
     for _ in range(depth):

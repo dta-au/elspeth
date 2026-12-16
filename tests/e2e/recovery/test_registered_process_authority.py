@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
-import types
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -61,6 +60,7 @@ from tests.fixtures.landscape import (
     leader_token_for,
     member_token_for,
 )
+from tests.helpers.run_coordination import make_worker_settings
 from tests.helpers.state_engine import capture_state_engine_image
 
 _PROCESS_TIMEOUT_SECONDS = 20.0
@@ -314,7 +314,7 @@ def _join_follower_process(
     ):
         member_token = Orchestrator(db).join_run(
             run_id=run_id,
-            settings=types.SimpleNamespace(),  # type: ignore[arg-type]  # resolved settings are patched at this process boundary
+            settings=make_worker_settings(),
             window_seconds=10**9,
             **_join_inputs(),
         )

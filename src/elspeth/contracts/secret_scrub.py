@@ -31,6 +31,16 @@ def scrub_text_for_audit(text: str) -> str:
     return cast(str, scrub_credential_material(text))
 
 
+def render_exception_for_audit(exc: BaseException) -> str:
+    """Keep a usable, scrubbed message even when a plugin cannot format its error."""
+    try:
+        message = scrub_text_for_audit(str(exc))
+        return message if message.strip() else type(exc).__name__
+    except BaseException:
+        # Failure reporting must preserve the exception that caused it.
+        return type(exc).__name__
+
+
 def scrub_transform_error_reason(reason: TransformErrorReason) -> TransformErrorReason:
     """Return ``reason`` with credential-bearing control evidence redacted."""
     scrubbed = scrub_payload_for_audit(reason)

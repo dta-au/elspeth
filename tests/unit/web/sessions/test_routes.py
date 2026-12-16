@@ -132,6 +132,7 @@ from tests.helpers.composer_operations import (
     settle_sync,
     submit_and_settle,
 )
+from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_USER_TERM
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_check_shape, assert_prompt_guard_wire_payloads
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -574,12 +575,24 @@ def _audit_tool_calls(tool_call_id: str = "call-audit") -> list[dict[str, Any]]:
                 "tool_call_id": tool_call_id,
                 "tool_name": "preview_pipeline",
                 "status": "success",
+                "version_before": 1,
+                "version_after": 1,
                 "arguments_canonical": arguments_canonical,
                 "arguments_hash": hashlib.sha256(arguments_canonical.encode()).hexdigest(),
                 "result_canonical": result_canonical,
                 "result_hash": hashlib.sha256(result_canonical.encode()).hexdigest(),
                 "error_class": None,
                 "error_message": None,
+                "started_at": "2026-05-04T00:00:00+00:00",
+                "finished_at": "2026-05-04T00:00:00+00:00",
+                "latency_ms": 0,
+                "actor": "compose_loop",
+                "cache_hit": False,
+                "error_category": None,
+                "strict_sent": None,
+                "wire_conformant": None,
+                "result_variant": "completed",
+                "display_result_variant": "completed",
             },
         }
     ]
@@ -967,6 +980,7 @@ def _make_app(
     empty_secret_service.list_refs.return_value = []
     empty_secret_service.has_ref.return_value = False
     empty_secret_service.resolve.return_value = None
+    empty_secret_service.has_ref_scoped.return_value = False
     empty_secret_service.resolve_scoped.return_value = None
     app.state.scoped_secret_resolver = ScopedSecretResolver(
         empty_secret_service,
@@ -1555,6 +1569,24 @@ def _install_manual_proposal_handler(app: FastAPI, tmp_path: Path) -> None:
     app.add_exception_handler(ComposerManualProposalFailure, observe_manual_proposal_failure)
 
 
+def _install_stored_review_handlers(app: FastAPI, tmp_path: Path) -> None:
+    """Use the stored-review and audit-integrity handlers registered by ``create_app``."""
+    from contextlib import ExitStack
+
+    from elspeth.web.app import create_app
+    from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+    from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+
+    handler_settings = app.state.settings.model_copy(update={"data_dir": tmp_path / "handler-owner", "composer_boot_probe_enabled": False})
+    handler_app = create_app(handler_settings, process_watchdog_factory=OwnedTestProcessWatchdog)
+    with ExitStack() as cleanup:
+        cleanup.callback(handler_app.state.readiness_probe_runner.close)
+        cleanup.callback(handler_app.state._session_engine_finalizer)
+        cleanup.callback(handler_app.state._auth_audit_finalizer)
+        app.add_exception_handler(EarlierReleaseStoredDataError, handler_app.exception_handlers[EarlierReleaseStoredDataError])
+        app.add_exception_handler(AuditIntegrityError, handler_app.exception_handlers[AuditIntegrityError])
+
+
 async def _create_canonical_pipeline_route_proposal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1804,6 +1836,315 @@ async def test_canonical_pipeline_preparation_timeout_is_sanitized_and_leaves_pr
     assert "SENSITIVE-UPSTREAM-TIMEOUT-BODY" not in response.text
     assert (await service.list_composition_proposals(session_id))[0].status == "pending"
     assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
+
+
+@pytest.mark.asyncio
+async def test_accepting_a_stored_proposal_with_an_earlier_release_review_answers_the_earlier_release_409(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The stored proposal carries the review row an earlier release wrote,
+    # whose decision term this release does not register. Accepting it is
+    # refused as an earlier release's session; the proposal stays pending.
+    from dataclasses import replace
+
+    from elspeth.web.composer.pipeline_proposal import AbsentBase, PipelineProposal
+    from elspeth.web.composer.redaction import redact_tool_call_arguments
+    from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_node
+
+    app, service, pipeline, session_id, creation, _ = await _prepare_canonical_pipeline_route_proposal(
+        tmp_path,
+        monkeypatch,
+        tool_call_id="earlier-release-review",
+    )
+    node = earlier_release_node()
+    pipeline["source"]["on_success"] = node["input"]
+    node["on_success"] = "rows"
+    pipeline["nodes"] = [node]
+    proposal = PipelineProposal.create(pipeline=pipeline, base=AbsentBase(), repair_count=0, skill_hash=stable_hash("planner-skill"))
+    creation = {
+        **creation,
+        "plan": replace(creation["plan"], proposal=proposal),
+        "arguments_redacted_json": redact_tool_call_arguments("set_pipeline", pipeline, telemetry=NoopRedactionTelemetry()),
+    }
+    _install_manual_proposal_handler(app, tmp_path)
+    row = await _create_test_pipeline_composition_proposal(service, **creation)
+    assert row.pipeline_metadata is not None
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/api/sessions/{session_id}/proposals/{row.id}/accept", json={"draft_hash": row.pipeline_metadata.draft_hash}
+        )
+
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert type(body["detail"].pop("request_id")) is str
+    assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    assert (await service.list_composition_proposals(session_id))[0].status == "pending"
+    assert await service.get_current_state(session_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["earlier_release", "null_metadata"])
+async def test_accepting_a_pipeline_proposal_refuses_a_damaged_head(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    damage: str,
+) -> None:
+    # The proposal itself is clean; the head it is bound to is the state an
+    # earlier release wrote. Replacing that head is refused as an earlier
+    # release's session, and the head and proposal stay as they were.
+    from dataclasses import replace
+
+    from sqlalchemy import null, select, update
+
+    from elspeth.web.composer.pipeline_proposal import PipelineProposal, PresentBase, composition_content_hash
+    from elspeth.web.sessions.converters import state_from_committed_record
+    from elspeth.web.sessions.models import composition_states_table, proposal_events_table, session_operation_receipts_table
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+
+    app, service, pipeline, session_id, creation, _ = await _prepare_canonical_pipeline_route_proposal(
+        tmp_path,
+        monkeypatch,
+        tool_call_id="earlier-release-head",
+    )
+    data = earlier_release_state_dict()
+    if damage == "null_metadata":
+        for node in data["nodes"]:
+            node["options"].pop("interpretation_requirements")
+    async with _compose_session_operation_context(service, session_id) as context:
+        head = await service.save_composition_state(
+            session_id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+            session_operation_context=context,
+        )
+    base = PresentBase(state_id=head.id, composition_content_hash=composition_content_hash(state_from_committed_record(head)))
+    proposal = PipelineProposal.create(pipeline=pipeline, base=base, repair_count=0, skill_hash=stable_hash("planner-skill"))
+    creation = {**creation, "plan": replace(creation["plan"], proposal=proposal)}
+    _install_manual_proposal_handler(app, tmp_path)
+    row = await _create_test_pipeline_composition_proposal(service, **creation)
+    assert row.pipeline_metadata is not None
+    if damage == "null_metadata":
+        with service._engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(metadata_=null()))
+    history = await service.get_state_versions(session_id)
+    messages = await service.get_messages(session_id, limit=None)
+    with service._engine.connect() as conn:
+        events = conn.execute(select(proposal_events_table)).all()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/api/sessions/{session_id}/proposals/{row.id}/accept", json={"draft_hash": row.pipeline_metadata.draft_hash}
+        )
+
+    body = response.json()
+    if damage == "null_metadata":
+        assert response.status_code == 500, response.text
+        assert body["error_type"] == "audit_integrity_error"
+    else:
+        assert response.status_code == 409, response.text
+        assert type(body["detail"].pop("request_id")) is str
+        assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    assert (await service.list_composition_proposals(session_id))[0].status == "pending"
+    current = await service.get_current_state(session_id)
+    assert current is not None and current.id == head.id
+    assert await service.get_state_versions(session_id) == history
+    assert await service.get_messages(session_id, limit=None) == messages
+    with service._engine.connect() as conn:
+        assert conn.execute(select(proposal_events_table)).all() == events
+        assert conn.execute(select(session_operation_receipts_table)).first() is None
+
+
+@pytest.mark.asyncio
+async def test_accepting_a_tool_proposal_over_an_earlier_release_head_answers_the_earlier_release_409(tmp_path: Path) -> None:
+    # The head is the state an earlier release wrote, holding a decision review
+    # whose term this release does not register. The stored tool call
+    # re-executes over it and is refused as an earlier release's session; the
+    # proposal stays pending and the head is not replaced.
+    from sqlalchemy import select
+
+    from elspeth.web.sessions.models import proposal_events_table, session_operation_receipts_table
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+
+    app, service = _make_app(tmp_path)
+    _install_stored_review_handlers(app, tmp_path)
+    session = await service.create_session("alice", "Earlier release", "local")
+    data = earlier_release_state_dict()
+    async with _compose_session_operation_context(service, session.id) as context:
+        head = await service.save_composition_state(
+            session.id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+            session_operation_context=context,
+        )
+    arguments = {"patch": {"name": "Renamed"}}
+    proposal = await _create_test_composition_proposal(
+        service,
+        session_id=session.id,
+        tool_call_id="call_set_metadata",
+        tool_name="set_metadata",
+        summary="Rename the pipeline.",
+        rationale="Requested by the operator.",
+        affects=("graph",),
+        arguments_json=arguments,
+        arguments_redacted_json=arguments,
+        base_state_id=head.id,
+        actor="composer-web:user:alice",
+    )
+
+    history = await service.get_state_versions(session.id)
+    messages = await service.get_messages(session.id, limit=None)
+    with service._engine.connect() as conn:
+        events = conn.execute(select(proposal_events_table)).all()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(f"/api/sessions/{session.id}/proposals/{proposal.id}/accept", json={})
+
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert type(body["detail"].pop("request_id")) is str
+    assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    assert (await service.list_composition_proposals(session.id))[0].status == "pending"
+    current = await service.get_current_state(session.id)
+    assert current is not None and current.id == head.id
+    assert await service.get_state_versions(session.id) == history
+    assert await service.get_messages(session.id, limit=None) == messages
+    with service._engine.connect() as conn:
+        assert conn.execute(select(proposal_events_table)).all() == events
+        assert conn.execute(select(session_operation_receipts_table)).first() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target_review", "pending_terms", "expected_status"),
+    [
+        pytest.param("earlier_release", (), 409, id="target_checkpoint"),
+        pytest.param(None, (EARLIER_RELEASE_USER_TERM,), 409, id="pending_event"),
+        pytest.param(None, (b"corrupt",), 500, id="corrupt_pending_event_only"),
+        pytest.param("nontext", (), 500, id="nontext_checkpoint_term"),
+        pytest.param("null_metadata", (), 500, id="null_metadata"),
+    ],
+)
+async def test_revert_refuses_unreadable_or_earlier_release_reviews_before_reservation(
+    tmp_path: Path, target_review: str | None, pending_terms: tuple[str | bytes, ...], expected_status: int
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import func, insert, null, select, update
+
+    from elspeth.contracts.composer_interpretation import (
+        InterpretationChoice,
+        InterpretationKind,
+        InterpretationSource,
+        InterpretationSurfaceOrigin,
+    )
+    from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+    from elspeth.web.sessions.models import composition_states_table, interpretation_events_table, session_operation_receipts_table
+    from elspeth.web.sessions.state_envelope import envelope_state_column
+    from tests.helpers.earlier_release_reviews import (
+        EARLIER_RELEASE_NODE_ID,
+        EARLIER_RELEASE_PUBLIC_DETAIL,
+        earlier_release_node,
+        earlier_release_row,
+        earlier_release_state_dict,
+    )
+
+    app, service = _make_app(tmp_path)
+    _install_stored_review_handlers(app, tmp_path)
+    session = await service.create_session("alice", "Earlier release", "local")
+    data = earlier_release_state_dict()
+    target = await _save_test_composition_state(
+        service,
+        session.id,
+        CompositionStateData(
+            sources=data["sources"],
+            nodes=data["nodes"],
+            edges=data["edges"],
+            outputs=data["outputs"],
+            metadata_=data["metadata"],
+            is_valid=False,
+        )
+        if target_review == "earlier_release"
+        else CompositionStateData(metadata_={"name": "Clean target", "description": ""}),
+        provenance="session_seed",
+    )
+    head = await _save_test_composition_state(
+        service,
+        session.id,
+        CompositionStateData(metadata_={"name": "Clean", "description": ""}, is_valid=True),
+        provenance="session_seed",
+    )
+    with app.state.session_engine.begin() as conn:
+        if target_review == "null_metadata":
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(target.id)).values(metadata_=null()))
+        elif target_review == "nontext":
+            node = earlier_release_node()
+            node["options"][INTERPRETATION_REQUIREMENTS_KEY][0]["user_term"] = 17
+            conn.execute(
+                update(composition_states_table)
+                .where(composition_states_table.c.id == str(target.id))
+                .values(nodes=envelope_state_column([node]))
+            )
+        created_at = datetime.now(UTC)
+        for index, term in enumerate(pending_terms):
+            conn.execute(
+                insert(interpretation_events_table).values(
+                    id=str(uuid.uuid4()),
+                    session_id=str(session.id),
+                    composition_state_id=str(head.id),
+                    affected_node_id=EARLIER_RELEASE_NODE_ID,
+                    tool_call_id=f"pending-review-{index}",
+                    user_term=term,
+                    kind=InterpretationKind.PIPELINE_DECISION.value,
+                    llm_draft=earlier_release_row()["draft"],
+                    choice=InterpretationChoice.PENDING.value,
+                    created_at=created_at + timedelta(microseconds=index),
+                    actor="alice",
+                    interpretation_source=InterpretationSource.USER_APPROVED.value,
+                    surface_origin=InterpretationSurfaceOrigin.STATE_REVERT.value,
+                )
+            )
+
+    history_before = await service.get_state_versions(session.id)
+    messages_before = await service.get_messages(session.id, limit=None)
+    with app.state.session_engine.connect() as conn:
+        events_before = conn.execute(select(interpretation_events_table)).all()
+    revert = {"operation_id": str(uuid.uuid4()), "state_id": str(target.id)}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first = await client.post(f"/api/sessions/{session.id}/state/revert", json=revert)
+        repeat = await client.post(f"/api/sessions/{session.id}/state/revert", json=revert)
+
+    for response in (first, repeat):
+        assert response.status_code == expected_status, response.text
+        body = response.json()
+        if expected_status == 409:
+            assert type(body["detail"].pop("request_id")) is str
+            assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+        else:
+            assert body["error_type"] == "audit_integrity_error"
+    current = await service.get_current_state(session.id)
+    assert current is not None and current.id == head.id
+    assert [record.id for record in history_before] == [target.id, head.id]
+    assert await service.get_state_versions(session.id) == history_before
+    assert await service.get_messages(session.id, limit=None) == messages_before
+    with app.state.session_engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
+        assert conn.execute(select(interpretation_events_table)).all() == events_before
 
 
 @pytest.mark.asyncio
@@ -2489,7 +2830,11 @@ def test_canonical_pipeline_accept_terminalizes_audited_executor_failure(
     def failing_execute(*args: Any, **kwargs: Any):
         result = original_execute(*args, **kwargs)
         if failure_mode == "validation":
-            return replace(result, success=False)
+            assert result.success
+            updated_state = replace(result.updated_state, outputs=())
+            validation = updated_state.validate()
+            assert not validation.is_valid
+            return replace(result, updated_state=updated_state, validation=validation)
         return replace(
             result,
             updated_state=CompositionState(
@@ -2512,14 +2857,15 @@ def test_canonical_pipeline_accept_terminalizes_audited_executor_failure(
     assert terminal_row.row.status == "rejected"
     events = asyncio.run(service.list_proposal_events(session_id))
     assert events[-1].payload["reason_code"] == reason_code
-    assert events[-1].payload["dispatch"] is not None
     audit_messages = [message for message in asyncio.run(service.get_messages(session_id, limit=None)) if message.role == "audit"]
     assert len(audit_messages) == 2
     assert all(message.tool_calls is not None and len(message.tool_calls) == 1 for message in audit_messages)
     by_kind = {message.tool_calls[0]["_kind"]: message for message in audit_messages}
     assert set(by_kind) == {DIAGNOSTIC_EVIDENCE_KIND, "audit"}
-    invocation = by_kind["audit"].tool_calls[0]["invocation"]
+    envelope = by_kind["audit"].tool_calls[0]
+    invocation = envelope["invocation"]
     assert invocation["tool_call_id"] == f"canonical-{failure_mode}-call"
+    assert invocation["status"] == "success"
     evidence = ComposerDiagnosticEvidence.from_envelope(
         by_kind[DIAGNOSTIC_EVIDENCE_KIND].tool_calls[0],
         expected_session_id=str(session_id),
@@ -2528,8 +2874,13 @@ def test_canonical_pipeline_accept_terminalizes_audited_executor_failure(
     assert evidence.tool_name == "set_pipeline" and evidence.status == invocation["status"]
     assert invocation["result_canonical"] is not None
     result_payload = json.loads(invocation["result_canonical"])
+    assert result_payload["success"] is True
+    if failure_mode == "validation":
+        assert result_payload["validation"]["is_valid"] is False
     assert result_payload["pipeline_content_hash_schema"] == "composer.pipeline-dispatch-result.v1"
-    assert events[-1].payload["dispatch"]["result_hash"] == invocation["result_hash"]
+    assert deep_thaw(events[-1].payload["dispatch"]) == (
+        commit_module.PipelineDispatchAuditBinding.from_persisted_envelope(deep_thaw(envelope)).to_dict()
+    )
 
 
 def _capture_pipeline_cancellations(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.CancelledError]:
@@ -2590,6 +2941,47 @@ async def test_canonical_pipeline_cancel_then_prepare_failure_terminalizes_befor
 
 
 @pytest.mark.asyncio
+async def test_canonical_pipeline_executor_refusal_is_persisted_without_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from elspeth.web.composer import pipeline_commit
+    from elspeth.web.composer.tools._common import _failure_result
+
+    app, service, _, session_id, row, endpoint = await _create_canonical_pipeline_route_proposal(
+        tmp_path, monkeypatch, tool_call_id="canonical-executor-refusal"
+    )
+
+    def refuse(_tool_name, _arguments, state, _catalog, **_kwargs):
+        return _failure_result(state, "Executor rejected the source.", error_code="source_path_policy_invalid")
+
+    # Keep candidate construction, audited dispatch, and route settlement real.
+    monkeypatch.setattr(pipeline_commit, "execute_tool", refuse)
+    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client:
+        response = await client.post(endpoint, json={"draft_hash": row.pipeline_metadata.draft_hash})
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == "pipeline proposal failed current executor validation"
+    assert (await service.list_composition_proposals(session_id))[0].status == "rejected"
+    terminal = (await service.list_proposal_events(session_id))[-1].payload
+    assert terminal["reason_code"] == "validation_failed"
+    assert terminal["dispatch"] is None
+    messages = await service.get_messages(session_id, limit=None)
+    stored = _single_tool_audit_cohort(messages, session_id, row.tool_call_id)
+    assert stored.tool_calls[0]["invocation"]["status"] == "failed"
+    assert "pipeline_content_hash" not in json.loads(stored.content)
+    (private_envelope,) = [
+        envelope for message in messages for envelope in message.tool_calls or () if envelope["_kind"] == DIAGNOSTIC_EVIDENCE_KIND
+    ]
+    private = ComposerDiagnosticEvidence.from_envelope(
+        private_envelope, expected_session_id=str(session_id), expected_tool_call_id=row.tool_call_id
+    )
+    assert private.result.content is not None
+    assert json.loads(private.result.content)["success"] is False
+    assert "pipeline_content_hash" not in json.loads(private.result.content)
+
+
+@pytest.mark.asyncio
 async def test_canonical_pipeline_cancel_then_prepare_failure_preserves_binding_cleanup_failure_as_cause(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2616,7 +3008,8 @@ async def test_canonical_pipeline_cancel_then_prepare_failure_preserves_binding_
     invocation = finish_success(
         audit,
         result_payload={
-            "success": False,
+            "success": True,
+            "validation": {"is_valid": False},
             "pipeline_content_hash_schema": "composer.pipeline-dispatch-result.v1",
             "pipeline_content_hash": stable_hash({"executor": "validation-failed"}),
         },
@@ -2718,12 +3111,8 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from elspeth.core.canonical import stable_hash as canonical_stable_hash
     from elspeth.web.composer.audit import begin_dispatch, finish_success
-    from elspeth.web.composer.pipeline_commit import (
-        PipelineCommitError,
-        PipelineDispatchAuditBinding,
-    )
+    from elspeth.web.composer.pipeline_commit import PipelineCommitError
     from elspeth.web.sessions.routes.composer import pipeline_settlement as proposal_routes
 
     app, service, pipeline, session_id, row, endpoint = await _create_canonical_pipeline_route_proposal(
@@ -2756,22 +3145,8 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
         result_payload=failed_result,
         version_after=0,
     )
-    executor_hash = canonical_stable_hash({"executor": "validation-failed"})
-    rebound_invocation = finish_success(
-        audit,
-        result_payload={
-            **failed_result,
-            "pipeline_content_hash_schema": "composer.pipeline-dispatch-result.v1",
-            "pipeline_content_hash": executor_hash,
-        },
-        version_after=0,
-    )
-    dispatch = PipelineDispatchAuditBinding.from_invocation(rebound_invocation)
-
     delivered = _capture_pipeline_cancellations(monkeypatch)
-    original_failure = PipelineCommitError(
-        "executor validation failed", code="VALIDATION_FAILED", invocation=rebound_invocation, dispatch=dispatch
-    )
+    original_failure = PipelineCommitError("executor validation failed", code="VALIDATION_FAILED", invocation=recorder_invocation)
 
     async def fail_after_dispatch(*, recorder, **_kwargs: Any):
         recorder.record(recorder_invocation)
@@ -2810,14 +3185,9 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
     assert audit_messages[0].tool_calls is not None
     persisted_envelope = audit_messages[0].tool_calls[0]
     persisted_invocation = persisted_envelope["invocation"]
-    assert terminal["dispatch"] == {
-        "tool_call_id": persisted_invocation["tool_call_id"],
-        "tool_name": persisted_invocation["tool_name"],
-        "status": persisted_invocation["status"],
-        "arguments_hash": persisted_invocation["arguments_hash"],
-        "result_hash": persisted_invocation["result_hash"],
-    }
-    assert persisted_invocation["result_hash"] == dispatch.result_hash
+    assert terminal["dispatch"] is None
+    assert persisted_invocation["status"] == "failed"
+    assert "pipeline_content_hash" not in json.loads(persisted_invocation["result_canonical"])
 
 
 @pytest.mark.asyncio
@@ -5832,6 +6202,49 @@ class TestMessageRoutes:
                 },
             }
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("historical_envelope", [True, False], ids=["historical", "current-primary"])
+    async def test_get_messages_refuses_pre_0821_refusal_envelope(self, tmp_path, historical_envelope: bool) -> None:
+        app, service = _make_app(tmp_path)
+        session = await service.create_session("alice", "Refused tool", "local")
+        call_id = "call-refused"
+        content = '{"success":false}'
+        assistant = await service.add_message(
+            session.id,
+            "assistant",
+            "Checking a node.",
+            tool_calls=[{"id": call_id, "type": "function", "function": {"name": "preview_pipeline", "arguments": "{}"}}],
+            writer_principal="compose_loop",
+        )
+        envelopes = _audit_tool_calls(call_id) if historical_envelope else None
+        if envelopes is not None:
+            invocation = envelopes[0]["invocation"]
+            invocation["result_canonical"] = content
+            invocation["result_hash"] = hashlib.sha256(content.encode()).hexdigest()
+            invocation["version_before"] = invocation["version_after"] = 0
+        await service.add_message(
+            session.id,
+            "tool",
+            content,
+            tool_calls=envelopes,
+            tool_call_id=call_id,
+            parent_assistant_id=assistant.id,
+            writer_principal="compose_loop",
+        )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get(f"/api/sessions/{session.id}/messages")
+        if historical_envelope:
+            assert response.status_code == 409, response.text
+            assert response.json() == {
+                "detail": {
+                    "code": "session_conversation_earlier_release",
+                    "message": "This session was recorded by an earlier release. Start a new session to continue in this release.",
+                }
+            }
+        else:
+            assert response.status_code == 200, response.text
+            assert response.json()[0]["tool_calls"][0]["outcome"] == "rejected"
 
     def test_get_messages_hides_audit_tool_rows_from_chat_response(self, tmp_path) -> None:
         app, service = _make_app(tmp_path)
@@ -9573,6 +9986,9 @@ async def test_runtime_preflight_for_state_threads_session_id_to_validate_pipeli
     assert seen_kwargs == [
         {
             "secret_service": None,
+            # The helper forwards its deferral context as is; this call
+            # supplies none, so validation stays strict.
+            "deferred_secret_values": None,
             # Derived inside the helper from settings.secret_wiring_allowlist
             # (elspeth-f3c1aafd25); empty allowlist = deny-by-default policy.
             "secret_wiring_policy": SecretWiringPolicy(rules=()),

@@ -34,6 +34,7 @@ from elspeth.web.composer.tutorial_service import _run_live_tutorial
 from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
+from elspeth.web.execution.errors import NoCompositionStateError
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.execution.routes import create_execution_router
@@ -63,7 +64,7 @@ async def test_tutorial_uses_application_execution_obligation_before_state_refus
     app.state.execution_service = actual.service
     app.state.execution_lease_release_registry = actual.registry
     request = Request({"type": "http", "app": app})
-    with pytest.raises(ValueError, match=r"state|State"):
+    with pytest.raises(NoCompositionStateError, match="No composition state exists"):
         await _run_live_tutorial(
             request=request,
             user=UserIdentity(user_id="tutorial-user", username="tutorial-user"),
@@ -749,7 +750,7 @@ def _hold_actual_run_read(monkeypatch, actual, fault=None):
     engine = actual.sessions._engine
     original = engine.begin
     original_run_sync = SessionServiceImpl._run_sync
-    read_codes = [code for code in SessionServiceImpl.get_run.__code__.co_consts if isinstance(code, CodeType) and code.co_name == "_sync"]
+    read_codes = [code for code in SessionServiceImpl.find_run.__code__.co_consts if isinstance(code, CodeType) and code.co_name == "_sync"]
     assert len(read_codes) == 1
     read_code = read_codes[0]
     in_run_read = ContextVar("execute_control_actual_run_read", default=False)

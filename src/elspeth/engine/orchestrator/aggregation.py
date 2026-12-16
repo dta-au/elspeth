@@ -22,13 +22,14 @@ from elspeth.engine.orchestrator.outcomes import accumulate_row_outcomes
 from elspeth.engine.orchestrator.ports import AggregationProcessorPort
 from elspeth.engine.orchestrator.run_state import AggNodeEntry, PendingTokenMap
 from elspeth.engine.orchestrator.types import (
+    EMPTY_AGGREGATION_FLUSH_RESULT,
     AggregationFlushResult,
     ExecutionCounters,
     PipelineConfig,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from elspeth.contracts import TransformProtocol
     from elspeth.contracts.plugin_context import PluginContext
@@ -106,7 +107,7 @@ def check_aggregation_timeouts(
     processor: AggregationProcessorPort,
     ctx: PluginContext,
     pending_tokens: PendingTokenMap,
-    agg_transform_lookup: dict[str, AggNodeEntry] | None = None,
+    agg_transform_lookup: Mapping[str, AggNodeEntry] | None = None,
 ) -> AggregationFlushResult:
     """Check and flush any aggregations whose timeout has expired.
 
@@ -135,7 +136,7 @@ def check_aggregation_timeouts(
         AggregationFlushResult with counts for succeeded, failed, routed,
         quarantined, coalesced, forked, expanded, buffered rows and routed_destinations
     """
-    counters = ExecutionCounters()
+    counters: ExecutionCounters | None = None
 
     for agg_node_id_str, agg_settings in config.aggregation_settings.items():
         if shutdown_requested(ctx.shutdown_event):
@@ -178,6 +179,8 @@ def check_aggregation_timeouts(
             trigger_type=trigger_type,
         )
 
+        if counters is None:
+            counters = ExecutionCounters()
         _process_flush_results(
             completed_results,
             work_items,
@@ -187,7 +190,7 @@ def check_aggregation_timeouts(
             pending_tokens,
         )
 
-    return counters.to_flush_result()
+    return EMPTY_AGGREGATION_FLUSH_RESULT if counters is None else counters.to_flush_result()
 
 
 def flush_remaining_aggregation_buffers(

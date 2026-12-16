@@ -1396,15 +1396,15 @@ def test_check_judge_coverage_skips_standalone_legacy_allow_classes_shape(tmp_pa
 def test_check_judge_coverage_skips_standalone_custom_entries_shape(tmp_path: Path) -> None:
     """Custom governance ``entries:`` manifests are not judgeable allow_hits.
 
-    The telemetry-backfill trailer allowlist stores commit SHA exemptions under
-    ``entries:``. Those records are audited by their own CI backstop and should
-    not fail the allowlist-judge metadata gate.
+    A governance manifest may store records (for example commit SHA
+    exemptions) under ``entries:``. Those records are audited by their own
+    gate and must not fail the allowlist-judge metadata gate.
     """
     subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
     subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "t@e.com"], check=True)
     subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "T"], check=True)
     enforce_root = tmp_path / "config" / "cicd"
-    custom = enforce_root / "enforce_telemetry_backfill_trailer"
+    custom = enforce_root / "enforce_custom_manifest"
     custom.mkdir(parents=True)
     (custom / "cohorts.yaml").write_text(
         textwrap.dedent("""\

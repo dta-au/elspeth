@@ -7,6 +7,7 @@ from types import MappingProxyType
 import pytest
 
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.catalog.schemas import PluginSchemaInfo
 from elspeth.web.composer.planner_authoring_aids import (
     SchemaContractProjectionUnsupported,
@@ -38,7 +39,7 @@ def schema() -> PluginSchemaInfo:
                 {"name": "odd/name ☃", "kind": "text", "required": True, "label": "A label", "default": {"nested": [None, 2.5, True]}}
             ]
         },
-        composer_hints=("Use exact fields",),
+        composer_hints=(ComposerHint("Use exact fields"),),
     )
 
 

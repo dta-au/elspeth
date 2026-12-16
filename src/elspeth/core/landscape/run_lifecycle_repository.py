@@ -29,7 +29,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.auth import AuthProviderType
-from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_run_mode_resumable
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
     CoordinationToken,
@@ -1082,10 +1082,12 @@ class RunLifecycleRepository:
             for row in source_states
             if str(row.lifecycle_state) not in SOURCE_COMPLETE_LIFECYCLE_STATES
         }
-        checkpoint_exists = bool(
-            conn.execute(select(select(checkpoints_table.c.checkpoint_id).where(checkpoints_table.c.run_id == run_id).exists())).scalar()
-        )
+        checkpoint = select(checkpoints_table.c.checkpoint_id).where(checkpoints_table.c.run_id == run_id).exists()
+        mode, checkpoint_exists = conn.execute(select(runs_table.c.run_mode, checkpoint).where(runs_table.c.run_id == run_id)).one()
         non_resumable_arms: list[str] = []
+        mode_check = check_stored_run_mode_resumable(run_id, RunMode(mode))
+        if mode_check.cause is not None:
+            non_resumable_arms.append(mode_check.cause.value)
         if not checkpoint_exists:
             non_resumable_arms.append("no_checkpoint")
         if not source_states:
@@ -1111,6 +1113,7 @@ class RunLifecycleRepository:
         run is non-resumable, tested arm for arm against the structural
         refusals a future resume would hit (``engine/orchestrator/resume.py``):
 
+        - non-live run mode             → no mode-aware resume exists;
         - no checkpoint rows            → no resume point exists;
         - no ``run_sources`` records    → ``EmptyResumeStateError``;
         - any source lifecycle outside ``SOURCE_COMPLETE_LIFECYCLE_STATES``

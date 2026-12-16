@@ -24,6 +24,7 @@ from elspeth.web.required_work import (
     RequiredWorkSource,
 )
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_wire_payload
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer.test_llm_sampling_config import _settings
 from tests.unit.web.composer.test_prompt_guard_admission import _checks
 from tests.unit.web.sessions.test_token_usage_adapters import _ledger, _quota_service
@@ -341,7 +342,7 @@ async def test_actual_advisor_producer_retains_complete_audit_without_recorder(t
     with prompt_guard_user_scope(user_prompt):
         task = asyncio.create_task(
             advisor._call_advisor_with_audit(
-                {"trigger": "reactive", "problem_summary": "Review source fields", "recent_errors": [], "attempted_actions": []},
+                advisor_request(problem_summary="Review source fields"),
                 recorder=None,
                 timeout=5,
                 provider_owner=owner,
@@ -453,7 +454,7 @@ async def test_actual_planner_producer_uses_physical_sdk_and_settles_failed_call
             ),
             lifecycle=_lifecycle(),
             recorder=recorder,
-            candidate_finalizer=lambda candidate: candidate,
+            candidate_finalizer=lambda _before, _candidate: None,
             provider_service=service,
             provider_owner=owner,
         )

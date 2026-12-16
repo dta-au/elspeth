@@ -291,7 +291,16 @@ async def cancel_composer_operation(
     return result
 
 
-@router.get("/{session_id}/operations/{operation_id}/stream")
+@router.get(
+    "/{session_id}/operations/{operation_id}/stream",
+    response_class=Response,
+    responses={
+        200: {
+            "description": "Composer status, progress, heartbeat and terminal events.",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        }
+    },
+)
 async def stream_operation(
     session_id: UUID, operation_id: UUID, request: Request, user: Annotated[UserIdentity, Depends(require_pipeline_user)]
 ) -> BoundedComposerStreamResponse:

@@ -725,7 +725,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
     name = "aws_s3"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ef42f750a3679d1f"
+    source_file_hash: str | None = "sha256:d8f7d0fa5521bd4d"
     config_model = AWSS3SinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -805,6 +805,8 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
             allow_coercion=False,
         )
         self.input_schema = self._schema_class
+        if self._format == "csv":
+            self.declared_header_fields = frozenset(self.input_schema.model_fields)
         self.declared_required_fields = self._schema_config.get_effective_required_fields()
         self._s3_client: _S3Client | None = None
         self._closed = False

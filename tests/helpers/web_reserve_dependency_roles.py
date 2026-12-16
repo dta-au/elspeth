@@ -2,6 +2,60 @@
 
 import ast
 import builtins
+import tomllib
+from functools import cache
+from pathlib import Path
+
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
+
+# PEP 649: from Python 3.14 a definition's annotations are not evaluated when
+# the definition runs, the same as under ``from __future__ import annotations``.
+_DEFERRED_ANNOTATIONS_FROM = Version("3.14")
+
+
+def requires_python_defers_annotations(requires_python):
+    """True only when every interpreter the spec admits defers annotations.
+
+    Only a ``>=`` clause at or above 3.14 bounds every admitted version; any
+    other spelling is read as admitting an evaluating interpreter.
+    """
+    return any(
+        clause.operator == ">=" and Version(clause.version) >= _DEFERRED_ANNOTATIONS_FROM for clause in SpecifierSet(requires_python)
+    )
+
+
+@cache
+def declared_floor_defers_annotations():
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8"))
+    return requires_python_defers_annotations(pyproject["project"]["requires-python"])
+
+
+def signature_annotations(fn):
+    arguments = (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg)
+    annotations = [argument.annotation for argument in arguments if argument is not None and argument.annotation is not None]
+    if fn.returns is not None:
+        annotations.append(fn.returns)
+    return annotations
+
+
+def annotations_deferred(helper, unit):
+    return helper["_postponed_annotations"](unit) or declared_floor_defers_annotations()
+
+
+def role_definition_expressions(helper, unit, fn):
+    """Definition-time expressions for role classification only.
+
+    Decorators and defaults always run at definition. Signature annotations
+    run there only when the module neither postpones them nor sits on a
+    deferring interpreter floor, so a type-only reference never seeds an
+    origin. Proof preconditions keep their own reading of the module.
+    """
+    expressions = helper["_definition_expressions"](unit, fn)
+    if not annotations_deferred(helper, unit):
+        return expressions
+    deferred = {id(annotation) for annotation in signature_annotations(fn)}
+    return [expression for expression in expressions if id(expression) not in deferred]
 
 
 def module_name(path):
@@ -52,7 +106,8 @@ def family_dependency_roles(units, helper):
 
     Imported identities are exact import binding targets, not terminal reexport
     identities. SOURCE4 must resolve/reject their aliases and relevant effects.
-    Definition annotations outside postponed modules remain executed effects.
+    Definition annotations are executed effects only in a module that neither
+    postpones them nor sits on a deferring interpreter floor.
     """
     failures, roots = helper["family_failures"](units)
     semantic_requirements = helper["semantic_dependency_requirements"](units)
@@ -159,10 +214,10 @@ def family_dependency_roles(units, helper):
                 body = retained[:4]
             for statement in body:
                 visitor.visit(statement)
-            # Body arguments/locals do not bind definition expressions. In a
-            # non-postponed annotation `owner: owner()`, the callee is global.
+            # Body arguments/locals do not bind definition expressions. In an
+            # evaluated annotation `owner: owner()`, the callee is global.
             definition_visitor = ExecutionNames()
-            for expression in helper["_definition_expressions"](unit, fn):
+            for expression in role_definition_expressions(helper, unit, fn):
                 definition_visitor.visit(expression)
             for name in visitor.names - local:
                 identity = bindings[name][0] if name in bindings else "builtins." + name if name in vars(builtins) else module + "." + name
@@ -170,12 +225,8 @@ def family_dependency_roles(units, helper):
                 if name in visitor.members:
                     member_uses.setdefault(identity, set()).update(visitor.members[name])
             nonexecuting = [node.annotation for statement in body for node in ast.walk(statement) if isinstance(node, ast.AnnAssign)]
-            if helper["_postponed_annotations"](unit):
-                nonexecuting.extend(
-                    arg.annotation for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs) if arg.annotation is not None
-                )
-                if fn.returns is not None:
-                    nonexecuting.append(fn.returns)
+            if annotations_deferred(helper, unit):
+                nonexecuting.extend(signature_annotations(fn))
             for expression in nonexecuting:
                 for node in ast.walk(expression):
                     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in local:
@@ -215,7 +266,7 @@ def family_dependency_roles(units, helper):
                 }
             )
         visitor = ExecutionNames()
-        for expression in helper["_definition_expressions"](unit, fn):
+        for expression in role_definition_expressions(helper, unit, fn):
             visitor.visit(expression)
         for name in visitor.names:
             identity = bindings[name][0] if name in bindings else "builtins." + name if name in vars(builtins) else module + "." + name

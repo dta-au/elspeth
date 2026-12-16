@@ -18,12 +18,18 @@ from uuid import UUID
 from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_FALLBACK_BYTES_PER_TOKEN, escaped_bytes
 from elspeth.web.composer.control_messages import replay_composer_control_message
 from elspeth.web.composer.prompt_guard_rendering import JsonPath, _json_inspection_text, json_content_parts
+from elspeth.web.composer.stored_tool_invocation import (
+    StoredToolInvocation,
+    is_stored_tool_invocation_envelope,
+    read_recorded_variant,
+)
 from elspeth.web.composer.visible_tool_event import (
     VISIBLE_RESPONSE_GAP_KIND,
     VISIBLE_TOOL_EVENT_KIND,
@@ -111,8 +117,37 @@ def _wire_event(message: Mapping[str, Any], event_id: str) -> dict[str, Any]:
         if type(call_id) is not str:
             raise AuditIntegrityError("Visible tool result lacks its exact request identity")
         event["tool_call_id"] = call_id
+        if TOOL_RESULT_ORIGIN_KEY not in message:
+            raise AuditIntegrityError("Visible tool result lacks its origin record")
+        origin = message[TOOL_RESULT_ORIGIN_KEY]
+        if type(origin) is not ToolResultOrigin:
+            raise AuditIntegrityError("Visible tool result has an invalid origin record")
+        if type(content) is not str:
+            raise AuditIntegrityError("Visible tool result lacks serialized content")
+        event["tool_name"] = origin.tool_name
+        event["result_variant"] = origin.variant.value
         event["primary_delivery"] = "not_yet_confirmed_by_a_successful_prepared_request"
     return event
+
+
+def _transcript_invocation(invocation: StoredToolInvocation) -> dict[str, JsonValue]:
+    projected: dict[str, JsonValue] = {
+        "tool_call_id": invocation.tool_call_id,
+        "tool_name": invocation.tool_name,
+        "status": invocation.status.value,
+        "arguments_canonical": invocation.arguments_canonical,
+        "arguments_hash": invocation.arguments_hash,
+    }
+    if invocation.result_canonical is not None:
+        projected["result_canonical"] = invocation.result_canonical
+        projected["result_hash"] = invocation.result_hash
+    if invocation.result_variant is not None:
+        projected["result_variant"] = invocation.result_variant.value
+    if invocation.error_class is not None:
+        projected["error_class"] = invocation.error_class
+    if invocation.error_message is not None:
+        projected["error_message"] = invocation.error_message
+    return projected
 
 
 @final
@@ -291,16 +326,10 @@ class AdvisorTranscriptHistory:
                     raise AuditIntegrityError("Visible response coverage lacks its exact public Composer audit")
                 validate_visible_response_gap(response_gaps[0], public_calls[0])
             visible_envelopes = [envelope for envelope in row.tool_calls or () if envelope.get("_kind") == VISIBLE_TOOL_EVENT_KIND]
-            invocation_envelopes = [
-                envelope for envelope in row.tool_calls or () if envelope.get("_kind") == "audit" and "invocation" in envelope
-            ]
-            public_invocations = (
-                bool(invocation_envelopes)
-                and len(invocation_envelopes) + len(visible_envelopes) == len(row.tool_calls or ())
-                and all(
-                    envelope.get("_kind") == "audit" and isinstance(envelope.get("invocation"), Mapping)
-                    for envelope in invocation_envelopes
-                )
+            invocation_envelopes = [envelope for envelope in row.tool_calls or () if is_stored_tool_invocation_envelope(envelope)]
+            stored_invocations = [StoredToolInvocation.from_envelope(envelope) for envelope in invocation_envelopes]
+            public_invocations = bool(invocation_envelopes) and len(invocation_envelopes) + len(visible_envelopes) == len(
+                row.tool_calls or ()
             )
             if row.role == "audit" and row.tool_calls is not None and len(row.tool_calls) == 1:
                 envelope = row.tool_calls[0]
@@ -410,81 +439,66 @@ class AdvisorTranscriptHistory:
                 event["parent_assistant_id"] = str(row.parent_assistant_id) if row.parent_assistant_id is not None else None
                 event["history_availability"] = "stored_projection_original_result_bytes_unavailable"
                 event["primary_delivery"] = "historical_provider_delivery_not_reconstructed"
+                parent = next(
+                    (item for item in events if isinstance(item, dict) and item["event_id"] == str(row.parent_assistant_id)), None
+                )
+                matches = (
+                    [call for call in parent.get("tool_calls", []) if call["tool_call_id"] == row.tool_call_id]
+                    if parent is not None and parent["writer_principal"] == "compose_loop"
+                    else []
+                )
+                if len(matches) == 1:
+                    event["tool_name"] = matches[0]["tool_name"]
+                public_record = None
                 if invocation_envelopes:
-                    # Legacy invocation rows carry the actual tool event, not
-                    # a provider-request snapshot. Validate both canonical
-                    # bindings before projecting their already-redacted bytes.
-                    invocations = []
-                    for envelope in invocation_envelopes:
-                        if envelope.get("_kind") != "audit" or not isinstance(envelope.get("invocation"), Mapping):
-                            raise AuditIntegrityError("Historical tool row has unsupported audit provenance")
-                        invocation = envelope["invocation"]
-                        if (
-                            type(invocation.get("tool_call_id")) is not str
-                            or type(invocation.get("tool_name")) is not str
-                            or invocation.get("status") not in {"success", "arg_error", "plugin_crash", "cancelled"}
-                            or invocation.get("session_id") not in {None, session_id}
-                            or (row.tool_call_id is not None and invocation.get("tool_call_id") != row.tool_call_id)
-                        ):
-                            raise AuditIntegrityError("Historical tool audit belongs to a different session or call")
-                        for stem in ("arguments", "result"):
-                            canonical = invocation.get(stem + "_canonical")
-                            digest = invocation.get(stem + "_hash")
-                            if canonical is None and digest is None and stem == "result":
-                                continue
-                            if type(canonical) is not str or hashlib.sha256(canonical.encode()).hexdigest() != digest:
-                                raise AuditIntegrityError("Historical tool audit canonical binding is invalid")
-                        invocations.append(
-                            {
-                                key: invocation[key]
-                                for key in (
-                                    "tool_call_id",
-                                    "tool_name",
-                                    "status",
-                                    "arguments_canonical",
-                                    "result_canonical",
-                                    "arguments_hash",
-                                    "result_hash",
-                                    "error_class",
-                                    "error_message",
-                                )
-                                if key in invocation
-                            }
-                        )
+                    if any(
+                        invocation.session_id not in {None, session_id}
+                        or (row.tool_call_id is not None and invocation.tool_call_id != row.tool_call_id)
+                        for invocation in stored_invocations
+                    ):
+                        raise AuditIntegrityError("Historical tool audit belongs to a different session or call")
+                    invocations = [_transcript_invocation(invocation) for invocation in stored_invocations]
                     event["legacy_invocations"] = invocations
                     event["invocation_provenance"] = "public_canonical_audit_without_parent_protocol"
-                    if len(invocations) == 1 and row.content == invocations[0].get("result_canonical"):
-                        del event["content"]
-                        event["content_ref"] = "legacy_invocations[0].result_canonical"
+                    if len(stored_invocations) == 1:
+                        public_record = stored_invocations[0]
+                        event["tool_name"] = public_record.tool_name
+                        event["display_variant"] = public_record.display_variant.value
+                        if row.content == public_record.result_canonical:
+                            del event["content"]
+                            event["content_ref"] = "legacy_invocations[0].result_canonical"
                 if visible_envelopes:
                     if len(visible_envelopes) != 1:
                         raise AuditIntegrityError("Stored tool row repeats visible evidence")
                     visible = VisibleToolEvent.from_envelope(visible_envelopes[0])
-                    if row.writer_principal != "compose_loop":
+                    payload = json.loads(visible.payload_json)
+                    if public_record is not None and public_record.display_variant.value != payload["display_result_variant"]:
+                        raise AuditIntegrityError("Visible and public display result variants disagree")
+                    writer_has_custody = row.writer_principal == "compose_loop"
+                    has_original_binding = visible.session_id == session_id and (
+                        row.role != "tool" or visible.parent_assistant_id == str(row.parent_assistant_id)
+                    )
+                    if (not writer_has_custody or not has_original_binding) and visible.display_result_hash != hashlib.sha256(
+                        row.content.encode("utf-8")
+                    ).hexdigest():
+                        raise AuditIntegrityError("Visible tool event differs from its recorded display row")
+                    # Display bytes can still be used when selected bytes lack custody.
+                    event["display_variant"] = payload["display_result_variant"]
+                    event["tool_name"] = visible.tool_name
+                    if not writer_has_custody:
                         event["visible_event_availability"] = "unavailable_writer_custody"
-                    elif visible.session_id != session_id or (
-                        row.role == "tool" and visible.parent_assistant_id != str(row.parent_assistant_id)
-                    ):
+                    elif not has_original_binding:
                         # Fork copies retain source envelopes. They are source
                         # provenance, never live child-session authority.
                         event["visible_event_availability"] = "unavailable_original_session_or_operation_binding"
                     else:
-                        parent = next(
-                            (item for item in events if isinstance(item, dict) and item["event_id"] == str(row.parent_assistant_id)), None
-                        )
-                        matches = (
-                            [call for call in parent.get("tool_calls", []) if call["tool_call_id"] == row.tool_call_id]
-                            if parent is not None
-                            else []
-                        )
                         if invocation_envelopes:
-                            legacy = event["legacy_invocations"]
-                            if not isinstance(legacy, list) or len(legacy) != 1 or not isinstance(legacy[0], dict):
+                            if public_record is None:
                                 raise AuditIntegrityError("Visible invocation lacks its exact public canonical event")
-                            linked = legacy[0]
-                            display_args = linked["arguments_canonical"]
-                            call_id, name = linked["tool_call_id"], linked["tool_name"]
-                        elif parent is not None and parent.get("writer_principal") == "compose_loop" and len(matches) == 1:
+                            linked = event["legacy_invocations"][0]
+                            display_args = public_record.arguments_canonical
+                            call_id, name = public_record.tool_call_id, public_record.tool_name
+                        elif len(matches) == 1 and row.tool_call_id is not None:
                             linked = matches[0]
                             display_args = linked["effective_arguments"]
                             call_id, name = row.tool_call_id, linked["tool_name"]
@@ -505,7 +519,6 @@ class AdvisorTranscriptHistory:
                             if prior_operation is not None and prior_operation != visible.operation_id:
                                 raise AuditIntegrityError("One persisted assistant carries conflicting creator operations")
                             parent["creator_operation_id"] = visible.operation_id
-                        payload = json.loads(visible.payload_json)
                         linked["received_arguments"] = payload["received_arguments"]
                         linked["effective_arguments"] = (
                             payload["effective_arguments"] if payload["effective_arguments"] is not None else display_args
@@ -515,6 +528,7 @@ class AdvisorTranscriptHistory:
                         if payload["selected_result"] is not None:
                             event["content"] = payload["selected_result"]
                             event.pop("content_ref", None)
+                            event["selected_variant"] = payload["result_variant"]
                         event["selected_result_retained"] = payload["selected_result"] is not None
                         event["visible_event_availability"] = payload["availability_gaps"]
                         event["history_availability"] = "ordinary_visible_event_secret_redacted"
@@ -593,13 +607,19 @@ def _recover_read_bodies(events: list[dict[str, Any]], reader: TranscriptBlobRea
         if event.get("writer_principal") != "compose_loop":
             event["read_body_availability"] = "unavailable_tool_writer_custody"
             continue
-        selections: list[tuple[str, str, str]] = []
+        selections: list[tuple[str, str, str, Mapping[str, JsonValue], str]] = []
         legacy = event.get("legacy_invocations")
         if legacy is not None:
             selections = [
-                (call["tool_name"], call["arguments_canonical"], call["result_canonical"])
+                (
+                    call["tool_name"],
+                    call["arguments_canonical"],
+                    call["result_canonical"],
+                    call,
+                    "result_variant",
+                )
                 for call in legacy
-                if call["status"] == "success" and call["result_canonical"] is not None
+                if call["status"] == "success" and "result_canonical" in call and call["result_canonical"] is not None
             ]
         else:
             parent = assistants.get(event.get("parent_assistant_id"))
@@ -617,14 +637,25 @@ def _recover_read_bodies(events: list[dict[str, Any]], reader: TranscriptBlobRea
                 else [call for call in parent.get("tool_calls", []) if call["tool_call_id"] == event.get("tool_call_id")]
             )
             if len(calls) == 1 and type(event.get("content")) is str:
-                selections = [(calls[0]["tool_name"], calls[0]["effective_arguments"], event["content"])]
+                selections = [
+                    (
+                        calls[0]["tool_name"],
+                        calls[0]["effective_arguments"],
+                        event["content"],
+                        event,
+                        "display_variant",
+                    )
+                ]
             elif event.get("tool_call_id") is not None:
                 event["read_body_availability"] = "unavailable_parent_request_binding"
-        for name, arguments_text, result_text in selections:
+        for name, arguments_text, result_text, variant_fields, variant_key in selections:
             if name not in {"get_blob_content", "read_attachment"}:
                 continue
             if event.get("selected_result_retained") is True:
                 event["read_body_availability"] = "ordinary_visible_result_secret_redacted_no_blob_reread"
+                continue
+            recorded_variant = read_recorded_variant(variant_fields, variant_key, name)
+            if recorded_variant is not ToolResultVariant.COMPLETED:
                 continue
             arguments, result = _json_object(arguments_text), _json_object(result_text)
             if arguments is None or result is None or result.get("success") is not True:
@@ -1292,7 +1323,9 @@ class AdvisorTranscriptOwner:
             raise AuditIntegrityError("Admitted planner response differs from its received visible event")
         matches[0].event["admission"] = "admitted"
 
-    def current_tool_strings(self, tool_call_id: str, tool_name: str) -> tuple[str | None, str | None, str | None]:
+    def current_tool_strings(
+        self, tool_call_id: str, tool_name: str
+    ) -> tuple[str | None, str | None, str | None, ToolResultVariant | None]:
         """Return actual owned received/effective/selected strings for storage."""
         self.observe_messages([entry.message for entry in self._observed])
         calls = [
@@ -1310,7 +1343,12 @@ class AdvisorTranscriptOwner:
         call = calls[0] if calls else None
         received = call["received_arguments"] if call is not None else None
         effective = call.get("effective_arguments", received) if call is not None else None
-        return received, effective, results[0]["content"] if results else None
+        if not results:
+            return received, effective, None, None
+        selected = results[0]
+        if selected["tool_name"] != tool_name:
+            raise AuditIntegrityError("Visible tool storage has a mismatched current tool origin")
+        return received, effective, selected["content"], ToolResultVariant(selected["result_variant"])
 
     def candidate_event_id(self, *, provider_call_id: str | None, candidate: str) -> str | None:
         for entry in self._observed:

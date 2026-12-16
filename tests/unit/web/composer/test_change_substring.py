@@ -7,6 +7,8 @@ from uuid import UUID
 
 import pytest
 
+from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.tools import get_tool_definitions
 from elspeth.web.composer.tools._registry import _MUTATION_TOOL_NAMES
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
@@ -199,7 +201,7 @@ def test_prompt_part_edit_preserves_reference_and_refusal_is_local() -> None:
     assert refused.validation.errors[0].error_code == "interpretation_slot"
 
 
-def test_corrupt_approval_and_blob_arm_refuse_without_text() -> None:
+def test_corrupt_approval_refuses_without_text() -> None:
     assert "change_substring" in _MUTATION_TOOL_NAMES
     state = _approved_state()
     text = state.nodes[0].options["prompt_template"]
@@ -208,12 +210,43 @@ def test_corrupt_approval_and_blob_arm_refuse_without_text() -> None:
     refused = execute_tool("change_substring", args, corrupt, _mock_catalog(), current_state_id="state-1")
     assert not refused.success and refused.updated_state is corrupt
     assert "Assess" not in repr(refused.to_dict())
-    args["target"] = {"kind": "blob", "blob_id": "abc"}
-    blob = execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1")
-    assert not blob.success and blob.validation.errors[0].error_code == "blob_substring_not_supported"
+
+
+def test_change_substring_advertises_only_inline_targets() -> None:
+    definition = next(tool for tool in get_tool_definitions() if tool["name"] == "change_substring")
+    target_arms = definition["parameters"]["properties"]["target"]["anyOf"]
+    assert [arm["properties"]["kind"]["const"] for arm in target_arms] == ["node_option", "prompt_part"]
+
+
+def test_blob_target_is_refused_at_direct_argument_admission() -> None:
     from elspeth.web.composer.tools._registry import resolve_tool_effects
 
+    state = _approved_state()
+    before = state.to_dict()
+    args = _edit(state.nodes[0].options["prompt_template"], "Classify", "Assess")
+    args["target"] = {"kind": "blob", "blob_id": "abc"}
+
+    result = execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1")
+
+    assert not result.success
+    assert result.validation.errors[0].error_code == "invalid_arguments"
+    assert result.updated_state is state
+    assert state.to_dict() == before
     assert resolve_tool_effects("change_substring", args).domains == ()
+
+
+def test_blob_target_is_refused_at_audited_schema_admission() -> None:
+    state = _approved_state()
+    before = state.to_dict()
+    args = _edit(state.nodes[0].options["prompt_template"], "Classify", "Assess")
+    args["target"] = {"kind": "blob", "blob_id": "abc"}
+
+    with pytest.raises(ToolArgumentError) as caught:
+        execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1", raise_schema_argument_errors=True)
+
+    assert caught.value.code == "SCHEMA_VALIDATION"
+    assert caught.value.actual_type == "invalid_schema"
+    assert state.to_dict() == before
 
 
 def test_inspection_returns_hashes_and_part_indexes_without_content() -> None:
@@ -259,6 +292,24 @@ def test_effects_and_proposal_summary_expose_only_target_and_count() -> None:
         EffectDomain.YAML,
         EffectDomain.INTERPRETATION,
     }
+
+
+def test_prospective_effects_require_admitted_substring_arguments() -> None:
+    from elspeth.web.composer.tools._registry import resolve_tool_effects
+    from elspeth.web.composer.tools.declarations import EffectDomain, ToolEffects
+
+    args = _edit("Classify ", "Classify", "Assess")
+    target = {"kind": "prompt_part", "node_id": "code_themes", "part_index": 0}
+    valid = args | {"target": target}
+    invalid = args | {"target": target | {"part_index": 0.0}}
+
+    assert resolve_tool_effects("change_substring", valid).domains == (
+        EffectDomain.GRAPH,
+        EffectDomain.VALIDATION,
+        EffectDomain.YAML,
+        EffectDomain.INTERPRETATION,
+    )
+    assert resolve_tool_effects("change_substring", invalid) == ToolEffects()
 
 
 @pytest.mark.asyncio

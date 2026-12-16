@@ -93,6 +93,7 @@ class _ProcessorDouble:
         self.summarize_unquiesced_scheduler_work = _CallRecorder(())
         self.run_barrier_intake = _CallRecorder([])
         self.has_blocked_barrier_work = _CallRecorder(False)
+        self.owes_escalation = _CallRecorder(False)
 
 
 class _RunLifecycleDouble:
@@ -179,7 +180,6 @@ class TestFinalizeFieldResolutionRerecord:
         orchestrator._source_driver.finalize_source_iteration(
             loop_ctx,
             factory=factory,
-            run_id="test-run",
             source_id=NodeID("source-node"),
             active_source_name="rows",
             source_operation_id="op-source-load",
@@ -252,7 +252,6 @@ class TestFinalizeSourceIterationContext:
         orchestrator._source_driver.finalize_source_iteration(
             loop_ctx,
             factory=_RecorderFactoryDouble(),
-            run_id="test-run",
             source_id=source_id,
             active_source_name="source-node-001",
             source_operation_id=source_operation_id,
@@ -288,7 +287,6 @@ class TestFinalizeSourceIterationContext:
         orchestrator._source_driver.finalize_source_iteration(
             loop_ctx,
             factory=_RecorderFactoryDouble(),
-            run_id="test-run",
             source_id=source_id,
             active_source_name="source-node-002",
             source_operation_id=source_operation_id,
@@ -322,7 +320,6 @@ class TestFinalizeSourceIterationContext:
             orchestrator._source_driver.finalize_source_iteration(
                 loop_ctx,
                 factory=_RecorderFactoryDouble(),
-                run_id="test-run",
                 source_id=NodeID("source-orders"),
                 active_source_name="orders",
                 source_operation_id="op-source-load-orders",
@@ -355,7 +352,6 @@ class TestFinalizeSourceIterationContext:
             orchestrator._source_driver.finalize_source_iteration(
                 loop_ctx,
                 factory=_RecorderFactoryDouble(),
-                run_id="test-run",
                 source_id=NodeID("source-refunds"),
                 active_source_name="refunds",
                 source_operation_id="op-source-load-refunds",
@@ -387,7 +383,6 @@ class TestFinalizeSourceIterationContext:
             orchestrator._source_driver.finalize_source_iteration(
                 loop_ctx,
                 factory=_RecorderFactoryDouble(),
-                run_id="test-run",
                 source_id=NodeID("source-refunds"),
                 active_source_name="refunds",
                 source_operation_id="op-source-load-refunds",
@@ -427,7 +422,6 @@ class TestFinalizeSourceIterationContext:
             orchestrator._source_driver.finalize_source_iteration(
                 loop_ctx,
                 factory=_RecorderFactoryDouble(),
-                run_id="test-run",
                 source_id=NodeID("source-orders"),
                 active_source_name="orders",
                 source_operation_id="op-source-load-orders",
@@ -461,7 +455,6 @@ class TestFinalizeSourceIterationContext:
             orchestrator._source_driver.finalize_source_iteration(
                 loop_ctx,
                 factory=_RecorderFactoryDouble(),
-                run_id="test-run",
                 source_id=NodeID("source-refunds"),
                 active_source_name="refunds",
                 source_operation_id="op-source-load-refunds",

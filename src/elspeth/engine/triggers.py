@@ -140,13 +140,15 @@ class TriggerEvaluator:
         """
         current_time = accept_time if accept_time is not None else self._clock.monotonic()
         self._batch_count += 1
-        insert_index = bisect.bisect_left(self._member_accept_times, current_time)
-        self._member_accept_times.insert(insert_index, current_time)
+        appended_in_order = not self._member_accept_times or current_time >= self._member_accept_times[-1]
+        if appended_in_order:
+            self._member_accept_times.append(current_time)
+        else:
+            bisect.insort_right(self._member_accept_times, current_time)
         # A checkpoint-restored batch has fewer member times than members;
         # recomputes are forbidden there (they would derive latches from a
         # partial member set and corrupt the restored instants).
         members_complete = len(self._member_accept_times) == self._batch_count
-        appended_in_order = insert_index == len(self._member_accept_times) - 1
 
         if self._first_accept_time is None or current_time < self._first_accept_time:
             # min-anchor: §H doctrine pins the timeout fire time to the OLDEST
@@ -237,33 +239,30 @@ class TriggerEvaluator:
         Side effect:
             Sets _last_triggered to the trigger type that fired first.
         """
+        # Count and timeout latches already have durable fire times. Prefer
+        # timeout, then count, then condition when those instants coincide.
+        earliest = self._count_fire_time
         self._last_triggered = None
+        winner: Literal["count", "timeout", "condition"] | None = "count" if earliest is not None else None
+        if self._first_accept_time is None or (self._config.timeout_seconds is None and self._condition_parser is None):
+            self._last_triggered = winner
+            return winner is not None
         current_time = self._clock.monotonic()
 
-        # Collect all triggers that have fired with their fire times
-        # Format: (fire_time, trigger_name)
-        candidates: list[tuple[float, Literal["count", "timeout", "condition"]]] = []
-
         # Timeout: fire time is deterministic (first_accept_time + timeout_seconds)
-        if self._config.timeout_seconds is not None and self._first_accept_time is not None:
+        if self._config.timeout_seconds is not None:
             timeout_fire_time = self._first_accept_time + self._config.timeout_seconds
-            if current_time >= timeout_fire_time:
-                candidates.append((timeout_fire_time, "timeout"))
-
-        # Count: fire time tracked in record_accept()
-        if self._count_fire_time is not None:
-            candidates.append((self._count_fire_time, "count"))
+            if current_time >= timeout_fire_time and (earliest is None or timeout_fire_time <= earliest):
+                winner = "timeout"
+                earliest = timeout_fire_time
 
         # Condition: Once fired (latched), always honor the fire time.
         # Re-evaluate only when not yet fired, since time-dependent conditions
         # (batch_age_seconds) may have become true after time passed.
         # Window-based conditions (e.g., batch_age_seconds < 0.5) could "unfire"
         # if re-evaluated after the window closed. Latching fixes this.
-        if self._condition_parser is not None and self._first_accept_time is not None:
-            if self._condition_fire_time is not None:
-                # Already latched — honor the recorded fire time unconditionally
-                candidates.append((self._condition_fire_time, "condition"))
-            else:
+        if self._condition_parser is not None:
+            if self._condition_fire_time is None:
                 batch_age = current_time - self._first_accept_time
                 context = {
                     "batch_count": self._batch_count,
@@ -290,15 +289,11 @@ class TriggerEvaluator:
                     # Observation provenance: record_accept's durable replay
                     # must never rewrite a sampled-at-evaluation latch.
                     self._condition_fire_observed = True
-                    candidates.append((self._condition_fire_time, "condition"))
+            if self._condition_fire_time is not None and (earliest is None or self._condition_fire_time < earliest):
+                winner = "condition"
 
-        if not candidates:
-            return False
-
-        # First to fire wins - sort by fire time and take earliest
-        candidates.sort(key=lambda x: x[0])
-        self._last_triggered = candidates[0][1]
-        return True
+        self._last_triggered = winner
+        return winner is not None
 
     def which_triggered(self) -> Literal["count", "timeout", "condition"] | None:
         """Return which trigger fired on the last should_trigger() call.

@@ -13,7 +13,7 @@ from elspeth.contracts.audit_evidence import AuditEvidenceBase
 from elspeth.contracts.declaration_contracts import DeclarationContractViolation
 from elspeth.contracts.field_spelling import HEADER_SPELLING_RULE, HeaderSpelling, describe_header_spellings
 from elspeth.contracts.freeze import deep_freeze, freeze_fields
-from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
+from elspeth.contracts.secret_scrub import render_exception_for_audit, scrub_payload_for_audit, scrub_text_for_audit
 
 # Re-export FrameworkBugError which lives in tier_registry to break the import
 # cycle between the registry primitive and the public exception module. Apply
@@ -464,6 +464,7 @@ class BucketRegionVerificationEvidence(TypedDict):
     proof_source: Literal["response_field", "response_header", "error_header"]
     http_status: int
     cache_status: Literal["live", "cached"]
+    flight_id: str
     provider_code: NotRequired[str]
 
 
@@ -760,6 +761,7 @@ class TransformErrorReason(TypedDict):
     configured_region: NotRequired[str]
     observed_region: NotRequired[str]
     bucket_region_verification: NotRequired[BucketRegionVerificationEvidence]
+    flight_id: NotRequired[str]
     # A bucket_region_unverified outcome inherited from a concurrent row's
     # single-flight HeadBucket call: this row made no call of its own.
     cache_status: NotRequired[Literal["shared_failure"]]
@@ -884,6 +886,21 @@ class TransformErrorReason(TypedDict):
     skipped_non_finite_indices: NotRequired[list[int]]  # Row indices with non-finite values
 
 
+@dataclass(frozen=True, slots=True)
+class QuarantineSubstitution:
+    path: str
+    type: str
+    repr: str
+
+
+class QuarantineSubstitutionRecord(TypedDict):
+    """One storage substitution at a JSON Pointer in the rejected source row."""
+
+    path: str
+    type: str
+    repr: str
+
+
 class SourceQuarantineReason(TypedDict):
     """Reason for source quarantine routing.
 
@@ -896,6 +913,14 @@ class SourceQuarantineReason(TypedDict):
     """
 
     quarantine_error: str
+    substitutions: NotRequired[list[QuarantineSubstitutionRecord]]
+
+
+def source_quarantine_reason(error: str, substitutions: tuple[QuarantineSubstitution, ...]) -> SourceQuarantineReason:
+    reason = SourceQuarantineReason(quarantine_error=error)
+    if substitutions:
+        reason["substitutions"] = [QuarantineSubstitutionRecord(path=item.path, type=item.type, repr=item.repr) for item in substitutions]
+    return reason
 
 
 class SinkDiversionReason(TypedDict):
@@ -941,7 +966,11 @@ class MaxRetriesExceeded(Exception):
     def __init__(self, attempts: int, last_error: BaseException) -> None:
         self.attempts = attempts
         self.last_error = last_error
-        super().__init__(f"Max retries ({attempts}) exceeded: {last_error}")
+        message = render_exception_for_audit(last_error)
+        # Audit readers recognize the whole-message redaction sentinel.
+        if message != _REDACTED_SECRET:
+            message = f"Max retries ({attempts}) exceeded: {message}"
+        super().__init__(message)
 
 
 # TIER-2: Control-flow signal for interrupted runs (SIGINT/SIGTERM) — not a system corruption or framework bug.
@@ -1813,6 +1842,31 @@ class PluginRetryableError(Exception):
         self.status_code = status_code
 
 
+# TIER-2: Transient S3 proof failure stays row-retryable while carrying its audited flight identity.
+class BucketRegionRetryableError(PluginRetryableError, AuditEvidenceBase):
+    """HeadBucket retry signal with a durable source-flight binding."""
+
+    def __init__(self, *, code: str, flight_id: str, inherited: bool) -> None:
+        super().__init__(f"Amazon S3 HeadBucket could not verify the bucket region (transient): {code}", retryable=True)
+        self.flight_id = flight_id
+        self.inherited = inherited
+
+    def to_audit_dict(self) -> Mapping[str, str | bool]:
+        return {"flight_id": self.flight_id, "inherited": self.inherited}
+
+
+# TIER-2: A verified S3 flight remains attributable when later Textract work needs a row retry.
+class VerifiedDocumentRetryableError(PluginRetryableError, AuditEvidenceBase):
+    """Preserve the producing HeadBucket flight across a Textract retry."""
+
+    def __init__(self, message: str, *, flight_id: str, status_code: int | None = None) -> None:
+        super().__init__(message, retryable=True, status_code=status_code)
+        self.flight_id = flight_id
+
+    def to_audit_dict(self) -> Mapping[str, str]:
+        return {"flight_id": self.flight_id}
+
+
 # TIER-2: Runtime provider readiness failed before row processing; the failure is auditable plugin/runtime evidence, not Tier-1 framework corruption.
 class RuntimePreflightFailedError(AuditEvidenceBase, Exception):
     """Provider/runtime readiness check failed before row processing."""
@@ -1896,7 +1950,7 @@ class PluginContractViolation(AuditEvidenceBase, RuntimeError):
         surface structured fields. Return value must be JSON-serializable —
         the Landscape records it through canonical JSON serialization.
         """
-        return {"exception_type": type(self).__name__, "message": scrub_text_for_audit(str(self))}
+        return {"exception_type": type(self).__name__, "message": render_exception_for_audit(self)}
 
     def to_transform_error_reason(self) -> TransformErrorReason:
         """The reason a routed violation carries to ``on_error``.
@@ -1904,7 +1958,7 @@ class PluginContractViolation(AuditEvidenceBase, RuntimeError):
         Secret-scrubbed; value discipline is the raise site's (the engine's own
         schema checks render ``contracts.safe_validation_errors``).
         """
-        return {"reason": "contract_violation", "error": scrub_text_for_audit(str(self))}
+        return {"reason": "contract_violation", "error": render_exception_for_audit(self)}
 
 
 # TIER-2: Pipeline configuration fault seen on the arriving row — a declaration spelled by the header of a field the row carries; routed via on_error like the field-collision preflight, never audit corruption.
@@ -1945,7 +1999,7 @@ class HeaderSpelledDeclarationViolation(PluginContractViolation):
             "reason": "target_is_header_spelling"
             if any(spelling.kind == "create" for spelling in self.spellings)
             else "declared_field_is_header_spelling",
-            "error": scrub_text_for_audit(str(self)),
+            "error": render_exception_for_audit(self),
             "fields": [spelling.literal for spelling in self.spellings],
             "canonical_fields": [spelling.canonical for spelling in self.spellings],
         }
@@ -2008,7 +2062,7 @@ class DeclaredInputFieldAbsentViolation(PluginContractViolation):
         """The routed reason: ``missing_field`` with the config field names only."""
         return {
             "reason": "missing_field",
-            "error": scrub_text_for_audit(str(self)),
+            "error": render_exception_for_audit(self),
             "fields": list(self.fields),
         }
 
@@ -2110,7 +2164,7 @@ class ZeroEmissionSuccessContractViolation(PluginContractViolation):
     def to_audit_dict(self) -> dict[str, Any]:
         return {
             "exception_type": "ZeroEmissionSuccessContractViolation",
-            "message": scrub_text_for_audit(str(self)),
+            "message": render_exception_for_audit(self),
             "transform": self.transform,
             "transform_node_id": self.transform_node_id,
             "run_id": self.run_id,
@@ -2193,7 +2247,7 @@ class DeclaredOutputTypeViolation(PluginContractViolation):
     def to_audit_dict(self) -> dict[str, Any]:
         return {
             "exception_type": "DeclaredOutputTypeViolation",
-            "message": scrub_text_for_audit(str(self)),
+            "message": render_exception_for_audit(self),
             "transform": self.transform,
             "field": self.field,
             "expected_type": self.expected_type,
@@ -2207,7 +2261,7 @@ class DeclaredOutputTypeViolation(PluginContractViolation):
         """The routed reason: the field, both type names, the index and the two bits — never the value."""
         return {
             "reason": "contract_violation",
-            "error": scrub_text_for_audit(str(self)),
+            "error": render_exception_for_audit(self),
             "field": self.field,
             "expected": self.expected_type,
             "actual": self.actual_type,

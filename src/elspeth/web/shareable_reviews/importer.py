@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, Literal, TypedDict, cast
 
 from fastapi import HTTPException, Request
 from pydantic import ValidationError
@@ -53,7 +53,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.models import UserIdentity
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionMetadataNameError, CompositionRestoreError, CompositionState
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -67,12 +67,14 @@ from elspeth.web.sessions.routes.composer.state import (
     SinkPathBindingRequest,
     SourceBlobRowsBindingRequest,
 )
-from elspeth.web.sessions.routes.workflow.library import LibraryStateSeeder
 from elspeth.web.shareable_reviews.file_manifest import SinkPathEntry, file_binding_from_json
 from elspeth.web.shareable_reviews.models import SharedImportResponse
 from elspeth.web.shareable_reviews.service import ShareableReviewService, ShareFileEntry
 
-__all__ = ["ImportNotAllowedError", "import_shared_snapshot"]
+if TYPE_CHECKING:
+    from elspeth.web.sessions.routes.workflow.library import LibraryStateSeeder
+
+__all__ = ["ImportArchiveFailed", "ImportNotAllowedError", "import_shared_snapshot"]
 
 _FALLBACK_TITLE = "Copy of shared pipeline"
 
@@ -85,8 +87,27 @@ def shared_import_description(payload_digest: str) -> str:
     return f"{SHARED_IMPORT_DESCRIPTION_PREFIX}{payload_digest})"
 
 
+SharedImportErrorType = Literal["shared_pipeline_name_not_text", "shared_pipeline_unreadable", "shared_import_unavailable"]
+
+
+class SharedImportErrorDetail(TypedDict):
+    """The body of a shared-link refusal this module raises: a stable error type and one sentence."""
+
+    error_type: SharedImportErrorType
+    detail: str
+
+
 class ImportNotAllowedError(Exception):
     """The share link is view-only: its sharer did not allow import."""
+
+
+class ImportArchiveFailed(Exception):
+    """Mark an import error whose partially built session could not be archived."""
+
+    def __init__(self, archive_error: BaseException) -> None:
+        super().__init__("Failed to archive a partially imported session")
+        self.archive_error = archive_error
+        self.__cause__ = archive_error
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +301,20 @@ async def _copy_files(
         await lease.close()
 
 
+def unreadable_shared_composition(exc: CompositionRestoreError) -> HTTPException:
+    """The one refusal for a shared snapshot whose composition cannot be restored.
+
+    The view and the import answer alike: a stable 422 that no retry can fix.
+    A non-text saved name keeps its own error type.
+    """
+    detail: SharedImportErrorDetail
+    if type(exc) is CompositionMetadataNameError:
+        detail = {"error_type": "shared_pipeline_name_not_text", "detail": "The shared pipeline name must be text."}
+    else:
+        detail = {"error_type": "shared_pipeline_unreadable", "detail": "The shared pipeline cannot be read."}
+    return HTTPException(status_code=422, detail=detail)
+
+
 async def import_shared_snapshot(*, token: str, request: Request, user: UserIdentity) -> SharedImportResponse:
     """Import the shared graph behind ``token`` into a new session owned by ``user``.
 
@@ -291,8 +326,10 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
         IntegrityError: a frozen file's bytes no longer match its sha256.
         AuditIntegrityError: the snapshot's file or sink path manifest is
             inconsistent (raised before any session exists).
-        HTTPException: 503 when seeding is unwired, the quota refusals of
-            the upload route, and every refusal the YAML seeder raises.
+        HTTPException: 422 for an oversized pipeline, a saved name that is
+            not text or any other composition the reader refuses, 503 when
+            seeding is unwired, the quota refusals of the upload route, and
+            every refusal the YAML seeder raises.
 
     Everything up to the session's creation only reads. Any failure after
     it archives the new session and re-raises the original failure, even
@@ -307,7 +344,10 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
         for entry in snapshot.files
     ]
     plan = _plan_bindings(snapshot.files, snapshot.sink_paths)
-    composition = CompositionState.from_dict(snapshot.blob["composition_snapshot"])
+    try:
+        composition = CompositionState.from_dict(snapshot.blob["composition_snapshot"])
+    except CompositionRestoreError as exc:
+        raise unreadable_shared_composition(exc) from exc
     public_yaml = generate_public_yaml(composition)
     # Validate the request shape that does not depend on the new blob ids
     # (the YAML length cap) before anything is created. 422 matches what
@@ -326,10 +366,11 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
     try:
         seed: LibraryStateSeeder = request.app.state.library_state_seeder
     except AttributeError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail={"error_type": "shared_import_unavailable", "detail": "Importing a shared pipeline is unavailable"},
-        ) from exc
+        unavailable: SharedImportErrorDetail = {
+            "error_type": "shared_import_unavailable",
+            "detail": "Importing a shared pipeline is unavailable",
+        }
+        raise HTTPException(status_code=503, detail=unavailable) from exc
     settings: WebSettings = request.app.state.settings
     session_service: SessionServiceProtocol = request.app.state.session_service
     session = await create_session_with_cancellation_cleanup(session_service, user.user_id, title, settings.auth_provider)
@@ -360,10 +401,11 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
         )
     except BaseException as import_exc:
         # A failed import must not leave a live, half-built session behind.
-        # Preserve the original failure even if cleanup also fails.
+        # Preserve the original failure even if cleanup also fails. A
+        # cancellation or exit raised while archiving propagates unchanged.
         try:
             await session_service.archive_session(session.id)
-        except BaseException as archive_exc:
-            raise import_exc from archive_exc
+        except Exception as archive_exc:
+            raise import_exc from ImportArchiveFailed(archive_exc)
         raise
     return SharedImportResponse(session_id=session.id, state_id=seeded.id)

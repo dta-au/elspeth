@@ -10,11 +10,13 @@ values or dropping unknown fields.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Any, ClassVar, Final, Literal, Self, TypeAliasType, get_args
+from typing import Annotated, Any, ClassVar, Final, Literal, Self, get_args
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from elspeth.contracts import OPERATION_TYPE_VALUES, NodeStateStatus, Operation, OperationType, TerminalOutcome
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.sessions.protocol import (
     OPERATOR_COMPLETION_RUN_STATUS_VALUES,
@@ -289,10 +291,20 @@ class ValidationResult(_StrictResponse):
 
 
 class ExecuteRequest(_StrictResponse):
-    """Optional execution-launch acknowledgement payload."""
+    """Optional retry identity and execution acknowledgements."""
 
+    execution_key: Annotated[UUID, Field(strict=False)] | None = Field(
+        default=None,
+        description="Client-generated UUID scoped to this session. Pin state_id in the query and reuse both on retries.",
+    )
     fanout_ack_token: str | None = Field(default=None, min_length=1)
     secret_ack_token: str | None = Field(default=None, min_length=1)
+
+
+class ExecuteResponse(_StrictResponse):
+    """The admitted run ID used for status, diagnostics and outputs."""
+
+    run_id: str
 
 
 class WebSocketTicketResponse(_StrictResponse):
@@ -860,14 +872,10 @@ type RunDiagnosticDurationMs = Annotated[float, Field(ge=0, allow_inf_nan=False)
 type RunDiagnosticCount = Annotated[int, Field(ge=0)]
 
 
-def _type_alias_literal_values(alias: TypeAliasType) -> frozenset[str]:
-    return frozenset(get_args(alias.__value__))
-
-
-RUN_DIAGNOSTIC_NODE_STATE_STATUS_VALUES: frozenset[str] = _type_alias_literal_values(RunDiagnosticNodeStateStatus)
-RUN_DIAGNOSTIC_TERMINAL_OUTCOME_VALUES: frozenset[str] = _type_alias_literal_values(RunDiagnosticTerminalOutcome)
+RUN_DIAGNOSTIC_NODE_STATE_STATUS_VALUES: frozenset[str] = frozenset(literal_values(RunDiagnosticNodeStateStatus))
+RUN_DIAGNOSTIC_TERMINAL_OUTCOME_VALUES: frozenset[str] = frozenset(literal_values(RunDiagnosticTerminalOutcome))
 RUN_DIAGNOSTIC_OPERATION_TYPE_VALUES: frozenset[str] = frozenset(OPERATION_TYPE_VALUES)
-RUN_DIAGNOSTIC_OPERATION_STATUS_VALUES: frozenset[str] = _type_alias_literal_values(RunDiagnosticOperationStatus)
+RUN_DIAGNOSTIC_OPERATION_STATUS_VALUES: frozenset[str] = frozenset(literal_values(RunDiagnosticOperationStatus))
 
 if frozenset(status.value for status in NodeStateStatus) != RUN_DIAGNOSTIC_NODE_STATE_STATUS_VALUES:
     raise AssertionError(

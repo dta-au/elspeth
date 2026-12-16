@@ -24,7 +24,7 @@ from tests.e2e.recovery.harness import (
     _resume_point,
     _run_to_interrupted_checkpoint,
 )
-from tests.fixtures.landscape import expire_leader_seat, make_landscape_db
+from tests.fixtures.landscape import make_landscape_db
 from tests.fixtures.stores import MockPayloadStore
 
 
@@ -129,6 +129,32 @@ def test_fresh_run_guard_is_after_landscape_and_before_plugins() -> None:
     assert sink.results == []
 
 
+@pytest.mark.parametrize(
+    ("failure_point", "error"),
+    [
+        ("RunLifecycleCoordinator._record_deferred_secret_resolutions", RuntimeError("initialization failed")),
+        ("RunLifecycleCoordinator._record_preflight_results", RuntimeError("preflight recording failed")),
+        ("RunHeartbeatThread", RuntimeError("heartbeat construction failed")),
+        ("RunHeartbeatThread.start", RuntimeError("heartbeat start failed")),
+        ("RunHeartbeatThread.start", KeyboardInterrupt("startup interrupted")),
+    ],
+)
+def test_fresh_run_startup_failure_finalizes_and_releases(failure_point: str, error: BaseException) -> None:
+    run_id = "failed-startup"
+    db = make_landscape_db()
+    store = MockPayloadStore()
+    factory = RecorderFactory(db, payload_store=store)
+    config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS)
+    with patch(f"elspeth.engine.orchestrator.run_lifecycle.{failure_point}", side_effect=error), pytest.raises(type(error)) as exc_info:
+        Orchestrator(db).run(config, graph, run_id=run_id, payload_store=store)
+    assert exc_info.value is error
+    run = factory.run_lifecycle.get_run(run_id)
+    assert run is not None
+    assert run.status.value == "failed"
+    assert factory.run_coordination.seat_holder(run_id=run_id) is None
+    assert sink.results == []
+
+
 def test_resume_owner_loss_after_initial_guard_does_not_terminalize(tmp_path: Path) -> None:
     crashed = _run_to_interrupted_checkpoint(tmp_path, MockClock(start=_T0))
     config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS)
@@ -157,7 +183,7 @@ def test_resume_owner_loss_after_initial_guard_does_not_terminalize(tmp_path: Pa
     assert result.status.value == "completed"
 
 
-def test_prepared_permit_restarts_after_graph_registration_crash() -> None:
+def test_prepared_permit_restarts_after_graph_registration_interrupt() -> None:
     db = make_landscape_db()
     store = MockPayloadStore()
     binding = RunStartPermitBinding("prepared-retry", "permit-1", 1, "a" * 64)
@@ -183,7 +209,7 @@ def test_prepared_permit_restarts_after_graph_registration_crash() -> None:
     assert admission is not None
     assert admission.state is RunStartAdmissionState.PREPARED
     assert sink.results == []
-    expire_leader_seat(db, binding.run_id)
+    assert RecorderFactory(db, payload_store=store).run_coordination.seat_holder(run_id=binding.run_id) is None
     fresh_config, fresh_graph, fresh_sink, _ = _build_pipeline(_SOURCE_ROWS)
     result = Orchestrator(db).run(fresh_config, fresh_graph, **kwargs)
     assert result.status.value == "completed"

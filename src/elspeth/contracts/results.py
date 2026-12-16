@@ -24,7 +24,7 @@ from elspeth.contracts.url import SanitizedDatabaseUrl, SanitizedWebhookUrl, _ex
 if TYPE_CHECKING:
     from elspeth.contracts.errors import MaxRetriesExceeded
     from elspeth.contracts.node_state_context import NodeStateContext
-    from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+    from elspeth.contracts.schema_contract import PipelineRow
 
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
@@ -36,7 +36,8 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.routing import RoutingAction
-from elspeth.contracts.secret_scrub import scrub_text_for_audit
+from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.secret_scrub import render_exception_for_audit, scrub_text_for_audit
 
 
 def _require_pipeline_row(value: object, *, location: str) -> PipelineRow:
@@ -49,6 +50,29 @@ def _require_pipeline_row(value: object, *, location: str) -> PipelineRow:
             "Build transform output with PipelineRow(data, contract) before returning it."
         )
     return value
+
+
+def _require_quarantine_headers(row: object, headers: SchemaContract) -> None:
+    """Rejected rows may retain display spellings for their own keys."""
+    if not isinstance(row, dict):
+        raise ValueError("Quarantine header metadata requires a rejected dict row")
+    if not isinstance(headers, SchemaContract):
+        raise TypeError("Quarantine header metadata must be a SchemaContract")
+    if not headers.fields:
+        raise ValueError("Quarantine header metadata is empty; omit it when no original spellings were recorded")
+    if (
+        headers.mode != "OBSERVED"
+        or headers.locked
+        or any(
+            field.normalized_name not in row
+            or field.python_type is not object
+            or field.required
+            or not field.nullable
+            or field.source != "inferred"
+            for field in headers.fields
+        )
+    ):
+        raise ValueError("Quarantine header metadata must describe only spellings of rejected row keys")
 
 
 def _require_shared_contract_identity(rows: Sequence[PipelineRow], *, location: str) -> None:
@@ -235,7 +259,7 @@ class FailureInfo:
             exception_type="MaxRetriesExceeded",
             message=str(e),
             attempts=e.attempts,
-            last_error=str(e.last_error),
+            last_error=render_exception_for_audit(e.last_error),
         )
 
 
@@ -592,7 +616,7 @@ class RowResult:
                 f"RowResult.scheduler_pending_sink must be bool, got {type(self.scheduler_pending_sink).__name__}"
             )
         if self.authoritative_error_hash is not None:
-            if type(self.authoritative_error_hash) is not str or not self.authoritative_error_hash:
+            if type(self.authoritative_error_hash) is not str or not self.authoritative_error_hash.strip():
                 raise OrchestrationInvariantError("RowResult.authoritative_error_hash must be a non-empty string when set")
             if self.path not in (TerminalPath.ON_ERROR_ROUTED, TerminalPath.QUARANTINED_AT_SOURCE):
                 raise OrchestrationInvariantError(
@@ -835,6 +859,8 @@ class SourceRow:
     # Engine-owned provenance for sealed finite-source emissions. Ordinary
     # streaming sources leave this unset; intake consumes their context queue.
     validation_error_id: str | None = None
+    # Display provenance only. Rejected data never acquires a validation contract.
+    quarantine_header_contract: SchemaContract | None = None
 
     def __post_init__(self) -> None:
         """Validate quarantine field invariants.
@@ -844,6 +870,8 @@ class SourceRow:
         accidental misuse where quarantine metadata is silently ignored).
         """
         if self.is_quarantined:
+            if self.quarantine_header_contract is not None:
+                _require_quarantine_headers(self.row, self.quarantine_header_contract)
             if self.source_row_index is None:
                 raise ValueError("Quarantined SourceRow must have source_row_index. Pass source_row_index= to SourceRow.quarantined().")
             require_int(self.source_row_index, "SourceRow.source_row_index", min_value=0)
@@ -855,6 +883,8 @@ class SourceRow:
             if self.validation_error_id is not None:
                 _require_non_empty_str(self.validation_error_id, "validation_error_id")
         else:
+            if self.quarantine_header_contract is not None:
+                raise ValueError("Valid SourceRow cannot carry quarantine header metadata")
             if self.source_row_index is None:
                 raise ValueError("Valid SourceRow must have source_row_index. Pass source_row_index= to SourceRow.valid().")
             require_int(self.source_row_index, "SourceRow.source_row_index", min_value=0)
@@ -898,6 +928,7 @@ class SourceRow:
         *,
         source_row_index: int,
         validation_error_id: str | None = None,
+        header_contract: SchemaContract | None = None,
     ) -> SourceRow:
         """Create a quarantined row result.
 
@@ -909,6 +940,8 @@ class SourceRow:
             source_row_index: Source-authored row position for emitted
                 quarantined rows.
             validation_error_id: Existing audit identity sealed by engine intake.
+            header_contract: Original spellings for keys in a rejected dict.
+                Omit when there are no spellings to preserve.
         """
         return cls(
             row=row,
@@ -918,6 +951,7 @@ class SourceRow:
             contract=None,  # Quarantined rows don't have contracts
             source_row_index=source_row_index,
             validation_error_id=validation_error_id,
+            quarantine_header_contract=header_contract,
         )
 
     def to_pipeline_row(self) -> PipelineRow:

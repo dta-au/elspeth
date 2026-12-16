@@ -22,7 +22,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginId
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
-from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
+from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields, emitted_option_values_for_secret_placement
 from tests.fixtures.catalog_reference import (
     BuiltinReference,
     assert_reference_tags,
@@ -133,7 +133,7 @@ REFERENCES_BY_IDENTITY = {f"{reference.kind}:{reference.plugin_cls.name}": refer
 def test_llm_live_assistance_separates_upstream_requirements_from_generated_outputs() -> None:
     assistance = REFERENCES_BY_IDENTITY["transform:llm"].plugin_cls.get_agent_assistance()
     assert assistance is not None
-    hints = "\n".join(assistance.composer_hints)
+    hints = "\n".join(hint.text for hint in assistance.composer_hints)
     assert "options.schema declares INPUT" not in hints
     assert "schema.fields may declare output types (ADR-050)" in hints
     assert "required_input_fields names upstream columns" in hints
@@ -171,7 +171,11 @@ def _profiled_authored_options(reference: BuiltinReference) -> dict[str, Any]:
 
     credential_fields = allowed_secret_ref_fields(reference.kind, reference.plugin_cls.name)
     assert not collect_credential_field_violations(options, additional_credential_fields=credential_fields)
-    assert not collect_disallowed_secret_ref_markers(options, additional_allowed_fields=credential_fields)
+    assert not collect_disallowed_secret_ref_markers(
+        options,
+        additional_allowed_fields=credential_fields,
+        emitted_option_values=emitted_option_values_for_secret_placement(reference.kind, reference.plugin_cls.name, options),
+    )
     return dict(options)
 
 

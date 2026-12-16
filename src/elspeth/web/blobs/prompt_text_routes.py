@@ -32,6 +32,8 @@ from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import require_no_credential_material
 from elspeth.web.interpretation_state import parse_interpretation_requirements, prompt_review_draft_from_options
+from elspeth.web.sessions.converters import require_copyable_state
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.models import composition_states_table, interpretation_events_table
 from elspeth.web.sessions.pending_interpretation import (
     _refresh_resolved_prompt_template_review,
@@ -239,6 +241,9 @@ def create_prompt_text_router() -> APIRouter:
                 raise _prompt_save_refusal(409, "prompt_file_stale", _STALE_REVIEW_DRIFTED if drifted else _STALE_NOT_APPROVED) from exc
             if new_bytes == old_bytes:
                 return SavePromptFileResponse(changed=False, content_sha256=blob.content_hash)
+            if state is None:
+                raise AuditIntegrityError("Prompt file binding has no saved composition state")
+            require_copyable_state(state)
             replacement = replace(
                 blob,
                 created_by="user",
@@ -265,10 +270,13 @@ def create_prompt_text_router() -> APIRouter:
                     .order_by(desc(composition_states_table.c.version))
                     .limit(1)
                 ).scalar_one_or_none()
-                if state is None or current_head != str(state.id):
+                if current_head != str(state.id):
                     raise PromptFileApprovalStale()
                 current_row = conn.execute(select(composition_states_table).where(composition_states_table.c.id == current_head)).one()
                 current_state = session_service._row_to_state_record(current_row)
+                expected_stored = state.review_projection.stored if state.review_projection is not None else state
+                if current_state != expected_stored:
+                    raise PromptFileApprovalStale()
                 current_bindings, current_mixed = prompt_bindings_for_blob(current_state, replacement)
                 # The binding set the request checked, exactly: the file is still
                 # bound where the user opened it and nowhere it was not before.
@@ -457,6 +465,13 @@ def create_prompt_text_router() -> APIRouter:
                 raise _prompt_save_refusal(413, "prompt_file_too_large", "This save exceeds the session storage limit.") from exc
             return SavePromptFileResponse(changed=True, content_sha256=replacement.content_hash)
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
     return router

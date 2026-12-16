@@ -38,6 +38,16 @@ if TYPE_CHECKING:
     from elspeth.engine.orchestrator.source_replay import AuditedSource
 
 
+def _source_field_resolution(
+    active_source: SourceProtocol, audited_source: AuditedSource | None
+) -> tuple[Mapping[str, str], str | None] | None:
+    if audited_source is None:
+        return active_source.get_field_resolution()
+    if audited_source.field_resolution is None:
+        return None
+    return audited_source.field_resolution, audited_source.normalization_version
+
+
 class SourceLifecycleRecorder:
     """Record source field-resolution and run_source lifecycle evidence.
 
@@ -75,13 +85,7 @@ class SourceLifecycleRecorder:
             The recorded (mapping, normalization_version) snapshot, or None if
             the source has no field resolution.
         """
-        field_resolution = (
-            (audited_source.field_resolution, audited_source.normalization_version)
-            if audited_source is not None and audited_source.field_resolution is not None
-            else None
-            if audited_source is not None
-            else active_source.get_field_resolution()
-        )
+        field_resolution = _source_field_resolution(active_source, audited_source)
         if field_resolution is None:
             return None
         if previously_recorded is not None and field_resolution == previously_recorded:
@@ -119,13 +123,7 @@ class SourceLifecycleRecorder:
     ) -> None:
         """Record source lifecycle with the latest source schema evidence."""
 
-        field_resolution = (
-            (audited_source.field_resolution, audited_source.normalization_version)
-            if audited_source is not None and audited_source.field_resolution is not None
-            else None
-            if audited_source is not None
-            else active_source.get_field_resolution()
-        )
+        field_resolution = _source_field_resolution(active_source, audited_source)
         resolution_mapping: Mapping[str, str] | None = None
         normalization_version: str | None = None
         if field_resolution is not None:

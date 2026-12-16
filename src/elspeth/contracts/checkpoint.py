@@ -11,6 +11,7 @@ from enum import StrEnum
 
 from elspeth.contracts.audit import Checkpoint
 from elspeth.contracts.barrier_scalars import BarrierScalars
+from elspeth.contracts.enums import RunMode
 from elspeth.contracts.freeze import require_int
 
 
@@ -53,6 +54,7 @@ class ResumeRefusalCause(StrEnum):
     RUN_NOT_FOUND = "run_not_found"
     RUN_TERMINAL = "run_terminal"
     RUN_NOT_RUNNING = "run_not_running"
+    NON_LIVE_RUN = "non_live_run"
     LEADER_LIVE = "leader_live"
     RUN_NOT_FINALIZED = "run_not_finalized"
     CHECKPOINT_MISSING = "checkpoint_missing"
@@ -91,6 +93,17 @@ class ResumeCheck:
             raise ValueError("can_resume=True must not have a cause")
         if not self.can_resume and not isinstance(self.cause, ResumeRefusalCause):
             raise ValueError("can_resume=False must have a ResumeRefusalCause")
+
+
+def check_stored_run_mode_resumable(run_id: str, mode: RunMode) -> ResumeCheck:
+    """A prior replay or verify attempt cannot resume as live work."""
+    if mode is RunMode.LIVE:
+        return ResumeCheck(can_resume=True)
+    return ResumeCheck(
+        can_resume=False,
+        reason=f"Cannot resume {mode.value} run {run_id!r}: mode-aware resume is not implemented",
+        cause=ResumeRefusalCause.NON_LIVE_RUN,
+    )
 
 
 @dataclass(frozen=True, slots=True)

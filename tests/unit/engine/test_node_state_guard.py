@@ -184,7 +184,7 @@ class TestNodeStateGuard:
         assert kwargs["error"].phase == "transform_execution"
         assert kwargs["duration_ms"] >= 0
 
-    def test_explicit_ownership_abandonment_preserves_open_state(self) -> None:
+    def test_ownership_refusal_preserves_open_state(self) -> None:
         """Ownership loss leaves the stale attempt OPEN and propagates."""
         from elspeth.contracts.errors import SchedulerLeaseLostError
         from elspeth.engine.executors.state_guard import NodeStateGuard
@@ -200,29 +200,7 @@ class TestNodeStateGuard:
             auto_fail_phase="transform_execution",
         )
         with pytest.raises(SchedulerLeaseLostError), guard:
-            guard.abandon_open_state()
             raise SchedulerLeaseLostError(work_item_id="work-old", lease_owner="worker-old", run_id="run_1")
-
-        factory.execution.begin_node_state.assert_called_once()
-        factory.execution.complete_node_state.assert_not_called()
-
-    def test_abandonment_rejects_non_ownership_exception(self) -> None:
-        """Only scheduler ownership loss may preserve an OPEN attempt."""
-        from elspeth.engine.executors.state_guard import NodeStateGuard
-
-        factory = _make_factory()
-        guard = NodeStateGuard(
-            factory.execution,
-            token_id="tok_1",
-            node_id="node_1",
-            member_token=make_context(run_id="run_1").require_member_token(),
-            step_index=1,
-            input_data={"v": 1},
-            auto_fail_phase="transform_execution",
-        )
-        with pytest.raises(OrchestrationInvariantError, match="nominal ownership-loss exception"), guard:
-            guard.abandon_open_state()
-            raise ValueError("not an ownership verdict")
 
         factory.execution.begin_node_state.assert_called_once()
         factory.execution.complete_node_state.assert_not_called()

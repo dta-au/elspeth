@@ -80,9 +80,8 @@ the link expires (`payload_store_retention_days` does not apply). Identical
 share bytes are stored once. Reclamation is tracked in
 [#356](https://github.com/dta-au/elspeth/issues/356). Links minted before
 this namespace change still read from the parent payload store when a share
-object is absent. Those legacy bytes can be removed by `elspeth purge` when
-identical to a run payload, making the link answer 404 with an "ask the sender
-for a fresh link" message.
+object is absent. Payload purge is not available in this release, so those
+legacy bytes are retained.
 
 ## First-deploy operator action
 
@@ -234,8 +233,7 @@ operation rather than the re-mint GET.
 ### Published library payloads
 
 Published library YAML lives under `<web payload store base>/library`. This is
-part of the web payload backup set; run purge must target the parent store,
-never `library/`. **Breaking change:** library entries published before this
+part of the web payload backup set. **Breaking change:** library entries published before this
 namespace change have payloads only in the parent store. They cannot be forked
 after deployment and must be republished. A fork of such an entry returns 409
 `library_payload_unavailable` with a republish instruction.

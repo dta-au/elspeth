@@ -6,11 +6,8 @@ from dataclasses import replace
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
-from pydantic import ValidationError as PydanticValidationError
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.sink import FILE_SINK_PLUGIN_SLASH_TEXT
-from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import (
     PatchOutputOptionsArgumentsModel,
 )
@@ -22,6 +19,7 @@ from elspeth.web.composer.tools._common import (
     _OUTPUT_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
     FailureRouteChoiceError,
+    OmittedFailureRoute,
     ToolContext,
     ToolResult,
     _apply_merge_patch,
@@ -34,11 +32,12 @@ from elspeth.web.composer.tools._common import (
     _saved_graph_credential_wiring_contract_failure,
     _saved_graph_plugin_policy_failure,
     _saved_graph_rejection_result,
-    _validate_mutation_arguments,
     _validate_sink_path,
     resolve_failure_route_choice,
+    supplied_failure_route,
     validate_composer_file_sink_collision_policy,
 )
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
     ToolKind,
@@ -63,16 +62,16 @@ class _RemoveOutputArgumentsModel(BaseModel):
 
 
 def _handle_set_output(
-    arguments: dict[str, Any],
+    validated: _SetOutputArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    return _execute_set_output(arguments, state, context)
+    return _execute_set_output(validated, state, context)
 
 
 _SET_OUTPUT_DECLARATION = ToolDeclaration(
     name="set_output",
-    handler=_handle_set_output,
+    binding=bind_arguments(_SetOutputArgumentsModel, _handle_set_output, label="set_output arguments"),
     kind=ToolKind.MUTATION,
     description="Add or replace a pipeline output (sink).",
     json_schema={
@@ -112,45 +111,20 @@ _SET_OUTPUT_DECLARATION = ToolDeclaration(
 )
 
 
-def _handle_remove_output(
-    arguments: dict[str, Any],
-    state: CompositionState,
-    context: ToolContext,
-) -> ToolResult:
-    return _execute_remove_output(arguments, state, context)
-
-
-_REMOVE_OUTPUT_DECLARATION = ToolDeclaration(
-    name="remove_output",
-    handler=_handle_remove_output,
-    kind=ToolKind.MUTATION,
-    description="Remove a pipeline output (sink) by name.",
-    json_schema={
-        "type": "object",
-        "properties": {
-            "sink_name": {"type": "string", "description": "Sink name to remove."},
-        },
-        "required": ["sink_name"],
-        "additionalProperties": False,
-    },
-)
-
-
 def _execute_set_output(
-    args: dict[str, Any],
+    validated: _SetOutputArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Add or replace a pipeline output (sink)."""
-    validated = _validate_mutation_arguments(_SetOutputArgumentsModel, args, "set_output arguments")
     existing = next((output for output in state.outputs if output.name == validated.sink_name), None)
     try:
         on_write_failure = resolve_failure_route_choice(
-            validated.on_write_failure,
-            supplied="on_write_failure" in validated.model_fields_set,
+            supplied_failure_route(validated.on_write_failure)
+            if "on_write_failure" in validated.model_fields_set
+            else OmittedFailureRoute(previous=existing.on_write_failure if existing is not None else None),
             field="on_write_failure",
-            previous=existing.on_write_failure if existing is not None else None,
-        )
+        ).value
     except FailureRouteChoiceError as exc:
         return _saved_graph_rejection_result(
             state, str(exc), error_code="failure_route_required", rejected_component=f"output:{validated.sink_name}"
@@ -234,13 +208,12 @@ def _execute_set_output(
 
 
 def _execute_remove_output(
-    args: dict[str, Any],
+    validated: _RemoveOutputArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Remove a pipeline output (sink) by name."""
     del context  # unused; signature uniformity with the other handlers.
-    validated = _validate_mutation_arguments(_RemoveOutputArgumentsModel, args, "remove_output arguments")
     sink_name = validated.sink_name
     new_state = state.without_output(sink_name)
     if new_state is None:
@@ -250,32 +223,28 @@ def _execute_remove_output(
     return _mutation_result(new_state, (sink_name,))
 
 
+_REMOVE_OUTPUT_DECLARATION = ToolDeclaration(
+    name="remove_output",
+    binding=bind_arguments(_RemoveOutputArgumentsModel, _execute_remove_output, label="remove_output arguments"),
+    kind=ToolKind.MUTATION,
+    description="Remove a pipeline output (sink) by name.",
+    json_schema={
+        "type": "object",
+        "properties": {
+            "sink_name": {"type": "string", "description": "Sink name to remove."},
+        },
+        "required": ["sink_name"],
+        "additionalProperties": False,
+    },
+)
+
+
 def _execute_patch_output_options(
-    args: dict[str, Any],
+    validated: PatchOutputOptionsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    """Apply a merge-patch to an output's plugin options.
-
-    Tier-3 boundary: ``args`` is an LLM-supplied dict.  Validated via the
-    Pydantic redaction-bearing model :class:`PatchOutputOptionsArgumentsModel`
-    (the single source of truth for the argument schema — supersedes the
-    deleted ``_TOOL_REQUIRED_PATHS["patch_output_options"]`` entry in
-    ``service.py``, rev-3 N7 / rev-4 M1).
-
-    On :class:`pydantic.ValidationError` the handler re-raises as
-    :class:`ToolArgumentError` so the compose loop's ARG_ERROR routing at
-    ``service.py:2480`` receives the right exception class.
-    """
-    try:
-        validated = PatchOutputOptionsArgumentsModel.model_validate(args)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="patch_output_options arguments",
-            expected="object conforming to PatchOutputOptionsArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
+    """Apply a merge-patch to an output's plugin options."""
     sink_name = validated.sink_name
     patch = validated.patch
     current = next((o for o in state.outputs if o.name == sink_name), None)
@@ -353,18 +322,13 @@ def _execute_patch_output_options(
 
 
 def _handle_patch_output_options(
-    arguments: dict[str, Any],
+    validated: PatchOutputOptionsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    # _execute_patch_output_options validates arguments via the Pydantic model
-    # and re-raises as ToolArgumentError; PydanticValidationError cannot
-    # escape into this caller. Re-validation on the success branch is
-    # deterministic by the same model.
-    result = _execute_patch_output_options(arguments, state, context)
+    result = _execute_patch_output_options(validated, state, context)
     if not result.success:
         return result
-    validated = PatchOutputOptionsArgumentsModel.model_validate(arguments)
     sink_name = validated.sink_name
     output = next((o for o in result.updated_state.outputs if o.name == sink_name), None)
     # Offensive programming: _execute_patch_output_options succeeded above, so
@@ -394,7 +358,7 @@ def _handle_patch_output_options(
 
 _PATCH_OUTPUT_OPTIONS_DECLARATION = ToolDeclaration(
     name="patch_output_options",
-    handler=_handle_patch_output_options,
+    binding=bind_arguments(PatchOutputOptionsArgumentsModel, _handle_patch_output_options, label="patch_output_options arguments"),
     kind=ToolKind.MUTATION,
     description="Apply a shallow merge-patch to an output's options. "
     "Keys in the patch overwrite existing keys. "

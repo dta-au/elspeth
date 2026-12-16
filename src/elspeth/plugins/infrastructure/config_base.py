@@ -29,9 +29,15 @@ from elspeth.contracts.emitted_option import (
     env_placeholders_in,
 )
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.schema import FIELD_TYPE_MAP, SchemaConfig
 
-OutputCollisionPolicy = Literal["fail_if_exists", "auto_increment", "append_or_create"]
+WriteOutputCollisionPolicy = Literal["fail_if_exists", "auto_increment"]
+AppendOutputCollisionPolicy = Literal["append_or_create"]
+OutputCollisionPolicy = Literal[WriteOutputCollisionPolicy, AppendOutputCollisionPolicy]
+
+WRITE_OUTPUT_COLLISION_POLICIES = frozenset(literal_values(WriteOutputCollisionPolicy))
+APPEND_OUTPUT_COLLISION_POLICIES = frozenset(literal_values(AppendOutputCollisionPolicy))
 
 # The header-mode option, shared by every sink that writes a header row.
 #

@@ -983,7 +983,7 @@ def _pipeline_dict_with_every_node_kind() -> dict[str, Any]:
             plugin="csv",
             on_success="rows",
             options={"payload": _marker()},
-            on_validation_failure=None,
+            on_validation_failure="discard",
             description=None,
         ),
         nodes=(
@@ -1003,7 +1003,7 @@ def _pipeline_dict_with_every_node_kind() -> dict[str, Any]:
             ),
         ),
         edges=(),
-        outputs=(OutputSpec(name="out", plugin="json", options={"payload": _marker()}, on_write_failure=None, description=None),),
+        outputs=(OutputSpec(name="out", plugin="json", options={"payload": _marker()}, on_write_failure="discard", description=None),),
         metadata=PipelineMetadata(),
         version=1,
     )

@@ -22,11 +22,10 @@ GRAMMARS = {
     COMPLETE: "4947b18fec56b611b18c552727355de19b281da98f24f27f207e109f27cddd0a",
     FAIL: "722ac4ab6f9aee7a02e7750b20ca7fe9ef5e2113799beb1891fbeac045dc2644",
 }
-# SessionServiceImpl adds owned prompt-review/approval methods, and
-# resolve_interpretation_event gains the keyword-only ``reviewed_anchor``
-# (16e9add9d); the three terminal SQL bodies and their supplier grammars
-# remain unchanged above.
-NAMESPACE_GRAMMAR = "752b0d380f1c0dc30501066c15d804e3ecd74c8eadae534cc2daaee0532a381a"
+# Binds every SessionServiceImpl declaration header, with function bodies inert.
+# Re-measured when the pending decision event preflight and component
+# recovery reader added three method declarations.
+NAMESPACE_GRAMMAR = "240958d87305ae7b9f2b572588e0646eddbb4381f6eaaea8494b7df05e93a82a"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

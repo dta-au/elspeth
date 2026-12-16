@@ -19,7 +19,7 @@ from elspeth.core.config import AggregationSettings
 from elspeth.web.composer.audit import BufferingRecorder, begin_dispatch, dispatch_with_audit, finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.state import CompositionState, NodeSpec
+from elspeth.web.composer.state import CompositionOptionalNullError, CompositionState, NodeSpec
 from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate, execute_tool, get_tool_definitions
 from elspeth.web.composer.tools import sessions as sessions_tools
 from elspeth.web.composer.tools import transforms as transforms_tools
@@ -150,7 +150,7 @@ async def test_audited_dispatch_distinguishes_structural_and_semantic_count_fail
                 assert [error.error_code for error in outcome.result.validation.errors] == [CODE]
     assert len(recorder.invocations) == 1
     invocation = recorder.invocations[0]
-    assert invocation.status is (ComposerToolStatus.ARG_ERROR if structurally_invalid else ComposerToolStatus.SUCCESS)
+    assert invocation.status is (ComposerToolStatus.ARG_ERROR if structurally_invalid else ComposerToolStatus.FAILED)
     _, envelope = redacted_tool_invocation_content_and_envelope(invocation)
     stored_arguments = json.loads(envelope["invocation"]["arguments_canonical"])
     if structurally_invalid:
@@ -258,9 +258,22 @@ def test_full_candidate_reports_ordered_bounded_defects_before_custody(
     assert "PRIVATE_INLINE_SENTINEL" not in json.dumps(envelope)
 
 
-def _historical_state(mode: str | None, count: int | None) -> CompositionState:
-    node = NodeSpec.from_dict(_node(output_mode=mode, expected_output_count=count))
+def _stored_count_state(mode: str | None, count: int | None) -> CompositionState:
+    payload = _node(output_mode=mode, expected_output_count=count)
+    for key in ("output_mode", "expected_output_count"):
+        if payload[key] is None:
+            del payload[key]
+    node = NodeSpec.from_dict(payload)
     return replace(_empty_state(), nodes=(node,))
+
+
+@pytest.mark.parametrize("field", ["output_mode", "expected_output_count"])
+def test_stored_count_field_written_as_null_is_refused(field: str) -> None:
+    """The helper above omits absent count fields; a stored explicit null is refused, never read as omitted."""
+    payload = _node(output_mode="transform", expected_output_count=1)
+    payload[field] = None
+    with pytest.raises(CompositionOptionalNullError, match=rf"^node\.{field} must be omitted when absent$"):
+        NodeSpec.from_dict(payload)
 
 
 @pytest.mark.parametrize("authored_mode", ["omitted", None, "transform"])
@@ -298,8 +311,8 @@ def test_full_candidate_default_mode_preserves_authored_presence(authored_mode: 
     assert actual.expected_output_count == 1
 
 
-def test_historical_state_is_readable_repairable_and_cannot_export() -> None:
-    state = _historical_state("passthrough", 1)
+def test_stored_count_is_readable_repairable_and_cannot_export() -> None:
+    state = _stored_count_state("passthrough", 1)
     restored = CompositionState.from_dict(state.to_dict())
     assert restored.nodes[0].expected_output_count == 1
     assert CODE in {error.error_code for error in restored.validate().errors}
@@ -324,10 +337,11 @@ def test_historical_state_is_readable_repairable_and_cannot_export() -> None:
 @pytest.mark.parametrize("mode", [None, "transform", "passthrough"])
 def test_yaml_mode_count_applicability(mode: str | None) -> None:
     count = None if mode == "passthrough" else 2
-    state = _historical_state(mode, count)
+    state = _stored_count_state(mode, count)
     document = yaml.safe_load(generate_yaml(state))
     aggregation = document["aggregations"][0]
     assert ("output_mode" in aggregation) == (mode is not None)
+    assert ("expected_output_count" in aggregation) == (count is not None)
     imported = composition_state_from_runtime_yaml(yaml.safe_dump(document))
     assert imported.nodes[0].output_mode == mode
     assert imported.nodes[0].expected_output_count == count

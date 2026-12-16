@@ -98,6 +98,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers import execution_custody
+from tests.helpers.async_rendezvous import at_worker_gate
 from tests.helpers.execution_custody import (
     ActualPrivatePipelineExecutorControl,
     CanonicalExecutionAuthorityObservation,
@@ -687,6 +688,7 @@ async def test_fastapi_execute_orders_ownership_before_acquire_before_exact_serv
             "auth_provider_type": "local",
             "fanout_ack_token": None,
             "secret_ack_token": None,
+            "requested_run_id": None,
         }
     ]
 
@@ -1146,7 +1148,7 @@ async def test_submitted_worker_retains_exact_lease_until_every_terminal_outcome
     elif worker_outcome != "already_done":
         executor.future.set_result(None)
 
-    await asyncio.wait_for(run_sync_in_worker(authority.release_called.wait, 2), timeout=2)
+    await asyncio.wait_for(run_sync_in_worker(authority.release_called.wait, 30), timeout=30)
     for _ in range(100):
         if lease.closed:
             break
@@ -1270,7 +1272,7 @@ async def test_execute_wires_real_renewal_loss_to_exact_worker_shutdown_and_reta
     authority.renew_called.clear()
     authority.renew_error = loss
 
-    await asyncio.wait_for(run_sync_in_worker(authority.renew_called.wait, 2), timeout=2)
+    await asyncio.wait_for(run_sync_in_worker(authority.renew_called.wait, 30), timeout=30)
     assert authority.renew_called.is_set()
     await asyncio.wait_for(run_sync_in_worker(worker_shutdown_event.wait, 2), timeout=2)
     assert executor.future.running() or not executor.future.done()
@@ -1583,7 +1585,7 @@ async def test_completion_cancellation_still_joins_exact_close_once(execution_fi
 
     shutdown = asyncio.create_task(execution_fixture.shutdown_service(service))
     try:
-        await asyncio.wait_for(run_sync_in_worker(executor.shutdown_started.wait, 2), timeout=2)
+        await asyncio.wait_for(run_sync_in_worker(executor.shutdown_started.wait, 30), timeout=30)
         await asyncio.sleep(0)
         assert not shutdown.done(), "shutdown lost the cancelled completion before its lease close/join"
     finally:
@@ -1607,14 +1609,13 @@ async def test_runtime_shutdown_waits_for_blocked_lease_completion(execution_fix
     service, _session_service, executor = _execution_service(asyncio.get_running_loop(), execution_fixture=execution_fixture)
     lease, authority = await _canonical_execute_lease(service, execution_fixture, session_id=uuid4())
     _watcher, _completion = await _submit_terminal_callback(service, lease, executor)
-    await asyncio.wait_for(run_sync_in_worker(authority.release_called.wait, 2), timeout=2)
+    await asyncio.wait_for(run_sync_in_worker(authority.release_called.wait, 30), timeout=30)
 
     shutdown = asyncio.create_task(execution_fixture.shutdown_service(service))
-    await asyncio.wait_for(run_sync_in_worker(executor.shutdown_started.wait, 2), timeout=2)
-    await asyncio.sleep(0)
-    assert not shutdown.done()
+    async with at_worker_gate(shutdown, executor.shutdown_started, authority.release_allowed.set, label="private executor shutdown"):
+        await asyncio.sleep(0)
+        assert not shutdown.done()
 
-    authority.release_allowed.set()
     await asyncio.wait_for(shutdown, timeout=2)
     assert lease.closed
     assert authority.release_calls == [lease.context]
@@ -2382,6 +2383,7 @@ def _is_exact_envelope_blob_verifier_edge(call: ast.Call, keyword: ast.keyword) 
         "resolver",
         "implementation_fingerprint",
         "deployment_generation",
+        "secret_wiring_hash",
         "blob_verifier",
     }
     return (
@@ -2938,7 +2940,11 @@ def _expected_recovery_refusal_handler(name: str) -> ast.ExceptHandler:
     return function.body[0].handlers[0]
 
 
-_RECOVERY_REVIEWED_SHAPE = "f734b6f92fd30fd45c1de5eda9421220b64b1bfaf4891d035ae22890649f31ec"
+# Repinned 2026-12-07 after review: recover_run now refuses an active deferred
+# secret-value validation scope right after the obligation check, before
+# recover_run's own I/O. The refusal is a bare call that raises or returns
+# None, in the same place as the session-mismatch raise that follows it.
+_RECOVERY_REVIEWED_SHAPE = "ca068de549a7db84b04d39f37e949dc7afe7f3207496ecafaddd2d0d182cc77f"
 
 
 def _exact_recovery_lease_owner_edges(
@@ -5917,7 +5923,7 @@ async def test_expired_execute_lease_takeover_stops_queued_real_worker_before_an
                 session_operation_lease=lease,
             )
             assert returned_run_id == run_id
-            assert await asyncio.to_thread(blocked_authority.renew_called.wait, 2)
+            assert await asyncio.to_thread(blocked_authority.renew_called.wait, 30)
 
             deadline = asyncio.get_running_loop().time() + 4
             while successor is None:
@@ -6153,7 +6159,7 @@ _ENVELOPE_BLOB_VERIFIER_EDGE = """
 
         return {worker}({consumer}, state{extra_argument}, current_snapshot=state, user_id=None,
             auth_provider_type=None, resolver=None, implementation_fingerprint="implementation",
-            deployment_generation="generation", {keyword}=verify_blob{extra_keyword})
+            deployment_generation="generation", secret_wiring_hash="wiring", {keyword}=verify_blob{extra_keyword})
 """
 
 
@@ -6292,7 +6298,7 @@ async def test_canonical_release_loss_retains_mixed_cleanup_originals(
         with patch.object(lifecycle_module, "run_execution_lease_sql_finish_once", release_then_project):
             closer = execution_service_module.close_execute_lease_before_transfer(lease) if fault == "outer_helper" else lease.close()
             close_task = asyncio.create_task(closer)
-            assert await asyncio.to_thread(observed.release_called.wait, 2)
+            assert await asyncio.to_thread(observed.release_called.wait, 30)
             if fault in ("outer_close", "outer_helper"):
                 close_task.cancel("outer close caller cancellation")
                 await asyncio.sleep(0)

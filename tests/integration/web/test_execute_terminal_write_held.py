@@ -49,6 +49,13 @@ from tests.unit.web.execution.test_loop_bridge import _ImpatientFuture
 
 TEST_CSV = Path(__file__).parent / "fixtures" / "test_input.csv"
 _BOUND_SECONDS = 30.0
+# Added to a failure after which this test empties the lease registry by hand, so a
+# shutdown error that follows reads as the consequence it is, not as a separate fault.
+_DROPPED_BY_HAND_NOTE = (
+    "after this failure the test dropped the unreleased lease obligation by hand; a later "
+    "'cleanup obligation is unregistered or replaced' AuditIntegrityError from this app's shutdown "
+    "is a consequence of that drop, not an audit-integrity fault"
+)
 _SCHEMA = {"mode": "fixed", "fields": ["id: int", "name: str", "value: int"]}
 
 
@@ -316,8 +323,8 @@ async def _run_with_a_held_write(
 ) -> AsyncIterator[_HeldRun]:
     """Start a run whose first write of the ``hold`` kind is held until ``release`` is set.
 
-    ``give_up_seconds`` shortens the bridge's give-up bound only once the held
-    write has been sent. Shortening it for the whole run would also cut an
+    ``give_up_seconds`` shortens the bridge's give-up bound only while the held
+    write is waiting. Shortening it for the whole run would also cut an
     ordinary call that runs slowly (a first, cold call under coverage takes
     longer than 0.25 s), and the run would end before it reached the held write.
     The run's lease keeps its ordinary length for the same reason; a test that
@@ -407,15 +414,18 @@ async def _run_with_a_held_write(
         )
 
         async def hold_here() -> None:
-            if give_up_seconds is not None:
-                monkeypatch.setattr(service_module, "_LOOP_BRIDGE_GIVE_UP_SECONDS", give_up_seconds)
-            run.held.set()
-            try:
-                await run.release.wait()
-            except asyncio.CancelledError:
-                run.bridged_when_cancelled = len(run.bridged)
-                run.cancelled.set()
-                raise
+            # The recovery worker uses the ordinary bridge budget after this
+            # write is released or cancelled.
+            with monkeypatch.context() as held_write:
+                if give_up_seconds is not None:
+                    held_write.setattr(service_module, "_LOOP_BRIDGE_GIVE_UP_SECONDS", give_up_seconds)
+                run.held.set()
+                try:
+                    await run.release.wait()
+                except asyncio.CancelledError:
+                    run.bridged_when_cancelled = len(run.bridged)
+                    run.cancelled.set()
+                    raise
 
         real_update = session_service.update_run_status
         real_append = session_service.append_run_event
@@ -487,6 +497,7 @@ async def _run_with_a_held_write(
             note = f"held-write setup failed with {type(raised).__name__}: {raised}"
             _SCENARIO_NOTES.append(note)
             raised.add_note("\n".join([note, *_lease_registry_notes(lease_registry)]))
+            raised.add_note(_DROPPED_BY_HAND_NOTE)
             scenario_failures.append(raised)
             run.drop_the_unreleased_lease_obligation()
             run.release.set()
@@ -499,6 +510,7 @@ async def _run_with_a_held_write(
             )
             _SCENARIO_NOTES.append(f"the test body had already ended with {type(raised).__name__}: {raised} at {where}")
             raised.add_note("\n".join(_lease_registry_notes(lease_registry)))
+            raised.add_note(_DROPPED_BY_HAND_NOTE)
             scenario_failures.append(raised)
             run.drop_the_unreleased_lease_obligation()
             raise

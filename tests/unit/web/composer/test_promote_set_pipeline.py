@@ -57,7 +57,7 @@ from elspeth.web.composer.redaction import (
 )
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import _execute_create_blob, _execute_set_pipeline, build_set_pipeline_candidate
+from elspeth.web.composer.tools import build_set_pipeline_candidate
 from elspeth.web.composer.tools._common import ToolContext as _ToolContext
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, SOURCE_AUTHORING_KEY
@@ -66,7 +66,12 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import blobs_table, chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.unit.web.composer.test_output_rejection_contracts import _context
+from tests.unit.web.composer.test_tool_path_parity import _execute
+from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ToolPath
+from tests.unit.web.composer.tool_parity.sessions import SET_PIPELINE_MODEL_ERROR, pipeline_with_invalid_timeout
 
 
 @pytest.fixture
@@ -220,6 +225,32 @@ def test_set_pipeline_manifest_entry_is_type_driven() -> None:
 
 
 class TestPromoteSetPipelineArgErrorRouting:
+    @pytest.mark.parametrize("path", [ToolPath.DIRECT, ToolPath.AUDITED])
+    def test_invalid_arguments_are_refused_before_missing_inline_custody_context(self, path: ToolPath) -> None:
+        state, context = _empty_state(), _context()
+        arguments = {
+            **pipeline_with_invalid_timeout(),
+            "source": {
+                "plugin": "text",
+                "on_success": "rows",
+                "on_validation_failure": "discard",
+                "inline_blob": {"filename": "input.txt", "mime_type": "text/plain", "content": "hello"},
+            },
+            "outputs": [],
+        }
+        with pytest.raises(ToolArgumentError) as caught:
+            _execute("set_pipeline", arguments, path, state, context)
+        assert ArgumentErrorFields.from_error(caught.value) == SET_PIPELINE_MODEL_ERROR
+
+        result = _execute("set_pipeline", {**arguments, "nodes": []}, path, state, context)
+        assert not result.success
+        assert result.updated_state is state
+        error = result.validation.errors[0]
+        assert (error.error_code, error.message) == (
+            "source_binding_context_unavailable",
+            "Source 'source': set_pipeline source.inline_blob requires session context.",
+        )
+
     def test_candidate_builder_empty_arguments_raise_tool_argument_error(self) -> None:
         """The decorated candidate boundary directly rejects malformed arguments."""
         arguments: dict[str, Any] = {}
@@ -232,7 +263,7 @@ class TestPromoteSetPipelineArgErrorRouting:
     def test_empty_arguments_raise_tool_argument_error(self) -> None:
         """A bare ``{}`` is missing all four top-level required fields."""
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_pipeline({}, _empty_state(), ToolContext(catalog=_mock_catalog()))
+            call_declared_tool("set_pipeline", {}, _empty_state(), ToolContext(catalog=_mock_catalog()))
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_missing_source_plugin_raises_tool_argument_error(self) -> None:
@@ -240,7 +271,7 @@ class TestPromoteSetPipelineArgErrorRouting:
         args = _minimal_valid_args()
         del args["source"]["plugin"]
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+            call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
         cause = exc_info.value.__cause__
         assert isinstance(cause, PydanticValidationError)
         # The structured path is preserved on __cause__ for audit, NOT
@@ -257,7 +288,7 @@ class TestPromoteSetPipelineArgErrorRouting:
         args = _minimal_valid_args()
         args["filename"] = "stray.csv"
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+            call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_extra_field_on_source_raises_tool_argument_error(self) -> None:
@@ -268,7 +299,7 @@ class TestPromoteSetPipelineArgErrorRouting:
         args = _minimal_valid_args()
         args["source"]["label"] = "Source A"
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+            call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_partial_inline_blob_raises_with_nested_path(self) -> None:
@@ -284,7 +315,7 @@ class TestPromoteSetPipelineArgErrorRouting:
         args = _minimal_valid_args()
         args["source"]["inline_blob"] = {"filename": "data.csv"}  # missing mime_type + content
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+            call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
         cause = exc_info.value.__cause__
         assert isinstance(cause, PydanticValidationError)
         missing_locs = {err["loc"] for err in cause.errors() if err["type"] == "missing"}
@@ -303,7 +334,7 @@ class TestPromoteSetPipelineArgErrorRouting:
             "extra_field": "stray",
         }
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+            call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_node_missing_required_input_raises(self) -> None:
@@ -311,7 +342,7 @@ class TestPromoteSetPipelineArgErrorRouting:
         args = _minimal_valid_args()
         args["nodes"] = [{"id": "t1", "node_type": "transform"}]  # missing input
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+            call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
         cause = exc_info.value.__cause__
         assert isinstance(cause, PydanticValidationError)
         assert any(err["loc"] == ("nodes", 0, "input") for err in cause.errors())
@@ -321,7 +352,7 @@ class TestPromoteSetPipelineArgErrorRouting:
         args = _minimal_valid_args()
         args["edges"] = [{"id": "e1", "from_node": "a", "edge_type": "on_success"}]
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+            call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
         cause = exc_info.value.__cause__
         assert isinstance(cause, PydanticValidationError)
         assert any(err["loc"] == ("edges", 0, "to_node") for err in cause.errors())
@@ -337,7 +368,7 @@ class TestPromoteSetPipelineArgErrorRouting:
         args = _minimal_valid_args()
         args["edges"] = [{"id": "e1", "from_node": "a", "to_node": "b", "edge_type": "flow"}]
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+            call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
         cause = exc_info.value.__cause__
         assert isinstance(cause, PydanticValidationError)
         assert any(err["loc"] == ("edges", 0, "edge_type") for err in cause.errors())
@@ -347,7 +378,7 @@ class TestPromoteSetPipelineArgErrorRouting:
         args = _minimal_valid_args()
         args["outputs"] = [{"sink_name": "main"}]
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+            call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
         cause = exc_info.value.__cause__
         assert isinstance(cause, PydanticValidationError)
         assert any(err["loc"] == ("outputs", 0, "plugin") for err in cause.errors())
@@ -399,7 +430,8 @@ class TestPromoteSetPipelineArgErrorRouting:
             ],
         }
 
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             args,
             _empty_state(),
             ToolContext(
@@ -445,7 +477,8 @@ class TestPromoteSetPipelineArgErrorRouting:
         }
 
         with pytest.raises(AuditIntegrityError, match="missing: user_message_id"):
-            _execute_set_pipeline(
+            call_declared_tool(
+                "set_pipeline",
                 args,
                 _empty_state(),
                 ToolContext(
@@ -493,7 +526,8 @@ class TestPromoteSetPipelineArgErrorRouting:
         }
 
         with pytest.raises(AuditIntegrityError, match="missing: user_message_id"):
-            _execute_set_pipeline(
+            call_declared_tool(
+                "set_pipeline",
                 args,
                 _empty_state(),
                 ToolContext(
@@ -535,7 +569,8 @@ class TestPromoteSetPipelineArgErrorRouting:
             "outputs": [],
         }
 
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             args,
             _empty_state(),
             ToolContext(catalog=_mock_catalog()),
@@ -585,7 +620,8 @@ class TestPromoteSetPipelineArgErrorRouting:
             ],
         }
 
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             args,
             _empty_state(),
             ToolContext(
@@ -627,7 +663,8 @@ class TestPromoteSetPipelineArgErrorRouting:
             "outputs": [],
         }
 
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             args,
             _empty_state(),
             ToolContext(
@@ -699,7 +736,8 @@ class TestPromoteSetPipelineArgErrorRouting:
             "outputs": [],
         }
 
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             args,
             _empty_state(),
             ToolContext(
@@ -773,7 +811,7 @@ class TestPromoteSetPipelineArgErrorRouting:
             "outputs": [],
         }
 
-        result = _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+        result = call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
 
         assert result.success is False
         assert "drop_raw_html_fields" in result.validation.errors[0].message
@@ -840,7 +878,7 @@ class TestPromoteSetPipelineArgErrorRouting:
                 }
             ]
 
-        result = _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+        result = call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
 
         assert result.success is not declares_cleanup
         if declares_cleanup:
@@ -901,7 +939,7 @@ class TestPromoteSetPipelineArgErrorRouting:
             "outputs": [],
         }
 
-        result = _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+        result = call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
 
         assert result.success is False
         assert "interpretation_requirements must be a list" in result.validation.errors[0].message
@@ -976,7 +1014,7 @@ class TestPromoteSetPipelineArgErrorRouting:
             "outputs": [],
         }
 
-        result = _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+        result = call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
 
         assert result.success is False
         assert "identify_primary_colours" in result.validation.errors[0].message
@@ -1002,7 +1040,8 @@ class TestPromoteSetPipelineArgErrorRouting:
             composer_skill_hash="a" * 64,
             tool_arguments_hash="b" * 64,
         )
-        create_result = _execute_create_blob(
+        create_result = call_declared_tool(
+            "create_blob",
             {
                 "filename": "generated.csv",
                 "mime_type": "text/csv",
@@ -1025,7 +1064,7 @@ class TestPromoteSetPipelineArgErrorRouting:
             "outputs": [],
         }
 
-        result = _execute_set_pipeline(args, _empty_state(), context)
+        result = call_declared_tool("set_pipeline", args, _empty_state(), context)
 
         assert result.success is True, result.data
         assert "source" in result.updated_state.sources
@@ -1073,7 +1112,8 @@ class TestPromoteSetPipelineArgErrorRouting:
             "outputs": [],
         }
 
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             args,
             _empty_state(),
             ToolContext(
@@ -1132,7 +1172,7 @@ class TestPromoteSetPipelineArgErrorRouting:
             "outputs": [],
         }
 
-        result = _execute_set_pipeline(args, _empty_state(), ToolContext(catalog=_mock_catalog()))
+        result = call_declared_tool("set_pipeline", args, _empty_state(), ToolContext(catalog=_mock_catalog()))
 
         assert result.success is True, result.data
         node = result.updated_state.nodes[0]
@@ -1508,7 +1548,8 @@ class TestSetPipelineInlineBlobTsvDelimiter:
                 }
             ],
         }
-        return _execute_set_pipeline(
+        return call_declared_tool(
+            "set_pipeline",
             args,
             _empty_state(),
             ToolContext(
@@ -1613,7 +1654,7 @@ class TestSetPipelineQueue:
         assert validated.nodes[0].node_type == "queue"
 
     def test_set_pipeline_accepts_canonical_queue(self) -> None:
-        result = _execute_set_pipeline(_valid_args_with_queue(), _empty_state(), ToolContext(catalog=_mock_catalog()))
+        result = call_declared_tool("set_pipeline", _valid_args_with_queue(), _empty_state(), ToolContext(catalog=_mock_catalog()))
         assert result.success is True, result.to_dict()
         queue = next(n for n in result.updated_state.nodes if n.id == "inbound")
         assert queue.node_type == "queue"
@@ -1635,7 +1676,7 @@ class TestSetPipelineQueue:
     )
     def test_set_pipeline_rejects_malformed_queue_atomically(self, override: dict[str, Any]) -> None:
         state = _empty_state()
-        result = _execute_set_pipeline(_valid_args_with_queue(override), state, ToolContext(catalog=_mock_catalog()))
+        result = call_declared_tool("set_pipeline", _valid_args_with_queue(override), state, ToolContext(catalog=_mock_catalog()))
         assert result.success is False
         # Atomic: the exact prior state/version is untouched.
         assert result.updated_state.version == state.version
@@ -1684,7 +1725,8 @@ class TestSetPipelineRowUnion:
         assert model.timeout_seconds == 30.0
 
     def test_set_pipeline_persists_canonical_row_union(self) -> None:
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             _valid_args_with_row_union(),
             _empty_state(),
             ToolContext(catalog=_mock_catalog()),
@@ -1704,7 +1746,8 @@ class TestSetPipelineRowUnion:
         state = _empty_state()
 
         with pytest.raises(ToolArgumentError):
-            _execute_set_pipeline(
+            call_declared_tool(
+                "set_pipeline",
                 _valid_args_with_row_union({"timeout_seconds": invalid_timeout}),
                 state,
                 ToolContext(catalog=_mock_catalog()),
@@ -1715,7 +1758,8 @@ class TestSetPipelineRowUnion:
 
     @pytest.mark.parametrize("timeout_seconds", [30, 30.5])
     def test_timeout_accepts_actual_int_and_float_values(self, timeout_seconds: int | float) -> None:
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             _valid_args_with_row_union({"timeout_seconds": timeout_seconds}),
             _empty_state(),
             ToolContext(catalog=_mock_catalog()),
@@ -1780,7 +1824,7 @@ class TestSetPipelineRowUnion:
             "outputs": [],
         }
 
-        result = _execute_set_pipeline(arguments, state, ToolContext(catalog=_mock_catalog()))
+        result = call_declared_tool("set_pipeline", arguments, state, ToolContext(catalog=_mock_catalog()))
 
         assert result.success is False
         assert result.updated_state is state
@@ -1798,7 +1842,8 @@ class TestSetPipelineRowUnion:
     )
     def test_set_pipeline_rejects_malformed_row_union_atomically(self, override: dict[str, Any]) -> None:
         state = _empty_state()
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             _valid_args_with_row_union(override),
             state,
             ToolContext(catalog=_mock_catalog()),
@@ -1812,7 +1857,8 @@ class TestSetPipelineRowUnion:
         state = _empty_state()
 
         with pytest.raises(ToolArgumentError):
-            _execute_set_pipeline(
+            call_declared_tool(
+                "set_pipeline",
                 _valid_args_with_row_union({"timeout_seconds": invalid_timeout}),
                 state,
                 ToolContext(catalog=_mock_catalog()),
@@ -1851,7 +1897,8 @@ class TestEchoedServerOwnedMetadata:
             composer_skill_hash="a" * 64,
             tool_arguments_hash="b" * 64,
         )
-        bind = _execute_set_pipeline(
+        bind = call_declared_tool(
+            "set_pipeline",
             {
                 "source": {
                     "plugin": "csv",
@@ -1899,7 +1946,7 @@ class TestEchoedServerOwnedMetadata:
     def test_exact_echo_is_accepted_with_an_advisory_note(self, tmp_path: Path, operation_scopes: ExitStack) -> None:
         ctx, state, stored_options = self._bound_blob_state(tmp_path, operation_scopes)
 
-        result = _execute_set_pipeline(self._echo_args(stored_options), state, ctx)
+        result = call_declared_tool("set_pipeline", self._echo_args(stored_options), state, ctx)
 
         assert result.success is True, result.data
         note = result.data["server_owned_metadata_note"]
@@ -1929,7 +1976,8 @@ class TestEchoedServerOwnedMetadata:
         ctx, state, stored_options = self._bound_blob_state(tmp_path, operation_scopes)
         tampered = {**stored_options[SOURCE_AUTHORING_KEY], tampered_field: tampered_value}
 
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             self._echo_args(stored_options, **{SOURCE_AUTHORING_KEY: tampered}),
             state,
             ctx,
@@ -1945,7 +1993,8 @@ class TestEchoedServerOwnedMetadata:
         ctx, state, stored_options = self._bound_blob_state(tmp_path, operation_scopes)
         forged_resolved = {**stored_options[INTERPRETATION_REQUIREMENTS_KEY][0], "status": "resolved"}
 
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             self._echo_args(
                 stored_options,
                 **{
@@ -1965,7 +2014,8 @@ class TestEchoedServerOwnedMetadata:
         rejection is unchanged (the manual-authoring guard's original case)."""
         ctx, _state, stored_options = self._bound_blob_state(tmp_path, operation_scopes)
 
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             self._echo_args(stored_options),
             _empty_state(),
             ctx,

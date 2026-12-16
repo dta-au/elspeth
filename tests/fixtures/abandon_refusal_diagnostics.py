@@ -1,11 +1,13 @@
 """Observed abandonment causes survive preflight races and CLI rendering."""
 
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from sqlalchemy import event, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from typer.testing import CliRunner
 
 from elspeth.cli import app
@@ -75,12 +77,12 @@ def assert_abandon_execution_refusal_cause(tmp_path: Path, race_cause: ResumeRef
     observed: list[AbandonRefusedError] = []
     rendering_queries: list[str] = []
 
-    def race_before_execution(db: LandscapeDB, run_id: str) -> AbandonOutcome:
+    def race_before_execution(db: LandscapeDB, run_id: str, *, on_seat_release_error: Callable[[SQLAlchemyError], None]) -> AbandonOutcome:
         # CLI's first, actual preflight admitted the expired seat. Change the
         # state before the actual execution function performs its second check.
         _set_refusing_state(db, race_cause)
         try:
-            return abandon_leaderless_run(db, run_id)
+            return abandon_leaderless_run(db, run_id, on_seat_release_error=on_seat_release_error)
         except AbandonRefusedError as exc:
             observed.append(exc)
             other_cause = (

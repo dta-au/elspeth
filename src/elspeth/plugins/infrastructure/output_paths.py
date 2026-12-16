@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from elspeth.plugins.infrastructure.config_base import OutputCollisionPolicy
-
-_WRITE_POLICIES = frozenset({"fail_if_exists", "auto_increment"})
+from elspeth.plugins.infrastructure.config_base import APPEND_OUTPUT_COLLISION_POLICIES, OutputCollisionPolicy
 
 
 def validate_output_collision_policy_mode(
@@ -20,12 +18,12 @@ def validate_output_collision_policy_mode(
         return
 
     if mode == "append":
-        if collision_policy != "append_or_create":
+        if collision_policy not in APPEND_OUTPUT_COLLISION_POLICIES:
             raise ValueError(f"{plugin_name} mode='append' requires collision_policy='append_or_create', got {collision_policy!r}.")
         return
 
     if mode == "write":
-        if collision_policy == "append_or_create":
+        if collision_policy in APPEND_OUTPUT_COLLISION_POLICIES:
             raise ValueError(
                 f"{plugin_name} collision_policy='append_or_create' requires mode='append'. "
                 "Use 'fail_if_exists' or 'auto_increment' for mode='write'."
@@ -71,8 +69,3 @@ def next_available_output_path(path: Path) -> Path:
             return candidate
 
     raise FileExistsError(f"No free output path found near {path}.")
-
-
-def should_create_exclusively(collision_policy: OutputCollisionPolicy | None) -> bool:
-    """Return whether first-write creation should use exclusive mode."""
-    return collision_policy in _WRITE_POLICIES

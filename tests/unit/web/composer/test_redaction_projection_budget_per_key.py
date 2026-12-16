@@ -86,10 +86,11 @@ def test_declarative_unknown_wide_data_keeps_envelope_framing() -> None:
 
 def test_real_unfiltered_list_models_call_keeps_envelope_framing() -> None:
     from elspeth.web.composer.state import CompositionState, PipelineMetadata
-    from elspeth.web.composer.tools.generation import _execute_list_models
+    from tests.helpers.composer_tool_calls import call_declared_tool
+    from tests.unit.web.composer.test_output_rejection_contracts import _context
 
     state = CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
-    response = _execute_list_models({}, state, None).to_dict()
+    response = call_declared_tool("list_models", {}, state, _context()).to_dict()
     # Precondition: the default discovery call really is wider than the
     # container-width budget, otherwise this test proves nothing.
     assert len(response["data"]["providers"]) > 64

@@ -21,7 +21,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 if importlib.util.find_spec("fcntl") is None:  # pragma: no cover - Windows fallback
     fcntl_module: Any = None
@@ -134,6 +134,14 @@ class SessionSaveResult:
 
     path: Path
     token: SessionToken
+
+
+class SessionListingRow(TypedDict):
+    """Metadata projected for one saved session in the MCP listing."""
+
+    session_id: str
+    name: str
+    version: int
 
 
 class SessionCheckoutMismatchError(ValueError):
@@ -277,11 +285,11 @@ class SessionManager:
         except FileNotFoundError as exc:
             raise SessionNotFoundError(session_id) from exc
 
-    def list_sessions(self) -> list[dict[str, Any]]:
+    def list_sessions(self) -> list[SessionListingRow]:
         """List all saved sessions with ID, name, and version."""
         if not self._dir.exists():
             return []
-        sessions: list[dict[str, Any]] = []
+        sessions: list[SessionListingRow] = []
         for path in sorted(self._dir.glob("*.json")):
             session_id = path.stem
             if not _SESSION_ID_RE.fullmatch(session_id):

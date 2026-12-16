@@ -494,6 +494,60 @@ class _RecordingSessionService:
 class TestCreateApp:
     """Tests for create_app()."""
 
+    def test_openapi_identifies_protected_operations(self, tmp_path: Path) -> None:
+        schema = create_app(_settings(tmp_path)).openapi()
+        public = {
+            "/api/auth/login",
+            "/api/auth/register",
+            "/api/auth/verify-email",
+            "/api/auth/config",
+            "/api/auth/sso/start",
+            "/api/auth/sso/callback",
+            "/api/auth/sso/complete",
+            "/api/health",
+            "/api/ready",
+            "/api/system/status",
+        }
+        assert schema["components"]["securitySchemes"]["UserBearer"]["scheme"] == "bearer"
+        for path, operations in schema["paths"].items():
+            for operation in operations.values():
+                assert operation.get("security", []) == ([] if path in public else [{"UserBearer": []}]), path
+
+    def test_openapi_describes_runtime_content_types(self, tmp_path: Path) -> None:
+        paths = create_app(_settings(tmp_path)).openapi()["paths"]
+        base = "/api/sessions/{session_id}"
+        stream = paths[base + "/operations/{operation_id}/stream"]["get"]["responses"]["200"]
+        assert set(stream["content"]) == {"text/event-stream"}
+        for endpoint, expected_header in [("content", "X-Content-SHA256"), ("preview", "X-Preview-Truncated")]:
+            response = paths[base + "/blobs/{blob_id}/" + endpoint]["get"]["responses"]["200"]
+            assert response["content"]["application/pdf"]["schema"]["format"] == "binary"
+            assert expected_header in response["headers"]
+        download = paths["/api/runs/{run_id}/outputs/{artifact_id}/content"]["get"]
+        assert any(p["name"] == "Range" and p["in"] == "header" for p in download["parameters"])
+        for status in ["200", "206"]:
+            assert set(download["responses"][status]["content"]) == {"application/octet-stream"}
+        assert "Content-Range" in download["responses"]["206"]["headers"]
+
+    def test_openapi_describes_execution_acknowledgements(self, tmp_path: Path) -> None:
+        schema = create_app(_settings(tmp_path)).openapi()
+        responses = schema["paths"]["/api/sessions/{session_id}/execute"]["post"]["responses"]
+        models = schema["components"]["schemas"]
+        accepted = responses["202"]["content"]["application/json"]["schema"]["$ref"].split("/")[-1]
+        assert models[accepted]["required"] == ["run_id"]
+        envelope = responses["428"]["content"]["application/json"]["schema"]["$ref"].split("/")[-1]
+        alternatives = models[envelope]["properties"]["detail"]["anyOf"]
+        guards = set()
+        for variant in alternatives:
+            fields = models[variant["$ref"].split("/")[-1]]["properties"]
+            guard_name = next(name for name in fields if name.endswith("_guard"))
+            guard = models[fields[guard_name]["$ref"].split("/")[-1]]
+            assert "ack_token" in guard["required"]
+            guards.add((fields["error_type"]["const"], guard_name))
+        assert guards == {
+            ("execution_fanout_ack_required", "fanout_guard"),
+            ("execution_secret_approval_required", "secret_guard"),
+        }
+
     def test_returns_fastapi_instance_with_correct_title(self, tmp_path) -> None:
         app = create_app(_settings(tmp_path))
         assert app.title == "ELSPETH Web"
@@ -1213,6 +1267,37 @@ class TestMetricsEndpoint:
 
 class TestCORSMiddleware:
     """Tests that CORS middleware is configured."""
+
+    def test_allowed_desktop_origin_can_read_client_response_headers(self, tmp_path: Path) -> None:
+        origin = "https://desktop.example.test"
+        client = TestClient(create_app(_settings(tmp_path, cors_origins=[origin])))
+        response = client.get("/api/health", headers={"Origin": origin})
+
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == origin
+        assert response.headers["x-request-id"]
+        assert response.headers["x-elspeth-instance"]
+        exposed = {name.strip().lower() for name in response.headers.get("access-control-expose-headers", "").split(",")}
+        assert exposed == {
+            "accept-ranges",
+            "content-disposition",
+            "content-range",
+            "retry-after",
+            "www-authenticate",
+            "x-content-sha256",
+            "x-elspeth-end-review-rows-omitted",
+            "x-elspeth-instance",
+            "x-elspeth-plugin-snapshot",
+            "x-preview-limit",
+            "x-preview-truncated",
+            "x-request-id",
+        }
+
+        local_response = client.get("/api/health")
+        assert local_response.status_code == 200
+        assert local_response.json() == response.json()
+        assert local_response.headers["x-request-id"]
+        assert "access-control-expose-headers" not in local_response.headers
 
     def test_cors_allows_configured_origin(self, tmp_path) -> None:
         settings = _settings(tmp_path, cors_origins=["http://localhost:5173"])

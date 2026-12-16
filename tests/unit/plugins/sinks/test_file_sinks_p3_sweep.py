@@ -111,7 +111,7 @@ def test_csv_sink_default_output_is_verbatim(tmp_path: Path) -> None:
 def _database_guidance_text() -> str:
     assistance = DatabaseSink.get_agent_assistance()
     assert assistance is not None
-    return " ".join((assistance.summary, *assistance.composer_hints))
+    return " ".join((assistance.summary, *(hint.text for hint in assistance.composer_hints)))
 
 
 def test_database_sink_guidance_does_not_advertise_unsupported_behaviour() -> None:

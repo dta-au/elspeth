@@ -37,6 +37,7 @@ from pydantic import JsonValue
 from elspeth.contracts.blobs import BlobContentMissingError, BlobIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, extend_field_resolution, resolve_field_names
 from elspeth.plugins.sources.json_source import JSONSourceConfig
@@ -1146,8 +1147,8 @@ def _encode_inspection_response(value: SourceInspectionFacts) -> JsonValue:
 SOURCE_INSPECTION_RESPONSE_CONTRACT = SelectedResponseContract(_parse_inspection_response, _encode_inspection_response)
 
 
-_SOURCE_KINDS: Final[frozenset[str]] = frozenset({"csv", "jsonl", "json", "text", "unknown"})
-_INFERRED_TYPES: Final[frozenset[str]] = frozenset({"int", "float", "bool", "str", "null"})
+_SOURCE_KINDS: Final[frozenset[str]] = frozenset(literal_values(SourceKind))
+_INFERRED_TYPES: Final[frozenset[str]] = frozenset(literal_values(InferredType))
 
 
 def _strict_str_dict(value: Any, *, field_name: str) -> dict[str, str]:

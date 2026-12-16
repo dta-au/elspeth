@@ -2938,6 +2938,12 @@ class TestDelegationSignatureAlignment:
         ),
         pytest.param("get_node_state", lambda execution: execution.get_node_state, ExecutionRepository.get_node_state, id="get_node_state"),
         pytest.param(
+            "source_state_id_for_current_state",
+            lambda execution: execution.source_state_id_for_current_state,
+            ExecutionRepository.source_state_id_for_current_state,
+            id="source_state_id_for_current_state",
+        ),
+        pytest.param(
             "record_routing_event",
             lambda execution: execution.record_routing_event,
             ExecutionRepository.record_routing_event,
@@ -3109,6 +3115,12 @@ class TestDelegationSignatureAlignment:
             lambda execution: execution.complete_aggregation_failure,
             ExecutionRepository.complete_aggregation_failure,
             id="complete_aggregation_failure",
+        ),
+        pytest.param(
+            "complete_coalesce_failure",
+            lambda execution: execution.complete_coalesce_failure,
+            ExecutionRepository.complete_coalesce_failure,
+            id="complete_coalesce_failure",
         ),
         pytest.param(
             "complete_collector_failure",

@@ -14,8 +14,9 @@ from elspeth.contracts.hashing import stable_hash
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tools import execute_tool, transforms
+from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _named_multi_source_queue_args, _trained_context
 from tests.unit.web.composer.test_transform_rejection_contracts import _assert_refusal, _saved_state
 
@@ -95,7 +96,9 @@ def test_scope_refusal_preserves_full_private_saved_state(
     before = private_snapshot(state)
     standing = state.validate()
     args = {**QUEUE, "description": "Must not replace", **override}
-    result = transforms._handle_upsert_node(args, state, context) if surface == "handler" else dispatch("upsert_node", args, state, context)
+    result = (
+        call_declared_tool("upsert_node", args, state, context) if surface == "handler" else dispatch("upsert_node", args, state, context)
+    )
     _assert_refusal(result, state, "queue_config_invalid", "node:inbound", standing)
     assert result.validation.errors[0].message == scope_message(override)
     assert result.applied_component is None
@@ -127,7 +130,7 @@ def test_canonical_orphan_and_changed_description_remain_admitted(surface: str, 
     state = _empty_state()
     args = {**QUEUE, **override}
     invoke = (
-        (lambda payload, prior: transforms._handle_upsert_node(payload, prior, context))
+        (lambda payload, prior: call_declared_tool("upsert_node", payload, prior, context))
         if surface == "handler"
         else (lambda payload, prior: dispatch("upsert_node", payload, prior, context))
     )
@@ -154,7 +157,7 @@ def test_malformed_scope_retains_existing_argument_channels(override: dict[str, 
     before = private_snapshot(state)
     args = {**QUEUE, **override}
     with pytest.raises(ToolArgumentError) as caught:
-        transforms._handle_upsert_node(args, state, context)
+        call_declared_tool("upsert_node", args, state, context)
     assert caught.value.category == ToolArgumentErrorCategory.MODEL_VALIDATION
     with pytest.raises(ToolArgumentError) as caught:
         execute_tool("upsert_node", args, state, context.catalog, plugin_snapshot=context.plugin_snapshot)

@@ -1182,19 +1182,12 @@ def supplier_dependency_roles(units, h, classifier):
                 identity = bindings[name][0] if name in bindings else "builtins." + name if name in vars(builtins) else module + "." + name
                 runtime.setdefault(identity, []).append({"path": unit.path, "symbol": qualified, "line": fn.lineno, "scope": "body"})
             nonexecuting = [node.annotation for node in ast.walk(fn) if isinstance(node, ast.AnnAssign)]
-            if h["_postponed_annotations"](unit):
-                nonexecuting.extend(
-                    arg.annotation for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs) if arg.annotation is not None
-                )
-                nonexecuting.extend(
-                    arg.annotation for arg in (fn.args.vararg, fn.args.kwarg) if arg is not None and arg.annotation is not None
-                )
-                if fn.returns is not None:
-                    nonexecuting.append(fn.returns)
+            if classifier["annotations_deferred"](h, unit):
+                nonexecuting.extend(classifier["signature_annotations"](fn))
             # Definition expressions execute before body parameters or local
-            # imports bind. Defaults/decorators execute in postponed mode too.
+            # imports bind. Defaults/decorators execute in deferred mode too.
             definition_visitor = classifier["ExecutionNames"]()
-            for expression in h["_definition_expressions"](unit, fn):
+            for expression in classifier["role_definition_expressions"](h, unit, fn):
                 definition_visitor.visit(expression)
             for name in definition_visitor.names:
                 identity = (
@@ -1260,7 +1253,7 @@ def supplier_dependency_roles(units, h, classifier):
         for identity, statement in definition_bindings.values():
             imports.setdefault(identity, []).append({"path": unit.path, "line": statement.lineno})
         visitor = classifier["ExecutionNames"]()
-        for expression in h["_definition_expressions"](unit, fn):
+        for expression in classifier["role_definition_expressions"](h, unit, fn):
             visitor.visit(expression)
         for name in visitor.names:
             identity = (

@@ -214,12 +214,6 @@ class RowUnionExecutor:
         """Return whether any registered row_union needs wall-clock polling."""
         return any(settings.timeout_seconds is not None for settings in self._settings.values())
 
-    def node_id_for(self, row_union_name: str) -> NodeID:
-        """Graph node id for a registered row_union barrier."""
-        if row_union_name not in self._node_ids:
-            raise OrchestrationInvariantError(f"row_union '{row_union_name}' not registered")
-        return self._node_ids[row_union_name]
-
     def restore_from_journal(
         self,
         *,
@@ -320,15 +314,6 @@ class RowUnionExecutor:
             if set(pending.branches) == set(settings.branches):
                 outcomes.append(self._execute_release(settings=settings, key=key, pending=pending, coordination_token=coordination_token))
         return tuple(outcomes)
-
-    def restore_branch_losses(self, losses: Sequence[tuple[str, str, str]]) -> None:
-        """Restore the durable lost-branch index before pending groups reopen."""
-        for row_union_name, fork_group_id, branch_name in losses:
-            if row_union_name not in self._settings:
-                raise OrchestrationInvariantError(f"Cannot restore loss for unknown row_union '{row_union_name}'")
-            if branch_name not in self._settings[row_union_name].branches:
-                raise OrchestrationInvariantError(f"Cannot restore loss for branch '{branch_name}' in row_union '{row_union_name}'")
-            self._remember_branch_loss(row_union_name, fork_group_id, branch_name)
 
     def reconcile_released_group(
         self,
@@ -448,10 +433,12 @@ class RowUnionExecutor:
                 closed_reason=self._completed_keys[key],
                 coordination_token=coordination_token,
             )
-        if key in self._recorded_loss_groups or self._barrier_restore_reads.has_group_loss(
+        loss_recorded = key in self._recorded_loss_groups or self._barrier_restore_reads.has_group_loss(
             run_id=self._run_id, closer_name=row_union_name, group_id=fork_group_id
-        ):
+        )
+        if loss_recorded and key not in self._pending:
             self._mark_completed(key, _CLOSED_BY_BRANCH_LOSS)
+            self._failed_without_member_state.add(key)
             return self._fail_late_arrival(
                 token,
                 settings,
@@ -490,7 +477,10 @@ class RowUnionExecutor:
         )
         pending.branches[token.branch_name] = _BranchEntry(token=token, arrival_time=now, state_id=state.state_id)
 
-        if set(pending.branches.keys()) == set(settings.branches.keys()):
+        # A follower can commit a loss while this group already has holds.
+        # Keep this arrival with its siblings until the leader replays the loss
+        # and terminalizes the whole group in one disposition.
+        if not loss_recorded and set(pending.branches.keys()) == set(settings.branches.keys()):
             return self._execute_release(settings=settings, key=key, pending=pending, coordination_token=coordination_token)
 
         return RowUnionOutcome(held=True, row_union_name=row_union_name)
@@ -692,7 +682,7 @@ class RowUnionExecutor:
         timed_out = [
             key
             for key, pending in self._pending.items()
-            if key[0] == row_union_name and (now - pending.first_arrival) > settings.timeout_seconds
+            if key[0] == row_union_name and (now - pending.first_arrival) >= settings.timeout_seconds
         ]
         return [
             self._fail_pending(settings, key, "row_union_timeout", is_timeout=True, coordination_token=coordination_token)
@@ -727,18 +717,22 @@ class RowUnionExecutor:
         key is marked completed so later siblings fail closed via the
         late-arrival arm instead of waiting forever.
 
-        A group that already closed is exempt entirely. In particular,
-        released tokens keep their branch_name, so a terminal divert
-        downstream of the union re-enters this path — that is not a
-        pre-barrier loss, and recording it would poison the loss indexes for
-        this key. Landscape point reads preserve this rule after cache
-        eviction.
+        Closure is final. A repeated notification for a closed group leaves
+        its verdict intact, including after cache eviction. Released tokens
+        have already shed this group's FORK frame.
         """
         if row_union_name not in self._settings:
             raise OrchestrationInvariantError(f"row_union '{row_union_name}' not registered")
         key = (row_union_name, fork_group_id)
         if key in self._completed_keys or self._check_landscape_for_completion(row_union_name, fork_group_id):
             return None
+        settings = self._settings[row_union_name]
+        if lost_branch not in settings.branches:
+            raise OrchestrationInvariantError(f"Lost branch '{lost_branch}' is outside the roster for row_union '{row_union_name}'")
+        if key in self._pending and lost_branch in self._pending[key].branches:
+            raise OrchestrationInvariantError(
+                f"Branch '{lost_branch}' already arrived at row_union '{row_union_name}' for group '{fork_group_id}'"
+            )
         self._remember_branch_loss(row_union_name, fork_group_id, lost_branch)
         if key not in self._pending:
             # Nothing held yet: mark the group dead so future arrivals
@@ -753,7 +747,6 @@ class RowUnionExecutor:
                 reason=reason,
             )
             return None
-        settings = self._settings[row_union_name]
         return self._fail_pending(settings, key, "row_union_branch_lost", coordination_token=coordination_token)
 
     # ------------------------------------------------------------------

@@ -299,7 +299,7 @@ class ContractLoopStub:
                         "path": "out.json",
                         "required_input_fields": list(self.sink_required_fields),
                     },
-                    "on_write_failure": None,
+                    "on_write_failure": "discard",
                     "description": None,
                 }
             ],

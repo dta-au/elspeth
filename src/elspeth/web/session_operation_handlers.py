@@ -25,6 +25,7 @@ def record_session_operation_fence_loss(request: Request, exc: SessionOperationF
     This is the HTTP recovery log channel used by the sibling app handlers;
     pipeline decisions and detached operation settlement remain audit-first.
     """
+    # An exception raised before routing reaches this handler without a matched route.
     route = request.scope["route"].path if "route" in request.scope else None
     try:
         structlog.get_logger(__name__).warning(

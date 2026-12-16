@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
 from hashlib import sha256
-from typing import Any, Final, Literal, NotRequired, TypedDict, final
+from typing import Any, ClassVar, Final, Literal, NotRequired, TypedDict, final
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import InterpretationKind
@@ -80,7 +80,6 @@ REGISTERED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(
         "drop_raw_html_fields",
         "web_scrape_http_identity",
         "prompt_injection_shield_recommendation",
-        "required_control_auto_wired",
         "gate_condition_authored",
     }
 )
@@ -88,11 +87,6 @@ REGISTERED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(
 RAW_HTML_CLEANUP_REVIEW_DRAFT: Final[str] = "Drop the scraped raw HTML and fingerprint fields before saving the output."
 WEB_SCRAPE_HTTP_IDENTITY_USER_TERM: Final[str] = "web_scrape_http_identity"
 PROMPT_SHIELD_USER_TERM: Final[str] = "prompt_injection_shield_recommendation"
-# Acknowledgeable disclosure for a control node the server spliced into the
-# graph because deployment policy makes that control REQUIRED (R2-F10,
-# elspeth-f99655f540). The row rides on the INSERTED node, staged pending by
-# ``web.composer.required_controls.wire_required_controls``.
-REQUIRED_CONTROL_AUTO_WIRED_USER_TERM: Final[str] = "required_control_auto_wired"
 # Planner-authored gate semantics (elspeth-c2c35e52ae). The composer prompt
 # doctrine tells the planner to escalate a gate threshold, category literal, or
 # route direction it CHOSE ITSELF rather than carrying the user's stated value
@@ -106,15 +100,8 @@ REQUIRED_CONTROL_AUTO_WIRED_USER_TERM: Final[str] = "required_control_auto_wired
 # binds on ``node_type == "gate"``.
 GATE_CONDITION_AUTHORED_USER_TERM: Final[str] = "gate_condition_authored"
 
-# The public composer may author only these pipeline-decision rows.  The full
-# registry above also contains server-staged disclosures, so teaching that set
-# to the model would invite it to forge server authority.
-COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = REGISTERED_PIPELINE_DECISION_USER_TERMS - {
-    REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-}
-SERVER_STAGED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = (
-    REGISTERED_PIPELINE_DECISION_USER_TERMS - COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS
-)
+COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = REGISTERED_PIPELINE_DECISION_USER_TERMS
+SERVER_STAGED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset()
 
 
 def is_server_staged_review(kind: object, user_term: object) -> bool:
@@ -124,16 +111,6 @@ def is_server_staged_review(kind: object, user_term: object) -> bool:
         and isinstance(user_term, str)
         and user_term in SERVER_STAGED_PIPELINE_DECISION_USER_TERMS
     )
-
-
-class ServerStagedRequiredControlUserTerm(str):
-    """Nominal in-process authority for a server-staged auto-wire disclosure.
-
-    Public composer payloads can carry only the ordinary string value. The
-    required-control finalizer uses this owned subtype while the candidate is
-    admitted; persisted canonical rows intentionally return to plain JSON
-    strings and use the existing internal-revalidation path thereafter.
-    """
 
 
 def composer_pipeline_decision_user_term_error(*, user_term: str, context: str) -> str | None:
@@ -426,6 +403,165 @@ class InterpretationReviewCapacityError(ValueError):
         self.component_id = component_id
         self.component_type = component_type
         self.kind = kind
+
+
+# The one public answer for a session an earlier release recorded: the 409
+# detail code and message every route uses, whichever stored data refused it.
+EARLIER_RELEASE_SESSION_CODE: Final = "session_conversation_earlier_release"
+EARLIER_RELEASE_SESSION_MESSAGE: Final = "This session was recorded by an earlier release. Start a new session to continue in this release."
+
+
+class EarlierReleaseStoredDataError(Exception):
+    """The current release cannot use this session's stored data.
+
+    ValueError is translated into live tool refusals, InterpretationResolveError
+    can retire a review, and AuditIntegrityError answers 500. Earlier-release
+    refusals have their own session-level response.
+    """
+
+    code: ClassVar[str] = EARLIER_RELEASE_SESSION_CODE
+    public_message: ClassVar[str] = EARLIER_RELEASE_SESSION_MESSAGE
+
+    @classmethod
+    def http_detail(cls) -> dict[str, str]:
+        """The public detail shared by routes and compose operations."""
+        return {"code": cls.code, "message": cls.public_message}
+
+
+class UnregisteredStoredDecisionReviewError(EarlierReleaseStoredDataError):
+    """A STORED pipeline-decision review names a user term this release does not register.
+
+    An earlier release could store a ``pipeline_decision`` review (a row in a
+    component's ``interpretation_requirements``, or an ``interpretation_events``
+    row) whose user term is not in :data:`REGISTERED_PIPELINE_DECISION_USER_TERMS`.
+    This release can neither resolve, re-hash, carry forward nor retire such a
+    review honestly, so every reader that meets one in stored data raises this
+    error, and the session is refused as recorded by an earlier release. No
+    reader skips, drops or reinterprets the review.
+
+    Only stored data takes this error. A term the planner proposes now is a
+    model mistake and keeps its ordinary admission refusal.
+
+    """
+
+    def __init__(self, *, component_id: str | None, user_term: str) -> None:
+        super().__init__(
+            f"component {component_id!r} holds a stored pipeline_decision review whose user term this release does not register"
+        )
+        self.component_id = component_id
+        self.user_term = user_term
+
+
+def refuse_unregistered_stored_decision_review(*, kind: InterpretationKind, user_term: str, component_id: str | None) -> None:
+    """Refuse one stored review (an event row) whose decision term is not registered."""
+    if kind is InterpretationKind.PIPELINE_DECISION and user_term.strip() not in REGISTERED_PIPELINE_DECISION_USER_TERMS:
+        raise UnregisteredStoredDecisionReviewError(component_id=component_id, user_term=user_term)
+
+
+@dataclass(frozen=True, slots=True)
+class StoredDecisionReviewRef:
+    """One stored ``pipeline_decision`` review: the component holding it and its user term.
+
+    Parsed out of stored component options by the observation boundaries
+    below; the registry decision is made on this owned value, never on the
+    raw rows.
+    """
+
+    component_id: str | None
+    user_term: str
+
+
+@observation_boundary(
+    tier=3,
+    source="interpretation_requirements rows inside stored component options: a stored NodeSpec or SourceSpec, or raw stored JSON",
+    source_param="options",
+    suppresses=("R1", "R5"),
+    invariant=(
+        "returns one StoredDecisionReviewRef per pipeline_decision row with a text user term, in row order; options "
+        "that are not a mapping, rows that are not a list, and a row that is not a mapping or has no kind and "
+        "user_term are left to their own readers; never raises"
+    ),
+)
+def stored_decision_review_refs(options: object, *, component_id: str | None) -> tuple[StoredDecisionReviewRef, ...]:
+    """Parse stored review rows into owned references to their pipeline_decision reviews."""
+    if not isinstance(options, Mapping) or INTERPRETATION_REQUIREMENTS_KEY not in options:
+        return ()
+    rows = options[INTERPRETATION_REQUIREMENTS_KEY]
+    if not isinstance(rows, (list, tuple)):
+        return ()
+    return tuple(
+        StoredDecisionReviewRef(component_id=component_id, user_term=row["user_term"])
+        for row in rows
+        if isinstance(row, Mapping)
+        and "kind" in row
+        and "user_term" in row
+        and row["kind"] == InterpretationKind.PIPELINE_DECISION.value
+        and isinstance(row["user_term"], str)
+    )
+
+
+def refuse_unregistered_stored_decision_review_refs(refs: Sequence[StoredDecisionReviewRef]) -> None:
+    """Refuse the first stored decision review whose term the registry does not hold."""
+    for ref in refs:
+        if ref.user_term.strip() not in REGISTERED_PIPELINE_DECISION_USER_TERMS:
+            raise UnregisteredStoredDecisionReviewError(component_id=ref.component_id, user_term=ref.user_term)
+
+
+def refuse_unregistered_stored_decision_reviews(state: CompositionState) -> None:
+    """Refuse a stored state that holds a pipeline_decision review with an unregistered term.
+
+    Pending and resolved rows alike: neither can be resolved, re-hashed or
+    carried forward by this release. Call it where a STORED state is loaded or
+    read as the previous state, never on a state built from a planner proposal.
+    """
+    for source_name, source in state.sources.items():
+        refuse_unregistered_stored_decision_review_refs(
+            stored_decision_review_refs(source.options, component_id=source_component_id(source_name))
+        )
+    for node in state.nodes:
+        refuse_unregistered_stored_decision_review_refs(stored_decision_review_refs(node.options, component_id=node.id))
+
+
+@observation_boundary(
+    tier=3,
+    source=(
+        "stored pipeline components as raw JSON: a composition proposal's set_pipeline arguments or owned-state "
+        "projection, or the raw nodes and sources of a stored composition state record"
+    ),
+    source_param="pipeline",
+    suppresses=("R1", "R5"),
+    invariant=(
+        "returns a StoredDecisionReviewRef for every pipeline_decision row across nodes, source and sources; a "
+        "pipeline or component that is not a mapping is left to the candidate builder; never raises"
+    ),
+)
+def _stored_pipeline_decision_review_refs(pipeline: object) -> tuple[StoredDecisionReviewRef, ...]:
+    """Parse raw stored pipeline JSON into owned references to its pipeline_decision reviews."""
+    if not isinstance(pipeline, Mapping):
+        return ()
+    components: list[tuple[str | None, object]] = []
+    nodes = pipeline["nodes"] if "nodes" in pipeline else None
+    if isinstance(nodes, (list, tuple)):
+        for node in nodes:
+            node_id = node["id"] if isinstance(node, Mapping) and "id" in node and isinstance(node["id"], str) else None
+            components.append((node_id, node))
+    if "source" in pipeline:
+        components.append((SOURCE_COMPONENT_ID, pipeline["source"]))
+    sources = pipeline["sources"] if "sources" in pipeline else None
+    if isinstance(sources, Mapping):
+        for name, spec in sources.items():
+            if isinstance(name, str):
+                components.append((source_component_id(name), spec))
+    refs: list[StoredDecisionReviewRef] = []
+    for component_id, component in components:
+        if isinstance(component, Mapping) and "options" in component:
+            refs.extend(stored_decision_review_refs(component["options"], component_id=component_id))
+    return tuple(refs)
+
+
+def refuse_unregistered_stored_decision_pipeline(pipeline: object) -> None:
+    """Refuse stored pipeline JSON (a proposal, or a state record's raw nodes and sources) holding an unregistered decision term."""
+    refuse_unregistered_stored_decision_review_refs(_stored_pipeline_decision_review_refs(pipeline))
 
 
 def strip_authoring_options(options: Mapping[str, Any]) -> dict[str, Any]:
@@ -731,7 +867,14 @@ def server_staged_review_preservation_error(previous: CompositionState, proposed
     caller has passed canonical admission first: the dispatcher admits only
     tools with graph effects, and untouched nodes come from storage or a YAML
     import.
+
+    A stored pipeline_decision review whose term this release does not
+    register is refused first, with
+    :class:`UnregisteredStoredDecisionReviewError`: the observation below
+    would otherwise treat it as not server-staged and skip it, so an edit
+    could drop the review unseen.
     """
+    refuse_unregistered_stored_decision_reviews(previous)
     outcome = _stored_review_preservation_outcome(previous, proposed)
     if type(outcome) is _RetainedReviewRowsNotRows:
         raise AuditIntegrityError(f"Proposed interpretation requirements for node {outcome.node_id!r} are not rows")
@@ -2261,8 +2404,6 @@ def pipeline_decision_artifact_hash(
         return _raw_html_cleanup_artifact_hash(node, all_nodes)
     if normalized == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
         return _web_scrape_http_identity_artifact_hash(node)
-    if normalized == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM:
-        return _required_control_auto_wired_artifact_hash(node)
     if normalized == GATE_CONDITION_AUTHORED_USER_TERM:
         return _gate_condition_authored_artifact_hash(node)
     raise ValueError(f"pipeline_decision_artifact_hash: unknown pipeline_decision user_term {user_term!r}")
@@ -2300,31 +2441,6 @@ def _gate_condition_authored_artifact_hash(node: NodeSpec) -> str:
             "condition": node.condition,
             "routes": dict(node.routes) if node.routes is not None else None,
             "fork_to": list(node.fork_to) if node.fork_to is not None else None,
-        }
-    )
-
-
-def _required_control_auto_wired_artifact_hash(node: NodeSpec) -> str:
-    """Material-scoped hash for the auto-wired required-control disclosure.
-
-    The review acknowledges that the server spliced this control node onto a
-    specific edge because deployment policy requires the control. The hash
-    binds to exactly that adjudication — the inserted node's identity, its
-    plugin, and the edge it occupies (input and on_success). Re-pointing the
-    node to a different edge or swapping the control implementation drifts the
-    acknowledgement; unrelated option edits (thresholds, schema mode) do not
-    change what was inserted where, so they leave the review intact.
-    """
-
-    if node.plugin is None:
-        raise ValueError("pipeline_decision_artifact_hash: required_control_auto_wired requires a plugin-bearing node")
-    return stable_hash(
-        {
-            "review_kind": "required_control_auto_wired",
-            "node_id": node.id,
-            "plugin": node.plugin,
-            "input": node.input,
-            "on_success": node.on_success,
         }
     )
 
@@ -3902,7 +4018,14 @@ def reconcile_authoritative_reviews(
     kept as the same object, and when every component is kept the result is
     ``proposed`` itself, so instance identity — and the content-hash memo on
     it — survives a no-op reconciliation.
+
+    ``previous`` is the stored state. A pipeline_decision review in it whose
+    term this release does not register cannot be carried forward or
+    re-hashed, so it is refused with
+    :class:`UnregisteredStoredDecisionReviewError` before any component is
+    reconciled, never left behind.
     """
+    refuse_unregistered_stored_decision_reviews(previous)
     previous_sources = previous.sources
     reconciled_sources: dict[str, SourceSpec] = {}
     for source_name, source in proposed.sources.items():

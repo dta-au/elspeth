@@ -11,6 +11,7 @@ import pytest
 from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope
 from elspeth.web.composer.provider_context import capture_provider_context
 from tests.unit.contracts.test_composer_llm_audit import _make_call
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer.test_private_evidence_persistence import private_writer as _private_writer
 
 private_writer = _private_writer
@@ -356,7 +357,7 @@ async def test_real_rendered_composer_prompt_is_reconstructable_on_covered_surfa
         await service._provider_gateway._call_text_llm_with_audit_body(messages, timeout=5, recorder=recorder)
     else:
         await service._advisor_checkpoint._call_advisor_with_audit_body(
-            {"trigger": "user_request", "problem_summary": "Inspect the draft.", "recent_errors": [], "attempted_actions": []},
+            advisor_request(problem_summary="Inspect the draft."),
             recorder=recorder,
         )
     assert len(requests) == len(recorder.llm_calls) == 1

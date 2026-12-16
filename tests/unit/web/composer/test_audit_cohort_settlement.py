@@ -58,6 +58,7 @@ from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.models import chat_messages_table, composition_proposals_table
 from elspeth.web.sessions.routes import _handle_convergence_error
+from tests.helpers.async_rendezvous import at_worker_gate
 from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
@@ -642,11 +643,10 @@ async def test_cancel_mid_cohort_drains_the_shield_and_lands_the_whole_cohort(
     task = asyncio.create_task(
         sessions_service.add_messages_atomic(UUID(result_session_id), _COHORT_DRAFTS, writer_principal="compose_loop")
     )
-    await asyncio.wait_for(gate.entered.wait(), timeout=2.0)
-    task.cancel()
-    await asyncio.sleep(0)
-    assert not task.done(), "cancellation escaped while the cohort transaction was still open"
-    gate.release.set()
+    async with at_worker_gate(task, gate.entered, gate.release.set, label="the first cohort insert"):
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done(), "cancellation escaped while the cohort transaction was still open"
 
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=5.0)
@@ -675,11 +675,10 @@ async def test_cancel_then_mid_cohort_failure_lands_nothing_and_keeps_the_cancel
     task = asyncio.create_task(
         sessions_service.add_messages_atomic(UUID(result_session_id), _COHORT_DRAFTS, writer_principal="compose_loop")
     )
-    await asyncio.wait_for(gate.entered.wait(), timeout=2.0)
-    task.cancel()
-    await asyncio.sleep(0)
-    assert not task.done()
-    gate.release.set()
+    async with at_worker_gate(task, gate.entered, gate.release.set, label="the first cohort insert"):
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
 
     with pytest.raises(asyncio.CancelledError) as exc_info:
         await asyncio.wait_for(task, timeout=5.0)
@@ -726,11 +725,10 @@ async def test_planner_cohort_cancelled_mid_settlement_lands_whole_and_creates_n
 
     with patch.object(service._preflight, "cached_runtime_preflight", preflight):
         task = asyncio.create_task(_stage())
-        await asyncio.wait_for(gate.entered.wait(), timeout=2.0)
-        task.cancel()
-        await asyncio.sleep(0)
-        assert not task.done(), "cancellation escaped while the planner cohort transaction was still open"
-        gate.release.set()
+        async with at_worker_gate(task, gate.entered, gate.release.set, label="the first planner cohort insert"):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done(), "cancellation escaped while the planner cohort transaction was still open"
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=5.0)
 
@@ -752,9 +750,11 @@ async def test_resource_race_after_planner_admission_preserves_cohort_once_and_n
     from sqlalchemy import update
 
     from elspeth.web.blobs.service import BlobServiceImpl
+    from elspeth.web.composer.tools import build_set_pipeline_candidate
     from elspeth.web.sessions.models import blobs_table, composition_states_table, proposal_events_table
     from elspeth.web.sessions.proposal_blob_refs import validate_proposal_blob_references
     from tests.integration.web.composer.test_freeform_proposal_prevalidation import _valid_pipeline_args
+    from tests.unit.web.composer.test_set_pipeline_candidate import _trained_context
 
     service = composer_service_with_real_sessions
     sessions = service._sessions_service
@@ -766,14 +766,23 @@ async def test_resource_race_after_planner_admission_preserves_cohort_once_and_n
         )
         arguments = _valid_pipeline_args(tmp_path)
         arguments["source"]["blob_id"] = str(blob.id)
-        candidate = CompositionState.from_dict(
-            {
-                **arguments,
-                "version": 2,
-                "metadata": {**arguments["metadata"], "description": ""},
-                "outputs": [{**output, "name": output["sink_name"]} for output in arguments["outputs"]],
-            }
+        del arguments["source"]["options"]["path"]
+        arguments["outputs"][0]["options"]["path"] = str(tmp_path / "outputs" / result_session_id / "result.jsonl")
+        built = build_set_pipeline_candidate(
+            arguments,
+            state,
+            _trained_context(
+                data_dir=tmp_path,
+                session_id=result_session_id,
+                session_engine=sessions._engine,
+                session_operation_context=context,
+                session_operation_authority=sessions.session_operation_authority,
+            ),
         )
+        assert built.acceptable, built.result.to_dict()
+        candidate = built.result.updated_state
+        assert candidate.version == state.version + 1
+        assert candidate.sources["source"].options["blob_ref"] == str(blob.id)
         assert candidate.validate().is_valid
         plan = replace(
             _plan(),

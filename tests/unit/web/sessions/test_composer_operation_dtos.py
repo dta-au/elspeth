@@ -10,18 +10,27 @@ from uuid import UUID
 import pytest
 
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
+from elspeth.web.coordination.composer_operation_authority import _failure_outcome
 from elspeth.web.sessions.composer_operations import (
     COMPOSER_OPERATION_REQUEST_JSON_MAX_LENGTH,
     ComposerOperationClaim,
     ComposerOperationError,
+    ComposerOperationFailureCode,
+    ComposerOperationKind,
+    ComposerOperationPublicFailureType,
     ComposerOperationRecord,
     ComposerOperationRunning,
+    ComposerOperationSavedRevisions,
+    ComposerOperationSettledBy,
+    ComposerOperationStatus,
     composer_operation_request_hash,
     composer_operation_result_hash,
     validate_composer_operation_request_json,
 )
 from elspeth.web.sessions.schemas import (
+    ChatMessageResponse,
     ComposerOperationStatusResponse,
     ComposerOperationStreamHeartbeatFrame,
     ComposerOperationStreamProgressFrame,
@@ -30,6 +39,7 @@ from elspeth.web.sessions.schemas import (
     ComposerOperationStreamStatusPayload,
     ComposerOperationStreamTerminalFrame,
     ComposerOperationStreamTerminalPayload,
+    MessageWithStateResponse,
     RecomposeRequest,
     SendMessageRequest,
     encode_composer_operation_stream_frame,
@@ -73,8 +83,119 @@ def queued_record() -> ComposerOperationRecord:
     )
 
 
+@pytest.mark.parametrize("kind", (*literal_values(ComposerOperationKind), "foreign_kind"))
+def test_request_hash_admits_owned_operation_kinds(kind):
+    if kind == "compose_message":
+        request = SendMessageRequest(operation_id=OP, content="hello")
+    else:
+        request = RecomposeRequest(operation_id=OP, expected_user_message_id=SID)
+    if kind == "foreign_kind":
+        with pytest.raises(AuditIntegrityError, match="kind and strict request DTO disagree"):
+            composer_operation_request_hash(session_id=SID, kind=kind, request=request)
+    else:
+        assert len(composer_operation_request_hash(session_id=SID, kind=kind, request=request)) == 64
+
+
+def _running_record() -> ComposerOperationRecord:
+    return replace(
+        queued_record(),
+        status="running",
+        attempt=1,
+        claim_token_present=True,
+        claim_owner_instance_id="worker",
+        session_operation_id="session-op",
+        session_operation_epoch=1,
+        started_at=NOW,
+    )
+
+
+def _failed_record(
+    failure_code="request_cancelled", settled_by="owner_terminal", error_type="request_cancelled"
+) -> ComposerOperationRecord:
+    result_json = ComposerOperationError(
+        http_status=500,
+        failure_code=failure_code,
+        error_type=error_type,
+        body={},
+        diagnostic_id=OP if failure_code == "operation_failed" else None,
+    ).model_dump_json()
+    return replace(
+        queued_record(),
+        status="failed",
+        request_json=None,
+        settled_at=NOW,
+        settled_by=settled_by,
+        failure_code=failure_code,
+        result_schema="composer_operation_error.v1",
+        result_json=result_json,
+        result_sha256=composer_operation_result_hash(result_json),
+    )
+
+
+@pytest.mark.parametrize("status", literal_values(ComposerOperationStatus))
+def test_record_admits_each_owned_status_with_its_bundle(status):
+    if status == "queued":
+        record = queued_record()
+    elif status == "running":
+        record = _running_record()
+    elif status == "completed":
+        result_json = MessageWithStateResponse(
+            message=ChatMessageResponse(id=OP, session_id=str(SID), role="assistant", content="done", segments=[], created_at=NOW),
+            proposals=[],
+        ).model_dump_json()
+        record = replace(
+            _running_record(),
+            status=status,
+            request_json=None,
+            claim_token_present=False,
+            user_message_id=SID,
+            settled_at=NOW,
+            settled_by="owner_terminal",
+            result_schema="message_with_state.v1",
+            result_json=result_json,
+            result_sha256=composer_operation_result_hash(result_json),
+        )
+    else:
+        record = _failed_record()
+    assert record.status == status
+
+
+def test_record_refuses_an_unknown_status():
+    with pytest.raises(AuditIntegrityError) as caught:
+        replace(queued_record(), status="unknown")
+    assert str(caught.value.__cause__) == "Unknown operation discriminator"
+
+
+@pytest.mark.parametrize("failure_code", literal_values(ComposerOperationFailureCode))
+def test_record_admits_each_owned_failure_code(failure_code):
+    assert _failed_record(failure_code=failure_code).failure_code == failure_code
+
+
+def test_record_refuses_a_foreign_failure_code_even_with_a_valid_sealed_error():
+    with pytest.raises(AuditIntegrityError) as caught:
+        replace(_failed_record(), failure_code="foreign_code")
+    assert str(caught.value.__cause__) == "Invalid failed schema/code"
+
+
+@pytest.mark.parametrize("settled_by", (*literal_values(ComposerOperationSettledBy), "foreign_settlement"))
+def test_record_admits_only_owned_settlement_kinds(settled_by):
+    if settled_by == "foreign_settlement":
+        with pytest.raises(AuditIntegrityError) as caught:
+            _failed_record(settled_by=settled_by)
+        assert str(caught.value.__cause__) == "Invalid terminal result"
+    else:
+        assert _failed_record(settled_by=settled_by).settled_by == settled_by
+
+
+@pytest.mark.parametrize("category", (*literal_values(ComposerOperationPublicFailureType), "private_exception"))
+def test_failure_projection_preserves_only_owned_public_categories(category):
+    saved = ComposerOperationSavedRevisions(attribution="unstarted", count=0, latest_state_id=None, latest_version=None)
+    outcome = _failure_outcome(_failed_record(error_type=category), saved)
+    assert outcome.error_type == (None if category == "private_exception" else category)
+
+
 def test_failure_projection_rejects_unknown_vs_zero_and_private_shape_corruption() -> None:
-    from elspeth.web.sessions.composer_operations import ComposerOperationFailureOutcome, ComposerOperationSavedRevisions
+    from elspeth.web.sessions.composer_operations import ComposerOperationFailureOutcome
     from elspeth.web.sessions.schemas import ComposerOperationFailurePageResponse
 
     saved = ComposerOperationSavedRevisions(attribution="fenced", count=2, latest_state_id=SID, latest_version=7)
@@ -169,7 +290,6 @@ def test_worst_case_json_escape_and_utf8_bounds() -> None:
     "changes",
     [
         {"attempt": True},
-        {"status": "unknown"},
         {"request_hash": "A" * 64},
         {"claim_token_present": True},
         {"session_operation_id": "partial"},

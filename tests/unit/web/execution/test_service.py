@@ -109,6 +109,7 @@ from elspeth.web.execution.validation import validate_pipeline as _real_validate
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
+    UnregisteredStoredDecisionReviewError,
     approved_prompt_artifact_hash_from_options,
     prompt_review_anchor_hash_from_options,
 )
@@ -124,6 +125,7 @@ from elspeth.web.sessions.protocol import (
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token, make_landscape_db
 from tests.helpers import execution_custody
+from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM, earlier_release_state_dict
 from tests.helpers.execution_custody import CanonicalExecutionAuthorityObservation, ExecutionTestCustody
 from tests.helpers.session_fences import (
     adopt_execute_lease,
@@ -562,8 +564,7 @@ def _composition_state_record(
         id=uuid4(),
         session_id=session_id,
         version=1,
-        source=source if sources is None else next(iter(sources.values())),
-        sources=sources,
+        sources={"source": source} if sources is None else sources,
         nodes=[_with_resolved_model_choice(node) for node in nodes],
         edges=[],
         outputs=[
@@ -774,8 +775,7 @@ def mock_session_service() -> MagicMock:
         id=uuid4(),
         session_id=uuid4(),
         version=1,
-        source=None,  # No source -> path allowlist check skips
-        sources=None,
+        sources=None,  # No sources -> path allowlist check skips
         nodes=None,
         edges=None,
         outputs=None,
@@ -2814,6 +2814,7 @@ class TestBlobRowsDiscoveryReadsFrozenConfig:
             plugin_snapshot=PluginAvailabilitySnapshot.for_trained_operator(create_catalog_service()),
             executable_config=config,
             audit_safe_config={},
+            admitted_secret_sites=None,
         )
         frozen = settings.executable_config
         # The producer really did freeze: without this the pin degrades to
@@ -4396,11 +4397,13 @@ class TestP2aCleanupCatchNarrowing:
         blob_service.link_blob_to_run.side_effect = original
         cast(Any, service)._blob_service = blob_service
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"blob_ref": blob_ref, "path": canonical_path},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"blob_ref": blob_ref, "path": canonical_path},
+                "on_validation_failure": "quarantine",
+            },
         }
         observed = execution_fixture.observe_authority(session_id)
         with patch("elspeth.web.execution.service.slog") as mock_slog, pytest.raises(RuntimeError) as caught:
@@ -4649,11 +4652,13 @@ class TestBlobRefPreValidation:
         from elspeth.web.execution.errors import MalformedBlobRefError
 
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"blob_ref": "not-a-uuid"},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"blob_ref": "not-a-uuid"},
+                "on_validation_failure": "quarantine",
+            },
         }
 
         blob_service = _blob_service_stub()
@@ -4689,11 +4694,13 @@ class TestBlobRefPreValidation:
         # path must equal blob.storage_path to satisfy the Tier 1 read
         # guard for blob-backed sources.
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"blob_ref": blob_ref, "path": canonical_path},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"blob_ref": blob_ref, "path": canonical_path},
+                "on_validation_failure": "quarantine",
+            },
         }
 
         authority = execution_fixture.observe_authority(session_id)
@@ -4716,14 +4723,14 @@ class TestBlobRefPreValidation:
 
         session_id = uuid4()
         state = mock_session_service.get_current_state.return_value
-        state.source = {
+        orders_source = {
             "plugin": "csv",
             "on_success": "orders_rows",
             "options": {"path": f"/tmp/data/blobs/{session_id}/orders.csv"},
             "on_validation_failure": "quarantine",
         }
         state.sources = {
-            "orders": state.source,
+            "orders": orders_source,
             "refunds": {
                 "plugin": "csv",
                 "on_success": "refunds_rows",
@@ -4763,14 +4770,14 @@ class TestBlobRefPreValidation:
         cast(Any, service)._blob_service = blob_service
 
         state = mock_session_service.get_current_state.return_value
-        state.source = {
+        orders_source = {
             "plugin": "csv",
             "on_success": "orders_rows",
             "options": {"blob_ref": orders_blob, "path": orders_path},
             "on_validation_failure": "quarantine",
         }
         state.sources = {
-            "orders": state.source,
+            "orders": orders_source,
             "refunds": {
                 "plugin": "csv",
                 "on_success": "refunds_rows",
@@ -4819,11 +4826,13 @@ class TestBlobOwnership:
         cast(Any, service)._blob_service = blob_service
 
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"blob_ref": blob_ref, "path": canonical_path},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"blob_ref": blob_ref, "path": canonical_path},
+                "on_validation_failure": "quarantine",
+            },
         }
 
         authority = execution_fixture.observe_authority(executing_session_id)
@@ -4863,14 +4872,14 @@ class TestBlobOwnership:
         cast(Any, service)._blob_service = blob_service
 
         state = mock_session_service.get_current_state.return_value
-        state.source = {
+        orders_source = {
             "plugin": "csv",
             "on_success": "orders_rows",
             "options": {"blob_ref": orders_blob, "path": orders_path},
             "on_validation_failure": "quarantine",
         }
         state.sources = {
-            "orders": state.source,
+            "orders": orders_source,
             "refunds": {
                 "plugin": "csv",
                 "on_success": "refunds_rows",
@@ -4906,11 +4915,13 @@ class TestBlobOwnership:
         # path must equal blob.storage_path to satisfy the Tier 1 read
         # guard for blob-backed sources.
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"blob_ref": blob_ref, "path": canonical_path},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"blob_ref": blob_ref, "path": canonical_path},
+                "on_validation_failure": "quarantine",
+            },
         }
 
         with patch.object(service, "_run_pipeline"):
@@ -4946,11 +4957,13 @@ class TestBlobSourcePathReadGuard:
         cast(Any, service)._blob_service = blob_service
 
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"blob_ref": blob_ref, "path": diverging_path},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"blob_ref": blob_ref, "path": diverging_path},
+                "on_validation_failure": "quarantine",
+            },
         }
 
         with pytest.raises(PipelineValidationError) as exc_info:
@@ -4986,12 +4999,14 @@ class TestBlobSourcePathReadGuard:
         cast(Any, service)._blob_service = blob_service
 
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            # No path key at all
-            "options": {"blob_ref": blob_ref},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                # No path key at all
+                "options": {"blob_ref": blob_ref},
+                "on_validation_failure": "quarantine",
+            },
         }
 
         with pytest.raises(PipelineValidationError) as exc_info:
@@ -5018,7 +5033,6 @@ class TestBlobSourcePathReadGuard:
         cast(Any, service)._blob_service = blob_service
 
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.sources = {
             "orders": {
                 "plugin": "csv",
@@ -5056,14 +5070,14 @@ class TestBlobSourcePathReadGuard:
         cast(Any, service)._blob_service = blob_service
 
         state = mock_session_service.get_current_state.return_value
-        state.source = {
+        orders_source = {
             "plugin": "csv",
             "on_success": "orders_rows",
             "options": {"blob_ref": orders_blob, "path": orders_path},
             "on_validation_failure": "quarantine",
         }
         state.sources = {
-            "orders": state.source,
+            "orders": orders_source,
             "refunds": {
                 "plugin": "csv",
                 "on_success": "refunds_rows",
@@ -5186,13 +5200,38 @@ class TestVerifyRunOwnership:
 
     @pytest.mark.asyncio
     async def test_nonexistent_run_raises(self, idor_service) -> None:
-        """Run not found → ValueError propagates (caller handles)."""
+        """Run not found → the typed storage absence propagates."""
+        from elspeth.web.sessions.protocol import RunNotFoundError
+
         svc, session_svc = idor_service
-        session_svc.get_run.side_effect = ValueError("Run not found")
+        session_svc.get_run.side_effect = RunNotFoundError("Run not found")
 
         user = SimpleNamespace(user_id="alice")
-        with pytest.raises(ValueError, match="Run not found"):
+        with pytest.raises(RunNotFoundError, match="Run not found"):
             await svc.verify_run_ownership(user, str(uuid4()))
+
+    @pytest.mark.asyncio
+    async def test_bad_run_id_does_not_read_storage(self, idor_service) -> None:
+        from elspeth.web.auth.models import UserIdentity
+
+        svc, session_svc = idor_service
+        user = UserIdentity(user_id="alice", username="alice")
+
+        assert await svc.verify_run_ownership(user, "invalid-uuid") is False
+        session_svc.get_run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_run_read_value_error_propagates(self, idor_service) -> None:
+        from elspeth.web.auth.models import UserIdentity
+
+        svc, session_svc = idor_service
+        fault = ValueError("private run hydration failure")
+        session_svc.get_run.side_effect = fault
+        user = UserIdentity(user_id="alice", username="alice")
+
+        with pytest.raises(ValueError) as caught:
+            await svc.verify_run_ownership(user, str(uuid4()))
+        assert caught.value is fault
 
     @pytest.mark.asyncio
     async def test_dangling_session_fk_raises_integrity_error(self, idor_service) -> None:
@@ -5201,11 +5240,11 @@ class TestVerifyRunOwnership:
 
         Regression: a dangling parent-session reference is referential
         corruption of our own sessions DB, not hostile client input. It must
-        NOT collapse into the Tier-3 "Run not found" (ValueError → 4004) path.
+        NOT collapse into the Tier-3 "Run not found" path.
         ``get_session`` signals the missing row as ``SessionNotFoundError``
         (a ValueError subclass); ``verify_run_ownership`` must surface it as a
-        non-ValueError ``RunSessionIntegrityError`` so the ownership-check
-        caller's broad ``except ValueError`` cannot swallow Tier-1 corruption.
+        ``RunSessionIntegrityError`` so the caller can distinguish the
+        dangling reference from a genuinely missing run.
         """
         from elspeth.web.execution.errors import RunSessionIntegrityError
         from elspeth.web.sessions.protocol import SessionNotFoundError
@@ -5260,7 +5299,6 @@ class TestSinkPathRestriction:
         """Sink with path pointing outside data_dir/outputs must be rejected."""
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = [
             {
                 "name": "primary",
@@ -5288,7 +5326,6 @@ class TestSinkPathRestriction:
         """Sink with ../ traversal in path must be rejected."""
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = [
             {
                 "name": "results",
@@ -5317,7 +5354,6 @@ class TestSinkPathRestriction:
         mock_settings.data_dir = "/tmp/elspeth_data"
         session_id = uuid4()
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = [
             {
                 "name": "primary",
@@ -5347,7 +5383,6 @@ class TestSinkPathRestriction:
         mock_settings.data_dir = "/tmp/elspeth_data"
         other_session = uuid4()
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = [
             {
                 "name": "exfil",
@@ -5377,7 +5412,6 @@ class TestSinkPathRestriction:
         executing_session = uuid4()
         other_session = uuid4()
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = [
             {
                 "name": "append_foreign",
@@ -5410,7 +5444,6 @@ class TestSinkPathRestriction:
         mock_settings.data_dir = "/tmp/elspeth_data"
         own_session = uuid4()
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = [
             {
                 "name": "primary",
@@ -5437,7 +5470,6 @@ class TestSinkPathRestriction:
         """Sink with no path/file options (e.g. database sink) passes check."""
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = [
             {
                 "name": "db_sink",
@@ -5515,7 +5547,6 @@ class TestTransformProviderConfigPathRestriction:
         """Transform with provider_config.persist_directory outside data_dir/outputs must be rejected."""
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = None
         state.nodes = [
             {
@@ -5548,7 +5579,6 @@ class TestTransformProviderConfigPathRestriction:
         """Transform with ../ traversal in provider_config.persist_directory must be rejected."""
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = None
         state.nodes = [
             {
@@ -5582,7 +5612,6 @@ class TestTransformProviderConfigPathRestriction:
         mock_settings.data_dir = "/tmp/elspeth_data"
         session_id = uuid4()
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = None
         state.nodes = [
             {
@@ -5621,7 +5650,6 @@ class TestTransformProviderConfigPathRestriction:
         """
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = None
         state.nodes = [
             {
@@ -5747,7 +5775,6 @@ class TestTransformProviderConfigPathRestriction:
 
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = None
         state.nodes = [
             {
@@ -5801,7 +5828,6 @@ class TestTransformProviderConfigPathRestriction:
         node_id = "llm_review"
         prompt_template = "Classify {{ text }}."
         model = "openai/gpt-4o-mini"
-        state.source = None
         state.outputs = None
         options: dict[str, Any] = {
             "provider": "openrouter",
@@ -5847,7 +5873,6 @@ class TestTransformProviderConfigPathRestriction:
         node_id = "llm_review"
         prompt_template = "Classify {{ text }}."
         model = "openai/gpt-4o-mini"
-        state.source = None
         state.outputs = None
         pooled_options: dict[str, Any] = {
             "provider": "openrouter",
@@ -5887,7 +5912,6 @@ class TestTransformProviderConfigPathRestriction:
         """Transform without provider_config (non-RAG) skips the nested check cleanly."""
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = None
         state.nodes = [
             {
@@ -5932,11 +5956,13 @@ class TestExecuteUnresolvedInterpretationPlaceholderGate:
         node_id: str = "rate_node",
     ) -> None:
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "rate_in",
-            "options": {"path": "blobs/rows.csv"},
-            "on_validation_failure": "discard",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "rate_in",
+                "options": {"path": "blobs/rows.csv"},
+                "on_validation_failure": "discard",
+            },
         }
         state.nodes = [
             {
@@ -5990,11 +6016,13 @@ class TestExecuteUnresolvedInterpretationPlaceholderGate:
         node_id: str = "rate_node",
     ) -> None:
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "rate_in",
-            "options": {"path": "blobs/rows.csv"},
-            "on_validation_failure": "discard",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "rate_in",
+                "options": {"path": "blobs/rows.csv"},
+                "on_validation_failure": "discard",
+            },
         }
         state.nodes = [
             {
@@ -6104,6 +6132,35 @@ class TestExecuteUnresolvedInterpretationPlaceholderGate:
         assert excinfo.value.placeholders == (("rate_node", "cool"),)
         mock_session_service.create_run.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["pending", "resolved"])
+    async def test_execute_refuses_an_earlier_release_review_before_creating_run(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        execution_fixture: ExecutionTestCustody,
+        status: str,
+    ) -> None:
+        # The stored head is the shape an earlier release wrote: a decision
+        # review whose term this release does not register. Pending or
+        # resolved, the run start refuses the session as an earlier release's.
+        data = earlier_release_state_dict()
+        for node in data["nodes"]:
+            for row in node["options"][INTERPRETATION_REQUIREMENTS_KEY]:
+                if row["kind"] == "pipeline_decision" and status == "resolved":
+                    row.update(status="resolved", event_id="earlier-accept", accepted_value=row["draft"])
+        state = mock_session_service.get_current_state.return_value
+        state.sources = data["sources"]
+        state.nodes = data["nodes"]
+        state.edges = data["edges"]
+        state.outputs = data["outputs"]
+
+        with patch.object(service, "_run_pipeline"), pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
+            await _execute(service, session_id=uuid4(), execution_fixture=execution_fixture)
+
+        assert (raised.value.component_id, raised.value.user_term) == (EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM)
+        mock_session_service.create_run.assert_not_awaited()
+
     @staticmethod
     def _set_drifted_invented_source_state(
         mock_session_service: MagicMock,
@@ -6123,32 +6180,34 @@ class TestExecuteUnresolvedInterpretationPlaceholderGate:
         from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
 
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "json",
-            "on_success": "rate_in",
-            "on_validation_failure": "discard",
-            "options": {
-                "path": "blobs/rows.json",
-                "format": "json",
-                SOURCE_AUTHORING_KEY: {
-                    "modality": "llm_generated",
-                    "content_hash": "a" * 64,
-                    "review_event_id": "event-1",
-                    "resolved_kind": "invented_source",
+        state.sources = {
+            "source": {
+                "plugin": "json",
+                "on_success": "rate_in",
+                "on_validation_failure": "discard",
+                "options": {
+                    "path": "blobs/rows.json",
+                    "format": "json",
+                    SOURCE_AUTHORING_KEY: {
+                        "modality": "llm_generated",
+                        "content_hash": "a" * 64,
+                        "review_event_id": "event-1",
+                        "resolved_kind": "invented_source",
+                    },
+                    INTERPRETATION_REQUIREMENTS_KEY: [
+                        {
+                            "id": "source-urls",
+                            "kind": "invented_source",
+                            "user_term": "inline_source_url_list",
+                            "status": "resolved",
+                            "draft": "https://example.gov.au",
+                            "event_id": "event-1",
+                            "accepted_value": "accepted source artifact",
+                            "accepted_artifact_hash": "b" * 64,
+                            "resolved_prompt_template_hash": None,
+                        }
+                    ],
                 },
-                INTERPRETATION_REQUIREMENTS_KEY: [
-                    {
-                        "id": "source-urls",
-                        "kind": "invented_source",
-                        "user_term": "inline_source_url_list",
-                        "status": "resolved",
-                        "draft": "https://example.gov.au",
-                        "event_id": "event-1",
-                        "accepted_value": "accepted source artifact",
-                        "accepted_artifact_hash": "b" * 64,
-                        "resolved_prompt_template_hash": None,
-                    }
-                ],
             },
         }
         state.nodes = [
@@ -6243,7 +6302,6 @@ class TestExecuteUnresolvedInterpretationPlaceholderGate:
 
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.sources = {
             "orders": {
                 "plugin": "json",
@@ -6354,11 +6412,13 @@ class TestExecuteUnresolvedInterpretationPlaceholderGate:
         session_id = uuid4()
         prompt = "Rate visually-appealing aspects."
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "rate_in",
-            "options": {"path": f"blobs/{session_id}/rows.csv"},
-            "on_validation_failure": "discard",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "rate_in",
+                "options": {"path": f"blobs/{session_id}/rows.csv"},
+                "on_validation_failure": "discard",
+            },
         }
         state.nodes = [
             {
@@ -6453,7 +6513,6 @@ class TestRelativePathResolution:
         """Sink with a relative path under outputs/ passes when resolved against data_dir."""
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
-        state.source = None
         state.outputs = [
             {
                 "name": "primary",
@@ -6481,11 +6540,13 @@ class TestRelativePathResolution:
         mock_settings.data_dir = "/tmp/elspeth_data"
         session_id = uuid4()
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"path": f"blobs/{session_id}/data.csv"},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"path": f"blobs/{session_id}/data.csv"},
+                "on_validation_failure": "quarantine",
+            },
         }
         state.outputs = None
         state.nodes = None
@@ -6507,14 +6568,14 @@ class TestRelativePathResolution:
         mock_settings.data_dir = "/tmp/elspeth_data"
         session_id = uuid4()
         state = mock_session_service.get_current_state.return_value
-        state.source = {
+        orders_source = {
             "plugin": "csv",
             "on_success": "orders_out",
             "options": {"path": f"blobs/{session_id}/orders.csv"},
             "on_validation_failure": "quarantine",
         }
         state.sources = {
-            "orders": state.source,
+            "orders": orders_source,
             "refunds": {
                 "plugin": "csv",
                 "on_success": "refunds_out",
@@ -6542,11 +6603,13 @@ class TestRelativePathResolution:
         """Source with ../ traversal is rejected even when relative."""
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"path": "../etc/passwd"},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"path": "../etc/passwd"},
+                "on_validation_failure": "quarantine",
+            },
         }
         state.outputs = None
         state.nodes = None

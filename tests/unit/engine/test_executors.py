@@ -1620,7 +1620,8 @@ class TestTransformExecutor:
 
         assert captured_contract is contract
 
-    def test_restores_ctx_execution_metadata_after_success(self) -> None:
+    @pytest.mark.parametrize(("outer_state", "outer_operation"), [("previous_state", None), (None, "source_load")])
+    def test_restores_ctx_execution_metadata_after_success(self, outer_state: str | None, outer_operation: str | None) -> None:
         """Per-token execution metadata must not leak after a successful transform."""
         factory = _make_factory()
         executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
@@ -1632,6 +1633,7 @@ class TestTransformExecutor:
 
         def capture_ctx(row_data: Any, call_ctx: Any) -> TransformResult:
             seen["state_id"] = call_ctx.state_id
+            seen["operation_id"] = call_ctx.operation_id
             seen["node_id"] = call_ctx.node_id
             seen["contract"] = call_ctx.contract
             seen["token"] = call_ctx.token
@@ -1643,7 +1645,8 @@ class TestTransformExecutor:
         transform = _make_transform()
         transform.process = capture_ctx
         ctx = make_context()
-        ctx.state_id = "previous_state"
+        ctx.state_id = outer_state
+        ctx.operation_id = outer_operation
         ctx.node_id = "previous_node"
         ctx.contract = previous_contract
         ctx.token = previous_token
@@ -1651,10 +1654,12 @@ class TestTransformExecutor:
         executor.execute_transform(transform, token, ctx, attempt=0)
 
         assert seen["state_id"] == "state_001"
+        assert seen["operation_id"] is None
         assert seen["node_id"] == "node_1"
         assert seen["contract"] is input_contract
         assert seen["token"] is token
-        assert ctx.state_id == "previous_state"
+        assert ctx.state_id == outer_state
+        assert ctx.operation_id == outer_operation
         assert ctx.node_id == "previous_node"
         assert ctx.contract is previous_contract
         assert ctx.token is previous_token
@@ -1746,6 +1751,20 @@ class TestTransformExecutor:
                 raise AssertionError("dynamic stamp property must not be invoked")
 
         assert stamped_node_state_id(_ForgedStampedException("boom")) is None
+
+    def test_plugin_contract_violation_keeps_structured_failure_evidence(self) -> None:
+        factory = _make_factory()
+        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        transform = _make_transform()
+        violation = PluginContractViolation("plugin rejected row")
+        transform.process.side_effect = violation
+
+        with pytest.raises(PluginContractViolation) as caught:
+            executor.execute_transform(transform, _make_token(), make_context(), attempt=0)
+
+        assert caught.value is violation
+        failure = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)["error"]
+        assert failure.context == violation.to_audit_dict()
 
     def test_creates_pipeline_row_from_result(self) -> None:
         """Updated token should have PipelineRow with output contract."""
@@ -2120,8 +2139,12 @@ class TestTransformExecutorTerminality:
         # still aborted the run — is a duplicate the audit store rejects.
         factory.data_flow.record_token_outcome.assert_not_called()
 
-    @pytest.mark.parametrize("declared", [True, False], ids=["declared-field", "undeclared-field"])
-    def test_non_canonical_output_violation_names_no_emitted_value(self, declared: bool) -> None:
+    @pytest.mark.parametrize(
+        ("declared", "invalid_name"),
+        [(True, False), (False, False), (False, True)],
+        ids=["declared-field", "undeclared-field", "invalid-key"],
+    )
+    def test_non_canonical_output_violation_names_no_emitted_value(self, declared: bool, invalid_name: bool) -> None:
         """An out-of-range integer is reported by type, row and declared field — never by value.
 
         ``rfc8785`` renders the value in its own error text; the violation is
@@ -2139,8 +2162,9 @@ class TestTransformExecutorTerminality:
         transform = _make_transform()
         if declared:
             transform.output_schema = DeclaredOutput
+        emitted = {"\ud800": 1} if invalid_name else {"value": bigint}
         transform.process.return_value = TransformResult.success(
-            make_row({"value": bigint}, contract=_make_contract()), success_reason={"action": "tested"}
+            make_row(emitted, contract=_make_contract()), success_reason={"action": "tested"}
         )
 
         with pytest.raises(PluginContractViolation) as excinfo:
@@ -2808,23 +2832,26 @@ class TestTransformExecutorBatchPath:
 
     # --- Timeout and eviction ---
 
-    def test_timeout_triggers_evict_submission(self) -> None:
+    @pytest.mark.parametrize("message", ["timed out", "", " "])
+    def test_timeout_triggers_evict_submission(self, message: str) -> None:
         """TimeoutError from waiter.wait() calls evict_submission() on the batch runtime."""
         factory = _make_factory()
         executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
         contract = _make_contract()
         transform = self._make_batch_transform()
 
-        mock_waiter = _BatchWaiterDouble(side_effect=TimeoutError("timed out"))
+        timeout = TimeoutError(message)
+        mock_waiter = _BatchWaiterDouble(side_effect=timeout)
         mock_adapter = _BatchAdapterDouble(mock_waiter)
         _install_batch_adapter(executor, mock_adapter)
 
         token = _make_token(contract=contract)
         ctx = make_context()
 
-        with pytest.raises(TimeoutError, match="timed out"):
+        with pytest.raises(TimeoutError) as caught:
             executor.execute_transform(transform, token, ctx, attempt=0)
 
+        assert caught.value is timeout
         # evict_submission called with (token_id, state_id)
         transform.evict_submission.assert_called_once_with(token.token_id, "state_001")
 
@@ -2832,6 +2859,7 @@ class TestTransformExecutorBatchPath:
         factory.execution.complete_node_state.assert_called_once()
         kwargs = factory.execution.complete_node_state.call_args[1]
         assert kwargs["status"] == NodeStateStatus.FAILED
+        assert kwargs["error"].exception == (message if message.strip() else "TimeoutError")
 
     def test_eviction_failure_wraps_in_runtime_error(self) -> None:
         """If evict_submission() fails, the error is wrapped in RuntimeError."""
@@ -2852,6 +2880,27 @@ class TestTransformExecutorBatchPath:
 
         with pytest.raises(RuntimeError, match="Failed to evict timed-out submission"):
             executor.execute_transform(transform, token, ctx, attempt=0)
+        factory.execution.complete_node_state.assert_called_once()
+        completion = factory.execution.complete_node_state.call_args.kwargs
+        assert completion["status"] is NodeStateStatus.FAILED
+        assert completion["error"].exception_type == "TimeoutError"
+        assert completion["error"].phase is None
+
+    def test_batch_waiter_deadline_refusal_keeps_open_attempt_and_submission(self) -> None:
+        from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
+
+        factory = _make_factory()
+        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        transform = self._make_batch_transform()
+        refusal = LeaseDeadlineExpiredError("completion reserve exhausted")
+        _install_batch_adapter(executor, _BatchAdapterDouble(_BatchWaiterDouble(side_effect=refusal)))
+
+        with pytest.raises(LeaseDeadlineExpiredError) as caught:
+            executor.execute_transform(transform, _make_token(), make_context(), attempt=0)
+
+        assert caught.value is refusal
+        transform.evict_submission.assert_not_called()
+        factory.execution.complete_node_state.assert_not_called()
 
     def test_non_timeout_exception_does_not_evict(self) -> None:
         """Non-TimeoutError exceptions do NOT trigger eviction."""

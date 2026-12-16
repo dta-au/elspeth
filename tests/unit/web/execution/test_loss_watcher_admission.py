@@ -25,6 +25,7 @@ from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import runs_table
+from elspeth.web.sessions.protocol import RunNotFoundError
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
@@ -277,7 +278,7 @@ async def test_missing_run_stops_immediately_and_records_once(tmp_path: Path, ex
         with capture_logs() as logs:
             assert await _eventually(run.watcher.done, seconds=5)
         original = run.watcher.exception()
-        assert isinstance(original, ValueError)
+        assert isinstance(original, RunNotFoundError)
         assert run.shutdown_event.is_set()
         assert registry._failures == [original]
         expected.append(original)
@@ -393,7 +394,7 @@ async def test_queued_run_watcher_death_waits_for_its_own_end(tmp_path: Path, ex
             assert queued_pipeline is not None and not queued_pipeline.running() and not queued_pipeline.done()
             assert await _eventually(queued.watcher.done, seconds=5)
         original = queued.watcher.exception()
-        assert isinstance(original, ValueError)
+        assert isinstance(original, RunNotFoundError)
         registry = executing.service.execution_lease_release_registry
         assert registry._failures == [], "a queued run's watcher failure must not be recorded while another run executes"
         assert queued.shutdown_event.is_set(), "a queued run whose watcher died must never start work"
@@ -406,7 +407,7 @@ async def test_queued_run_watcher_death_waits_for_its_own_end(tmp_path: Path, ex
                 "event": "execution_loss_watcher_failure_deferred",
                 "log_level": "error",
                 "run_id": str(queued_run_id),
-                "exc_class": "ValueError",
+                "exc_class": RunNotFoundError.__name__,
             }
         ], "a deferred watcher failure is logged once, by class name, when it is deferred"
         await executing.end([])

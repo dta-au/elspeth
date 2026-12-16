@@ -24,11 +24,13 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.core.canonical import canonical_json
 from elspeth.web.composer import pipeline_planner
 from elspeth.web.composer import service as composer_service
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_TOOL_RESULT_STUB
-from elspeth.web.composer.context_budget_apply import message_wire_split, request_wire_bytes
+from elspeth.web.composer.context_budget_apply import detached_request_wire_bytes
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
 from elspeth.web.composer.pipeline_planner import (
     _HATCH_TRANSCRIPT_HEADER,
@@ -80,6 +82,7 @@ _advisor_end_gate_clean = _advisor_end_gate_clean_fixture
 
 _CURRENT_MESSAGE = "Build a CSV pipeline"
 _CALL_IDS = ("call-1", "call-2", "call-3")
+_STATE_ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
 
 
 def _three_rounds() -> tuple[Any, ...]:
@@ -217,7 +220,7 @@ class _AnchoringProvider(_RecordingProvider):
 
     async def complete(self, **kwargs: Any) -> Any:
         response = await super().complete(**kwargs)
-        response.usage.prompt_tokens = request_wire_bytes(kwargs["messages"], kwargs["tools"]) // 4
+        response.usage.prompt_tokens = detached_request_wire_bytes(kwargs["messages"], kwargs["tools"]) // 4
         return response
 
 
@@ -266,7 +269,7 @@ async def test_every_accounting_input_holds_on_a_multi_round_turn_and_the_turns_
     assert last["anchor_tokens"] is not None
     sent = provider.requests[3]["messages"]
     turn_start = sent.index(_turn_in_progress(sent)[0])
-    earlier_rounds = message_wire_split(sent[turn_start + 1 : -2], None).total_bytes
+    earlier_rounds = sum(len(canonical_json(message).encode("utf-8")) for message in sent[turn_start + 1 : -2])
     assert earlier_rounds > 2 * (base * 3 // 10)
     assert last["anchor_shared_bytes"] >= earlier_rounds
     budget = result.llm_calls[3].context_budget
@@ -461,7 +464,7 @@ def _planner_two_round_messages(first: str, second: str) -> list[dict[str, Any]]
                 "content": None,
                 "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
             },
-            {"role": "tool", "tool_call_id": call_id, "content": content},
+            {"role": "tool", "tool_call_id": call_id, "content": content, TOOL_RESULT_ORIGIN_KEY: _STATE_ORIGIN},
         ]
 
     return [

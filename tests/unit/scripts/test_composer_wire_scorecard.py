@@ -8,11 +8,11 @@ import pytest
 from scripts.cicd import composer_wire_census as census
 
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.generation import GetPluginSchemaArgumentsModel
 
 
-def _lost_name_read(arguments, state, context):
-    validated = GetPluginSchemaArgumentsModel.model_validate(arguments)
+def _lost_name_read(validated: GetPluginSchemaArgumentsModel, state, context):
     return validated.plugin_type
 
 
@@ -77,8 +77,9 @@ def test_actual_closed_empty_policy_detects_new_advertised_key(monkeypatch) -> N
 
 
 def test_actual_handler_lost_read_is_not_blessed_by_model(monkeypatch) -> None:
+    binding = bind_arguments(GetPluginSchemaArgumentsModel, _lost_name_read, label="get_plugin_schema arguments")
     declarations = tuple(
-        replace(item, handler=_lost_name_read, json_schema=deep_thaw(item.json_schema)) if item.name == "get_plugin_schema" else item
+        replace(item, binding=binding, json_schema=deep_thaw(item.json_schema)) if item.name == "get_plugin_schema" else item
         for item in census._REGISTERED_TOOLS
     )
     monkeypatch.setattr(census, "_REGISTERED_TOOLS", declarations)

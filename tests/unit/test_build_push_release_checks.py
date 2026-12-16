@@ -291,7 +291,7 @@ def test_build_push_verifies_ruleset_required_checks_for_image_sha() -> None:
     assert "scripts/cicd/check_release_required_checks.py" in run
     assert '--sha "$IMAGE_SHA"' in run
     assert '--repo "$GITHUB_REPOSITORY"' in run
-    assert "--target-branch main" in run
+    assert "--ruleset-name main" in run
     assert "check_name=CI%20Success" not in run
     assert "Workflow run trigger already supplied successful CI conclusion" not in run
 
@@ -300,10 +300,9 @@ def test_build_push_grants_read_permissions_for_required_check_verifier() -> Non
     """The verifier must be able to read rulesets, check runs, and statuses."""
     job = _build_push_job()
 
-    assert job["permissions"]["actions"] == "read"
+    assert job["permissions"]["contents"] == "read"
     assert job["permissions"]["checks"] == "read"
     assert job["permissions"]["statuses"] == "read"
-    assert job["permissions"]["pull-requests"] == "read"
 
 
 def test_image_metadata_binds_oci_revision_to_the_checked_out_image_sha() -> None:
@@ -699,7 +698,7 @@ def test_release_dockerfile_keeps_builder_os_packages_out_of_the_runtime() -> No
 
     assert (
         "FROM gcr.io/distroless/cc-debian13:debug-nonroot"
-        "@sha256:36978857457484568ebc541e7b47b291c30ffa2ae292d3d15ea5d294c0247f27 AS runtime"
+        "@sha256:c366020d90478ea2a9deee4bc99aac7517a43728d717cf3b5e1c9b61a996b68f AS runtime"
     ) in runtime
     # Distroless ships no Python 3.14, so the uv-managed interpreter the venv
     # records travels with it, at the same /opt/python path as in the builder.

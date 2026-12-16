@@ -309,102 +309,53 @@ class TestSetPipeline:
             execute_tool("set_pipeline", args, state, catalog)
         assert _default_source(state) is None
 
-    def test_set_pipeline_missing_json_output_options_returns_exact_repair_hint(self) -> None:
+    @pytest.mark.parametrize(
+        ("plugin", "required_keys"),
+        [("json", "path, schema"), ("text", "field, path, schema")],
+    )
+    def test_set_pipeline_missing_output_options_names_required_keys(self, plugin: str, required_keys: str) -> None:
         state = _empty_state()
-        catalog = self._catalog_with_json_sink()
+        catalog = self._catalog_with_json_sink() if plugin == "json" else self._catalog_with_text_sink()
         args = _valid_pipeline_args()
         args["source"]["options"]["path"] = "/data/blobs/test-session/in.csv"
         del args["outputs"][0]["options"]
-        args["outputs"][0]["plugin"] = "json"
+        args["outputs"][0]["plugin"] = plugin
 
         result = execute_tool("set_pipeline", args, state, catalog, data_dir="/data")
 
         assert result.success is False
         assert result.updated_state is state
-        error = result.validation.errors[0].message
-        assert error.startswith("Output 'main': Missing options")
-        assert '"sink_name": "main"' in error
-        assert '"plugin": "json"' in error
-        assert '"path": "outputs/main.json"' in error
-        assert '"schema": {"mode": "observed"}' in error
-        assert '"collision_policy": "auto_increment"' in error
-        assert '"on_write_failure": "discard"' in error
+        error = result.validation.errors[0]
+        assert error.error_code == "plugin_options_invalid"
+        assert error.rejected_component == "output:main"
+        assert error.message.startswith(f"Output 'main': Missing options. Sink '{plugin}' requires option keys: {required_keys}.")
+        assert f"Empty options were rejected: Invalid options for sink '{plugin}':" in error.message
 
-    def test_set_pipeline_missing_text_output_options_returns_runnable_repair_hint(self) -> None:
-        state = _empty_state()
-        catalog = self._catalog_with_text_sink()
-        args = _valid_pipeline_args()
-        args["source"]["options"]["path"] = "/data/blobs/test-session/in.csv"
-        del args["outputs"][0]["options"]
-        args["outputs"][0]["plugin"] = "text"
+    def test_every_file_sink_omission_reports_exactly_its_model_required_keys(self) -> None:
+        """Derived from each sink's own config model, so a future file sink is covered when registered.
 
-        result = execute_tool("set_pipeline", args, state, catalog, data_dir="/data")
-
-        assert result.success is False
-        error = result.validation.errors[0].message
-        assert '"plugin": "text"' in error
-        assert '"path": "outputs/main.txt"' in error
-        assert '"field": "line_text"' in error
-        assert '"mode": "write"' in error
-        assert '"collision_policy": "auto_increment"' in error
-
-    def test_every_file_sink_repair_suggestion_actually_validates(self) -> None:
-        """A repair hint that cannot validate is the defect it exists to fix.
-
-        Asserted against the two gates whose rejection PRODUCES this hint —
-        the sink's own config model and the collision-policy validator — rather
-        than against an expected key list, so a NEW single-field sink is covered
-        the day it is registered instead of silently inheriting an invalid
-        suggestion. That is exactly how ``document`` rotted: it shipped
-        requiring ``field``, fell through to the generic branch that omitted it,
-        and its suggestion could not validate. ``mode`` was missing for csv and
-        json on the same branch.
+        Explicit write-policy keys are NOT claimed: they are required only where the caller
+        enforces them, and that rejection names them itself.
         """
-        import json as json_module
+        from elspeth.contracts.sink import FILE_SINK_PLUGINS
+        from elspeth.plugins.infrastructure.validation import get_sink_config_model
+        from elspeth.web.composer.tools._common import _missing_output_options_repair_error
 
-        from elspeth.contracts.sink import FILE_SINK_REPAIR_EXTENSIONS
-        from elspeth.web.composer.tools._common import (
-            _missing_output_options_repair_error,
-            validate_composer_file_sink_collision_policy,
-        )
-        from elspeth.web.composer.tools.sessions import _prevalidate_sink
-
-        assert "document" in FILE_SINK_REPAIR_EXTENSIONS, "the sink this test was written for must be in scope"
-
-        for plugin_name in sorted(FILE_SINK_REPAIR_EXTENSIONS):
+        assert "document" in FILE_SINK_PLUGINS
+        for plugin_name in sorted(FILE_SINK_PLUGINS):
+            config = get_sink_config_model(plugin_name)
+            assert config is not None
+            required = sorted(config.model_json_schema()["required"])
+            if plugin_name == "document":
+                assert "field" in required
             message = _missing_output_options_repair_error(
                 sink_name="main",
                 plugin_name=plugin_name,
                 on_write_failure="discard",
                 validation_error=None,
             )
-            suggested = json_module.loads(message[message.index("{") : message.rindex("}") + 1])
-            options = suggested["options"]
 
-            assert _prevalidate_sink(plugin_name, options) is None, (
-                f"the suggested repair for sink '{plugin_name}' fails its own config model"
-            )
-            assert validate_composer_file_sink_collision_policy(plugin_name, options, require_explicit=True) is None, (
-                f"the suggested repair for sink '{plugin_name}' fails the collision-policy gate"
-            )
-
-    def test_set_pipeline_missing_document_output_options_returns_runnable_repair_hint(self) -> None:
-        """document requires `field` exactly as text does; the hint must carry it."""
-        from elspeth.web.composer.tools._common import _missing_output_options_repair_error
-
-        error = _missing_output_options_repair_error(
-            sink_name="main",
-            plugin_name="document",
-            on_write_failure="discard",
-            validation_error=None,
-        )
-
-        assert '"plugin": "document"' in error
-        assert '"path": "outputs/main.txt"' in error
-        assert '"field": "line_text"' in error
-        assert '"mode": "write"' in error
-        assert '"collision_policy": "auto_increment"' in error
-        assert "Replace line_text with the actual selected string field." in error
+            assert message == f"Missing options. Sink '{plugin_name}' requires option keys: {', '.join(required)}."
 
     def test_set_pipeline_failure_leads_validation_with_rejection_reason(self) -> None:
         """Regression for composer session 58d7ede3 round 6.

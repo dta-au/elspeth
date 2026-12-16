@@ -20,6 +20,7 @@ from elspeth.contracts.identity import path_branch_name, path_expand_group_id, p
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
+from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.serialization import dataclass_to_dict, serialize_datetime
 from elspeth.core.landscape.sink_effect_diagnostics import load_sink_effect_recovery_history
 from elspeth.mcp.limits import MCP_QUERY_DEFAULT_LIMIT, MCP_RESULT_LIMIT_MAX
@@ -307,9 +308,11 @@ def get_token_lineage(db: LandscapeDB, factory: AnalyzerRepositories, run_id: st
             )
             .order_by(token_lineage_frames_table.c.depth)
         ).fetchall()
-    return [
-        {"depth": int(row.depth), "kind": str(row.kind), "group_id": str(row.group_id), "member_key": str(row.member_key)} for row in rows
-    ]
+    entries: list[LineageFrameEntry] = []
+    for row in rows:
+        depth, frame = load_lineage_frame(row, run_id=run_id)
+        entries.append({"depth": depth, "kind": frame.kind.value, "group_id": frame.group_id, "member_key": frame.member_key})
+    return entries
 
 
 def get_token_children(

@@ -37,7 +37,7 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import FrameworkBugError, RuntimePreflightFailedError
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.plugin_assistance import PluginAssistance, PluginAssistanceExample
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance, PluginAssistanceExample
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ContentTrust, PluginCapability, WebConfigAuthority
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
@@ -1275,7 +1275,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a6d5802b42ad44f0"
+    source_file_hash: str | None = "sha256:9b92d678dd86b84e"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -2210,14 +2210,23 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                     ),
                 ),
                 composer_hints=(
-                    "Call list_models before pinning 'model:' — deployments don't all ship the same providers.",
+                    ComposerHint(
+                        "Call list_models before pinning 'model:' — deployments don't all ship the same providers.",
+                        frozenset({"list_models"}),
+                    ),
                     "Interpolate every row field your prompt needs with `{{ row.<field> }}`. A template naming no varying field sends identical input to every row and identical output; to score, classify, or summarize content, inject the content field (e.g. `{{ row.content }}`), not an identifier.",
                     "Never ask the model to judge a page or record from its URL or identifier alone — with no content interpolated it fabricates a plausible answer instead of reading anything. When the judgement needs fetched text, interpolate the fetch/scrape field into the prompt_template.",
                     "Identical answers across rows are only wrong when the inputs genuinely differ. A discriminating prompt injects the per-row data; do not pad prompts for artificial variety. The defect to avoid is one that CANNOT discriminate because it never interpolated the per-row field.",
                     "The backend automatically stages and surfaces llm_prompt_template reviews; do not author or request that review. Keep the authored prompt exact for user review.",
-                    "When you author LLM judgment semantics — a scoring scale, rubric, category meaning, threshold, signal weighting, cutoff, comparison set, or subjective criterion definition — stage a vague_term review on the LLM node before set_pipeline.",
+                    ComposerHint(
+                        "When you author LLM judgment semantics — a scoring scale, rubric, category meaning, threshold, signal weighting, cutoff, comparison set, or subjective criterion definition — stage a vague_term review on the LLM node before set_pipeline.",
+                        frozenset({"set_pipeline"}),
+                    ),
                     "Measurable adjectives are not exempt: if the user gives the metric/cutoff, use it; if you choose a cutoff such as 'over 6 ft' or a ranking rule such as 'top quartile', review that authored threshold semantics.",
-                    "Prompt-template review is not enough for authored judgment semantics: put the vague_term requirement in interpretation_requirements before set_pipeline for the rubric, definition, threshold, or category semantics; the backend owns the raw-prompt review.",
+                    ComposerHint(
+                        "Prompt-template review is not enough for authored judgment semantics: put the vague_term requirement in interpretation_requirements before set_pipeline for the rubric, definition, threshold, or category semantics; the backend owns the raw-prompt review.",
+                        frozenset({"set_pipeline"}),
+                    ),
                     "Use a stable user_term preserving the user's criterion phrase, not the whole task phrase; for an adjective embedded in prose, use the adjective or noun phrase that names the criterion.",
                     "llm_draft must equal the semantics you wrote; only an llm_prompt_template review is incomplete.",
                     "When repairing or upserting an LLM node, repeat the review preflight; carry forward existing pending LLM interpretation requirements and add missing vague_term or prompt shield requirements before stopping.",

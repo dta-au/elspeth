@@ -28,7 +28,7 @@ Detection criteria (deliberately conservative):
 
 - Failure means: any non-success outcome — JSON-decode failure, non-dict args,
   canonicalization rejection, MissingRequiredPaths, ToolArgumentError, or a
-  successful dispatch whose `result.success == False` (e.g., set_pipeline
+  completed refusal (e.g., set_pipeline
   whose validation rejects the resulting state).
 - Identical means: same `(tool_name, arguments_hash)` pair where
   `arguments_hash` is the canonical SHA-256 from `DispatchAudit.arguments_hash`.

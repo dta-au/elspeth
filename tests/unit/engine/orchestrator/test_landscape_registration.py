@@ -212,15 +212,19 @@ def test_resolve_node_audit_metadata_covers_plugin_and_structural_nodes() -> Non
     assert metadata[NodeID("queue")] == engine_metadata
 
 
-def test_resolve_node_audit_metadata_fails_closed_on_unmapped_plugin_node() -> None:
+@pytest.mark.parametrize(
+    ("source_id_map", "expected_error"),
+    [({}, "requires plugin-backed audit metadata"), ({"missing": NodeID("src")}, "Source ID map references source")],
+)
+def test_resolve_node_audit_metadata_fails_closed_on_unmapped_plugin_node(source_id_map: dict[str, NodeID], expected_error: str) -> None:
     config = SimpleNamespace(sources={}, transforms=(), sinks={})
     graph = _Graph(_node_info("xform", NodeType.TRANSFORM, plugin_name="clean"))
 
-    with pytest.raises(OrchestrationInvariantError, match="requires plugin-backed audit metadata"):
+    with pytest.raises(OrchestrationInvariantError, match=expected_error):
         resolve_node_audit_metadata(
             config,
             graph,
-            source_id_map={},
+            source_id_map=source_id_map,
             transform_id_map={},
             sink_id_map={},
             config_gate_node_ids=set(),

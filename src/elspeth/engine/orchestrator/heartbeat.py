@@ -1,8 +1,8 @@
 """Dedicated run-level heartbeat thread (ADR-030 §A.3, slice 4).
 
-Each run worker (currently only the N=1 leader) starts one
-:class:`RunHeartbeatThread` after the coordination seat is minted and joins
-it (via :meth:`RunHeartbeatThread.stop`) before every ``release_seat`` call.
+Each leader and follower starts a :class:`RunHeartbeatThread` after admission.
+The leader stops it before releasing the seat. A follower stops it before
+departing its membership.
 The thread shares ZERO Python state with the ``RowProcessor`` — it
 communicates through :class:`threading.Event` flags:
 
@@ -479,8 +479,6 @@ class RunHeartbeatThread:
                 exc_info=exc,
             )
         except (OperationalError, LeaseDeadlineExpiredError) as exc:
-            # ``LeaseDeadlineExpiredError`` is a ``TimeoutError``, disjoint from
-            # ``OperationalError``, so this narrows to the DB arm exactly.
             if isinstance(exc, OperationalError) and not _is_lock_contention(exc):
                 # NOT contention: an operational failure of the audit store
                 # itself (unable to open the database file, disk I/O error, a
@@ -500,8 +498,7 @@ class RunHeartbeatThread:
             # BUSY = liveness-unknown (design §A.3): count toward degraded
             # threshold but never crash and never set the latch. A deadline
             # guard rejects before commit and rolls the heartbeat back; the
-            # next tick starts a new operation. Other TimeoutError subclasses
-            # remain programmer/operational failures outside this narrow arm.
+            # next tick starts a new operation.
             self._consecutive_busy += 1
             logger.debug(
                 "run_heartbeat: busy for worker %r in run %r (consecutive=%d): %s",

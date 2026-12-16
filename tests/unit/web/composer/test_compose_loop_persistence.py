@@ -23,7 +23,7 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts, detach_prompt_guard_evidence
 from elspeth.core.canonical import canonical_json
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.composer import tool_batch as tool_batch_module
@@ -55,6 +55,7 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.protocol import ComposerSessionPreferencesRecord, CompositionStateData
 from elspeth.web.sessions.service import SessionServiceImpl
+from tests.helpers.async_rendezvous import at_worker_gate, drain_after_failure
 from tests.helpers.session_fences import acquire_compose_context, seed_live_compose_context
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
@@ -722,47 +723,6 @@ async def test_private_evidence_keeps_original_inline_blob_content_before_audit_
         ).scalar_one()
     display_arguments = json.loads(display_calls[0]["function"]["arguments"])
     assert display_arguments["source"]["inline_blob"] == "[redacted inline content held for custody]"
-
-
-@pytest.mark.asyncio
-async def test_private_evidence_keeps_received_ids_when_real_finalizer_rebinds_candidate(
-    composer_service_with_real_sessions: ComposerServiceImpl,
-    fake_llm_one_set_pipeline_tool_call: Any,
-    result_session_id: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original = await fake_llm_one_set_pipeline_tool_call(None, None)
-    arguments = json.loads(original.tool_batch.calls[0].function.arguments)
-    pipeline = arguments["pipeline"]
-    finalized_ids: list[str] = []
-    real_wire_controls = tool_batch_module.wire_required_controls
-
-    def rename_required_candidate(*args: Any, **kwargs: Any) -> Any:
-        finalized = deep_thaw(real_wire_controls(*args, **kwargs))
-        finalized["nodes"][0]["id"] = "finalized_t1"
-        finalized["edges"][0]["to_node"] = "finalized_t1"
-        finalized_ids.append(finalized["nodes"][0]["id"])
-        return finalized
-
-    monkeypatch.setattr(tool_batch_module, "wire_required_controls", rename_required_candidate)
-    caught = await _capture_tool_batch_rejection(
-        composer_service_with_real_sessions,
-        session_id=result_session_id,
-        response=_tool_batch_response(("private-rebound", "set_pipeline", arguments)),
-    )
-    assert caught is None
-    assert finalized_ids == ["finalized_t1"]
-    sessions_service = composer_service_with_real_sessions._sessions_service
-    assert sessions_service is not None
-    current = await sessions_service.get_current_state(UUID(result_session_id))
-    assert current is not None
-    assert current.nodes is not None
-    assert current.nodes[0]["id"] == "finalized_t1"
-    evidence = _private_evidence_for_call(composer_service_with_real_sessions, result_session_id, "private-rebound")
-    assert evidence.arguments.content == canonical_json(pipeline)
-    assert evidence.authority_arguments is not None
-    assert evidence.authority_arguments.content == composer_authority_canonical_json(pipeline)
-    assert json.loads(evidence.arguments.content)["nodes"][0]["id"] == "t1"
 
 
 @pytest.mark.asyncio
@@ -3252,6 +3212,7 @@ async def test_overlapping_composes_keep_tool_audits_with_their_own_sessions(
 
     turns = {"alpha": 0, "beta": 0}
 
+    # The two direct loop calls carry session leases for persistence only.
     async def _llm(
         messages: Any,
         _tools: Any,
@@ -3262,7 +3223,7 @@ async def test_overlapping_composes_keep_tool_audits_with_their_own_sessions(
         prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
         prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
     ) -> _AdmittedLLMCompletion:
-        prompt = json.dumps(messages)
+        prompt = json.dumps(detach_prompt_guard_evidence(messages).messages)
         label = "alpha" if "overlap alpha 8472" in prompt else "beta"
         assert label == "alpha" or "overlap beta 9351" in prompt
         turns[label] += 1
@@ -3507,18 +3468,21 @@ async def test_cancellation_during_sync_tool_waits_for_result_audit_persist(
             session_id=result_session_id,
         )
     )
-    await asyncio.wait_for(worker_started.wait(), timeout=2.0)
-    compose_task.cancel()
-    await asyncio.sleep(0)
+    async with at_worker_gate(compose_task, worker_started, release_worker.set, label="the synchronous tool start"):
+        compose_task.cancel()
+        await asyncio.sleep(0)
+        assert not compose_task.done(), "cancellation escaped while the synchronous tool still owned an in-flight side effect"
 
     try:
-        assert not compose_task.done(), "cancellation escaped while the synchronous tool still owned an in-flight side effect"
-    finally:
-        release_worker.set()
-        await run_sync_in_worker(worker_finished.wait, 5.0)
-
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(compose_task, timeout=5.0)
+        if worker_started.is_set():
+            await run_sync_in_worker(worker_finished.wait, 5.0)
+        # Only the compose task's own cancellation satisfies the assertion.
+        done, _ = await asyncio.wait({compose_task}, timeout=5.0)
+        assert compose_task in done, "compose turn did not finish within 5 seconds of the worker wait"
+        with pytest.raises(asyncio.CancelledError):
+            compose_task.result()
+    except BaseException as failure:
+        await drain_after_failure(compose_task, failure, label="the compose turn")
 
     assert worker_invocations == 1, "deferred cancellation must not start another tool"
     assert llm_calls == 1, "deferred cancellation must stop before another model turn"

@@ -16,6 +16,7 @@ from typing import Any, Final, final
 from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
@@ -23,6 +24,11 @@ from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.composer.bounded_json import bounded_json_loads
 from elspeth.web.composer.pipeline_custody import inline_custody_audit_projection
+from elspeth.web.composer.stored_tool_invocation import (
+    EarlierReleaseStoredToolInvocationError,
+    StoredToolInvocation,
+    read_recorded_variant,
+)
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.validation import _redact_sensitive_content
 
@@ -95,8 +101,10 @@ class VisibleToolEvent:
         received_arguments: str | None,
         effective_arguments: str | None,
         selected_result: str | None,
+        result_variant: ToolResultVariant,
         display_arguments: str,
         display_result: str,
+        display_result_variant: ToolResultVariant | None = None,
     ) -> VisibleToolEvent:
         if type(context) is not SessionOperationContext or context.operation_kind is not SessionOperationKind.COMPOSE:
             raise AuditIntegrityError("Visible tool evidence requires exact COMPOSE custody")
@@ -140,6 +148,11 @@ class VisibleToolEvent:
                 gaps.append(name + "_credential_disclosure_refused")
             else:
                 content[name] = redacted
+        display_variant = result_variant if display_result_variant is None else display_result_variant
+        ToolResultOrigin(tool_name, result_variant)
+        ToolResultOrigin(tool_name, display_variant)
+        content["result_variant"] = result_variant.value
+        content["display_result_variant"] = display_variant.value
         content["availability_gaps"] = gaps
         payload = json.dumps(content, ensure_ascii=False)
         return cls(
@@ -249,9 +262,20 @@ class VisibleToolEvent:
         payload, parse_error = parse_json_strict(result.payload_json)
         if parse_error is not None:
             raise AuditIntegrityError("Visible tool event stored payload is not strict JSON")
+        if type(payload) is not dict:
+            raise AuditIntegrityError("Visible tool event has invalid stored content fields")
+        if "display_result_variant" not in payload:
+            raise EarlierReleaseStoredToolInvocationError
+        fields = {
+            "received_arguments",
+            "effective_arguments",
+            "selected_result",
+            "availability_gaps",
+            "result_variant",
+            "display_result_variant",
+        }
         if (
-            type(payload) is not dict
-            or set(payload) != {"received_arguments", "effective_arguments", "selected_result", "availability_gaps"}
+            set(payload) != fields
             or any(
                 payload[key] is not None and type(payload[key]) is not str
                 for key in ("received_arguments", "effective_arguments", "selected_result")
@@ -260,6 +284,8 @@ class VisibleToolEvent:
             or any(type(item) is not str for item in payload["availability_gaps"])
         ):
             raise AuditIntegrityError("Visible tool event has invalid stored content fields")
+        for key in ("result_variant", "display_result_variant"):
+            read_recorded_variant(payload, key, result.tool_name)
         try:
             for name in ("received_arguments", "effective_arguments", "selected_result"):
                 if payload[name] is not None:
@@ -375,15 +401,13 @@ def validate_visible_audit_row(
         ):
             raise AuditIntegrityError("Visible response coverage belongs to another operation")
     else:
-        invocation = public.get("invocation")
-        if public.get("_kind") != "audit" or not isinstance(invocation, Mapping):
-            raise AuditIntegrityError("Visible tool evidence lacks its public invocation")
+        invocation = StoredToolInvocation.from_envelope(public)
         visible = VisibleToolEvent.from_envelope(companion)
         visible.validate(
             context=context,
             session_id=session_id,
-            tool_call_id=invocation["tool_call_id"],
-            tool_name=invocation["tool_name"],
-            display_arguments=invocation["arguments_canonical"],
+            tool_call_id=invocation.tool_call_id,
+            tool_name=invocation.tool_name,
+            display_arguments=invocation.arguments_canonical,
             display_result=content,
         )

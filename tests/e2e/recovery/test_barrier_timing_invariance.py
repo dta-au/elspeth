@@ -42,6 +42,7 @@ from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.types import CoalesceName, NodeID
 from elspeth.core.config import CoalesceSettings
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.database import begin_write
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
@@ -54,6 +55,7 @@ from elspeth.engine.spans import SpanFactory
 from elspeth.engine.tokens import TokenManager
 from elspeth.testing import make_row
 from tests.fixtures.factories import make_context
+from tests.fixtures.group_bindings import registered_coalesce_binding
 from tests.fixtures.group_lineage import ensure_fork_group_record
 from tests.fixtures.landscape import DatabaseSecondRollover, age_barrier_hold, leader_token_for, on_fresh_database_second
 from tests.unit.engine.test_adr030_slice3_intake import (
@@ -271,10 +273,12 @@ class TestCoalesceTimeoutInvariance:
 
     def _assert_takeover_invariance(self, db: LandscapeDB, factory: RecorderFactory, clock: MockClock) -> None:
         executor_a = _real_coalesce_executor(factory, clock)
+        bindings = GroupBindingRegistry(bindings=(registered_coalesce_binding(executor_a, "merge", fork_gate="branch_fork"),))
         processor_a = _make_processor(
             factory,
             coalesce_executor=executor_a,
             coalesce_node_ids={CoalesceName("merge"): COALESCE_NODE},
+            group_bindings=bindings,
             node_step_map={COALESCE_NODE: 2},
             clock=clock,
         )
@@ -298,7 +302,8 @@ class TestCoalesceTimeoutInvariance:
         )
         # META-38: the crafted FORK group needs the group_records row a real
         # fork mints — the merge reads the written release fact for it.
-        ensure_fork_group_record(factory, run_id="test-run", group_id="fg-row-1", opener_token_id=token_a.token_id)
+        opener = factory.data_flow.create_token(token_a.row_id, coordination_token=processor_a._require_coordination_token())
+        ensure_fork_group_record(factory, run_id=RUN_ID, group_id="fg-row-1", opener_token_id=opener.token_id)
         processor_a._live_barrier_holds[token_a.token_id] = _LiveBarrierHold(
             token=token_a, barrier_key="merge", arrived_monotonic=mono_at_tb
         )
@@ -327,6 +332,7 @@ class TestCoalesceTimeoutInvariance:
                 factory,
                 coalesce_executor=executor,
                 coalesce_node_ids={CoalesceName("merge"): COALESCE_NODE},
+                group_bindings=GroupBindingRegistry(bindings=(registered_coalesce_binding(executor, "merge", fork_gate="branch_fork"),)),
                 node_step_map={COALESCE_NODE: 2},
                 clock=clock,
                 barrier_restore=_restore_context(),

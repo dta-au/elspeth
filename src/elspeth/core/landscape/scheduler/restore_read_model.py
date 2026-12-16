@@ -22,12 +22,14 @@ than re-deriving the join independently.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Any
+from typing import Any, Protocol
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import String, and_, case, column, func, or_, select, tuple_, values
+from sqlalchemy.sql import ColumnElement, FromClause, Select, Subquery
+from sqlalchemy.sql.selectable import Exists
 
 from elspeth.contracts import (
     AggregationMemberAction,
@@ -42,16 +44,34 @@ from elspeth.contracts import (
     TokenOutcome,
 )
 from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.enums import BatchStatus, FrameKind, OutputMode, TerminalOutcome, TerminalPath
+from elspeth.contracts.coalesce_enums import MergeStrategy
+from elspeth.contracts.enums import (
+    BatchStatus,
+    CollectorGroupFailureReason,
+    FrameKind,
+    GroupSettlementReason,
+    OutputMode,
+    TerminalOutcome,
+    TerminalPath,
+)
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.identity import LineageFrame, innermost_own_frame
 from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict, TokenWorkItem
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, recorded_failure_verdict_condition
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_group_failure_holds import RecordedCollectorGroupFailureHold, parse_collector_group_failure_hold
+from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.model_loaders import TokenOutcomeLoader
+from elspeth.core.landscape.scheduler.group_losses import (
+    assert_group_loss_has_frame,
+    group_loss_has_frame,
+    group_member_loss_query,
+    group_member_witness_query,
+    validated_member_loss_reasons,
+)
 from elspeth.core.landscape.schema import (
     aggregation_result_members_table,
     aggregation_result_outputs_table,
@@ -74,6 +94,48 @@ from elspeth.core.landscape.schema import (
 )
 
 _TOKEN_ID_CHUNK_SIZE = 500
+_FAILURE_CANDIDATE_BATCH_SIZE = 64
+
+
+def _recorded_coalesce_group_verdict(error_json: str) -> tuple[str, tuple[str, ...]] | None:
+    """Distinguish a failed group from a cleanup or late-member hold in the journal."""
+    error = canonical_json_loads(error_json)
+    if type(error) is not dict:
+        raise ValueError("expected an error object")
+    if "type" in error:
+        if (
+            error.keys() != {"exception", "type", "phase"}
+            or error["phase"] != "coalesce_merge_cleanup"
+            or not all(type(error[key]) is str and error[key] for key in ("exception", "type"))
+        ):
+            raise ValueError("invalid merge cleanup evidence")
+        return None
+
+    required = {"failure_reason", "expected_branches", "branches_arrived", "merge_policy", "member_disposition"}
+    if not required <= error.keys() <= required | {"timeout_ms", "select_branch"}:
+        raise ValueError("invalid coalesce failure fields")
+    reason = error["failure_reason"]
+    expected = error["expected_branches"]
+    arrived = error["branches_arrived"]
+    if type(reason) is not str or not reason or type(expected) is not list or not expected or type(arrived) is not list:
+        raise ValueError("invalid cause or branch roster")
+    if any(type(branch) is not str or not branch for branch in (*expected, *arrived)):
+        raise ValueError("invalid branch name")
+    if len(set(expected)) != len(expected) or len(set(arrived)) != len(arrived) or not set(arrived) <= set(expected):
+        raise ValueError("invalid branch roster")
+    strategy = MergeStrategy(error["merge_policy"])
+    disposition = error["member_disposition"]
+    if reason in (GroupSettlementReason.LATE_ARRIVAL_AFTER_MERGE, GroupSettlementReason.SCOPE_GROUP_FAILED):
+        if arrived or disposition != reason or error.keys() != required:
+            raise ValueError("invalid late member evidence")
+        return None
+    if not arrived or disposition != GroupSettlementReason.SCOPE_GROUP_FAILED:
+        raise ValueError("invalid failed group evidence")
+    if "timeout_ms" in error and (type(error["timeout_ms"]) is not int or error["timeout_ms"] < 0):
+        raise ValueError("invalid coalesce timeout")
+    if "select_branch" in error and (strategy != MergeStrategy.SELECT or error["select_branch"] not in expected):
+        raise ValueError("invalid coalesce select branch")
+    return reason, tuple(arrived)
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +216,76 @@ def collector_scoped_completion_conflict(
     return None
 
 
+def _completed_group_pairs(run_id: str, node_ids: frozenset[str]) -> Select[tuple[str, str]]:
+    """Enumerate every frame of each completed token at the requested nodes."""
+    states = node_states_table.c
+    frames = token_lineage_frames_table.c
+    # Here and in _carrier_states, keep run equality as a residual test so
+    # SQLite probes by token, not by a run prefix. Without statistics the
+    # planner otherwise breaks that tie by index creation order.
+    return (
+        select(states.node_id, frames.group_id)
+        .join_from(
+            node_states_table,
+            token_lineage_frames_table,
+            and_(states.token_id == frames.token_id, (states.run_id == frames.run_id).is_(True)),
+        )
+        .where(states.run_id == run_id, states.node_id.in_(node_ids), states.completed_at.is_not(None))
+        .distinct()
+    )
+
+
+def _group_carriers(run_id: str, group_ids: Sequence[str]) -> Subquery:
+    """The distinct carrier tokens of the requested groups."""
+    frames = token_lineage_frames_table.c
+    return (
+        select(frames.run_id, frames.token_id, frames.group_id)
+        .where(frames.run_id == run_id, frames.group_id.in_(group_ids))
+        .distinct()
+        .subquery()
+    )
+
+
+def _carrier_states(carriers: Subquery) -> ColumnElement[bool]:
+    """Join a carrier to its node states by token and run."""
+    states = node_states_table.c
+    return and_(states.token_id == carriers.c.token_id, (states.run_id == carriers.c.run_id).is_(True))
+
+
+def _completions_for_groups(run_id: str, group_ids: Sequence[str]) -> Select[tuple[str, str]]:
+    """Start from the distinct carriers of the requested groups, then look up their states."""
+    carriers = _group_carriers(run_id, group_ids)
+    return (
+        select(node_states_table.c.node_id, carriers.c.group_id)
+        .join_from(carriers, node_states_table, _carrier_states(carriers))
+        .where(node_states_table.c.completed_at.is_not(None))
+        .distinct()
+    )
+
+
+def _settled_tokens(run_id: str, node_id: str, group_id: str | ColumnElement[str], *, released_only: bool = False) -> Select[tuple[str]]:
+    """Probe a single node by carrier token, stopping at the first qualifying attempt."""
+    frames = token_lineage_frames_table.c
+    states = node_states_table.c
+    completion = select(states.state_id).where(
+        states.token_id == frames.token_id,
+        states.run_id == frames.run_id,
+        states.node_id == node_id,
+        states.completed_at.is_not(None),
+    )
+    if released_only:
+        completion = completion.where(states.status == NodeStateStatus.COMPLETED.value)
+    return select(frames.token_id).where(
+        frames.run_id == run_id,
+        frames.group_id == group_id,
+        completion.correlate(token_lineage_frames_table).exists(),
+    )
+
+
+class _ReleaseGroupLookup(Protocol):
+    def __call__(self, *, run_id: str, group_id: str) -> bool: ...
+
+
 class BarrierRestoreReadModel:
     """Read-only audit queries used by barrier journal restore."""
 
@@ -161,10 +293,14 @@ class BarrierRestoreReadModel:
         self,
         ops: DatabaseOps,
         *,
+        dialect_name: str,
         token_outcome_loader: TokenOutcomeLoader,
+        is_release_group: _ReleaseGroupLookup,
     ) -> None:
         self._ops = ops
+        self._dialect_name = dialect_name
         self._token_outcome_loader = token_outcome_loader
+        self._is_release_group = is_release_group
 
     def _load_lineage_paths(self, run_id: str, token_ids: Sequence[str]) -> dict[str, tuple[LineageFrame, ...]]:
         """Batch-load lineage paths from token_lineage_frames (outermost first)."""
@@ -184,9 +320,7 @@ class BarrierRestoreReadModel:
                 .where(token_lineage_frames_table.c.token_id.in_(chunk))
             )
             for row in rows:
-                paths[str(row.token_id)].append(
-                    (int(row.depth), LineageFrame(kind=FrameKind(row.kind), group_id=str(row.group_id), member_key=str(row.member_key)))
-                )
+                paths[row.token_id].append(load_lineage_frame(row, run_id=run_id))
         result: dict[str, tuple[LineageFrame, ...]] = {}
         for token_id, entries in paths.items():
             entries.sort(key=lambda entry: entry[0])
@@ -388,19 +522,11 @@ class BarrierRestoreReadModel:
                 terminals.update(str(row.token_id) for row in rows)
             for chunk in bind_budget_chunks(tuple(group_ids), binds_per_item=2):
                 if node_ids:
+                    carriers = _group_carriers(run_id, chunk)
                     rows = snapshot.select_all(
-                        select(node_states_table.c.node_id, token_lineage_frames_table.c.group_id)
-                        .select_from(
-                            node_states_table.join(
-                                token_lineage_frames_table,
-                                (node_states_table.c.run_id == token_lineage_frames_table.c.run_id)
-                                & (node_states_table.c.token_id == token_lineage_frames_table.c.token_id),
-                            )
-                        )
-                        .where(node_states_table.c.run_id == run_id)
-                        .where(node_states_table.c.node_id.in_(node_ids))
-                        .where(node_states_table.c.completed_at.isnot(None))
-                        .where(token_lineage_frames_table.c.group_id.in_(chunk))
+                        select(node_states_table.c.node_id, carriers.c.group_id)
+                        .join_from(carriers, node_states_table, _carrier_states(carriers))
+                        .where(node_states_table.c.completed_at.is_not(None), node_states_table.c.node_id.in_(node_ids))
                         .distinct()
                     )
                     settled.update((str(row.node_id), str(row.group_id)) for row in rows)
@@ -421,14 +547,15 @@ class BarrierRestoreReadModel:
                 released.update(str(row.closes_group_id) for row in rows)
                 if collector_names:
                     rows = snapshot.select_all(
-                        select(group_losses_table.c.closer_name, group_losses_table.c.group_id)
+                        select(group_losses_table, group_loss_has_frame(kind=FrameKind.EXPAND).label("has_frame"))
                         .where(group_losses_table.c.run_id == run_id)
                         .where(group_losses_table.c.closer_name.in_(collector_names))
                         .where(group_losses_table.c.group_id.in_(chunk))
                         .where(group_losses_table.c.adopted_epoch.isnot(None))
-                        .distinct()
                     )
-                    adopted_losses.update((str(row.closer_name), str(row.group_id)) for row in rows)
+                    for row in rows:
+                        assert_group_loss_has_frame(row._mapping)
+                        adopted_losses.add((str(row.closer_name), str(row.group_id)))
         return CollectorAdoptionHistory(
             state_token_ids=frozenset(states),
             settled_groups=frozenset(settled),
@@ -574,25 +701,10 @@ class BarrierRestoreReadModel:
         for closer_name, collector_node_id, policy in closers:
             lost = func.count(func.distinct(group_losses_table.c.member_key)).label("lost")
             adopted = func.count(group_losses_table.c.adopted_epoch).label("adopted")
-            completed_here = (
-                select(node_states_table.c.state_id)
-                .select_from(
-                    node_states_table.join(
-                        token_lineage_frames_table,
-                        (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                        & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                    )
-                )
-                .where(
-                    node_states_table.c.run_id == run_id,
-                    node_states_table.c.node_id == collector_node_id,
-                    token_lineage_frames_table.c.group_id == group_losses_table.c.group_id,
-                    node_states_table.c.completed_at.isnot(None),
-                )
-                .exists()
-            )
+            invalid = func.sum(case((group_loss_has_frame(kind=FrameKind.EXPAND), 0), else_=1)).label("invalid")
+            completed_here = _settled_tokens(run_id, collector_node_id, group_losses_table.c.group_id).exists()
             query = (
-                select(group_losses_table.c.group_id, group_records_table.c.member_count, lost, adopted)
+                select(group_losses_table.c.group_id, group_records_table.c.member_count, lost, adopted, invalid)
                 # Outer: a loss whose group has no record must reach the check
                 # below, not vanish from the answer.
                 .outerjoin(
@@ -631,6 +743,10 @@ class BarrierRestoreReadModel:
                     raise AuditIntegrityError(
                         f"group {row.group_id!r} at closer {closer_name!r} (run {run_id!r}) has {int(row.lost)} lost members "
                         f"recorded but only {int(row.member_count)} members"
+                    )
+                if int(row.invalid) > 0:
+                    raise AuditIntegrityError(
+                        f"Group {row.group_id!r} at closer {closer_name!r} in run {run_id!r} has losses without matching minted lineage frames."
                     )
                 if policy == "best_effort" and int(row.lost) == int(row.member_count):
                     continue
@@ -729,23 +845,7 @@ class BarrierRestoreReadModel:
         this method answers "did SOME token carrying this group_id complete
         here", not "did THIS group's own closer complete here".
         """
-        query = (
-            select(node_states_table.c.state_id)
-            .select_from(
-                node_states_table.join(
-                    token_lineage_frames_table,
-                    (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                    & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                )
-            )
-            .where(
-                node_states_table.c.run_id == run_id,
-                node_states_table.c.node_id == node_id,
-                token_lineage_frames_table.c.group_id == group_id,
-                node_states_table.c.completed_at.isnot(None),
-            )
-            .limit(1)
-        )
+        query = _settled_tokens(run_id, node_id, group_id).limit(1)
         return self._ops.execute_fetchone(query) is not None
 
     def resolve_group_collector_node(self, *, run_id: str, group_id: str) -> frozenset[str]:
@@ -777,22 +877,7 @@ class BarrierRestoreReadModel:
         :class:`~elspeth.engine.journal_restore.CollectorJournalRestorer`'s
         cross-check.
         """
-        query = (
-            select(node_states_table.c.node_id)
-            .select_from(
-                node_states_table.join(
-                    token_lineage_frames_table,
-                    (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                    & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                )
-            )
-            .where(
-                node_states_table.c.run_id == run_id,
-                token_lineage_frames_table.c.group_id == group_id,
-                node_states_table.c.completed_at.isnot(None),
-            )
-            .distinct()
-        )
+        query = _completions_for_groups(run_id, (group_id,)).with_only_columns(node_states_table.c.node_id)
         return frozenset(str(row.node_id) for row in self._ops.execute_fetchall(query))
 
     def get_settled_member_token_ids(self, *, run_id: str, node_id: str, group_id: str) -> frozenset[str]:
@@ -814,23 +899,7 @@ class BarrierRestoreReadModel:
         that carries it (T4-5 prep's B-8) — do not "helpfully" convert to
         member_keys.
         """
-        query = (
-            select(node_states_table.c.token_id)
-            .select_from(
-                node_states_table.join(
-                    token_lineage_frames_table,
-                    (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                    & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                )
-            )
-            .where(
-                node_states_table.c.run_id == run_id,
-                node_states_table.c.node_id == node_id,
-                token_lineage_frames_table.c.group_id == group_id,
-                node_states_table.c.completed_at.isnot(None),
-            )
-            .distinct()
-        )
+        query = _settled_tokens(run_id, node_id, group_id).distinct()
         return frozenset(row.token_id for row in self._ops.execute_fetchall(query))
 
     def has_released_group_for_node(self, *, run_id: str, node_id: str, group_id: str) -> bool:
@@ -843,25 +912,429 @@ class BarrierRestoreReadModel:
         terminal-but-non-COMPLETED node_state with ``completed_at`` set
         satisfies ``has_completed_group_for_node`` but not this method.
         """
+        query = _settled_tokens(run_id, node_id, group_id, released_only=True).limit(1)
+        return self._ops.execute_fetchone(query) is not None
+
+    def groups_opened_under(self, *, run_id: str, group_id: str, member_key: str) -> tuple[GroupRecordRow, ...]:
+        """Fork and expand groups whose opener token carries one member's frame.
+
+        The frame is carried at any depth, so a group opened two levels below
+        the member is returned as well; the caller decides which of them the
+        member encloses directly. Collector release groups are left out: their
+        opener is a member of the group they closed, never a declared opener.
+        """
         query = (
-            select(node_states_table.c.state_id)
+            select(
+                group_records_table.c.run_id,
+                group_records_table.c.group_id,
+                group_records_table.c.kind,
+                group_records_table.c.opener_token_id,
+                group_records_table.c.member_count,
+                group_records_table.c.closes_group_id,
+            )
+            .distinct()
+            .join(
+                token_lineage_frames_table,
+                and_(
+                    token_lineage_frames_table.c.run_id == group_records_table.c.run_id,
+                    token_lineage_frames_table.c.token_id == group_records_table.c.opener_token_id,
+                ),
+            )
+            .where(
+                group_records_table.c.run_id == run_id,
+                group_records_table.c.closes_group_id.is_(None),
+                token_lineage_frames_table.c.group_id == group_id,
+                token_lineage_frames_table.c.member_key == member_key,
+            )
+            .order_by(group_records_table.c.group_id)
+        )
+        return tuple(
+            GroupRecordRow(
+                run_id=str(row.run_id),
+                group_id=str(row.group_id),
+                kind=str(row.kind),
+                opener_token_id=str(row.opener_token_id),
+                member_count=int(row.member_count),
+                closes_group_id=None,
+            )
+            for row in self._ops.execute_fetchall(query)
+        )
+
+    def expand_group_opener_node(self, *, run_id: str, group_id: str, opener_node_ids: Sequence[str]) -> str | None:
+        """The one declared opener node an expand group's opener token passed through.
+
+        ``None`` when the group is not an expand group opened at any of
+        ``opener_node_ids`` (an undeclared expansion, or a release group).
+
+        Raises:
+            AuditIntegrityError: The opener token holds a node state at more
+                than one declared opener node.
+        """
+        if not opener_node_ids:
+            return None
+        query = self._expand_group_opener_query(run_id=run_id, group_id=group_id, opener_node_ids=opener_node_ids).distinct()
+        nodes = sorted(str(row.node_id) for row in self._ops.execute_fetchall(query))
+        if len(nodes) > 1:
+            raise AuditIntegrityError(
+                f"Expand group {group_id!r} (run {run_id!r}) has an opener token with node states at several declared openers: {nodes}"
+            )
+        return nodes[0] if nodes else None
+
+    @staticmethod
+    def _expand_group_opener_query(
+        *, run_id: str, group_id: str | ColumnElement[str], opener_node_ids: Sequence[str]
+    ) -> Select[tuple[str]]:
+        return (
+            select(node_states_table.c.node_id)
             .select_from(
-                node_states_table.join(
-                    token_lineage_frames_table,
-                    (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                    & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
+                group_records_table.join(
+                    node_states_table,
+                    and_(
+                        node_states_table.c.run_id == group_records_table.c.run_id,
+                        node_states_table.c.token_id == group_records_table.c.opener_token_id,
+                    ),
                 )
             )
             .where(
-                node_states_table.c.run_id == run_id,
-                node_states_table.c.node_id == node_id,
-                token_lineage_frames_table.c.group_id == group_id,
-                node_states_table.c.completed_at.isnot(None),
-                node_states_table.c.status == NodeStateStatus.COMPLETED.value,
+                group_records_table.c.run_id == run_id,
+                group_records_table.c.group_id == group_id,
+                group_records_table.c.kind == FrameKind.EXPAND.value,
+                group_records_table.c.closes_group_id.is_(None),
+                node_states_table.c.node_id.in_(list(opener_node_ids)),
             )
-            .limit(1)
         )
-        return self._ops.execute_fetchone(query) is not None
+
+    def collector_group_failure_node(self, *, run_id: str, group_id: str) -> tuple[str, str] | None:
+        """The collector node and reason of one group's recorded failure, if present."""
+        query = select(collector_group_failures_table.c.collector_node_id, collector_group_failures_table.c.failure_reason).where(
+            collector_group_failures_table.c.run_id == run_id,
+            collector_group_failures_table.c.group_id == group_id,
+        )
+        row = self._ops.execute_fetchone(query)
+        return None if row is None else (str(row.collector_node_id), str(row.failure_reason))
+
+    def has_empty_collector_verdict(self, *, run_id: str, group_id: str, node_id: str) -> bool:
+        """Check that an empty verdict agrees with the declared group and its frames."""
+        verdict = self._empty_collector_verdict_query(run_id=run_id, group_id=group_id, node_id=node_id)
+        return self._ops.execute_fetchone(verdict.limit(1)) is not None
+
+    @staticmethod
+    def _empty_collector_verdict_query(
+        *, run_id: str, group_id: str | ColumnElement[str], node_id: str | ColumnElement[str]
+    ) -> Select[tuple[int]]:
+        failures = collector_group_failures_table
+        records = group_records_table
+        frames = token_lineage_frames_table
+        has_frames = select(1).where(frames.c.run_id == records.c.run_id, frames.c.group_id == records.c.group_id).exists()
+        return (
+            select(1)
+            .join_from(failures, records, and_(records.c.run_id == failures.c.run_id, records.c.group_id == failures.c.group_id))
+            .where(
+                failures.c.run_id == run_id,
+                failures.c.group_id == group_id,
+                failures.c.collector_node_id == node_id,
+                failures.c.failure_reason == CollectorGroupFailureReason.EMPTY_EXPANSION.value,
+                records.c.kind == FrameKind.EXPAND.value,
+                records.c.closes_group_id.is_(None),
+                records.c.member_count == 0,
+                ~has_frames,
+            )
+        )
+
+    def group_failure_candidates(
+        self,
+        *,
+        run_id: str,
+        coalesce_closer_nodes: Mapping[str, str],
+        collector_by_node: Mapping[str, str],
+        empty_collector_by_opener: Mapping[str, str],
+        scope_opener_nodes: Sequence[str],
+        fork_branch_closers: Mapping[str, str],
+        enclosing_fork_closers: Mapping[str, str] | None,
+        check_group_lineage: Callable[[str], None],
+    ) -> Iterator[tuple[str, str]]:
+        """Yield failure keys in bounded pages, pruning only delivered groups with consistent lineage."""
+        failures = collector_group_failures_table
+        coalesce_candidates = (
+            select(group_losses_table.c.closer_name, group_losses_table.c.group_id)
+            .where(group_losses_table.c.run_id == run_id, group_losses_table.c.closer_name.in_(coalesce_closer_nodes))
+            .distinct()
+        )
+        candidates = (
+            coalesce_candidates.union_all(
+                select(case(dict(collector_by_node), value=failures.c.collector_node_id), failures.c.group_id).where(
+                    failures.c.run_id == run_id, failures.c.collector_node_id.in_(collector_by_node)
+                )
+            ).subquery()
+            if collector_by_node
+            else coalesce_candidates.subquery()
+        )
+        key = tuple_(candidates.c.closer_name, candidates.c.group_id)
+        query = (
+            select(candidates.c.closer_name, candidates.c.group_id)
+            .order_by(candidates.c.closer_name, candidates.c.group_id)
+            .limit(_FAILURE_CANDIDATE_BATCH_SIZE)
+        )
+        delivered: ColumnElement[bool] | None = None
+        if enclosing_fork_closers:
+            delivered = self._has_delivered_enclosing_loss(
+                run_id=run_id,
+                candidates=candidates,
+                fork_branch_closers=fork_branch_closers,
+                enclosing_fork_closers=enclosing_fork_closers,
+            )
+            if collector_by_node:
+                # Empty verdicts have their own proof. A stray frame must not make one look delivered.
+                records = group_records_table
+                claims_empty = (
+                    select(1)
+                    .join_from(failures, records, and_(records.c.run_id == failures.c.run_id, records.c.group_id == failures.c.group_id))
+                    .where(
+                        failures.c.run_id == run_id,
+                        failures.c.group_id == candidates.c.group_id,
+                        or_(failures.c.failure_reason == CollectorGroupFailureReason.EMPTY_EXPANSION.value, records.c.member_count == 0),
+                        candidates.c.closer_name.in_(tuple(collector_by_node.values())),
+                    )
+                    .correlate(candidates)
+                    .exists()
+                )
+                delivered = and_(~claims_empty, delivered)
+            invalid_lineage = self._has_invalid_group_member_lineage(
+                run_id=run_id, group_id=candidates.c.group_id, dialect_name=self._dialect_name
+            )
+            # CASE gates the member scan on delivery, before the page limit.
+            query = query.where(case((delivered, invalid_lineage), else_=True)).add_columns(delivered.label("delivered"))
+        if coalesce_closer_nodes and fork_branch_closers:
+            query = query.where(
+                ~self._has_released_coalesce_candidate(
+                    run_id=run_id,
+                    candidates=candidates,
+                    coalesce_closer_nodes=coalesce_closer_nodes,
+                    fork_branch_closers=fork_branch_closers,
+                )
+            )
+        if empty_collector_by_opener:
+            opener = (
+                self._expand_group_opener_query(run_id=run_id, group_id=candidates.c.group_id, opener_node_ids=scope_opener_nodes)
+                .with_only_columns(func.min(node_states_table.c.node_id))
+                .having(func.count(node_states_table.c.node_id.distinct()) == 1)
+                .correlate(candidates)
+                .scalar_subquery()
+            )
+            expected_node = case(dict(empty_collector_by_opener), value=opener)
+            query = query.where(
+                ~self._empty_collector_verdict_query(run_id=run_id, group_id=candidates.c.group_id, node_id=expected_node)
+                .where(candidates.c.closer_name.in_(tuple(collector_by_node.values())))
+                .correlate(candidates)
+                .exists()
+            )
+        page = self._ops.execute_fetchall(query)
+        while page:
+            for row in page:
+                group_id = str(row.group_id)
+                if delivered is not None and row.delivered:
+                    check_group_lineage(group_id)
+                    raise AuditIntegrityError(f"SQL and Python member lineage checks disagree for group {group_id!r} in run {run_id!r}.")
+                yield str(row.closer_name), group_id
+            if len(page) < _FAILURE_CANDIDATE_BATCH_SIZE:
+                return
+            page = self._ops.execute_fetchall(query.where(key > (page[-1].closer_name, page[-1].group_id)))
+
+    @staticmethod
+    def _has_invalid_group_member_lineage(*, run_id: str, group_id: str | ColumnElement[str], dialect_name: str) -> ColumnElement[bool]:
+        """Mirror the group settlement check for candidates the page can prune."""
+        member = token_lineage_frames_table.alias("group_member")
+        path = token_lineage_frames_table.alias("member_path")
+        record = group_records_table.alias("member_group")
+        opener = token_lineage_frames_table.alias("member_opener_path")
+        carrier_path = (path.c.token_id == member.c.token_id, path.c.run_id == member.c.run_id)
+        opener_path = (opener.c.token_id == record.c.opener_token_id, opener.c.run_id == record.c.run_id)
+
+        def invalid_frame(frames: FromClause) -> ColumnElement[bool]:
+            invalid = [frames.c.group_id == "", frames.c.member_key == "", frames.c.kind.not_in(tuple(kind.value for kind in FrameKind))]
+            if dialect_name == "sqlite":
+                invalid.extend(
+                    (
+                        func.typeof(frames.c.depth) != "integer",
+                        func.typeof(frames.c.group_id) != "text",
+                        func.typeof(frames.c.member_key) != "text",
+                    )
+                )
+            return or_(*invalid)
+
+        # With integer depths, the primary key guarantees uniqueness and
+        # the extrema and row count establish density. Check suffixes too.
+        invalid_carrier_path = (
+            select(func.count())
+            .where(*carrier_path)
+            .having(
+                or_(
+                    func.min(path.c.depth) != 0,
+                    func.max(path.c.depth) != func.count() - 1,
+                    func.count().filter(invalid_frame(path)) > 0,
+                )
+            )
+            .correlate(member)
+            .exists()
+        )
+        opener_last_depth = select(func.max(opener.c.depth)).where(*opener_path).correlate(record).scalar_subquery()
+        invalid_opener_path = select(1).where(*opener_path, or_(opener.c.depth < 0, invalid_frame(opener))).correlate(record).exists()
+        matching_opener_frame = (
+            select(1)
+            .where(
+                *opener_path,
+                opener.c.depth == path.c.depth,
+                opener.c.kind == path.c.kind,
+                opener.c.group_id == path.c.group_id,
+                opener.c.member_key == path.c.member_key,
+            )
+            .correlate(record, path)
+            .exists()
+        )
+        crossed_prefix = (
+            select(1).where(*carrier_path, path.c.depth < member.c.depth, ~matching_opener_frame).correlate(member, record).exists()
+        )
+        # Each occurrence must sit immediately after the opener's full path.
+        # Two occurrences on one token have distinct depths, so one must fail.
+        # The dense carrier prefix proves every opener depth exists within those bounds.
+        return (
+            select(1)
+            .select_from(member.outerjoin(record, and_(record.c.run_id == member.c.run_id, record.c.group_id == member.c.group_id)))
+            .where(
+                member.c.run_id == run_id,
+                member.c.group_id == group_id,
+                or_(
+                    invalid_carrier_path,
+                    record.c.group_id.is_(None),
+                    invalid_opener_path,
+                    member.c.depth != func.coalesce(opener_last_depth + 1, 0),
+                    crossed_prefix,
+                ),
+            )
+            .correlate_except(member, record)
+            .exists()
+        )
+
+    def _has_released_coalesce_candidate(
+        self,
+        *,
+        run_id: str,
+        candidates: Subquery,
+        coalesce_closer_nodes: Mapping[str, str],
+        fork_branch_closers: Mapping[str, str],
+    ) -> Exists:
+        records = group_records_table
+        frames = token_lineage_frames_table.alias("roster_frame")
+        losses = group_losses_table.alias("candidate_loss")
+        scope = (frames.c.run_id == run_id, frames.c.group_id == candidates.c.group_id)
+        wrong_kind = select(1).where(*scope, frames.c.kind == FrameKind.EXPAND.value).limit(1).correlate(candidates).exists()
+        branches = (
+            values(column("member_key", String), column("closer_name", String)).data(list(fork_branch_closers.items())).cte("fork_branches")
+        )
+        # Sort the configured keys in SQL, using the same collation as the frame index.
+        by_closer = branches.c.closer_name
+        by_member = branches.c.member_key
+        roster = select(
+            by_closer,
+            by_member,
+            func.lead(by_member).over(partition_by=by_closer, order_by=by_member).label("next_key"),
+            func.row_number().over(partition_by=by_closer, order_by=by_member).label("position"),
+        ).cte("ordered_fork_roster")
+
+        def has_frame_in_gap(*bounds: ColumnElement[bool]) -> ColumnElement[bool]:
+            return select(frames.c.token_id).where(*scope, *bounds).limit(1).correlate(candidates, roster).scalar_subquery().is_not(None)
+
+        outside_roster = (
+            select(1)
+            .where(
+                roster.c.closer_name == candidates.c.closer_name,
+                or_(
+                    and_(roster.c.position == 1, has_frame_in_gap(frames.c.member_key < roster.c.member_key)),
+                    and_(
+                        roster.c.next_key.is_not(None),
+                        has_frame_in_gap(frames.c.member_key > roster.c.member_key, frames.c.member_key < roster.c.next_key),
+                    ),
+                    and_(roster.c.next_key.is_(None), has_frame_in_gap(frames.c.member_key > roster.c.member_key)),
+                ),
+            )
+            .correlate(candidates)
+            .exists()
+        )
+        has_roster = select(1).where(branches.c.closer_name == candidates.c.closer_name).correlate(candidates).exists()
+        # A closer with no roster cannot account for any frame in the group.
+        wrong_member = or_(outside_roster, and_(~has_roster, has_frame_in_gap()))
+        wrong_loss = (
+            select(1)
+            .where(
+                losses.c.run_id == run_id,
+                losses.c.group_id == candidates.c.group_id,
+                losses.c.closer_name == candidates.c.closer_name,
+                ~group_loss_has_frame(losses, kind=FrameKind.FORK),
+            )
+            .correlate(candidates)
+            .exists()
+        )
+        closer_node = case(dict(coalesce_closer_nodes), value=candidates.c.closer_name)
+        # Build the released set once per page, independent of the candidate.
+        released = _completed_group_pairs(run_id, frozenset(coalesce_closer_nodes.values())).where(
+            node_states_table.c.status == NodeStateStatus.COMPLETED.value
+        )
+        return (
+            select(1)
+            .where(
+                tuple_(closer_node, candidates.c.group_id).in_(released),
+                records.c.run_id == run_id,
+                records.c.group_id == candidates.c.group_id,
+                records.c.kind == FrameKind.FORK.value,
+                ~wrong_kind,
+                ~wrong_member,
+                ~wrong_loss,
+            )
+            .correlate(candidates)
+            .exists()
+        )
+
+    @staticmethod
+    def _has_delivered_enclosing_loss(
+        *, run_id: str, candidates: Subquery, fork_branch_closers: Mapping[str, str], enclosing_fork_closers: Mapping[str, str]
+    ) -> Exists:
+        """Find delivery evidence for a candidate whose member lineage still needs checking."""
+        records = group_records_table
+        own_frame = token_lineage_frames_table.alias("failure_witness")
+        ancestor = token_lineage_frames_table.alias("ancestor_frame")
+        opener_frame = token_lineage_frames_table.alias("opener_frame")
+        enclosing_loss = group_losses_table.alias("enclosing_loss")
+        witness_token = group_member_witness_query(run_id=run_id, group_id=candidates.c.group_id).correlate(candidates).scalar_subquery()
+        parent_closer = case(dict(enclosing_fork_closers), value=candidates.c.closer_name)
+        ancestor_closer = case(dict(fork_branch_closers), value=ancestor.c.member_key)
+        return (
+            select(1)
+            .where(
+                records.c.run_id == run_id,
+                records.c.group_id == candidates.c.group_id,
+                own_frame.c.run_id == records.c.run_id,
+                own_frame.c.group_id == records.c.group_id,
+                own_frame.c.token_id == witness_token,
+                ancestor.c.run_id == own_frame.c.run_id,
+                ancestor.c.token_id == own_frame.c.token_id,
+                ancestor.c.depth < own_frame.c.depth,
+                ancestor.c.kind == FrameKind.FORK.value,
+                ancestor_closer == parent_closer,
+                opener_frame.c.run_id == records.c.run_id,
+                opener_frame.c.token_id == records.c.opener_token_id,
+                opener_frame.c.depth == ancestor.c.depth,
+                opener_frame.c.kind == ancestor.c.kind,
+                opener_frame.c.group_id == ancestor.c.group_id,
+                opener_frame.c.member_key == ancestor.c.member_key,
+                enclosing_loss.c.run_id == ancestor.c.run_id,
+                enclosing_loss.c.closer_name == parent_closer,
+                enclosing_loss.c.group_id == ancestor.c.group_id,
+                enclosing_loss.c.member_key == ancestor.c.member_key,
+                group_loss_has_frame(enclosing_loss, kind=FrameKind.FORK),
+            )
+            .correlate(candidates)
+            .exists()
+        )
 
     def get_completed_group_ids_for_nodes(
         self,
@@ -879,22 +1352,7 @@ class BarrierRestoreReadModel:
         """
         if not node_ids:
             return set()
-        query = (
-            select(node_states_table.c.node_id, token_lineage_frames_table.c.group_id)
-            .select_from(
-                node_states_table.join(
-                    token_lineage_frames_table,
-                    (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                    & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                )
-            )
-            .where(
-                node_states_table.c.run_id == run_id,
-                node_states_table.c.node_id.in_(node_ids),
-                node_states_table.c.completed_at.isnot(None),
-            )
-            .distinct()
-        )
+        query = _completed_group_pairs(run_id, node_ids)
         rows = self._ops.execute_fetchall(query)
         return {(row.node_id, row.group_id) for row in rows}
 
@@ -918,23 +1376,7 @@ class BarrierRestoreReadModel:
         """
         if not node_ids:
             return set()
-        query = (
-            select(node_states_table.c.node_id, token_lineage_frames_table.c.group_id)
-            .select_from(
-                node_states_table.join(
-                    token_lineage_frames_table,
-                    (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                    & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                )
-            )
-            .where(
-                node_states_table.c.run_id == run_id,
-                node_states_table.c.node_id.in_(node_ids),
-                node_states_table.c.completed_at.isnot(None),
-                node_states_table.c.status == NodeStateStatus.COMPLETED.value,
-            )
-            .distinct()
-        )
+        query = _completed_group_pairs(run_id, node_ids).where(node_states_table.c.status == NodeStateStatus.COMPLETED.value)
         rows = self._ops.execute_fetchall(query)
         return {(row.node_id, row.group_id) for row in rows}
 
@@ -965,16 +1407,8 @@ class BarrierRestoreReadModel:
         unification). No dual read — the join predecessor is gone, not kept
         alongside this as a second path.
         """
-        query = (
-            select(group_losses_table.c.loss_id)
-            .where(
-                group_losses_table.c.run_id == run_id,
-                group_losses_table.c.closer_name == closer_name,
-                group_losses_table.c.group_id == group_id,
-            )
-            .limit(1)
-        )
-        return self._ops.execute_fetchone(query) is not None
+        query = group_member_loss_query(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.FORK)
+        return bool(validated_member_loss_reasons(self._ops.execute_fetchall(query)))
 
     def has_group_member_loss(self, *, run_id: str, closer_name: str, group_id: str, member_key: str) -> bool:
         """Return whether the durable group_losses ledger records THIS member's loss.
@@ -988,17 +1422,10 @@ class BarrierRestoreReadModel:
         ``_pending`` state carries no history of losses recorded before
         open, after close, or across a takeover.
         """
-        query = (
-            select(group_losses_table.c.loss_id)
-            .where(
-                group_losses_table.c.run_id == run_id,
-                group_losses_table.c.closer_name == closer_name,
-                group_losses_table.c.group_id == group_id,
-                group_losses_table.c.member_key == member_key,
-            )
-            .limit(1)
+        query = group_member_loss_query(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.EXPAND).where(
+            group_losses_table.c.member_key == member_key
         )
-        return self._ops.execute_fetchone(query) is not None
+        return bool(validated_member_loss_reasons(self._ops.execute_fetchall(query)))
 
     def get_group_member_losses(self, *, run_id: str, closer_name: str, group_id: str) -> dict[str, str]:
         """member_key -> reason for EVERY recorded loss of one bound group,
@@ -1014,13 +1441,8 @@ class BarrierRestoreReadModel:
         wins (``record_group_loss`` is idempotent on the natural key), so
         one reason per member_key.
         """
-        query = select(group_losses_table.c.member_key, group_losses_table.c.reason).where(
-            group_losses_table.c.run_id == run_id,
-            group_losses_table.c.closer_name == closer_name,
-            group_losses_table.c.group_id == group_id,
-        )
-        rows = self._ops.execute_fetchall(query)
-        return {str(row.member_key): str(row.reason) for row in rows}
+        query = group_member_loss_query(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.EXPAND)
+        return validated_member_loss_reasons(self._ops.execute_fetchall(query))
 
     def find_failed_unrouted_terminal_token_ids(self, run_id: str, token_ids: Sequence[str]) -> frozenset[str]:
         """Token ids holding terminal ``(FAILURE, UNROUTED)`` outcomes.
@@ -1049,6 +1471,51 @@ class BarrierRestoreReadModel:
             ]
         )
         return frozenset(row.token_id for rows in chunk_rows for row in rows)
+
+    def get_recorded_coalesce_failure(
+        self, run_id: str, node_id: str, items: Sequence[TokenWorkItem]
+    ) -> tuple[str, tuple[TokenWorkItem, ...]] | None:
+        """Recover the original group verdict from the atomically failed, still-blocked holds."""
+        by_token = {item.token_id: item for item in items}
+        states = node_states_table.c
+        rows = self._ops.execute_fetchall_many(
+            [
+                select(states.token_id, states.error_json).where(
+                    states.run_id == run_id,
+                    states.node_id == node_id,
+                    states.status == NodeStateStatus.FAILED.value,
+                    states.token_id.in_(chunk),
+                )
+                for chunk in bind_budget_chunks(tuple(by_token))
+            ]
+        )
+        members: dict[str, TokenWorkItem] = {}
+        expected: tuple[str, ...] = ()
+        cause: str | None = None
+        for chunk_rows in rows:
+            for row in chunk_rows:
+                try:
+                    verdict = _recorded_coalesce_group_verdict(row.error_json)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise AuditIntegrityError(f"Malformed failed coalesce hold for token {row.token_id!r}") from exc
+                if verdict is None:
+                    continue
+                reason, branches = verdict
+                own = innermost_own_frame(
+                    by_token[row.token_id].lineage_path, is_release_group=lambda gid: self._is_release_group(run_id=run_id, group_id=gid)
+                )
+                if own is None or own[1].kind is not FrameKind.FORK:
+                    raise AuditIntegrityError(f"Failed coalesce hold for token {row.token_id!r} has no owning FORK frame")
+                branch = own[1].member_key
+                if branch in members or (cause is not None and verdict != (cause, expected)):
+                    raise AuditIntegrityError(f"Failed coalesce holds at {node_id!r} disagree on their roster or cause")
+                cause, expected = reason, branches
+                members[branch] = by_token[row.token_id]
+        if cause is None:
+            return None
+        if len(expected) != len(members) or set(expected) != set(members):
+            raise AuditIntegrityError(f"Failed coalesce holds at {node_id!r} do not cover their recorded branch roster")
+        return cause, tuple(members[branch] for branch in expected)
 
     def get_committed_coalesce_residual(
         self,
@@ -1187,6 +1654,7 @@ class BarrierRestoreReadModel:
             coalesce_name=coalesce_name,
             row_id=str(effect.row_id),
             result_token_id=str(token.token_id),
+            result_lineage_path=self._load_lineage_paths(run_id, [str(token.token_id)])[str(token.token_id)],
             result_join_group_id=str(token.join_group_id),
             token_data_ref=token.token_data_ref,
             step_in_pipeline=token.step_in_pipeline,
@@ -1373,6 +1841,14 @@ class BarrierRestoreReadModel:
             parent_ids = {str(row.parent_token_id) for row in child_rows}
             if len(parent_ids) != 1 or not parent_ids.issubset(frozenset(member_ids)):
                 raise AuditIntegrityError(f"Committed aggregation residual batch {batch_id!r} has divergent child parentage")
+            # Restore reconstructs a continuation for each of these named children.
+            # A matching EXPAND frame alone does not validate the child's mint path.
+            try:
+                self._load_lineage_paths(run_id, [str(row.token_id) for row in child_rows])
+            except AuditIntegrityError as error:
+                raise AuditIntegrityError(
+                    f"Committed aggregation residual batch {batch_id!r}, group {batch_row.expansion_group_id!r}: {error}"
+                ) from error
 
             children: list[CommittedAggregationChild] = []
             for row in child_rows:

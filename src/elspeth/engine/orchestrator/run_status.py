@@ -2,7 +2,7 @@
 
 This module contains pure functions for:
 - Deriving the truthful terminal :class:`RunStatus` (and the matching
-  :class:`ExecutionCounters`) of a resumed run from the Landscape audit DB
+  :class:`ExecutionCounters`) of fresh and resumed runs from the Landscape audit DB
 - Mapping a terminal :class:`RunStatus` to the CLI ``RunCompletionStatus``
   and process exit code
 
@@ -25,7 +25,11 @@ from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.events import RunCompletionStatus
 from elspeth.contracts.run_result import derive_terminal_run_status
-from elspeth.core.checkpoint.recovery import check_group_satisfiability_resumable, group_binding_view_from_graph
+from elspeth.core.checkpoint.recovery import (
+    GroupSatisfiabilityMode,
+    check_group_satisfiability_resumable,
+    group_binding_view_from_graph,
+)
 from elspeth.engine.orchestrator.counter_classification import TERMINAL_PAIR_COUNTER_EFFECTS, apply_counter_increments
 from elspeth.engine.orchestrator.types import ExecutionCounters
 
@@ -60,9 +64,12 @@ def assert_bound_groups_settled_from_audit(db: LandscapeDB, run_id: str, graph: 
     while the run is still RUNNING, so a refusal takes the same failure
     ceremony as ``sweep_deferred_invariants_or_crash``: the run finalizes
     FAILED and the exception propagates. Unbound groups never refuse; a
-    pipeline with no bound groups issues no member queries at all.
+    pipeline with no bound groups issues no member queries at all. The gate
+    runs in ``TERMINAL`` mode: a member that a failed inner group still owes
+    a loss has not settled, and the entry gates' acceptance of it never
+    applies here.
     """
-    gate = check_group_satisfiability_resumable(db, run_id, group_binding_view_from_graph(graph))
+    gate = check_group_satisfiability_resumable(db, run_id, group_binding_view_from_graph(graph), mode=GroupSatisfiabilityMode.TERMINAL)
     if gate.unsatisfiable_members:
         raise OrchestrationInvariantError(
             f"Run '{run_id}' reached end of run with bound-group members that never settled: "
@@ -79,7 +86,7 @@ def _require_routed_sink_name(outcome_record: TokenOutcome, pair: tuple[Terminal
     Tier-1 contract (``_TERMINAL_PAIR_FIELD_CONSTRAINTS`` in
     :mod:`elspeth.contracts.audit`) to carry a non-NULL ``sink_name``, and the
     read path enforces it (``model_loaders.py`` raises ``AuditIntegrityError``
-    on a NULL). A NULL reaching this resume aggregator is therefore a Tier-1
+    on a NULL). A NULL reaching terminal counter aggregation is therefore a Tier-1
     audit-integrity violation — our own data is corrupt — so we crash loudly
     rather than silently under-count ``routed_destinations`` in the legal
     record. This mirrors the live accumulator's ``_require_sink_name``
@@ -242,7 +249,7 @@ def derive_terminal_status_from_audit(
         effect = TERMINAL_PAIR_COUNTER_EFFECTS.get(pair)
         if effect is None:
             raise OrchestrationInvariantError(
-                f"Unhandled (outcome, path) pair in resume aggregation: {pair!r}. "
+                f"Unhandled (outcome, path) pair in terminal counter aggregation: {pair!r}. "
                 "Add it to TERMINAL_PAIR_COUNTER_EFFECTS; see ADR-019 mapping table."
             )
         if pair == (TerminalOutcome.SUCCESS, TerminalPath.COALESCED) and not is_counted_coalesced_output(outcome_record):
@@ -360,7 +367,7 @@ def assert_terminal_counter_parity(*, live: RunResult, audit: ExecutionCounters,
         ("rows_buffered", live.rows_buffered, audit.rows_buffered),
         ("rows_diverted", live.rows_diverted, audit.rows_diverted),
     )
-    mismatches: dict[str, dict[str, object]] = {
+    mismatches: dict[str, dict[str, int | dict[str, int]]] = {
         field_name: {"live": live_value, "audit": audit_value}
         for field_name, live_value, audit_value in strict_fields
         if live_value != audit_value

@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_TRUST_KEY,
     PromptGuardCall,
@@ -20,6 +21,7 @@ from elspeth.contracts.prompt_guard import (
     PromptGuardDecision,
     PromptGuardRequest,
     PromptGuardTrust,
+    detach_prompt_guard_evidence,
 )
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import provider_gateway
@@ -479,7 +481,7 @@ async def test_manual_advisor_refusal_drains_earlier_mutation_and_model_audit_on
         and row.tool_calls[0].get("_kind") == "composer_diagnostic_evidence"
         and row.tool_calls[0]["tool_call_id"] == "advisor-2"
     ]
-    assert len(evidence) == 1 and evidence[0]["status"] == "success"
+    assert len(evidence) == 1 and evidence[0]["status"] == "failed"
     refusal = json.loads(evidence[0]["result"]["content"])
     assert refusal["error_type"] == "prompt_guard_blocked" and refusal["outbound_call_made"] is False
     assert len(attempts) == 1
@@ -659,7 +661,11 @@ async def test_mixed_mounts_preserve_configured_role_size_refusal(invocation, mo
     )
     mounts = {"composer": service.composer_prompt_guard_mount, "advisor": service._advisor_prompt_guard_mount}
     assert mounts[configured_role] is configured_mount
-    messages = [{"role": "tool", "content": "x" * 25_000}, {"role": "user", "content": "Keep this draft."}]
+    origin = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
+    messages = [
+        {"role": "tool", "tool_call_id": "call-1", "content": "x" * 25_000, TOOL_RESULT_ORIGIN_KEY: origin},
+        {"role": "user", "content": "Keep this draft."},
+    ]
     transmitted = []
 
     async def completion(**kwargs):
@@ -687,7 +693,7 @@ async def test_mixed_mounts_preserve_configured_role_size_refusal(invocation, mo
             assert mounts[role] is None
             await operation
     assert client.requests == []
-    assert len(transmitted) == 1 and transmitted[0]["messages"] == messages
+    assert len(transmitted) == 1 and transmitted[0]["messages"] == detach_prompt_guard_evidence(messages).messages
     checks = {check["role"]: check for check in _checks(engine)}
     assert set(checks) == {"composer", "advisor"}
     assert (checks[configured_role]["disposition"], checks[configured_role]["reason"]) == ("unavailable", "unsupported_input")
@@ -719,7 +725,14 @@ async def test_unconfigured_debug_oversize_still_checks_complete_credentials_bef
             prompt_guard_role="composer",
             prompt_guard_user_prompt="Keep this draft.",
             model="test/model",
-            messages=[{"role": "tool", "content": content}],
+            messages=[
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "content": content,
+                    TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED),
+                }
+            ],
         )
     assert _checks(engine) == [] and custody.attempt is None
     coordinator.assert_completed()

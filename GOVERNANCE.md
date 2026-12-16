@@ -64,8 +64,8 @@ accidental waiver of review discipline:
   routinely available; self-review cannot satisfy an approval requirement;
 - default-branch and release-critical merges are protected by mandatory
   automated gates;
-- required evidence comes from CI, policy lints, CodeQL, redaction governance,
-  artifact provenance, signatures, and smoke tests;
+- required evidence comes from CI, policy lints, artifact provenance,
+  signatures, and smoke tests;
 - release images are tied to commits that have passed the required CI gate;
 - advisory quality signals (for example mutation testing) are labelled
   advisory and must not be presented as enforced thresholds.

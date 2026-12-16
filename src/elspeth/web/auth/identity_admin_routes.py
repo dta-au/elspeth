@@ -62,7 +62,7 @@ from elspeth.contracts.auth import (
 )
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.audit import MAX_AUTH_AUDIT_TEXT_LENGTH, AuthAuditWriter
-from elspeth.web.auth.middleware import get_current_user
+from elspeth.web.auth.middleware import get_current_user, user_bearer
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.identity_authority import (
@@ -457,7 +457,7 @@ def _uncacheable(response: Response) -> None:
 
 def create_identity_admin_router() -> APIRouter:
     """Create the identity-administration router; mounted for every provider."""
-    router = APIRouter(prefix="/api/auth/admin", tags=["identity-admin"])
+    router = APIRouter(prefix="/api/auth/admin", tags=["identity-admin"], dependencies=[Depends(user_bearer)])
 
     # ── identities ───────────────────────────────────────────────────
 

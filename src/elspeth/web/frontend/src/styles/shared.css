@@ -1016,6 +1016,10 @@
   margin-bottom: var(--space-2xs);
 }
 
+.validation-banner-check-item--skipped {
+  color: var(--color-text-muted);
+}
+
 /* Standard-view stand-in for the per-check list (elspeth-27efd1e801):
    show_advanced off shows this one line instead of .validation-banner-checks.
    Same slot, same font size, but neutral text colour — it isn't itemising

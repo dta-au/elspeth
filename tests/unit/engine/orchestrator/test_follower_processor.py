@@ -49,8 +49,10 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy.exc import DisconnectionError, InterfaceError
 from sqlalchemy.exc import IntegrityError as SQLAIntegrityError
 from sqlalchemy.exc import OperationalError as SQLAOperationalError
+from sqlalchemy.exc import TimeoutError as SQLATimeoutError
 
 from elspeth.contracts.coordination import (
     LeaderInfo,
@@ -60,6 +62,7 @@ from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, FollowerSeatDeadError, RunMembershipLostError, RunWorkerEvictedError
 from elspeth.contracts.plugin_capabilities import WebConfigAuthority
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.engine.orchestrator.follower import FollowerProcessor, _SeatDeadError
 
 # ---------------------------------------------------------------------------
@@ -387,6 +390,21 @@ def _make_follower(
 
 def _ctx() -> PluginContext:
     return PluginContext(run_id=RUN_ID, config={}, landscape=None)
+
+
+def test_heartbeat_start_failure_departs_admitted_follower() -> None:
+    follower, processor, coord_repo, _, heartbeat = _make_follower()
+    failure = RuntimeError("could not start heartbeat")
+    with (
+        patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=heartbeat),
+        patch.object(heartbeat, "start", side_effect=failure),
+        pytest.raises(RuntimeError) as raised,
+    ):
+        follower.run(_ctx())
+
+    assert raised.value is failure
+    assert coord_repo.depart_calls == [{"worker_id": WORKER_ID}]
+    assert processor.drain_calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -1917,6 +1935,7 @@ class TestFollowerBarrierNodeIds:
             run_id=run_id,
             source_node_id=source_node_id,
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=traversal,
             aggregation_settings={},  # follower: empty — no trigger evaluation
             follower_barrier_node_ids=frozenset({agg_node_id}),  # the fix
@@ -1986,6 +2005,7 @@ class TestFollowerBarrierNodeIds:
         # the follower_barrier_node_ids frozenset is stored correctly and that
         # a node NOT in the set returns None from _barrier_key_for_blocked_item.
         processor = object.__new__(RowProcessor)
+        processor._group_bindings = GroupBindingRegistry(bindings=())
         processor._aggregation_settings = {}
         processor._follower_barrier_node_ids = frozenset({agg_node})
 
@@ -2041,6 +2061,7 @@ class TestFollowerBarrierNodeIds:
             run_id=run_id,
             source_node_id=source_node_id,
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=traversal,
             aggregation_settings={},  # follower: empty
             follower_barrier_node_ids=frozenset({agg_node_id}),
@@ -2080,6 +2101,48 @@ class _RaisingDepartRepo(_StubRunCoordRepo):
 class TestBestEffortDepartContainment:
     """Depart contains ONLY transient DB failures — recorded at WARNING —
     and every other exception (plugin bug, Tier-1 audit error) propagates."""
+
+    @pytest.mark.parametrize("startup_error", [RuntimeError, AuditIntegrityError])
+    @pytest.mark.parametrize(
+        "departure_error",
+        [
+            InterfaceError("stmt", None, Exception("connection closed")),
+            SQLATimeoutError("pool exhausted"),
+            DisconnectionError("connection lost"),
+        ],
+        ids=["driver-interface", "pool-timeout", "disconnect"],
+    )
+    def test_connection_failure_preserves_startup_error(
+        self, startup_error: type[Exception], departure_error: Exception, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        repo = _RaisingDepartRepo(departure_error)
+        follower, _, _, _, heartbeat = _make_follower(coord_repo=repo)
+        primary = startup_error("heartbeat startup failed")
+        with (
+            patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=heartbeat),
+            patch.object(heartbeat, "start", side_effect=primary),
+            pytest.raises(startup_error) as raised,
+        ):
+            follower.run(_ctx())
+
+        assert raised.value is primary
+        assert repo.depart_calls == [{"worker_id": WORKER_ID}]
+        assert any(record.exc_info and record.exc_info[1] is departure_error for record in caplog.records)
+
+    def test_departure_corruption_propagates_with_startup_failure_as_context(self) -> None:
+        corruption = AuditIntegrityError("coordination ledger corrupt")
+        repo = _RaisingDepartRepo(corruption)
+        follower, _, _, _, heartbeat = _make_follower(coord_repo=repo)
+        startup_failure = RuntimeError("heartbeat startup failed")
+        with (
+            patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=heartbeat),
+            patch.object(heartbeat, "start", side_effect=startup_failure),
+            pytest.raises(AuditIntegrityError) as raised,
+        ):
+            follower.run(_ctx())
+
+        assert raised.value is corruption
+        assert raised.value.__context__ is startup_failure
 
     def test_operational_error_is_contained_and_recorded(self, caplog: pytest.LogCaptureFixture) -> None:
         repo = _RaisingDepartRepo(SQLAOperationalError("stmt", None, Exception("locked")))

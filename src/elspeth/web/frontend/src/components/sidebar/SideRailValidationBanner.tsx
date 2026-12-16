@@ -1,6 +1,6 @@
 import { type JSX, useMemo, useState } from "react";
 import { ValidationResultBanner } from "@/components/execution/ValidationResult";
-import { Button } from "@/components/ui";
+import { Button, Icon } from "@/components/ui";
 import { stepLabelForNodeId } from "@/components/chat/interpretationStepLabel";
 import { useComposer } from "@/hooks/useComposer";
 import { OPEN_GRAPH_MODAL_EVENT } from "@/lib/composer-events";
@@ -85,9 +85,12 @@ function SuggestionList({
         onKeyDown={handleKeyDown}
       >
         <span>Suggestions ({suggestions.length})</span>
-        <span className="side-rail-suggestion-chevron">
-          {expanded ? "▴" : "▾"}
-        </span>
+        <Icon
+          className="side-rail-suggestion-chevron"
+          name={expanded ? "chevron-up" : "chevron-down"}
+          width="1em"
+          height="1em"
+        />
       </div>
       {expanded && !isComposing && !composeTimeoutReady && (
         <div role="status" className="side-rail-suggestion-connecting">{composeGateReason}</div>

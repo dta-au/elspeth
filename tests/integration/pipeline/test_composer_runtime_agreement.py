@@ -7687,7 +7687,6 @@ class TestCsvBindGuaranteeRuntimeAgreement:
         from elspeth.web.catalog.policy_view import PolicyCatalogView
         from elspeth.web.catalog.protocol import CatalogService as _CatalogService
         from elspeth.web.catalog.schemas import PluginSummary
-        from elspeth.web.composer.tools import _execute_create_blob, _execute_set_source_from_blob
         from elspeth.web.composer.tools._common import ToolContext
         from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
         from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -7695,6 +7694,7 @@ class TestCsvBindGuaranteeRuntimeAgreement:
         from elspeth.web.sessions.models import chat_messages_table, sessions_table
         from elspeth.web.sessions.schema import initialize_session_schema
         from tests.fixtures.identities import ensure_test_identity
+        from tests.helpers.composer_tool_calls import call_declared_tool
         from tests.helpers.session_fences import fenced_operation_context
 
         engine = create_session_engine(
@@ -7767,13 +7767,15 @@ class TestCsvBindGuaranteeRuntimeAgreement:
                 session_operation_context=operation_context,
                 session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
             )
-            create_result = _execute_create_blob(
+            create_result = call_declared_tool(
+                "create_blob",
                 {"filename": "colours.csv", "mime_type": "text/csv", "content": content},
                 empty,
                 ctx,
             )
             assert create_result.success is True, create_result.data
-            bind_result = _execute_set_source_from_blob(
+            bind_result = call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": create_result.data["blob_id"],
                     "on_success": "classify",

@@ -389,7 +389,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:999e63c5bd95a2b5"
+    source_file_hash: str | None = "sha256:362c6fffeca8ccad"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -507,6 +507,8 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
 
         # Set input_schema for protocol compliance
         self.input_schema = self._schema_class
+        if self._format == "csv":
+            self.declared_header_fields = frozenset(self.input_schema.model_fields)
 
         # Required-field enforcement (centralized in SinkExecutor)
         self.declared_required_fields = self._schema_config.get_effective_required_fields()

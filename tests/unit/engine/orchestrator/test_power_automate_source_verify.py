@@ -127,6 +127,17 @@ def test_policy_cannot_authorize_transform_or_write(operation: str) -> None:
         raise AssertionError("must refuse before source SDK or DNS")
 
 
+def test_source_read_requires_a_recorded_method() -> None:
+    session, factory, source, request = _session_fixture()
+    del request["method"]
+    factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.AVAILABLE, data=request)
+    with (
+        pytest.raises(AuditIntegrityError, match="requires exact source reads"),
+        session.source_read_scope(source=source, current_operation_id="op-current"),
+    ):
+        pytest.fail("incomplete source read")
+
+
 def test_scope_unregisters_even_after_failure_and_generic_comparison_stays_strict() -> None:
     session, _factory, source, request = _session_fixture()
     with pytest.raises(RuntimeError, match="abort"), session.source_read_scope(source=source, current_operation_id="op-current"):

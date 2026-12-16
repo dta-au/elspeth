@@ -377,11 +377,15 @@ async def finalize_pipeline_custody(
         blob_id = inline_custody_blob_id(request)
         if record.id != blob_id:
             raise AuditIntegrityError("Inline custody returned a blob id different from the prepared proposal")
+        # The fence proof is synchronous SQL, so it runs inside the same worker
+        # call as the comparison and read it must follow.
         await run_sync_in_worker(
             verify_finalized_pipeline_custody,
             replace(preparation, request=request, blob_id=blob_id, additional_requests=()),
             record,
             data_dir=data_dir,
+            session_operation_context=session_operation_context,
+            session_operation_authority=session_operation_authority,
         )
         records.append(record)
     return records[0]
@@ -432,7 +436,11 @@ def finalize_pipeline_custody_sync(
         if type(record) is not BlobRecord:
             raise AuditIntegrityError("Fenced pipeline custody persistence returned a raw row")
         verify_finalized_pipeline_custody(
-            replace(preparation, request=request, blob_id=blob_id, additional_requests=()), record, data_dir=data_dir
+            replace(preparation, request=request, blob_id=blob_id, additional_requests=()),
+            record,
+            data_dir=data_dir,
+            session_operation_context=session_operation_context,
+            session_operation_authority=session_operation_authority,
         )
         records.append(record)
     return records[0]
@@ -443,8 +451,72 @@ def verify_finalized_pipeline_custody(
     record: BlobRecord,
     *,
     data_dir: str | Path,
+    session_operation_context: SessionOperationContext,
+    session_operation_authority: SessionOperationAuthority,
 ) -> None:
-    """Verify publication returned the exact row the preparation promised.
+    """Verify the settled row and file, then prove the caller still holds its fence.
+
+    The comparison and the byte read come first; the fence proof follows on
+    every outcome. Losing the fence is permanent (the operation epoch only
+    grows) and every writer that could change this row or file needs the
+    fence, so a fence still held after the read covers the whole read. A proof
+    taken before the read would miss a takeover that lands during it.
+
+    ``compare_and_swap`` is a fresh, locked read of the fence row against the
+    database clock. It never extends the lease.
+
+    - Fence lost: ``SessionOperationFenceLost`` propagates, even when the row
+      and file matched, and in place of any discrepancy, never chained to it:
+      a successor may legitimately have changed or removed the file. This
+      includes a lease that expired with no successor, because an owner
+      without a live lease must not settle custody.
+    - Fence held: a discrepancy is an integrity failure of our own custody and
+      raises unchanged; a match returns.
+    - Fence unknown: the proof's own failure propagates in place of any
+      discrepancy, unchained.
+    """
+    if type(preparation) is not PipelineCustodyPreparation:
+        raise TypeError("preparation must be an exact PipelineCustodyPreparation")
+    if type(record) is not BlobRecord:
+        raise TypeError("record must be an exact BlobRecord")
+    if type(session_operation_context) is not SessionOperationContext:
+        raise TypeError("session_operation_context must be an exact SessionOperationContext")
+    if session_operation_context.fence.session_id != str(preparation.request.session_id):
+        raise AuditIntegrityError("Pipeline custody operation targets a different session")
+    discrepancy = _observe_custody_discrepancy(preparation, record, data_dir=data_dir)
+    # No exception is being handled here, so a fence loss or proof failure
+    # raised by this call carries no discrepancy as its context.
+    session_operation_authority.compare_and_swap(session_operation_context)
+    if discrepancy is not None:
+        raise discrepancy
+
+
+def _observe_custody_discrepancy(
+    preparation: PipelineCustodyPreparation,
+    record: BlobRecord,
+    *,
+    data_dir: str | Path,
+) -> AuditIntegrityError | FileNotFoundError | None:
+    """Return the discrepancy the comparison found, or ``None`` on a match.
+
+    The caller decides what the discrepancy means only after it has proved its
+    fence. A successor's delete between the existence check and the read
+    surfaces as ``FileNotFoundError``, so that waits for the proof too.
+    """
+    try:
+        _compare_finalized_custody(preparation, record, data_dir=data_dir)
+    except (AuditIntegrityError, FileNotFoundError) as observed:
+        return observed
+    return None
+
+
+def _compare_finalized_custody(
+    preparation: PipelineCustodyPreparation,
+    record: BlobRecord,
+    *,
+    data_dir: str | Path,
+) -> None:
+    """Compare the settled row and file with what the preparation promised.
 
     Agreeing on the blob id shows only that the write was addressed correctly;
     it cannot show that the persisted row and the file on disk carry the bytes
@@ -465,10 +537,6 @@ def verify_finalized_pipeline_custody(
     planted at the blob path is the reachable case, while walking the operator's
     configured parents would reject legitimate deployments.
     """
-    if type(preparation) is not PipelineCustodyPreparation:
-        raise TypeError("preparation must be an exact PipelineCustodyPreparation")
-    if type(record) is not BlobRecord:
-        raise TypeError("record must be an exact BlobRecord")
     request = preparation.request
     fields = _normalized_inline_custody_fields(request)
     storage_path = inline_custody_storage_path(

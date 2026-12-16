@@ -14,8 +14,14 @@ from opentelemetry import metrics
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.provider_rejection import ReasonDisposition, RequestRejectionReason, SafeRequestRejection
-from elspeth.web.composer.advisor_audit import AdvisorTerminalBlockReason
+from elspeth.web.composer.advisor_audit import (
+    ADVISOR_ORDINARY_FLAG_REASONS,
+    AdvisorReviewNotRunReason,
+    AdvisorTerminalBlockReason,
+    AdvisorUnrenderedFailureClass,
+)
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import is_discovery_tool
 from elspeth.web.composer.turn_effects import CHECKPOINT_SCOPE_TEMPLATES, TurnEvidence
@@ -150,7 +156,7 @@ _ADVISOR_REVIEW_COST_UNKNOWN_NO_DRAFT_SUFFIX = _bare_trusted_suffix(_ADVISOR_REV
 # Every review-could-not-run notice, by (reason, draft has content). The
 # recognizer accepts exactly these; the producers below look them up and
 # raise on any other reason.
-_ADVISOR_REVIEW_NOT_RUN_NOTICES: Final[Mapping[tuple[str, bool], tuple[str, str]]] = MappingProxyType(
+_ADVISOR_REVIEW_NOT_RUN_NOTICES: Final[Mapping[tuple[AdvisorReviewNotRunReason, bool], tuple[str, str]]] = MappingProxyType(
     {
         ("budget_exhausted", True): (_ADVISOR_REVIEW_BUDGET_SUFFIX, _ADVISOR_REVIEW_BUDGET_NOTICE),
         ("budget_exhausted", False): (_ADVISOR_REVIEW_BUDGET_NO_DRAFT_SUFFIX, _ADVISOR_REVIEW_BUDGET_NO_DRAFT_NOTICE),
@@ -161,6 +167,7 @@ _ADVISOR_REVIEW_NOT_RUN_NOTICES: Final[Mapping[tuple[str, bool], tuple[str, str]
         ),
     }
 )
+_UNRENDERED_FAILURE_CLASSES: Final = frozenset(literal_values(AdvisorUnrenderedFailureClass))
 
 
 def compose_review_reply_unavailable_message(content: str) -> str:
@@ -171,7 +178,7 @@ def compose_review_reply_unavailable_message(content: str) -> str:
 # Every END block reason, explicitly: a review that could not finish, or one
 # that ran and did not admit the reply. A reason missing here raises rather
 # than claiming the review ran.
-_REVIEW_REPLY_SUFFIX_BY_REASON: Final[Mapping[str, str]] = MappingProxyType(
+_REVIEW_REPLY_SUFFIX_BY_REASON: Final[Mapping[AdvisorTerminalBlockReason, str]] = MappingProxyType(
     {
         "unavailable": _REVIEW_REPLY_UNREVIEWED_SUFFIX,
         "malformed": _REVIEW_REPLY_UNREVIEWED_SUFFIX,
@@ -1101,7 +1108,7 @@ def compose_advisor_signoff_unverified_message(content: str) -> str:
 def compose_advisor_signoff_unrendered_pending_message(
     content: str,
     *,
-    failure_class: Literal["unavailable", "request_rejected", "malformed", "budget_exhausted", "prior_call_cost_unknown"],
+    failure_class: AdvisorUnrenderedFailureClass,
     draft_has_content: bool,
 ) -> str:
     """GREEN preflight + an UNRENDERED advisory verdict (unavailable/malformed).
@@ -1128,7 +1135,7 @@ def compose_advisor_signoff_unrendered_pending_message(
 def compose_advisor_signoff_unrendered_unverified_message(
     content: str,
     *,
-    failure_class: Literal["unavailable", "request_rejected", "malformed", "budget_exhausted", "prior_call_cost_unknown"],
+    failure_class: AdvisorUnrenderedFailureClass,
     draft_has_content: bool,
 ) -> str:
     """ABSENT preflight + an UNRENDERED advisory verdict (unavailable/malformed).
@@ -1280,7 +1287,9 @@ def compose_interpretation_review_handoff_message(
     return content + suffix
 
 
-def advisor_signoff_pending_handoff_wording(*, reason: str, findings: str, findings_backend_authored: bool = False) -> str:
+def advisor_signoff_pending_handoff_wording(
+    *, reason: AdvisorTerminalBlockReason, findings: str, findings_backend_authored: bool = False
+) -> str:
     """Return the appended check's detail for a PRESERVED pending handoff.
 
     Deliberately not ``_advisor_signoff_blocked_wording``: that pair is shared
@@ -1304,11 +1313,13 @@ def advisor_signoff_pending_handoff_wording(*, reason: str, findings: str, findi
         if findings_backend_authored and findings:
             return f"{_ADVISOR_SIGNOFF_PENDING_HANDOFF_UNREPAIRABLE_DETAIL} {findings}"
         return _ADVISOR_SIGNOFF_PENDING_HANDOFF_UNREPAIRABLE_DETAIL
-    if reason in {"flagged_final_pass", "flagged_no_repair"}:
+    if reason in ADVISOR_ORDINARY_FLAG_REASONS:
         if findings_backend_authored and findings:
             return f"{_ADVISOR_SIGNOFF_PENDING_HANDOFF_FLAGGED_DETAIL} {findings}"
         return _ADVISOR_SIGNOFF_PENDING_HANDOFF_FLAGGED_DETAIL
-    return f"{_ADVISOR_SIGNOFF_PENDING_HANDOFF_UNRENDERED_DETAIL} {findings}"
+    if reason in _UNRENDERED_FAILURE_CLASSES or reason == "publication_withheld":
+        return f"{_ADVISOR_SIGNOFF_PENDING_HANDOFF_UNRENDERED_DETAIL} {findings}"
+    raise AuditIntegrityError(f"Pending handoff has no wording for END block reason {reason!r}")
 
 
 def _tool_failure_detail(payload: Mapping[str, Any]) -> str:
@@ -1333,7 +1344,7 @@ def last_mutation_was_pending_proposal(tool_invocations: tuple[ComposerToolInvoc
         if invocation.result_canonical is None:
             return False
         payload = canonical_json_loads(invocation.result_canonical)
-        if type(payload) is not dict:
+        if type(payload) is not dict or "success" not in payload or payload["success"] is not True:
             return False
         data = payload["data"] if "data" in payload else None
         if type(data) is not dict:
@@ -1342,8 +1353,8 @@ def last_mutation_was_pending_proposal(tool_invocations: tuple[ComposerToolInvoc
     return False
 
 
-def _invocation_success_payload(invocation: ComposerToolInvocation) -> object:
-    if invocation.status is ComposerToolStatus.SUCCESS and invocation.result_canonical is not None:
+def _completed_invocation_payload(invocation: ComposerToolInvocation) -> object:
+    if invocation.status in (ComposerToolStatus.SUCCESS, ComposerToolStatus.FAILED) and invocation.result_canonical is not None:
         return canonical_json_loads(invocation.result_canonical)
     return None
 
@@ -1353,7 +1364,9 @@ def _failed_invocation_blocker(invocation: ComposerToolInvocation, payload: obje
         return f"{invocation.tool_name} failed before mutation ({invocation.error_class}: {invocation.error_message})."
     if invocation.status is ComposerToolStatus.PLUGIN_CRASH:
         return f"{invocation.tool_name} crashed before a safe mutation completed ({invocation.error_class}: {invocation.error_message})."
-    if type(payload) is dict and "success" in payload and payload["success"] is False:
+    if invocation.status is ComposerToolStatus.FAILED:
+        if type(payload) is not dict or "success" not in payload or payload["success"] is not False:
+            raise AuditIntegrityError("Failed composer invocation is missing its refusal payload")
         return f"{invocation.tool_name} returned success=false{_tool_failure_detail(payload)}"
     return None
 
@@ -1363,9 +1376,9 @@ def failed_composition_blocker(tool_invocations: tuple[ComposerToolInvocation, .
     for invocation in reversed(tool_invocations):
         if is_discovery_tool(invocation.tool_name):
             continue
-        payload = _invocation_success_payload(invocation)
+        payload = _completed_invocation_payload(invocation)
         match payload:
-            case {"data": {"status": "APPROVAL_REQUIRED"}}:
+            case {"success": True, "data": {"status": "APPROVAL_REQUIRED"}} if invocation.status is ComposerToolStatus.SUCCESS:
                 continue
         blocker = _failed_invocation_blocker(invocation, payload)
         if blocker is not None:
@@ -1382,7 +1395,7 @@ def blocking_result_from_tool_invocations(tool_invocations: tuple[ComposerToolIn
         # Cause and mask the failed build/edit call before it.
         if is_discovery_tool(invocation.tool_name):
             continue
-        payload = _invocation_success_payload(invocation)
+        payload = _completed_invocation_payload(invocation)
         blocker = _failed_invocation_blocker(invocation, payload)
         if blocker is not None:
             return blocker

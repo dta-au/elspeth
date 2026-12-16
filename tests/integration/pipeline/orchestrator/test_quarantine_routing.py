@@ -35,7 +35,7 @@ from elspeth.contracts import (
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.events import RowCreated
 from elspeth.contracts.hashing import repr_hash
-from elspeth.core.canonical import sanitize_for_canonical, stable_hash
+from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.schema import (
     edges_table,
     node_states_table,
@@ -44,6 +44,7 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     tokens_table,
 )
+from elspeth.core.quarantine_storable import storable_quarantine_row
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.orchestrator.types import RouteValidationError
 from tests.fixtures.base_classes import _TestSchema, _TestSourceBase, as_sink, as_source
@@ -643,7 +644,7 @@ class TestQuarantineNonCanonicalData:
 
     stable_hash() uses canonical JSON which rejects NaN/Infinity per RFC 8785.
     Quarantined rows are Tier-3 external data that may contain these values.
-    The fix uses repr_hash() as a fallback for non-canonical data.
+    The walker replaces refused values before the router hashes the stored value.
     """
 
     def test_quarantined_row_with_nan_does_not_crash(self, payload_store) -> None:
@@ -748,7 +749,7 @@ class TestQuarantineNonCanonicalData:
 
         Offensive-programming contract: the quarantine path sanitizes Tier-3 data
         (NaN/Infinity -> None) BEFORE hashing (orchestrator pre-hash sanitize), so the
-        emitted ``content_hash`` is always ``stable_hash(sanitize_for_canonical(row))``
+        emitted ``content_hash`` is always ``stable_hash(storable_quarantine_row(row).value)``
         — never a divergent ``repr_hash`` of the raw row under the same field name.
 
         Pins the reified behaviour: removing the dead ``stable_hash``-then-``repr_hash``
@@ -786,7 +787,7 @@ class TestQuarantineNonCanonicalData:
         emitted_hash = row_created[0].content_hash
 
         # Single semantics: hash of the sanitized row via stable_hash.
-        assert emitted_hash == stable_hash(sanitize_for_canonical(nan_row))
+        assert emitted_hash == stable_hash(storable_quarantine_row(nan_row).value)
         # Explicitly NOT the divergent repr_hash of the raw (unsanitized) row.
         assert emitted_hash != repr_hash(nan_row)
 

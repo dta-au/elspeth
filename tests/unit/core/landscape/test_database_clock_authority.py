@@ -189,7 +189,9 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # RunCoordinationRepository.live_leader admitted (a delegation facade over
 # seat_holder; no clock read of its own): 0449862b… → the value below, +1
 # identity. Re-derived by RUNNING the gate.
-_CLOCK_BOUNDARY_DIGEST = "930ed753d27e851444728c45e7a6ebeb0878280cff6484f710f16d8a9f1f08f1"
+# Coalesce failure settlement opens a fenced leader transaction to record
+# member holds and terminal outcomes together.
+_CLOCK_BOUNDARY_DIGEST = "8f60443693cf371b1c73e6a127677f5579a53568e891ba1dceec03ac9baca500"
 
 
 def _name_has_clock_marker(name: str) -> bool:
@@ -310,6 +312,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/execution/source_completion_recovery.py", "SourceCompletionReconciler.reconcile"),
         ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository.complete_aggregation_failure"),
         ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository.complete_aggregation_result"),
+        ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository.complete_coalesce_failure"),
         ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository.complete_collector_failure"),
         ("src/elspeth/core/landscape/reproducibility.py", "update_grade_after_purge"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._acquire_terminal_leadership_on"),

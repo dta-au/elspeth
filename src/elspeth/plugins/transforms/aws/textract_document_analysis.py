@@ -16,6 +16,7 @@ import structlog
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from elspeth.contracts import CallType, Determinism, RunMode
+from elspeth.contracts.audit import NodeState, NodeStateCompleted, NodeStateFailed
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.aws_s3 import S3_MAX_KEY_BYTES, validate_relative_s3_path
 from elspeth.contracts.aws_textract import (
@@ -29,14 +30,17 @@ from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import AuditCharacteristic
 from elspeth.contracts.errors import (
     AuditIntegrityError,
+    BucketRegionRetryableError,
     BucketRegionVerificationEvidence,
     FrameworkBugError,
     PluginRetryableError,
     TransformErrorCategory,
     TransformErrorReason,
+    VerifiedDocumentRetryableError,
 )
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust, WebConfigAuthority
 from elspeth.contracts.schema import FieldDefinition
@@ -45,6 +49,7 @@ from elspeth.core.canonical import canonical_json
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.config_content import reject_duplicate_json_object_members
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
 from elspeth.plugins.transforms.aws.replay_sdk import DeferredAWSClient, ReplayOnlySDK
@@ -343,7 +348,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_document_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:ebab9a51a1e26b35"
+    source_file_hash: str | None = "sha256:012e30eb702c3b66"
     config_model = AWSTextractDocumentAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -833,41 +838,112 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 # comes from the archive, not from which thread wins the lock.
                 head_bucket = self._head_bucket_client(state_id=state_id, token_id=token_id, ctx=ctx)
                 audit_identity = self._audit_location_identity(None)
+                session = ctx.call_mode_session
+                if session is None:
+                    raise AuditIntegrityError("Textract replay has no call-mode session")
+                source_state = session.source_node_state(current_state_id=state_id)
+                flight_id = self._source_bucket_region_flight_id(source_state)
+                source_led = head_bucket.source_made_head_bucket_call(bucket, audit_identity=audit_identity)
+                if source_led and flight_id != source_state.state_id:
+                    raise AuditIntegrityError("Replay HeadBucket leader flight binding differs from its source state")
                 verification = self._bucket_region_coordinator.verify_replay(
                     bucket,
                     lambda: head_bucket.verify_bucket_region(bucket, audit_identity=audit_identity),
-                    source_led=head_bucket.source_made_head_bucket_call(bucket, audit_identity=audit_identity),
+                    source_led=source_led,
+                    flight_id=flight_id,
+                    current_flight_id=state_id,
                     wait_seconds=S3_HEAD_BUCKET_SDK_ALLOWANCE_SECONDS,
                 )
             else:
                 verification = self._bucket_region_coordinator.verify(
                     bucket,
                     lambda: self._verify_bucket_region_live(bucket, state_id=state_id, token_id=token_id, ctx=ctx),
+                    flight_id=state_id,
                 )
         except BucketRegionUnverifiedError as error:
             if error.retryable:
                 # A transient HeadBucket failure (throttle, 5xx, transport) is
                 # an engine row retry: the engine reads only a raised
                 # PluginRetryableError, never TransformResult.retryable.
-                raise PluginRetryableError(
-                    f"Amazon S3 HeadBucket could not verify the bucket region (transient): {error.code}",
-                    retryable=True,
-                ) from error
+                if error.flight_id is None:
+                    raise AuditIntegrityError("Retryable HeadBucket outcome lacks a flight binding") from error
+                raise BucketRegionRetryableError(code=error.code, flight_id=error.flight_id, inherited=error.inherited) from error
             unverified_reason: TransformErrorReason = {"reason": "bucket_region_unverified", "error_type": error.code}
+            if error.flight_id is None:
+                raise AuditIntegrityError("HeadBucket outcome lacks a flight binding") from error
+            unverified_reason["flight_id"] = error.flight_id
             if error.inherited:
                 unverified_reason["cache_status"] = "shared_failure"
             return TransformResult.error(unverified_reason, retryable=False)
-        result = self._process_verified_document(
-            row,
-            state_id=state_id,
-            token_id=token_id,
-            bucket=bucket,
-            key=key,
-            version=version,
-            verification=verification,
-            ctx=ctx,
-        )
+        try:
+            result = self._process_verified_document(
+                row,
+                state_id=state_id,
+                token_id=token_id,
+                bucket=bucket,
+                key=key,
+                version=version,
+                verification=verification,
+                ctx=ctx,
+            )
+        except PluginRetryableError as error:
+            raise VerifiedDocumentRetryableError(str(error), flight_id=verification.flight_id, status_code=error.status_code) from error
         return self._with_bucket_region_verification(result, verification)
+
+    @staticmethod
+    def _source_bucket_region_flight_id(state: NodeState) -> str:
+        """Parse the follower's own archived result; never infer a flight by order."""
+        if type(state) is NodeStateCompleted:
+            raw = state.success_reason_json
+        elif type(state) is NodeStateFailed:
+            raw = state.error_json
+        else:
+            raw = None
+        if raw is None:
+            raise AuditIntegrityError("Source Textract row lacks a recorded HeadBucket flight binding")
+        try:
+            reason = canonical_json_loads(raw, object_pairs_hook=reject_duplicate_json_object_members)
+        except (ValueError, TypeError, RecursionError) as error:
+            raise AuditIntegrityError("Source Textract flight binding is malformed") from error
+        if type(reason) is not dict:
+            raise AuditIntegrityError("Source Textract flight binding is malformed")
+        # Every nested container present must be a dict. One without a
+        # flight_id key is the pre-fix shape; a present flight_id must be a
+        # non-empty str. A pre-fix container never sits beside a binding.
+        nested: list[object] = []
+        if "metadata" in reason:
+            metadata = reason["metadata"]
+            if type(metadata) is not dict:
+                raise AuditIntegrityError("Source Textract flight binding is malformed")
+            if "bucket_region_verification" in metadata:
+                nested.append(metadata["bucket_region_verification"])
+        if "bucket_region_verification" in reason:
+            nested.append(reason["bucket_region_verification"])
+        if "context" in reason:
+            nested.append(reason["context"])
+        flight_ids: list[object] = []
+        unbound_nested = False
+        for container in nested:
+            if type(container) is not dict:
+                raise AuditIntegrityError("Source Textract flight binding is malformed")
+            if "flight_id" in container:
+                flight_ids.append(container["flight_id"])
+            else:
+                unbound_nested = True
+        if "flight_id" in reason:
+            flight_ids.append(reason["flight_id"])
+        if not flight_ids:
+            raise AuditIntegrityError("Source Textract row lacks a recorded HeadBucket flight binding")
+        bindings: list[str] = []
+        for flight_id in flight_ids:
+            if type(flight_id) is not str or not flight_id:
+                raise AuditIntegrityError("Source Textract flight binding is malformed")
+            bindings.append(flight_id)
+        if unbound_nested:
+            raise AuditIntegrityError("Source Textract flight binding is malformed")
+        if any(binding != bindings[0] for binding in bindings[1:]):
+            raise AuditIntegrityError("Source Textract flight bindings disagree")
+        return bindings[0]
 
     def _process_verified_document(
         self,
@@ -982,6 +1058,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
             proof_source=verification.source,
             http_status=verification.http_status,
             cache_status=verification.cache_status,
+            flight_id=verification.flight_id,
         )
         if verification.provider_code is not None:
             evidence["provider_code"] = verification.provider_code

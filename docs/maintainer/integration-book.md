@@ -8,7 +8,7 @@ A new agent reads it before it touches a lane, a landing or the shared
 machine. It collects the rules that govern integration work on ELSPETH and
 states each one as it stands now.
 
-Current as of 2026-11-23. Earlier rules that have been replaced are left out.
+Updated through 2026-12-14. Earlier rules that have been replaced are left out.
 Where an agent might still follow an old rule, a one-line "this replaced X"
 note says so.
 
@@ -16,32 +16,22 @@ note says so.
 
 **Read order for a new agent**
 
-[M 2026-11-23] The maintainer asked for this book to be added as a session
-start hook. `.claude/hooks/session-start-integration-book.sh` puts the short
-version below into every session at start, resume, clear and compaction,
-with this book's path. At start and after a clear it asks for the whole book
-to be read before any work; on resume and after compaction it asks for the
-sections the next step needs. Only the short version is injected because
-Claude Code caps a hook's output at 10,000 characters. When the checkout has
-no copy of the book, the hook copies it from a fixed trusted ref
-(`origin/main`, then the current integration branch named in the script, as
-last fetched) to `.claude/lanes/integration-book-copy/` and points there.
-Update that ref when the integration branch changes.
+At session start, follow the maintainer-local session hook: it still asks
+for this book end to end (a change to read by step waits on the
+maintainer). On resume or after compaction, read the short version and the
+section index below, then the section your next step needs.
 
-1. The short version below (two minutes), then this book end to end (about
-   35 minutes).
-2. [AGENTS.md](../../AGENTS.md), the covenant for every agent. If this book
-   and AGENTS.md disagree, stop and ask the integrator. There are no known
-   disagreements (see below).
+1. The short version and the section index below.
+2. This book end to end at session start, while the session hook asks for
+   it; afterwards, the section of this book, and of
+   [AGENTS.md](../../AGENTS.md), that your next step needs. AGENTS.md is the
+   covenant for every agent.
 3. [CONTRIBUTING.md § Whole-tree gates](../../CONTRIBUTING.md#whole-tree-gates-and-conventions-you-will-hit),
    before you write code.
-4. The headers of the four canonical scripts:
+4. The header of a canonical script before you first use it:
    `scripts/worktree-cleanup.sh`, `scripts/branch-safety-check.sh`,
    `scripts/full-suite-gate.sh`, `scripts/examples-gate.sh`.
-5. When you fan out lanes: the `lane-manager` skill
-   (`.claude/skills/lane-manager/`) for verifying and merging lanes, and the
-   `orchestrator` skill (`.claude/skills/orchestrator/`) for surviving quota
-   limits, kills and duplicate instances.
+5. When you fan out lanes: section 5, "How lanes run".
 6. The shared agent memory, starting at its index. Memory holds the live state
    this book leaves out.
 
@@ -54,88 +44,257 @@ Update that ref when the integration branch changes.
 | Rules, stated generically | Operational and environment facts |
 | | Anything section 10 keeps out of tracked text |
 | | Product rulings about composer behaviour |
-| | Lock file locations, current box numbers if the box owner changes them |
+| | Lock file locations; box numbers (they live in the runner's config) |
 
-**Disagreements with AGENTS.md**
+**Principles**
 
-None known. On 2026-11-23, at the maintainer's request, AGENTS.md was aligned
-with this book on five topics: compatibility (section 4), temp files under
-`~/.pt/<session>/<lane>` (section 7), scoped lane tests with one full gate on
-the release branch (section 6), lanes not opening PRs (section 5), and staging
-signature worklists only when the maintainer asks (section 10). If you find a
-new disagreement, follow the stricter text and tell the integrator.
+These six principles shape every rule below. When a rule seems to conflict
+with one of them, tell the lead integrator.
+
+1. **The newest ruling wins.** When this book, AGENTS.md, a skill or memory
+   disagree, the newest first-hand ruling wins. The lead integrator resolves
+   the conflict and fixes the losing text.
+2. **Tools over bans.** A recurring agent failure is answered by a tool or a
+   standard construct that makes it impossible. A ban stays only until its
+   tool ships, and it names that tool.
+3. **Evidence once.** Each check runs once per landing, at the place that can
+   see the most: the lead integrator's landing gates on the merged tree.
+   Lanes send red on base (bug fixes and behaviour changes only) and their
+   scoped tests.
+4. **Reviews scaled to risk.** Review what could plausibly hold an error,
+   scoped to that risk. Mechanical changes (pin moves, renames, dead code,
+   docs) get the author's diff check only.
+5. **Justify and concur.** Routine destructive work on something you do not
+   own or cannot cheaply undo needs a stated case and an independent
+   concurrence, in full, never shortened (section 8).
+6. **Read what the step needs.** No whole-document reads beyond what the
+   step needs. The session hook still asks new sessions to read this book
+   end to end; follow it until its change is approved.
 
 **Glossary**
 
 - **Box:** the one shared machine (section 7). **Custody holder:** the
   integrator who sets the box's limits.
 - **Lane:** one unit of work on its own branch and worktree, with a lane
-  folder under `.claude/lanes/`. **Lead:** the session that owns a lane.
+  folder under `.claude/lanes/`. **Lead:** on its own, the lead integrator; the session that owns a lane is always written 'lane lead'.
 - **HANDOFF:** the file a lane gives the integrator to land it.
-  **Handover:** the document one integrator or lead gives its successor.
+  **Handover:** the document one integrator or lane lead gives its successor.
 - **Integration branch / candidate:** where the integrator stacks landed
   lanes for a release. **Release branch:** `release/**`, the branch a release
   PR comes from.
 - **Red on base:** a new test fails on the base tree and passes on the lane.
 - **Scoped set:** the tests a lane runs instead of the full suite.
-  **Full gate:** `scripts/full-suite-gate.sh` on a frozen tree.
+  **Landing gates:** the checks the lead integrator runs once per landing on
+  the merged tree. **Full gate:** `scripts/full-suite-gate.sh` on a frozen
+  tree.
+- **Runner:** the custody holder's `run.sh`, the only way lanes run tests; its
+  config file `run.conf` holds the box limits.
+- **Justify and concur:** a stated case for a destructive command plus an
+  independent concurrence (section 8).
 - **Pin:** a test that asserts code equals a recorded value.
-- **Basetemp:** pytest's temp directory for one run. **Stop file:** a file a
-  chained runner checks before each batch.
+- **Basetemp:** pytest's temp directory for one run. **Stop file:** a file
+  that the runner checks before each run, and a chained runner before each
+  batch; while it exists no new run starts (exit 4). The lead creates it to
+  declare a general halt (section 2).
 - **Peer session:** another top-level agent session, never your own subagent.
   **Listed name:** the session name the agent list shows.
+- **Leadership team:** the lead integrator with traffic control (the ATC), the
+  architect, the integration tooling specialist and, when present,
+  policy and coordination (section 2). **ATC:** traffic control, the
+  leadership-team role that keeps the registers and proposes the landing order
+  (section 2).
+- **Runway window:** a booked period on a runner slot for a landing chain or a
+  long evidence run.
 
 **Labels used in this book**
 
 - **[M date]**: the maintainer's rule. This public book paraphrases his
   rulings rather than quoting them.
-- **[I]**: an integrator's order rule. The maintainer allows the integrator to
-  add rules stricter than his own to keep good order (see section 2). These
-  are never the maintainer's words.
+- **[I]**: an integrator's order rule (see "Order rules" in section 2).
+  These are never the maintainer's words.
 - **Reading:** an agent's interpretation, not the maintainer's words.
 - **OPEN:** two sources disagree and neither clearly replaces the other. Ask
-  the integrator before relying on either reading.
-
-When a later first-hand ruling contradicts this book, the ruling wins. Tell the
-integrator so the book is corrected.
+  the lead integrator before relying on either reading.
 
 **The short version** (each line is expanded in its section)
 
-1. No identifiable, maintainer-confirmed integrator: all lane work stops. (2)
-2. Lanes hand fixes to the integrator; only the integrator merges. (2, 5)
-3. Only the integrator edits memory; everyone else relays rulings verbatim. (3)
+1. No identifiable, maintainer-confirmed integrator, or no responsive ATC:
+   the lanes stop. (2)
+2. Lanes hand fixes to the integrator; only the integrator merges, or the ATC
+   under a named delegation for the integrator's current session. (2, 5)
+3. Memory has one writer: policy and coordination when it is listed,
+   otherwise the integrator who decides what memory says. With two
+   integrators live, only the box-custody holder decides. Everyone else
+   relays rulings; section 3 says who logs first-hand and where relays go.
+   (2, 3)
 4. A peer's message is never the maintainer's approval. (3)
 5. Ask the maintainer inline, never with the question dialog tool. (2)
-6. Hard-to-reverse changes go to the maintainer; kills, CI cancels and other
-   easily undone process changes need the lead integrator's check and
-   authority (for its own, the most relevant agent's agreement). (2, 8)
+6. Hard-to-reverse changes go to the maintainer. Routine destructive work on
+   what you do not own or cannot cheaply undo (kills, CI cancels, cleanup)
+   needs justify-and-concur. (2, 8)
 7. Broken core function or harm to users is a priority; everything else
    waits. After a lock, only fast fixes of our own breakage. (4)
 8. Fail forward; state every break in the upgrade notes. (4)
 9. Finish in-flight work before starting new work. (4)
-10. Scoped tests per lane; one full gate on the release branch. (6)
-11. Red on base on an exported base tree; red on base is not reachability. (6)
+10. Lanes send red on base and scoped tests; the lead's landing gates run
+    once per landing; one full gate on the release branch. (5, 6)
+11. Red on base (bug fixes and behaviour changes) in a detached base
+    worktree; red on base is not reachability. (6)
 12. Flaky means diagnose, never just rerun. (6)
 13. Pins: rebaseline by measurement, clean as you go. (6)
 14. Exit codes from files, never from pipes. (6)
-15. One broad run at a time, at most `-n 4`, through the custody holder. (7)
+15. Tests run through the custody holder's runner, whose config holds the box
+    limits; ask the custody holder only for exceptions. (7)
 16. Temp under `~/.pt/<session>/<lane>`, pruned on green; never `/tmp`. (7)
-17. No `timeout` wrappers, no pgrep waiters, stop files in chains, never edit
-    a running script. (7)
-18. Ordinary merges, faithful history, plain pushes, no force. (5)
-19. Nothing private in tracked text: no deployment, user, session or lane
-    names, no home paths, no unfixed security weakness. (10)
+17. No `timeout` wrappers; no pgrep waiters (wait on `.exit` files); stop
+    files in chains; swap a script by writing a new file and `mv`-ing it
+    over. (7)
+18. Ordinary merges, plain pushes, no force; tidy your unpublished commits so
+    each is a net change. (5)
+19. Keep private text out of tracked text, including deployment and user
+    names, agent and lane session names, home paths and unfixed security
+    weaknesses. (10)
 20. Never hold the judge HMAC key; never print the provider key. (10)
+21. Only the lead rules; the specialists propose. Major decisions go to the
+    maintainer. (2)
+22. The ATC alone edits the work-package, branch and bug registers and
+    keeps the record of the landing order. The lead rules the landing
+    order. Send the ATC every state change. (2)
+
+**Section index** (read the section your next step needs)
+
+| Your next step | Read |
+|---|---|
+| Starting or resuming a lane | [§12](#12-checklists) "Starting or resuming a lane"; [§5](#5-landing) "How lanes run", "From lane to integrator" |
+| Running tests, waiting on a run, using the box | [§6](#6-testing) "Scope"; [§7](#7-the-box) "The coordinator owns the runner", "Runners and waits" |
+| Proving a fix (red on base, flakes, pins) | [§6](#6-testing) "Red on base, done right", "Flaky means diagnose", "Pins" |
+| Handing off a lane | [§5](#5-landing) "What a HANDOFF carries"; [§12](#12-checklists) "Handing off a lane" |
+| Landing or pushing (integrator) | [§5](#5-landing) "Reviewing a HANDOFF", "Merging into the integration branch", "Pushing"; [§12](#12-checklists) |
+| Killing, cancelling, deleting or cleaning up | [§8](#8-processes-and-ci) "Justify and concur", "How to kill a process" |
+| Briefing a subagent or Codex, or reviewing | [§9](#9-subagents-and-models) |
+| Writing tracked text, commit messages, secrets | [§10](#10-public-text-and-security) |
+| Scope, freeze, lock, compatibility, CHANGELOG | [§4](#4-releases-and-scope) |
+| Asking the maintainer, recording a ruling | [§2](#2-roles-and-authority) "How to ask him"; [§3](#3-rulings-and-records) |
+| Deciding who decides, or what goes to the maintainer | [§2](#2-roles-and-authority) "The leadership team" |
+| Reporting a branch, a new sha, READY or a bug | [§2](#2-roles-and-authority) "The ATC (flow and traffic)" |
+| Composer guidance, the tutorial | [§11](#11-composer-invariants-and-the-tutorial) |
+| Releasing, or taking over as integrator | [§5](#5-landing) "Merging a release to main"; [§12](#12-checklists) |
 
 ## 2. Roles and authority
 
 | Role | How it is filled | Owns | Never does |
 |---|---|---|---|
 | Maintainer | The project owner | Base rules, scope, release placement, anything hard to reverse | — |
-| Integrator | Appointed by the maintainer, or handed over by another agent with his confirmation | Landing, the release branch, the landing queue, the CHANGELOG section, shared memory; box custody if it is the custody holder | Lands work it has not checked |
+| Integrator | Appointed by the maintainer, or handed over by another agent with his confirmation | Landing, the release branch, the landing queue, the CHANGELOG section, and box custody if it is the custody holder. With two integrators live, only the box-custody holder decides what memory says (see sections 2 and 3). | Lands work it has not checked |
 | Lane lead | A session given a scope | Delivering that scope; deconflicting with peers; handing each fix to the integrator | Merges into integration branches or main |
-| Builder | A subagent or Codex run briefed by a lead | Implementing a brief | Commits (Codex), merges, edits the CHANGELOG, kills processes, writes memory, edits its runner |
+| Builder | A subagent or Codex run briefed by a lane lead or the lead integrator | Implementing a brief | Commits (Codex), merges, edits the CHANGELOG, kills processes, writes memory, edits its runner |
 | Reviewer | A subagent, read-only | An independent review written to a file | Edits the tree it reviews |
+| ATC (traffic control) | Stood up by the maintainer at the start of an integration; answers to the lead integrator | The registers (packages, branches, bugs), the proposed landing order, measured overlaps and edges, runway windows, alerts | Rules; builds, or runs suites other than the landing gates of a merge delegated to it; edits memory; asks the maintainer directly; merges, pushes or deletes branches unless the lead has delegated that named action for the current session |
+| Architect | Stood up by the maintainer; answers to the lead integrator | Investigation (deep dives, spikes, policy questions); shape checks of designs and briefs; keeping the architecture docs and this book consistent with the rulings (it proposes the edits) | Rules; directs lanes or dispatches builders; merges or pushes; edits memory, product code or tracked files; gives the final review of a shape it advised on |
+| Policy and coordination | Stood up by the maintainer when a release needs it; optional on a light integration | The ledger, open items, decision and question registers, current-rulings file, check-in register, status files and handovers. Writing memory as set out in sections 2 and 3. Drafting tracked guidance for the lead to land. Appending the maintainer's direct messages and relays to the verbatim log, marked by source. Drafting the records part of the daily consolidation, chasing what is waiting and preparing the lead's decisions. | Rules; interprets (a change of meaning is a Reading for the architect and the lead); builds or dispatches builders; edits the ATC's work-package, branch or bug registers; edits or removes an existing verbatim-log entry; merges or pushes; executes a cleanup without justify-and-concur |
+| Integration tooling specialist | Stood up by the maintainer; answers to the lead integrator | The integration tooling (scripts, registers' tooling, gates, the landing scheduler, the runner config): watching its use, proposing improvements, pushing back on tooling that has not earned its place, proving and staging what the lead approves | Rules; directs lanes; merges or pushes; edits memory; builds a tool the lead has not approved; edits an installed script in place |
+
+**The leadership team**
+
+[M 2026-12-14] On a large integration the lead integrator works with a
+leadership team, so that one session is not spread across the whole
+delivery. The team is:
+
+- the **lead integrator**, the integration and strategic lead ("The
+  integrator", below; `lead-integrator.md`);
+- **traffic control (the ATC)**: the registers, the proposed landing order
+  and collisions (`atc.md`);
+- the **architect**: technical and policy investigation and shape checks
+  (`architect.md`);
+- **policy and coordination**: the records, the pen for memory and the
+  derived guidance, and the lead's executive support
+  (`policy-and-coordination.md`);
+- the **integration tooling specialist**: the integration tooling
+  (`tooling-specialist.md`).
+
+The role files are in `docs/maintainer/integration-team/`.
+
+- **Instantiation.** [M 2026-12-14] The maintainer stands up each role as its
+  own session, started with that role's addendum from
+  `docs/maintainer/integration-team/` appended to its system prompt. The
+  addendum is the role's working brief; where it and this book disagree, the
+  book wins and the addendum is fixed.
+- **Only the lead rules.** [M 2026-12-14] The specialists work for the lead
+  and propose; only the lead's word is a ruling, and major decisions go to
+  the maintainer with the lead's recommendation. A lane builds only on the
+  lead's ruling, never on a specialist's proposal. Silence is never a
+  ruling: no objection window, default or deadline turns a proposal into
+  one. The specialists may relay the lead's rulings word for word and ask
+  lanes for facts; they give lanes no orders. [M 2026-12-14] The specialists
+  do not stop the lead from doing the work: where the lead needs clarity, it
+  looks at the ground truth itself.
+- **Two-man rule.** [M 2026-12-14] The architect proposes technical and
+  policy changes; the lead decides each one in one of three ways: approve
+  it, approve it after a panel review (an independent review by one or more
+  agents with no part in the proposal, written to a file), or pause it and ask the maintainer
+  whether the risk is acceptable. Silence never approves. The architect does
+  not set policy: it recommends from the maintainer's recorded words and
+  names any gap.
+  - Why: [M 2026-12-14] an old throwaway remark must not become, months
+    later, a ruling nobody made, or a security hole.
+  - Rule one [M 2026-12-14]: best practice is expected unless there is a good
+    reason not to, and a proposal or ruling that departs from it names that
+    reason.
+- **Delegated actions.** [M 2026-12-14] The lead may delegate a named
+  coordination action to traffic control for the lead's current session
+  (for example, a merge it need not come back for). The lead sends each
+  delegation, with its terms, to policy and coordination, which records it
+  in the ledger. It lapses when that session ends (a compaction does not
+  end it; a new session or a new lead does): nothing binds beyond one
+  session, and the next lead starts with none. A
+  delegated action is carried out under the same rules as the lead's own
+  (for a merge: section 5 and the landing checklist in section 12, in the
+  landing worktree the lead names), and the delegation names each step it
+  covers: the HANDOFF review, the merge, the landing gates and the push.
+  [I 2026-12-14] A delegation acts only while the lead who granted it is
+  listed and responsive: no delegated action runs while command and control
+  is stopped, and a delegation is suspended during the lead's absence.
+- **Who talks to the maintainer.** [M 2026-12-14] The maintainer generally
+  works only with the lead, unless something is fiddly or important. The
+  maintainer may work directly with the architect to set policy on a heavily
+  technical or policy issue, to save the lead's context. Otherwise the lead
+  coordinates the team through its tooling: the registers, the landing
+  scheduler where one exists, the decision and question registers and the
+  ledger.
+  - [M 2026-12-14] Follow section 3 for first-hand entries and relays. A relay
+    carries the exact words, who said them to whom, the time from a date call
+    and any proposed memory change. Send it to policy and coordination, or
+    to the lead when policy and coordination is not listed. Policy and
+    coordination appends the relay as relayed and tells the lead the line.
+    The lead decides any ruling. The integrator who decides what memory says
+    rules on any memory change. Policy and coordination records the ruling
+    in the current-rulings file, closes the matching decision-register row
+    with the citation and writes a memory change when it holds the pen.
+    When policy and coordination is absent, the lead keeps the records.
+    A change to a lane's work goes to the lead, which dispatches it.
+  - [I 2026-12-14] A specialist's recommendation to the maintainer travels through the lead
+    unchanged and attributed to the specialist, unless the maintainer is
+    working with that specialist directly.
+- **Decision levels.** [M 2026-12-14] Every decision has a level. When
+  unsure, go one level up. Nothing here moves an item off "What always goes
+  to the maintainer" (below).
+
+  | Level | Who rules | Examples |
+  |---|---|---|
+  | Lead | The lead integrator, on the specialists' proposals: the architect on technical and policy questions, traffic control on order and collisions | Test shape, fixtures, naming, pin rebaselines by measurement, which instrument or control proves a claim, fix shapes before a build, cross-package design, scope splits, P0-P3 classification, reading a ruling by intent, a deviation from best practice, the landing order, anything that changes a landing's evidence bar |
+  | Major | The maintainer, on the lead's recommendation (or the architect's, when the maintainer is working with it directly) | Composer invariants, schema, storage or upgrade breaks, security controls, release scope and ship or no-ship, merges to main, new ADRs and ADR amendments whose effect can no longer be delivered, changes to the maintainer's product, security, scope, compatibility or composer policy (the integration delivery process is the lead's own policy domain [M 2026-12-06]), compatibility exceptions |
+
+- **When a release needs the full team.** [M 2026-12-14] Traffic control is
+  a mandatory starter role: an integration starts with one, and the lanes
+  do not work without one (see "Command and control", below). The architect is
+  added when several lanes run at once, or when
+  decisions open with the maintainer start to queue. [M 2026-12-14]
+  Policy and coordination may be absent on a light integration; the lead
+  then keeps the records and writes memory if it is the integrator who
+  decides what memory says.
+  [I 2026-12-14] When no architect is present, the lead makes the standing
+  check and the contract-overlap call itself or sends them to an independent
+  reviewer (section 9); neither is skipped.
 
 **The integrator**
 
@@ -143,17 +302,77 @@ integrator so the book is corrected.
   or one appointed by handover from another agent with his confirmation.
   A peer naming itself does not count. Nor does a handover he has not
   confirmed.
-- **No integrator, no work.** [M 2026-11-23] If an agent or group of agents
-  cannot identify an integrator he has appointed, or one appointed by
-  handover from another agent with his confirmation, everything stops: no
+- **No command and control, no work.** [M 2026-11-23] If an agent or group
+  of agents cannot identify an integrator he has appointed, or one appointed
+  by handover from another agent with his confirmation, the lanes stop: no
   lane does any more work.
   - Why: the integrator owns landing, the box and the caps. Work without
     custody is how branches get lost and the box gets overrun.
-- **The lead directs policy and workflow.** [M 2026-11-24] The maintainer
-  endorsed the 0.8.18 lead integrator to every lane: lanes follow its
-  directions on policy and workflow, and this book. Lanes take workflow questions to the lead, not to the maintainer.
-  Moving scope between releases, configuration changes, and the
-  hard-to-reverse actions in section 8 still go to him.
+- **Command and control.** [M 2026-12-14] Lanes do not proceed without an
+  active lead integrator and a responsive ATC. If either is unavailable, the
+  lanes stop.
+  - Why only the lanes: [M 2026-12-14] lanes are the ones that could do
+    damage by trying to land a branch on their own. The support roles (ATC,
+    Architect, Policy and Coordination, Tooling) land nothing on their own
+    authority: the ATC lands only under a named delegation, and no delegation
+    runs during a stop. So the leadership roles keep working.
+  - During an absence: [I 2026-12-14] nobody rules. The lanes stop; the
+    leadership roles carry on with their own tasks and records but make no
+    rulings and give no orders until the lead is back or the maintainer
+    appoints one.
+  - Check-ins: [M 2026-12-14] every lane and leadership role registers on
+    the run's check-in register what it is working on and when it will next
+    check in, updates its own row at each step, and keeps the time it gave.
+    A role that will be away for longer than its interval, such as a paused
+    lane, declares itself offline on its row with a reason and an end time
+    at most 24 hours ahead (`checkins.py set --offline UNTIL --reason
+    TEXT`); the overdue check skips the row until then and reports it
+    overdue after. Its next check-in clears the declaration. The row is
+    the liveness signal: nobody sends a status request to a row that is
+    offline, stood down or not overdue. Policy and coordination chases an
+    overdue row once, then reports it to the lead (and to the ATC for a
+    lane).
+  - When: [I 2026-12-14] the lead or the ATC is unavailable when it is not
+    listed by session name, or has not answered a message within 30 minutes.
+    [I 2026-12-14] This 30-minute rule is for the lead and the ATC only;
+    [M 2026-12-14] a paused or offline lane is never chased for a status
+    report.
+    A lane checks at every start, resume and compaction, and before each new
+    step.
+  - What a lane stops: new work, test runs, merges and pushes. It commits its
+    own work locally as WIP, writes a RESUME note in its lane folder and
+    tells the maintainer. It leaves runs already in flight to finish, and
+    never kills one to stop: with no lead, nothing is killed (section 8).
+  - Loud, not silent: [M 2026-12-14] coordination roles must not just block.
+    The lead or the ATC, whichever is still answering, tells the maintainer
+    at once, naming the missing session, its last write and its listed
+    state. When the ATC is the one missing, the lead also starts the
+    recovery below.
+  - Who lifts it: the missing session's return, or the maintainer appointing
+    a replacement. A peer or another support role cannot lift it.
+  - Recovering the ATC is the lead's job. [M 2026-12-14] The lead, with the
+    tooling specialist's help, tries to recover a lost ATC, or starts a new
+    one; if that fails, it declares a general halt. Meanwhile the other
+    leadership roles carry on with their own duties. In order:
+    1. Recover: check the ATC's listed state and its last write, and message
+       it.
+    2. Replace: start a new ATC from the team README's launch line (if the
+       lead can't launch it, the maintainer runs it), and hand over from the
+       old ATC's log and the registers.
+    3. General halt: put the stop file in the run's lane folder, so the
+       runner refuses new runs (section 7), tell every session by listed
+       name that all work stops, and tell the maintainer. This widens the
+       lanes-only stop above: a general halt stops every session.
+  - Lifting a general halt: [I 2026-12-14] the lead removes the stop file
+    only once a responsive ATC is back, and tells every session by listed
+    name; or the maintainer lifts it.
+- **The lead directs policy and workflow.** Each release's appointed lead
+  integrator owns the delivery process, from scope to lanes to the
+  integration branch to the release. It may add, change or remove
+  arrangements there without asking, and lanes follow its directions and
+  this book. Lanes take workflow questions to the lead, not to the
+  maintainer. Moving scope between releases, configuration changes, security
+  decisions and the hard-to-reverse actions below still go to him.
   - How: at every lane start or resume, identify your release's integrator by
     its listed session name. Name it in every brief. If you cannot identify
     it, start nothing, land nothing, launch no runs, and ask the maintainer.
@@ -165,33 +384,190 @@ integrator so the book is corrected.
   already has its own integrator. Route each question or HANDOFF to the
   integrator of the release it belongs to.
 - **Box custody** is held by exactly one integrator at a time, even when two
-  are live. Every session asks the custody holder for slots and uses the
-  shared locks. When the custody holder declares done, the maintainer confirms
-  who takes custody next.
-- **Sole memory editor.** [M 2026-11-23] The identified integrator is the
-  editor of memory; all other agents relay directions through to the
-  integrator. Reading: with two integrators live, the editor is the custody
-  holder, so there is one writer at a time.
-- **Order rules.** [M 2026-11-23] These are his rules. The integrator may add
-  further rules on top of them to maintain good order, as it already has, for
-  example by limiting CPU access.
-  - How: the integrator may add stricter operating rules (core pinning, worker
-    caps, locks, CI timing, stop files) without asking. It labels them as its
-    own.
-  - An added rule never loosens a maintainer rule. It never adds back an
-    approval step the maintainer removed. If it would block work he ruled may
-    go ahead, his ruling wins.
+  are live. Every session runs tests through the custody holder's runner,
+  which takes the shared lock, and asks the custody holder only for
+  exceptions (section 7). When the custody holder declares done, the
+  maintainer confirms who takes custody next.
+- **One memory writer.** [M 2026-12-14] Memory has one writer at a time.
+  The lead decides what memory says. [I 2026-12-14] With two integrators
+  live, only the box-custody holder decides what memory says. See section 3
+  for who writes.
+  Relays and record lookups go to policy and coordination, or to the lead
+  when policy and coordination is not listed. History: [M 2026-11-23] the
+  identified integrator was the sole memory editor. [M 2026-12-14] The
+  maintainer let the lead delegate the pen to coordination. [I 2026-12-14]
+  The lead made that standing: policy and coordination holds the pen
+  whenever it is listed.
+- **Order rules.** The integrator may add operating rules (core pinning,
+  worker caps, locks, CI timing, stop files) without asking, and labels them
+  as its own. Within the delivery process the lead integrator may also change
+  or remove them. Rules outside it (security, hard-to-reverse actions,
+  composer invariants, scope) change only with the maintainer. An added rule
+  never adds back an approval step the maintainer removed. If it would block
+  work he ruled may go ahead, his ruling wins.
 - **No branch gets lost.** [M 2026-11-17] Do not let too much work back up.
   If half a dozen branches are waiting to land, slow the workers down or land
   more than one at a time. Work must never become isolated or lost because
   40 branches of fixes piled up and half of them were forgotten.
-  - How: keep a live inventory of every unlanded branch and worktree,
-    measured from git. Keep the queue near six. Every branch ends merged,
-    explicitly abandoned with the maintainer's say-so, or handed to an owner.
-  - Keep a file listing every HANDOFF received and its state (received,
-    merged at a SHA, refused). Update it on receipt. Re-read it on every
-    resume. Why: seven finished branches once sat unmerged for three days
+  - How: the ATC keeps, for the integrator, a live inventory of every
+    unlanded branch and worktree, measured from git ("The ATC (flow and
+    traffic)", below). Keep the queue near six. Every branch ends merged,
+    handed to an owner, or abandoned by the lead integrator once it has
+    verified semantically that the integration branch or main does the same
+    or better (section 5, "Closing order"). Any doubt: keep it and surface it
+    to the maintainer.
+  - The ATC also keeps the file listing every HANDOFF received and its state
+    (received, merged at a SHA, refused), and updates it on receipt. The
+    integrator re-reads it on every resume. Why: seven finished branches once sat unmerged for three days
     because the queue lived only in one session's context.
+
+**The ATC (flow and traffic)**
+
+Traffic control (the ATC) keeps the live picture of every work package,
+branch and bug, measures overlaps, proposes the landing order and reports
+collisions; it rules nothing. It answers to the lead integrator, which
+defines its boundaries [M 2026-12-14], and it is the main operator of the
+landing scheduler (`.agents/integration/scheduler.py`) where one exists
+[M 2026-12-14]. Its working brief is
+`docs/maintainer/integration-team/atc.md`.
+
+- **Why the role exists.** [M 2026-12-13] Track every branch from take-off, not from when it is about to land.
+  Lose no branch, and let no branch cause a rebase nobody expected. [M 2026-12-14] Incoming packages arrive with
+  changing time horizons and urgencies, and must be slotted into several landing windows in the right order, with
+  discipline and forethought. The maintainer added the role because one lead holding strategy, landing and
+  tracking together was spread too thin.
+- **Register checks.** The ATC runs the tracking and drift scripts after every
+  register edit; both exit 0. The drift script is
+  `.agents/integration/branch-drift.sh`.
+- **Set tools.** Set-intersection tools run under the C locale.
+- **Cleanup.** Cleanup is executed by whoever the lead concurs with (section
+  8); the ATC marks the rows from its own measurement and deletes only under
+  a named delegation, which never replaces justify-and-concur for each
+  deletion.
+- **Tidies.** A tidy is accepted only after the tree equality is measured.
+- **Drift.** A drift entry is either a fact to record or a defect to raise,
+  never something to leave.
+- **ETAs.** A lane's ETA is labelled as the lane's estimate.
+- **Handover.** A handover to another ATC goes like an integrator handover
+  (section 12); the maintainer or the lead names the successor.
+
+**What the ATC owns**
+
+| It owns | What that means |
+|---|---|
+| The three registers | It is the **sole editor** of the work-package register, the branch register and the bug register in the run's lane folder. Lanes and the lead send it facts; nobody else edits these files. Why: three editors made the same table stale three different ways. |
+| The landing order | One table in the branch register is the **single source** of the landing order. Every other file points to it and never restates it. The ATC proposes the order; the lead rules it; the ATC writes it down and keeps it current. |
+| Measured constraints | File overlap between every pair of in-flight branches; each branch's overlap with what the line changed since its base; trial merges that predict conflicts; distance behind the line now, and after the landing in flight. |
+| Ordering edges | Every must-land-before edge, with its **kind** and **source**. A *file* edge is measured. A *behaviour* edge (the branches share no files, but one fix must land first) is declared by the owning lane, the architect or the lead, together with its reason. |
+| Runway windows | Which landing or long evidence run holds which runner slot, when it started, and when it is expected to end. Windows include non-landing occupancy, such as a lane's final suite on the landing slot. |
+| External holds | Every wait on someone outside the lanes (most often the maintainer): what is asked, by whom, and when. The register shows what each hold blocks. |
+| Alerts | A blocked critical path, a runway conflict, a surprise-rebase risk, a branch with no row, a row that git contradicts, a hold ageing. |
+
+**What other roles do for it**
+
+- **In:** lanes copy the ATC on every state change. That means a branch created or deleted, a new sha, READY, a
+  run starting or ending, a backup ref created, and a bug found. The lead forwards rulings, landings and order
+  changes. The lander reports each window's start and end.
+- **Bug intake.** Every bug is still registered at once (section 5). The finder reports it to the ATC, which
+  writes the row, gives it a package and keeps the counts. Priority stays with the lead; the architect may
+  propose a priority or a package move through the lead. [I 2026-12-14] Lanes write each bug to an
+  append-only intake file in the run's lane folder; the ATC drains each line into the bug register and marks it
+  drained; the tracking script flags any line left undrained for more than 30 minutes.
+- **Registered at creation.** A branch gets its row when it is created, not when it is ready (section 2, "No
+  branch gets lost"). A branch with no package, no owner, no planned actions or no landing slot is an alert:
+  the lead adopts it, or brings it to the maintainer.
+- **Cadence.** [I 2026-12-14] The ATC owns the timed sweep, at least every 30 minutes while lanes are
+  active and after every landing. A full sweep runs the tracking script and the drift script and re-measures
+  overlaps.
+
+**The architect (technical and policy)**
+
+The architect investigates technical and policy questions, checks the shape
+of designs and briefs, and keeps the architecture docs and this book
+consistent with the rulings. It answers to the lead integrator, proposes and
+never rules (the two-man rule, above). Its working brief is
+`docs/maintainer/integration-team/architect.md`.
+
+- **Before anything goes to the maintainer.** The architect finds his
+  earlier words and quotes them with their date. Only words that answer that
+  very question settle it; words said about something else are a gap, and
+  the gap is named to the lead, which decides under the two-man rule whether
+  it goes to him. It says whether the question is
+  obvious (and why it still needs him), a policy choice inside a technical
+  one, or genuinely open.
+  - Why: questions already answered have been put to him again, and
+    paraphrases have been relayed as rulings (section 3).
+- **Standing check.** A change that touches the composer invariants (section
+  11) or the trust-tier model gets the architect's read before it lands. A
+  suspected breach goes to the lead; an exception goes only to the
+  maintainer.
+- **With traffic control.** Traffic control measures file overlap between
+  branches. When an overlapping file defines a contract (a schema, a tool
+  result, a stored shape, a public API), it sends the pair to the architect
+  before it proposes the landing order. The architect classifies the overlap
+  as a textual merge or a design conflict and advises the lead, and traffic
+  control books what the lead rules. Pure textual overlap goes straight to
+  the proposed order. Ordering edges that come from behaviour rather than
+  shared files are named by the architect or the owning lane, with the
+  reason; traffic control records every edge with its kind and source. The
+  architect proposes bug priorities and package moves through the lead;
+  traffic control applies the lead's word.
+- **Mechanical changes.** Mechanical changes get no architect check
+  (principle 4). For other changes it says whether an ADR or an ADR
+  amendment is needed.
+- **Spikes on the box.** A spike that runs on the box goes through the
+  custody holder's runner, in a window traffic control books.
+- **Its advice is not a ruling.** An architect recommendation cited as a
+  ruling is the permission laundering section 3 forbids.
+
+**Policy and coordination**
+
+Policy and coordination is the lead's records manager, executive assistant
+and keeper of the derived guidance: it keeps the ledger, open items, the
+decision and question registers, the current-rulings file, the check-in
+register, status files and handovers, chases what is waiting and prepares the
+lead's decisions. [M 2026-12-14] It writes the current-rulings file on the
+lead's decision, checks the text against its sources and reports the path and
+line. It does the same for memory when it holds the single memory pen
+(sections 2 and 3). It drafts edits to the role files and this book for the
+lead to land. It answers to the lead integrator and does not build. It may be
+absent on a light integration. The lead then keeps the records and writes
+memory if it is the integrator who decides what memory says. Its working
+brief is `docs/maintainer/integration-team/policy-and-coordination.md`.
+
+- A maintainer quote with no entry in the verbatim log is flagged,
+  never repeated as a ruling, whoever relays it.
+- [M 2026-12-14] Memory files are kept current: each leads with the current
+  rule, and a short History at the foot keeps only what is still needed to
+  understand it. Historical detail is cut only where its source is in the
+  verbatim log; a ruling older than the log stays in History, since memory
+  may be its only copy. A store-wide rewrite requires drafting and
+  independent verification before the lead's approval (section 3).
+- [M 2026-12-14] Where technical questions and policy overlap, policy and
+  coordination checks the architect's Readings against the verbatim log and
+  the records. The architect checks drafts from policy and coordination for
+  meaning lost or changed. Neither settles a disagreement; send it to the
+  lead with both positions and their sources.
+- It records and reshapes but does not interpret: a reshaping that would
+  change a rule's meaning is a Reading for the architect and the lead.
+
+**The integration tooling specialist**
+
+The integration tooling specialist keeps the integration tooling (scripts,
+register tooling, gates, the landing scheduler, the runner config) fit for
+purpose: it proposes improvements, smallest first, and pushes back on
+tooling that has not earned its place. It answers to the lead integrator and
+builds only what the lead approves, with implementation by Codex on sol or
+Claude Opus subagents, whichever fits (section 9). Its working brief is
+`docs/maintainer/integration-team/tooling-specialist.md`. The integration
+tooling's own tests are run by the tooling specialist, and by the lead at
+landing, directly with `pytest .agents/integration/tests -n 0`, logged to a
+file and judged from the exit code. They are light and outside the ELSPETH
+suite, and `run.sh` takes only `tests/`.
+
+- A staged lane-folder tool is installed by the lead with `mv` (section 7);
+  a tracked change goes through a lane branch and a HANDOFF like any other,
+  on the checks section 5 gives tooling.
 
 **Lane leads**
 
@@ -208,16 +584,15 @@ integrator so the book is corrected.
 
 **What always goes to the maintainer**
 
-- Hard-to-reverse changes: deleting data or volumes; deleting a branch or
-  worktree that holds unmerged or uncommitted work, or an unmerged published
-  remote branch; wiping, resetting, migrating or downgrading a store;
-  rewriting history or force-pushing. (Process kills, local CI cancels and
-  end-of-work cleanup of merged or read-only worktrees and branches do not:
-  see section 8.)
+- Hard-to-reverse changes: deleting data or volumes; discarding uncommitted
+  work; deleting an unmerged published remote branch; wiping, resetting,
+  migrating or downgrading a store; rewriting landed or pushed history or
+  force-pushing. (Process kills, local CI cancels, end-of-work cleanup, and
+  deleting or abandoning a local branch the lead integrator has verified
+  semantically as superseded do not: see sections 5 and 8.)
 - Moving scope between releases, and any serious finding after a lock
   (section 4).
 - `--no-verify` for a specific commit.
-- Abandoning a branch that holds unlanded commits.
 - Confirming a new integrator or a change of box custody.
 - Rulings a plan reserves for him, and removing or narrowing a capability
   users have.
@@ -241,16 +616,59 @@ Never use the question dialog tool.
   - Where: [M 2026-11-24] exact words go only in private records (the
     integration ledger, memory and lane notes). Public tracked text,
     including this book, paraphrases them and keeps their dates.
-- **Ambiguity is asked, not resolved.** When an approval is ambiguous (for
-  example, a general approval of additional scope that names no items), ask
-  which items it covers. Do not act on an ambiguous remark. State your
+- **The verbatim log and derived guidance.** [M 2026-12-14] The maintainer's
+  exact words are kept in the private verbatim log. The derived guidance
+  (the current-rulings file, memory, the role files and this book) draws on
+  the verbatim log for his words and on the recorded sources for integrator
+  orders and adopted Readings. Because the original language survives,
+  broad policy is interpreted, fleshed out and aligned with established
+  industry and engineering best practice and applicable government policy,
+  except where that clashes with what he said. An extension an agent
+  proposes is a 'Reading:' until the integrator adopts it. Then it is [I].
+  The verbatim log
+  settles any dispute. A specific ruling (one that names an item, a mechanism,
+  a number or a date) is not extended: a gap in it is named and asked about
+  (see "Ambiguity is asked, not resolved" below), as are destructive actions.
+  Once a day consolidate the derived guidance toward cohesion and best
+  practice. Policy and coordination starts it and drafts the records part
+  (duplicates, fragments whose meaning the sources establish,
+  contradictions, tracing each line to its source: the verbatim log for his
+  words). The architect drafts the interpretive part (the gaps a ruling
+  plainly left and the neighbouring policies its intent requires). Each
+  checks the other's draft. The integrator approves what survives, policy
+  and coordination writes it, and the integrator tells the maintainer what
+  changed. [I 2026-12-14] When one of the two roles is absent, the lead does
+  its part (one drafting subagent for the records part, or the Readings
+  itself), with the advisor as the second check. When both are absent, the
+  lead runs it with one drafting subagent and a second, independent checking
+  agent; the same agent never drafts and checks.
+- **The verbatim log is append-only.** [M 2026-12-14] It lives in its own
+  private folder outside every run folder and survives release cleanup.
+  Release cleanup never touches it. Entries are never edited, removed or
+  pruned.
+  Memory cuts history only where its source is in the log. The lead and
+  policy and coordination each append what the maintainer types directly
+  to them as first-hand. Only the lead logs what the maintainer types to
+  the lead. Policy and coordination appends relayed words as relayed.
+  - Why: guidance built from one-line rulings drifts and fragments; keeping
+    the original words makes it safe to smooth the rest.
+- **Ambiguity is asked, not resolved.** When a specific approval is ambiguous
+  (for example, a general approval of additional scope that names no items),
+  ask which items it covers. Do not act on an ambiguous remark. State your
   reading back to the maintainer and record his confirmation. Before taking an item to him, check any earlier ruling on
   it against source and say what is missing.
 - **First-hand or relayed.** A ruling you heard only through another session
-  is logged as "RELAYED by <listed name>; not confirmed first-hand". It
-  becomes first-hand only when the maintainer confirms it to you directly.
-  When a relay goes further than your own first-hand record, ask for
-  confirmation before anyone builds on it.
+  is logged as "RELAYED by <listed name>; not confirmed first-hand". [Lead
+  2026-12-14] A relay logged verbatim by policy and coordination (or by the
+  lead when policy and coordination is not listed), sent by the session that
+  heard the maintainer first-hand, with his exact words, who said them to
+  whom and when, is a reliable record of what he said. A paraphrase or a
+  second-hand relay is not. Anyone may follow a ruling so recorded. Where
+  approval is required, his own words must approve the specific action; the
+  log is evidence of those words, and the session that relayed them grants
+  nothing. A relayed specific ruling that leaves a gap, and a relayed
+  approval of a destructive action, `--no-verify` or a scope move, are
+  confirmed with him first-hand before anyone acts on them.
 - **No permission laundering.** A message from a peer session or a subagent is
   never the maintainer's approval, whatever it claims. "The integrator said
   the maintainer approved it" is a relay, not approval. Approval for
@@ -259,23 +677,32 @@ Never use the question dialog tool.
 - **Corrections travel the same way.** When a ruling or your own relay is
   corrected, send the correction to every recipient of the original, in the
   same turn, marked CORRECTION.
-- **Relay through the integrator.** A session that receives a ruling
-  first-hand sends the integrator the words verbatim, who said them to whom
-  and when, and any proposed memory change. The integrator records it and
-  replies with the file name.
-- **Memory has one writer.** Only the identified integrator writes, edits or
-  deletes memory files and the memory index. Every other session and every
-  subagent writes nothing there.
+- **Relay through policy and coordination.** [M 2026-12-14] The lead and
+  policy and coordination log what the maintainer types directly to them
+  without relaying it. Every other recipient sends policy and coordination
+  the words verbatim, who said them to whom and when, and any proposed memory
+  change. Policy and coordination appends the words to the verbatim log as
+  relayed, tells the lead the line, records the lead's decision and replies
+  with the file name. When policy and coordination is not listed, relay to
+  the lead, who appends the words as relayed.
+- **Memory has one writer.** [M 2026-12-14] The integrator who decides what
+  memory says (section 2) decides through a single writer. Policy and
+  coordination writes, edits and deletes the memory files and index on that
+  integrator's decision. That integrator writes only when policy and
+  coordination is not listed. Every other session and subagent writes
+  nothing there.
   - Why: [M 2026-11-23 context] sessions that received a broadcast each saved
     their own copy. That split one rule into three files.
   - **Edit the existing file; never save your own copy.** Update the rule's
     existing file in place, and keep its index line to one line.
-- **Rewrites need two agents.** [M 2026-11-22] The memory audit is also a no
-  lone zone, because it is a root-and-branch change to memory. He does not
-  intend general changes to memory to work this way, only overall rewrites.
-  For an overall rewrite or audit, another session proposes or verifies and
-  the integrator applies only the approved set. A single edit needs no second
+- **Independent verification for rewrites.** [M 2026-11-22] For an overall
+  memory rewrite or audit, policy and coordination drafts and the architect
+  independently verifies the draft against the verbatim log and any sources
+  for rulings that predate it. The lead approves the changes, and policy and
+  coordination applies only the approved set. A single edit needs no second
   agent.
+  - Why: [M 2026-11-22] an overall rewrite or audit is a root-and-branch
+    change to memory, a no-lone zone; general changes to memory are not.
 - **Label relayed figures.** [I 2026-11-19] "when you pass me a number from
   an agent's summary that you haven't checked against a file, say so in the
   same line." Every number carries one label: measured by me, measured by an
@@ -308,11 +735,14 @@ Never use the question dialog tool.
   rules fixed before the runs. Nothing else blocks it.
 - The next release's branch advances to the released tip by fast-forward or
   merge, never by rebasing pushed commits.
-- Deferred scope is kept in a tracked, pushed scope document for the next
-  release (`docs/development/<version>-deferred-scope.md`). [M 2026-11-22]
-  Make sure there is a durable list of all the scope that has been pushed;
-  he does not want anything lost. Anything section 10 keeps out of tracked text
-  is recorded privately instead.
+- Deferred scope is kept in a durable list for the next release, so that
+  nothing pushed to a later release is lost. The planning paths under
+  `docs/` (`docs/development/`, `docs/plans/`, `docs/design/` and others) are
+  gitignored local maintainer files. The integrator keeps the list either in
+  a local file that survives end-of-release lane cleanup, or at a tracked
+  path that `git check-ignore -v <path>` shows is not ignored, and names it
+  in the handover. Anything section 10 keeps out of tracked text stays in the
+  local copy.
 - Only the maintainer moves items between releases; whether to pull scope
   forward is his call.
 - **0.8.18 priority: the engine.** [M 2026-11-24] The engine is a key
@@ -392,17 +822,17 @@ Never use the question dialog tool.
   compatibility at 1.0. He may make a one-off variation for a specific need;
   that does not change the policy. Reading: before 1.0, write no migration
   code or compatibility shims for stores or records the current release
-  refuses, and say in the release notes what stops carrying over. This does
-  not cover a store the current release still opens: that store must read
-  every shape its writers legitimately produced (see "Corrupt stored data"
-  below).
+  refuses, and say in the release notes what stops carrying over. [Lead
+  2026-12-14] A shape change either refuses the old store at the door (an
+  epoch or format bump) or keeps the old shape readable. A release never
+  opens a store it would then fail on (see "Corrupt stored data" below).
 - **Pipeline YAML.** [M 2026-11-15] YAML is the lowest-level extraction
   language, and the only one that must not break. [M 2026-11-16] A
   deliberate, documented plugin upgrade that refuses a YAML which ran with
-  silently wrong behaviour is acceptable, with an upgrade note. Whether this
-  line still stands as its own rule under the 2026-11-23 policy is not
-  recorded. Either way, stop and raise any change that would alter or reject
-  a valid pipeline YAML that loads and runs today.
+  silently wrong behaviour is acceptable, with an upgrade note. [M
+  2026-12-13] The special YAML line is lifted for now: a YAML change gets no
+  different handling from other breaks under the 2026-11-23 policy, and is
+  stated in the upgrade notes.
 - AGENTS.md § Project delivery posture states the same policy, aligned on
   2026-11-23 at the maintainer's request. What still holds:
   - no migrations, resets, wipes or downgrades of any store without his
@@ -421,9 +851,12 @@ Never use the question dialog tool.
   still needs the maintainer. Before 0.8.18 each such change needed his
   explicit approval.
 - **Corrupt stored data fails closed.** [M 2026-11-22] Corrupted data is a
-  bug, and the system should not proceed in a buggy state. In a store the
-  current release opens, a shape an earlier writer legitimately produced is
-  not corruption: it must still read.
+  bug, and the system should not proceed in a buggy state. [Lead 2026-12-14]
+  Refuse an old shape at the earliest point that can tell: when the store is
+  opened for a schema shape, when the record is loaded for a per-record
+  shape (a typed refusal). Past that point a shape the current code does not
+  write is corruption and fails closed. A store that is opened and then fails
+  on a shape it admitted is a defect of the check at the door.
 
 **CHANGELOG**
 
@@ -435,46 +868,92 @@ Never use the question dialog tool.
 
 ## 5. Landing
 
+**How lanes run**
+
+- **One lane folder per run** under `.claude/lanes/<run>/` (gitignored),
+  owned by the lead integrator. It holds the runner (`run.sh` and its
+  `run.conf`), the current-rulings file, the ledger, the briefs, numbered
+  instruction files for builders (section 3), each lane's `HANDOFF.md`, the
+  three registers (ATC-edited), and `logs/` with every run's `.log` and `.exit` file.
+  The landing scheduler and the drift script are not kept in the folder: they
+  are tracked in `.agents/integration/` (see its README) and read the
+  registers and the scheduler's data files from here.
+- **The current-rulings file** is the one copy of the rulings in force for
+  the run, labelled by kind. Every lane reads it on every start and resume;
+  relays point at it instead of restating rulings. Superseded rulings are
+  deleted from it, not struck through.
+- **One branch and worktree per lane**, under `.claude/worktrees/<name>`, cut
+  from the base the integrator names. The custody holder registers the
+  worktree in `run.conf`; the lane runs tests only through the runner
+  (section 7) and never in another lane's worktree or the landing worktree.
+- **Evidence is on disk.** Every run writes a `.log` and an `.exit` file.
+  Lanes and the lead wait on `.exit` files (section 7, "Runners and waits")
+  and judge a lane from git and those files, not from its own summary.
+- **Bugs are registered at once.** Every bug a lane finds goes into the bug
+  register, in scope or not, by writing each bug to an append-only intake
+  file in the run's lane folder; the ATC drains each line into the bug
+  register and marks it drained; the tracking script flags any line left
+  undrained for more than 30 minutes. [I 2026-12-14]
+- **A lane ends with a HANDOFF** (below). Only the lead integrator merges, or
+  the ATC under a named delegation for the lead's current session (section 2).
+- **Tooling and docs.** [M 2026-12-14] Agent tooling and integration docs are
+  not product work: each still comes on its own branch with a register row
+  and a HANDOFF, and the lead merges it on its own checks (its own tests,
+  branch-safety, a private-text check of the added lines) in place of the
+  landing gates and without a booked runway window, then tells the ATC the
+  merge sha.
+- **Proof depth follows risk.** [Lead 2026-12-14] A read-only report tool is
+  proved by its controls (a known positive and a known negative) and by
+  mutants on its verdict logic. It does not get repeated review rounds
+  chasing edge cases nobody has met; an unmet case is recorded as a known
+  limit. A gate that blocks work or changes state keeps the full depth.
+
 **From lane to integrator**
 
-1. Ask the integrator for the base commit and a box slot. Cut one branch per
-   fix, in its own worktree under `.claude/worktrees/`, from that base.
-2. Build, test and commit. Commit validated work at once: an uncommitted tree
-   once held four finished fixes for three hours.
-3. Hand over with a `HANDOFF.md` (contents below). Never merge into the
+1. Get the base commit from the integrator. Cut one branch per fix, in its
+   own worktree under `.claude/worktrees/`, from that base. Tell the ATC
+   when you create the branch, with its base sha.
+2. Build, test (through the runner) and commit. Commit validated work at
+   once: an uncommitted tree once held four finished fixes for three hours.
+3. Hand over with a `HANDOFF.md` (contents below), and copy the ATC on
+   READY. Never merge into the
    integration branch or main.
 4. Prefer small, independent commits that each stand alone. Finished
-   independent commits beat a large set.
-5. When a lane is paused, stop its processes, commit its work locally as WIP
-   on the lane branch (not pushed), record the SHAs and leave a RESUME file in
-   the lane folder.
+   independent commits beat a large set. Before handing off, tidy your own
+   unpublished commits (squash, reorder) so each is a coherent net change
+   that bisects. Record the tree hash before and after (`git rev-parse
+   HEAD^{tree}`): they must match. Never rebase across a merge, and update any
+   SHA you cited. The Bash guard allows `git commit --amend` only while
+   HEAD is on no remote-tracking ref, so a published commit is never amended
+   (section 8).
+5. When the lead pauses a lane, stop its processes, commit its work locally
+   as WIP on the lane branch (not pushed), record the SHAs and leave a RESUME
+   file in the lane folder. Under a command-and-control stop (section 2),
+   leave runs in flight to finish instead: with no lead, nothing is killed.
 
 **What a HANDOFF carries**
 
-- Head SHA, base SHA, files touched.
-- Scoped tests with exit codes, and the selection file you actually ran
-  (section 6).
-- Red on base, measured on an exported base tree.
-- Ruff over all of `src/elspeth` and mypy on changed files, with exits.
-- The mock-discipline gate and every static step of the CI lint job, run
-  verbatim from the current `.github/workflows/ci.yaml`, with exits.
-- Whole-tree gates reached, or one line saying why none are reachable.
-- The review file path, the diff hash before and after the review, and how
-  each finding was settled.
-- The keyless trust-tier finding set compared with the base (not with zero),
-  and allowlist entries that need operator re-signing. Signature churn is an
-  operator obligation; it never blocks a commit.
-- Suite obligations still open: testcontainer, timing-sensitive, end-to-end,
-  Playwright.
-- The composer guidance diff (skill text, tool descriptions), or a statement
-  that the change has no planner-facing effect (section 11).
-- Size pins moved, with before and after. Pins touched, and whether each was
-  kept, narrowed or deleted.
-- "Smaller form chosen for speed": list any shortcut, do not rebuild it.
-- Deliberate behaviour changes and their upgrade note; what stops carrying
-  over.
-- Whether the work spent provider budget.
-- The CHANGELOG entry text block.
+Six items. The lead's landing gates cover the whole tree on the merge
+("Merging into the integration branch"), so a HANDOFF does not repeat them.
+
+1. **What changed and why.** Head SHA, base SHA, files touched. Include the
+   composer guidance diff, or a statement that the change has no
+   planner-facing effect (section 11); pins moved or touched, with before
+   and after and whether each was kept, narrowed or deleted; any shortcut
+   taken for speed; and, for a risk-reviewed change, the review file and how
+   each finding was settled.
+2. **Red on base**, when required (bug fixes and behaviour changes; section
+   6): the named test ids and the log path.
+3. **Scoped tests with exit codes**, the selection you actually ran, and the
+   whole-tree gates it reached (or one line saying why none are reachable).
+4. **Behaviour change and its upgrade-note line**: what a user or operator
+   sees differently, and what stops carrying over; or "none".
+5. **The CHANGELOG entry text block.**
+6. **Open obligations and bugs found.** Operator obligations (allowlist
+   entries needing re-signing, with the keyless trust-tier finding set
+   compared with the base, not with zero; labels to apply); suites not run
+   (testcontainer, timing-sensitive, Playwright, the tutorial); and every bug
+   found, in scope or not.
 
 **Reviewing a HANDOFF (the integrator)**
 
@@ -485,6 +964,8 @@ Never use the question dialog tool.
 - Check the red-on-base log fails at an assertion, not at import.
 - Check the decisive claims from the evidence (logs, a failing assertion, a
   surviving mutant). Do not re-review everything.
+- A finding settled "for a stated scope" is open unless the lead ruled a
+  split (section 9, "When review rounds converge").
 - Check the scoped list was built on the current tip.
 - Check commit messages against section 10 before merging. A pushed message
   cannot be fixed afterwards.
@@ -506,31 +987,43 @@ Never use the question dialog tool.
   `--intent merge` or `--intent push`, in the worktree you are acting in.
   Exit 1 means stop.
 - `git merge --no-ff <sha>` with the message `merge <branch>: <summary>` and
-  your session's trailers. Never rewrite history; merge forward.
+  your session's trailers. Never rewrite landed or pushed history; merge
+  forward.
 - **Stack, then one gate.** [M 2026-11-19] Land all the code on the
   integration branch and land it from there; there are not the resources to
   run a full test suite for each individual fix. Unit tests and other
   relevant tests can still be run. Lanes land with scoped evidence. The
-  integrator runs one wide run and one full gate on the stack.
+  integrator runs its landing gates once per landing on the merged tree, and
+  one full gate on the stack.
+- **The landing gates**, run by the lead integrator once per landing on the
+  merged tree, own every whole-tree check:
+  - the pytest files on the lead's landing-gates list (the architecture and
+    whole-tree gate tests, including the mock-discipline baseline), through
+    the runner;
+  - `ruff check` and `ruff format --check` over the whole tree;
+  - `mypy src`;
+  - the pre-commit hooks at the merge commit, including the elspeth-lints
+    changed-file rules.
+  Before its HANDOFF a lane runs these as CI runs them, with its scoped tests
+  (section 6); the landing gates run them again on the merged tree.
 - **When the tip goes red, nothing else lands** until it is green. [I] If the
-  wide run on a merged tree fails, the lane is not landed: undo the local,
-  unpushed merge (`git reset --keep`) and send the lane back for a fix round.
+  landing gates on a merged tree fail, the lane is not landed: undo the
+  local, unpushed merge (`git reset --keep`) and send the lane back for a fix
+  round. [Lead 2026-12-14] Send the lane the gate's log path and a tally of
+  the failures by error class; the lane diagnoses them.
 - Evidence from a throwaway merge counts only after you have checked its HEAD
-  and tree are what you think they are.
-- **Moving a shared tip.** [I] Before the integration tip moves, message every
-  lead whose runs may read that worktree, name the commit, and wait until
-  each confirms no run is reading it. A `/proc/<pid>/cwd` check is not
-  enough: a harness can read a tree without its cwd there. Record whose
-  evidence ran on which identical tree, and what was not run.
-- **Keep the landing tree clean.** Peers and test agents never write into the
-  integrator's landing worktree. End-to-end configs and specs live in the
-  lane folder. Read-only checks on a peer's tree use
-  `git --no-optional-locks status`.
+  and tree are what you think they are. Record which evidence ran on which
+  tree, and what was not run.
+- **Keep the landing tree clean.** Lanes run only in their own worktrees.
+  Peers and test agents never run in or write into the integrator's landing
+  worktree, so the integrator moves its tip without asking anyone. End-to-end
+  configs and specs live in the lane folder. Read-only checks on a peer's
+  tree use `git --no-optional-locks status`.
 
 **Rebase hygiene**
 
-- [I 2026-11-18] Right after a rebase, run `ruff check src/elspeth` over the
-  whole tree, and mypy the files both sides changed. Why: a textually clean
+- Right after a rebase, run ruff and mypy on the files both sides changed.
+  The landing gates run them over the whole tree. Why: a textually clean
   rebase once dropped an import that newly landed code still used, failing
   eleven tests.
 - Rebuild the scoped test list on the new tip and diff it against the old
@@ -555,29 +1048,33 @@ Never use the question dialog tool.
   open draft PRs: lanes never open PRs, and the integrator opens release PRs.
 - Run `scripts/branch-safety-check.sh --intent push` in the worktree being
   pushed. Never chain it to the push with `;`: a FAIL must stop the push.
-- Branch names that match the CI push patterns (`main`, `master`, `RC*`,
-  `release/**`) start CI. Others do not. A version cut may be held local when
-  its name would start CI before you want it.
+- Pushes to `main`, `master`, and `RC*` start full CI. Release branches
+  qualify through their pull requests to `main`.
 
 **Merging a release to main**
 
-- `main` requires a PR. The ruleset's strict required checks are read from
-  the **push-event CI run on the PR head**; Integration Tests runs only on
-  push events.
-- A PR from a branch outside the push patterns gets no push CI and cannot
-  merge. Push the same SHA to a `release/**` branch as well.
-- Opening a PR starts a second full CI run. Count it before telling peers CI
-  has finished. A full CI run takes about 2.5 hours.
+- `main` requires a PR and passing required checks. For a same-repository
+  `release/**` PR to `main`, add the `ci:run-release` label or mark the draft
+  ready for review to run full CI, including Integration Tests.
+- After pushing another release commit, remove and re-add `ci:run-release`
+  to qualify the updated PR. An existing label does not trigger a new run.
+  Wait for the required checks on the updated PR before merging.
 - Merging to main, and tagging, happen only when the maintainer authorises it
   for that release ([M 2026-11-22] for example, his authorisation to get a
   release onto main at that point). Before the merge: the fixes have landed,
   a leak review of the whole release delta and a README and CHANGELOG
   review have run and their fixes are applied, CI is green on the PR head,
   and the tutorial gate is clean.
-- **Ordinary merge, faithful history.** [M 2026-11-22] Use a full merge: part
-  of the project is a rapid prototype of AI-driven development, so history
-  should be faithful where possible. No squash, no history rewrite to
-  tidy messages. Auto-merge with the merge method works once checks pass.
+- **Ordinary merge; history that bisects.** Use a full merge: part of the
+  project is a rapid prototype of AI-driven development, and with engine,
+  composer and plugin work landing concurrently, history has to support
+  bisection. Faithful history is a preference, not a rule: a commit that only
+  undoes or redoes the one before it records no decision and makes bisection
+  harder. Before handing off, a lane squashes, reorders or rewrites its own
+  unpublished commits so each one is a coherent net change (see "From lane to
+  integrator"). Rewriting landed or pushed history and force-pushing still go
+  to the maintainer (section 2).
+  Auto-merge with the merge method works once checks pass.
 - `gh pr edit` fails on PR bodies; use
   `gh api -X PATCH repos/<owner>/<repo>/pulls/<n>`.
 - **Tags publish images.** A `v*` tag runs the image workflow as it exists at
@@ -592,20 +1089,29 @@ Never use the question dialog tool.
   handover to the next integrator, then declare done to all peers.
   - Hygiene: [M] clean up worktrees and branches, make sure any Dependabot
     updates land, and do general hygiene. Use `scripts/worktree-cleanup.sh`.
-    Land Dependabot through CI. Merged and read-only worktrees and branches
-    go to the lead integrator for verification (section 8).
-  - What is kept: [M 2026-11-30] unlanded product code is surfaced to the
-    maintainer, not deleted. The default presumption for everything else is
-    that once the code has merged to main it needs no further keeping, unless
-    someone brings back a concrete reason. So old plans and old test results
-    for code that has merged to main are deleted, not kept or surfaced. The
-    same goes for proofs, probes, mutants and trial merges for that code.
-  - Decide "merged" semantically, not only by git ancestry: [M 2026-11-30]
+    Land Dependabot through CI. Deleting worktrees and branches is
+    justify-and-concur work (section 8).
+  - What is kept: unlanded product code is kept, unless the lead integrator
+    has verified semantically that the integration branch or main does the
+    same thing or better; then the worse branch may be deleted. Any doubt:
+    keep it and surface it to the maintainer. The default presumption for
+    everything else is that once the code has merged to main it needs no
+    further keeping, unless someone brings back a concrete reason. So old
+    plans and old test results for code that has merged to main are deleted,
+    not kept or surfaced. The same goes for proofs, probes, mutants and trial
+    merges for that code.
+  - Decide "merged" semantically, not only by git ancestry or `git diff`:
     code may have reached main by a cherry-pick or a rework. For a branch
     that git reports as unmerged, compare its changes with main's content.
-    For each behaviour that is not in main, find out why: either it
-    landed in another form, it was removed by design (cite the ruling), or
-    it is unlanded and goes to the maintainer.
+    For each behaviour that is not in main, find out why: either it landed
+    in another form, it was removed by design (cite the ruling), or it is
+    unlanded and is kept. Record each superseded branch in a verdict file,
+    one `branch<TAB>verified-by<TAB>evidence` line per branch, and remove
+    them with `scripts/worktree-cleanup.sh --superseded <file>` (when adding
+    `--delete-branches`, name each branch with `--branch` or narrow with
+    `--path`). The script still keeps a
+    listed tree that is dirty, in use, locked or holds ignored content. An
+    unmerged published remote branch still goes to the maintainer.
   - A tree whose only uncommitted content is byte-identical to files
     committed in main loses nothing on restore. Restore it, then remove it
     through `scripts/worktree-cleanup.sh`; never with a raw `--force`.
@@ -623,6 +1129,11 @@ Never use the question dialog tool.
 - A scoped set is: tests for the touched modules, the new tests, ruff and
   mypy on changed files, and every whole-tree gate whose inputs the change
   could alter. State the selection and its exit codes in the HANDOFF.
+- [Lead 2026-12-14] Before its HANDOFF a lane runs its scoped tests, the
+  landing gates whose files are present, and the CI static steps as CI runs
+  them (ruff, format, mypy and the rest). It does not run the full suite. The
+  lead's landing gates (section 5) run again on the merged tree, which is
+  the tree that can see the most.
 - [Lead 2026-11-24] A branch that touches web worker or lifecycle code,
   `contracts/` or `core/` runs `test_web_landscape_mutation_fencing.py` and
   the fencing inventory before its HANDOFF. Those gates pin whole files by
@@ -634,14 +1145,20 @@ Never use the question dialog tool.
   bound (shared runtime behaviour, contracts, schemas, plugin registration,
   graph construction, test or scan infrastructure) still gets the full suite
   before it is merged for good. The lane says so in its HANDOFF and does not
-  run the suite itself. The integrator schedules that run through the custody
-  holder, normally as the stack's full gate on the local merge, before the
-  stack is pushed. If it fails, the merge is undone (section 5).
-- The full gate is `scripts/full-suite-gate.sh --execute --detach` on a frozen
-  tree. Read `summary.txt`; `frozen=NO` means the run is not evidence. Note
-  that the script defaults to 12 workers (8 with siblings) and a log
-  directory under `/tmp`. Pass `--workers` and `--log-dir` to meet the box
-  rules in section 7.
+  run the suite itself. The integrator schedules that run, normally as the
+  stack's full gate on the local merge, before the stack is pushed. If it
+  fails, the merge is undone (section 5).
+- The full gate is `scripts/full-suite-gate.sh --execute` on a frozen tree.
+  Its default stages are only `ruff,pytest`; pass `--stages` for the rest
+  (mypy, contracts, lints, timing, and testcontainer, which runs serially).
+  Read `summary.txt`; `frozen=NO` means the run is not evidence. The script
+  defaults to 12 workers (8 with siblings): pass `--workers` within the
+  runner's limits. Each run gets a directory under `--log-dir` (default
+  `$ELSPETH_GATE_LOG_DIR` or `~/.pt/gates`, never `/tmp`) that also holds its
+  `TMPDIR` and basetemp. Opt-in `--lock` and `--cores` flags take the
+  runner's lock and core range.
+  Run it with the harness's background-task support; use `--detach` only for
+  a run that must outlive the session.
 - The full-suite gate has no frontend stage. Before a release PR, run the
   frontend checks (unit tests, type check, lint, build) by hand on the final
   tip.
@@ -665,7 +1182,6 @@ missed)
 | Web sessions, composer protocol or the session service | `test_web_reserve_reviewed_contracts.py` and `test_session_db_mutation_authority.py` on the rebased head |
 | A plugin source file | Refresh `source_file_hash` with `scripts/cicd/plugin_hash.py`; run `tests/unit/elspeth_lints/test_plugin_contract_rules.py`, the DAG scenario-corpus contract test and its production-path test |
 | Schema, SQL, session or Landscape persistence, or a lock | `pytest tests/ -m testcontainer -n 0` |
-| Every lane | `tests/unit/test_mock_discipline_baseline.py` and every static step of the CI lint job, verbatim from the current `ci.yaml` |
 
 - The full gate's lints stage is a non-blocking diagnostic. It does not gate
   the CI lint steps.
@@ -678,10 +1194,16 @@ missed)
 
 **Red on base, done right**
 
-- Measure on an exported base tree:
-  `git archive <base> | tar -x -C <lane dir>/base-tree`, copy in only the new
-  or changed test files, and run the named test ids. Expect exit 1 with
-  assertion failures. Exit 2 (failed to collect) is not red on base.
+- Required for bug fixes and behaviour changes only, not for refactors, pin
+  moves or docs.
+- Measure in a detached worktree at the base:
+  `git worktree add --detach <path> <base>`, copy in only the new or changed
+  test files, and run the named test ids with both of that worktree's source
+  roots on the path. Check that `elspeth.__file__` and
+  `elspeth_lints.__file__` resolve inside it (the runner does this check for
+  every worktree in its config).
+  Expect exit 1 with assertion failures. Exit 2 (failed to collect) is not
+  red on base. Remove the worktree afterwards.
   - Why: reverting call sites while keeping new modules once made a test look
     red on base when it could not even import there.
   - Keep imports of new modules out of module scope in red/green test files.
@@ -753,9 +1275,12 @@ missed)
   example `npm ci` in the frontend directory, `npx playwright install
   chromium`) and say what you installed.
 - This never covers `uv pip install` or `uv sync` in a worktree: that clobbers
-  the shared venv. It is not approval to change code or pins. If the shared
-  venv's installed metadata lags the release version, leave it; refreshing it
-  is the maintainer's call.
+  the shared venv. It is not approval to change code or pins.
+- When the shared venv's installed metadata lags the release version (after a
+  version bump, or when it points at a worktree), any lane may refresh it
+  from the main checkout with `uv pip install --no-deps -e .`, then check
+  that `importlib.metadata.version('elspeth')` matches `pyproject.toml`.
+  Stale metadata has produced false test failures.
 - A browser test suite with no `node_modules` fails as file-not-found. That is
   environmental.
 
@@ -784,49 +1309,64 @@ run, the Codex sandboxes and the self-hosted CI runners share its CPU, memory
 and disk. The custody-holding integrator sets its limits; the rules below are
 the integrator's order rules [I] unless marked [M].
 
-**Current limits** [I 2026-11-22]
+**Limits**
 
-- One broad test run at a time across all sessions, and only through the
-  custody holder.
-- At most `-n 4` workers per run.
+- The box limits (worker cap, core range, most test paths per run) live in
+  one place: the runner's config file, `run.conf`. This book does not restate
+  the numbers. When the limits change, the custody holder changes `run.conf`,
+  and the next run picks them up.
+- One broad test run at a time across all sessions.
+- Run tests through the runner. Ask the custody holder only for exceptions:
+  more than one broad run, exclusive use of the box, or a run outside the
+  runner.
 - At least 12 GB of memory available (`free -g`, the "available" column)
   before a broad run starts. [M 2026-11-23] The figure means memory; the disk
   shortage that once also applied has been fixed. Still read `df -h /` before
   a broad run, and stop if the disk is nearly full.
-- Short named-file runs (under 5 minutes, at most `-n 2`) take a short lock.
-  Longer runs take the long lock, granted by the custody holder.
-- New lanes get a short-lock-only limit, pinned to a core range with
-  `taskset`, until the custody holder raises it.
 - Static checks take no lock.
 
 **Locks**
 
-- Every session takes the shared lock files (`box-pytest.lock` for long runs,
-  `box-short*.lock` for short ones). A per-session cap does not add up to a
+- The runner takes the shared box lock (and so does the full gate with its
+  opt-in `--lock` flag). A per-session cap does not add up to a
   machine cap.
-- Copy the lock path from the custody holder's current instruction. Why: a
-  brief once used a different path for the same lock name, and runs went
-  unserialised for a day.
-- Measure the machine total with `ps` before granting slots.
+- Use the lock path the runner uses. Why: a brief once used a
+  different path for the same lock name, and runs went unserialised for a
+  day.
+- Measure the machine total with `ps` before granting an exception.
 
 **The coordinator owns the runner**
 
-- Before dispatching a build agent, the lead writes the lane's `run.sh`
-  itself. It hardcodes the lock, the `taskset` core range, the worker cap and
-  the stop-file check. It refuses arguments that exceed the limit, including
-  wide directories, non-test paths and no path at all (pytest then runs the
-  whole suite). It is marked coordinator-owned; the agent may not edit it or
-  run tests outside it. Test its refusals before the agent's first run.
-- Why: a briefed builder still wrote its own runner and launched a 75-minute
-  run on the long lock during a release gate. A limit in prose can be lost or
-  reasoned away.
-- When the box limit changes, change the runner, not only the brief.
+- The custody holder owns one runner, `run.sh`, with its config `run.conf`
+  beside it, and every lane runs tests through it:
+  `run.sh <lane> <label> <test files...>`. The runner reads `run.conf` (the
+  lane-to-worktree map, worker cap, core range, path limit) at the start of
+  every call. It takes the shared lock, pins to the core range with
+  `taskset`, checks the stop file before starting and again once it holds
+  the lock, checks that `elspeth` and `elspeth_lints` import from the lane's
+  worktree, and writes `logs/<label>-<timestamp>.log` and a `.exit` file
+  beside it. It deletes its basetemp on exit 0.
+- It refuses no path at all (pytest would run the whole suite), directories,
+  paths outside `tests/`, globs and more paths than the limit. Every refusal
+  writes a `.exit` file with exit 2, and a stop writes one with exit 4, so a
+  chain that checks exit files sees it fail. Test its refusals after changing
+  it.
+- The runner is coordinator-owned: lanes and builders may not edit it or run
+  tests outside it. Why: a briefed builder once wrote its own runner and
+  launched a 75-minute run on the long lock during a release gate. A limit
+  in prose can be lost or reasoned away.
+- The custody holder may change the runner or its config at any time. Swap
+  the script by writing the new version to a file in the same directory and
+  `mv`-ing it over the old one: the rename is atomic, so a run already
+  reading the old copy is unaffected. Never edit a running script in place:
+  bash reads a script as it runs, so an in-place edit makes the running copy
+  execute shifted bytes.
 
 **Temp and disk**
 
 - [M 2026-11-19] Get rid of the tmpfs and just use the SSD. Every test
   or tool run, and every brief, exports `TMPDIR=~/.pt/<session>/<lane>`.
-  Pytest `--basetemp` and exported base trees go there or in the lane folder.
+  Pytest `--basetemp` goes there or in the lane folder.
   Nothing new goes under `/tmp`.
 - `~/.pt/<session>/<lane>` is the one exception to AGENTS.md's "inside the
   project folder" rule, and it is for temp files only. It is on disk, outside
@@ -849,11 +1389,13 @@ the integrator's order rules [I] unless marked [M].
   closes it. Delete means delete: look at each item; proofs, probes, test
   evidence and landed content go, with no bundles or archives. The deletion
   rules in section 8 apply.
-- [M 2026-11-30] Keep only unlanded product code, or an item that a named
-  pending decision depends on, and move what is kept off the SSD to the SATA
-  bulk disk; the custody holder names the target directory. Move a kept
-  worktree with `git worktree move`, so git's registration follows it, and
-  check `git worktree list` afterwards.
+- The verbatim log lives in its own private folder outside every run folder.
+  It survives release cleanup, which never touches it.
+- [M 2026-11-30] Of the retired lane's items, keep only unlanded product code
+  or an item that a named pending decision depends on. Move kept items off
+  the SSD to the SATA bulk disk. The custody holder names the target
+  directory. Use `git worktree move` for a kept worktree so git's
+  registration follows it, and check `git worktree list` afterwards.
 - Why: the SSD also holds the CI runners' working space. On 2026-11-30 it ran
   out of space during a release CI and failed the running jobs; lane folders
   and worktrees under `.claude/` held about 47 GB of it.
@@ -861,27 +1403,38 @@ the integrator's order rules [I] unless marked [M].
 **Runners and waits**
 
 - **Stop files.** Every chained runner checks a stop file between batches
-  (`[ -f "$LANE/STOP" ] && exit 0`) and names the stop path in its first
-  report. When a hold arrives, read each running chain's script to confirm the
-  check exists before telling the integrator the hold is honoured.
-- **Never edit a running script.** Bash reads a script as it runs; an in-place
-  edit makes the running copy execute shifted bytes. Write the new script to
-  a temp file in the same directory and `mv` it over the old one. Check `ps`
-  for its runs in the same command as the swap.
+  and stops on a missing or non-zero `.exit` file. It names the stop path in
+  its first report. When a hold arrives, read each running chain's script to
+  confirm the check exists before telling the integrator the hold is
+  honoured.
+- **No pgrep waiters.** `until ! pgrep -f X` matches its own command line and
+  never exits. Wait on an `.exit` file the run writes, on `$!` polled with
+  `kill -0`, or with the harness's background-task notification. Never start
+  a waiter with its cwd inside a worktree you will want to remove.
+- **`scripts/wait-for`** replaces hand-written waiters and is the way to
+  wait: `--exit-file <path>`, `--pid`, `--lock` or `--file`, with optional
+  `--stop-file`, `--interval` and `--max-wait`. It never matches its own
+  command line and prints why it stopped: exit 0 means the condition was
+  met, 4 the stop file appeared, 124 the maximum wait passed (it reports and
+  leaves the run alone), 2 a usage error.
+- **Stopping your own run.** The runner starts each run in its own process
+  group and writes `<log>.pid` (pid, pgid, start time, cwd).
+  `scripts/stop-run --pidfile <file>` stops only that process group, checks
+  the recorded identity first (`--dry-run` lists the members and signals
+  nothing), and exits 0 when the group is gone, 5 if any process survives
+  the grace period, 2 if it refuses (nothing signalled). Stopping your own run that way needs no concurrence;
+  anything else, including another session's processes, is
+  justify-and-concur work (section 8).
 - **No `timeout` wrappers or watchdogs.** Self-stopping wrappers count as
   kills (section 8), and a stopped pytest can leave orphans. Put this line
   verbatim in every builder brief: "Never wrap a command in `timeout` or any
   self-terminating watchdog; if a run must stop, ask your session." Tests
   turn a hang into an in-process failure (a daemon helper thread with a
   bounded join, then assert).
-- **No pgrep waiters.** `until ! pgrep -f X` matches its own command line and
-  never exits. Wait on an `.exit` file the run writes, or on `$!` polled with
-  `kill -0`. Never start a waiter with its cwd inside a worktree you will
-  want to remove.
-- **Poll the disk, not messages.** Task notifications get lost. While agents
-  run, check every lane folder about every 30 minutes for new `.exit` files,
-  write times and processes (`/proc/*/cwd`). Wake an idle agent with the
-  measured state. Why: four agents once idled three hours on lost
+- **Poll the disk, not only messages.** Task notifications get lost. While
+  agents run and no waiter covers a run, check lane folders for new `.exit`
+  files, write times and processes (`/proc/*/cwd`), and wake an idle agent
+  with the measured state. Why: four agents once idled three hours on lost
   notifications with all work uncommitted.
 - **Holds.** When the custody holder sets a hold, running rounds finish and
   nothing new launches until it clears. A hold set by the maintainer clears
@@ -898,8 +1451,10 @@ the integrator's order rules [I] unless marked [M].
 - The self-hosted CI runners run on the box and are limited by disk writes.
   [M] Do not re-enable extra runners or raise CI parallelism without asking
   the maintainer. Prefer more workers per job over more concurrent jobs.
-- While the full gate or a release's CI runs, peers stay at `-n 2`, one run at
-  a time, with no broad runs, no Playwright suites and no new Codex launches.
+- While the full gate or a release's CI runs, peers run one run at a time,
+  through the runner, at the reduced worker cap the custody holder sets in
+  its config, with no broad runs, no Playwright suites and no new Codex
+  launches.
 - [M, recorded for one release] When it is pushed, all local testing must
   stop until CI clears. Ask the custody holder whether this applies to
   the push you are making.
@@ -909,91 +1464,139 @@ the integrator's order rules [I] unless marked [M].
 
 ## 8. Processes and CI
 
-**The two-person rule**
+**Justify and concur**
 
-- [M 2026-11-19] Agents must get independent verification from a peer before
-  terminating processes.
-- [M 2026-11-23] An agent that can convince a peer that a process-destructive
-  change (one that is relatively easily reversed in any case) is valid, and
-  gets authority to kill, is allowed to do so. This was always the rule, and
-  it is not limited to tests.
-- [M 2026-11-23] All process kills go through the lead integrator. So a kill
-  needs a case made to the **lead integrator** (a session, never your own
-  subagent) and its explicit authority; any other peer is not enough. Then no
-  maintainer approval is needed. With no identifiable lead integrator,
-  nothing is killed.
-- **The checker.** In this section "the checker" means the lead integrator,
-  or, for the lead integrator's own kills, cancels, deletions and closes, the
-  most relevant agent available or a fresh independent reviewer (see "The
-  lead integrator's own close-outs" below).
+Routine destructive work on something you do not own, or cannot cheaply
+undo, needs a written case and an independent concurrence before it runs.
+The case shows the command is required, correct and proportionate; the
+concurrence shows a second agent re-checked every fact the case relies on.
+Together they are what gives the harness's action classifier the confidence
+to let the command run. The intent is to catch mistakes, not to police: no
+agent is presumed hostile.
+
+- **Scope.** Actions the agent does not own or cannot cheaply undo: process
+  kills, CI cancels on the self-hosted runners, cleanup and deletion
+  (worktrees, branches, lane folders, temp that is not yours), stopping or
+  changing another session's work, and changes to shared state. Tailor the
+  facts you state to the task.
+- **Exempt.** Your own, cheaply reversible actions need neither a case nor a
+  concurrence: stopping your own run with `scripts/stop-run`, stopping your
+  own harness task through the harness, deleting your own basetemp, tidying
+  your own unpublished commits in your own worktree.
+- **The concurring agent** is the agent with the most context. For a lane,
+  that is the lead integrator (a session, never your own subagent); any other
+  peer is not enough. For the lead integrator's own kills, cancels, deletions
+  and close-outs, it is the most relevant agent available, or a fresh
+  independent reviewer started for the purpose. With no identifiable lead
+  integrator, nothing is killed or deleted. In this section "the checker"
+  means the concurring agent.
+- **The full exchange, never shortened.** The ceremony is what makes it
+  work, so neither side summarises.
+  1. The requester states the exact command as it will run; why it is
+     **required**; why it is **correct**, as a list of the facts it relies
+     on, each with the evidence that shows it (the command run and its
+     output); and why it is **proportionate** (the smallest action that
+     works).
+  2. The checker re-checks each fact independently, with its own evidence,
+     and replies: "I confirmed <facts>; therefore <exact command> is correct,
+     required and proportionate." If any fact does not hold, it objects and
+     names that fact.
+  3. The requester re-checks identity immediately before running (for a
+     process, its start time), runs exactly the concurred command, and
+     reports the outcome to the checker. A changed command needs a new
+     exchange.
+- **The limit.** Justify-and-concur is for routine destructive work. It
+  never unlocks an action class the harness classifier refuses on its own
+  threat model (data exfiltration, for example); those are not attempted.
+  Nor does it replace the maintainer for hard-to-reverse actions (below).
+
+Send the exchange as messages, or write it to the lane folder and point the
+message at it. Template:
+
+```text
+REQUEST <label>  from <listed name>  to <checker>
+Command (exact, as it will run):
+  <command>
+Required (why it must happen, and what happens if it does not):
+  <reason>
+Correct (each fact the command relies on, with its evidence):
+  F1 <fact>        evidence: <command run> -> <output>
+  F2 <fact>        evidence: <command run> -> <output>
+Proportionate (why this is the smallest action that works):
+  <reason, e.g. gentlest signal, exact PIDs, one branch>
+
+CONCURRENCE <label>  from <checker>  to <requester>
+Re-checked with my own evidence:
+  F1 <fact>        my evidence: <command run> -> <output>
+  F2 <fact>        my evidence: <command run> -> <output>
+I confirmed F1 <fact> and F2 <fact>; therefore <exact command> is correct,
+required and proportionate.
+
+OBJECTION <label>  from <checker>  to <requester>
+F<n> <fact> did not hold: <command run> -> <output>. Do not run <command>.
+```
+
 - **CI is a process.** [M 2026-11-23] He does not see how locally hosted CI
   could be anything other than part of that. A CI cancel on the self-hosted
   runners falls under this rule; do not ask the maintainer.
-- **End-of-work cleanup.** [M 2026-11-23] The deletion rule (the no lone zone
-  rule) extends to ordinary deletion of worktrees and branches at the end of
-  a line of effort, when the work has merged into the release branch or was
-  a read-only activity. [M 2026-11-23] The rule names the lead integrator
-  explicitly as the peer, in line with the rule that no lead integrator
-  means everything stops. So make the case to the **lead
-  integrator** and get its explicit authority; any other peer is not enough.
-  With no identifiable lead integrator, nothing is deleted.
+- **End-of-work cleanup.** Deleting worktrees and branches at the end of a
+  line of effort, when the work has merged or was a read-only activity, is
+  justify-and-concur work with the lead integrator as the checker.
 - **Merged means durable anywhere.** [M 2026-11-23], asked whether this covers
   the integration branch: yes; branches that are no longer required, because
   the work is durable in another branch, need not be kept in duplicate or
   triplicate. Reading (the lead integrator's): durable means pushed to
   origin. A containing branch that exists only locally does not count.
-- **The lead integrator's own close-outs.** [M 2026-11-23] When the lead
-  integrator wants to close out a position (a process, a run or anything
-  else), it gets agreement from the most relevant agent available, or starts
-  a new one to review it independently. The intent is to stop accidental
-  error; there is no presumption that the agent is hostile. So for its own
-  kills, cancels, deletions and closes, the lead integrator gets agreement
-  from the most relevant agent available, or from a fresh independent
-  reviewer. Keep it proportionate: the check catches mistakes; it does not
-  police.
-- **What the lead integrator checks before a deletion.** Reading (the lead
-  integrator's): it checks
+- **The facts a deletion case states.** One of:
   - merged: the tip is an ancestor of a pushed branch that holds the work
     (`git merge-base --is-ancestor <tip> origin/<branch>`, against the origin
     ref after a fetch); for a squash or rebuild, the content difference
     against that pushed branch is zero, or only what the landing integrator
     recorded;
   - read-only: no commits or unique content beyond its base;
-  - every tree: clean `git status`, ignored content inspected and not needed,
-    and not in use.
-  Then use `scripts/worktree-cleanup.sh`, or a plain `git worktree remove` (no
-  force), then delete the branch with `git branch -D` gated in the same
-  command by a fresh fetch and `git merge-base --is-ancestor <tip>
-  origin/<branch>`, and report each tip hash.
-  - Why: `git branch -d` tests against the checkout's own HEAD or the
-    branch's upstream, not the branch that holds the work, so it refuses a
-    lane branch whose tip is in the integration branch.
+  - superseded (the lead integrator decides): verified semantically, not
+    just by `git diff` or cherry-pick, that the integration branch or main
+    does the same thing or better (section 5, "Closing order");
+  and for every tree: clean `git status`, ignored content inspected and not
+  needed, and not in use.
+  [Lead 2026-12-14] Then use `scripts/worktree-cleanup.sh`, never a raw
+  `git branch -d`/`-D` or `git worktree remove`: a landed branch with
+  `--delete-branches` and `--branch`, a superseded one through a
+  `--superseded <file>` verdict (one branch per file, or every branch named
+  in one run). Report each tip hash.
+  - Why: the script checks that a branch has landed or carries a recorded
+    verdict before it deletes anything; a raw delete skips those checks.
 - **Hard to reverse stays with the maintainer:** deleting data or volumes,
-  deleting unlanded product code (section 5 says what is deleted without
-  asking), deleting an unmerged published remote
-  branch, wiping shared state, and anything the lead integrator, or for its
-  own close-outs the agent reviewing them, is unsure of.
+  deleting unlanded product code that nothing supersedes, deleting an
+  unmerged published remote branch, wiping shared state, and anything the
+  checker is unsure of.
 - Why: a parent-PID walk once sent SIGTERM to every session on the box. Single
   sessions have also misattributed runs and mistaken their own `pgrep` shell
   for a new run. The safeguard is the second pair of eyes.
 
 **How to kill a process**
 
-1. Take a read-only snapshot: pid, ppid, age, cwd, command line, children,
-   lock holders, and `/proc/<pid>/task/*/wchan`.
-2. Send the checker the exact PIDs, each with its command line, cwd, parent
-   and age, and why each is yours.
-3. The checker checks with its own `ps` and `/proc/<pid>/cwd`, then confirms
-   or objects, and grants authority.
-4. Re-check each PID's identity immediately before signalling.
+Your own run stopped with `scripts/stop-run` needs none of
+this. For any other process:
+
+1. Take a read-only snapshot: pid, ppid, start time, cwd, command line,
+   children, lock holders, and `/proc/<pid>/task/*/wchan`.
+2. Send the checker a justify-and-concur request: the exact kill command,
+   and for each PID the facts (command line, cwd, parent, start time, why it
+   is the process you mean) with the evidence that shows them.
+3. The checker re-checks each fact with its own `ps` and `/proc/<pid>/cwd`,
+   then concurs in the full form or objects.
+4. Re-check each PID's identity (its start time) immediately before
+   signalling.
 5. Signal only the confirmed PIDs. Use the gentlest signal that works
    (SIGINT lets pytest tear down), one signal, then re-check. Escalate to
-   SIGTERM, then SIGKILL, only with the checker's concurrence. A pytest whose
-   event loop absorbs SIGINT needs SIGTERM.
+   SIGTERM, then SIGKILL, only with the checker's concurrence (name the
+   escalation in the request if you expect it). A pytest whose event loop
+   absorbs SIGINT needs SIGTERM.
 6. After-check: every confirmed PID is gone, its children exited with it,
    ports are free and the tree status is unchanged. Report what was stopped.
-   A kill made without the checker's check is disclosed with exact PIDs, time
-   and signal.
+   A kill made without a concurrence is disclosed with exact PIDs, time and
+   signal.
 
 - Exact PIDs only. Never walk from a parent: an orphan's parent is PID 1.
   Never kill by pattern (`pkill -f`). Refuse any PID at or below 1 and any
@@ -1003,14 +1606,23 @@ the integrator's order rules [I] unless marked [M].
   `.claude/hooks/bash_guard.py`, run before every Bash tool command, refuses
   `pkill`, `killall`, `kill -1`, `kill 0`, `kill -- -PGID`, `kill $(...)`,
   `xargs kill` and `killpg`, including behind wrappers such as `sudo`,
-  `timeout`, `bash -c` or `eval`, and points here. It also refuses
-  `git commit --amend` and, [M 2026-11-23] blocked at his request because a
-  few early losses happened that way, both `git checkout -- <path>` and
-  `git checkout <ref> -- <path>`, which overwrite uncommitted work. It checks
-  only what the shell would run: quoted text, heredoc bodies and comments
-  are ignored, so a commit message or a grep that mentions these commands
-  still runs. A kill of explicit numeric PIDs (`kill -TERM 12345`) still
-  runs. The guard is a backstop for slips, not a lock: it does not see
+  `timeout`, `bash -c` or `eval`, and points here. Python run with `-c` or
+  fed by a heredoc is parsed, so code that calls a group kill is refused
+  and code that only mentions one runs. It refuses `git commit --amend` only
+  when HEAD is published (on a remote-tracking ref, or pushed earlier in the
+  same command line); amending unpublished work runs. [M 2026-11-23] Blocked
+  at his request because a few early losses happened that way, git commands
+  that discard working-tree changes are refused in the main checkout, which
+  sessions share: `checkout -- <path>` and `checkout <ref> -- <path>`,
+  `checkout .` and `checkout -f`, `restore` (except `--staged` alone),
+  `reset --hard`, `stash` (except `list` and `show`) and `clean` (except
+  `-n`). In a worktree they run. A target the guard cannot read (a variable
+  or a `$(...)` substitution) counts as the main checkout: name it literally
+  (`git -C <absolute worktree path> ...`) or run the command from inside the
+  worktree. It checks only what the shell would run: quoted text, comments
+  and heredoc bodies that no shell or Python reads are ignored, so a commit
+  message or a grep that mentions these commands still runs. A kill of
+  explicit numeric PIDs (`kill -TERM 12345`) still runs. The guard is a backstop for slips, not a lock: it does not see
   Codex, scripts that stop their own children, or commands typed by hand, so
   this procedure still applies to all of them. If the script is missing,
   commands run unguarded with a warning ([M 2026-11-23] a warning is
@@ -1019,23 +1631,24 @@ the integrator's order rules [I] unless marked [M].
   lead integrator so the guard can be fixed.
 - For an orphan, stop its shell first, then pytest, so its cleanup step
   cannot delete a live run's files.
-- A script that stops its own children counts: name the PIDs to the checker
-  before the run, or have the script print them and wait.
-- An order to another session to stop work includes the checker's check.
-- **Subagents never kill.** They send the PID table to their lead, who relays
-  it to the checker and returns the confirmation. Put this in every brief.
-- Reading: stopping one of your own harness tasks through the harness is not
-  a PID kill. If unsure, ask the checker anyway.
+- A script that stops processes other than its own run counts: name the
+  PIDs in a request before the run, or have the script print them and wait.
+- An order to another session to stop work is justify-and-concur work.
+- **Subagents never kill.** They send the PID table to the session that dispatched them, which makes
+  the request to the checker and returns the concurrence. Put this in every
+  brief.
+- Stopping one of your own harness tasks through the harness is not a PID
+  kill. If unsure, ask the checker anyway.
 
 **CI cancels**
 
-- Cancelling runs on superseded SHAs and Dependabot runs is routine, with the
-  checker's authority.
+- Cancelling runs on superseded SHAs and Dependabot runs is routine
+  justify-and-concur work.
 - Keep both CI runs on the current PR head, and main's post-merge push CI.
   Cancelling the first blocks the merge; cancelling the second blocks the
   image publish. Both are undoable (`gh run rerun <id> --failed`), but a
   re-run costs up to about 2.5 hours. Cancel them only when the box must shed
-  load, with the checker's authority, and re-run before merging or tagging.
+  load, with the checker's concurrence, and re-run before merging or tagging.
   [I; on 2026-11-23 the maintainer replied to this alignment with the
   order-rules ruling in section 2]
   - This replaced "never cancel push CI on a PR head or main". The cost
@@ -1048,14 +1661,26 @@ the integrator's order rules [I] unless marked [M].
 
 **The current model rule**
 
-- [M 2026-11-21] The top-tier review model (named in memory) is for complex
-  review only. Regular work (ordinary review, coordination) runs on Claude
-  Opus. Building and running runs on Codex.
-- **Design and wording.** [M 2026-11-23] Wording still counts as design and
-  should be done by the design agent of the time. Which agent that is
-  depends on available tokens: an external agent, Opus, or a higher-tier
-  model. Composer instruction text (skill, tool descriptions, hints) is design
-  work. When unsure which design agent is current, ask.
+- The maintainer sets the model rule and memory holds its current form,
+  with model ids and efforts. In outline: building, running and measuring
+  run on Codex; orchestration and review run on Claude Opus at high effort or
+  above; the top-tier review model is kept for the highest-value final
+  review only, at medium effort.
+- **The leadership team's own work.** [M 2026-12-14] The leadership team may
+  use Claude Opus and Sonnet for hands and feet, to use the harness more
+  effectively (for example, complex workflows rather than a CLI call to
+  Codex). This is permanent. [M 2026-12-14] A product work package is
+  implemented by a lane on Codex sol; Claude orchestrates and reviews. A
+  support role never runs a package itself.
+  - Why: [M 2026-12-14] the leadership roles are more complex and may need to
+    work closely with subagents (retasking, reviving them), which needs the
+    harness's tighter integration. Lane work, debugging and other complex
+    tasks included, comes in larger chunks of work that suit Codex;
+    leadership work needs the tighter subagent integration.
+- **Design and wording.** [M 2026-12-13] There is no special author for
+  composer instruction text (skill, tool descriptions, hints); it is written
+  under the ordinary model rule above, with the change it belongs to. Earlier
+  special-author rules are revoked.
 - New dispatches follow the rule. In-flight agents finish as they are. Do not
   interrupt a builder mid-change to switch model; its next task goes to a new
   agent briefed from the lane files.
@@ -1067,15 +1692,20 @@ the integrator's order rules [I] unless marked [M].
 Every brief names:
 
 - the integrator, by listed name;
+- the ATC, by listed name, to be told of the branch and copied on every new
+  sha, on READY and on every bug; and the command-and-control stop rule
+  (section 2), verbatim;
 - the scope, files, and what not to change;
 - acceptance: red on base, green on the lane, the named tests;
-- where to write findings: a file, returning only the path and a short
-  summary (AGENTS.md § Subagent Reporting). A durable deliverable goes to a
-  tracked path under `docs/`, checked with `git check-ignore -v`;
+- where to write findings: a file in the lane folder, returning only the
+  path and a short summary (AGENTS.md § Subagent Reporting). The planning
+  and review paths under `docs/` are gitignored; a deliverable meant to be
+  tracked goes only to a path that `git check-ignore -v` shows is not
+  ignored;
 - the allowed write locations, and that the tree must be clean at the end;
-- the box rules: lock, worker cap, `TMPDIR` and basetemp under
-  `~/.pt/<session>/<lane>`, prune on green, stop file, the coordinator-owned
-  runner;
+- the box rules: tests only through the runner (`run.sh <lane> <label>
+  <files>`), `TMPDIR` under `~/.pt/<session>/<lane>`, prune on green, the
+  stop file, waits on `.exit` files;
 - the no-`timeout` line and the no-kill rule, verbatim;
 - no memory writes, no CHANGELOG edits, no `--no-verify`, no suppressions;
 - that any session schema epoch or CHECK constraint change is named in the
@@ -1086,14 +1716,56 @@ Every brief names:
 
 - Brief a reviewer with the code, not with your conclusion. Review is
   independent only when the context is.
-- A reviewer must not edit. Hash the diff before and after
-  (`git diff HEAD | sha256sum`); a changed hash voids the review.
+- Review scaled to risk. Mechanical changes (pin moves, renames, dead code,
+  docs) get the author's diff check only, with no review file. A risk review
+  is written to a file. The reviewer must not edit; when the reviewer can
+  write, hash the diff before and after (`git diff HEAD | sha256sum`), and a
+  changed hash voids the review.
 - Treat a subagent's decisive claims as claims. Verify them from the evidence
   before you hand off. Record each finding as CONFIRMED or REJECTED with
   evidence; only confirmed findings get a fix round.
 - A "no finding" from a weak reviewer is not assurance on its own.
-- Read-only subagents take no box slot. A subagent that runs pytest, a build
-  or Docker counts as a lane on the box.
+- Read-only subagents use no box resources. A subagent that runs pytest
+  runs it through the runner; one that runs a build or Docker counts as a
+  lane on the box.
+
+**When review rounds converge** [I]
+
+A package can loop: each fix round closes findings "for a stated scope",
+and the next review re-registers the remainder as new findings. These
+rules stop the loop without capping rounds.
+
+- **Closed or open, nothing between.** A fix round reports each finding as
+  closed or open. "Closed for a stated scope" is open: record the part that
+  is closed and name what remains. The one exception is a split the lead
+  rules. The remainder becomes its own registered row, with an owner and a
+  priority, and the original closes, citing the split.
+- **Close the class.** [M 2026-12-07] Sweep for related bugs; do not fix
+  each instance alone. Before fixing, the builder states the invariant the
+  finding breaks and sweeps for every same-shape site from a measured list,
+  not from the reviewer's examples. It fixes each site or registers it, and
+  adds a test or gate that fails on a new instance, proved by one planted
+  mutation.
+- **Review the class.** The next review's brief carries the previous
+  round's class statements. The reviewer checks each class is closed across
+  the tree the package touches, not only the changed lines. This is still
+  not a re-review of everything (section 5): the scope is the named classes.
+- **Escalate on residuals.** After each review, the ATC measures the
+  residual share: findings that reopen or extend one the previous round
+  claimed closed or partial, divided by all findings. At 50% or more, no
+  fix round is dispatched automatically. The lead decides:
+  - an architect shape re-check, by a reviewer not anchored on the earlier
+    rounds;
+  - a ruled split; or
+  - another round, with its reason.
+  The 50% figure is a starting value, to be revisited as data accumulates.
+- **No cap.** [M 2026-12-13] There may be several final reviews before a
+  package lands. These rules apply at every review step, the final review
+  included. A finding left open there cannot land as closed while it is
+  P0-P2 ([M 2026-12-13] no release ships with P0-P2 open).
+- **Measure it.** The ATC's status record for each package carries, per
+  round: the findings, the residual share, the open count and a dated ETA.
+  The rule is judged by the residual share falling, not by raw counts.
 
 **Codex specifics** (live while Codex does hands and feet)
 
@@ -1105,16 +1777,16 @@ Every brief names:
   analyses and reviews at medium reasoning effort at least, high for
   important code (credentials, persistence, provider request building,
   audit). The model ids are in memory.
-- Ask the custody holder before every Codex launch. A granted slot belongs to
-  the lane through its whole build-review-fix loop.
+- A Codex launch needs no slot; its tests go through the runner like any
+  lane's. Ask the custody holder only for an exception (section 7).
 - Codex runs pytest only on named test files, never a directory, and stops
   rather than start anything expected to take more than a few minutes. Broad
   gates run outside the sandbox.
 - The sandbox has no network sockets. Socket tests are "not run (sandbox)",
   never "failed". Exclude known socket-server tests from Codex runs.
 - The orchestrating session commits; Codex never does.
-- After each round, list leftover sandbox processes and stop stale ones under
-  the checker's authority (section 8).
+- After each round, list leftover sandbox processes and stop stale ones with
+  the checker's concurrence (section 8).
 - Codex review findings are claims: check them cheaply from the evidence.
   Spawn a stronger reviewer only when the evidence cannot settle one, and say
   why.
@@ -1122,19 +1794,21 @@ Every brief names:
   stop and tell the integrator. Never reword a brief to get around it. Ask
   the integrator which review route to use instead (for example, the repo's
   `red-team` agent), and say which models ran.
-- Detailed lane mechanics (brief, review prompt structure, fix rounds) are in
-  the integrator's process document; defer to it where it is newer.
+- Lane mechanics are in section 5, "How lanes run".
 
 ## 10. Public text and security
 
 The repository is **public**. "Tracked text" means files, commit messages, PR
-bodies, issues, and summary lists of entry titles.
+bodies, issues, and summary lists of entry titles. Commit messages may
+include the harness attribution trailer.
 
 **Never put in tracked text**
 
 - the names of deployments, their environments, their organisations or their
   users;
-- internal session names, lane names, personal names or account names;
+- agent and lane session names, and personal or account names. Generic
+  template labels in launch lines and examples, such as
+  "Lane A", "ATC" or "Integration Lead", are allowed;
 - `/home/<user>` or `/Users/<user>` paths (write `~/.pt/<session>/<lane>` or
   `<repo>/...`);
 - any description of how a control, guard, approval, redaction or admission
@@ -1164,8 +1838,9 @@ bodies, issues, and summary lists of entry titles.
 - Only the maintainer decides on security risk.
 - Never rewrite pushed history to fix a leak without the maintainer's
   decision. Fix the tip files and keep new text clean.
-- Faithful history does not relax new text: commit messages stay plain, and
-  the integrator checks builders' messages before merging.
+- Tidying your own unpublished commits does not relax new text: commit
+  messages stay plain, and the integrator checks builders' messages before
+  merging.
 - Ported outside scripts are rewritten as repository tools with parameters and
   no personal details.
 
@@ -1208,9 +1883,9 @@ and there are no tutorial-special paths. Read them there.
   composer. Every HANDOFF names its composer guidance diff, and the skill
   tool-inventory drift check passes. Guidance teaches; it never authors
   structure.
-- Model-facing text is written by the design agent of the time (section 9),
-  as a set, briefed on the whole issue. The HANDOFF shows before and after,
-  the pin's measured change, and the angles considered.
+- Model-facing text is written under the ordinary model rule (section 9), as
+  a set, briefed on the whole issue. The HANDOFF shows before and after, the
+  pin's measured change, and the angles considered.
 - The static skill names no installation-specific plugin. Installation facts
   go in the overlay or in server hints.
 - Server hints to the model are a few lines of facts, never graph data, whole
@@ -1220,52 +1895,68 @@ and there are no tutorial-special paths. Read them there.
 
 **Starting or resuming a lane**
 
-- [ ] Identify your release's integrator by listed name. None? Stop and ask
-      the maintainer.
-- [ ] Get the base commit and a box slot from the integrator or the custody
-      holder.
+- [ ] Identify your release's integrator and the ATC by listed name. Either
+      not listed by session name, or has not answered a message within 30
+      minutes? Stop (section 2, "Command and control"), commit WIP, write a
+      RESUME note and tell the maintainer.
+- [ ] Get the base commit from the integrator.
+- [ ] Tell the ATC when you create the branch; copy it on every new sha, on
+      READY and on every bug.
+- [ ] A stop file in the run's lane folder means a general halt: start
+      nothing, and wait for the lead or the maintainer to lift it.
 - [ ] Create a worktree under `.claude/worktrees/`, link `.venv`, and confirm
       `elspeth.__file__` resolves inside it, with both source roots on
       PYTHONPATH (section 6).
 - [ ] If the lane runs browser or frontend tests, link
       `src/elspeth/web/frontend/node_modules` from the main checkout, only
       when `package-lock.json` is byte-identical to the main checkout's.
-      `--link-venv` does not do this, and a missing module shows up as
-      failing tests, not as a setup error.
+      This is a practice learned from a measured failure: a gate tree with no
+      `node_modules` produced ten browser-test reds that were environmental,
+      because a missing module shows up as failing tests, not as a setup
+      error. `scripts/worktree-cleanup.sh --execute --link-node-modules
+      --branch <branch>` does the linking and, as a safeguard, refuses on a
+      lock mismatch.
 - [ ] Set `TMPDIR` and basetemp under `~/.pt/<session>/<lane>` (temp only;
       project work stays in the worktree).
-- [ ] Write the lane's `run.sh` (lock, cores, workers, stop file, refusals)
-      and test its refusals.
+- [ ] The custody holder adds the lane's worktree to the runner's config;
+      run one refused call to confirm the runner sees it (section 7).
 - [ ] Write the brief (section 9) into the lane folder.
 - [ ] On resume: re-read the lane's latest report, logs and `.exit` files, not
       the resume note.
 
 **Handing off a lane**
 
-- [ ] Commit validated work.
-- [ ] After any rebase: ruff over `src/elspeth`, mypy the overlap, rebuild the
-      scoped list on the new tip.
-- [ ] Red on base on an exported base tree; green on the lane.
-- [ ] Scoped tests, the add-by-name tests, the mock gate and the CI lint steps
-      verbatim, with exit codes from files.
-- [ ] Review done, diff hash unchanged, findings settled.
+- [ ] Commit validated work; tidy your unpublished commits so each is a net
+      change, with the tree hash unchanged.
+- [ ] After any rebase: ruff and mypy on the overlap, rebuild the scoped list
+      on the new tip.
+- [ ] Static checks as CI runs them, with the contracts check against a
+      base: `scripts/check_contracts.py --census-base "$(git merge-base
+      HEAD origin/main)"`.
+- [ ] Bug fix or behaviour change: red on base in a detached base worktree;
+      green on the lane.
+- [ ] Scoped tests and the add-by-name tests through the runner, with exit
+      codes from files.
+- [ ] Risk-reviewed change: review done, findings settled as closed or
+      open (section 9), and the diff hash unchanged if the reviewer could
+      write. Mechanical change: your own diff check.
 - [ ] Commit messages checked against section 10.
-- [ ] `HANDOFF.md` complete (section 5), including the CHANGELOG entry text.
-- [ ] Basetemps pruned on green; no stray processes; release the box slot.
-- [ ] Tell the integrator by listed name, with the HANDOFF path.
+- [ ] `HANDOFF.md` complete (section 5): the six items.
+- [ ] Basetemps pruned on green; no stray processes.
+- [ ] Tell the integrator by listed name, with the HANDOFF path; copy the
+      ATC on READY.
 
 **Landing a lane (integrator)**
 
-- [ ] Record the HANDOFF in the queue file.
+- [ ] Tell the ATC the HANDOFF is received; it records it.
 - [ ] Read the production diff in full; check red on base and decisive claims.
 - [ ] Confirm the scoped list was built on the current tip.
 - [ ] Check commit messages for public-text leaks.
 - [ ] `scripts/branch-safety-check.sh --intent merge` in the landing worktree.
-- [ ] Confirm with every lead that no run reads the tree; then
-      `git merge --no-ff <sha>`.
+- [ ] `git merge --no-ff <sha>`; run the landing gates on the merged tree.
 - [ ] Record the merge SHA and what was not run on that head.
 - [ ] `scripts/branch-safety-check.sh --intent push`, then a plain push.
-- [ ] Update the queue file.
+- [ ] Tell the ATC the merge SHA; it records it.
 
 **Releasing (integrator)**
 
@@ -1276,22 +1967,25 @@ and there are no tutorial-special paths. Read them there.
       section 10.
 - [ ] Leak review of the release delta; README and CHANGELOG review; fixes
       applied.
-- [ ] Release SHA pushed to `release/**`; PR open; push CI green on the PR
-      head; tutorial gate clean.
+- [ ] Release SHA pushed to `release/**`, PR open, deliberately triggered CI
+      green on the updated PR, and tutorial gate clean.
 - [ ] Maintainer's authorisation to merge; ordinary merge.
 - [ ] Main's post-merge CI green; tag the release merge; image workflow green.
-- [ ] Hygiene: `scripts/worktree-cleanup.sh`, merged branches, Dependabot;
-      list anything dirty or unmerged for the maintainer.
+- [ ] Hygiene: `scripts/worktree-cleanup.sh`, merged and superseded branches
+      (section 5, "Closing order"), Dependabot; surface to the maintainer
+      anything dirty, any unmerged published remote branch, and any branch
+      you are not sure is superseded.
 - [ ] Retired lanes deleted, or their kept items moved to the bulk disk
       (section 7, Temp and disk); report the space freed with `du` before
       and after.
-- [ ] Hand over to the next integrator; declare done to all peers.
+- [ ] Hand over to the next integrator; tell the ATC (open delegations
+      lapse); declare done to all peers.
 
 **Taking over as integrator**
 
 - [ ] The maintainer has appointed you, or confirmed the handover to you.
-- [ ] Read the handover document, the previous integrator's ledger, this
-      book, and memory.
+- [ ] Read the handover document, the previous integrator's ledger, the
+      sections of this book the handover points to, and memory.
 - [ ] Confirm box custody: who holds it, and when it passes.
 - [ ] Rebuild the inventory from git: every unlanded branch and worktree,
       every HANDOFF received and its state. Sweep with `git cherry`.
@@ -1299,6 +1993,42 @@ and there are no tutorial-special paths. Read them there.
       maintainer.
 - [ ] Tell every lane lead, by listed name, that you are the integrator and
       where HANDOFFs go.
-- [ ] Confirm with the maintainer whether you are now the memory editor
-      before you edit memory (Reading, not his words: the editor is the
-      custody holder). Once confirmed, tell peers to relay rulings to you.
+- [ ] Tell the ATC by listed name that you are the lead integrator; open
+      delegations from the previous lead have lapsed.
+- [ ] Confirm who holds the single memory pen (section 3). While two
+      integrators are live, decide memory content only if you hold box
+      custody. Tell peers to relay rulings to policy and coordination, or
+      to you when policy and coordination is not listed.
+
+**Starting as ATC**
+
+- [ ] Confirm the lead integrator by listed name, and that the maintainer or the lead appointed you.
+- [ ] Read your log, the three registers, the current-rulings file and the tail of the ledger.
+- [ ] Take over the registers on the lead's word; record the time; back them up outside the repo.
+- [ ] Run the tracking and drift scripts. Both must exit 0, and the register's counts must equal the tracking
+      script's. The drift script and the landing scheduler are in
+      `.agents/integration/`.
+- [ ] Measure overlaps and trial merges for every branch in flight, with controls.
+- [ ] Make the landing order a single table; point every other file at it.
+- [ ] Tell every lane, by listed name, to copy you on state changes.
+- [ ] Delegations from an earlier lead session have lapsed; act on none until the current lead names them.
+
+**Handing over as ATC**
+
+- [ ] Tracking and drift at exit 0; overlaps re-measured on the current line.
+- [ ] Open alerts, booked windows and external holds with their dates, written in your log.
+- [ ] The successor confirms; only then stop editing.
+
+**Recovering the ATC (integrator)**
+
+- [ ] The ATC is not listed by session name, or has not answered a message
+      within 30 minutes: the lanes are stopped (section 2).
+- [ ] Recover, with the tooling specialist: read its listed state and last
+      write; message it. The other leadership roles carry on meanwhile.
+- [ ] Not recovered: start a new ATC from the team README's launch line (or
+      have the maintainer run it) and hand over from the old ATC's log and
+      the registers ("Handing over as ATC").
+- [ ] That fails too: general halt. Create the stop file in the run's lane
+      folder, tell every session by listed name, tell the maintainer.
+- [ ] Lift it only with a responsive ATC back: remove the stop file and tell
+      every session by listed name.

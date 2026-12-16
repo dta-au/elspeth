@@ -106,6 +106,8 @@ export interface ToolCall {
    * tool name. Absent on live-streamed envelopes and historical rows the
    * projection could not classify; the UI then falls back to the
    * conservative "Looked up" ribbon.
+   * A completed refusal projects as "rejected". "failed" denotes an
+   * argument error or a crash.
    */
   outcome?: "applied" | "rejected" | "failed" | "cancelled" | "completed";
   /** Composition-state version this call created; only with outcome "applied". */
@@ -459,6 +461,7 @@ export interface PluginSummary {
   example_use: string | null;
   capability_tags: string[];
   audit_characteristics: AuditCharacteristicFlag[];
+  composer_hints: string[];
 }
 
 export type CatalogKnobField = {
@@ -476,6 +479,7 @@ export interface PluginSchemaInfo {
   /** Lowered composer knob schema — already on the wire (catalog/schemas.py),
    *  now typed so pluginCatalogStore exposes it to the inspector. */
   knob_schema: { fields: CatalogKnobField[] };
+  composer_hints: string[];
 }
 
 export type PluginPolicyCapability = "llm" | "prompt_shield" | "content_safety";
@@ -1194,6 +1198,14 @@ export interface ExecutionSecretAck {
 
 // ── API Error Envelope ──────────────────────────────────────────────────────
 
+/** One required control a refusal names (backend `MissingRequiredControl.to_dict()`). */
+export interface MissingRequiredControl {
+  control_capability: "prompt_shield" | "content_safety";
+  control_role: "input" | "output";
+  control_plugin: string;
+  uncovered_llm_steps: number;
+}
+
 /**
  * Typed API error response.
  *
@@ -1211,6 +1223,10 @@ export interface ApiError {
   status: number;
   detail: string;
   error_type?: string;
+  /** The controls a `proposal_required_controls_changed` refusal names; decoded exactly or rejected. */
+  missing_controls?: MissingRequiredControl[];
+  /** Message from the typed 409 refusing an earlier-release conversation. */
+  earlier_release_conversation?: string;
   /** Scalar identity of an unreadable graph; never a replacement empty graph. */
   unavailable_state_head?: { state_id: string; version: number };
   /** The server's current approval state when another approver won the decision race. */

@@ -227,7 +227,7 @@ def test_document_sink_assistance_names_the_remedy_and_the_text_sibling() -> Non
     assistance = DocumentSink.get_agent_assistance(issue_code=None)
 
     assert assistance is not None
-    hints = " ".join(assistance.composer_hints)
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
     assert "report_assemble" in hints
     assert "text sink" in hints
     assert "multiline" in hints

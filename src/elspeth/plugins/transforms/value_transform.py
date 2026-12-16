@@ -28,7 +28,7 @@ from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.field_spelling import header_spelling_canonical
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig, declare_missing_guaranteed_fields
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract, declared_type_name_admits
 from elspeth.contracts.type_normalization import classify_runtime_type
@@ -363,7 +363,7 @@ class ValueTransform(BaseTransform):
     name = "value_transform"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7d4ce6833cb24ca0"
+    source_file_hash: str | None = "sha256:78ac72d56ccd8eab"
     config_model = ValueTransformConfig
     passes_through_input = True
     usage_when_to_use: str = (
@@ -689,7 +689,10 @@ class ValueTransform(BaseTransform):
                     "expression or type failures follow on_error. It is not a conditional filtering or routing tool. Stateless and pure."
                 ),
                 composer_hints=(
-                    "Call get_expression_grammar to see the allowed operations — only stdlib-safe expressions are permitted.",
+                    ComposerHint(
+                        "Call get_expression_grammar to see the allowed operations — only stdlib-safe expressions are permitted.",
+                        frozenset({"get_expression_grammar"}),
+                    ),
                     "Achievable here: arithmetic (row['a'] + row['b'], abs(row['n'])), field copies and overwrites, string "
                     "concatenation, membership tests and conditionals.",
                     "For case folding/trimming use lower(row['x']), upper(row['x']), strip(row['x']) and casefold(row['x']).",

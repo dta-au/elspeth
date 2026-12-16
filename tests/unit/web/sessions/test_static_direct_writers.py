@@ -1574,6 +1574,17 @@ _REVIEWED_ALLOWLIST: tuple[ReviewedWriter, ...] = (
             "verified independently of the rev-4 service-layer writer path"
         ),
     ),
+    ReviewedWriter(
+        path="tests/unit/scripts/test_composer_acceptance_runner.py",
+        enclosing_symbol="_session_store",
+        table="chat_messages",
+        operation="raw_string_in_execute",
+        purpose=(
+            "standalone SQLite fixture for the acceptance battery's provider-call "
+            "count: it creates its own minimal chat_messages table and seeds "
+            "llm_call_audit records; it never opens a store the product writes"
+        ),
+    ),
     # ------ tests/property/web/composer/test_compose_loop_invariants.py — property harness seed ------
     ReviewedWriter(
         path="tests/property/web/composer/test_compose_loop_invariants.py",
@@ -1837,6 +1848,19 @@ _REVIEWED_ALLOWLIST: tuple[ReviewedWriter, ...] = (
             "tool-outcome stamping negative fixture (elspeth-f5e6723133): an "
             "assistant row whose tool rows never landed must stay unstamped; "
             "seeding that partial shape requires a direct insert"
+        ),
+    ),
+    ReviewedWriter(
+        path="tests/unit/web/sessions/test_messages_route_tool_outcomes.py",
+        enclosing_symbol="stored_tool_history_client.seed",
+        table="chat_messages",
+        operation="sqlalchemy_insert_call",
+        count=2,
+        purpose=(
+            "stored tool-history fixture: seeds an assistant row and its tool "
+            "row carrying an earlier release's tool companion (no result "
+            "variant fields), a shape the session service refuses to write by "
+            "design; the earlier-release 409 is the case under test"
         ),
     ),
     # ------ tests/unit/web/sessions/test_routes.py — OperationalError canaries ------
@@ -2123,6 +2147,13 @@ _TEST_FIXTURE_REVIEWED_WRITERS: tuple[ReviewedWriter, ...] = (
         purpose="Interleaving fixture: publishes one healthy successor during old-row conversion to verify damaged-head identity binding.",
     ),
     ReviewedWriter(
+        path="tests/unit/web/sessions/test_session_column_projection.py",
+        enclosing_symbol="_recover",
+        table="composition_states",
+        operation="sqlalchemy_insert_call",
+        purpose="Column-projection fixture: seeds one session_seed checkpoint with NULL, empty or named stored columns for recovery to read back.",
+    ),
+    ReviewedWriter(
         path="tests/testcontainer/web/test_quota_authority_postgres.py",
         enclosing_symbol="test_undispatched_cancellation_is_atomic_and_idempotent_on_postgres.append_event",
         table="chat_messages",
@@ -2231,6 +2262,13 @@ _TEST_FIXTURE_REVIEWED_WRITERS: tuple[ReviewedWriter, ...] = (
         table="composition_states",
         operation="sqlalchemy_insert_call",
         purpose="Review route fixture: versioned states used to check exact request coverage.",
+    ),
+    ReviewedWriter(
+        path="tests/unit/web/workflow/test_review_routes.py",
+        enclosing_symbol="test_attestation_reads_the_checkpoint_only_within_the_request_session",
+        table="composition_states",
+        operation="sqlalchemy_insert_call",
+        purpose="Seeds a version-1 state in a second session so attestation of a request naming it is refused unread.",
     ),
     ReviewedWriter(
         path="tests/unit/web/workflow/test_workflow_inspect_routes.py",

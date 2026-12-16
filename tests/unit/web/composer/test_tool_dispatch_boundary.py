@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 import pytest
 
@@ -12,7 +12,8 @@ from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import _dispatch as dispatch_module
-from elspeth.web.composer.tools._common import ToolContext, ToolResult
+from elspeth.web.composer.tools._common import ToolResult
+from elspeth.web.composer.tools.binding import ToolArgumentBinding
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
 
@@ -81,19 +82,8 @@ def test_execute_tool_rejects_extra_top_level_arguments_before_handler() -> None
 def test_execute_tool_rejects_extra_arguments_without_audit_hash_before_handler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def _explode(
-        arguments: dict[str, Any],
-        state: CompositionState,
-        context: ToolContext,
-    ) -> ToolResult:
-        del arguments, state, context
-        raise AssertionError("schema-invalid arguments reached the handler")
-
-    monkeypatch.setattr(
-        dispatch_module,
-        "_DISCOVERY_TOOLS",
-        {**dispatch_module._DISCOVERY_TOOLS, "get_pipeline_state": _explode},
-    )
+    admission = create_autospec(ToolArgumentBinding.admit, side_effect=AssertionError("schema-invalid arguments reached binding admission"))
+    monkeypatch.setattr(ToolArgumentBinding, "admit", admission)
 
     result = execute_tool(
         "get_pipeline_state",
@@ -106,6 +96,7 @@ def test_execute_tool_rejects_extra_arguments_without_audit_hash_before_handler(
     assert result.success is False
     assert "Invalid arguments for tool 'get_pipeline_state'" in result.validation.errors[0].message
     assert "sk-test-secret" not in result.validation.errors[0].message
+    admission.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -141,19 +132,10 @@ def test_execute_tool_rejects_invalid_set_pipeline_source_selection_before_handl
     monkeypatch: pytest.MonkeyPatch,
     source_selection: dict[str, Any],
 ) -> None:
-    def _explode(
-        arguments: dict[str, Any],
-        state: CompositionState,
-        context: ToolContext,
-    ) -> ToolResult:
-        del arguments, state, context
-        raise AssertionError("schema-invalid source selection reached set_pipeline handler")
-
-    monkeypatch.setattr(
-        dispatch_module,
-        "_MUTATION_TOOLS",
-        {**dispatch_module._MUTATION_TOOLS, "set_pipeline": _explode},
+    admission = create_autospec(
+        ToolArgumentBinding.admit, side_effect=AssertionError("schema-invalid source selection reached binding admission")
     )
+    monkeypatch.setattr(ToolArgumentBinding, "admit", admission)
     arguments = {
         **source_selection,
         "nodes": [],
@@ -171,6 +153,7 @@ def test_execute_tool_rejects_invalid_set_pipeline_source_selection_before_handl
 
     assert result.success is False
     assert "Invalid arguments for tool 'set_pipeline'" in result.validation.errors[0].message
+    admission.assert_not_called()
 
 
 def test_execute_tool_rejects_wrong_argument_types_before_handler() -> None:
@@ -259,17 +242,11 @@ def test_source_path_arguments_require_data_dir_without_audit_hash() -> None:
 
 
 def test_secret_tool_missing_context_fails_before_handler(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _explode(
-        arguments: dict[str, Any],
-        state: CompositionState,
-        context: ToolContext,
-    ) -> ToolResult:
-        del arguments, state, context
-        raise AssertionError("secret handler should not run without secret context")
-
-    monkeypatch.setattr(dispatch_module, "_SECRET_DISCOVERY_TOOLS", {"list_secret_refs": _explode})
+    admission = create_autospec(ToolArgumentBinding.admit, side_effect=AssertionError("binding admission ran without secret context"))
+    monkeypatch.setattr(ToolArgumentBinding, "admit", admission)
 
     result = execute_tool("list_secret_refs", {}, _empty_state(), _catalog())
 
     assert result.success is False
     assert "Secret tools require secret service context" in result.validation.errors[0].message
+    admission.assert_not_called()

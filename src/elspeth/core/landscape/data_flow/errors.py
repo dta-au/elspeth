@@ -24,6 +24,7 @@ from elspeth.contracts import (
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, TransformErrorCategory
+from elspeth.contracts.safe_validation_errors import escape_validation_error_text
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape._database_ops import DatabaseOps
@@ -200,6 +201,8 @@ class ErrorAuditRepository:
         # explicit non-canonical fallback recorded in the audit trail.
         row_hash = canonical_or_recorded_hash(row_data)
         row_data_json = canonical_or_recorded_json(row_data)
+
+        error = escape_validation_error_text(error)
 
         # Extract contract violation details if provided
         violation_type: str | None = None

@@ -65,7 +65,7 @@ class TestCSVSource:
         assistance = CSVSource.get_agent_assistance(issue_code=None)
 
         assert assistance is not None
-        joined_hints = "\n".join(assistance.composer_hints)
+        joined_hints = "\n".join(hint.text for hint in assistance.composer_hints)
         assert "first non-skipped row as headers" in joined_hints
         assert "headerless" in joined_hints
         assert "columns" in joined_hints

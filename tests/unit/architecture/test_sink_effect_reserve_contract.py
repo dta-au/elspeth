@@ -63,6 +63,75 @@ def test_actual_sink_receipt_retains_only_its_three_non_web_reserve_calls(sink_u
     assert receipt["read_dependency_origins"] == frozenset({READ_ORIGIN})
 
 
+@pytest.mark.parametrize("fault", ["conditional-import", "late-import", "foreign-import", "call-in-handler"])
+def test_export_effect_import_must_dominate_publication_in_its_cleanup_body(sink_units: tuple[fencing.SourceUnit, ...], fault: str) -> None:
+    path = "src/elspeth/engine/orchestrator/export.py"
+    original = next(unit for unit in sink_units if unit.path == path)
+    changed = fencing._parse_source(path, original.source)
+    cleanup = fencing._reserve_node_at(changed, "export_landscape").body[-1]
+    assert isinstance(cleanup, ast.Try)
+    supplier = next(
+        node
+        for node in cleanup.body
+        if isinstance(node, ast.ImportFrom) and node.module == "elspeth.engine.orchestrator.audit_export_effects"
+    )
+    effect = cleanup.body[-1]
+    assert (
+        isinstance(effect, ast.Expr)
+        and isinstance(effect.value, ast.Call)
+        and ast.unparse(effect.value.func) == "execute_audit_export_effect"
+    )
+    if fault == "conditional-import":
+        cleanup.body[cleanup.body.index(supplier)] = ast.If(test=ast.Name("condition", ast.Load()), body=[supplier], orelse=[])
+    elif fault == "late-import":
+        cleanup.body.remove(supplier)
+        cleanup.body.append(supplier)
+    elif fault == "foreign-import":
+        supplier.module = "foreign.effects"
+    else:
+        cleanup.body.remove(effect)
+        cleanup.handlers[0].body.insert(0, effect)
+    changed = fencing._parse_source(path, ast.unparse(ast.fix_missing_locations(changed.tree)))
+    units = tuple(changed if unit.path == path else unit for unit in sink_units)
+    failures, _ = fencing._reserve_sink_effect_disjoint_receipts(units)
+    expected = (
+        "sink-effect normal executor import or binding changed"
+        if fault in {"conditional-import", "foreign-import"}
+        else "sink-effect normal callback transfer changed"
+    )
+    assert failures == [expected + " execute_audit_export_effect"]
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after", "expected"),
+    (
+        (
+            "src/elspeth/engine/executors/sink.py",
+            "bind_original_headers=sink.bind_original_header_contract",
+            "bind_original_headers=foreign",
+            "sink-effect original-header supplier changed _write_primary_effect",
+        ),
+        (
+            "src/elspeth/engine/executors/sink.py",
+            "if ctx.run_mode is RunMode.LIVE and failsink.needs_resume_field_resolution",
+            "if failsink.needs_resume_field_resolution",
+            "sink-effect original-header supplier changed _handle_failsink_effect_diversions",
+        ),
+        (
+            "src/elspeth/engine/orchestrator/audit_export_effects.py",
+            "coordinator = SinkEffectCoordinator(",
+            "coordinator = SinkEffectCoordinator(bind_original_headers=foreign,",
+            "sink-effect audit export request construction or transfer changed",
+        ),
+    ),
+)
+def test_sink_receipt_refuses_replaced_or_misrouted_header_binder(
+    sink_units: tuple[fencing.SourceUnit, ...], path: str, before: str, after: str, expected: str
+) -> None:
+    failures, _ = fencing._reserve_sink_effect_disjoint_receipts(_changed_unit(sink_units, path, before, after))
+    assert failures == [expected]
+
+
 @pytest.mark.parametrize(
     ("before", "after"),
     (

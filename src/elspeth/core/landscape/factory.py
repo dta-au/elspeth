@@ -397,7 +397,9 @@ class RecorderFactory:
         )
         barrier_restore = BarrierRestoreReadModel(
             read_ops_as_common,
+            dialect_name=db.engine.dialect.name,
             token_outcome_loader=token_outcome_loader,
+            is_release_group=data_flow.is_release_group,
         )
         query = QueryRepository(
             read_ops,
@@ -497,7 +499,9 @@ class RecorderFactory:
         )
         self._barrier_restore = BarrierRestoreReadModel(
             ops,
+            dialect_name=db.engine.dialect.name,
             token_outcome_loader=token_outcome_loader,
+            is_release_group=self._data_flow.is_release_group,
         )
 
         # Composed repository for read-only queries

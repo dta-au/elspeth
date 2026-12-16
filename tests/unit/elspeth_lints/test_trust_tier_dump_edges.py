@@ -122,7 +122,7 @@ def test_case02_layer_filtering(temp_root: Path) -> None:
     # Add an L2 file and an L1 file — but no L2↔L2 edges, so the filtered graph is empty.
     _write(temp_root / "engine" / "__init__.py", "")
     _write(
-        temp_root / "engine" / "orchestrator.py",
+        temp_root / "engine" / "processor.py",
         """
         # Engine importing from contracts (downward, layer-conformant) — but contracts is L0,
         # not L2. With include-layer=L2, this edge must be filtered out.
@@ -139,8 +139,20 @@ def test_case02_layer_filtering(temp_root: Path) -> None:
     )
     # No L2 file imports another L2 file, so edges should be empty.
     assert edges_l2 == []
+    assert {node["id"] for node in nodes_l2} == {"engine"}
     # All node layers must be L2.
     assert all(n["layer"] == "L2/engine" for n in nodes_l2)
+
+
+@pytest.mark.parametrize("prefix", ["", "elspeth"])
+def test_collapsed_engine_records_application_and_runtime_layers_separately(temp_root: Path, prefix: str) -> None:
+    engine = temp_root / prefix / "engine" / "orchestrator"
+    _write(engine / "__init__.py", "")
+    _write(engine / "core.py", "from . import leader_drain")
+    _write(engine / "leader_drain.py", "")
+    nodes, edges, _ = scan_dump_edges(temp_root, frozenset({2, 3}), collapse_to_subsystem=True)
+    layers = {node["id"]: node["layer"] for node in nodes}
+    assert [(layers[edge["from"]], layers[edge["to"]]) for edge in edges] == [("L3/application", "L2/engine")]
 
 
 # =============================================================================

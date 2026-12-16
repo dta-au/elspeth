@@ -5,6 +5,7 @@ import type { UserProfile, ApiError } from "../types/index";
 import * as api from "../api/client";
 import { advanceAuthGeneration, isCurrentAuthGeneration } from "../api/authSession";
 import { usePreferencesStore } from "./preferencesStore";
+import { purgeExecutionKeys } from "@/utils/executionKeys";
 import { usePluginCatalogStore } from "./pluginCatalogStore";
 
 const TOKEN_KEY = "auth_token";
@@ -132,6 +133,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   async logout(options) {
+    if (!options?.expired) purgeExecutionKeys();
     if (pendingLogoutCleanup) return pendingLogoutCleanup;
     const token = localStorage.getItem(TOKEN_KEY);
     const generation = advanceAuthGeneration();

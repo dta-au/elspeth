@@ -112,6 +112,23 @@ def _make_source_row(data: dict[str, Any] | None = None) -> SourceRow:
     return make_source_row(data or {"value": 42}, contract=contract)
 
 
+def test_source_contract_checkpoint_reuses_serialization_and_preserves_field_order() -> None:
+    from elspeth.core.checkpoint.serialization import checkpoint_dumps
+
+    _, factory = _make_factory()
+    processor = _make_processor(factory)
+    forward = make_contract(fields={"alpha": int, "beta": str})
+    reverse = make_contract(fields={"beta": str, "alpha": int})
+    assert forward.version_hash() == reverse.version_hash()
+
+    first = processor._source_contract_json(forward)
+    assert first == checkpoint_dumps(forward.to_checkpoint_format())
+    assert processor._source_contract_json(forward) is first
+    second = processor._source_contract_json(reverse)
+    assert second == checkpoint_dumps(reverse.to_checkpoint_format())
+    assert first != second
+
+
 def test_aggregation_restore_plan_freezes_sequence_fields() -> None:
     from elspeth.contracts.barrier_scalars import AggregationNodeScalars
     from elspeth.engine.barrier_coordination import _AggregationRestorePlan
@@ -368,6 +385,9 @@ def _synthesize_group_bindings_from_legacy_maps(
     coalesce_members: dict[CoalesceName, list[str]] = {}
     for branch, coalesce_name in (branch_to_coalesce or {}).items():
         coalesce_members.setdefault(coalesce_name, []).append(str(branch))
+    for coalesce_name in coalesce_node_ids or {}:
+        if coalesce_name not in coalesce_members:
+            raise ValueError(f"Coalesce closer {coalesce_name!r} has no branches in branch_to_coalesce")
     for coalesce_name, members in coalesce_members.items():
         # .get with a synthetic fallback, not direct indexing: callers that
         # set branch_to_coalesce without coalesce_node_ids already exercise
@@ -391,6 +411,9 @@ def _synthesize_group_bindings_from_legacy_maps(
     row_union_members: dict[RowUnionName, list[str]] = {}
     for branch, row_union_name in (branch_to_row_union or {}).items():
         row_union_members.setdefault(row_union_name, []).append(str(branch))
+    for row_union_name in row_union_node_ids or {}:
+        if row_union_name not in row_union_members:
+            raise ValueError(f"Row-union closer {row_union_name!r} has no branches in branch_to_row_union")
     for row_union_name, members in row_union_members.items():
         # .get with a synthetic fallback (see the coalesce loop above): the
         # old _row_union_group_released already tolerated a missing
@@ -1201,6 +1224,7 @@ class TestDrainContinuationEntry:
             factory,
             source_on_success="source_sink",
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            group_bindings=GroupBindingRegistry(bindings=()),
             coalesce_on_success_map={CoalesceName("merge"): "coalesce_sink"},
             node_step_map={NodeID("coalesce::merge"): 1},
             node_to_next={NodeID("coalesce::merge"): None},
@@ -1236,6 +1260,7 @@ class TestDrainContinuationEntry:
             factory,
             source_on_success="source_sink",
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            group_bindings=GroupBindingRegistry(bindings=()),
             coalesce_on_success_map={CoalesceName("merge"): "coalesce_sink"},
             node_step_map={NodeID("coalesce::merge"): 1, NodeID("transform-1"): 2},
             node_to_next={NodeID("coalesce::merge"): NodeID("transform-1"), NodeID("transform-1"): None},
@@ -2888,6 +2913,7 @@ class TestDurableSchedulerResumeDrain:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={coalesce_node: 1},
             node_to_next={NodeID("source-0"): coalesce_node, coalesce_node: None},
             coalesce_on_success_map={CoalesceName("merge"): "merged_sink"},
@@ -2948,14 +2974,14 @@ class TestDurableSchedulerResumeDrain:
         Returns the row_id of the forked source row.
         """
         source_payload = make_row({"value": 45})
-        row = factory.data_flow.create_row_with_token(
+        row, opener = factory.data_flow.create_row_with_token(
             source_node_id="source-0",
             row_index=0,
             source_row_index=0,
             ingest_sequence=0,
             data=source_payload.to_dict(),
             coordination_token=leader_coordination_token(factory, "test-run"),
-        )[0]
+        )
         factory.data_flow.register_node(
             plugin_name="coalesce:merge",
             node_type=NodeType.COALESCE,
@@ -2985,7 +3011,7 @@ class TestDurableSchedulerResumeDrain:
         )
         # A real fork mints its group record with its frames; the restore
         # reads that record for every frame it walks.
-        ensure_fork_group_record(factory, run_id="test-run", group_id="fork-1", opener_token_id="token-held-a")
+        ensure_fork_group_record(factory, run_id="test-run", group_id="fork-1", opener_token_id=opener.token_id)
         return str(row.row_id)
 
     def test_resume_restores_coalesce_pending_from_blocked_rows(self) -> None:
@@ -3010,6 +3036,7 @@ class TestDurableSchedulerResumeDrain:
         arrange_executor = self._make_real_coalesce_executor(factory, coalesce_node)
         processor_kwargs: dict[str, Any] = {
             "coalesce_node_ids": {CoalesceName("merge"): coalesce_node},
+            "branch_to_coalesce": {BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             "node_step_map": {NodeID("source-0"): 0, coalesce_node: 1},
             "node_to_next": {NodeID("source-0"): coalesce_node, coalesce_node: None},
             "coalesce_on_success_map": {CoalesceName("merge"): "merged_sink"},
@@ -3133,6 +3160,7 @@ class TestDurableSchedulerResumeDrain:
             factory,
             coalesce_executor=resumed_executor,
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("source-0"): 0, coalesce_node: 1},
             node_to_next={NodeID("source-0"): coalesce_node, coalesce_node: None},
             coalesce_on_success_map={CoalesceName("merge"): "merged_sink"},
@@ -3843,6 +3871,7 @@ class TestReadyEmissionEnqueueParity:
         processor = _make_processor(
             factory,
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            group_bindings=GroupBindingRegistry(bindings=()),
             node_step_map={NodeID("source-0"): 0, coalesce_node: 1, continue_node: 2},
             node_to_next={NodeID("source-0"): coalesce_node, coalesce_node: continue_node, continue_node: None},
             coalesce_on_success_map={CoalesceName("merge"): "merged_sink"},
@@ -3901,7 +3930,8 @@ class TestReadyEmissionEnqueueParity:
             _persist_token_for_scheduler(factory, token)
             # A real expansion mints its group record with its frames; the
             # collector barrier key reads that record for the member's frame.
-            ensure_expand_group_record(factory, run_id="test-run", group_id="expand-1", opener_token_id=token.token_id)
+            opener = factory.data_flow.create_token(token.row_id, coordination_token=leader_coordination_token(factory, "test-run"))
+            ensure_expand_group_record(factory, run_id="test-run", group_id="expand-1", opener_token_id=opener.token_id)
             item = WorkItem(
                 token=token,
                 current_node_id=continue_node,

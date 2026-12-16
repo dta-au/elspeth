@@ -18,7 +18,7 @@ import signal
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from types import FrameType
 
 
 @contextmanager
@@ -48,7 +48,7 @@ def shutdown_handler_context() -> Iterator[threading.Event]:
     original_sigint = signal.getsignal(signal.SIGINT)
     original_sigterm = signal.getsignal(signal.SIGTERM)
 
-    def _handler(signum: int, frame: Any) -> None:
+    def _handler(_signum: int, _frame: FrameType | None) -> None:
         shutdown_event.set()
         # Restore explicit second-signal policies so repeated SIGINT/SIGTERM
         # escalates instead of re-entering graceful handling while draining.

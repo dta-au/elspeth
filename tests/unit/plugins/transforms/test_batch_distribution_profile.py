@@ -47,7 +47,7 @@ class TestBatchDistributionProfile:
         assert assistance.issue_code == "batch_distribution_profile.value_field.numeric"
         assert "numeric" in assistance.summary
         assert any("batch_top_k" in fix for fix in assistance.suggested_fixes)
-        assert any("theme frequency" in hint for hint in assistance.composer_hints)
+        assert any("theme frequency" in hint.text for hint in assistance.composer_hints)
 
     def test_computes_distribution_summary_for_single_field(self, ctx: PluginContext) -> None:
         from elspeth.plugins.transforms.batch_distribution_profile import BatchDistributionProfile

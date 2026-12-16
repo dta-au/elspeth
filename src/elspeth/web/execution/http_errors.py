@@ -1,8 +1,28 @@
 """Shared HTTP projections for execution admission errors."""
 
+from typing import Literal, TypedDict
+
 from fastapi import HTTPException
 
 from elspeth.web.execution.errors import PipelineValidationError
+from elspeth.web.execution.fanout_guard import ExecutionFanoutGuardPayload
+from elspeth.web.execution.secret_guard import ExecutionSecretApprovalGuardPayload
+
+
+class FanoutApprovalDetail(TypedDict):
+    error_type: Literal["execution_fanout_ack_required"]
+    detail: str
+    fanout_guard: ExecutionFanoutGuardPayload
+
+
+class SecretApprovalDetail(TypedDict):
+    error_type: Literal["execution_secret_approval_required"]
+    detail: str
+    secret_guard: ExecutionSecretApprovalGuardPayload
+
+
+class ExecutionAcknowledgementRequired(TypedDict):
+    detail: FanoutApprovalDetail | SecretApprovalDetail
 
 
 def pipeline_validation_http_exception(exc: PipelineValidationError) -> HTTPException:

@@ -122,8 +122,32 @@ def test_frozen_dataclass_blocks_mutation() -> None:
 def test_status_strenum_values() -> None:
     """Status values must match the canonical strings to keep records portable."""
     assert ComposerToolStatus.SUCCESS.value == "success"
+    assert ComposerToolStatus.FAILED.value == "failed"
     assert ComposerToolStatus.ARG_ERROR.value == "arg_error"
     assert ComposerToolStatus.PLUGIN_CRASH.value == "plugin_crash"
+
+
+def _make_failed_invocation() -> ComposerToolInvocation:
+    refusal = {"success": False}
+    return _make_invocation(
+        status=ComposerToolStatus.FAILED,
+        result_canonical=canonical_json(refusal),
+        result_hash=stable_hash(refusal),
+        version_after=1,
+    )
+
+
+@pytest.mark.parametrize("missing", ["result_canonical", "result_hash"])
+def test_failed_invocation_requires_a_result_binding(missing: str) -> None:
+    invocation = _make_failed_invocation()
+    with pytest.raises(ValueError, match="requires a result binding"):
+        dataclasses.replace(invocation, **{missing: None})
+
+
+def test_failed_invocation_must_preserve_the_revision() -> None:
+    invocation = _make_failed_invocation()
+    with pytest.raises(ValueError, match="must preserve the revision"):
+        dataclasses.replace(invocation, version_after=invocation.version_before + 1)
 
 
 def test_arg_error_invocation_shape() -> None:

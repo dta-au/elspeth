@@ -193,6 +193,7 @@ export function ChatInput({
   // alongside the textarea label. useId keeps it stable across renders and
   // unique per ChatInput instance.
   const hintId = useId();
+  const earlierReleaseReasonId = useId();
   // Support both controlled and uncontrolled modes
   const [internalText, setInternalText] = useState("");
   const isControlled = controlledValue !== undefined;
@@ -233,7 +234,9 @@ export function ChatInput({
   setTextRef.current = setText;
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const composeTimeoutReady = useSessionStore((s) => s.compositionStateLoaded);
+  const earlierReleaseConversation = useSessionStore((s) => s.earlierReleaseConversation);
   const awaitingComposeTimeout = !composeTimeoutReady;
+  const composeBlocked = awaitingComposeTimeout || earlierReleaseConversation !== null;
   // Phase 5a Task 1 — empty-state placeholder primes the user to type data
   // directly into chat (URL / a few rows / a short brief).  Reads two
   // singleton fields on sessionStore (verified: sessionStore.ts:154-155):
@@ -307,7 +310,7 @@ export function ChatInput({
     const trimmed = text.trim();
     // awaitingComposeTimeout gates the Enter-key path too, not just the
     // button: no send may start before a known-good abort ceiling exists.
-    if (!trimmed || disabled || awaitingComposeTimeout) return;
+    if (!trimmed || disabled || composeBlocked) return;
     onSend(trimmed);
     // Clear input after send
     if (isControlled) {
@@ -318,7 +321,7 @@ export function ChatInput({
   }, [
     text,
     disabled,
-    awaitingComposeTimeout,
+    composeBlocked,
     onSend,
     isControlled,
     controlledOnChange,
@@ -384,7 +387,7 @@ export function ChatInput({
     }
   }
 
-  const canSend = !disabled && !awaitingComposeTimeout && text.trim().length > 0;
+  const canSend = !disabled && !composeBlocked && text.trim().length > 0;
 
   const isEmptyState = messageCount === 0 && compositionVersion === 0;
   const defaultPlaceholder = isEmptyState
@@ -404,13 +407,9 @@ export function ChatInput({
           Uploading {uploadingName}…
         </div>
       )}
-      {/* Bootstrap gate reason. Two states share this slot (both keep Send
-          disabled, both hidden while composing so neither collides with Stop):
-          - transient boot window: role=status (polite) soft "Connecting…"
-            during the (usually sub-second) wait for GET /api/system/status.
-          - backend up but no usable compose timeout: role=alert, a distinct
-            stuck-state diagnostic so it never reads as a perpetual connect. */}
-      {awaitingComposeTimeout && !disabled && (
+      {earlierReleaseConversation !== null ? (
+        <div id={earlierReleaseReasonId} className="chat-input-bootstrapping">{earlierReleaseConversation}</div>
+      ) : awaitingComposeTimeout && !disabled && (
         <div role="status" className="chat-input-bootstrapping">{COMPOSE_LOADING_SESSION_MESSAGE}</div>
       )}
       <div className="chat-input-row" role="group" aria-label="Message composition">
@@ -423,7 +422,8 @@ export function ChatInput({
           placeholder={effectivePlaceholder}
           maxLength={maxLength}
           aria-label="Message input"
-          aria-describedby={hintId}
+          aria-describedby={earlierReleaseConversation === null ? hintId : earlierReleaseReasonId}
+          disabled={earlierReleaseConversation !== null}
           rows={4}
           className="chat-input-textarea"
         />

@@ -14,6 +14,7 @@ from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCal
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.composer._attachment_response import CompleteAttachmentDataModel
@@ -57,7 +58,7 @@ CHECKPOINT_SCOPE_TEMPLATES: Final = (
 
 
 def authored_state_hash(state: CompositionState) -> str:
-    payload = state.to_dict()
+    payload = dict(state.to_dict())
     del payload["version"]
     return stable_hash(payload)
 
@@ -88,15 +89,8 @@ def _abandonment_decision_projection(
 
 def _changed_fields(before: CompositionState, after: CompositionState) -> tuple[str, ...]:
     """Compare owned states without exposing intermediate dynamic projections."""
-    projections = [state.to_dict() for state in (before, after)]
-    # Stable component names make changed fields meaningful across removals
-    # and replacement. Preserve ordering separately instead of losing it.
-    for payload in projections:
-        del payload["version"]
-        for key, identity in (("nodes", "id"), ("edges", "id"), ("outputs", "name")):
-            entries = payload[key]
-            payload[f"{key}_order"] = [item[identity] for item in entries]
-            payload[key] = {item[identity]: item for item in entries}
+    old = before.to_dict()
+    new = after.to_dict()
 
     def compare(old: object, new: object, prefix: str = "") -> tuple[str, ...]:
         if old == new:
@@ -112,10 +106,22 @@ def _changed_fields(before: CompositionState, after: CompositionState) -> tuple[
             return tuple(fields)
         return (prefix,)
 
-    return compare(projections[0], projections[1])
+    # Stable identities expose component edits separately from list order.
+    # Walk sections in the same sorted top-level order as the prior projection.
+    return (
+        *compare({edge["id"]: edge for edge in old["edges"]}, {edge["id"]: edge for edge in new["edges"]}, "edges"),
+        *compare([edge["id"] for edge in old["edges"]], [edge["id"] for edge in new["edges"]], "edges_order"),
+        *compare(old["metadata"], new["metadata"], "metadata"),
+        *compare({node["id"]: node for node in old["nodes"]}, {node["id"]: node for node in new["nodes"]}, "nodes"),
+        *compare([node["id"] for node in old["nodes"]], [node["id"] for node in new["nodes"]], "nodes_order"),
+        *compare({output["name"]: output for output in old["outputs"]}, {output["name"]: output for output in new["outputs"]}, "outputs"),
+        *compare([output["name"] for output in old["outputs"]], [output["name"] for output in new["outputs"]], "outputs_order"),
+        *compare(old["sources"], new["sources"], "sources"),
+    )
 
 
 type DeliveryScope = Literal["primary", "planner"]
+_DELIVERY_SCOPES: Final = literal_values(DeliveryScope)
 
 
 @final
@@ -200,6 +206,11 @@ class AdvisorPublicationReview:
     transcript: AdvisorVisibleTranscript | None = field(default=None, repr=False)
     candidate_event_id: str | None = None
     capability_record: AdvisorEvidenceRecord | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        # Checked here so every construction path, ``replace`` included, refuses an unowned transcript.
+        if self.transcript is not None and type(self.transcript) is not AdvisorVisibleTranscript:
+            raise TypeError("Publication review transcript must be an owned visible snapshot")
 
     def current_request_text(self) -> str:
         """The complete centrally redacted request owned by this snapshot."""
@@ -481,7 +492,7 @@ class TurnEvidence:
             del self._pages[tool_call_id]
             self._conflicting_page_ids.add(tool_call_id)
             self._registration_revision += 1
-            for scope in ("primary", "planner"):
+            for scope in self._current_pages:
                 self._current_pages[scope] = ()
                 self._current_calls[scope] = None
             return False
@@ -707,7 +718,7 @@ class TurnEvidence:
             raise AuditIntegrityError("Publication candidate belongs to a different user request")
         if type(current_state) is not CompositionState or type(candidate) is not str:
             raise TypeError("Publication review requires the owned current state and candidate text")
-        if scope not in ("primary", "planner"):
+        if scope not in _DELIVERY_SCOPES:
             raise TypeError("Publication review requires an owned delivery scope")
         transcript = self.transcript.snapshot()
         effects = self.effects

@@ -23,6 +23,7 @@ from elspeth.web.blobs.protocol import (
 )
 from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.stored_tool_invocation import require_readable_stored_tool_invocations
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.coordination.composer_progress_authority import ComposerProgressIdentityInactive
 from elspeth.web.coordination.contracts import (
@@ -36,10 +37,22 @@ from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_c
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
 from elspeth.web.paths import locate_in_session_folder, session_folder_path
 from elspeth.web.session_operation_handlers import record_session_operation_fence_loss
+from elspeth.web.sessions.converters import composition_payload_from_columns, require_readable_stored_state
 from elspeth.web.sessions.fork_custody import _free_text_embeds_parent_blob, _value_references_parent_blob
-from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
+from elspeth.web.sessions.http_group_reduction import (
+    _group_leaves,
+    http_route_template,
+    preserve_http_exception_context,
+    reduce_for_http,
+    route_session_operation,
+)
+from elspeth.web.sessions.operation_receipts import operation_receipt_request_hash, operation_receipt_response_hash
 from elspeth.web.sessions.prompt_file_review import prompt_file_binding_paths
 from elspeth.web.sessions.protocol import (
+    CompositionStateRecord,
+    OperationReceiptActive,
+    OperationReceiptCompleted,
+    OperationReceiptFailed,
     OperationReceiptFailureCode,
     OperationReceiptFence,
     OperationReceiptFenceLostError,
@@ -54,6 +67,11 @@ from elspeth.web.sessions.routes.operation_receipts import (
     OperationReceiptLease,
     raise_operation_receipt_failure,
     reserve_or_replay_operation_receipt,
+)
+from elspeth.web.sessions.telemetry import (
+    record_fork_settle_error_after_commit,
+    record_fork_settle_reread_failed,
+    record_fork_settled_close_failed,
 )
 from elspeth.web.sessions.titles import mint_default_session_title
 
@@ -474,7 +492,7 @@ def _rebase_known_parent_refs(
 
 
 def _rewrite_fork_state_blob_custody(
-    state: Any,
+    state: CompositionStateRecord | None,
     blob_map: dict[UUID, BlobRecord],
     source_blob_path_map: dict[str, BlobRecord],
     *,
@@ -495,13 +513,6 @@ def _rewrite_fork_state_blob_custody(
     if state is None:
         return None
     sources = deep_thaw(state.sources) if state.sources is not None else None
-    if sources is None and state.source is not None:
-        # Mirror ``sessions/converters.py::state_from_record``: a pre-migration
-        # row carries its single source in the legacy ``source`` column. Promote
-        # it under the converter's key so the rewrite, the re-derivation below,
-        # and the returned CompositionStateData all see the same source -- not
-        # an empty source set with the legacy column silently dropped.
-        sources = {"source": deep_thaw(state.source)}
     nodes = deep_thaw(state.nodes)
     edges = deep_thaw(state.edges)
     outputs = deep_thaw(state.outputs)
@@ -583,14 +594,14 @@ def _rewrite_fork_state_blob_custody(
         if metadata is None:
             raise AuditIntegrityError("Tier 1 audit anomaly: forked composition state carries no metadata to re-derive its disclosure from")
         rederived_state = CompositionState.from_dict(
-            {
-                "version": state.version,
-                "sources": sources,
-                "nodes": nodes if nodes is not None else [],
-                "edges": edges if edges is not None else [],
-                "outputs": outputs if outputs is not None else [],
-                "metadata": metadata,
-            }
+            composition_payload_from_columns(
+                version=state.version,
+                sources=sources,
+                nodes=nodes,
+                edges=edges,
+                outputs=outputs,
+                metadata=metadata,
+            )
         )
         composer_meta = merge_implicit_decisions_meta(composer_meta, rederived_state)
         rewritten = True
@@ -638,8 +649,8 @@ def _rewrite_fork_state_blob_custody(
             "-- clear the validation errors before forking this session"
         )
     # A copied strict verdict covers only the parent's content. Disclosure
-    # re-derivation alone does not change that content; custody rewrites (and
-    # legacy source promotion) do. Compare thawed values, not ``rewritten``.
+    # re-derivation alone does not change that content. Compare thawed values,
+    # not ``rewritten``, to identify custody rewrites.
     content_changed = (sources, nodes, edges, outputs, metadata) != (
         deep_thaw(state.sources),
         deep_thaw(state.nodes),
@@ -665,15 +676,50 @@ def _rewrite_fork_state_blob_custody(
     )
 
 
+def _carries_tier_1_error(error: BaseException) -> bool:
+    return isinstance(error, contract_errors.TIER_1_ERRORS) or (
+        isinstance(error, BaseExceptionGroup) and error.subgroup(contract_errors.TIER_1_ERRORS) is not None
+    )
+
+
+def _tier_1_leaf_classes(error: BaseException) -> list[str]:
+    """Name every Tier-1 leaf in ``error``, in order, however deeply grouped."""
+    if isinstance(error, contract_errors.TIER_1_ERRORS):
+        return [type(error).__name__]
+    if not isinstance(error, BaseExceptionGroup):
+        return []
+    integrity = error.subgroup(contract_errors.TIER_1_ERRORS)
+    pending: list[BaseException] = [] if integrity is None else [integrity]
+    classes: list[str] = []
+    while pending:
+        current = pending.pop()
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(reversed(current.exceptions))
+        else:
+            classes.append(type(current).__name__)
+    return classes
+
+
 async def _close_fork_operation_leases(
     child: SessionOperationLease | None,
     parent: SessionOperationLease | None,
     primary: BaseException | None,
+    *,
+    method: str = "POST",
+    route: str | None = None,
 ) -> None:
-    """Drain both leases, then propagate integrity failures before ordinary primaries."""
+    """Drain both leases, then propagate integrity failures before ordinary primaries.
+
+    A cancellation or exit raised by a close is never demoted to a note: once
+    both close attempts finish it propagates as itself. A process exit outranks
+    a cancellation; otherwise the first wins, and every other one is noted on it.
+    Before it is raised, every close failure and any pending integrity primary
+    is logged as a diagnostic, so an integrity failure is never silent.
+    """
     first_close_error: BaseException | None = None
     cleanup_diagnostics: list[tuple[SessionOperationLease, BaseException]] = []
     integrity_errors: list[BaseException] = []
+    control_errors: list[BaseException] = []
     for lease in (child, parent):
         if lease is None or lease.closed:
             continue
@@ -681,9 +727,10 @@ async def _close_fork_operation_leases(
             await lease.close()
         except BaseException as close_error:
             cleanup_diagnostics.append((lease, close_error))
-            if isinstance(close_error, contract_errors.TIER_1_ERRORS) or (
-                isinstance(close_error, BaseExceptionGroup) and close_error.subgroup(contract_errors.TIER_1_ERRORS) is not None
-            ):
+            if not isinstance(close_error, Exception):
+                control_errors.append(close_error)
+                continue
+            if _carries_tier_1_error(close_error):
                 integrity_errors.append(close_error)
             if primary is not None:
                 primary.add_note(f"Fork lease reverse-close also failed with {type(close_error).__name__}.")
@@ -691,24 +738,71 @@ async def _close_fork_operation_leases(
                 first_close_error = close_error
     # These exceptions are the authoritative failure channel. Fallible logging
     # must not replace them after both mandatory close attempts have finished.
-    if len(integrity_errors) == 1:
-        if integrity_errors[0] is primary:
-            raise integrity_errors[0]
-        raise integrity_errors[0] from primary
+    if control_errors:
+        # A cancellation or exit propagates as itself: inside a group asyncio
+        # would no longer treat it as a cancellation. Every other failure,
+        # including a pending integrity primary such as a settlement that
+        # committed and then failed, is logged before it is raised. A process
+        # exit outranks a cancellation; any other control error is noted.
+        exits = [error for error in control_errors if isinstance(error, (SystemExit, KeyboardInterrupt))]
+        control_error = exits[0] if exits else control_errors[0]
+        for other_control_error in control_errors:
+            if other_control_error is not control_error:
+                control_error.add_note(f"Fork lease close also raised {type(other_control_error).__name__}.")
+        reports = [(lease, "session.fork_lease_cleanup_failed", queued_error) for lease, queued_error in cleanup_diagnostics]
+        if primary is not None and _carries_tier_1_error(primary):
+            fence_lease = next(lease for lease in (parent, child) if lease is not None)
+            reports.append((fence_lease, "session.fork_lease_cleanup_pending_integrity_failure", primary))
+        for lease, event, reported_error in reports:
+            try:
+                _log_last_resort_diagnostic(
+                    slog.error,
+                    event,
+                    session_id=lease.context.fence.session_id,
+                    operation_id=lease.context.fence.operation_id,
+                    exc_class=type(reported_error).__name__,
+                    integrity_classes=_tier_1_leaf_classes(reported_error),
+                )
+            except BaseException as diagnostic_error:
+                control_error.add_note(f"Fork lease cleanup diagnostic also failed with {type(diagnostic_error).__name__}.")
+        raise control_error
     if integrity_errors:
-        raise BaseExceptionGroup("Fork lease cleanup integrity failures", integrity_errors) from primary
+        integrity_error = (
+            integrity_errors[0]
+            if len(integrity_errors) == 1
+            else BaseExceptionGroup("Fork lease cleanup integrity failures", integrity_errors)
+        )
+        if not isinstance(integrity_error, BaseExceptionGroup):
+            if integrity_error is primary:
+                raise integrity_error
+            raise integrity_error from primary
+        # Keep the explicit cause on the group if it escapes unchanged.
+        # The selected leaf keeps its own chain.
+        if integrity_error is not primary:
+            integrity_error.__cause__ = primary
+        with preserve_http_exception_context(integrity_error):
+            raise reduce_for_http(integrity_error, method=method, route=route)
     try:
-        if first_close_error is not None:
-            raise first_close_error
-    finally:
-        for lease, queued_error in cleanup_diagnostics:
-            _log_last_resort_diagnostic(
-                slog.error,
-                "session.fork_lease_cleanup_failed",
-                session_id=lease.context.fence.session_id,
-                operation_id=lease.context.fence.operation_id,
-                exc_class=type(queued_error).__name__,
-            )
+        try:
+            if first_close_error is not None:
+                raise first_close_error
+        finally:
+            for lease, queued_error in cleanup_diagnostics:
+                _log_last_resort_diagnostic(
+                    slog.error,
+                    "session.fork_lease_cleanup_failed",
+                    session_id=lease.context.fence.session_id,
+                    operation_id=lease.context.fence.operation_id,
+                    exc_class=type(queued_error).__name__,
+                )
+    except BaseExceptionGroup as error:
+        if error is not first_close_error:
+            raise
+        close_group = error
+    else:
+        return
+    with preserve_http_exception_context(close_group):
+        raise reduce_for_http(close_group, method=method, route=route)
 
 
 async def _await_fork_authority_adoption[T](
@@ -879,15 +973,17 @@ def register_session_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=422, detail=exc.to_payload()) from exc
         session = await _verify_session_ownership(session_id, user, request)
         service = request.app.state.session_service
-        async with (
+        async with route_session_operation(
             await SessionOperationLease.acquire(
                 service.session_operation_authority,
                 session_id=session.id,
                 operation_kind=SessionOperationKind.COMPOSE,
                 owner_instance_id=service.session_operation_owner_instance_id,
                 lease_seconds=service.session_operation_lease_seconds,
-            ) as compose_operation_lease,
-        ):
+            ),
+            method=request.method,
+            route=http_route_template(request),
+        ) as compose_operation_lease:
             updated = await service.update_session_title(
                 session.id,
                 body.title,
@@ -927,8 +1023,19 @@ def register_session_routes(router: APIRouter) -> None:
                     detail="Cannot delete session while a pipeline run is active. Cancel the run first.",
                 )
 
+            archive_error: BaseException | None = None
             try:
-                await service.archive_session(session.id)
+                try:
+                    await service.archive_session(session.id)
+                except BaseException as error:
+                    archive_error = error
+                if archive_error is not None:
+                    with preserve_http_exception_context(archive_error):
+                        raise reduce_for_http(
+                            archive_error,
+                            method=request.method,
+                            route=http_route_template(request),
+                        )
             except SessionReceiptInProgressError as exc:
                 raise HTTPException(
                     status_code=409,
@@ -978,6 +1085,16 @@ def register_session_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=404, detail=f"Message {body.from_message_id} not found")
         if fork_target.role != "user":
             raise HTTPException(status_code=422, detail=str(InvalidForkTargetError(str(fork_target.id), fork_target.role)))
+        # A fork-point checkpoint holding a decision review this release does
+        # not register is an earlier release's session. Refuse it before any
+        # operation is reserved: the checkpoint is immutable, so a repeat of
+        # the same operation id re-reads it and answers the same 409. An
+        # unreadable or foreign checkpoint fails closed here the same way.
+        # The copy check under the parent write lock stays.
+        if fork_target.composition_state_id is not None:
+            fork_point = await service.get_state_in_session(fork_target.composition_state_id, session_id)
+            require_readable_stored_state(fork_point)
+        require_readable_stored_tool_invocations(parent_messages, before=fork_target.id)
 
         async def _replay(result: object) -> ForkSessionResponse:
             if type(result) is not SessionForkReceiptResult:
@@ -999,7 +1116,9 @@ def register_session_routes(router: APIRouter) -> None:
             # operation rows per attempt.
             parent_lease: SessionOperationLease | None = None
             child_lease: SessionOperationLease | None = None
+            fence: OperationReceiptFence | None = None
             staged = None
+            settled = False
             close_primary: BaseException | None = None
             failure_phase = "reservation"
             try:
@@ -1028,11 +1147,12 @@ def register_session_routes(router: APIRouter) -> None:
                 parent_lease = reserved.session_lease
                 active_parent_lease = parent_lease
 
-                fence = reserved.fence
+                initial_fence = reserved.fence
+                fence = initial_fence
 
                 async def _stage_and_adopt_child_authority(
                     parent_context: SessionOperationContext = active_parent_lease.context,
-                    receipt_fence: OperationReceiptFence = fence,
+                    receipt_fence: OperationReceiptFence = initial_fence,
                 ) -> None:
                     nonlocal child_lease, staged
                     staged = await service.fork_session(
@@ -1062,6 +1182,8 @@ def register_session_routes(router: APIRouter) -> None:
                     child_operation_lease: SessionOperationLease = active_child_lease,
                 ) -> None:
                     nonlocal fence
+                    if fence is None:
+                        raise AuditIntegrityError("Fork checkpoint lost its reserved receipt fence")
                     parent_operation_lease.raise_if_lost()
                     child_operation_lease.raise_if_lost()
                     fence = await service.renew_operation_receipt(
@@ -1125,9 +1247,7 @@ def register_session_routes(router: APIRouter) -> None:
                         actor="composer_route",
                     )
                 )
-                await child_lease.close()
-                child_lease = None
-                await parent_lease.close()
+                settled = True
                 return response
             except (
                 OperationReceiptFenceLostError,
@@ -1138,6 +1258,39 @@ def register_session_routes(router: APIRouter) -> None:
                 close_primary = retry_error
                 continue
             except Exception as primary_exc:
+                if failure_phase == "settlement":
+                    # A fresh active receipt permits compensation. A completed
+                    # receipt confirms settlement. A failed or missing receipt
+                    # or a read error lets the original settlement error escape.
+                    try:
+                        receipt = await service.get_operation_receipt(
+                            session_id=session_id,
+                            operation_id=body.operation_id,
+                            kind="session_fork",
+                            request_hash=operation_receipt_request_hash(session_id=session_id, kind="session_fork", request=body),
+                        )
+                    except Exception as reread_error:
+                        record_fork_settle_reread_failed(request.app.state.sessions_telemetry, outcome="read_error", error=reread_error)
+                        close_primary = route_error = primary_exc
+                        break
+                    if isinstance(receipt, OperationReceiptCompleted):
+                        settled = True
+                        settle_leaves = _group_leaves(primary_exc) if isinstance(primary_exc, BaseExceptionGroup) else [primary_exc]
+                        if any(isinstance(leaf, contract_errors.TIER_1_ERRORS) for leaf in settle_leaves):
+                            close_primary = route_error = primary_exc
+                            break
+                        for leaf in settle_leaves:
+                            record_fork_settle_error_after_commit(request.app.state.sessions_telemetry, leaf=leaf)
+                        return response
+                    if not isinstance(receipt, OperationReceiptActive):
+                        if isinstance(receipt, OperationReceiptFailed) or receipt is None:
+                            record_fork_settle_reread_failed(
+                                request.app.state.sessions_telemetry,
+                                outcome="missing" if receipt is None else "failed",
+                                error=primary_exc,
+                            )
+                        close_primary = route_error = primary_exc
+                        break
                 close_primary = primary_exc
                 failure_diagnostics = [_fork_failure_diagnostic(primary_exc, phase=failure_phase)]
                 failure_code: OperationReceiptFailureCode = (
@@ -1170,17 +1323,18 @@ def register_session_routes(router: APIRouter) -> None:
                         "session.fork_rewrite_integrity_error",
                         session_id=str(session_id),
                         child_session_id=str(staged.session.id) if staged is not None else None,
-                        operation_id=fence.operation_id,
+                        operation_id=fence.operation_id if fence is not None else body.operation_id,
                         exc_class=type(primary_exc).__name__,
                         message=str(primary_exc),
                     )
 
+                if parent_lease is None or fence is None:
+                    route_error = primary_exc
+                    break
                 if staged is None:
                     # Staging itself failed: the reserved row must still reach
                     # a terminal state under the parent authority, otherwise
                     # every replay joiner polls until the lease expires.
-                    if parent_lease is None:
-                        raise
                     try:
                         failed = await service.fail_operation_receipt(
                             fence,
@@ -1314,9 +1468,48 @@ def register_session_routes(router: APIRouter) -> None:
 
                 raise_operation_receipt_failure(failed)
             finally:
-                await _close_fork_operation_leases(
-                    child_lease,
-                    parent_lease,
-                    sys.exception() or close_primary,
-                )
-        raise AuditIntegrityError("Session fork lost its operation fence on every rejoin attempt without a joinable winner")
+                if settled and close_primary is None and child_lease is not None and parent_lease is not None:
+                    # Both routes to the created response use the same close
+                    # policy once the receipt is known to be completed.
+                    child_close_error: BaseException | None = None
+                    parent_close_error: BaseException | None = None
+                    try:
+                        await child_lease.close()
+                    except BaseException as caught_close_error:
+                        child_close_error = caught_close_error
+                    try:
+                        await parent_lease.close()
+                    except BaseException as caught_close_error:
+                        parent_close_error = caught_close_error
+
+                    close_failure_leaves: list[BaseException] = []
+                    for close_error in (child_close_error, parent_close_error):
+                        if close_error is None:
+                            continue
+                        leaves = _group_leaves(close_error) if isinstance(close_error, BaseExceptionGroup) else [close_error]
+                        if not isinstance(close_error, Exception) or any(not isinstance(leaf, Exception) for leaf in leaves):
+                            raise close_error
+                        if any(isinstance(leaf, contract_errors.TIER_1_ERRORS) for leaf in leaves):
+                            with preserve_http_exception_context(close_error):
+                                raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
+                        close_failure_leaves.extend(leaves)
+
+                    for leaf in close_failure_leaves:
+                        record_fork_settled_close_failed(request.app.state.sessions_telemetry, leaf=leaf)
+                else:
+                    await _close_fork_operation_leases(
+                        child_lease,
+                        parent_lease,
+                        sys.exception() or close_primary,
+                        method=request.method,
+                        route=http_route_template(request),
+                    )
+        else:
+            raise AuditIntegrityError("Session fork lost its operation fence on every rejoin attempt without a joinable winner")
+
+        with preserve_http_exception_context(route_error):
+            raise reduce_for_http(
+                route_error,
+                method=request.method,
+                route=http_route_template(request),
+            )

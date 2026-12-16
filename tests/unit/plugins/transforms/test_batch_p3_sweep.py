@@ -68,7 +68,7 @@ class TestFinding20BatchRowCapIsAdvertised:
         cap = plugin_cls.max_batch_rows
         assistance = plugin_cls.get_agent_assistance()
         assert assistance is not None
-        cap_hints = [hint for hint in assistance.composer_hints if str(cap) in hint and "trigger" in hint]
+        cap_hints = [hint.text for hint in assistance.composer_hints if str(cap) in hint.text and "trigger" in hint.text]
         assert cap_hints, f"{plugin_cls.name} composer_hints never state the {cap}-row flush cap against the trigger"
 
 

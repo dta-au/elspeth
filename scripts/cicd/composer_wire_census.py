@@ -1,10 +1,9 @@
-"""Measure shipped input names against models reached by registered handlers.
+"""Measure shipped input names against admission and handler extraction.
 
-This is a deliberately bounded source census, not a control-flow proof. It
-follows direct forwarding of the original input to module-bound Python
-functions, and recognises BaseModel.model_validate and the Composer mutation
-validator. Unsupported validation/forwarding raises CensusError. A missing
-model is reported as absent, never supplied from the redaction manifest.
+Registered tools get their MODEL from the declaration binding. For the raw
+session and advisor paths, MODEL follows direct forwarding to known validators.
+This is a bounded source census, not a control-flow proof. Unsupported
+validation or forwarding is refused, never supplied from the redaction manifest.
 
 No repository walk is needed: live callable identities select source files.
 The advisor interception is bound by a source-checked adapter. READ records
@@ -21,15 +20,18 @@ import json
 import textwrap
 from dataclasses import dataclass
 from types import FunctionType, ModuleType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel
 
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.composer.pipeline_custody import prompt_call_arguments_hash
 from elspeth.web.composer.prompts import build_system_prompt
 from elspeth.web.composer.redaction import MANIFEST
 from elspeth.web.composer.tools._common import _validate_mutation_arguments
 from elspeth.web.composer.tools._dispatch import get_tool_definitions, require_schema_valid_arguments
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
+from elspeth.web.composer.tools.binding import ToolArgumentBinding
 from elspeth.web.composer.tools.schema_contract import assert_set_pipeline_schema_compatible, assert_upsert_node_schema_compatible
 from elspeth.web.composer.tools.sessions import _SESSION_AWARE_TOOL_HANDLERS, _custody_arguments
 
@@ -335,19 +337,19 @@ class _ToolInput:
     handler: FunctionType | None
     parameter: str | None
     unresolved: str | None = None
+    binding: ToolArgumentBinding | None = None
 
 
 def _tool_inputs() -> tuple[_ToolInput, ...]:
     """One live callable universe shared by MODEL and READ."""
-    handlers: dict[str, object] = {declaration.name: declaration.handler for declaration in _REGISTERED_TOOLS}
-    if len(handlers) != len(_REGISTERED_TOOLS) or handlers.keys() & _SESSION_AWARE_TOOL_HANDLERS.keys():
+    declarations = {declaration.name: declaration for declaration in _REGISTERED_TOOLS}
+    if len(declarations) != len(_REGISTERED_TOOLS) or declarations.keys() & _SESSION_AWARE_TOOL_HANDLERS.keys():
         raise CensusError("duplicate registered handler names")
-    handlers.update(_SESSION_AWARE_TOOL_HANDLERS)
     definitions = get_tool_definitions()
     shipped_names = [definition["name"] for definition in definitions]
     if len(set(shipped_names)) != len(shipped_names):
         raise CensusError("duplicate shipped tool names")
-    expected = set(handlers) | _INTERCEPTED_TOOL_NAMES
+    expected = declarations.keys() | _SESSION_AWARE_TOOL_HANDLERS.keys() | _INTERCEPTED_TOOL_NAMES
     if set(shipped_names) != expected:
         raise CensusError(
             f"shipped/handler universe mismatch: missing={sorted(expected - set(shipped_names))}, "
@@ -359,6 +361,7 @@ def _tool_inputs() -> tuple[_ToolInput, ...]:
         name = definition["name"]
         shipped = frozenset(definition["parameters"]["properties"])
         input_parameter = None
+        binding = None
         if name in _INTERCEPTED_TOOL_NAMES:
             try:
                 handler = _advisor_admission_handler()
@@ -366,11 +369,16 @@ def _tool_inputs() -> tuple[_ToolInput, ...]:
                 inputs.append(_ToolInput(name, shipped, None, None, str(exc)))
                 continue
             input_parameter = "arguments"
+        elif name in declarations:
+            binding = declarations[name].binding
+            if binding is None:
+                raise CensusError(f"{name}: registered declaration has no binding")
+            handler = binding.typed_handler
         else:
-            handler = handlers[name]
+            handler = _SESSION_AWARE_TOOL_HANDLERS[name]
         if not isinstance(handler, FunctionType):
             raise CensusError(f"{name}: registered handler is not a Python function")
-        inputs.append(_ToolInput(name, shipped, handler, input_parameter))
+        inputs.append(_ToolInput(name, shipped, handler, input_parameter, binding=binding))
     return tuple(inputs)
 
 
@@ -381,12 +389,17 @@ def census_model_wire() -> dict[str, ModelWireRow]:
         if handler is None:
             rows[name] = ModelWireRow(name, shipped, None, frozenset(), f"unresolved:{tool.unresolved}")
             continue
-        try:
-            model, sites = _model_for_handler(handler, input_parameter=tool.parameter)
-        except CensusError as exc:
-            rows[name] = ModelWireRow(name, shipped, None, frozenset(), f"unresolved:{exc}")
-            continue
         handler_site = f"handler:{handler.__module__}.{handler.__qualname__}"
+        if tool.binding is not None:
+            model: type[BaseModel] | None = tool.binding.model
+            source = f"binding:{name}.binding.model -> {handler_site}"
+        else:
+            try:
+                model, sites = _model_for_handler(handler, input_parameter=tool.parameter)
+            except CensusError as exc:
+                rows[name] = ModelWireRow(name, shipped, None, frozenset(), f"unresolved:{exc}")
+                continue
+            source = handler_site + (" -> " + ", ".join(sites) if sites else " (no input model found)")
         try:
             accepted = None if model is None else model_argument_keys(name, model)
         except AssertionError as exc:
@@ -397,7 +410,7 @@ def census_model_wire() -> dict[str, ModelWireRow]:
             shipped,
             None if model is None else f"{model.__module__}.{model.__qualname__}",
             frozenset() if model is None else frozenset(model.model_fields),
-            handler_site + (" -> " + ", ".join(sites) if sites else " (no input model found)"),
+            source,
             accepted,
         )
     return rows
@@ -470,10 +483,11 @@ class ReadWireRow:
 class _ReadOrigin:
     model: type[BaseModel] | None = None
     fields: frozenset[str] | None = None
+    kind: Literal["input", "admitted", "presence", "received", "received_value", "custody_copy"] = "input"
 
 
 def _reads_for_handler(
-    handler: FunctionType, *, input_parameter: str | None = None
+    handler: FunctionType, *, input_parameter: str | None = None, binding: ToolArgumentBinding | None = None
 ) -> tuple[tuple[ReadSite, ...], tuple[ReadSite, ...], tuple[str, ...]]:
     """Observe original-input extraction, retaining unsupported provenance.
 
@@ -484,16 +498,14 @@ def _reads_for_handler(
     extractions: set[ReadSite] = set()
     presence: set[ReadSite] = set()
     unresolved: set[str] = set()
-    active: set[tuple[FunctionType, str, _ReadOrigin, str]] = set()
+    active: set[tuple[FunctionType, tuple[tuple[str, _ReadOrigin], ...], str]] = set()
 
     def scan(
         function: FunctionType,
-        parameter: str,
-        origin: _ReadOrigin,
+        origins: dict[str, _ReadOrigin],
         callers: tuple[str, ...],
         *,
         closure: ast.FunctionDef | ast.AsyncFunctionDef | None = None,
-        captures: dict[str, _ReadOrigin] | None = None,
         source_start: int | None = None,
         enclosing_names: frozenset[str] = frozenset(),
     ) -> _ReadOrigin | None:
@@ -505,7 +517,7 @@ def _reads_for_handler(
         identity = f"{function.__module__}.{function.__qualname__}"
         if closure is not None:
             identity += f".<locals>.{closure.name}"
-        key = (function, parameter, origin, identity)
+        key = (function, tuple(sorted(origins.items())), identity)
         if key in active:
             unresolved.add(f"{identity}: recursive input forwarding")
             return None
@@ -561,7 +573,7 @@ def _reads_for_handler(
             and isinstance(node.func.value, ast.Name)
             and node.func.attr in {"clear", "pop", "popitem", "update", "setdefault", "__setitem__", "__delitem__"}
         )
-        bindings: dict[str, _ReadOrigin] = {parameter: origin} if captures is None else dict(captures)
+        bindings = origins.copy()
         local_names.update(bindings)
         for name in tuple(bindings):
             if name in stores or name in mutated or name in imported_names or name in nested or name in declared_classes:
@@ -586,11 +598,21 @@ def _reads_for_handler(
             target = presence if membership else extractions
             target.add(ReadSite(field.value, site(node), call_chain))
 
+        def record_model_presence(origin: _ReadOrigin, keys: list[ast.expr], node: ast.expr) -> None:
+            assert origin.model is not None
+            for key in keys:
+                if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                    unresolved.add(f"{site(node)}: dynamic input key")
+                elif key.value not in origin.model.model_fields:
+                    unresolved.add(f"{site(node)}: undeclared model presence key {key.value}")
+                elif origin.fields is None or key.value in origin.fields:
+                    record(key, node, membership=True)
+
         def admitted(model_node: ast.expr, value: _ReadOrigin | None, node: ast.Call) -> _ReadOrigin | None:
             if value is None:
                 return None
             model = resolve(model_node)
-            if value.model is not None or not isinstance(model, type) or not issubclass(model, BaseModel):
+            if value.kind != "input" or value.model is not None or not isinstance(model, type) or not issubclass(model, BaseModel):
                 unresolved.add(f"{site(node)}: unsupported model admission identity")
                 return None
             validation_method = next(vars(base)["model_validate"] for base in model.__mro__ if "model_validate" in vars(base))
@@ -619,8 +641,23 @@ def _reads_for_handler(
                 return None
             if isinstance(node, ast.Attribute):
                 receiver = expression(node.value)
+                if receiver is None:
+                    return None
+                if receiver.kind == "received" and node.attr == "value":
+                    return _ReadOrigin(kind="received_value")
+                if receiver.kind in ("received", "received_value", "custody_copy"):
+                    unresolved.add(f"{site(node)}: unsupported received argument attribute {node.attr}")
+                    return None
                 if (
-                    receiver is not None
+                    receiver.kind == "admitted"
+                    and receiver.model is not None
+                    and node.attr == "model_fields_set"
+                    and next(vars(base)[node.attr] for base in receiver.model.__mro__ if node.attr in vars(base))
+                    is BaseModel.model_fields_set
+                ):
+                    return _ReadOrigin(receiver.model, receiver.fields, "presence")
+                if (
+                    receiver.kind in ("input", "admitted")
                     and receiver.model is not None
                     and node.attr in receiver.model.model_fields
                     and (receiver.fields is None or node.attr in receiver.fields)
@@ -630,20 +667,46 @@ def _reads_for_handler(
             if isinstance(node, ast.Subscript):
                 receiver = expression(node.value)
                 if receiver is not None:
-                    if receiver.model is None and isinstance(node.ctx, ast.Load):
-                        record(node.slice, node)
-                    elif receiver.model is not None:
+                    if receiver.kind == "input" and receiver.model is None:
+                        if isinstance(node.ctx, ast.Load):
+                            record(node.slice, node)
+                    elif receiver.kind in ("input", "admitted"):
                         unresolved.add(f"{site(node)}: subscript on admitted model")
+                    else:
+                        unresolved.add(f"{site(node)}: unsupported input provenance subscript")
                 expression(node.slice)
                 return None
             if isinstance(node, ast.Compare):
                 operands = [node.left, *node.comparators]
                 for index, operator in enumerate(node.ops):
-                    if isinstance(operator, ast.In | ast.NotIn) and expression(operands[index + 1]) is not None:
-                        record(operands[index], node, membership=True)
+                    left, right = operands[index : index + 2]
+                    receiver = expression(right)
+                    if receiver is None:
+                        continue
+                    if receiver.kind == "presence":
+                        if isinstance(operator, ast.In | ast.NotIn):
+                            record_model_presence(receiver, [left], node)
+                        elif isinstance(operator, ast.Lt | ast.LtE) and isinstance(left, ast.Set):
+                            record_model_presence(receiver, left.elts, node)
+                        else:
+                            unresolved.add(f"{site(node)}: unsupported model presence comparison")
+                    elif isinstance(operator, ast.In | ast.NotIn):
+                        if receiver.kind == "input":
+                            record(left, node, membership=True)
+                        else:
+                            unresolved.add(f"{site(node)}: unsupported input membership")
                 for operand in operands:
                     expression(operand)
                 return None
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+                left_origin = expression(node.left)
+                if left_origin is not None and left_origin.kind == "presence":
+                    # A bulk excess-key check against a closed policy does
+                    # not establish a literal per-field presence observation.
+                    excluded = resolve(node.right)
+                    if not isinstance(excluded, frozenset) or not all(isinstance(key, str) for key in excluded):
+                        unresolved.add(f"{site(node)}: unsupported bulk model presence check")
+                    return None
             if not isinstance(node, ast.Call):
                 for child in ast.iter_child_nodes(node):
                     if isinstance(child, ast.expr) and expression(child) is not None:
@@ -661,6 +724,14 @@ def _reads_for_handler(
             target = resolve(node.func)
             if target is cast:
                 return args[1] if len(args) == 2 and not node.keywords else None
+            if target is deep_thaw and len(args) == 1 and not node.keywords and args[0] == _ReadOrigin(kind="received_value"):
+                return _ReadOrigin(kind="custody_copy")
+            if binding is not None and binding.takes_received and target in (_custody_arguments, prompt_call_arguments_hash):
+                # Both named sinks use a complete received copy for custody.
+                # The admitted model, not the copy, supplies READ fields.
+                if len(args) != 2 or node.keywords or args[0] != _ReadOrigin(kind="custody_copy") or args[1] is not None:
+                    unresolved.add(f"{site(node)}: unsupported custody argument forwarding")
+                return None
             if target is _validate_mutation_arguments:
                 if len(args) == 3 and not node.keywords:
                     return admitted(node.args[0], args[1], node)
@@ -674,7 +745,7 @@ def _reads_for_handler(
                     unresolved.add(f"{site(node)}: unsupported model validation form")
                     return None
                 if receiver is not None:
-                    if receiver.model is None and node.func.attr == "get":
+                    if receiver.kind == "input" and receiver.model is None and node.func.attr == "get":
                         if node.args:
                             record(node.args[0], node)
                         else:
@@ -704,16 +775,20 @@ def _reads_for_handler(
                             ):
                                 replaced = frozenset(key.value for key in updates if isinstance(key, ast.Constant))
                                 available = frozenset(receiver.model.model_fields) if receiver.fields is None else receiver.fields
-                                return _ReadOrigin(receiver.model, available - replaced)
+                                return _ReadOrigin(receiver.model, available - replaced, receiver.kind)
                         unresolved.add(f"{site(node)}: unsupported admitted model copy")
                         return None
-                    if receiver.model is None and node.func.attr in {"keys", "items", "values"}:
+                    if receiver.kind == "input" and receiver.model is None and node.func.attr in {"keys", "items", "values"}:
                         return None
-                    method = None if receiver.model is None else vars(receiver.model).get(node.func.attr)
+                    method = (
+                        vars(receiver.model).get(node.func.attr)
+                        if receiver.kind in ("input", "admitted") and receiver.model is not None
+                        else None
+                    )
                     if isinstance(method, FunctionType) and not node.args and not node.keywords:
                         if deferred(method, node):
                             return None
-                        return scan(method, next(iter(inspect.signature(method).parameters)), receiver, call_chain)
+                        return scan(method, {next(iter(inspect.signature(method).parameters)): receiver}, call_chain)
                     unresolved.add(f"{site(node)}: unsupported input method {node.func.attr}")
                     return None
             if isinstance(node.func, ast.Name) and node.func.id in nested:
@@ -740,11 +815,9 @@ def _reads_for_handler(
                     else:
                         return scan(
                             function,
-                            parameter,
-                            origin,
+                            {name: value for name, value in bindings.items() if _mentions_input(child, name)},
                             call_chain,
                             closure=child,
-                            captures={name: value for name, value in bindings.items() if _mentions_input(child, name)},
                             source_start=start,
                             enclosing_names=frozenset(local_names),
                         )
@@ -753,7 +826,7 @@ def _reads_for_handler(
             if not forwarded:
                 return None
             if target is dict and len(args) == 1 and not node.keywords:
-                if args[0] is not None and args[0].model is None:
+                if args[0] == _ReadOrigin():
                     return args[0]
                 unresolved.add(f"{site(node)}: bulk model-to-dict transformation")
                 return None
@@ -764,12 +837,8 @@ def _reads_for_handler(
                 # flat schema and raises; it extracts no field for use.
                 return None
             if target is _custody_arguments:
-                # The direct set_pipeline path's one whole-input copy for
-                # custody: it stores and rewrites the whole input (the stored
-                # source named by blob_id) and extracts no field for use. The
-                # fields that path uses are read in build_set_pipeline_candidate.
-                # Only the raw input as the first of two positional arguments.
-                if len(args) == 2 and not node.keywords and args[0] is not None and args[0].model is None and args[1] is None:
+                # Raw-path custody copies establish no fields either.
+                if len(args) == 2 and not node.keywords and args[0] == _ReadOrigin() and args[1] is None:
                     return None
                 unresolved.add(f"{site(node)}: unsupported custody argument forwarding")
                 return None
@@ -785,12 +854,15 @@ def _reads_for_handler(
             except TypeError:
                 unresolved.add(f"{site(node)}: unsupported helper argument binding")
                 return None
-            returned = []
+            child_origins = {}
             for name, value in bound.arguments.items():
                 if isinstance(value, _ReadOrigin):
-                    returned.append(scan(target, name, value, call_chain))
+                    child_origins[name] = value
                 elif isinstance(value, tuple | dict):
                     unresolved.add(f"{site(node)}: variadic helper input forwarding")
+            if binding is not None:
+                return scan(target, child_origins, call_chain) if child_origins else None
+            returned = [scan(target, {name: value}, call_chain) for name, value in child_origins.items()]
             return returned[0] if returned and all(value == returned[0] for value in returned) else None
 
         def deferred(target: FunctionType, node: ast.Call) -> bool:
@@ -837,8 +909,20 @@ def _reads_for_handler(
         active.remove(key)
         return returns[0] if returns and all(value == returns[0] for value in returns) else None
 
-    parameter = input_parameter or next(iter(inspect.signature(handler).parameters))
-    scan(handler, parameter, _ReadOrigin(), ())
+    parameters = tuple(inspect.signature(handler).parameters.values())
+    if binding is None:
+        scan(handler, {input_parameter or parameters[0].name: _ReadOrigin()}, ())
+    else:
+        positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        count = 4 if binding.takes_received else 3
+        if len(parameters) != count or any(parameter.kind not in positional for parameter in parameters):
+            raise CensusError(f"{handler.__qualname__}: unsupported typed handler signature")
+        if inspect.iscoroutinefunction(handler) or inspect.isgeneratorfunction(handler) or inspect.isasyncgenfunction(handler):
+            raise CensusError(f"{handler.__qualname__}: deferred typed handler has no extraction proof")
+        origins = {parameters[0].name: _ReadOrigin(binding.model, kind="admitted")}
+        if binding.takes_received:
+            origins[parameters[1].name] = _ReadOrigin(kind="received")
+        scan(handler, origins, ())
 
     def sort_key(item: ReadSite) -> tuple[str, str, tuple[str, ...]]:
         return item.field, item.site, item.callers
@@ -853,7 +937,7 @@ def census_read_wire() -> dict[str, ReadWireRow]:
         if tool.handler is None:
             rows[tool.name] = ReadWireRow(tool.name, tool.shipped, frozenset(), (), (), (str(tool.unresolved),))
             continue
-        evidence, presence, unresolved = _reads_for_handler(tool.handler, input_parameter=tool.parameter)
+        evidence, presence, unresolved = _reads_for_handler(tool.handler, input_parameter=tool.parameter, binding=tool.binding)
         rows[tool.name] = ReadWireRow(tool.name, tool.shipped, frozenset(item.field for item in evidence), evidence, presence, unresolved)
     return rows
 

@@ -70,7 +70,7 @@ async def test_checkout_refusal_preserves_diagnostic_in_sdk_and_audit(tmp_path: 
     save_rows = [row for row in rows if row["tool_name"] == "save_session"]
     assert len(save_rows) == 1
     row = save_rows[0]
-    assert row["status"] == "success"
+    assert row["status"] == "failed"
     assert row["result_canonical"] == canonical_json(payload)
     assert row["result_hash"] == stable_hash(payload)
     assert row["error_class"] is None

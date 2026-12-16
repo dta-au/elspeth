@@ -26,6 +26,7 @@ import * as api from "@/api/client";
 import {
   COMPOSE_CONTEXT_BUDGET_EXCEEDED,
   COMPOSE_USER_CANCEL_ABORT_REASON,
+  EARLIER_RELEASE_CONVERSATION,
   isComposeRefreshOnlyFailureCode,
   isComposePermanentRefusal,
 } from "@/config/composer";
@@ -55,6 +56,13 @@ const LLM_AUTH_ERROR_MESSAGE =
   "The AI service configuration is invalid. Please contact your administrator.";
 const GRAPH_UNAVAILABLE_MESSAGE =
   "The saved graph is unavailable. You can ask Composer to recover a saved draft.";
+
+function earlierReleaseConversationMessage(error: unknown): string | null {
+  return typeof error === "object" && error !== null &&
+    "earlier_release_conversation" in error && typeof error.earlier_release_conversation === "string"
+    ? error.earlier_release_conversation
+    : null;
+}
 
 type UnavailableCompositionHead = { sessionId: string; state_id: string; version: number };
 
@@ -259,6 +267,7 @@ let inflightMessagesReadTicket = 0;
 let inflightMessagesAppliedTicket = 0;
 let sessionPublicationGeneration = 0;
 let composerFailureHistoryRead = 0;
+let composerFailureFirstPagePublished = false;
 const composerReadControllers = new Set<AbortController>();
 const COMPOSER_REFRESH_DEADLINE_MS = 15000;
 
@@ -282,7 +291,14 @@ async function boundedComposerRead<T>(read: (signal: AbortSignal) => Promise<T>)
 function advanceSessionPublicationGeneration(): number {
   for (const controller of composerReadControllers) controller.abort();
   composerFailureHistoryRead += 1;
-  useSessionStore.setState({ composerFailureOutcomes: [], composerFailureNextCursor: null, composerFailureHistoryLoading: false, composerFailureHistoryError: null });
+  composerFailureFirstPagePublished = false;
+  useSessionStore.setState({
+    composerFailureOutcomes: [],
+    composerFailureNextCursor: null,
+    composerFailureHistoryLoading: false,
+    composerFailureHistoryRefreshing: false,
+    composerFailureHistoryError: null,
+  });
   sessionPublicationGeneration += 1;
   proposalSnapshotSequence += 1;
   return sessionPublicationGeneration;
@@ -491,8 +507,12 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
   let proposals: CompositionProposal[] | null = null;
   let refreshed = false;
   const error = failure as ApiError | null;
-  const errorText = error === null ? null : error.error_type === "audit_integrity_error" ? formatAuditIntegrityError(error) : error.error_type === "llm_unavailable" ? formatLlmUnavailableError(error) : error.error_type === "llm_auth_error" ? formatLlmAuthError(error) : error.error_type === "convergence" ? formatConvergenceError(error) : error.detail ?? (failure instanceof Error ? failure.message : "Composer action failed.");
   const terminalFailure = failure instanceof ComposerActiveAttachment ? failure.terminal.status === "failed" ? failure.terminal.error : null : error;
+  const earlierReleaseConversation = earlierReleaseConversationMessage(terminalFailure);
+  const localFailureCode = earlierReleaseConversation !== null
+    ? EARLIER_RELEASE_CONVERSATION
+    : terminalFailure?.error_type === "stale_compose_state" ? "stale_compose_state" : terminalFailure?.failure_code ?? terminalFailure?.error_type;
+  const errorText = error === null ? null : error.error_type === "audit_integrity_error" ? formatAuditIntegrityError(error) : error.error_type === "llm_unavailable" ? formatLlmUnavailableError(error) : error.error_type === "llm_auth_error" ? formatLlmAuthError(error) : error.error_type === "convergence" ? formatConvergenceError(error) : error.detail ?? (failure instanceof Error ? failure.message : "Composer action failed.");
   const terminalIdentity = terminalFailure?.composer_operation;
   const observedFailure: ComposerOperationFailureNotice | null = terminalFailure === null || terminalIdentity === undefined ? null : {
     session_id: sessionId, operation_id: terminalIdentity.operation_id, kind: terminalIdentity.kind, user_message_id: null,
@@ -524,7 +544,7 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
     }
     messages = messages.map((row, index) => {
       if (!(row.id === localMessageId || (row.role === "user" && row.operation_id === descriptor.operationId))) return row;
-      if (error && error.error_type !== "audit_integrity_error" && (failure instanceof ComposerActiveAttachment || !hasGenuineReplyForUser(messages, index))) return { ...row, local_status: "failed", local_error: errorText ?? undefined, local_failure_code: error.error_type === "stale_compose_state" ? "stale_compose_state" : error.failure_code ?? error.error_type };
+      if (error && error.error_type !== "audit_integrity_error" && (failure instanceof ComposerActiveAttachment || !hasGenuineReplyForUser(messages, index))) return { ...row, local_status: "failed", local_error: errorText ?? undefined, local_failure_code: localFailureCode };
       return { ...row, local_status: undefined, local_error: undefined, local_failure_code: undefined };
     });
     const savedPartial = error?.partial_state_save_failed !== true ? error?.partial_state : null;
@@ -545,7 +565,17 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
     if (surface === "messages") return { messages };
     if (surface === "state") return { ...head, ...(nextUnavailableHead !== null && state.error === null ? { error: GRAPH_UNAVAILABLE_MESSAGE } : {}) };
     if (surface === "proposals") return { compositionProposals: nextProposals };
-    return { messages, ...head, compositionProposals: nextProposals, composerFailureOutcomes: observedFailure === null ? state.composerFailureOutcomes : mergeComposerFailureOutcomes(state.composerFailureOutcomes, [observedFailure]), isComposing: composerSessionHasCustody(sessionId), error: composerCustodyRecoveryNotice() ?? (reconciliationOnly ? state.error : terminalErrorText ?? (nextUnavailableHead === null ? null : GRAPH_UNAVAILABLE_MESSAGE)), lastComposeChangedPipeline: reconciliationOnly ? state.lastComposeChangedPipeline : failure === null ? changed : null, ...recovery };
+    return {
+      messages,
+      ...head,
+      compositionProposals: nextProposals,
+      composerFailureOutcomes: observedFailure === null ? state.composerFailureOutcomes : mergeComposerFailureOutcomes(state.composerFailureOutcomes, [observedFailure]),
+      isComposing: composerSessionHasCustody(sessionId),
+      earlierReleaseConversation: earlierReleaseConversation ?? state.earlierReleaseConversation,
+      error: earlierReleaseConversation !== null ? null : composerCustodyRecoveryNotice() ?? (reconciliationOnly ? state.error : terminalErrorText ?? (nextUnavailableHead === null ? null : GRAPH_UNAVAILABLE_MESSAGE)),
+      lastComposeChangedPipeline: reconciliationOnly ? state.lastComposeChangedPipeline : failure === null ? changed : null,
+      ...recovery,
+    };
   });
   }
   // An authenticated terminal is already known. Optional reads may enrich it,
@@ -711,8 +741,9 @@ interface SessionState {
   composerFailureOutcomes: ComposerOperationFailureNotice[];
   composerFailureNextCursor: string | null;
   composerFailureHistoryLoading: boolean;
+  composerFailureHistoryRefreshing: boolean;
   composerFailureHistoryError: string | null;
-  loadComposerFailureOutcomes: (earlier?: boolean) => Promise<void>;
+  loadComposerFailureOutcomes: (earlier?: boolean, options?: { quiet?: boolean }) => Promise<void>;
   compositionState: CompositionState | null;
   /** Known scalar head when graph hydration failed; enables fenced recovery chat. */
   unavailableCompositionHead: UnavailableCompositionHead | null;
@@ -776,6 +807,7 @@ interface SessionState {
   setComposerAdvisorModel: (model: string | null) => void;
   stateVersions: CompositionStateVersion[];
   error: string | null;
+  earlierReleaseConversation: string | null;
   /**
    * Optional structured detail rows rendered as bullet points beneath
    * `error` in the error banner. Populated when an ApiError carries
@@ -886,6 +918,7 @@ const initialState = {
   composerFailureOutcomes: [] as ComposerOperationFailureNotice[],
   composerFailureNextCursor: null as string | null,
   composerFailureHistoryLoading: false,
+  composerFailureHistoryRefreshing: false,
   composerFailureHistoryError: null as string | null,
   compositionState: null as CompositionState | null,
   lastComposeChangedPipeline: null as boolean | null,
@@ -903,6 +936,7 @@ const initialState = {
   stateVersions: [] as CompositionStateVersion[],
   historyStatus: "idle" as const,
   error: null as string | null,
+  earlierReleaseConversation: null as string | null,
   errorDetails: null as string[] | null,
   selectedNodeId: null as string | null,
   authoringFocusRequested: false,
@@ -912,7 +946,7 @@ const initialState = {
 export const useSessionStore = create<SessionState>((set, get) => ({
   ...initialState,
 
-  async loadComposerFailureOutcomes(earlier = false) {
+  async loadComposerFailureOutcomes(earlier = false, { quiet = false } = {}) {
     const sessionId = get().activeSessionId;
     if (sessionId === null) return;
     const cursor = earlier ? get().composerFailureNextCursor : null;
@@ -921,13 +955,27 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const authGeneration = currentAuthGeneration();
     const ticket = ++composerFailureHistoryRead;
     const current = () => ticket === composerFailureHistoryRead && isCurrentAuthGeneration(authGeneration) && sessionPublicationIsCurrent(sessionId, generation);
-    set({ composerFailureHistoryLoading: true, composerFailureHistoryError: null });
+    set({
+      ...(quiet ? {} : { composerFailureHistoryLoading: true }),
+      composerFailureHistoryRefreshing: true,
+      composerFailureHistoryError: null,
+    });
     try {
       const page = await boundedComposerRead((signal) => api.fetchComposerOperationFailures(sessionId, { ...(cursor === null ? {} : { cursor }), signal }));
       if (!current()) return;
-      set((state) => ({ composerFailureOutcomes: mergeComposerFailureOutcomes(state.composerFailureOutcomes, page.items), composerFailureNextCursor: page.next_cursor, composerFailureHistoryLoading: false }));
+      if (cursor === null) composerFailureFirstPagePublished = true;
+      set((state) => ({
+        composerFailureOutcomes: mergeComposerFailureOutcomes(state.composerFailureOutcomes, page.items),
+        composerFailureNextCursor: page.next_cursor,
+        composerFailureHistoryLoading: false,
+        composerFailureHistoryRefreshing: false,
+      }));
     } catch {
-      if (current()) set({ composerFailureHistoryLoading: false, composerFailureHistoryError: "Could not load saved operation outcomes." });
+      if (current()) set({
+        composerFailureHistoryLoading: false,
+        composerFailureHistoryRefreshing: false,
+        composerFailureHistoryError: "Could not load saved operation outcomes.",
+      });
     }
   },
 
@@ -1063,6 +1111,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       historyStatus: "idle",
       isComposing: false,
       error: null,
+      earlierReleaseConversation: null,
       errorDetails: null,
       selectedNodeId: null, // Clear selection for new session
       // A collapsed authoring pane is a GLOBAL persisted preference
@@ -1110,6 +1159,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
                 composerProgress: null,
                 stateVersions: [],
                 isComposing: false,
+                earlierReleaseConversation: null,
                 selectedNodeId: null,
                 ...clearedRecoveryState(),
               }
@@ -1174,6 +1224,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       historyStatus: "idle",
       isComposing: composerSessionHasCustody(id),
       error: null,
+      earlierReleaseConversation: null,
       errorDetails: null,
       selectedNodeId: null,
       ...clearedRecoveryState(),
@@ -1225,8 +1276,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         return;
       }
       if (sessionPublicationIsCurrent(id, selectionGeneration)) {
+        const earlierReleaseConversation = earlierReleaseConversationMessage(err);
         set({
-          error: "Failed to load session. Please refresh the page.",
+          error: earlierReleaseConversation === null ? "Failed to load session. Please refresh the page." : null,
+          earlierReleaseConversation,
           compositionStateLoaded: false,
         });
       }
@@ -1249,6 +1302,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       stateVersions: [],
       isComposing: false,
       error: null,
+      earlierReleaseConversation: null,
       selectedNodeId: null,
       ...clearedRecoveryState(),
     });
@@ -1275,6 +1329,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       stateVersions: [],
       isComposing: false,
       error: null,
+      earlierReleaseConversation: null,
       selectedNodeId: null,
       ...clearedRecoveryState(),
     });
@@ -1282,7 +1337,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   async sendMessage(content: string, signal?: AbortSignal, retryLocalMessageId?: string) {
     const state = get();
-    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded) return;
+    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.earlierReleaseConversation !== null) return;
     const scope = composerCustodyScope();
     if (scope === null) { set({ error: "Authenticate before composing." }); return; }
     const operationId = crypto.randomUUID();
@@ -1305,7 +1360,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const [user, config] = await Promise.all([api.fetchCurrentUser({ logoutOnUnauthorized: false }), api.fetchAuthConfig()]);
       if (!isCurrentAuthGeneration(authGeneration) || !sessionPublicationIsCurrent(sessionId, generation) || !samePrincipal(scope, { principalId: user.user_id, authProvider: config.provider })) return;
     } catch { return; }
-    void get().loadComposerFailureOutcomes();
+    // Always fetch fresh outcomes; once a first page has published, do not show the strip again.
+    void get().loadComposerFailureOutcomes(false, { quiet: composerFailureFirstPagePublished });
     const record = findComposerOperationCustody(scope, sessionId);
     if (record.foreground !== null) {
       set({ isComposing: true });
@@ -1432,7 +1488,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           apiErr.error_type === "proposal_validation_failed";
         const isTerminalProposalRefusal = isProposalValidationFailure ||
           apiErr.error_type === "proposal_argument_invalid" ||
-          apiErr.error_type === "proposal_no_change";
+          apiErr.error_type === "proposal_no_change" ||
+          apiErr.error_type === "proposal_required_controls_changed" ||
+          apiErr.error_type === "proposal_tool_not_eligible";
         if (isTerminalProposalRefusal && isCurrent()) {
           await get().loadCompositionProposals(activeSessionId);
         }
@@ -1752,7 +1810,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   async retryMessage(messageId: string, signal?: AbortSignal) {
     const state = get();
-    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded) return;
+    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.earlierReleaseConversation !== null) return;
     const message = state.messages.find((row) => row.id === messageId);
     if (!message || message.role !== "user") return;
     if (isComposePermanentRefusal(message.local_failure_code)) return;
@@ -1795,7 +1853,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const retry = acquisition.handle;
     let responseReceived = false;
     let childPublished = false;
-    set({ isComposing: true, error: null });
+    set({ isComposing: true, error: null, earlierReleaseConversation: null });
     try {
       const result = await api.forkFromMessage(
         activeSessionId,
@@ -1863,6 +1921,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           stateVersions: [],
           isComposing: false,
           error: null,
+          earlierReleaseConversation: null,
           selectedNodeId: null,
           ...clearedRecoveryState(),
         };
@@ -1874,6 +1933,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       useBlobStore.getState().loadBlobs(result.session_id);
       void useInterpretationEventsStore.getState().refreshAll(result.session_id);
     } catch (err) {
+      const earlierReleaseConversation = earlierReleaseConversationMessage(err);
       if (childPublished && get().activeSessionId !== activeSessionId) {
         clearSessionOperationRetry(retry);
       }
@@ -1888,7 +1948,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         set({
           isComposing: false,
           composerProgress: null,
-          error: "Failed to fork conversation. Please try again.",
+          error: earlierReleaseConversation === null ? "Failed to fork conversation. Please try again." : null,
+          earlierReleaseConversation,
         });
       }
     }

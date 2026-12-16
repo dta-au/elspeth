@@ -60,7 +60,7 @@ def _purge_all(
     as_of = datetime.now(UTC) + timedelta(minutes=1)
     refs = purge_manager.find_expired_payload_refs(retention_days=0, as_of=as_of)
     if refs:
-        purge_manager.purge_payloads(refs)
+        purge_manager._purge_payloads_body(refs)
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +173,7 @@ class TestPurgeIntegrity:
             refs_to_purge.append(row.source_data_ref)
 
         purge_manager = PurgeManager(db, payload_store)
-        purge_result = purge_manager.purge_payloads(refs_to_purge)
+        purge_result = purge_manager._purge_payloads_body(refs_to_purge)
         assert purge_result.deleted_count == len(set(refs_to_purge))
 
         # Verify first 2 rows are purged

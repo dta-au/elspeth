@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any, Final
 
+from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_CONTENT_PARTS_KEY,
     PROMPT_GUARD_TRUST_KEY,
@@ -319,7 +320,7 @@ def _project_component_options(options: Any) -> Any:
     invariant="returns a projected copy; any component whose shape is not the expected mapping/list is "
     "carried through unprojected rather than dropped or coerced — never raises",
 )
-def project_server_owned_option_metadata(serialized: dict[str, Any]) -> dict[str, Any]:
+def project_server_owned_option_metadata(serialized: CompositionStatePayload) -> dict[str, Any]:
     """Project server-owned option metadata out of a serialized state dict.
 
     Applied between ``CompositionState.to_dict()`` and any planner-facing
@@ -348,8 +349,10 @@ def project_server_owned_option_metadata(serialized: dict[str, Any]) -> dict[str
             )
             for name, source in sources.items()
         }
-    for component_key in ("nodes", "outputs"):
-        components = serialized[component_key] if component_key in serialized else None
+    for component_key, components in (
+        ("nodes", serialized["nodes"] if "nodes" in serialized else None),
+        ("outputs", serialized["outputs"] if "outputs" in serialized else None),
+    ):
         if isinstance(components, list):
             projected[component_key] = [
                 (
@@ -418,12 +421,11 @@ def build_context_string(
         user message under ``STATE_CONTEXT_PREFIX``'s untrusted framing
         (the payload embeds user-authored strings).
     """
-    serialized = state.to_dict()
     # Round-trippability (elspeth-c67fbbbd83): drop/reduce server-owned option
     # metadata BEFORE the storage-path redaction so what the planner reads can
     # be written back through set_pipeline without tripping the reserved-key
     # gates.
-    serialized = project_server_owned_option_metadata(serialized)
+    serialized = project_server_owned_option_metadata(state.to_dict())
     serialized = redact_source_storage_path(serialized)  # B4: hide blob storage paths
     validation = catalog.validate_composition_state(state).validation
     serialized["validation"] = {

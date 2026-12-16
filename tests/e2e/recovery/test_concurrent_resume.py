@@ -47,7 +47,6 @@ from __future__ import annotations
 
 import json
 import re
-import types
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -97,6 +96,7 @@ from tests.e2e.recovery.harness import (
     _work_items_by_token,
 )
 from tests.fixtures.landscape import await_database_time, expire_leader_seat, expire_lease, member_token_for
+from tests.helpers.run_coordination import make_worker_settings
 
 # The resume() entry guard and can_resume() evaluate seat liveness with the
 # WALL clock (datetime.now(UTC)), while the harness MockClock lives at the
@@ -1167,7 +1167,7 @@ class TestTwoResumesSameRunId:
         # ── A1: join_run admits the follower ───────────────────────────────
         # Mock stable_hash(resolve_config(settings)) to return the ACTUAL hash
         # stored in the runs table (the real hash from the real run).
-        fake_settings: Any = types.SimpleNamespace()
+        fake_settings: Any = make_worker_settings()
         follower_config, follower_graph, _follower_sink, _follower_source = _build_pipeline(_SOURCE_ROWS)
         with (
             patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}),

@@ -116,7 +116,7 @@ def complaint_triage_state(*, pending: bool, narrow_consumer: bool = True) -> Co
                     "on_write_failure": "discard",
                 }
             ],
-            "metadata": {"name": None, "description": None},
+            "metadata": {"name": "Untitled Pipeline", "description": ""},
             "version": 1,
         }
     )

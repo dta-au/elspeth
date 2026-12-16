@@ -42,6 +42,7 @@ class DuplicateObservableSink:
         return frozenset(self.declared_required_fields)
 
     name = "duplicate-observable"
+    needs_resume_field_resolution = False
     effect_call_type = CallType.FILESYSTEM
     declared_required_fields = frozenset()
     _on_write_failure = None

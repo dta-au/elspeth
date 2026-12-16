@@ -3,23 +3,30 @@
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.literal_values import literal_values
+from elspeth.contracts.prompt_guard import PromptGuardContentPart, detach_prompt_guard_evidence
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
+from elspeth.web.composer import turn_effects
 from elspeth.web.composer.advisor_output import AdvisorAbandonmentResponse
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.protocol import RetainedOperationContext
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationSummary
+from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.tools import ToolResult
-from elspeth.web.composer.turn_effects import TurnEvidence
+from elspeth.web.composer.turn_effects import DeliveryScope, TurnEvidence
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions._persist_payload import CommittedCheckpointWitness
 from elspeth.web.sessions.protocol import CompositionStateRecord
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 
 SID = "11111111-1111-4111-8111-111111111111"
 CONTEXT = SessionOperationContext(SessionOperationFence(SID, "actual-session-fence", "lease", 1), SessionOperationKind.COMPOSE)
@@ -37,7 +44,7 @@ def test_publication_provider_projection_preserves_digest_and_scrubs_text(monkey
     candidate = "Call 4348119242 " + _ADVISOR_UNTRUSTED_SUMMARY_END
     review = _evidence().review_candidate(candidate=candidate, request="Inspect", current_state=_state())
     message = build_advisor_user_message(
-        {"trigger": "test", "problem_summary": "test", "recent_errors": [], "attempted_actions": [], "publication_review": review}
+        advisor_request(trigger="deterministic_end_checkpoint", problem_summary="test", publication_review=review)
     )
     assert message.count(_ADVISOR_UNTRUSTED_SUMMARY_BEGIN) == message.count(_ADVISOR_UNTRUSTED_SUMMARY_END) == 3
     wire = message.rsplit(_ADVISOR_UNTRUSTED_SUMMARY_BEGIN + "\n", 1)[1].split("\n" + _ADVISOR_UNTRUSTED_SUMMARY_END, 1)[0]
@@ -51,12 +58,8 @@ def test_publication_provider_projection_preserves_digest_and_scrubs_text(monkey
 
 @pytest.mark.parametrize("unowned", ("{}", {}, object()))
 def test_publication_provider_projection_refuses_unowned_review(unowned):
-    from elspeth.web.composer.advisor_context import build_advisor_user_message
-
     with pytest.raises(TypeError, match="owned"):
-        build_advisor_user_message(
-            {"trigger": "test", "problem_summary": "test", "recent_errors": [], "attempted_actions": [], "publication_review": unowned}
-        )
+        advisor_request(trigger="deterministic_end_checkpoint", problem_summary="test", publication_review=unowned)
 
 
 def test_publication_provider_projection_scrubs_only_explicit_text_leaves():
@@ -93,7 +96,7 @@ def test_publication_provider_projection_scrubs_only_explicit_text_leaves():
     evidence.effects = replace(evidence.effects, net_changed_fields=("nodes.Call " + phone + ".options",))
     admitted, content = _page(0, 6, content_hash=digest)
     evidence.register_blob_page(tool_call_id="page", admitted=admitted, selected_content=content, producer_call_id="producer")
-    messages = [{"role": "tool", "tool_call_id": "page", "content": content}]
+    messages = detach_prompt_guard_evidence([_inspection_tool_row("page", content)]).messages
     attempt = evidence.prepare_delivery(messages, previous_calls=(), tools=None, scope="primary")
     assert evidence.confirm_delivery(attempt, (_delivery_call(messages, call_id="Call " + phone),))
     review = evidence.review_candidate(candidate="Email synthetic@example.test", request=request, current_state=_state())
@@ -153,8 +156,9 @@ def test_retained_history_binds_review_without_becoming_current_saved_effects():
         )
 
 
-def _state(name=None, *, version=1):
-    return CompositionState(nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(name=name), version=version)
+def _state(name: str | None = None, *, version: int = 1) -> CompositionState:
+    metadata = PipelineMetadata() if name is None else PipelineMetadata(name=name)
+    return CompositionState(nodes=(), edges=(), outputs=(), metadata=metadata, version=version)
 
 
 def _witness(state):
@@ -226,12 +230,14 @@ def test_owned_witness_mismatch_never_becomes_zero_or_verified_completion(tamper
     expected = _state("Expected", version=2)
     witness = _witness(expected)
     if tamper == "content":
-        witness = replace(witness, state=replace(witness.state, metadata_={"name": "Different", "description": None}))
+        metadata = {**expected.to_dict()["metadata"], "name": "Different"}
+        witness = replace(witness, state=replace(witness.state, metadata_=metadata))
     elif tamper == "session":
         witness = replace(witness, state=replace(witness.state, session_id=uuid4()))
     else:
         witness = replace(witness, creator_operation_id="other-session-fence")
-    with pytest.raises(AuditIntegrityError):
+    message = "differs from the dispatched checkpoint" if tamper == "content" else "belongs to another request fence or session"
+    with pytest.raises(AuditIntegrityError, match=message):
         evidence.accept_checkpoint(witness, expected_state=expected, tool_call_ids=("call",), assistant_message_id=str(uuid4()))
     assert evidence.effects.verification == "unavailable"
     assert not evidence.effects.net_changed
@@ -261,6 +267,39 @@ def _evidence():
         initial_state_id=None,
         initial_state=_state(),
     )
+
+
+@pytest.mark.parametrize("table", ("generations", "pages", "calls"))
+def test_delivery_state_initializes_each_owned_scope(monkeypatch, table):
+    def assert_total():
+        evidence = _evidence()
+        tables = {
+            "generations": evidence._delivery_generations,
+            "pages": evidence._current_pages,
+            "calls": evidence._current_calls,
+        }
+        keys = tables[table].keys()
+        scopes = set(literal_values(turn_effects.DeliveryScope))
+        assert keys == scopes, f"{table}: missing={sorted(scopes - keys)}, extra={sorted(keys - scopes)}"
+
+    assert_total()
+    with monkeypatch.context() as change:
+        extended = Literal[*literal_values(DeliveryScope), "future_scope"]
+        change.setattr(turn_effects, "DeliveryScope", extended)
+        with pytest.raises(AssertionError, match="future_scope"):
+            assert_total()
+    assert_total()
+
+
+@pytest.mark.parametrize("scope", (*literal_values(DeliveryScope), "foreign_scope"))
+def test_candidate_review_admits_only_owned_delivery_scopes(scope):
+    evidence = _evidence()
+    if scope == "foreign_scope":
+        with pytest.raises(TypeError, match="owned delivery scope"):
+            evidence.review_candidate(candidate="Ready", request="Inspect", current_state=_state(), scope=scope)
+    else:
+        review = evidence.review_candidate(candidate="Ready", request="Inspect", current_state=_state(), scope=scope)
+        assert json.loads(review.provider_payload_json)["candidate_reply"] == "Ready"
 
 
 def _abandonment_snapshot(seed="policy"):
@@ -379,7 +418,12 @@ def test_abandonment_refuses_transcript_only_changes_at_acceptance_and_current_u
     evidence.accept_abandonment(review, decision, current_state=_state(), plugin_snapshot=policy)
     assert evidence.confirmed_abandonment(current_state=_state(), plugin_snapshot=policy)
     message = (
-        {"role": "tool", "tool_call_id": "new-schema", "content": json.dumps({"success": True, "data": {"field": "new_fact"}})}
+        build_tool_result_message(
+            "new-schema",
+            json.dumps({"success": True, "data": {"field": "new_fact"}}),
+            (),
+            ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED),
+        )
         if change == "schema"
         else {"role": "user", "content": "A newly supplied backend fact"}
     )
@@ -402,17 +446,18 @@ def test_only_exact_reviewed_advisor_feedback_can_extend_the_stop_boundary():
     review = evidence.abandonment_context(request="Inspect", current_state=_state(), plugin_snapshot=policy, messages=(request,))
     decision = AdvisorAbandonmentResponse(decision="STOP_CONFIRMED", reason="A required input is absent.", next_action=None, question=None)
     evidence.accept_abandonment(review, decision, current_state=_state(), plugin_snapshot=policy)
-    feedback = {
-        "role": "tool",
-        "tool_call_id": "reviewed-advisor",
-        "content": json.dumps(
+    feedback = build_tool_result_message(
+        "reviewed-advisor",
+        json.dumps(
             {
                 "status": "SUCCESS",
                 "review_binding": review.binding,
                 "abandonment_decision": "STOP_CONFIRMED",
             }
         ),
-    }
+        (),
+        ToolResultOrigin("request_advisor_hint", ToolResultVariant.COMPLETED),
+    )
     with pytest.raises(AuditIntegrityError):
         evidence.seal_abandonment_feedback(review, feedback | {"tool_call_id": "another-call"})
     evidence.seal_abandonment_feedback(review, feedback)
@@ -445,6 +490,12 @@ def _page(start, end, *, total=6, content_hash="a" * 64):
     )
     admitted = admit_discovery_result("get_blob_content", result)
     return admitted, serialize_admitted_discovery_result(admitted)
+
+
+def _inspection_tool_row(tool_call_id, content, *, tool_name="get_blob_content"):
+    return build_tool_result_message(
+        tool_call_id, content, (PromptGuardContentPart(content),), ToolResultOrigin(tool_name, ToolResultVariant.COMPLETED)
+    )
 
 
 def _delivery_call(messages, *, call_id="physical", status=ComposerLLMCallStatus.SUCCESS):
@@ -480,7 +531,8 @@ def test_blob_coverage_requires_new_retained_call_and_only_current_selected_page
     for tool_id, start, end in (("prefix", 0, 3), ("suffix", 3, 6)):
         admitted, content = _page(start, end)
         evidence.register_blob_page(tool_call_id=tool_id, admitted=admitted, selected_content=content, producer_call_id=first.call_id)
-        messages.append({"role": "tool", "tool_call_id": tool_id, "content": content})
+        messages.append(_inspection_tool_row(tool_id, content))
+    messages = detach_prompt_guard_evidence(messages).messages
     attempt = evidence.prepare_delivery(messages, previous_calls=(first,), tools=None, scope="primary")
     assert evidence.inspection_coverage("primary") == ()
     assert not evidence.confirm_delivery(attempt, (first,))
@@ -496,12 +548,29 @@ def test_blob_coverage_requires_new_retained_call_and_only_current_selected_page
     assert evidence.historical_inspection_coverage()[0].complete
 
 
+@pytest.mark.parametrize("scope", literal_values(DeliveryScope))
+def test_conflicting_registration_clears_current_delivery_for_each_scope(scope):
+    evidence = _evidence()
+    admitted, content = _page(0, 6)
+    assert evidence.register_blob_page(tool_call_id="page", admitted=admitted, selected_content=content, producer_call_id="producer")
+    messages = detach_prompt_guard_evidence([_inspection_tool_row("page", content)]).messages
+    attempt = evidence.prepare_delivery(messages, previous_calls=(), tools=None, scope=scope)
+    assert evidence.confirm_delivery(attempt, (_delivery_call(messages),))
+    assert evidence.current_call_id(scope) == "physical"
+    assert evidence.inspection_coverage(scope)[0].complete
+
+    other, other_content = _page(0, 6, content_hash="b" * 64)
+    assert not evidence.register_blob_page(tool_call_id="page", admitted=other, selected_content=other_content, producer_call_id="producer")
+    assert evidence.current_call_id(scope) is None
+    assert evidence.inspection_coverage(scope) == ()
+
+
 @pytest.mark.parametrize("change", ("content", "tool_id", "role", "duplicate", "omitted", "old_audit", "wrong_hash", "failed_audit"))
 def test_blob_delivery_cannot_borrow_changed_context_or_old_audit(change):
     evidence = _evidence()
     admitted, content = _page(0, 6)
     evidence.register_blob_page(tool_call_id="page", admitted=admitted, selected_content=content, producer_call_id="producer")
-    messages = [{"role": "tool", "tool_call_id": "page", "content": content}]
+    messages = detach_prompt_guard_evidence([_inspection_tool_row("page", content)]).messages
     if change == "content":
         messages[0]["content"] = content + " "
     elif change == "tool_id":
@@ -527,7 +596,7 @@ def test_blob_delivery_rejects_conflicting_ids_stale_attempts_and_other_request_
     evidence = _evidence()
     admitted, content = _page(0, 6)
     assert evidence.register_blob_page(tool_call_id="page", admitted=admitted, selected_content=content, producer_call_id="producer")
-    messages = [{"role": "tool", "tool_call_id": "page", "content": content}]
+    messages = detach_prompt_guard_evidence([_inspection_tool_row("page", content)]).messages
     stale = evidence.prepare_delivery(messages, previous_calls=(), tools=None, scope="primary")
     current = evidence.prepare_delivery(messages, previous_calls=(), tools=None, scope="primary")
     assert not evidence.confirm_delivery(stale, (_delivery_call(messages),))
@@ -548,7 +617,7 @@ def test_blob_delivery_requires_matching_tools_and_actual_selected_envelope():
         evidence.register_blob_page(tool_call_id="page", admitted=admitted, selected_content=content + " ", producer_call_id="producer")
     assert not evidence.register_blob_page(tool_call_id="page", admitted=admitted, selected_content=content, producer_call_id=None)
     assert evidence.register_blob_page(tool_call_id="page", admitted=admitted, selected_content=content, producer_call_id="producer")
-    messages = [{"role": "tool", "tool_call_id": "page", "content": content}]
+    messages = detach_prompt_guard_evidence([_inspection_tool_row("page", content)]).messages
     attempt = evidence.prepare_delivery(messages, previous_calls=(), tools=[{"type": "function"}], scope="primary")
     assert not evidence.confirm_delivery(attempt, (_delivery_call(messages),))
     assert evidence.inspection_coverage("primary") == ()
@@ -556,20 +625,19 @@ def test_blob_delivery_requires_matching_tools_and_actual_selected_envelope():
 
 @pytest.mark.parametrize("kind", ["blob", "source"])
 def test_reply_only_conversion_keeps_current_inspection_on_its_actual_physical_call(kind):
-    from elspeth.contracts.prompt_guard import detach_prompt_guard_evidence
     from elspeth.web.composer.service import _reply_only_messages
 
     evidence = _evidence()
     admitted, content = _page(0, 6) if kind == "blob" else _source_inspection_receipt()
     assert evidence.register_blob_page(tool_call_id="page", admitted=admitted, selected_content=content, producer_call_id="producer")
-    original = [{"role": "tool", "tool_call_id": "page", "content": content}]
+    original = [_inspection_tool_row("page", content, tool_name="get_blob_content" if kind == "blob" else "inspect_source")]
     quoted = _reply_only_messages(original, turn_evidence=evidence)
     assert quoted == _reply_only_messages(original)
     messages = detach_prompt_guard_evidence(quoted).messages
     assert messages[0]["role"] == "user"
     attempt = evidence.prepare_delivery(messages, previous_calls=(), tools=None, scope="primary")
     assert evidence.inspection_coverage("primary") == ()
-    assert not evidence.confirm_delivery(attempt, (_delivery_call(original),))
+    assert not evidence.confirm_delivery(attempt, (_delivery_call(detach_prompt_guard_evidence(original).messages),))
     assert evidence.confirm_delivery(attempt, (_delivery_call(messages),))
     payload = json.loads(evidence.review_candidate(candidate="Inspect", request="Inspect", current_state=_state()).payload_json)
     assert payload["inspection"]["current_candidate_call"] == ["physical", stable_hash(messages)]
@@ -604,14 +672,14 @@ def test_reply_only_conversion_keeps_current_inspection_on_its_actual_physical_c
     ],
 )
 def test_quoted_inspection_never_borrows_authorship_registration_or_delivery(change):
-    from elspeth.contracts.prompt_guard import detach_prompt_guard_evidence
     from elspeth.web.composer.service import _reply_only_messages
 
     evidence = _evidence()
     admitted, content = _page(0, 6)
     if change != "unregistered":
         assert evidence.register_blob_page(tool_call_id="page", admitted=admitted, selected_content=content, producer_call_id="producer")
-    original = [{"role": "tool", "tool_call_id": "page", "content": content + " " if change == "wrong-original" else content}]
+    result = content + " " if change == "wrong-original" else content
+    original = [_inspection_tool_row("page", result)]
     quoted = _reply_only_messages(original, turn_evidence=None if change == "unminted-prefix" else evidence)
     messages = detach_prompt_guard_evidence(quoted).messages
     if change == "changed":
@@ -625,7 +693,7 @@ def test_quoted_inspection_never_borrows_authorship_registration_or_delivery(cha
     elif change == "duplicate-quote":
         messages.append(dict(messages[0]))
     elif change == "duplicate-direct":
-        messages.extend(original)
+        messages.extend(detach_prompt_guard_evidence(original).messages)
     elif change == "other-owner":
         evidence = _evidence()
         assert evidence.register_blob_page(tool_call_id="page", admitted=admitted, selected_content=content, producer_call_id="producer")
@@ -676,7 +744,8 @@ def test_blob_coverage_keeps_content_identities_and_planner_availability_separat
     for tool_id, start, end, content_hash in (("prefix", 0, 3, "a" * 64), ("suffix", 3, 6, "b" * 64)):
         admitted, content = _page(start, end, content_hash=content_hash)
         evidence.register_blob_page(tool_call_id=tool_id, admitted=admitted, selected_content=content, producer_call_id="producer")
-        messages.append({"role": "tool", "tool_call_id": tool_id, "content": content, "cache_control": {"type": "ephemeral"}})
+        messages.append({**_inspection_tool_row(tool_id, content), "cache_control": {"type": "ephemeral"}})
+    messages = detach_prompt_guard_evidence(messages).messages
     attempt = evidence.prepare_delivery(messages, previous_calls=(), tools=None, scope="planner")
     assert evidence.confirm_delivery(attempt, (_delivery_call(messages),))
     assert len(evidence.inspection_coverage("planner")) == 2
@@ -693,7 +762,8 @@ def test_semantic_repair_key_ignores_new_transport_and_page_partition_but_retain
         for tool_id, start, end in pages:
             admitted, content = _page(start, end)
             evidence.register_blob_page(tool_call_id=tool_id, admitted=admitted, selected_content=content, producer_call_id="producer")
-            messages.append({"role": "tool", "tool_call_id": tool_id, "content": content})
+            messages.append(_inspection_tool_row(tool_id, content))
+        messages = detach_prompt_guard_evidence(messages).messages
         attempt = evidence.prepare_delivery(messages, previous_calls=tuple(calls), tools=None, scope="primary")
         calls.append(_delivery_call(messages, call_id=call_id))
         assert evidence.confirm_delivery(attempt, tuple(calls))
@@ -734,7 +804,7 @@ def test_semantic_repair_key_retains_saved_revision_scope_and_current_content_id
     for tool_id, content_hash in (("old-content", "a" * 64), ("new-content", "b" * 64)):
         admitted, content = _page(0, 6, content_hash=content_hash)
         evidence.register_blob_page(tool_call_id=tool_id, admitted=admitted, selected_content=content, producer_call_id="producer")
-        messages = [{"role": "tool", "tool_call_id": tool_id, "content": content}]
+        messages = detach_prompt_guard_evidence([_inspection_tool_row(tool_id, content)]).messages
         attempt = evidence.prepare_delivery(messages, previous_calls=tuple(calls), tools=None, scope="primary")
         calls.append(_delivery_call(messages, call_id=tool_id))
         assert evidence.confirm_delivery(attempt, tuple(calls))
@@ -792,7 +862,7 @@ def test_source_metadata_requires_exact_successfully_delivered_receipt_without_c
     )
     before = json.loads(evidence.review_candidate(candidate="Inspect", request="Inspect", current_state=_state()).provider_payload_json)
     assert "source_metadata_currently_available" not in before["inspection"]
-    messages = [{"role": "tool", "tool_call_id": "source-facts", "content": content}]
+    messages = detach_prompt_guard_evidence([_inspection_tool_row("source-facts", content, tool_name="inspect_source")]).messages
     attempt = evidence.prepare_delivery(messages, previous_calls=(), tools=None, scope="primary")
     assert evidence.confirm_delivery(attempt, (_delivery_call(messages),))
     review = evidence.review_candidate(candidate="Inspect", request="Inspect", current_state=_state())
@@ -830,7 +900,7 @@ def test_source_metadata_cannot_be_claimed_without_confirmed_current_delivery(fa
     assert evidence.register_blob_page(
         tool_call_id="source-facts", admitted=admitted, selected_content=content, producer_call_id="producer"
     )
-    messages = [{"role": "tool", "tool_call_id": "source-facts", "content": content}]
+    messages = detach_prompt_guard_evidence([_inspection_tool_row("source-facts", content, tool_name="inspect_source")]).messages
     if failure == "changed-envelope":
         messages[0]["content"] += " "
     elif failure == "duplicate-selected-id":
@@ -852,7 +922,7 @@ def test_source_metadata_planner_scope_cannot_substitute_for_primary_current_evi
     evidence = _evidence()
     admitted, content = _source_inspection_receipt()
     evidence.register_blob_page(tool_call_id="source-facts", admitted=admitted, selected_content=content, producer_call_id="producer")
-    messages = [{"role": "tool", "tool_call_id": "source-facts", "content": content}]
+    messages = detach_prompt_guard_evidence([_inspection_tool_row("source-facts", content, tool_name="inspect_source")]).messages
     attempt = evidence.prepare_delivery(messages, previous_calls=(), tools=None, scope="planner")
     assert evidence.confirm_delivery(attempt, (_delivery_call(messages),))
     primary = json.loads(evidence.review_candidate(candidate="Inspect", request="Inspect", current_state=_state()).provider_payload_json)
@@ -873,7 +943,7 @@ def test_rereading_same_source_metadata_does_not_manufacture_semantic_repair_pro
     for index in range(2):
         tool_id = f"source-facts-{index}"
         evidence.register_blob_page(tool_call_id=tool_id, admitted=admitted, selected_content=content, producer_call_id="producer")
-        messages = [{"role": "tool", "tool_call_id": tool_id, "content": content}]
+        messages = detach_prompt_guard_evidence([_inspection_tool_row(tool_id, content, tool_name="inspect_source")]).messages
         attempt = evidence.prepare_delivery(messages, previous_calls=tuple(calls), tools=None, scope="primary")
         calls.append(_delivery_call(messages, call_id=f"consumer-{index}"))
         assert evidence.confirm_delivery(attempt, tuple(calls))

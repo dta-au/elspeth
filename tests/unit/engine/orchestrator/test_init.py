@@ -37,3 +37,23 @@ if PipelineConfig.__module__ != "elspeth.engine.orchestrator.types":
         text=True,
     )
     assert result.returncode == 0, f"Facade import loaded runtime modules:\n{result.stdout}\n{result.stderr}"
+
+
+def test_public_orchestrator_does_not_discover_replay_plugins_during_import() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from elspeth.engine import Orchestrator
+from elspeth.engine.orchestrator import Orchestrator as nested
+assert Orchestrator is nested
+assert "elspeth.plugins.infrastructure.run_mode_capabilities" not in sys.modules
+assert "elspeth.plugins.infrastructure.manager" not in sys.modules
+""",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr

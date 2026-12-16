@@ -262,7 +262,10 @@ class TestWireFactParity:
         assert (outcome.strict_sent, outcome.wire_conformant) == expected
         assert (invocation.strict_sent, invocation.wire_conformant) == expected
         assert (entry["strict_sent"], entry["wire_conformant"]) == expected
-        expected_status = ComposerToolStatus.SUCCESS if call_id in {"call_success", "call_unknown"} else ComposerToolStatus.ARG_ERROR
+        expected_status = {
+            "call_success": ComposerToolStatus.SUCCESS,
+            "call_unknown": ComposerToolStatus.FAILED,
+        }.get(call_id, ComposerToolStatus.ARG_ERROR)
         assert invocation.status is expected_status
 
     @pytest.mark.asyncio

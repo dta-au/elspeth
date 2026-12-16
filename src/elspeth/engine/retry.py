@@ -6,12 +6,10 @@ Provides configurable retry behavior for transform execution:
 - Retryable error filtering
 - Attempt tracking for Landscape
 
-Integration Point (Phase 5):
-    The RowProcessor should use RetryManager.execute_with_retry() around
-    transform execution. Each retry attempt must be auditable with the key
-    (run_id, row_id, transform_seq, attempt). The on_retry callback should
-    call recorder.record_retry_attempt() to audit each attempt, ensuring
-    complete traceability of transient failures and recovery.
+Transform execution:
+    The processor invokes execute_with_retry around a transform operation.
+    The transform executor opens a node state for each attempt. The optional
+    on_retry callback receives the failed attempt index before retry backoff.
 
 Configuration:
     RetryManager accepts RuntimeRetryProtocol, allowing structural typing.
@@ -51,19 +49,9 @@ class RetryShutdownRequestedError(WorkAdmissionRefused):
 class RetryManager:
     """Manages retry logic for transform execution.
 
-    Uses tenacity for exponential backoff with jitter.
-    Integrates with Landscape for attempt tracking.
-
-    Example:
-        from elspeth.contracts.config import RuntimeRetryConfig
-
-        manager = RetryManager(RuntimeRetryConfig(max_attempts=3, base_delay=1.0, max_delay=60.0, jitter=1.0, exponential_base=2.0))
-
-        result = manager.execute_with_retry(
-            operation=lambda: transform.process(row, ctx),
-            is_retryable=lambda e: e.retryable,
-            on_retry=lambda attempt, error: recorder.record_attempt(attempt, error),
-        )
+    Uses tenacity for exponential backoff with jitter. The transform executor
+    records each attempt in Landscape. Callers can observe scheduled retries by
+    passing an on_retry callback to execute_with_retry.
     """
 
     def __init__(self, config: RuntimeRetryProtocol) -> None:
@@ -108,14 +96,14 @@ class RetryManager:
 
         def raise_if_shutdown_requested(when: str) -> None:
             if admit_work(shutdown_event) is None:
-                raise RetryShutdownRequestedError(f"shutdown requested {when}")
+                raise RetryShutdownRequestedError(f"shutdown requested {when}") from last_error
 
         def interruptible_sleep(seconds: float) -> None:
             if shutdown_event is None:
                 time.sleep(seconds)
                 return
             if shutdown_event.wait(timeout=seconds):
-                raise RetryShutdownRequestedError("shutdown requested during retry wait")
+                raise RetryShutdownRequestedError("shutdown requested during retry wait") from last_error
 
         # Use tenacity's before_sleep hook to invoke on_retry callback.
         # This ensures callback fires ONLY when a retry is actually scheduled,
@@ -154,7 +142,7 @@ class RetryManager:
         except RetryError as e:
             # Retries exhausted - wrap in MaxRetriesExceeded
             # last_error is always set because RetryError means at least one attempt failed
-            final_error = last_error or e.last_attempt.exception()
+            final_error = last_error if last_error is not None else e.last_attempt.exception()
             if final_error is None:
                 raise RuntimeError("RetryError raised without captured exception") from e
             raise MaxRetriesExceeded(attempt, final_error) from e

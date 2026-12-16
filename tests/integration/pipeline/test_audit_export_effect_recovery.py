@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.engine import Engine
 
 from elspeth.contracts import CallType, NodeType
 from elspeth.contracts.audit_export import (
@@ -47,6 +49,7 @@ from elspeth.core.audit_export_content_store import FilesystemAuditExportContent
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import AuditExportContentStoreSettings, LandscapeExportSettings
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.export_read_model import ConnectionBoundExportReadModel
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import audit_export_snapshots_table, runs_table, sink_effects_table
 from elspeth.engine.executors.sink_effects import SinkEffectExecutionSeam, SinkEffectInjectedFault
@@ -553,6 +556,39 @@ def test_fatal_orphan_marking_still_closes_private_spool(tmp_path: Path, monkeyp
     finally:
         for spool in spools:
             spool.close()
+        db.close()
+
+
+def test_read_transaction_exit_failure_closes_export_spool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.engine.orchestrator import audit_export_effects
+
+    real_transaction = audit_export_effects.open_export_read_transaction
+
+    @contextmanager
+    def fail_on_exit(engine: Engine) -> Iterator[ConnectionBoundExportReadModel]:
+        with real_transaction(engine) as read_model:
+            yield read_model
+            raise OSError("read transaction exit failed")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(audit_export_effects, "open_export_read_transaction", fail_on_exit)
+    db = LandscapeDB(f"sqlite:///{tmp_path / 'read-exit.db'}")
+    try:
+        _insert_terminal_run(db)
+        with (
+            audit_export_effects.TemporaryFile() as spool,
+            patch.object(audit_export_effects, "TemporaryFile", return_value=spool),
+        ):
+            with pytest.raises(OSError, match="read transaction exit failed"):
+                prepare_audit_export_snapshot(
+                    db,
+                    coordination_token=leader_token_for(db, "run-export"),
+                    config=_config(),
+                    signing_key=None,
+                    content_store=_MemoryContentStore(),
+                )
+            assert spool.closed
+    finally:
         db.close()
 
 

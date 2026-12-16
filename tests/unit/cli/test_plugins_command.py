@@ -11,6 +11,18 @@ from typer.testing import CliRunner
 runner = CliRunner()
 
 
+@pytest.fixture
+def csv_hint_texts() -> list[str]:
+    from elspeth.contracts.plugin_assistance import normalize_composer_hints
+    from elspeth.plugins.sources.csv_source import CSVSource
+
+    assistance = CSVSource.get_agent_assistance(issue_code=None)
+    assert assistance is not None
+    hints = normalize_composer_hints(assistance.composer_hints)
+    assert any(hint.requires_tools == frozenset({"inspect_source"}) for hint in hints)
+    return [hint.text for hint in hints]
+
+
 class TestCliPluginCatalogAdapter:
     """Tests for the Typer-free plugin catalog adapter."""
 
@@ -209,7 +221,7 @@ class TestPluginsListCommand:
         # Should mention valid types
         assert "valid types" in output or "source" in output, f"Expected mention of valid types, got: {output}"
 
-    def test_plugins_list_json_output_is_parseable_and_pure_stdout(self) -> None:
+    def test_plugins_list_json_output_is_parseable_and_pure_stdout(self, csv_hint_texts: list[str]) -> None:
         """plugins list --format json writes only parseable JSON to stdout."""
         from elspeth.cli import app
 
@@ -219,7 +231,8 @@ class TestPluginsListCommand:
         assert result.stdout.startswith("{")
         assert result.stderr == ""
         payload = json.loads(result.stdout)
-        assert any(plugin["name"] == "csv" for plugin in payload["source"])
+        csv = next(plugin for plugin in payload["source"] if plugin["name"] == "csv")
+        assert csv["composer_hints"] == csv_hint_texts
         assert "SOURCES:" not in result.stdout
 
     def test_plugins_list_json_type_filter(self) -> None:
@@ -233,7 +246,7 @@ class TestPluginsListCommand:
         assert set(payload) == {"source"}
         assert all(plugin["plugin_type"] == "source" for plugin in payload["source"])
 
-    def test_plugins_inspect_json_output(self) -> None:
+    def test_plugins_inspect_json_output(self, csv_hint_texts: list[str]) -> None:
         """plugins inspect exposes schema detail as JSON."""
         from elspeth.cli import app
 
@@ -248,6 +261,7 @@ class TestPluginsListCommand:
         assert isinstance(payload["config_fields"], list)
         assert isinstance(payload["json_schema"], dict)
         assert isinstance(payload["knob_schema"], dict)
+        assert payload["composer_hints"] == csv_hint_texts
 
     def test_plugins_inspect_text_output(self) -> None:
         """plugins inspect has a human-readable text mode."""

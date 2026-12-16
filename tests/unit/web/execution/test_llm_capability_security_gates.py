@@ -10,6 +10,7 @@ import pytest
 
 from elspeth.contracts import SourceProtocol, TransformProtocol
 from elspeth.contracts.plugin_capabilities import PluginCapability
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.plugins.infrastructure.manager import PluginManager, get_shared_plugin_manager
 from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata, SourceSpec
 from elspeth.web.execution._rendered_pipeline_yaml import RenderedPipelineYaml
@@ -107,12 +108,13 @@ def _materialized(state: CompositionState) -> MaterializedYaml:
             policy=PolicyLoweredState(
                 authored_state=state,
                 state=state,
+                operator_profile_secret_references=(),
                 profiled_s3_audit_identities=(),
                 profiled_textract_audit_identities=(),
                 operator_resolved_model_node_ids=frozenset(),
             ),
             all_secret_refs=(),
-            env_ref_names=frozenset(),
+            admitted_secret_sites=AdmittedSecretSites(()),
             semantic_contracts=(),
         ),
         materialized_state=state,

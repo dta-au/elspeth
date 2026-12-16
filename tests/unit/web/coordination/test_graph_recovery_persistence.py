@@ -5,15 +5,16 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import func, select, text, update
+from sqlalchemy import JSON, Text, func, select, text, update
 from tests.fixtures import composer_operation_store
 from tests.fixtures.resource_identity import PARK_UUID_SPELLINGS, case_bearing_uuid, park_uuid_spelling
 from tests.unit.web.coordination.test_composer_operation_authority import response, start
 
 from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
-from elspeth.web.composer.state import PipelineMetadata
+from elspeth.web.composer.state import CompositionRestoreError, NodeSpec, PipelineMetadata
 from elspeth.web.sessions.composer_operations import ComposerOperationAssistantWrite
-from elspeth.web.sessions.graph_recovery import checkpoint_data, empty_recovery_state
+from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.graph_recovery import checkpoint_data, empty_recovery_state, read_editable_checkpoint
 from elspeth.web.sessions.models import chat_messages_table, composition_graph_parks_table, composition_states_table
 from elspeth.web.sessions.protocol import StaleComposeStateError
 from elspeth.web.sessions.schemas import SendMessageRequest
@@ -237,31 +238,70 @@ async def test_terminal_response_failure_rolls_back_graph_and_receipts(operation
 
 
 @pytest.mark.asyncio
-async def test_safe_checkpoint_skips_lossy_unknown_graph_fields(operation_store):
+@pytest.mark.parametrize(
+    ("node_fields", "restore_error"),
+    [
+        pytest.param(None, "metadata contains undeclared fields", id="undeclared-metadata"),
+        pytest.param({"node_type": "not_a_node"}, "node.node_type must be a known composer node kind", id="unknown-node-kind"),
+        pytest.param({"input": 47}, "node.input must be text", id="nontext-input"),
+        pytest.param({"expected_output_count": True}, "node.expected_output_count must be an integer", id="boolean-count"),
+    ],
+)
+async def test_safe_checkpoint_skips_unreadable_draft_without_rewriting_it(operation_store, node_fields, restore_error):
     from elspeth.web.sessions.state_envelope import envelope_state_column
 
     engine, _repo, _authority, service, sid = operation_store
     running, admission = await begin(operation_store)
+    draft = replace(
+        empty_recovery_state(),
+        nodes=(
+            NodeSpec(
+                id="draft",
+                node_type="transform",
+                plugin="llm",
+                input="unfinished_input",
+                on_success=None,
+                on_error=None,
+                options={},
+                condition=None,
+                routes=None,
+                fork_to=None,
+                branches=None,
+                policy=None,
+                merge=None,
+            ),
+        ),
+    )
+    data = checkpoint_data(draft)
     good = await service.save_composition_state(
         sid,
-        checkpoint_data(empty_recovery_state()),
+        data,
         provenance="tool_call",
         session_operation_context=running.session_operation_context,
     )
     bad = await service.save_composition_state(
         sid,
-        checkpoint_data(empty_recovery_state()),
+        data,
         provenance="tool_call",
         session_operation_context=running.session_operation_context,
     )
+    table = composition_states_table
+    # Compare every stored field and retain the serialized form of the JSON columns.
+    raw_checkpoint = select(*(column.cast(Text) if isinstance(column.type, JSON) else column for column in table.c)).where(
+        table.c.id == str(bad.id)
+    )
+    payload = draft.to_dict()
+    corruption = (
+        {"metadata_": envelope_state_column(payload["metadata"] | {"hidden": "must not disappear"})}
+        if node_fields is None
+        else {"nodes": envelope_state_column([payload["nodes"][0] | node_fields])}
+    )
     with engine.begin() as conn:
-        conn.execute(
-            update(composition_states_table)
-            .where(composition_states_table.c.id == str(bad.id))
-            .values(
-                metadata_=envelope_state_column({"name": "Untitled Pipeline", "description": "", "hidden": "must not disappear"}),
-            )
-        )
+        conn.execute(update(table).where(table.c.id == str(bad.id)).values(**corruption))
+        original_row = conn.execute(raw_checkpoint).one()
+        with pytest.raises(CompositionRestoreError) as exc:
+            read_editable_checkpoint(conn, sid, bad.id)
+        assert str(exc.value) == restore_error
     settlement = await service.prepare_graph_recovery(
         sid,
         context=admission.context,
@@ -273,6 +313,9 @@ async def test_safe_checkpoint_skips_lossy_unknown_graph_fields(operation_store)
     restored = await service.get_current_state(sid)
     assert restored is not None and restored.version == 3 and not restored.is_valid
     assert restored.composer_meta is None and restored.derived_from_state_id == good.id
+    assert state_from_record(restored).to_dict() == payload | {"version": 3}
+    with engine.connect() as conn:
+        assert conn.execute(raw_checkpoint).one() == original_row
 
 
 @pytest.mark.asyncio

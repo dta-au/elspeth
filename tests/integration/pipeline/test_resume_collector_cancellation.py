@@ -29,6 +29,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.batch_stats import BatchStats
 from elspeth.plugins.transforms.json_explode import JSONExplode
 from elspeth.plugins.transforms.value_transform import ValueTransform
+from tests.helpers.group_loss_facts import group_loss_facts
 from tests.integration.pipeline.test_barrier_hold_payload import _COLLECTOR_ARM, build_pipeline, resume_pipeline, run_pipeline
 from tests.integration.pipeline.test_resume_cancellation_backlog import _BacklogFault
 
@@ -59,8 +60,7 @@ def test_organic_loss_cancellation_preserves_ready_survivor_and_full_counter_par
     original_claim = TokenSchedulerRepository.claim_ready
     original_adopt = TokenSchedulerRepository.adopt_group_losses
 
-    def execute(root: Path, cancel: bool) -> dict[str, Any]:
-        env = build_pipeline(root, body, docs)
+    def execute(env: dict[str, Any], cancel: bool) -> dict[str, Any]:
         event = threading.Event()
         batches: list[list[int]] = []
         marks = 0
@@ -141,11 +141,17 @@ def test_organic_loss_cancellation_preserves_ready_survivor_and_full_counter_par
         assert marks == 2
         return result.to_dict()
 
-    control = execute(tmp_path / "control", False)
-    interrupted = execute(tmp_path / "cancelled", True)
+    control_env = build_pipeline(tmp_path / "control", body, docs)
+    control = execute(control_env, False)
+    env = build_pipeline(tmp_path / "cancelled", body, docs)
+    interrupted = execute(env, True)
     control.pop("run_id")
     interrupted.pop("run_id")
     assert interrupted == control
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
 
 
 def test_collector_adoption_finishes_hold_without_starting_cancelled_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -296,7 +302,8 @@ def test_loss_only_public_resume_finishes_collector_verdict_without_active_sched
     monkeypatch.setattr(BatchStats, "process", collector_must_not_run)
     monkeypatch.setattr(CollectorExecutor, "notify_member_lost", record_notification)
     body = _COLLECTOR_ARM.replace("policy: require_all", f"policy: {policy}")
-    control = run_pipeline(build_pipeline(tmp_path / "control", body, [{"id": 1, "items": [1]}]))
+    control_env = build_pipeline(tmp_path / "control", body, [{"id": 1, "items": [1]}])
+    control = run_pipeline(control_env)
     env = build_pipeline(tmp_path / "cancelled", body, [{"id": 1, "items": [1]}])
     if boundary == "loss-adoption":
         original_adopt = TokenSchedulerRepository.adopt_group_losses
@@ -352,6 +359,10 @@ def test_loss_only_public_resume_finishes_collector_verdict_without_active_sched
     expected.pop("run_id")
     actual.pop("run_id")
     assert actual == expected
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
     assert resumed.collector_groups_failed == int(policy == "require_all")
     assert calls == []
     assert notifications.count(run_id) == 1
@@ -409,7 +420,8 @@ def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resu
 
     with monkeypatch.context() as count_patch:
         count_patch.setattr(RowProcessor, "run_barrier_intake", counted)
-        control = run_pipeline(build_pipeline(tmp_path / "control", _COLLECTOR_ARM, docs))
+        control_env = build_pipeline(tmp_path / "control", _COLLECTOR_ARM, docs)
+        control = run_pipeline(control_env)
     assert control.collector_groups_failed == 1
     last_intake = len(intakes)
     assert last_intake >= 2
@@ -455,6 +467,10 @@ def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resu
     expected.pop("run_id")
     actual.pop("run_id")
     assert actual == expected
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
     with env["db"].connection() as conn:
         assert conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all() == ["empty_expansion"]
 
@@ -540,6 +556,10 @@ def test_group_reopened_by_a_loss_settles_on_the_resume(tmp_path: Path, monkeypa
     resumed.pop("run_id")
     assert _group_verdicts(env) == control_verdicts
     assert resumed == control
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
     with env["db"].connection() as conn:
         assert None not in conn.execute(select(group_losses_table.c.adopted_epoch)).scalars().all()
 
@@ -606,6 +626,10 @@ def test_loss_adopted_before_a_fault_still_gets_its_group_verdict_on_the_resume(
     assert _group_verdicts(env) == verdicts
     assert _groups_awaiting_verdict(env) == []
     assert resumed == control
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
 
 
 @pytest.mark.parametrize("policy", ["require_all", "best_effort"])

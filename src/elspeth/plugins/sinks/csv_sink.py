@@ -218,7 +218,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c3acfd7dc4a8fc84"
+    source_file_hash: str | None = "sha256:29c149e78530f655"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -467,6 +467,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
 
         # Set input_schema for protocol compliance
         self.input_schema = self._schema_class
+        self.declared_header_fields = frozenset(self.input_schema.model_fields)
 
         # Required-field enforcement (centralized in SinkExecutor)
         self.declared_required_fields = self._schema_config.get_effective_required_fields()

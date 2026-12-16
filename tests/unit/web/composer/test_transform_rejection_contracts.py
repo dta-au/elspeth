@@ -31,11 +31,13 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tools import execute_tool, transforms
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, normalize_tool_result_validation
 from elspeth.web.composer.tools._dispatch import finalize_tool_result
+from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer import test_profile_policy_validation_adapter as profile_fixtures
 from tests.unit.web.composer import test_splice_transform_tool as splice_fixtures
 from tests.unit.web.composer._helpers import _composer_service_with_session, _persisted_tool_responses
@@ -87,7 +89,7 @@ def _operation(operation: Operation, *, plugin: str = "passthrough", options: di
     }
     if operation == "replay":
         base = replace(splice_fixtures._state(), version=17)
-        applied = transforms._execute_splice_transform(splice_fixtures._arguments(), base, _context())
+        applied = call_declared_tool("splice_transform", splice_fixtures._arguments(), base, _context())
         assert applied.success and applied.updated_state.version == 18
         state = replace(
             applied.updated_state,
@@ -100,11 +102,7 @@ def _operation(operation: Operation, *, plugin: str = "passthrough", options: di
 
 def _invoke(surface: Surface, tool: str, args: dict[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
     if surface == "handler":
-        return {
-            "upsert_node": transforms._handle_upsert_node,
-            "patch_node_options": transforms._handle_patch_node_options,
-            "splice_transform": transforms._handle_splice_transform,
-        }[tool](args, state, context)
+        return call_declared_tool(tool, args, state, context)
     return execute_tool(
         tool,
         args,
@@ -846,6 +844,9 @@ async def test_transform_outer_fault_keeps_earlier_success_and_intermediate_refu
     }[tool]
     original_schema = PolicyCatalogView.get_schema
     fault, reads = error_type("OWNED-TRANSFORM-OUTER-SCHEMA-FAULT"), []
+    binding = _DECLARATIONS_BY_NAME[tool].binding
+    assert binding is not None
+    fault_arguments = binding.model.model_validate(args)
     armed = False
 
     def schema(view, kind, name):
@@ -856,7 +857,7 @@ async def test_transform_outer_fault_keeps_earlier_success_and_intermediate_refu
 
     def handler(arguments, saved, handler_context):
         nonlocal armed
-        if arguments != args:
+        if arguments != fault_arguments:
             return original_handler(arguments, saved, handler_context)
         assert saved.version == 18 and saved.metadata == state.metadata
         assert saved.nodes == prior_result.updated_state.nodes and saved.edges == prior_result.updated_state.edges
@@ -894,7 +895,7 @@ async def test_transform_outer_fault_keeps_earlier_success_and_intermediate_refu
     assert [inv.tool_call_id for inv in recorder.invocations] == ["transform_prior", "transform_refused", "transform_fault"]
     assert [inv.status for inv in recorder.invocations] == [
         ComposerToolStatus.SUCCESS,
-        ComposerToolStatus.SUCCESS,
+        ComposerToolStatus.FAILED,
         ComposerToolStatus.PLUGIN_CRASH,
     ]
     assert [inv.version_after for inv in recorder.invocations] == [18, 18, None]

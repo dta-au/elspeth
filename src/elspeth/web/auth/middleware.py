@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Annotated, cast
 
 from fastapi import Depends, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from opentelemetry import metrics
 
 from elspeth.contracts.auth import AuthProviderType
@@ -77,7 +78,14 @@ async def _record_auth_failure_after_rate_limit(
     )
 
 
-async def get_current_user(request: Request) -> UserIdentity:
+# Publish the authentication scheme while retaining the audited error handling below.
+user_bearer = HTTPBearer(scheme_name="UserBearer", auto_error=False)
+
+
+async def get_current_user(
+    request: Request,
+    _credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(user_bearer)] = None,
+) -> UserIdentity:
     """Extract and validate a Bearer token from the request.
 
     Retrieves the auth_provider from request.app.state and calls

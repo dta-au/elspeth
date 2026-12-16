@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 
 from elspeth.contracts.audit import NodeStateCompleted
 from elspeth.contracts.enums import NodeType, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import SinkEffectCapabilityError
-from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stable_hash
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT, scrub_text_for_audit
 from elspeth.contracts.sink_effects import SinkEffectErrorReason, SinkEffectGateRouteReason
@@ -112,8 +111,11 @@ def resolve_sink_disposition_reason(
         or state.context_after_json is None
     ):
         raise LandscapeRecordError("Readable CSV gate retention requires an unchanged row and completed Boolean move")
-    context = json.loads(state.context_after_json)
-    config = json.loads(node.config_json)
+    try:
+        context = canonical_json_loads(state.context_after_json)
+        config = canonical_json_loads(node.config_json)
+    except (TypeError, ValueError) as exc:
+        raise LandscapeRecordError("Readable CSV gate retention carries invalid durable JSON") from exc
     if (
         type(context) is not dict
         or set(context) != {"condition", "result", "route_label"}

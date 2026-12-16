@@ -23,6 +23,7 @@ from elspeth.web.coordination.library_authority import RepositoryLibraryAuthorit
 from elspeth.web.sessions.models import identities_table, identity_roles_table, library_entries_table, sessions_table
 from elspeth.web.sessions.protocol import SessionNotFoundError, SessionRecord
 from elspeth.web.sessions.routes.workflow.library import create_library_router
+from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.integration.web.conftest import _seed_session_with_state
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
@@ -245,6 +246,53 @@ def test_publish_without_compartment_returns_named_refusal(
     assert events == []
 
 
+def test_publishing_an_earlier_release_head_answers_the_earlier_release_409_before_any_library_write(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], tmp_path: Path
+) -> None:
+    """The head holds a decision review an earlier release wrote, with a term this release does not register.
+
+    The public payload drops review rows, so the entry would lose the review.
+    Publishing is refused as an earlier release's session before the payload
+    is built, stored or recorded.
+    """
+    from elspeth.web.middleware.request_id import RequestIdMiddleware
+    from elspeth.web.sessions.protocol import CompositionStateData
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+    from tests.integration.web.conftest import _save_composition_state_with_compose_authority
+    from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
+
+    client, _actor, events = library_client
+    client.app.add_middleware(RequestIdMiddleware)
+    _install_stored_review_handlers(client.app, tmp_path)
+    session_id = _seed_session_with_state(client, user_id="alice")
+    data = earlier_release_state_dict()
+    asyncio.run(
+        _save_composition_state_with_compose_authority(
+            client.app.state.session_service,
+            session_id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+        )
+    )
+
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "earlier release"})
+
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]
+    assert type(detail.pop("request_id")) is str
+    assert detail == EARLIER_RELEASE_PUBLIC_DETAIL
+    assert events == []
+    with client.app.state.session_engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(library_entries_table)).scalar_one() == 0
+
+
 @pytest.mark.parametrize(
     "document",
     [
@@ -374,6 +422,51 @@ def test_fork_archives_new_session_if_seed_raises_internal_error(
     with pytest.raises(SessionNotFoundError):
         asyncio.run(client.app.state.session_service.get_session(created[0]))
     assert client.get("/api/sessions").json() == before
+
+
+def test_fork_archive_cancellation_escapes_unchanged(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancellation raised while archiving a failed fork escapes as itself.
+
+    The seed failure does not replace it, and it is not counted as an
+    archive failure.
+    """
+    client, actor, _events = library_client
+    _session_id, published = _publish(client)
+    actor.identity_id = "carol"
+    assert client.post(f"/api/library/{published['entry_id']}/accept", json={}).status_code == 200
+    actor.identity_id = "bob"
+    seed_error = RuntimeError("seed failed after session creation")
+    cancellation = asyncio.CancelledError("archive cancelled")
+    archived: list[UUID] = []
+    telemetry = build_sessions_telemetry()
+    counter = telemetry.import_archive_failed_total
+
+    async def failing_seed(**_kwargs: object) -> None:
+        raise seed_error
+
+    async def cancelled_archive(session_id: UUID) -> None:
+        archived.append(session_id)
+        raise cancellation
+
+    client.app.state.library_state_seeder = failing_seed
+    client.app.state.sessions_telemetry = telemetry
+    monkeypatch.setattr(client.app.state.session_service, "archive_session", cancelled_archive)
+
+    async def post_fork(http_client: AsyncClient) -> BaseException:
+        try:
+            await http_client.post(f"/api/library/{published['entry_id']}/fork")
+        except BaseException as error:
+            return error
+        raise AssertionError("fork completed normally")
+
+    error = client.run_in_one_loop(post_fork)
+
+    assert error is cancellation
+    assert error.__cause__ is None
+    assert len(archived) == 1
+    assert counter.calls == []
 
 
 def test_cancelled_library_fork_creation_archives_completed_session(

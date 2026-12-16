@@ -541,6 +541,7 @@ class SchedulerQueueRepository:
                 row_id=source.row_id,
                 token_id=source.token_id,
                 quarantined=True,
+                source_contract_json=source.source_contract_json,
             )
             if row_record.row_id != source.row_id or token_record.token_id != source.token_id:
                 raise AuditIntegrityError(

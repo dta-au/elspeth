@@ -56,6 +56,7 @@ from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_f
 from elspeth.plugins.transforms.batch_stats import BatchStats
 from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
 from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
+from tests.helpers.group_loss_facts import group_loss_facts
 
 _SOURCE_AND_SINK = """
 sources:
@@ -346,3 +347,7 @@ def test_resume_after_a_flush_fault_hands_the_barrier_the_rows_it_received(
     assert resumed.status is RunStatus.COMPLETED
     assert env["output_path"].read_text() == control_output
     assert terminal_counts(env["db"]) == terminal_counts(control_env["db"])
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses

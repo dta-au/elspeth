@@ -17,6 +17,7 @@ from types import MappingProxyType
 
 import pytest
 
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.catalog.schemas import PluginSchemaInfo
 from elspeth.web.composer import planner_authoring_aids
 from elspeth.web.composer.planner_authoring_aids import (
@@ -138,14 +139,14 @@ def test_planner_plugin_contract_is_a_bounded_owned_projection() -> None:
                 }
             ]
         },
-        composer_hints=("Use this only after selecting it.",),
+        composer_hints=(ComposerHint("Use this only after selecting it."),),
     )
 
     contract = planner_authoring_aids.planner_plugin_contract(admitted)
     payload = contract.to_dict()
 
     assert payload["plugin_id"] == "transform/bounded_transform"
-    assert payload["composer_hints"] == ["Use this only after selecting it."]
+    assert payload["composer_hints"] == [{"text": "Use this only after selecting it.", "requires_tools": []}]
     assert payload["json_schema"] == {
         "type": "object",
         "properties": {"enabled": {"type": "boolean"}},
@@ -217,12 +218,12 @@ def test_planner_plugin_contract_rejects_every_noncanonical_scalar_domain(bad_de
     ("json_schema", "composer_hints"),
     [
         ({"type": "object", "default": "x" * (49 * 1024)}, ()),
-        ({"type": "object"}, ("h" * (49 * 1024),)),
+        ({"type": "object"}, (ComposerHint("h" * (49 * 1024)),)),
     ],
 )
 def test_planner_plugin_contract_rejects_oversize_scalar_or_hint_before_contract(
     json_schema: dict[str, object],
-    composer_hints: tuple[str, ...],
+    composer_hints: tuple[ComposerHint, ...],
 ) -> None:
     admitted = PluginSchemaInfo(
         name="oversize_transform",

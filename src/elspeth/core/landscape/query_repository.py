@@ -25,7 +25,6 @@ from elspeth.contracts import (
     TokenOutcome,
     TokenParent,
 )
-from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.identity import LineageFrame
@@ -33,6 +32,7 @@ from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityEr
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
+from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.model_loaders import (
     CallLoader,
     NodeStateLoader,
@@ -299,15 +299,14 @@ class QueryRepository:
             chunk = ordered_token_ids[offset : offset + self._QUERY_CHUNK_SIZE]
             query = select(
                 token_lineage_frames_table.c.token_id,
+                token_lineage_frames_table.c.run_id,
                 token_lineage_frames_table.c.depth,
                 token_lineage_frames_table.c.kind,
                 token_lineage_frames_table.c.group_id,
                 token_lineage_frames_table.c.member_key,
             ).where(token_lineage_frames_table.c.token_id.in_(chunk))
             for row in self._ops.execute_fetchall(query):
-                paths[str(row.token_id)].append(
-                    (int(row.depth), LineageFrame(kind=FrameKind(row.kind), group_id=str(row.group_id), member_key=str(row.member_key)))
-                )
+                paths[row.token_id].append(load_lineage_frame(row, run_id=row.run_id))
         result: dict[str, tuple[LineageFrame, ...]] = {}
         for token_id, entries in paths.items():
             entries.sort(key=lambda entry: entry[0])

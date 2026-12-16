@@ -7,12 +7,14 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.freeze import deep_freeze
+from elspeth.core.config import CoalesceSettings
 from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel
 from elspeth.web.composer.tools import get_tool_definitions, is_mutation_tool
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS, ASYNC_TOOL_EFFECTS, resolve_tool_effects
 from elspeth.web.composer.tools.declarations import EffectDomain, ToolDeclaration, ToolKind
+from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.composer.tools.sessions import _SESSION_AWARE_TOOL_HANDLERS
 from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog, execute_tool
 
@@ -35,6 +37,24 @@ def test_is_mutation_tool_uses_closed_registries() -> None:
     assert is_mutation_tool("preview_pipeline") is False
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "eligible"),
+    [
+        ("set_pipeline", True),
+        ("upsert_node", True),
+        ("update_blob", True),
+        ("delete_blob", True),
+        ("create_blob", False),
+        ("report_composer_bug", False),
+        ("list_sources", False),
+        ("request_interpretation_review", False),
+        ("request_advisor_hint", False),
+    ],
+)
+def test_proposal_eligibility_tracks_tool_kind_and_blob_approval(tool_name: str, eligible: bool) -> None:
+    assert is_proposal_eligible_tool(tool_name) is eligible
+
+
 def test_set_pipeline_summary_is_plain_language() -> None:
     summary = build_tool_proposal_summary(
         tool_name="set_pipeline",
@@ -51,9 +71,39 @@ def test_set_pipeline_summary_is_plain_language() -> None:
     assert summary.affects == ("graph", "validation", "yaml")
 
 
+@pytest.mark.parametrize(
+    "target",
+    [{"kind": "blob", "blob_id": "old-file"}, {"kind": "unknown", "node_id": "not-an-inline-target"}, None],
+)
+def test_change_substring_summary_falls_back_for_unrecognized_target(target: object) -> None:
+    arguments = {
+        "target": target,
+        "expected_sha256": "0" * 64,
+        "expected_state_id": "state",
+        "edits": [{"old": "a", "replacement": "b", "replace_all": False}],
+    }
+    redacted = {**arguments, "edits": [{"old": "<inline-blob:1-bytes>", "replacement": "<inline-blob:1-bytes>"}]}
+
+    summary = build_tool_proposal_summary(tool_name="change_substring", arguments=arguments, redacted_arguments=redacted)
+
+    assert summary.summary == "Edit prompt text on selected prompt — 1 exact edit."
+    assert summary.affects == ()
+
+
 @pytest.mark.parametrize("declaration", _REGISTERED_TOOLS, ids=lambda declaration: declaration.name)
 def test_every_declared_tool_has_owned_effects(declaration: ToolDeclaration) -> None:
-    arguments = _pipeline_arguments() if declaration.name == "set_pipeline" else {}
+    if declaration.name == "set_pipeline":
+        arguments = _pipeline_arguments()
+    elif declaration.name == "change_substring":
+        # Its effects come from the admitted model; arguments the model refuses carry none.
+        arguments = {
+            "target": {"kind": "prompt_part", "node_id": "n", "part_index": 0},
+            "expected_sha256": "0" * 64,
+            "expected_state_id": None,
+            "edits": [{"old": "a", "replacement": "b", "replace_all": False}],
+        }
+    else:
+        arguments = {}
     effects = resolve_tool_effects(declaration.name, arguments)
     assert all(isinstance(domain, EffectDomain) for domain in effects.domains)
     if declaration.kind in {ToolKind.DISCOVERY, ToolKind.BLOB_DISCOVERY, ToolKind.SECRET_DISCOVERY}:
@@ -178,6 +228,29 @@ def test_set_pipeline_dispatch_retains_safe_model_rejection(validate_arguments: 
     assert state == _empty_state()
 
 
+@pytest.mark.parametrize("tool", ["upsert_node", "set_pipeline"])
+@pytest.mark.parametrize("kind", ["coalesce", "row_union"])
+def test_authoring_tools_store_normalized_nodes(tool: str, kind: str) -> None:
+    node = {"id": "joiner", "node_type": kind, "input": "right", "on_success": "joined", "branches": ["right", "left"]}
+    if tool == "set_pipeline":
+        arguments = _pipeline_arguments()
+        arguments["source"]["options"]["schema"] = {"mode": "observed"}
+        arguments["outputs"][0]["options"]["schema"] = {"mode": "observed"}
+        arguments["nodes"] = [node]
+    else:
+        arguments = node
+
+    result = execute_tool(tool, arguments, _empty_state(), _mock_catalog())
+    assert result.success, result
+    stored = result.updated_state.to_dict()["nodes"][0]
+    if kind == "coalesce":
+        assert stored["merge"] == CoalesceSettings.model_fields["merge"].default
+        assert stored["policy"] == CoalesceSettings.model_fields["policy"].default
+    else:
+        assert stored["branches"] == {"right": "right", "left": "left"}
+        assert list(stored["branches"]) == ["right", "left"]
+
+
 def test_unknown_tool_rejects_summary_and_effect_lookup() -> None:
     with pytest.raises(AssertionError, match="Unknown composer tool"):
         resolve_tool_effects("unknown", {})
@@ -188,7 +261,7 @@ def test_unknown_tool_rejects_summary_and_effect_lookup() -> None:
 def test_effect_resolution_rejects_corrupted_owned_kind() -> None:
     declaration = ToolDeclaration(
         name="corrupted",
-        handler=_REGISTERED_TOOLS[0].handler,
+        binding=_REGISTERED_TOOLS[0].binding,
         kind=ToolKind.DISCOVERY,
         description="Exercise an owned declaration corrupted after admission.",
         json_schema={"type": "object", "properties": {}, "additionalProperties": False},

@@ -68,8 +68,9 @@ def test_call_session_rejects_live_mode_and_foreign_fencing_token_before_archive
 @pytest.mark.parametrize(
     ("error_json", "call_type", "reason"),
     [
-        (None, CallType.HTTP, "structured error evidence"),
-        ("[]", CallType.HTTP, "structured error evidence"),
+        (None, CallType.HTTP, "no reconstructable error evidence"),
+        ("{", CallType.HTTP, "error evidence is malformed"),
+        ("[]", CallType.HTTP, "error evidence is malformed"),
         ('{"message":"provider failed"}', CallType.LLM, "owned error category"),
         ('{"category":"invented"}', CallType.LLM, "owned error category"),
     ],
@@ -125,6 +126,7 @@ def test_error_archive_rejects_lost_response_before_plugin_lifecycle(state: Call
         (CallStatus.SUCCESS, CallDataState.PURGED, None, "complete retained response"),
         (CallStatus.ERROR, CallDataState.PURGED, '{"message":"failed"}', "incomplete retained response"),
         (CallStatus.ERROR, CallDataState.NEVER_STORED, "[]", "error evidence is malformed"),
+        (CallStatus.ERROR, CallDataState.NEVER_STORED, "{", "error evidence is malformed"),
         (CallStatus.ERROR, CallDataState.NEVER_STORED, None, "reconstructable error evidence"),
     ],
 )
@@ -142,12 +144,38 @@ def test_replay_checks_retention_again_at_consumption(
         session.assert_complete()
 
 
+@pytest.mark.parametrize("error_json", [None, "[]", "{"])
+def test_verify_rechecks_error_evidence_before_recording_a_decision(error_json: str | None) -> None:
+    factory, call = _factory()
+    call.status = CallStatus.ERROR
+    call.error_json = '{"message":"request failed"}'
+    session = _session(factory)
+    session.admit_verify_call(call_type=CallType.HTTP, request_data=_REQUEST, current_call_index=0, **_PARENT)
+    call.error_json = error_json
+    with pytest.raises(AuditIntegrityError, match="error evidence"):
+        session.verify_call(
+            call_type=CallType.HTTP,
+            request_data=_REQUEST,
+            current_call_index=0,
+            current_call_id="current-call",
+            live_status=CallStatus.ERROR,
+            live_response_data=None,
+            live_error_data={"message": "request failed"},
+            **_PARENT,
+        )
+    factory.execution.record_verification_decision.assert_not_called()
+
+
 def test_parent_scoped_admission_requires_a_unique_unsettled_source_occurrence() -> None:
     factory, call = _factory()
     call.request_hash = stable_hash(_REQUEST)
     factory.execution.list_source_calls_for_current_parent.return_value = [call]
     session = _session(factory)
-    assert session.admit_verify_call(call_type=CallType.HTTP, request_data=_REQUEST, current_call_index=None, **_PARENT) == call.call_id
+    different = SimpleNamespace(request_hash=stable_hash({"other": 1}))
+    factory.execution.list_source_calls_for_current_parent.return_value = [different, call]
+    with patch("elspeth.engine.orchestrator.call_mode_session.stable_hash", wraps=stable_hash) as hash_spy:
+        assert session.admit_verify_call(call_type=CallType.HTTP, request_data=_REQUEST, current_call_index=None, **_PARENT) == call.call_id
+    hash_spy.assert_called_once_with(_REQUEST)
     with pytest.raises(AuditIntegrityError, match="missing or ambiguous"):
         session.admit_verify_call(call_type=CallType.HTTP, request_data=_REQUEST, current_call_index=None, **_PARENT)
     with pytest.raises(AuditIntegrityError, match="unsettled admissions"):
@@ -288,6 +316,46 @@ def test_managed_identity_preflight_refuses_retention_loss(operation: bool) -> N
             session.preflight_verify_http_managed_identity(request_data=request, **_PARENT)
 
 
+@pytest.mark.parametrize("url", ["", " \t\n", None, 19])
+@pytest.mark.parametrize("operation", [False, True])
+def test_managed_identity_requires_nonblank_url_before_candidate_lookup(operation: bool, url: object) -> None:
+    factory, _, request = _http_factory(operation=operation)
+    session = _session(factory)
+    request["url"] = url
+    factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.AVAILABLE, data=request)
+    with pytest.raises(AuditIntegrityError, match="requires a URL"):
+        if operation:
+            session.preflight_verify_operation_http_managed_identity(request_data=request, current_operation_id="current-operation")
+        else:
+            session.preflight_verify_http_managed_identity(request_data=request, **_PARENT)
+    factory.execution.list_source_calls_for_current_parent.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", [False, True])
+def test_verify_requires_managed_identity_preflight_to_settle_even_after_exact_verdict(operation: bool) -> None:
+    factory, call, request = _http_factory(operation=operation)
+    session = _session(factory)
+    if operation:
+        session.preflight_verify_operation_http_managed_identity(request_data=request, current_operation_id="current-operation")
+    else:
+        session.preflight_verify_http_managed_identity(request_data=request, **_PARENT)
+    parent = {"current_state_id": None, "current_operation_id": "current-operation"} if operation else _PARENT
+    assert session.admit_verify_call(call_type=CallType.HTTP, request_data=request, current_call_index=0, **parent) == call.call_id
+    decision = session.verify_call(
+        call_type=CallType.HTTP,
+        request_data=request,
+        current_call_index=0,
+        current_call_id="current-call",
+        live_status=CallStatus.SUCCESS,
+        live_response_data={"status_code": 200, "transport": {"body_b64": ""}},
+        live_error_data=None,
+        **parent,
+    )
+    assert decision.is_match is True
+    with pytest.raises(AuditIntegrityError, match=r"0 unconsumed source calls.*1 unsettled managed-identity preflights"):
+        session.assert_complete()
+
+
 def test_operation_managed_identity_refuses_dns_pins_and_missing_url_before_tokens() -> None:
     factory, _, request = _http_factory(operation=True)
     session = _session(factory)
@@ -402,7 +470,7 @@ def test_nonlive_admission_refuses_every_unmodeled_side_channel(field: str, valu
 def test_live_admission_does_not_query_replay_evidence() -> None:
     db = Mock(spec=LandscapeDB)
     admit_nonlive_settings(_settings(RunMode.LIVE))
-    with patch("elspeth.engine.orchestrator.run_modes.RecorderFactory.read_only") as read_only:
+    with patch("elspeth.engine.orchestrator.run_mode_policy.RecorderFactory.read_only") as read_only:
         admit_source_run(db, RuntimeRunMode(mode=RunMode.LIVE, replay_from=None))
     read_only.assert_not_called()
 
@@ -413,7 +481,7 @@ def test_source_run_admission_refuses_mutable_or_uncommitted_history(failure: st
     settings = _settings(RunMode.REPLAY)
     mode = resolve_runtime_run_mode(_pipeline(settings), settings)
     source = SimpleNamespace(status=RunStatus.RUNNING if failure == "moving" else RunStatus.COMPLETED, completed_at=None)
-    with patch("elspeth.engine.orchestrator.run_modes.RecorderFactory.read_only") as read_only:
+    with patch("elspeth.engine.orchestrator.run_mode_policy.RecorderFactory.read_only") as read_only:
         read_only.return_value.run_lifecycle.get_run.return_value = source
         with pytest.raises(
             OrchestrationInvariantError,
@@ -560,7 +628,7 @@ def test_schema_reconstruction_handles_external_nested_field_names(field_name: s
     ],
 )
 def test_quarantine_replay_requires_one_bound_original_payload_and_destination(corruption: str, reason: str) -> None:
-    factory, source, row = _source_audit(payload={"_raw": "bad"})
+    factory, source, row = _source_audit(payload={"_raw": "bad"}, quarantine_run="source-run")
     failed = _failed_source_state()
     outcome = SimpleNamespace(path=TerminalPath.QUARANTINED_AT_SOURCE, token_id="source-token", sink_name="quarantine")
     factory.query.get_tokens.return_value = [SimpleNamespace(token_id="source-token")]
@@ -591,7 +659,7 @@ def test_quarantine_replay_requires_one_bound_original_payload_and_destination(c
 
 
 def test_quarantine_replay_preserves_real_raw_dict_instead_of_unwrapping_it() -> None:
-    factory, source, _ = _source_audit(payload={"_raw": "bad"})
+    factory, source, _ = _source_audit(payload={"_raw": "bad"}, quarantine_run="source-run")
     factory.query.get_tokens.return_value = [SimpleNamespace(token_id="source-token")]
     factory.query.get_node_states_for_token.return_value = [_failed_source_state()]
     factory.data_flow.get_token_outcomes_for_row.return_value = [

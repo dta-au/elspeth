@@ -30,6 +30,7 @@ from elspeth.contracts.composer_llm_audit import (
 )
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttemptOutcome, ComposerPlannerAttemptPhase, ComposerPlannerCode
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY, detach_prompt_guard_evidence
 from elspeth.core.canonical import canonical_json
@@ -890,7 +891,14 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
 # rounds up one token higher.
 # Chroma removal (0.8.18): 49,765 measured. A tool description no longer names RAG retrieval or Chroma sinks,
 # so the request shrinks slightly and the repriced estimate rises 34 tokens; the parent commit measures 49,731.
-@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_765)])
+# Required-control teaching (0.8.21): 49,777 measured. Both requests are 325 B smaller (the skill text 38 B and the
+# authoring aids 290 B, less the removed auto-wired-control wording; 162,248 decision bytes), and the first call's
+# lower density lowers the rate to 3.2595075, so the repriced estimate rises 12 tokens; the parent measures 49,765.
+# Plain-text hint delivery (0.8.21): 49,775 measured. The tool descriptions match the parent, so the first call is
+# unchanged (3.621675 B/token, rate 3.2595075). The offer projection writes the two em dashes in the web_scrape
+# result as UTF-8, saving 8 wire B in the second call (162,240 decision bytes), so the estimate falls 2 tokens; the
+# parent measures 49,777.
+@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_775)])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
     tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, minimum: int
 ) -> None:
@@ -1230,7 +1238,7 @@ def test_a_context_budget_refusal_settles_an_open_attempt_as_budget_exhaustion()
     trail.finalize_active_exception(
         PipelinePlannerError(
             "planner context budget exhausted",
-            code="CONTEXT_BUDGET_EXHAUSTED",
+            code=ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED,
             detail_codes=("context_ceiling_tokens", "largest_component_request"),
         )
     )
@@ -1409,7 +1417,12 @@ def test_a_planner_refusal_names_the_tool_round_whose_arguments_dominate() -> No
             "content": "ok",
             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": json.dumps({"pad": "a" * 20_000})}}],
         },
-        {"role": "tool", "tool_call_id": "c1", "content": "done"},
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "done",
+            TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("t", ToolResultVariant.COMPLETED),
+        },
     ]
 
     def named(split: ComposerLLMRequestByteSplit) -> str:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 from pydantic import JsonValue
 
@@ -92,6 +92,14 @@ class ClosedProviderValidation:
         }
 
 
+class _ClosedProviderDiscoveryPayload(TypedDict):
+    success: bool
+    validation: dict[str, JsonValue]
+    affected_nodes: list[str]
+    version: int
+    data: NotRequired[JsonValue]
+
+
 @dataclass(frozen=True, slots=True)
 class ClosedProviderDiscoveryEnvelope:
     success: bool
@@ -100,8 +108,8 @@ class ClosedProviderDiscoveryEnvelope:
     version: int
     data: AdmittedResponse | None
 
-    def to_wire(self) -> dict[str, JsonValue]:
-        wire: dict[str, JsonValue] = {
+    def to_wire(self) -> _ClosedProviderDiscoveryPayload:
+        wire: _ClosedProviderDiscoveryPayload = {
             "success": self.success,
             "validation": self.validation.to_wire(),
             "affected_nodes": list(self.affected_nodes),

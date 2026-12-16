@@ -100,10 +100,7 @@ describe("ProgressView", () => {
     expect(screen.queryByRole("button", { name: "Cancel pipeline execution" })).not.toBeInTheDocument();
   });
 
-  // elspeth-e1c5ad0b53: the status header adopts ui/StatusBadge so the
-  // completed_with_failures / empty distinction carries the ⚠ / ∅ a11y glyphs
-  // instead of being colour-only (the hand-rolled label dropped them).
-  it("renders the completed_with_failures header as a StatusBadge with the ⚠ glyph", () => {
+  it("renders the completed_with_failures header with a warning icon and label", () => {
     (useWebSocket as ReturnType<typeof vi.fn>).mockReturnValue({
       activeRunId: "run-1",
       wsDisconnected: false,
@@ -119,10 +116,10 @@ describe("ProgressView", () => {
       "status-badge",
       "status-badge-completed_with_failures",
     );
-    expect(badge).toHaveTextContent("⚠");
+    expect(badge.querySelector('[data-icon="status-warning"]')).toBeInTheDocument();
   });
 
-  it("renders the empty header as a StatusBadge with the ∅ glyph", () => {
+  it("renders the empty header with an empty icon and label", () => {
     (useWebSocket as ReturnType<typeof vi.fn>).mockReturnValue({
       activeRunId: "run-1",
       wsDisconnected: false,
@@ -133,7 +130,7 @@ describe("ProgressView", () => {
 
     const badge = screen.getByText("empty");
     expect(badge).toHaveClass("status-badge", "status-badge-empty");
-    expect(badge).toHaveTextContent("∅");
+    expect(badge.querySelector('[data-icon="status-empty"]')).toBeInTheDocument();
   });
 
   it("shows closed accounting totals for structural-token DAG completions", () => {

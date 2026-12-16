@@ -22,9 +22,6 @@ from elspeth.web.composer.source_demand import (
 )
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import ToolContext, execute_tool
-from elspeth.web.composer.tools.sessions import _execute_get_pipeline_state, _execute_set_pipeline
-from elspeth.web.composer.tools.sources import _execute_patch_source_options
-from elspeth.web.composer.tools.transforms import _execute_patch_node_options, _execute_upsert_node
 from elspeth.web.composer.turn_audit import _state_payload_for_compose_turn
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import (
@@ -34,6 +31,7 @@ from elspeth.web.interpretation_state import (
     SOURCE_AUTHORING_KEY,
     WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
     InterpretationReviewPending,
+    UnregisteredStoredDecisionReviewError,
     current_source_data_contract_demand,
     interpretation_sites,
     materialize_state_for_execution,
@@ -42,6 +40,7 @@ from elspeth.web.interpretation_state import (
     reconcile_authoritative_reviews,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 
 def _requirement(
@@ -122,7 +121,8 @@ def _state(*, nodes: tuple[NodeSpec, ...], source_options: dict[str, object] | N
 
 
 def _exact_arguments(state: CompositionState):
-    return _execute_get_pipeline_state(
+    return call_declared_tool(
+        "get_pipeline_state",
         {"component": "set_pipeline_arguments"},
         state,
         _trained_context(),
@@ -482,7 +482,8 @@ def test_node_mutations_reconcile_review_authority(
         changed_options = {**options, "content_field": "body_text"}
 
     if tool_name == "upsert_node":
-        result = _execute_upsert_node(
+        result = call_declared_tool(
+            "upsert_node",
             {
                 "id": "scrape",
                 "node_type": "transform",
@@ -506,7 +507,8 @@ def test_node_mutations_reconcile_review_authority(
         )
     else:
         patch = {"http": changed_options["http"]} if reviewed_field_changed else {"content_field": changed_options["content_field"]}
-        result = _execute_patch_node_options(
+        result = call_declared_tool(
+            "patch_node_options",
             {"node_id": "scrape", "patch": patch},
             state,
             _trained_context(),
@@ -546,7 +548,7 @@ def test_exact_payload_round_trips_through_real_set_pipeline_with_authoritative_
     previous = _state(nodes=(replace(node, options={**options, INTERPRETATION_REQUIREMENTS_KEY: [resolved]}),))
     exact = _exact_arguments(previous)
 
-    result = _execute_set_pipeline(deep_thaw(exact.data), previous, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(exact.data), previous, _trained_context())
 
     assert result.success, result.data
     carried = result.updated_state.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0]
@@ -557,7 +559,8 @@ def test_exact_payload_round_trips_through_real_set_pipeline_with_authoritative_
 def test_resolved_source_contract_survives_unrelated_source_patch() -> None:
     previous = _resolved_source_contract_state(required_fields=["colour"])
 
-    result = _execute_patch_source_options(
+    result = call_declared_tool(
+        "patch_source_options",
         {"patch": {"skip_rows": 1}},
         previous,
         _trained_context(),
@@ -682,7 +685,7 @@ def test_planner_widening_of_acknowledged_guarantee_is_rejected() -> None:
     proposal["source"]["options"]["schema"]["guaranteed_fields"] = ["colour", "size"]
     proposal["nodes"][0]["options"]["required_input_fields"] = ["colour", "size"]
 
-    result = _execute_set_pipeline(proposal, previous, _trained_context())
+    result = call_declared_tool("set_pipeline", proposal, previous, _trained_context())
 
     assert result.success is False
     assert "guaranteed_fields" in result.validation.errors[0].message
@@ -692,7 +695,8 @@ def test_planner_widening_of_acknowledged_guarantee_is_rejected() -> None:
 def test_deleting_resolved_source_contract_guarantee_reopens_review() -> None:
     previous = _resolved_source_contract_state(required_fields=["colour"])
 
-    result = _execute_patch_source_options(
+    result = call_declared_tool(
+        "patch_source_options",
         {"patch": {"schema": {"mode": "observed"}}},
         previous,
         _trained_context(),
@@ -710,7 +714,7 @@ def test_exact_payload_round_trips_resolved_source_contract() -> None:
     previous = _resolved_source_contract_state(required_fields=["colour"])
     exact = _exact_arguments(previous)
 
-    result = _execute_set_pipeline(deep_thaw(exact.data), previous, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(exact.data), previous, _trained_context())
 
     assert result.success, result.data
     carried = result.updated_state.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY][0]
@@ -726,7 +730,7 @@ def test_exact_round_trip_rejects_incoherent_stored_source_contract_evidence() -
     forged = previous.with_named_source("source", replace(source, options=options))
     exact = _exact_arguments(forged)
 
-    result = _execute_set_pipeline(deep_thaw(exact.data), forged, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(exact.data), forged, _trained_context())
 
     assert not result.success
     assert result.updated_state is forged
@@ -753,7 +757,7 @@ def test_exact_round_trip_refuses_unsupported_source_contract() -> None:
     exact = _exact_arguments(legacy)
 
     with pytest.raises(AuditIntegrityError, match="unsupported version"):
-        _execute_set_pipeline(deep_thaw(exact.data), legacy, _trained_context())
+        call_declared_tool("set_pipeline", deep_thaw(exact.data), legacy, _trained_context())
 
 
 def test_public_set_pipeline_cannot_forge_resolved_source_contract_artifact() -> None:
@@ -771,7 +775,7 @@ def test_public_set_pipeline_cannot_forge_resolved_source_contract_artifact() ->
         )
     ]
 
-    result = _execute_set_pipeline(forged, previous, _trained_context())
+    result = call_declared_tool("set_pipeline", forged, previous, _trained_context())
 
     assert not result.success
     assert result.updated_state is previous
@@ -784,7 +788,7 @@ def test_stale_source_contract_round_trip_remains_blocked_for_review() -> None:
     assert current_source_data_contract_demand(previous, "source") == ("colour", "size")
     exact = _exact_arguments(previous)
 
-    result = _execute_set_pipeline(deep_thaw(exact.data), previous, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(exact.data), previous, _trained_context())
 
     assert result.success, result.data
     pending = [site for site in interpretation_sites(result.updated_state) if site.kind is InterpretationKind.SOURCE_DATA_CONTRACT]
@@ -1244,13 +1248,46 @@ def test_unknown_pipeline_decision_user_term_fails_closed() -> None:
         )
     )
 
-    with pytest.raises(ValueError, match="not a registered decision kind"):
+    # ``previous`` is stored: a decision review whose term the registry does
+    # not hold refuses the session as recorded by an earlier release, typed,
+    # and the message never echoes the stored term. A planner-proposed term
+    # keeps its admission refusal (test_stored_unregistered_decision_review).
+    with pytest.raises(UnregisteredStoredDecisionReviewError) as reconciled:
         reconcile_authoritative_reviews(previous, proposed)
+    assert "unknown-decision" not in str(reconciled.value)
 
-    result = _execute_set_pipeline(deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
+    with pytest.raises(UnregisteredStoredDecisionReviewError) as replaced:
+        call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
+    assert (replaced.value.component_id, replaced.value.user_term) == ("model", "unknown-decision")
+
+
+@pytest.mark.parametrize("status", ["pending", "resolved"])
+def test_a_set_pipeline_decision_term_the_planner_proposes_over_a_clean_head_keeps_its_admission_refusal(status: str) -> None:
+    # The stored head holds no decision review. A term the planner proposes
+    # in a whole-pipeline replacement is a model mistake: the tool refuses it
+    # as invalid requirements, never as an earlier release's session, and the
+    # message never echoes the term.
+    previous = _state(nodes=(_node(plugin="passthrough", options={"schema": {"mode": "observed"}}),))
+    resolved = {"status": "resolved", "accepted_value": "approved", "accepted_artifact_hash": "b" * 64} if status == "resolved" else {}
+    planner_row = _requirement(
+        requirement_id="planner-decision",
+        kind=InterpretationKind.PIPELINE_DECISION,
+        user_term="unknown-decision",
+        **resolved,
+    )
+    proposed = _state(
+        nodes=(
+            _node(
+                plugin="passthrough",
+                options={"schema": {"mode": "observed"}, INTERPRETATION_REQUIREMENTS_KEY: [planner_row]},
+            ),
+        )
+    )
+
+    result = call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(proposed).data), previous, _trained_context())
+
     assert not result.success
     assert result.updated_state is previous
-    assert result.updated_state.version == previous.version
     assert result.validation.errors[0].error_code == "interpretation_requirements_invalid"
     assert "unknown-decision" not in result.validation.errors[0].message
 
@@ -1305,7 +1342,7 @@ def test_review_reconciliation_failure_names_the_underlying_cause() -> None:
     """
     previous = _reconciler_stale_hash_state()
 
-    result = _execute_set_pipeline(deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
 
     assert not result.success
     assert result.updated_state is previous
@@ -1375,7 +1412,7 @@ def test_set_pipeline_rejects_unwired_pending_vague_term() -> None:
     """
     previous = _unwired_vague_term_state()
 
-    result = _execute_set_pipeline(deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
 
     assert not result.success
     assert result.updated_state is previous
@@ -1423,7 +1460,7 @@ def test_set_pipeline_accepts_wired_pending_vague_term() -> None:
         )
     )
 
-    result = _execute_set_pipeline(deep_thaw(_exact_arguments(wired).data), wired, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(wired).data), wired, _trained_context())
 
     assert result.success, result.data
 

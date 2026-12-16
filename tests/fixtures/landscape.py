@@ -899,6 +899,7 @@ def ingest_quarantine_row_for_test(
     """
     from elspeth.contracts import RoutingMode
     from elspeth.contracts.types import NodeID
+    from elspeth.core.quarantine_storable import storable_quarantine_row
     from elspeth.engine.tokens import ingest_source_quarantine
 
     leader = leader_coordination_token(factory, run_id)
@@ -915,6 +916,7 @@ def ingest_quarantine_row_for_test(
         quarantine_edge_id = factory.data_flow.register_edge(
             source_node_id, sink.node_id, "__quarantine__", RoutingMode.DIVERT, coordination_token=leader
         ).edge_id
+    prepared = storable_quarantine_row(row)
     return ingest_source_quarantine(
         scheduler=factory.scheduler,
         data_flow=factory.data_flow,
@@ -924,7 +926,8 @@ def ingest_quarantine_row_for_test(
         row_index=row_index,
         source_row_index=source_row_index,
         ingest_sequence=ingest_sequence,
-        row=row,
+        row=prepared.value,
+        substitutions=prepared.substitutions,
         validation_error_id=validation_error_id,
         quarantine_sink=sink_name,
         quarantine_error=error,

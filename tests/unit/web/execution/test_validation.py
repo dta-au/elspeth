@@ -30,12 +30,15 @@ from elspeth.core.dag.models import EdgeContractError, GraphValidationError, Gra
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError, get_shared_plugin_manager
 from elspeth.web.composer import yaml_generator as yaml_generator_module
 from elspeth.web.composer.state import (
+    CompositionNormalizationMismatchError,
+    CompositionRestoreError,
     CompositionState,
     NodeSpec,
     OutputSpec,
     PipelineMetadata,
     SourceSpec,
 )
+from elspeth.web.composer.yaml_generator import generate_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution import validation as validation_module
@@ -1090,7 +1093,8 @@ def test_validate_pipeline_public_signature_is_stable_through_boundary_decorator
         "blob_get_metadata: 'Callable[[UUID], BlobRecord | None] | None' = None, "
         "blob_get_content: 'Callable[[UUID], tuple[BlobRecord, bytes]] | None' = None, "
         "allow_pending_interpretation_placeholders: 'bool' = False, session_id: 'str | None' = None, "
-        "mcp_root_authority: 'McpConfiguredRootAuthority | None' = None) -> 'ValidationResult'"
+        "mcp_root_authority: 'McpConfiguredRootAuthority | None' = None, "
+        "deferred_secret_values: 'DeferredSecretValueValidation | None' = None) -> 'ValidationResult'"
     )
 
     # The single literal comparison IS the whole guarantee: inspect.signature
@@ -5260,11 +5264,9 @@ class TestSecretRefResolutionBeforeSettingsLoad:
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
-        mock_yaml_gen.generate_yaml.return_value = (
-            "source:\n  plugin: csv\n  on_success: transform_in\n"
-            "  on_validation_failure: discard\n  options:\n"
-            "    api_key:\n      secret_ref: MY_KEY\n"
-        )
+        # The real generator's document for this state: the admitted site is a
+        # position in it, so a hand-written document would not hold it.
+        mock_yaml_gen.generate_yaml.return_value = generate_yaml(state)
         secret_svc = FakeSecretService(available_refs={"MY_KEY"})
 
         mock_settings = _fake_settings()
@@ -5287,7 +5289,8 @@ class TestSecretRefResolutionBeforeSettingsLoad:
         # secrets are not serialized back through YAML.
         mock_load_config.assert_called_once()
         resolved_config = mock_load_config.call_args.args[0]
-        assert resolved_config["source"]["options"]["api_key"] == "fake"
+        (source,) = resolved_config["sources"].values()
+        assert source["options"]["api_key"] == "fake"
         # Settings load check passed
         assert _check(result, "settings_load").passed is True
 
@@ -5306,11 +5309,7 @@ class TestSecretRefResolutionBeforeSettingsLoad:
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
-        mock_yaml_gen.generate_yaml.return_value = (
-            "source:\n  plugin: csv\n  on_success: transform_in\n"
-            "  on_validation_failure: discard\n  options:\n"
-            "    api_key: ${OPENROUTER_API_KEY}\n"
-        )
+        mock_yaml_gen.generate_yaml.return_value = generate_yaml(state)
         secret_svc = FakeSecretService(available_refs={"OPENROUTER_API_KEY"})
 
         mock_settings = _fake_settings()
@@ -5331,7 +5330,8 @@ class TestSecretRefResolutionBeforeSettingsLoad:
 
         mock_load_config.assert_called_once()
         resolved_config = mock_load_config.call_args.args[0]
-        assert resolved_config["source"]["options"]["api_key"] == "fake"
+        (source,) = resolved_config["sources"].values()
+        assert source["options"]["api_key"] == "fake"
         assert _check(result, "settings_load").passed is True
 
     @patch("elspeth.web.execution.validation.load_settings_from_config_dict")
@@ -6365,12 +6365,10 @@ class TestPluginPolicySuggestions:
 class TestValidatePipelineStateShapeMaterialization:
     """A rehydrated state that cannot be lowered to YAML is a verdict, not a 500.
 
-    ``CompositionState.from_dict`` accepts persisted sessions whose node shapes
-    Stage 1 would reject, and ``_validate_pipeline_impl`` runs no Stage-1 pass
-    before materialization — so every rehydrate consumer (tutorial, sessions,
-    proposals, execute) could reach ``generate_yaml`` with a state
-    it refuses to lower. Those refusals are authoring defects and belong in the
-    ledger; a genuine bug inside the generator must still surface as a 500.
+    Restore rejects malformed storage, but can admit a current-format draft
+    whose graph Stage 1 would reject. Validation runs no Stage-1 pass before
+    materialization, so controlled lowering refusals for these drafts belong
+    in the ledger. A genuine bug inside the generator still propagates.
     """
 
     @staticmethod
@@ -6437,8 +6435,8 @@ class TestValidatePipelineStateShapeMaterialization:
         assert all(check.passed for check in result.checks)
         assert _check(result, "schema_compatibility").passed is True
 
-    # Each shape poisons exactly ONE field on the green base above. Every one is
-    # accepted by CompositionState.from_dict — that is the persistence vector.
+    # Each fixture below is admitted by the stored reader but exercises a
+    # draft graph that cannot be materialized.
 
     @staticmethod
     def _poison_gate_condition(state_dict: dict[str, Any]) -> None:
@@ -6519,20 +6517,6 @@ class TestValidatePipelineStateShapeMaterialization:
         )
 
     @staticmethod
-    def _poison_unknown_node_type(state_dict: dict[str, Any]) -> None:
-        state_dict["nodes"].append(
-            {
-                "id": "x1",
-                "node_type": "flux_capacitor",
-                "plugin": None,
-                "input": "results",
-                "on_success": "sink_in",
-                "on_error": None,
-                "options": {},
-            }
-        )
-
-    @staticmethod
     def _poison_queue_input(state_dict: dict[str, Any]) -> None:
         state_dict["nodes"].append(
             {
@@ -6555,7 +6539,6 @@ class TestValidatePipelineStateShapeMaterialization:
             pytest.param(_poison_row_union_branches, id="row_union_branches"),
             pytest.param(_poison_transform_on_error, id="transform_on_error"),
             pytest.param(_poison_aggregation_on_error, id="aggregation_on_error"),
-            pytest.param(_poison_unknown_node_type, id="unknown_node_type"),
             pytest.param(_poison_queue_input, id="queue_input"),
         ],
     )
@@ -6572,6 +6555,16 @@ class TestValidatePipelineStateShapeMaterialization:
         assert result.is_valid is False
         _assert_complete_failure_ledger(result, "blob_inline_refs")
         assert [error.error_code for error in result.errors] == ["state_shape_materialization"]
+
+    def test_stored_unknown_node_kind_is_refused_before_materialization(
+        self,
+        state_dict_and_settings: tuple[dict[str, Any], WebSettings],
+    ) -> None:
+        state_dict, _ = state_dict_and_settings
+        state_dict["nodes"][0]["node_type"] = "flux_capacitor"
+
+        with pytest.raises(CompositionRestoreError, match=r"node\.node_type must be a known composer node kind"):
+            CompositionState.from_dict(state_dict)
 
     @pytest.mark.parametrize(
         "exc",
@@ -6603,32 +6596,51 @@ class TestValidatePipelineStateShapeMaterialization:
         with pytest.raises(type(exc)):
             validate_pipeline_for_web_principal(CompositionState.from_dict(state_dict), settings, _RaisingYamlGenerator())
 
-    def test_rehydrated_coalesce_missing_merge_and_policy_are_normalized_not_crashed(
+    @staticmethod
+    def _with_authored_coalesce(state_dict: dict[str, Any]) -> CompositionState:
+        state = CompositionState.from_dict(state_dict)
+        coalesce = replace(
+            state.nodes[0],
+            id="c1",
+            node_type="coalesce",
+            plugin=None,
+            input="results",
+            on_success="sink_in",
+            on_error=None,
+            options={},
+            branches={"b1": "results"},
+        )
+        return replace(state, nodes=(*state.nodes, coalesce))
+
+    @pytest.mark.parametrize("missing", ["merge", "policy"])
+    def test_stored_coalesce_missing_a_default_is_refused(
+        self,
+        state_dict_and_settings: tuple[dict[str, Any], WebSettings],
+        missing: str,
+    ) -> None:
+        state_dict, _ = state_dict_and_settings
+        payload = self._with_authored_coalesce(state_dict).to_dict()
+        incomplete = dict(payload["nodes"][-1])
+        del incomplete[missing]
+
+        with pytest.raises(CompositionNormalizationMismatchError, match="must carry its explicit policy and merge"):
+            CompositionState.from_dict({**payload, "nodes": [*payload["nodes"][:-1], incomplete]})
+
+    def test_authored_coalesce_defaults_survive_storage_and_materialization(
         self,
         state_dict_and_settings: tuple[dict[str, Any], WebSettings],
     ) -> None:
-        """The two members fixed at the construction boundary, not at the seam.
-
-        ``NodeSpec.__post_init__`` records the runtime defaults for merge and
-        policy, so materialization must PASS — asserting only "no crash" would
-        let the seam mask the regression as a red verdict if either default were
-        ever removed.
-        """
+        """Writing authored defaults must not rely on the stored reader or lowerer to invent them."""
         state_dict, settings = state_dict_and_settings
-        state_dict["nodes"].append(
-            {
-                "id": "c1",
-                "node_type": "coalesce",
-                "plugin": None,
-                "input": "results",
-                "on_success": "sink_in",
-                "on_error": None,
-                "options": {},
-                "branches": {"b1": "results"},
-            }
-        )
+        authored = self._with_authored_coalesce(state_dict)
+        assert (authored.nodes[-1].merge, authored.nodes[-1].policy) == ("union", "require_all")
+        payload = authored.to_dict()
+        assert (payload["nodes"][-1]["merge"], payload["nodes"][-1]["policy"]) == ("union", "require_all")
+        restored = CompositionState.from_dict(payload)
+        (lowered,) = yaml_generator_module.generate_pipeline_dict(restored)["coalesce"]
+        assert (lowered["merge"], lowered["policy"]) == ("union", "require_all")
 
-        result = validate_pipeline_for_web_principal(CompositionState.from_dict(state_dict), settings, yaml_generator_module)
+        result = validate_pipeline_for_web_principal(restored, settings, yaml_generator_module)
 
         assert _check(result, "blob_inline_refs").passed is True
         assert [error.error_code for error in result.errors] != ["state_shape_materialization"]

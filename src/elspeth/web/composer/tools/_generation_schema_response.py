@@ -8,6 +8,7 @@ from typing import cast
 from pydantic import JsonValue
 
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlRole, PluginCapability, WebConfigAuthority
 from elspeth.web.catalog.schemas import AggregationOutputMode, PluginKind, PluginSchemaInfo, PluginSecretRequirement
 from elspeth.web.composer._schema_response_grammar import (
@@ -35,7 +36,7 @@ class PluginSchemaSnapshot:
     json_schema: JSONSchemaSnapshot
     knob_schema: KnobSchemaSnapshot
     usage_when_not_to_use: str | None
-    composer_hints: tuple[str, ...]
+    composer_hints: tuple[ComposerHint, ...]
     secret_requirements: tuple[SchemaSecretRequirement, ...]
     web_config_authority: WebConfigAuthority
     policy_capabilities: tuple[CapabilityDeclaration, ...]
@@ -60,6 +61,13 @@ def _tuple(value: object) -> tuple[object, ...]:
 
 def _texts(value: object) -> tuple[str, ...]:
     return tuple(_text(item) for item in _tuple(value))
+
+
+def _hints(value: object) -> tuple[ComposerHint, ...]:
+    try:
+        return tuple(admit_composer_hint(item) for item in _tuple(value))
+    except (TypeError, ValueError):
+        raise _bad() from None
 
 
 def _secret(value: object, *, owned: bool) -> SchemaSecretRequirement:
@@ -115,11 +123,77 @@ def _snapshot(value: object) -> PluginSchemaSnapshot:
         json_schema,
         knob_schema,
         None if value.usage_when_not_to_use is None else _text(value.usage_when_not_to_use),
-        _texts(value.composer_hints),
+        _hints(value.composer_hints),
         tuple(_secret(item, owned=type(value) is PluginSchemaSnapshot) for item in _tuple(value.secret_requirements)),
         value.web_config_authority,
         tuple(_capability(item) for item in _tuple(value.policy_capabilities)),
         cast(tuple[AggregationOutputMode, ...], modes),
+    )
+
+
+def read_plugin_schema_wire(value: JsonValue) -> PluginSchemaSnapshot:
+    """Read the canonical JSON form emitted by this response contract."""
+    if type(value) is not dict or set(value) != {field.name for field in fields(PluginSchemaSnapshot)}:
+        raise _bad()
+    name = _text(value["name"])
+    kind = _text(value["plugin_type"])
+    if kind not in ("source", "transform", "sink"):
+        raise _bad()
+    hints_raw = value["composer_hints"]
+    secrets_raw = value["secret_requirements"]
+    capabilities_raw = value["policy_capabilities"]
+    modes_raw = value["aggregation_output_modes"]
+    if type(hints_raw) is not list or type(secrets_raw) is not list or type(capabilities_raw) is not list or type(modes_raw) is not list:
+        raise _bad()
+    try:
+        hints = tuple(admit_composer_hint(item) for item in hints_raw)
+    except (TypeError, ValueError):
+        raise _bad() from None
+    secrets: list[SchemaSecretRequirement] = []
+    for item in secrets_raw:
+        if type(item) is not dict or set(item) != {"field", "candidates"} or type(item["candidates"]) is not list:
+            raise _bad()
+        secrets.append(SchemaSecretRequirement(_text(item["field"]), tuple(_text(candidate) for candidate in item["candidates"])))
+    capabilities: list[CapabilityDeclaration] = []
+    for item in capabilities_raw:
+        if type(item) is not dict or set(item) != {"capability", "control_role", "blocks_positive_detection"}:
+            raise _bad()
+        capability = _text(item["capability"])
+        role = item["control_role"]
+        blocked = item["blocks_positive_detection"]
+        if (role is not None and type(role) is not str) or type(blocked) is not bool:
+            raise _bad()
+        try:
+            capabilities.append(
+                CapabilityDeclaration(
+                    PluginCapability(capability),
+                    ControlRole(role) if role is not None else None,
+                    blocked,
+                )
+            )
+        except ValueError:
+            raise _bad() from None
+    modes = tuple(_text(item) for item in modes_raw)
+    if modes not in ((), ("transform",), ("transform", "passthrough")) or (kind != "transform" and modes):
+        raise _bad()
+    authority = _text(value["web_config_authority"])
+    try:
+        owned_authority = WebConfigAuthority(authority)
+    except ValueError:
+        raise _bad() from None
+    usage = value["usage_when_not_to_use"]
+    return PluginSchemaSnapshot(
+        name=name,
+        plugin_type=cast(PluginKind, kind),
+        description=_text(value["description"]),
+        json_schema=parse_json_schema(value["json_schema"]),
+        knob_schema=parse_knob_schema(value["knob_schema"]),
+        usage_when_not_to_use=None if usage is None else _text(usage),
+        composer_hints=hints,
+        secret_requirements=tuple(secrets),
+        web_config_authority=owned_authority,
+        policy_capabilities=tuple(capabilities),
+        aggregation_output_modes=cast(tuple[AggregationOutputMode, ...], modes),
     )
 
 
@@ -131,7 +205,7 @@ def _encode(value: PluginSchemaSnapshot) -> dict[str, JsonValue]:
         "json_schema": value.json_schema.to_wire(),
         "knob_schema": value.knob_schema.to_wire(),
         "usage_when_not_to_use": value.usage_when_not_to_use,
-        "composer_hints": list(value.composer_hints),
+        "composer_hints": [cast(JsonValue, hint.to_wire()) for hint in value.composer_hints],
         "secret_requirements": [{"field": item.field, "candidates": list(item.candidates)} for item in value.secret_requirements],
         "web_config_authority": value.web_config_authority.value,
         "policy_capabilities": [

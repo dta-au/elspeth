@@ -22,5 +22,5 @@ def _runtime_observed_fields(emitted: PipelineRow, *, plugin_name: str) -> froze
     if emitted.contract is None:
         raise FrameworkBugError(f"Transform {plugin_name!r} emitted row with no contract. Framework invariant violated.")
     runtime_contract_fields = frozenset(fc.normalized_name for fc in emitted.contract.fields)
-    runtime_payload_fields = frozenset(emitted.keys())
+    runtime_payload_fields = frozenset(emitted)
     return runtime_contract_fields & runtime_payload_fields

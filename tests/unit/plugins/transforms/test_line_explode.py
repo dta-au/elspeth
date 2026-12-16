@@ -623,7 +623,7 @@ class TestLineExplodeAssistance:
         for fix in a.suggested_fixes:
             _scan(fix)
         for hint in a.composer_hints:
-            _scan(hint)
+            _scan(hint.text)
         for example in a.examples:
             assert isinstance(example, PluginAssistanceExample)
             _scan(example.title)

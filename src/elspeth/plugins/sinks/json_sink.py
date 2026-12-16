@@ -136,7 +136,7 @@ class JSONSink(BaseSink):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4c5c6d960228d88d"
+    source_file_hash: str | None = "sha256:89a11ddbc014cd4c"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -330,20 +330,21 @@ class JSONSink(BaseSink):
             expected = expected_normalized
 
         existing_set, expected_set = set(existing), set(expected)
+        required = {display_name_for(display_map, name) for name in self.declared_required_fields}
+        missing = required - existing_set
 
         if self._schema_config.mode == "fixed":
-            # Fixed: exact field match (set comparison)
-            if existing_set != expected_set:
+            # JSON objects may omit optional declared keys. Fixed schemas also forbid extras.
+            if missing or existing_set - expected_set:
                 return OutputValidationResult.failure(
                     message="JSONL record fields do not match schema (fixed mode)",
                     target_fields=existing,
                     schema_fields=expected,
-                    missing_fields=sorted(expected_set - existing_set),
+                    missing_fields=sorted(missing),
                     extra_fields=sorted(existing_set - expected_set),
                 )
         else:  # mode == "flexible"
             # Flexible: schema fields must exist (extras allowed)
-            missing = expected_set - existing_set
             if missing:
                 return OutputValidationResult.failure(
                     message="JSONL record missing required schema fields (flexible mode)",

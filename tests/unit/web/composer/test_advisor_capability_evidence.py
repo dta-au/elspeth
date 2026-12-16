@@ -28,6 +28,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailability, PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer import test_advisor_checkpoint as checkpoint_tests
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import _composer_service_with_session, _empty_state, _make_settings
 
 make_service = checkpoint_tests.make_service
@@ -72,14 +73,14 @@ def review_with_snapshot(owner, state, policy):
 
 
 def arguments(review, extras=False):
-    return {
-        "trigger": ADVISOR_TRIGGER_DETERMINISTIC_END,
-        "problem_summary": "Review reply",
-        "recent_errors": ["prior finding"] if extras else [],
-        "attempted_actions": ["inspection"] if extras else [],
-        "publication_review": review,
-        "schema_excerpt": "draft summary" if extras else "",
-    }
+    return advisor_request(
+        trigger=ADVISOR_TRIGGER_DETERMINISTIC_END,
+        problem_summary="Review reply",
+        recent_errors=["prior finding"] if extras else [],
+        attempted_actions=["inspection"] if extras else [],
+        publication_review=review,
+        schema_excerpt="draft summary" if extras else "",
+    )
 
 
 @pytest.mark.parametrize("extras", [False, True])

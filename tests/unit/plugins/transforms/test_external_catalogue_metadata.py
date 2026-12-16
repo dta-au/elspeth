@@ -27,7 +27,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginId
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
-from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
+from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields, emitted_option_values_for_secret_placement
 from tests.fixtures.catalog_reference import (
     BuiltinReference,
     assert_reference_tags,
@@ -215,14 +215,18 @@ _BLOB_PARSER_NAME = re.compile(r"blob_[a-z0-9_]+_expand")
 def _composer_hints(name: str) -> str:
     assistance = EXTERNAL_BY_NAME[name].plugin_cls.get_agent_assistance(issue_code=None)
     assert assistance is not None
-    return " ".join(assistance.composer_hints).casefold()
+    return " ".join(hint.text for hint in assistance.composer_hints).casefold()
 
 
 def _assert_example_credentials_are_safe(reference: BuiltinReference) -> None:
     options = _options(reference)
     additional_fields = allowed_secret_ref_fields("transform", reference.plugin_cls.name)
     assert not collect_credential_field_violations(options, additional_credential_fields=additional_fields)
-    assert not collect_disallowed_secret_ref_markers(options, additional_allowed_fields=additional_fields)
+    assert not collect_disallowed_secret_ref_markers(
+        options,
+        additional_allowed_fields=additional_fields,
+        emitted_option_values=emitted_option_values_for_secret_placement("transform", reference.plugin_cls.name, options),
+    )
 
 
 def _assert_constructor_is_side_effect_free(

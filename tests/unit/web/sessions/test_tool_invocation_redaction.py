@@ -247,7 +247,7 @@ async def test_legacy_tool_invocation_persistence_scrubs_type_driven_response_ca
             "graph_repair_suggestions": [],
         },
         "affected_nodes": [canary],
-        "version": 3,
+        "version": 2,
         "data": {"error": canary, "provider": canary},
     }
     arguments_canonical = canonical_json(arguments)
@@ -259,11 +259,11 @@ async def test_legacy_tool_invocation_persistence_scrubs_type_driven_response_ca
         arguments_hash=_hash_canonical(arguments_canonical),
         result_canonical=result_canonical,
         result_hash=_hash_canonical(result_canonical),
-        status=ComposerToolStatus.SUCCESS,
+        status=ComposerToolStatus.FAILED,
         error_class=None,
         error_message=None,
         version_before=2,
-        version_after=3,
+        version_after=2,
         started_at=datetime(2026, 7, 27, tzinfo=UTC),
         finished_at=datetime(2026, 7, 27, tzinfo=UTC),
         latency_ms=12,
@@ -294,7 +294,7 @@ async def test_legacy_tool_invocation_persistence_scrubs_type_driven_response_ca
     persisted_invocation = message.kwargs["tool_calls"][0]["invocation"]
 
     assert persisted_content["success"] is False
-    assert persisted_content["version"] == 3
+    assert persisted_content["version"] == 2
     assert canary not in serialized_http_and_audit
     assert canary not in persisted_invocation["result_canonical"]
 
@@ -371,7 +371,7 @@ async def test_legacy_persistence_bounds_deep_response_before_recursive_projecti
             "graph_repair_suggestions": [],
         },
         "affected_nodes": [],
-        "version": 3,
+        "version": 2,
         "data": nested,
     }
     arguments_canonical = canonical_json(arguments)
@@ -383,11 +383,11 @@ async def test_legacy_persistence_bounds_deep_response_before_recursive_projecti
         arguments_hash=_hash_canonical(arguments_canonical),
         result_canonical=result_canonical,
         result_hash=_hash_canonical(result_canonical),
-        status=ComposerToolStatus.SUCCESS,
+        status=ComposerToolStatus.FAILED,
         error_class=None,
         error_message=None,
         version_before=2,
-        version_after=3,
+        version_after=2,
         started_at=datetime(2026, 7, 27, tzinfo=UTC),
         finished_at=datetime(2026, 7, 27, tzinfo=UTC),
         latency_ms=12,
@@ -458,14 +458,12 @@ async def test_legacy_persistence_summarizes_duplicate_consumer_facts(
             "graph_repair_suggestions": [
                 {
                     "code": "duplicate_connection_consumer",
-                    "connection": "source_to_transform",
-                    "reason": "One connection can feed one processing node; every node listed reads this one. Change only the input bindings; preserve existing node options.",
-                    "affected_consumers": [{"id": key_canary}, {"id": "t2"}],
+                    "reason": key_canary,
                 }
             ],
         },
         "affected_nodes": [],
-        "version": 3,
+        "version": 2,
         "data": {"error": "repair required"},
     }
     arguments_canonical = canonical_json(arguments)
@@ -477,11 +475,11 @@ async def test_legacy_persistence_summarizes_duplicate_consumer_facts(
         arguments_hash=_hash_canonical(arguments_canonical),
         result_canonical=result_canonical,
         result_hash=_hash_canonical(result_canonical),
-        status=ComposerToolStatus.SUCCESS,
+        status=ComposerToolStatus.FAILED,
         error_class=None,
         error_message=None,
         version_before=2,
-        version_after=3,
+        version_after=2,
         started_at=datetime(2026, 7, 27, tzinfo=UTC),
         finished_at=datetime(2026, 7, 27, tzinfo=UTC),
         latency_ms=12,
@@ -514,9 +512,7 @@ async def test_legacy_persistence_summarizes_duplicate_consumer_facts(
     assert persisted_facts == [
         {
             "code": "<redacted-response-text>",
-            "connection": "<redacted-response-text>",
             "reason": "<redacted-response-text>",
-            "affected_consumers": [{"id": "<redacted-response-text>"}, {"id": "<redacted-response-text>"}],
         }
     ]
     assert key_canary not in persisted_blob

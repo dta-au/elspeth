@@ -281,7 +281,12 @@ def test_collector_adoption_history_keys_nested_completion_by_its_own_collector(
 
 def _record_member_loss(setup: RecorderSetup, *, closer_name: str, group_id: str, token_id: str, adopt: bool) -> None:
     """One member loss in the ledger through the production writer; ``adopt`` then marks it with the run's leader epoch."""
-    setup.factory.data_flow.create_token(row_id="row-losses", token_id=token_id, coordination_token=setup.coordination_token)
+    setup.factory.data_flow.create_token(
+        row_id="row-losses",
+        token_id=token_id,
+        lineage_path=(LineageFrame(kind=FrameKind.EXPAND, group_id=group_id, member_key=token_id),),
+        coordination_token=setup.coordination_token,
+    )
     with begin_write(setup.db.engine) as conn:
         record_group_loss(
             conn,
@@ -423,7 +428,12 @@ def test_barrier_restore_read_model_finds_one_durable_group_loss_by_closer() -> 
         ingest_sequence=0,
         coordination_token=setup.coordination_token,
     )
-    setup.factory.data_flow.create_token(row_id=row.row_id, token_id="token-lost", coordination_token=setup.coordination_token)
+    setup.factory.data_flow.create_token(
+        row_id=row.row_id,
+        token_id="token-lost",
+        lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="eg_1", member_key="treatment"),),
+        coordination_token=setup.coordination_token,
+    )
     with begin_write(setup.db.engine) as conn:
         record_group_loss(
             conn,

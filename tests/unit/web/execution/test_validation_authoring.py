@@ -10,14 +10,17 @@ import pytest
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
-from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem, SecretScope
+from elspeth.contracts.secrets import AdmittedSecretSite, AdmittedSecretSites, ResolvedSecret, SecretInventoryItem, SecretScope
+from elspeth.core.secrets import collect_option_secret_references
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.plugins.transforms.blob_fetch import BlobFetch
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.yaml_generator import generate_pipeline_dict
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution._validation_authoring import (
     SecretValidatedState,
     _ParsedResourceLimit,
+    _secret_site_refusal_error,
     lower_plugin_policy,
     review_interpretations,
     validate_batch_options,
@@ -35,10 +38,17 @@ from elspeth.web.execution._validation_model import (
     PolicyLoweredState,
 )
 from elspeth.web.execution.schemas import SemanticEdgeContractResponse, ValidationError
+from elspeth.web.execution.secret_sites import SecretSiteRefusal, SecretSiteRefusalKind
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
-from elspeth.web.secrets.service import ScopedSecretResolver
+from elspeth.web.plugin_policy.validation import OperatorProfileSecretReference, _profile_injected_secret_references
+from elspeth.web.secrets.server_store import ServerSecretStore
+from elspeth.web.secrets.service import ScopedSecretResolver, WebSecretService
+from elspeth.web.secrets.user_store import UserSecretStore
 from elspeth.web.secrets.wiring_policy import SecretWiringComponentType, SecretWiringPolicy, SecretWiringRule
+from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.schema import initialize_session_schema
+from tests.fixtures.identities import ensure_test_identity
 
 
 def _authorizing_policy(secret: str, component_type: str, plugin: str, option_key: str) -> SecretWiringPolicy:
@@ -131,6 +141,7 @@ def _policy(state: CompositionState) -> PolicyLoweredState:
     return PolicyLoweredState(
         authored_state=state,
         state=state,
+        operator_profile_secret_references=(),
         profiled_s3_audit_identities=(),
         profiled_textract_audit_identities=(),
         operator_resolved_model_node_ids=frozenset(),
@@ -141,7 +152,7 @@ def _authored(state: CompositionState, *, contracts: tuple[SemanticEdgeContractR
     return AuthoredValidatedState(
         policy=_policy(state),
         all_secret_refs=(),
-        env_ref_names=frozenset(),
+        admitted_secret_sites=AdmittedSecretSites(()),
         semantic_contracts=contracts,
     )
 
@@ -192,6 +203,9 @@ class _OwnedScopedSecretService(ScopedSecretResolver):
     def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
         return self.resolve_scoped(user_id, name, "server")
 
+    def has_ref_scoped(self, user_id: str, name: str, scope: SecretScope) -> bool:
+        return name in self.available
+
     def resolve_scoped(self, user_id: str, name: str, scope: str) -> ResolvedSecret | None:
         if name not in self.available:
             return None
@@ -201,7 +215,7 @@ class _OwnedScopedSecretService(ScopedSecretResolver):
 def test_scoped_secret_marker_rejects_miswired_owned_resolver_loudly() -> None:
     state = _state(source=_source({"api_key": {"secret_ref": "API_KEY", "secret_scope": "server"}}))
 
-    with pytest.raises(TypeError, match="resolve_scoped"):
+    with pytest.raises(TypeError, match="has_ref_scoped"):
         validate_secret_evidence(
             _policy(state),
             secret_service=_SecretService(frozenset({"API_KEY"})),
@@ -268,10 +282,10 @@ def test_path_phase_keeps_missing_keys_and_nullable_provider_distinct_from_null_
 
 @pytest.mark.parametrize(
     ("source_name", "component_id"),
-    [("source", "source"), ("orders", "source:orders"), ("7", "source:7"), (7, "source:<invalid>"), (None, "source:<invalid>")],
+    [("source", "source"), ("orders", "source:orders"), ("7", "source:7")],
 )
 @pytest.mark.parametrize("policy_case", ["path", "fabricated_secret", "unauthorized_secret_ref"])
-def test_authoring_policy_source_component_ids(source_name: object, component_id: str, policy_case: str) -> None:
+def test_authoring_policy_source_component_ids(source_name: str, component_id: str, policy_case: str) -> None:
     options: dict[str, object]
     if policy_case == "path":
         options = {"path": 123}
@@ -279,10 +293,10 @@ def test_authoring_policy_source_component_ids(source_name: object, component_id
         options = {"api_key": "literal-credential"}
     else:
         options = {"api_key": {"secret_ref": "API_KEY"}}
-    # The constructor admits malformed mapping keys; exercise the same state
-    # boundary as rehydrated authoring data, without mutating a frozen object.
+    # The source map admits text keys even if Stage 1 would reject the name's
+    # spelling. Policy findings still need the original component identity.
     state = CompositionState(
-        sources={cast(str, source_name): _source(options)},
+        sources={source_name: _source(options)},
         nodes=(),
         edges=(),
         outputs=(),
@@ -566,7 +580,14 @@ def test_secret_phase_returns_typed_evidence() -> None:
     assert isinstance(result, PhaseReport)
     assert isinstance(result.artifact, SecretValidatedState)
     assert result.artifact.all_secret_refs == (("API_KEY", None),)
-    assert result.artifact.env_ref_names == frozenset({"API_KEY"})
+    # The admitted site is the reference's position in the generated runtime
+    # document, and that position holds it there.
+    document = generate_pipeline_dict(state)
+    (source_name,) = document["sources"]
+    assert result.artifact.admitted_secret_sites == AdmittedSecretSites(
+        (AdmittedSecretSite(("sources", source_name, "options", "api_key"), "API_KEY", None, "marker", "authored"),)
+    )
+    assert document["sources"][source_name]["options"]["api_key"] == {"secret_ref": "API_KEY"}
     assert result.checks[0].name == "secret_refs"
     assert result.checks[0].outcome_code == "secret_refs.resolved"
 
@@ -664,11 +685,22 @@ def test_secret_phase_needs_no_wiring_rule_for_a_profile_injected_search_key() -
     authored = _state(nodes=(_node(plugin="azure_ai_search", options=authored_options),))
     lowered = _state(nodes=(_node(plugin="azure_ai_search", options=lowered_options),))
     secrets = _OwnedScopedSecretService(frozenset({"SEARCH_B_KEY"}))
+    # The lowering seam reports the reference it placed; nothing else may stand for it.
+    injected = tuple(
+        OperatorProfileSecretReference("transform", "node", reference)
+        for reference in _profile_injected_secret_references(
+            tuple(collect_option_secret_references(authored_options)), tuple(collect_option_secret_references(lowered_options))
+        )
+    )
+    assert [(reference.reference.option_path, reference.reference.secret_name) for reference in injected] == [
+        (("api_key",), "SEARCH_B_KEY")
+    ]
 
     profiled = validate_secret_evidence(
         PolicyLoweredState(
             authored_state=authored,
             state=lowered,
+            operator_profile_secret_references=injected,
             profiled_s3_audit_identities=(),
             profiled_textract_audit_identities=(),
             operator_resolved_model_node_ids=frozenset(),
@@ -685,6 +717,68 @@ def test_secret_phase_needs_no_wiring_rule_for_a_profile_injected_search_key() -
     assert profiled.artifact.all_secret_refs == (("SEARCH_B_KEY", "server"),)
     assert isinstance(typed_by_the_author, PhaseFailure)
     assert [error.error_code for error in typed_by_the_author.errors] == ["unauthorized_secret_ref"]
+    assert profiled.artifact.admitted_secret_sites is not None
+    assert [(site.secret_name, site.origin) for site in profiled.artifact.admitted_secret_sites.sites] == [
+        ("SEARCH_B_KEY", "operator_profile")
+    ]
+
+
+def test_secret_phase_refuses_a_lowered_reference_the_seam_did_not_report() -> None:
+    """A reference in the lowered state that neither the author typed nor the lowering seam reported is unaccounted."""
+    authored = _state(nodes=(_node(plugin="azure_ai_search", options={"profile": "contracts", "index": "docs", "query_field": "q"}),))
+    lowered = _state(
+        nodes=(
+            _node(
+                plugin="azure_ai_search",
+                options={"index": "docs", "query_field": "q", "api_key": {"secret_ref": "SEARCH_B_KEY", "secret_scope": "server"}},
+            ),
+        )
+    )
+    result = validate_secret_evidence(
+        PolicyLoweredState(
+            authored_state=authored,
+            state=lowered,
+            operator_profile_secret_references=(),
+            profiled_s3_audit_identities=(),
+            profiled_textract_audit_identities=(),
+            operator_resolved_model_node_ids=frozenset(),
+        ),
+        secret_service=_OwnedScopedSecretService(frozenset({"SEARCH_B_KEY"})),
+        user_id="alice",
+        secret_wiring_policy=SecretWiringPolicy(rules=()),
+    )
+    assert isinstance(result, PhaseFailure)
+    assert "secret_ref_unaccounted" in [error.error_code for error in result.errors]
+
+
+@pytest.mark.parametrize(
+    ("kind", "error_code"),
+    [
+        pytest.param("outside_options", "secret_ref_outside_credential_option", id="outside-options"),
+        pytest.param("unaccounted", "secret_ref_unaccounted", id="unaccounted"),
+        pytest.param("unaddressable", "secret_ref_unaddressable", id="unaddressable"),
+    ],
+)
+def test_each_secret_site_refusal_kind_has_its_own_error(kind: SecretSiteRefusalKind, error_code: str) -> None:
+    """Each refusal kind maps to its own code and names the field and secret, never a value."""
+    error = _secret_site_refusal_error(SecretSiteRefusal(kind, "node", "transform", "headers.<int>", "SEARCH_B_KEY"))
+    assert error.error_code == error_code
+    assert (error.component_id, error.component_type) == ("node", "transform")
+    assert "headers.<int>" in error.message
+    assert "SEARCH_B_KEY" in error.message
+
+
+def test_each_secret_site_refusal_kind_says_its_own_reason() -> None:
+    """Only an unaccounted reference is described as one its author did not write; each kind's text is its own."""
+    kinds: tuple[SecretSiteRefusalKind, ...] = ("outside_options", "unaccounted", "unaddressable")
+    errors = {
+        kind: _secret_site_refusal_error(SecretSiteRefusal(kind, "node", "transform", "headers.<int>", "SEARCH_B_KEY")) for kind in kinds
+    }
+    assert len({(error.message, error.suggestion) for error in errors.values()}) == 3
+    assert [kind for kind, error in errors.items() if "did not write" in error.message] == ["unaccounted"]
+    assert "the whole options value, or under a key that is not text, contains a dot, or is spelled like a list position" in (
+        errors["unaddressable"].message
+    )
 
 
 def test_secret_phase_preserves_missing_reference_failure() -> None:
@@ -702,9 +796,96 @@ def test_secret_phase_preserves_missing_reference_failure() -> None:
     assert result.errors[0].error_code == "missing_secret_ref"
 
 
+class _CallRecordingScopedResolver(ScopedSecretResolver):
+    """The production resolver over real stores, recording which methods validation calls."""
+
+    def __init__(self, service: WebSecretService) -> None:
+        super().__init__(service, auth_provider_type="local")
+        self.value_calls: list[tuple[str, str]] = []
+        self.scoped_existence_calls: list[tuple[str, SecretScope]] = []
+
+    def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+        self.value_calls.append(("resolve", name))
+        return super().resolve(user_id, name)
+
+    def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None:
+        self.value_calls.append(("resolve_scoped", name))
+        return super().resolve_scoped(user_id, name, scope)
+
+    def has_ref_scoped(self, user_id: str, name: str, scope: SecretScope) -> bool:
+        self.scoped_existence_calls.append((name, scope))
+        return super().has_ref_scoped(user_id, name, scope)
+
+
+@pytest.fixture()
+def recording_scoped_resolver(monkeypatch: pytest.MonkeyPatch) -> _CallRecordingScopedResolver:
+    """``USER_KEY`` is held only in alice's user store, ``SERVER_KEY`` only in the server store."""
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "scoped-existence-fingerprint-key")
+    monkeypatch.setenv("SERVER_KEY", "server-held-value")
+    engine = create_session_engine("sqlite:///:memory:")
+    initialize_session_schema(engine)
+    with engine.begin() as conn:
+        ensure_test_identity(conn, identity_id="alice")
+    user_store = UserSecretStore(engine=engine, master_key="scoped-existence-master-key")
+    user_store.set_secret("USER_KEY", value="user-held-value", user_id="alice", auth_provider_type="local")
+    service = WebSecretService(user_store=user_store, server_store=ServerSecretStore(("SERVER_KEY",)))
+    return _CallRecordingScopedResolver(service)
+
+
+@pytest.mark.parametrize(("name", "scope"), [("USER_KEY", "user"), ("SERVER_KEY", "server")])
+def test_scoped_secret_existence_is_answered_from_store_metadata(
+    recording_scoped_resolver: _CallRecordingScopedResolver, name: str, scope: SecretScope
+) -> None:
+    state = _state(source=_source({"api_key": {"secret_ref": name, "secret_scope": scope}}))
+
+    result = validate_secret_evidence(
+        _policy(state),
+        secret_service=recording_scoped_resolver,
+        user_id="alice",
+        secret_wiring_policy=_authorizing_policy(name, "source", "csv", "api_key"),
+    )
+
+    assert isinstance(result, PhaseReport)
+    assert result.artifact.all_secret_refs == ((name, scope),)
+    assert recording_scoped_resolver.value_calls == []
+    assert recording_scoped_resolver.scoped_existence_calls == [(name, scope)]
+
+
+@pytest.mark.parametrize(
+    ("name", "scope"),
+    [
+        ("ABSENT_KEY", "user"),
+        ("ABSENT_KEY", "server"),
+        # Held only in the other store: a scoped marker never falls back.
+        ("SERVER_KEY", "user"),
+        ("USER_KEY", "server"),
+    ],
+)
+def test_missing_scoped_secret_is_refused_by_name(
+    recording_scoped_resolver: _CallRecordingScopedResolver, name: str, scope: SecretScope
+) -> None:
+    state = _state(source=_source({"api_key": {"secret_ref": name, "secret_scope": scope}}))
+
+    result = validate_secret_evidence(
+        _policy(state),
+        secret_service=recording_scoped_resolver,
+        user_id="alice",
+        secret_wiring_policy=_authorizing_policy(name, "source", "csv", "api_key"),
+    )
+
+    assert isinstance(result, PhaseFailure)
+    assert result.failed_check.name == "secret_refs"
+    assert result.failed_check.outcome_code == "secret_refs.unresolved"
+    assert [(error.error_code, error.message) for error in result.errors] == [
+        ("missing_secret_ref", f"Cannot resolve secret references: {name}")
+    ]
+    assert recording_scoped_resolver.value_calls == []
+    assert recording_scoped_resolver.scoped_existence_calls == [(name, scope)]
+
+
 def test_semantic_phase_returns_serialized_evidence_on_failure() -> None:
     state = _web_scrape_line_explode_state()
-    secret_state = SecretValidatedState(policy=_policy(state), all_secret_refs=(), env_ref_names=frozenset())
+    secret_state = SecretValidatedState(policy=_policy(state), all_secret_refs=(), admitted_secret_sites=AdmittedSecretSites(()))
 
     result = validate_semantic_evidence(secret_state)
 
@@ -942,7 +1123,7 @@ def test_semantic_phase_attributes_a_sink_violation_to_the_sink() -> None:
     landed in the ledger as a transform whose id still carried the prefix.
     """
     state = _llm_to_text_sink_state()
-    secret_state = SecretValidatedState(policy=_policy(state), all_secret_refs=(), env_ref_names=frozenset())
+    secret_state = SecretValidatedState(policy=_policy(state), all_secret_refs=(), admitted_secret_sites=AdmittedSecretSites(()))
 
     result = validate_semantic_evidence(secret_state)
 
@@ -970,7 +1151,7 @@ def test_semantic_phase_surfaces_the_sinks_own_remedy_for_a_sink_violation() -> 
     what produced g11 in the first place, so the arm has to actually arrive.
     """
     state = _llm_to_text_sink_state()
-    secret_state = SecretValidatedState(policy=_policy(state), all_secret_refs=(), env_ref_names=frozenset())
+    secret_state = SecretValidatedState(policy=_policy(state), all_secret_refs=(), admitted_secret_sites=AdmittedSecretSites(()))
 
     result = validate_semantic_evidence(secret_state)
 
@@ -1016,7 +1197,7 @@ def test_semantic_phase_keeps_the_output_qualifier_on_a_sink_advisory() -> None:
             ),
         ),
     )
-    secret_state = SecretValidatedState(policy=_policy(state), all_secret_refs=(), env_ref_names=frozenset())
+    secret_state = SecretValidatedState(policy=_policy(state), all_secret_refs=(), admitted_secret_sites=AdmittedSecretSites(()))
 
     result = validate_semantic_evidence(secret_state)
 

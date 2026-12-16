@@ -290,7 +290,6 @@ async def test_run_admission_refuses_a_file_held_sink_path_before_any_run_exists
     state_dict = state.to_dict()
     state_record = mock_session_service.get_current_state.return_value
     state_record.session_id = graphs.SESSION_ID
-    state_record.source = state_dict["sources"]["source"]
     state_record.sources = state_dict["sources"]
     state_record.nodes = state_dict["nodes"]
     state_record.edges = state_dict["edges"]

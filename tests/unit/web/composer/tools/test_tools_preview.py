@@ -20,6 +20,7 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.execution.schemas import ValidationCheck, ValidationError, ValidationReadiness, ValidationResult
 from elspeth.web.sessions.models import blobs_table
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer.test_tools import (
     _PREVIEW_DATA_KEYS,
     _blob_operation,
@@ -110,11 +111,10 @@ class TestPreviewPipelineSemanticContracts:
     """A preview's envelope ``validation`` carries semantic_contracts; ``data`` does not twin them (R4)."""
 
     def test_envelope_validation_includes_semantic_contracts(self) -> None:
-        from elspeth.web.composer.tools import _execute_preview_pipeline
         from tests.unit.web.composer.test_semantic_validator import _wardline_state
 
         state = _wardline_state(text_separator=" ")
-        result = _execute_preview_pipeline({}, state, _trained_tool_context())
+        result = call_declared_tool("preview_pipeline", {}, state, _trained_tool_context())
         contracts = result.to_dict()["validation"]["semantic_contracts"]
         assert len(contracts) == 1
         assert contracts[0]["outcome"] == "conflict"
@@ -429,7 +429,7 @@ class TestPreviewPipeline:
             Duplicate producer for connection 'shared_to_t1':
             aggregation 'shared_to_t1' and gate 'fork_shared' fork 'shared_to_t1'
 
-        Now the entry states the connection and its consumers and nothing else.
+        The error names the connection and its readers. The hint states only the rule.
         """
         from elspeth.web.composer.tools._common import _graph_repair_suggestions
 
@@ -486,14 +486,15 @@ class TestPreviewPipeline:
         )
 
         validation = state.validate()
-        assert any(error.error_code == "duplicate_connection_consumer" for error in validation.errors)
+        [error] = [entry for entry in validation.errors if entry.error_code == "duplicate_connection_consumer"]
+        assert error.component == "connection:shared"
+        assert "node 't1' (t1), node 't2' (t2) and node 'feeder' (feeder)" in error.message
 
-        assert _graph_repair_suggestions(state, validation) == [
+        assert _graph_repair_suggestions(validation) == [
             {
                 "code": "duplicate_connection_consumer",
-                "connection": "shared",
-                "reason": "One connection can feed one processing node; every node listed reads this one. Change only the input bindings; a routing_only rewire keeps a transform's options.",
-                "affected_consumers": [{"id": "t1"}, {"id": "t2"}, {"id": "feeder"}],
+                "reason": "One connection feeds one processing node; each duplicate_connection_consumer error names its connection and readers. "
+                "A routing_only rewire preserves a transform's options.",
             }
         ]
 
@@ -557,13 +558,15 @@ class TestPreviewPipeline:
         payload = result.to_dict()["validation"]
 
         assert result.success is True
-        assert any("Duplicate consumer for connection 'classified_rows'" in err["message"] for err in payload["errors"])
+        [error] = [err for err in payload["errors"] if err.get("error_code") == "duplicate_connection_consumer"]
+        assert error["component"] == "connection:classified_rows"
+        assert error["message"].startswith("Duplicate consumer for connection 'classified_rows': ")
+        assert "node 'fraud_filter' (fraud_filter) and node 'regular_filter' (regular_filter)" in error["message"]
         assert payload["graph_repair_suggestions"] == [
             {
                 "code": "duplicate_connection_consumer",
-                "connection": "classified_rows",
-                "reason": "One connection can feed one processing node; every node listed reads this one. Change only the input bindings; a routing_only rewire keeps a transform's options.",
-                "affected_consumers": [{"id": "fraud_filter"}, {"id": "regular_filter"}],
+                "reason": "One connection feeds one processing node; each duplicate_connection_consumer error names its connection and readers. "
+                "A routing_only rewire preserves a transform's options.",
             }
         ]
 
@@ -726,8 +729,10 @@ class TestPreviewPipeline:
 
         preview = execute_tool("preview_pipeline", {}, state, _mock_catalog())
         [repair] = preview.to_dict()["validation"]["graph_repair_suggestions"]
-        assert repair["connection"] == duplicate_connection
-        assert repair["affected_consumers"] == [{"id": "duplicate_reader"}, {"id": "variant_union"}]
+        assert set(repair) == {"code", "reason"}
+        [error] = [entry for entry in preview.validation.errors if entry.error_code == repair["code"]]
+        assert error.component == f"connection:{duplicate_connection}"
+        assert f"node 'duplicate_reader' (duplicate_reader) and {barrier} 'variant_union' mapped branch (variant_union)" in error.message
         before = sorted((entry.error_code, entry.component) for entry in preview.validation.errors)
 
         repaired_state = _apply_model_built_fork(
@@ -825,17 +830,16 @@ class TestPreviewPipeline:
         assert "ordinary_b" in duplicate_error["message"]
         assert "variant_union" not in duplicate_error["message"]
 
-        repair = next(entry for entry in preview_validation["graph_repair_suggestions"] if entry["connection"] == "control")
-        assert [consumer["id"] for consumer in repair["affected_consumers"]] == [
-            "ordinary_a",
-            "ordinary_b",
-        ]
+        [repair] = preview_validation["graph_repair_suggestions"]
+        assert set(repair) == {"code", "reason"}
+        assert repair["code"] == duplicate_error["error_code"]
+        assert duplicate_error["component"] == "connection:control"
+        assert "node 'ordinary_a' (ordinary_a) and node 'ordinary_b' (ordinary_b)" in duplicate_error["message"]
 
-    def test_duplicate_consumer_facts_name_one_node_once_for_two_branch_bindings(self) -> None:
-        """Two aliases of one row_union sharing a connection: the node is one consumer in the facts.
+    def test_duplicate_consumer_error_names_both_branch_bindings(self) -> None:
+        """Two aliases of one row_union share a connection.
 
-        The error names each binding (it counts claims); the facts name the
-        node once. A model-built fork that gives each alias its own branch in
+        The error names each binding. A model-built fork that gives each alias its own branch in
         one ``upsert_node`` of the row_union clears the duplicate.
         """
         state = (
@@ -965,9 +969,10 @@ class TestPreviewPipeline:
 
         preview_validation = execute_tool("preview_pipeline", {}, state, _mock_catalog()).to_dict()["validation"]
         assert "duplicate_connection_consumer" in {entry["error_code"] for entry in preview_validation["errors"]}
-        repair = next(entry for entry in preview_validation["graph_repair_suggestions"] if entry["connection"] == "union_out")
-        assert repair["affected_consumers"] == [{"id": "outer_union"}]
-        duplicate_error = next(entry for entry in preview_validation["errors"] if entry["error_code"] == "duplicate_connection_consumer")
+        [repair] = preview_validation["graph_repair_suggestions"]
+        assert set(repair) == {"code", "reason"}
+        [duplicate_error] = [entry for entry in preview_validation["errors"] if entry["error_code"] == repair["code"]]
+        assert duplicate_error["component"] == "connection:union_out"
         assert duplicate_error["message"].count("row_union 'outer_union' mapped branch (outer_union)") == 2
 
         nodes = {
@@ -1650,9 +1655,9 @@ class TestPrevalidatePluginOptions:
         )
         assert "anthropic/claude-3-opus" not in result
 
-    def test_unreachable_plugin_type_raises_assertion(self) -> None:
-        """Passing an invalid plugin_type triggers the unreachable-branch assertion (not silent bypass)."""
-        with pytest.raises(AssertionError, match="unexpected plugin_type"):
+    def test_unreachable_plugin_type_is_refused_loudly(self) -> None:
+        """An invalid plugin_type raises (not silent bypass); the secret-placement check runs first and names it."""
+        with pytest.raises(ValueError, match="secret placement: unknown component type 'unknown_kind'"):
             _prevalidate_plugin_options(
                 "unknown_kind",  # type: ignore[arg-type]
                 "csv",

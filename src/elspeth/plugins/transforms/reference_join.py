@@ -44,7 +44,7 @@ from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.errors import TransformErrorReason
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig, declare_missing_guaranteed_fields
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.canonical import is_non_canonical_number
@@ -892,7 +892,7 @@ class ReferenceJoin(BaseTransform):
     name = "reference_join"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:2a288aea64d9837e"
+    source_file_hash: str | None = "sha256:99ce1fb24ef451c0"
     config_model = ReferenceJoinConfig
     passes_through_input = True
     usage_when_to_use: str = (
@@ -964,10 +964,16 @@ class ReferenceJoin(BaseTransform):
                 composer_hints=(
                     "The reference table is configuration, not a source: it is fixed when the run starts and is not fetched.",
                     "On the CLI use reference_file: <name>.csv beside settings.yaml; the loader reads it into reference_content.",
-                    "In the composer, discover an uploaded ready table with list_blobs and get_blob_metadata. "
-                    "Wire it with wire_blob_inline_ref at 'node:<node_id>.options.reference_content'.",
-                    "Use create_blob only for table bytes you create. Set reference_format explicitly to csv or json; "
-                    "the blob filename does not infer it.",
+                    ComposerHint(
+                        "In the composer, discover an uploaded ready table with list_blobs and get_blob_metadata.",
+                        frozenset({"list_blobs", "get_blob_metadata"}),
+                    ),
+                    ComposerHint(
+                        "Wire it with wire_blob_inline_ref at 'node:<node_id>.options.reference_content'.",
+                        frozenset({"wire_blob_inline_ref"}),
+                    ),
+                    ComposerHint("Use create_blob only for table bytes you create.", frozenset({"create_blob"})),
+                    "Set reference_format explicitly to csv or json; the blob filename does not infer it.",
                     "CSV cells remain strings, including numeric-looking cells such as 24. JSON numbers retain numeric types. "
                     "A field_mapper or sink schema does not convert these values.",
                     "Keep downstream fields as str when acceptable, or insert type_coerce after the join before a numeric consumer. "
@@ -986,8 +992,12 @@ class ReferenceJoin(BaseTransform):
                     "For multiple lookups use tables: {name: {reference_content, reference_format}} and lookups: "
                     "[{table, key_field, reference_key_name, output, on_miss, default_values}]. These are mutually exclusive "
                     "with the top-level single-lookup options. Shared tables are parsed once.",
-                    "Wire each uploaded table with wire_blob_inline_ref at "
-                    "'node:<node_id>.options.tables.<table_name>.reference_content'; on the CLI put reference_file under each table.",
+                    ComposerHint(
+                        "Wire each uploaded table with wire_blob_inline_ref at "
+                        "'node:<node_id>.options.tables.<table_name>.reference_content'.",
+                        frozenset({"wire_blob_inline_ref"}),
+                    ),
+                    "On the CLI put reference_file under each table.",
                     "Lookups run in configuration order. A key_field can read the original row or an earlier lookup's output, "
                     "so resolve a shared key and use it in multiple later tables. Self and forward references are rejected. "
                     "Output names must be distinct and cannot overwrite arriving fields.",

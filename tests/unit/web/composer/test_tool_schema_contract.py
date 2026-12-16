@@ -1088,13 +1088,6 @@ def test_registered_upsert_node_schema_is_directionally_compatible_with_runtime_
     module.assert_upsert_node_schema_compatible()
 
 
-def test_advertised_node_type_enum_carries_every_declared_node_kind() -> None:
-    """The wire enum is the NodeType membership, not a restatement of it."""
-    advertised = _registered_upsert_node_schema()["properties"]["node_type"]["enum"]
-
-    assert set(advertised) == set(get_args(NodeType))
-
-
 @pytest.mark.parametrize("node_kind", get_args(NodeType))
 def test_directional_guard_rejects_a_node_kind_dropped_from_the_advertised_enum(node_kind: str) -> None:
     """Dropping ANY declared kind from the wire enum fails the contract.

@@ -27,6 +27,7 @@ from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError, PluginRetryableError
 from elspeth.core.operations import track_operation
 from elspeth.engine.admission import AdmissionPermit, admit_work
+from elspeth.engine.orchestrator.cleanup import plugin_node_scope
 from elspeth.engine.retry import RetryShutdownRequestedError
 
 if TYPE_CHECKING:
@@ -50,7 +51,7 @@ class _RuntimePreflightRetryMetadata:
 
     def __init__(self) -> None:
         self._attempt_count = 0
-        self._retry_errors: list[dict[str, object]] = []
+        self._retry_errors: list[dict[str, int | str]] = []
 
     def record_attempt(self) -> None:
         self._attempt_count += 1
@@ -58,7 +59,7 @@ class _RuntimePreflightRetryMetadata:
     def record_retry(self, attempt: int, error: BaseException) -> None:
         self._retry_errors.append({"attempt": attempt, "error_type": type(error).__name__})
 
-    def output_data(self) -> dict[str, object]:
+    def output_data(self) -> dict[str, int | list[dict[str, int | str]]]:
         return {
             "attempt_count": self._attempt_count,
             "retry_count": len(self._retry_errors),
@@ -97,10 +98,8 @@ def run_transform_runtime_preflights(
         if transform.node_id is None:
             raise OrchestrationInvariantError(f"Transform {transform.name!r} requires runtime preflight before its node_id was assigned")
 
-        previous_node_id = ctx.node_id
         try:
-            ctx.node_id = transform.node_id
-            try:
+            with plugin_node_scope(ctx, transform.node_id):
                 retry_metadata = _RuntimePreflightRetryMetadata()
                 with track_operation(
                     recorder=factory.execution,
@@ -132,8 +131,6 @@ def run_transform_runtime_preflights(
                             )
                     finally:
                         handle.output_data = retry_metadata.output_data()
-            finally:
-                ctx.node_id = previous_node_id
         except RetryShutdownRequestedError as exc:
             # Close the audited operation and restore attribution before
             # translating the manager's own stop. Authority refusal takes

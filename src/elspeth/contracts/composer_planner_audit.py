@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Protocol, TypedDict
 
 
 class ComposerPlannerAttemptPhase(StrEnum):
@@ -126,6 +126,23 @@ def _safe_token(value: str) -> bool:
     )
 
 
+class PlannerAttemptPayload(TypedDict):
+    """Serialized value-free evidence for one semantic planner attempt."""
+
+    ordinal: int
+    planner_call_ordinal: int
+    phase: str
+    outcome: str
+    planner_code: str | None
+    selected_tools: list[str]
+    requested_information: list[str]
+    new_information: list[str]
+    rejection_codes: list[str]
+    candidate_shape_hash: str | None
+    repeated_fingerprint: bool
+    led_to: str
+
+
 @dataclass(frozen=True, slots=True)
 class ComposerPlannerAttempt:
     """One exact-once, value-free semantic response disposition."""
@@ -178,7 +195,7 @@ class ComposerPlannerAttempt:
             raise TypeError("repeated_fingerprint must be an exact bool")
         _require_enum(self.led_to, ComposerPlannerAttemptLedTo, "led_to")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> PlannerAttemptPayload:
         return {
             "ordinal": self.ordinal,
             "planner_call_ordinal": self.planner_call_ordinal,
@@ -211,4 +228,5 @@ __all__ = [
     "ComposerPlannerAttemptRecorder",
     "ComposerPlannerCode",
     "ComposerPlannerInformationClass",
+    "PlannerAttemptPayload",
 ]

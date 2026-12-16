@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import httpx
@@ -13,6 +14,7 @@ from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
@@ -27,6 +29,7 @@ from elspeth.web.composer.pipeline_commit import PipelineCommitError
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
 from elspeth.web.composer.planning_application import PlanningApplication
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
+from elspeth.web.composer.state import MissingRequiredControl
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
     RequiredWorkAuthority,
@@ -336,7 +339,16 @@ async def test_actual_manual_rejection_keeps_authority_read_outer_cancellations_
             session_id=sid,
             proposal_id=expected.authority.row.id,
             body=RejectProposalRequest(),
-            request=Request({"type": "http", "app": app, "state": {"request_id": str(uuid4())}}),
+            request=Request(
+                {
+                    "type": "http",
+                    "app": app,
+                    "method": "POST",
+                    "path": f"/api/sessions/{sid}/proposals/{expected.authority.row.id}/reject",
+                    "route": SimpleNamespace(path="/api/sessions/{session_id}/proposals/{proposal_id}/reject"),
+                    "state": {"request_id": str(uuid4())},
+                }
+            ),
             user=UserIdentity(user_id="alice", username="alice"),
         )
     )
@@ -459,7 +471,14 @@ def proposal_events(engine, proposal_id):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("manual", [False, True])
 @pytest.mark.parametrize(
-    "code,reason", [("VALIDATION_FAILED", "validation_failed"), ("NO_CHANGE", "no_change"), ("ARGUMENT_ERROR", "validation_failed")]
+    "code,reason",
+    [
+        ("VALIDATION_FAILED", "validation_failed"),
+        ("NO_CHANGE", "no_change"),
+        ("ARGUMENT_ERROR", "validation_failed"),
+        ("REQUIRED_CONTROLS_CHANGED", "policy_changed"),
+        ("BASE_CONFLICT", "base_conflict"),
+    ],
 )
 async def test_actual_canonical_failure_rejects_under_registered_child_and_keeps_body(
     operation_store, tmp_path, monkeypatch, manual, code, reason
@@ -467,7 +486,13 @@ async def test_actual_canonical_failure_rejects_under_registered_child_and_keeps
     engine, repository, _authority, _service, sid = operation_store
     expected, running = await prepared_rejection(operation_store)
     app = mounted_app(operation_store, tmp_path)
-    body = PipelineCommitError("actual controlled validation failure", code=code)
+    # The required-control refusal carries the controls it names; no other code does.
+    missing = (
+        (MissingRequiredControl(PluginCapability.PROMPT_SHIELD, ControlRole.INPUT, "aws_bedrock_prompt_shield", 1),)
+        if code == "REQUIRED_CONTROLS_CHANGED"
+        else ()
+    )
+    body = PipelineCommitError("actual controlled validation failure", code=code, missing_controls=missing)
 
     async def fail_candidate(**kwargs):
         raise body
@@ -490,13 +515,32 @@ async def test_actual_canonical_failure_rejects_under_registered_child_and_keeps
                 f"/api/sessions/{sid}/proposals/{expected.authority.row.id}/accept",
                 json={"draft_hash": expected.authority.proposal.draft_hash},
             )
-        assert response.status_code == 422
-        if code in {"NO_CHANGE", "ARGUMENT_ERROR"}:
+        expected_status = 409 if code == "BASE_CONFLICT" else 422
+        assert response.status_code == expected_status
+        if code == "BASE_CONFLICT":
+            assert response.json()["detail"] == str(body)
+        public_error_types = {
+            "NO_CHANGE": "proposal_no_change",
+            "ARGUMENT_ERROR": "proposal_argument_invalid",
+            "REQUIRED_CONTROLS_CHANGED": "proposal_required_controls_changed",
+        }
+        if code in public_error_types:
             payload = response.json()["detail"]
             assert "error_type" in payload, payload
-            assert payload["error_type"] == ("proposal_no_change" if code == "NO_CHANGE" else "proposal_argument_invalid")
+            assert payload["error_type"] == public_error_types[code]
             assert payload["tool_name"] == "set_pipeline"
             assert "automatically rejected" in payload["detail"]
+            if code == "REQUIRED_CONTROLS_CHANGED":
+                assert payload["missing_controls"] == [
+                    {
+                        "control_capability": "prompt_shield",
+                        "control_role": "input",
+                        "control_plugin": "aws_bedrock_prompt_shield",
+                        "uncovered_llm_steps": 1,
+                    }
+                ]
+            else:
+                assert "missing_controls" not in payload
         assert len(bound) == 1
         bound[0].assert_completed()
         receipts = bound[0].failure_receipts()

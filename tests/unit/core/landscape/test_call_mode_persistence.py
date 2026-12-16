@@ -546,6 +546,7 @@ def test_state_lookup_binds_node_and_source_row_then_exposes_source_token() -> N
             state_id=state_id,
             member_token=leader_coordination_token(factory, run_id).membership,
         )
+    assert factory.execution.source_state_id_for_current_state(source_run_id="source", current_state_id=current_state_id) == source_state_id
     with factory._db.write_connection() as conn:
         conn.execute(
             calls_table.insert().values(

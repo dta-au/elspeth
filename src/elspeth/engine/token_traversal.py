@@ -124,7 +124,6 @@ class TokenTraversalEngine:
         ctx: PluginContext,
         node_id: NodeID,
         child_items: list[WorkItem],
-        coalesce_node_id: NodeID | None,
         coalesce_name: CoalesceName | None,
         current_on_success_sink: str,
         *,
@@ -141,7 +140,6 @@ class TokenTraversalEngine:
             node_id: Current DAG node ID (needed for deaggregation expand_token() and
                 child work item creation via WorkItemFactory.create_continuation()).
             child_items: Mutable list — deaggregation appends child work items here.
-            coalesce_node_id: Coalesce barrier node for fork branches (or None).
             coalesce_name: Coalesce point name for fork branches (or None).
             current_on_success_sink: Current sink name, may be updated by transform.on_success.
 
@@ -363,15 +361,12 @@ class TokenTraversalEngine:
             # expanding transform's sink instead of defaulting to source_on_success.
             # Children born during a re-drive get fresh token_ids with no prior node_states,
             # so they use the default resume_attempt_offset=0 / resume_checkpoint_id=None.
+            # Expansion only appends an EXPAND frame, so every child inherits
+            # the parent's fork-branch membership and pending barrier.
+            on_branch = current_token.branch_name is not None
+            child_coalesce_name = coalesce_name if on_branch else None
+            child_row_union_name = row_union_name if on_branch else None
             for child_token in child_tokens:
-                on_branch = child_token.branch_name is not None
-                child_coalesce_name = coalesce_name if coalesce_name is not None and on_branch else None
-                # The barrier binding must survive expansion, exactly as the
-                # coalesce binding does. Dropping it lets the children walk
-                # through the structural barrier node and split their group
-                # silently; carrying it makes an unsatisfiable expansion
-                # (N children sharing one row_id) fail closed at the barrier.
-                child_row_union_name = row_union_name if row_union_name is not None and on_branch else None
                 child_items.append(
                     self._processor._work_items.create_continuation(
                         token=child_token,
@@ -750,23 +745,6 @@ class TokenTraversalEngine:
             #     test_collector_region_gate_leg_without_path_to_closer_rejected
             #     and its _control_builds sibling.
             #
-            # SCOPE LIMITATION — everything above is a claim about THIS
-            # BARRIER TUPLE's reachability, and about nothing else in this
-            # function. It must NOT be read as "collector is handled
-            # correctly nearby". A DIFFERENT missing collector arm sits
-            # EARLIER in this same function on the JUMP path — the
-            # resolve_jump_target_sink call above, in
-            # engine/dag_navigator.py, a module in which the string
-            # "collector" does not appear at all. As filed 2026-08-26 that
-            # arm was reachable and fatal: a gate inside a collector-bound
-            # scope WHOSE COLLECTOR CLOSES TO A SINK validates clean and
-            # then aborts the run on the first good row. Filed as
-            # elspeth-b6a0a85a15 (P0) — read the ticket for its current
-            # state rather than trusting this line. A collector that is NOT
-            # terminal runs clean, so the trigger is not the loose "gate in
-            # a collector scope" shape; hunting for that one searches the
-            # wrong pipelines.
-            #
             # BREAKAGE TRIGGER — widen this tuple to three-way if ANY of these
             # stops holding: (a) rule 4's no-path-to-closer limb is narrowed or
             # made conditional; (b) a collector becomes authorable without a
@@ -918,56 +896,33 @@ class TokenTraversalEngine:
             _GateTerminal with FORKED outcome for the parent token.
         """
         for child_token in outcome.child_tokens:
-            # Look up barrier info for this branch (coalesce or row_union)
-            cfg_branch_name = child_token.branch_name
-            cfg_coalesce_name: CoalesceName | None = None
-            cfg_row_union_name: RowUnionName | None = None
-
-            if cfg_branch_name and BranchName(cfg_branch_name) in self._processor._branch_to_coalesce:
-                cfg_coalesce_name = self._processor._branch_to_coalesce[BranchName(cfg_branch_name)]
-            elif cfg_branch_name and BranchName(cfg_branch_name) in self._processor._branch_to_row_union:
-                cfg_row_union_name = self._processor._branch_to_row_union[BranchName(cfg_branch_name)]
-
-            # See config gate fork handler above for routing logic.
-            # Children born during a re-drive get fresh token_ids with no prior node_states,
-            # so they use the default resume_attempt_offset=0 / resume_checkpoint_id=None.
-            if (
-                cfg_coalesce_name is None
-                and cfg_row_union_name is None
-                and cfg_branch_name
-                and BranchName(cfg_branch_name) in self._processor._branch_to_sink
-            ):
+            name = child_token.branch_name
+            branch = BranchName(name) if name else None
+            coalesce_name = None
+            row_union_name = None
+            if branch and branch in self._processor._branch_to_coalesce:
+                coalesce_name = self._processor._branch_to_coalesce[branch]
+            elif branch and branch in self._processor._branch_to_row_union:
+                row_union_name = self._processor._branch_to_row_union[branch]
+            elif branch and branch in self._processor._branch_to_sink:
+                child_items.append(self._processor._work_items.create(token=child_token, current_node_id=None))
+                continue
+            elif branch and branch in self._processor._unbound_branch_first_node:
                 child_items.append(
                     self._processor._work_items.create(
-                        token=child_token,
-                        current_node_id=None,
+                        token=child_token, current_node_id=self._processor._unbound_branch_first_node[branch]
                     )
                 )
-            elif (
-                cfg_coalesce_name is None
-                and cfg_row_union_name is None
-                and cfg_branch_name
-                and BranchName(cfg_branch_name) in self._processor._unbound_branch_first_node
-            ):
-                # fork -> ordinary consumer, no barrier at all (spec §7 E2):
-                # dispatch straight to the branch's one consuming node.
-                # create_continuation's coalesce/row_union-only barrier path
-                # does not apply here — there is no barrier to restore.
-                child_items.append(
-                    self._processor._work_items.create(
-                        token=child_token,
-                        current_node_id=self._processor._unbound_branch_first_node[BranchName(cfg_branch_name)],
-                    )
+                continue
+
+            child_items.append(
+                self._processor._work_items.create_continuation(
+                    token=child_token,
+                    current_node_id=node_id,
+                    coalesce_name=coalesce_name,
+                    row_union_name=row_union_name,
                 )
-            else:
-                child_items.append(
-                    self._processor._work_items.create_continuation(
-                        token=child_token,
-                        current_node_id=node_id,
-                        coalesce_name=cfg_coalesce_name,
-                        row_union_name=cfg_row_union_name,
-                    )
-                )
+            )
 
         # NOTE: Parent FORKED outcome is now recorded atomically in fork_token()
         # to eliminate crash window between child creation and outcome recording.
@@ -1012,16 +967,6 @@ class TokenTraversalEngine:
                     f"which is downstream of {barrier_kind} '{barrier_name}' (step {barrier_step}). "
                     f"Work items with {barrier_kind} metadata must start at or before the barrier."
                 )
-
-    def validate_coalesce_ordering(
-        self,
-        token: TokenInfo,
-        current_node_id: NodeID | None,
-        coalesce_node_id: NodeID | None,
-        coalesce_name: CoalesceName | None,
-    ) -> None:
-        """Compatibility wrapper for the original coalesce-only helper."""
-        self.validate_barrier_ordering(token, current_node_id, coalesce_node_id, coalesce_name, "coalesce")
 
     def handle_terminal_token(
         self,
@@ -1096,19 +1041,19 @@ class TokenTraversalEngine:
                 (inherited on_success_sink or branch_to_sink mapping).
             coalesce_node_id: Node ID at which fork children should coalesce
             coalesce_name: Name of the coalesce point for merging
+            row_union_node_id: Node ID for the pending row union
+            row_union_name: Name of the pending row union
+            collector_name: Name of the collector for a bound expansion
             on_success_sink: Inherited sink from parent (e.g. terminal deagg parent's on_success)
             attempt_offset: Starting audit attempt offset for lease-recovered work
 
         Returns:
-            Tuple of (RowResult or list of RowResults or None if held for coalesce,
-                      list of child WorkItems to queue)
-            - Single RowResult for most operations
-            - List of RowResults for passthrough aggregation mode
-            - None for held coalesce tokens
+            The outcome and child work items. Settling sibling losses can return
+            a tuple of outcomes. A journal-held token can return no outcome.
         """
         current_token = token
         # MUTATION CONTRACT: child_items is passed by reference to _handle_transform_node(),
-        # _handle_gate_node(), _settle_member_losses(), and _maybe_coalesce_token().
+        # _handle_gate_node() and _settle_member_losses().
         # These methods append child WorkItems (fork paths, deaggregation, coalesce merges)
         # directly into this list. The caller returns child_items alongside the RowResult.
         # Do NOT replace with return-value-based patterns without updating all call sites.
@@ -1171,7 +1116,6 @@ class TokenTraversalEngine:
                 current_node_id=node_id,
                 coalesce_node_id=coalesce_node_id,
                 coalesce_name=coalesce_name,
-                child_items=child_items,
             )
             if handled:
                 return (result, child_items)
@@ -1254,10 +1198,7 @@ class TokenTraversalEngine:
                     return self._processor._process_batch_aggregation_node(
                         transform=row_transform,
                         current_token=current_token,
-                        ctx=ctx,
                         child_items=child_items,
-                        coalesce_node_id=coalesce_node_id,
-                        coalesce_name=coalesce_name,
                     )
 
                 # ADR-030 §B (slice 5, follower aggregation barrier hand-off):
@@ -1291,7 +1232,6 @@ class TokenTraversalEngine:
                     ctx,
                     node_id,
                     child_items,
-                    coalesce_node_id,
                     coalesce_name,
                     last_on_success_sink,
                     attempt_offset=attempt_offset,

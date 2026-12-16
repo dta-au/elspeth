@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from sqlalchemy.exc import SQLAlchemyError
 
 import elspeth.contracts.errors as contract_errors
-from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
+from elspeth.contracts.secret_scrub import render_exception_for_audit, scrub_payload_for_audit
 
 if TYPE_CHECKING:
     from elspeth.contracts import Operation, OperationType
@@ -60,11 +60,7 @@ def _render_exception(exc: BaseException) -> str:
     """
     if isinstance(exc, SQLAlchemyError):
         return type(exc).__name__
-    try:
-        message = scrub_text_for_audit(str(exc))
-    except BaseException:
-        return type(exc).__name__
-    return message if message else type(exc).__name__
+    return render_exception_for_audit(exc)
 
 
 class OperationHandle:

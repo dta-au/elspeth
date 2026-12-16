@@ -1,64 +1,94 @@
-"""Auto-wiring of deployment-REQUIRED controls with acknowledgeable disclosure.
-
-R2-F10 (elspeth-f99655f540): required-control enforcement was prose-only at
-authoring time and blocking only at execution, so the compose loop shipped
-uncovered graphs that wedged at the run gate. The operator product decision is
-auto-wire + disclose: ``wire_required_controls`` splices the deployment-SELECTED
-implementation onto each offending edge reported by ``control_coverage_findings``
-(the single coverage authority), stages a pending ``pipeline_decision``
-disclosure per inserted node (user_term ``required_control_auto_wired``), and
-surfaces a ``policy_control`` implicit-decision entry. An already-covered graph
-must pass through untouched (idempotence), and a REQUIRED-but-unselected
-capability inserts nothing — that is the operator's problem, not authorable.
-"""
+"""Offline required-control admission and authored wiring fixtures."""
 
 from __future__ import annotations
 
-import copy
+import json
+from collections.abc import Iterable
+from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock
+from typing import Any, get_args, get_type_hints
 
 import pytest
 
-from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
-from elspeth.plugins.infrastructure.manager import PluginManager
-from elspeth.plugins.sources.llm.source import LLMSource
+from elspeth.contracts.plugin_capabilities import ControlMode, ControlRole, PluginCapability
 from elspeth.web.catalog.policy_view import PolicyCatalogView
-from elspeth.web.composer.implicit_decisions import build_implicit_decisions_report
-from elspeth.web.composer.required_controls import (
-    merge_required_control_affected_components,
-    wire_required_controls,
-    wire_required_controls_state,
-)
-from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata
-from elspeth.web.composer.tools import build_set_pipeline_candidate
-from elspeth.web.dependencies import create_catalog_service
-from elspeth.web.interpretation_state import (
-    REGISTERED_PIPELINE_DECISION_USER_TERMS,
-    REQUIRED_CONTROL_AUTO_WIRED_USER_TERM,
-    pipeline_decision_artifact_hash,
-)
+from elspeth.web.composer.planner_authoring_aids import build_planner_authoring_aids
+from elspeth.web.composer.prompts import CATALOG_CONTEXT_PREFIX
+from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.plugin_policy.coverage import ControlCoverageFinding, control_coverage_findings
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
-from tests.unit.web.composer.test_planner_authoring_aids import (
-    _custody_context,
-    _direct_control_view,
-    _empty_state,
-    _guardrail_profile_view,
-)
+from tests.unit.web.composer.test_planner_authoring_aids import _guardrail_profile_view
 
 _INLINE_CONTENT = "ticket_id,body\nT-1001,Cannot log in since the update\n"
 
+# The two missing-control entries the guardrail fixture's refusals name, as the wire carries them.
+PROMPT_SHIELD_ENTRY = {
+    "control_capability": "prompt_shield",
+    "control_role": "input",
+    "control_plugin": "aws_bedrock_prompt_shield",
+    "uncovered_llm_steps": 1,
+}
+CONTENT_SAFETY_ENTRY = {
+    "control_capability": "content_safety",
+    "control_role": "output",
+    "control_plugin": "aws_bedrock_content_safety",
+    "uncovered_llm_steps": 1,
+}
 
-@pytest.fixture
-def llm_source_policy_manager(monkeypatch: pytest.MonkeyPatch) -> PluginManager:
-    """Give the coverage authority an isolated canonical plugin registry."""
-    manager = PluginManager()
-    manager.register_builtin_plugins()
-    assert manager.get_source_by_name("llm") is LLMSource
-    monkeypatch.setattr("elspeth.web.plugin_policy.coverage.get_shared_plugin_manager", lambda: manager)
-    monkeypatch.setattr("elspeth.web.composer.required_controls.get_shared_plugin_manager", lambda: manager)
-    return manager
+
+# The model-facing refusal stays within 500 bytes. It is bounded by the number of controls,
+# never by the number of steps: the per-step count rides in the typed missing_controls entry.
+REFUSAL_MESSAGE_CAP_BYTES = 500
+
+
+def assert_bounded_refusal_naming(message: str, capabilities: Iterable[str]) -> None:
+    """The refusal fits the cap and sends the planner to the aid for every control it names."""
+    assert len(message.encode("utf-8")) <= REFUSAL_MESSAGE_CAP_BYTES
+    for capability in capabilities:
+        assert f"authoring_aids.{capability}" in message
+
+
+# The planner sends its aids as one reference message holding exactly these keys.
+_PLANNER_AIDS_MESSAGE_KEYS = frozenset({"authoring_aids", "schema_contract_evidence"})
+
+
+def authoring_aids_sent(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    """The ``authoring_aids`` one provider request carried, parsed from whichever owned envelope holds them.
+
+    Freeform compose sends the catalog context (``CATALOG_CONTEXT_PREFIX`` then JSON); the
+    planner and its escape hatch send a JSON object with exactly the planner's aid keys.
+    Exactly one carrier must be present: none, or two, fails.
+    """
+    carried: list[Any] = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        if content.startswith(CATALOG_CONTEXT_PREFIX + "\n"):
+            carried.append(json.loads(content.removeprefix(CATALOG_CONTEXT_PREFIX + "\n"))["authoring_aids"])
+            continue
+        try:
+            value = json.loads(content)
+        except json.JSONDecodeError:
+            continue
+        if type(value) is dict and set(value) == _PLANNER_AIDS_MESSAGE_KEYS:
+            carried.append(value["authoring_aids"])
+    (aids,) = carried
+    assert isinstance(aids, dict)
+    return aids
+
+
+def test_authoring_aids_instrument_reads_each_envelope_and_refuses_none_or_two() -> None:
+    aids = {"content_safety": {"rules": []}}
+    freeform = {"role": "user", "content": CATALOG_CONTEXT_PREFIX + "\n" + json.dumps({"authoring_aids": aids})}
+    planner = {"role": "user", "content": json.dumps({"authoring_aids": aids, "schema_contract_evidence": {}})}
+    unrelated = {"role": "user", "content": json.dumps({"authoring_aids": aids, "intent": "x"})}
+    assert authoring_aids_sent([freeform]) == aids
+    assert authoring_aids_sent([planner, unrelated]) == aids
+    for messages in ([], [unrelated], [freeform, planner]):
+        with pytest.raises(ValueError):
+            authoring_aids_sent(messages)
 
 
 def _bare_llm_candidate(**llm_option_overrides: Any) -> dict[str, Any]:
@@ -121,1177 +151,272 @@ def _bare_llm_candidate(**llm_option_overrides: Any) -> dict[str, Any]:
     }
 
 
-def _bare_llm_source_candidate(
-    *,
-    container: str = "source",
-    source_name: str = "source",
-    on_validation_failure: object = "discard",
-    response_field: str = "briefing",
-) -> dict[str, Any]:
-    """One source-native prompt routed directly to a JSON sink."""
-    source = {
-        "plugin": "llm",
-        "on_success": "generated",
-        "options": {
-            "profile": "sonnet",
-            "prompt_template": "Write one concise audit briefing.",
-            "response_field": response_field,
-            "schema": {"mode": "observed"},
-        },
-        "on_validation_failure": on_validation_failure,
+def _with_authored_controls(arguments: dict[str, Any], *, llm_id: str) -> dict[str, Any]:
+    drafted = deepcopy(arguments)
+    original = next(node for node in drafted["nodes"] if node["id"] == llm_id)
+    index = drafted["nodes"].index(original)
+    input_fields = original["options"]["required_input_fields"]
+    response_field = original["options"]["response_field"]
+    shield = {
+        "id": "screen_prompt",
+        "node_type": "transform",
+        "plugin": "aws_bedrock_prompt_shield",
+        "input": original["input"],
+        "on_success": "shielded_rows",
+        "on_error": "discard",
+        "options": {"profile": "prompt-approved", "fields": input_fields, "schema": {"mode": "observed"}},
     }
-    candidate: dict[str, Any] = {
-        "nodes": [],
-        "edges": [],
-        "outputs": [
-            {
-                "sink_name": "generated",
-                "plugin": "json",
-                "options": {
-                    "path": "outputs/generated.json",
-                    "format": "json",
-                    "schema": {"mode": "observed"},
-                    "mode": "write",
-                    "collision_policy": "auto_increment",
-                },
-                "on_write_failure": "discard",
-            }
-        ],
-        "metadata": {"name": "Generate briefing", "description": "One authored LLM prompt."},
+    safety = {
+        "id": "screen_response",
+        "node_type": "transform",
+        "plugin": "aws_bedrock_content_safety",
+        "input": "llm_response",
+        "on_success": original["on_success"],
+        "on_error": "discard",
+        "options": {"profile": "content-approved", "fields": [response_field], "schema": {"mode": "observed"}, "source": "OUTPUT"},
     }
-    if container == "source":
-        candidate["source"] = source
-    else:
-        candidate["sources"] = {source_name: source}
-    return candidate
+    original["input"] = shield["on_success"]
+    original["on_success"] = safety["input"]
+    drafted["nodes"][index : index + 1] = [shield, original, safety]
+    return drafted
 
 
-def _nodes_by_id(candidate: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    return {node["id"]: node for node in candidate["nodes"]}
+@pytest.mark.parametrize("count", [1, 3, 10])
+def test_required_control_refusal_is_flat_and_does_not_publish_nodes(tmp_path: Path, count: int) -> None:
+    from elspeth.web.composer.required_controls import required_control_refusal
+    from elspeth.web.composer.state import MissingRequiredControl
+
+    selected_view, selected_snapshot = _guardrail_profile_view(tmp_path)
+    snapshot = PluginAvailabilitySnapshot.create(
+        policy_hash=selected_snapshot.policy_hash,
+        principal_scope=selected_snapshot.principal_scope,
+        available=selected_snapshot.available,
+        unavailable=selected_snapshot.unavailable,
+        selected=selected_snapshot.selected,
+        usable_profile_aliases=selected_snapshot.usable_profile_aliases,
+        selected_profile_aliases=selected_snapshot.selected_profile_aliases,
+        binding_generation_fingerprint=selected_snapshot.binding_generation_fingerprint,
+        control_modes=((PluginCapability.PROMPT_SHIELD, ControlMode.REQUIRED),),
+    )
+    view = PolicyCatalogView(selected_view._full, snapshot, selected_view._profiles)
+    authored = NodeSpec.from_dict(_bare_llm_candidate()["nodes"][0])
+    source = SourceSpec(plugin="csv", on_success="rows", options={"schema": {"mode": "observed"}}, on_validation_failure="discard")
+    before = CompositionState(sources={"source": source}, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
+    after = replace(before, nodes=tuple(replace(authored, id=f"protected_{index}") for index in range(count)), version=2)
+    node_ids = {node.id for node in after.nodes}
+    refusal = required_control_refusal(before, after, snapshot, view)
+    assert refusal is not None
+    assert refusal.missing_controls == (
+        MissingRequiredControl(PluginCapability.PROMPT_SHIELD, ControlRole.INPUT, "aws_bedrock_prompt_shield", count),
+    )
+    # Bounded by the number of controls, never by the steps: the count rides in the typed entry.
+    assert_bounded_refusal_naming(refusal.message, ["prompt_shield"])
+    result = refusal.tool_result(before)
+    (entry,) = result.validation.errors
+    assert entry.missing_controls == refusal.missing_controls
+    assert result.to_dict()["validation"]["errors"][0]["missing_controls"] == [{**PROMPT_SHIELD_ENTRY, "uncovered_llm_steps": count}]
+    assert result.updated_state is before
+    assert not result.updated_state.nodes
+    assert {node.id for node in after.nodes} == node_ids
+    assert not result.success
+    assert result.validation.errors[0].error_code == "required_control_coverage"
 
 
-def _disclosure_rows(node: dict[str, Any]) -> list[dict[str, Any]]:
-    return [
-        row
-        for row in node.get("options", {}).get("interpretation_requirements", [])
-        if row.get("user_term") == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
+def test_new_finding_kind_is_distinct_from_existing_finding(tmp_path: Path) -> None:
+    from elspeth.web.composer.required_controls import added_required_control_findings
+
+    view, snapshot = _guardrail_profile_view(tmp_path)
+    authored = NodeSpec.from_dict(_bare_llm_candidate()["nodes"][0])
+    before = CompositionState(sources={}, nodes=(authored,), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
+    after = replace(before, nodes=(replace(authored, options={"required_input_fields": [], "prompt_template": "{{ row[key] }}"}),))
+    distinct = added_required_control_findings(before, after, snapshot, view)
+    assert {(gap.finding.capability, gap.finding.reason, gap.finding.component_id) for gap in distinct} == {
+        (PluginCapability.PROMPT_SHIELD, "input_fields_unprovable", authored.id),
+    }
+
+
+def _guarded_llm_with_error_sink(*, response_control: bool) -> CompositionState:
+    """csv -> shield -> llm -> (content safety?) -> assessed, with the llm's on_error on its own sink."""
+    drafted = _with_authored_controls(_bare_llm_candidate(), llm_id="assess_ticket")
+    shield, llm, safety = (NodeSpec.from_dict(node) for node in drafted["nodes"])
+    llm = replace(llm, on_error="errors")
+    nodes = (shield, llm, safety) if response_control else (shield, replace(llm, on_success="assessed"))
+    sink_options = {"format": "json", "schema": {"mode": "observed"}, "mode": "write", "collision_policy": "auto_increment"}
+    outputs = (
+        OutputSpec(name="assessed", plugin="json", options={"path": "outputs/assessed.json", **sink_options}, on_write_failure="discard"),
+        OutputSpec(name="errors", plugin="json", options={"path": "outputs/errors.json", **sink_options}, on_write_failure="discard"),
+    )
+    source = SourceSpec(plugin="csv", on_success="rows", options={"schema": {"mode": "observed"}}, on_validation_failure="discard")
+    return CompositionState(
+        sources={"source": source},
+        nodes=nodes,
+        edges=(),
+        outputs=outputs,
+        metadata=PipelineMetadata(),
+        version=2 if response_control else 1,
+    )
+
+
+def test_partial_repair_of_a_gap_the_graph_already_had_is_not_a_new_gap(tmp_path: Path) -> None:
+    # The step already lacked content safety. The edit adds it on the success
+    # path; the step's on_error sink cannot take a control, so the step keeps
+    # a narrower gap. That is the repair the refusal teaches, not a new gap.
+    from elspeth.web.composer.required_controls import added_required_control_findings, required_control_refusal
+
+    view, snapshot = _guardrail_profile_view(tmp_path)
+    before = _guarded_llm_with_error_sink(response_control=False)
+    after = _guarded_llm_with_error_sink(response_control=True)
+    assert [(f.reason, f.component_id) for f in control_coverage_findings(before, PluginCapability.CONTENT_SAFETY)] == [
+        ("output_not_post_dominated", "assess_ticket")
+    ]
+    assert [(f.reason, f.uncovered_stream) for f in control_coverage_findings(after, PluginCapability.CONTENT_SAFETY)] == [
+        ("output_error_route_not_post_dominated", "errors")
+    ]
+
+    assert added_required_control_findings(before, after, snapshot, view) == ()
+    assert required_control_refusal(before, after, snapshot, view) is None
+
+
+def test_widening_a_gap_the_graph_already_had_is_a_new_gap(tmp_path: Path) -> None:
+    # The reverse edit: removing the response control turns the error-route-only
+    # gap into a general one. The same step's gap got worse, so it is refused.
+    from elspeth.web.composer.required_controls import added_required_control_findings
+
+    view, snapshot = _guardrail_profile_view(tmp_path)
+    narrow = _guarded_llm_with_error_sink(response_control=True)
+    wide = replace(_guarded_llm_with_error_sink(response_control=False), version=3)
+    worse = added_required_control_findings(narrow, wide, snapshot, view)
+    assert [(gap.finding.capability, gap.finding.reason, gap.finding.component_id) for gap in worse] == [
+        (PluginCapability.CONTENT_SAFETY, "output_not_post_dominated", "assess_ticket")
     ]
 
 
-class TestAutoWireSplicing:
-    def test_affected_components_preserve_trigger_and_add_only_inserted_controls(self, tmp_path: Path) -> None:
-        (tmp_path / "outputs").mkdir(exist_ok=True)
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        context = _custody_context(tmp_path, _INLINE_CONTENT, view=view, snapshot=snapshot)
-        candidate = build_set_pipeline_candidate(_bare_llm_candidate(), _empty_state(), context)
-        assert candidate.acceptable is True
-        before = candidate.result.updated_state
-
-        after = wire_required_controls_state(before, snapshot, view)
-
-        assert merge_required_control_affected_components(("output_rows", "output_rows"), before, after) == (
-            "output_rows",
-            "prompt_shield_auto_1",
-            "content_safety_auto_1",
-        )
-
-    def test_selected_controls_are_spliced_on_the_offending_edges(self, tmp_path: Path) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_candidate()
-        original = copy.deepcopy(candidate)
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        assert candidate == original, "input candidate must never be mutated in place"
-        nodes = _nodes_by_id(wired)
-        assert set(nodes) == {"assess_ticket", "prompt_shield_auto_1", "content_safety_auto_1"}
-
-        shield = nodes["prompt_shield_auto_1"]
-        assert shield["plugin"] == "aws_bedrock_prompt_shield"
-        assert shield["node_type"] == "transform"
-        assert shield["input"] == "rows"
-        assert shield["on_error"] == "discard"
-        assert nodes["assess_ticket"]["input"] == shield["on_success"]
-        assert shield["options"]["profile"] == "prompt-approved"
-        assert shield["options"]["fields"] == ["body", "ticket_id"]
-
-        safety = nodes["content_safety_auto_1"]
-        assert safety["plugin"] == "aws_bedrock_content_safety"
-        assert safety["on_success"] == "assessed"
-        assert safety["on_error"] == "discard"
-        assert nodes["assess_ticket"]["on_success"] == safety["input"]
-        assert safety["options"]["profile"] == "content-approved"
-        assert safety["options"]["fields"] == ["assessment"]
-        assert safety["options"]["source"] == "OUTPUT"
-
-        # Everything the pass does not own is untouched.
-        assert wired["source"] == original["source"]
-        assert wired["outputs"] == original["outputs"]
-        assert wired["metadata"] == original["metadata"]
-
-    def test_each_inserted_node_stages_the_disclosure_review(self, tmp_path: Path) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-
-        wired = wire_required_controls(_bare_llm_candidate(), snapshot, view)
-
-        nodes = _nodes_by_id(wired)
-        for node_id in ("prompt_shield_auto_1", "content_safety_auto_1"):
-            rows = _disclosure_rows(nodes[node_id])
-            assert len(rows) == 1, f"{node_id} must stage exactly one disclosure row"
-            row = rows[0]
-            assert row["kind"] == "pipeline_decision"
-            assert row["user_term"] == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-            assert row["draft"].strip()
-            assert "assess_ticket" in row["draft"]
-        # The llm node itself carries no disclosure row — the decision is the
-        # inserted node, and the row rides on it.
-        assert _disclosure_rows(nodes["assess_ticket"]) == []
-
-    def test_double_shield_disclosure_names_the_scope_mismatch(self, tmp_path: Path) -> None:
-        """When an under-scoped shield already dominates the edge (coverage
-        populates scanned_fields), the second shield's disclosure must name the
-        scanned-vs-protected mismatch so a two-shield graph is explicable."""
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_candidate()
-        candidate["nodes"].insert(
-            0,
-            {
-                "id": "narrow_shield",
-                "node_type": "transform",
-                "plugin": "aws_bedrock_prompt_shield",
-                "input": "rows",
-                "on_success": "narrow_shielded",
-                "on_error": "discard",
-                "options": {
-                    "profile": "prompt-approved",
-                    "fields": ["ticket_id"],
-                    "schema": {"mode": "observed"},
-                },
-            },
-        )
-        candidate["nodes"][1]["input"] = "narrow_shielded"
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        nodes = _nodes_by_id(wired)
-        draft = _disclosure_rows(nodes["prompt_shield_auto_1"])[0]["draft"]
-        assert "scans only [ticket_id]" in draft
-        assert "reads [body, ticket_id]" in draft
-
-    def test_wired_candidate_builds_and_passes_required_control_coverage(self, tmp_path: Path) -> None:
-        (tmp_path / "outputs").mkdir(exist_ok=True)
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        bare = _bare_llm_candidate()
-        context = _custody_context(tmp_path, _INLINE_CONTENT, view=view, snapshot=snapshot)
-
-        wired = wire_required_controls(bare, snapshot, view)
-        candidate = build_set_pipeline_candidate(wired, _empty_state(), context)
-        rejection = None if candidate.acceptable else candidate.result.validation.errors[0].message
-        assert candidate.acceptable is True, f"auto-wired candidate rejected: {rejection}"
-
-        result = view.validate_authored_state(candidate.result.updated_state)
-        coverage = [finding for finding in result.findings if finding.stage == "required_control_coverage"]
-        assert coverage == [], [finding.message for finding in coverage]
-
-    def test_alias_backed_selection_still_wires(self, tmp_path: Path) -> None:
-        """A REAL selection — operator profile alias — is auto-wired. (The full
-        splice-shape assertions live in the first test of this class; this one
-        exists as the explicit positive counterpart to the placeholder refusal.)"""
-        view, snapshot = _guardrail_profile_view(tmp_path)
-
-        wired = wire_required_controls(_bare_llm_candidate(), snapshot, view)
-
-        nodes = _nodes_by_id(wired)
-        assert nodes["prompt_shield_auto_1"]["options"]["profile"] == "prompt-approved"
-        assert nodes["content_safety_auto_1"]["options"]["profile"] == "content-approved"
-
-    def test_placeholder_dependent_direct_selection_inserts_nothing(self, tmp_path: Path) -> None:
-        """SECURITY (review finding 1): an alias-less selection whose required
-        service bindings only exist as placeholder exemplars must NOT be wired —
-        a placeholder Azure endpoint (suffix-only validated, third-party
-        registrable) baked into real node config would clear the coverage gate
-        while pointing a live secret_ref at an unowned resource. The pass
-        treats the selection as REQUIRED-but-unselected: no insertion, coverage
-        finding preserved."""
-        (tmp_path / "outputs").mkdir(exist_ok=True)
-        view, snapshot = _direct_control_view(tmp_path)
-        candidate = _bare_llm_candidate()
-
-        assert wire_required_controls(candidate, snapshot, view) is candidate
-
-        # The finding stays for the author/operator — never a done-looking
-        # disclosure over placeholder config.
-        context = _custody_context(tmp_path, _INLINE_CONTENT, view=view, snapshot=snapshot)
-        built = build_set_pipeline_candidate(candidate, _empty_state(), context)
-        assert built.acceptable is True, built.result.validation.errors[0].message
-        result = view.validate_authored_state(built.result.updated_state)
-        coverage = [finding for finding in result.findings if finding.stage == "required_control_coverage"]
-        assert coverage, "the required-control coverage finding must be preserved"
-
-    def test_direct_options_deployability_predicate(self, tmp_path: Path) -> None:
-        """Placeholder-dependent plugins are refused; secret-only direct
-        bindings (real deployment values by construction) are deployable."""
-        from types import SimpleNamespace
-
-        from elspeth.web.composer.planner_authoring_aids import (
-            _direct_control_options_are_deployable,
-            _plugin_summaries,
-        )
-
-        view, _snapshot = _direct_control_view(tmp_path)
-        summaries = _plugin_summaries(view)
-        assert _direct_control_options_are_deployable(summaries, "azure_prompt_shield") is False
-        assert _direct_control_options_are_deployable(summaries, "azure_content_safety") is False
-
-        secret_only = {
-            "transform": [
-                SimpleNamespace(
-                    name="secret_only_control",
-                    config_fields=[
-                        SimpleNamespace(name="api_key", required=True),
-                        SimpleNamespace(name="fields", required=True),
-                        SimpleNamespace(name="schema", required=True),
-                        SimpleNamespace(name="verbose", required=False),
-                    ],
-                    secret_requirements=[SimpleNamespace(field="api_key", candidates=("CONTROL_KEY",))],
-                )
-            ]
-        }
-        assert _direct_control_options_are_deployable(secret_only, "secret_only_control") is True
-
-
-class TestLLMSourceAutoWireSplicing:
-    def test_legacy_singular_source_is_spliced_without_changing_container_provenance(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-    ) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_source_candidate()
-        original = copy.deepcopy(candidate)
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        assert candidate == original, "the persisted proposal must not be mutated"
-        assert "source" in wired
-        assert "sources" not in wired
-        source = wired["source"]
-        assert source["on_success"] == "content_safety_auto_1_in"
-        nodes = _nodes_by_id(dict(wired))
-        assert set(nodes) == {"content_safety_auto_1"}
-        safety = nodes["content_safety_auto_1"]
-        assert safety["plugin"] == "aws_bedrock_content_safety"
-        assert safety["input"] == source["on_success"]
-        assert safety["on_success"] == "generated"
-        assert safety["options"]["fields"] == ["briefing"]
-        assert safety["options"]["source"] == "OUTPUT"
-        assert "llm source 'source'" in _disclosure_rows(safety)[0]["draft"]
-        assert all(node["plugin"] != "aws_bedrock_prompt_shield" for node in nodes.values())
-
-    @pytest.mark.parametrize("source_name", ["source", "briefing"])
-    def test_plural_source_preserves_conventional_and_arbitrary_source_names(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-        source_name: str,
-    ) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_source_candidate(container="sources", source_name=source_name)
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        assert "source" not in wired
-        assert set(wired["sources"]) == {source_name}
-        assert wired["sources"][source_name]["on_success"] == "content_safety_auto_1_in"
-        safety = _nodes_by_id(dict(wired))["content_safety_auto_1"]
-        expected_component_id = "source" if source_name == "source" else f"source:{source_name}"
-        assert expected_component_id in _disclosure_rows(safety)[0]["draft"]
-
-    def test_dual_source_containers_are_ambiguous_and_returned_unchanged_by_identity(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-    ) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_source_candidate()
-        candidate["sources"] = {}
-
-        assert wire_required_controls(candidate, snapshot, view) is candidate
-
-    @pytest.mark.parametrize("failure_route", ["quarantine", 17])
-    def test_unrepairable_source_only_candidate_is_identity_returned(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-        failure_route: object,
-    ) -> None:
-        """A candidate whose ONLY LLM component is unrepairable stays identity.
-
-        elspeth-5b3d8d7b68 scoped the non-discard refusal to the offending
-        source, but with nothing else to repair the pass makes no progress and
-        the finalizer's no-op identity contract applies: the source's coverage
-        finding survives untouched for the execution gate. A malformed route
-        (17) fails the candidate-state projection instead — same identity
-        outcome, owned by downstream validation."""
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_source_candidate(on_validation_failure=failure_route)
-
-        assert wire_required_controls(candidate, snapshot, view) is candidate
-
-    @pytest.mark.parametrize("container", ["source", "sources"])
-    def test_empty_string_validation_failure_is_not_auto_wired(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-        container: str,
-    ) -> None:
-        """Projection cannot grant an absent ordinary failure choice."""
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_source_candidate(container=container, source_name="briefing", on_validation_failure="")
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        assert wired is candidate
-
-    def test_autowire_and_set_pipeline_agree_on_empty_string_validation_failure(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-    ) -> None:
-        """The projection refuses and ordinary admission rejects unchanged."""
-        (tmp_path / "outputs").mkdir(exist_ok=True)
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        context = _custody_context(tmp_path, _INLINE_CONTENT, view=view, snapshot=snapshot)
-        bare = _bare_llm_source_candidate(on_validation_failure="")
-
-        wired = wire_required_controls(bare, snapshot, view)
-        candidate = build_set_pipeline_candidate(wired, _empty_state(), context)
-
-        assert wired is bare
-        assert candidate.acceptable is False
-        assert candidate.result.updated_state.version == 1
-        assert not candidate.result.updated_state.sources
-        assert candidate.result.validation.errors[0].error_code == "failure_route_required"
-
-    def test_non_discard_source_refusal_is_scoped_to_that_source(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-    ) -> None:
-        """elspeth-5b3d8d7b68: one quarantine-routed LLM source must not
-        suppress unrelated repairs. The transform still receives its Prompt
-        Shield (input edge) and Content Safety (output edge), the sibling
-        discard-routed LLM source still receives Content Safety, while the
-        refused source is left exactly as authored and its own coverage
-        finding survives for the fail-closed execution gate."""
-        from elspeth.web.composer.required_controls import _parse_candidate_state
-        from elspeth.web.plugin_policy.coverage import control_coverage_findings
-
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_candidate()
-        briefing = _bare_llm_source_candidate(container="sources", source_name="briefing")["sources"]["briefing"]
-        briefing["on_success"] = "briefing_rows"
-        briefing["on_validation_failure"] = "quarantine"
-        sibling = copy.deepcopy(briefing)
-        sibling["on_success"] = "sibling_rows"
-        sibling["on_validation_failure"] = "discard"
-        sibling["options"]["response_field"] = "sibling_text"
-        candidate["sources"] = {
-            "briefing": briefing,
-            "sibling": sibling,
-            "records": candidate["source"],
-        }
-        del candidate["source"]
-        candidate["outputs"].extend(
-            {**copy.deepcopy(candidate["outputs"][0]), "sink_name": name} for name in ("briefing_rows", "sibling_rows", "quarantine")
-        )
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        assert wired is not candidate, "unrelated repairs must not be suppressed"
-        nodes = _nodes_by_id(dict(wired))
-        # The transform's two protected edges are both repaired.
-        shields = [node for node in nodes.values() if node.get("plugin") == "aws_bedrock_prompt_shield"]
-        assert len(shields) == 1
-        assert shields[0]["input"] == "rows"
-        assert nodes["assess_ticket"]["input"] == shields[0]["on_success"]
-        safety_fields = {
-            tuple(node["options"]["fields"]): node for node in nodes.values() if node.get("plugin") == "aws_bedrock_content_safety"
-        }
-        assert ("assessment",) in safety_fields, "transform output Content Safety must still be wired"
-        # The sibling discard-routed source is still repaired.
-        assert ("sibling_text",) in safety_fields, "sibling discard-routed source must still be wired"
-        assert wired["sources"]["sibling"]["on_success"] == safety_fields[("sibling_text",)]["input"]
-        # The refused source is untouched — same object, no control authored
-        # against its output, and its finding is preserved for the gate.
-        assert ("briefing",) not in safety_fields
-        assert wired["sources"]["briefing"] is candidate["sources"]["briefing"]
-        assert wired["sources"]["briefing"]["on_success"] == "briefing_rows"
-        state = _parse_candidate_state(wired)
-        assert state is not None
-        residual = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
-        assert [(finding.component_id, finding.reason) for finding in residual] == [("source:briefing", "output_not_post_dominated")]
-        # The refused source's persistent finding must not provoke splice
-        # churn: a second pass over the partially-repaired candidate is a
-        # no-op and honours the finalizer identity contract.
-        assert wire_required_controls(wired, snapshot, view) is wired
-
-    @pytest.mark.parametrize("container", ["source", "sources"])
-    @pytest.mark.parametrize("default_spelling", ["omitted", "null"])
-    def test_missing_or_null_validation_failure_cannot_gain_auto_wiring(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-        container: str,
-        default_spelling: str,
-    ) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_source_candidate(container=container, source_name="briefing")
-        source = candidate["source"] if container == "source" else candidate["sources"]["briefing"]
-        if default_spelling == "omitted":
-            source.pop("on_validation_failure")
-        else:
-            source["on_validation_failure"] = None
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        assert wired is candidate
-
-    def test_validation_failure_requires_an_exact_builtin_discard_string(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-    ) -> None:
-        class DiscardAlias(str):
-            pass
-
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_source_candidate(on_validation_failure=DiscardAlias("discard"))
-
-        assert wire_required_controls(candidate, snapshot, view) is candidate
-
-    def test_second_pass_is_identity_preserving_and_does_not_duplicate_disclosure(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-    ) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-
-        wired = wire_required_controls(_bare_llm_source_candidate(), snapshot, view)
-        rewired = wire_required_controls(wired, snapshot, view)
-
-        assert rewired is wired
-        safety = _nodes_by_id(dict(wired))["content_safety_auto_1"]
-        assert len(_disclosure_rows(safety)) == 1
-
-    def test_multiple_named_llm_sources_each_receive_one_content_safety_control(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-    ) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_source_candidate(container="sources", source_name="alpha", response_field="alpha_text")
-        candidate["sources"]["alpha"]["on_success"] = "alpha_rows"
-        candidate["sources"]["beta"] = {
-            **copy.deepcopy(candidate["sources"]["alpha"]),
-            "on_success": "beta_rows",
-            "options": {
-                **copy.deepcopy(candidate["sources"]["alpha"]["options"]),
-                "response_field": "beta_text",
-            },
-        }
-        candidate["sources"]["records"] = {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {"path": "records.csv", "schema": {"mode": "observed"}},
-            "on_validation_failure": "discard",
-        }
-        candidate["outputs"] = [
-            {**copy.deepcopy(candidate["outputs"][0]), "sink_name": name} for name in ("alpha_rows", "beta_rows", "rows")
-        ]
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        safety_nodes = [node for node in wired["nodes"] if node.get("plugin") == "aws_bedrock_content_safety"]
-        assert [node["id"] for node in safety_nodes] == ["content_safety_auto_1", "content_safety_auto_2"]
-        assert {tuple(node["options"]["fields"]) for node in safety_nodes} == {("alpha_text",), ("beta_text",)}
-        assert wired["sources"]["records"] is candidate["sources"]["records"]
-        assert wired["sources"]["records"]["on_success"] == "rows"
-
-    def test_source_and_transform_findings_are_repaired_in_one_bounded_pass(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-    ) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_candidate()
-        candidate["sources"] = {
-            "briefing": _bare_llm_source_candidate(container="sources", source_name="briefing")["sources"]["briefing"],
-            "records": candidate["source"],
-        }
-        del candidate["source"]
-        candidate["sources"]["briefing"]["on_success"] = "briefing_rows"
-        candidate["outputs"].append({**copy.deepcopy(candidate["outputs"][0]), "sink_name": "briefing_rows"})
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        nodes = _nodes_by_id(dict(wired))
-        assert {node["plugin"] for node in nodes.values()} >= {
-            "llm",
-            "aws_bedrock_prompt_shield",
-            "aws_bedrock_content_safety",
-        }
-        assert len([node for node in nodes.values() if node["plugin"] == "aws_bedrock_prompt_shield"]) == 1
-        assert len([node for node in nodes.values() if node["plugin"] == "aws_bedrock_content_safety"]) == 2
-
-    def test_source_splice_ids_skip_reserved_node_and_stream_collisions(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-    ) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_source_candidate(container="sources", source_name="briefing")
-        candidate["nodes"].append(
-            {
-                "id": "authored_passthrough",
-                "node_type": "transform",
-                "plugin": "passthrough",
-                "input": "unrelated",
-                "on_success": "content_safety_auto_1_in",
-                "on_error": "discard",
-                "options": {"schema": {"mode": "observed"}},
-            }
-        )
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        nodes = _nodes_by_id(dict(wired))
-        assert "content_safety_auto_2" in nodes
-        assert nodes["content_safety_auto_2"]["on_success"] == "generated"
-
-    def test_source_splice_budget_bounds_a_non_converging_coverage_authority(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from elspeth.contracts.plugin_capabilities import ControlRole
-        from elspeth.web.composer import required_controls as required_controls_module
-        from elspeth.web.plugin_policy.coverage import ControlCoverageFinding
-
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_source_candidate()
-
-        def repeated_finding(_state: CompositionState, capability: PluginCapability):
-            if capability is not PluginCapability.CONTENT_SAFETY:
-                return ()
-            return (
-                ControlCoverageFinding(
-                    component_id="source",
-                    component_type="source",
-                    capability=capability,
-                    role=ControlRole.OUTPUT,
-                    reason="output_not_post_dominated",
-                ),
-            )
-
-        monkeypatch.setattr(required_controls_module, "control_coverage_findings", repeated_finding)
-        monkeypatch.setattr(required_controls_module, "_stream_proves_output_control", lambda *_args, **_kwargs: False)
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        assert len([node for node in wired["nodes"] if node["plugin"] == "aws_bedrock_content_safety"]) == 1
-
-    @pytest.mark.parametrize(
-        "malformation",
-        [
-            {"source": [], "nodes": [], "outputs": []},
-            {"sources": [], "nodes": [], "outputs": []},
-            {"sources": {17: {}}, "nodes": [], "outputs": []},
-            {"sources": {"briefing": []}, "nodes": [], "outputs": []},
-            {
-                "sources": {
-                    "briefing": {
-                        "plugin": "llm",
-                        "on_success": ["generated"],
-                        "options": {"response_field": "briefing"},
-                        "on_validation_failure": "discard",
-                    }
-                },
-                "nodes": [],
-                "outputs": [],
-            },
-        ],
+def test_a_second_uncovered_step_under_an_existing_id_is_a_new_gap(tmp_path: Path) -> None:
+    # A duplicated step id is a validation error, but a freeform draft is
+    # checked for coverage before acceptability. A second uncovered LLM step
+    # under the id of one that already lacked the control is a new gap, not
+    # the old one.
+    from elspeth.web.composer.required_controls import added_required_control_findings
+
+    view, snapshot = _guardrail_profile_view(tmp_path)
+    before = _guarded_llm_with_error_sink(response_control=False)
+    shield, llm = before.nodes
+    after = replace(before, nodes=(shield, llm, replace(llm, on_success="assessed", on_error=None)), version=5)
+    assert [(f.reason, f.component_id) for f in control_coverage_findings(after, PluginCapability.CONTENT_SAFETY)] == [
+        ("output_not_post_dominated", "assess_ticket"),
+        ("output_not_post_dominated", "assess_ticket"),
+    ]
+
+    added = added_required_control_findings(before, after, snapshot, view)
+    assert [(gap.finding.capability, gap.finding.component_id) for gap in added] == [
+        (PluginCapability.CONTENT_SAFETY, "assess_ticket"),
+        (PluginCapability.CONTENT_SAFETY, "assess_ticket"),
+    ]
+
+
+@pytest.mark.parametrize("edit", ["unrelated", "remove-narrow-copy"])
+def test_a_duplicated_step_with_mixed_gaps_does_not_block_other_edits(tmp_path: Path, edit: str) -> None:
+    # A saved draft already holds two steps under one id: one with a narrow
+    # gap, one with a wide gap. Leaving them as they are, or deleting the
+    # narrow copy, adds no uncovered step and makes no gap worse.
+    from elspeth.web.composer.required_controls import added_required_control_findings
+
+    view, snapshot = _guardrail_profile_view(tmp_path)
+    narrow = _guarded_llm_with_error_sink(response_control=True)
+    shield, llm, safety = narrow.nodes
+    wide_copy = replace(llm, on_success="assessed", on_error=None)
+    before = replace(narrow, nodes=(shield, llm, safety, wide_copy), version=6)
+    assert sorted(f.reason for f in control_coverage_findings(before, PluginCapability.CONTENT_SAFETY)) == [
+        "output_error_route_not_post_dominated",
+        "output_not_post_dominated",
+    ]
+    after = replace(before, version=7) if edit == "unrelated" else replace(narrow, nodes=(shield, wide_copy), version=7)
+
+    assert added_required_control_findings(before, after, snapshot, view) == ()
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "worse"),
+    [
+        ((), ("output_not_post_dominated",), True),
+        (("output_not_post_dominated",), ("output_not_post_dominated",), False),
+        (("output_not_post_dominated",), ("output_not_post_dominated", "output_not_post_dominated"), True),
+        (("output_error_route_not_post_dominated", "output_not_post_dominated"), ("output_not_post_dominated",), False),
+        (("output_error_route_not_post_dominated",) * 2, ("output_error_route_not_post_dominated", "output_not_post_dominated"), True),
+        (("output_not_post_dominated",), ("a_reason_this_release_does_not_rank",), True),
+        (("a_reason_this_release_does_not_rank",), ("output_error_route_not_post_dominated",), True),
+    ],
+)
+def test_site_gaps_compare_widest_first_and_fail_closed(before: tuple[str, ...], after: tuple[str, ...], worse: bool) -> None:
+    from elspeth.web.composer.required_controls import site_gap_worsened
+
+    assert site_gap_worsened(before, after) is worse
+
+
+def test_every_coverage_reason_has_a_severity_rank() -> None:
+    from elspeth.web.composer.required_controls import GAP_REASON_RANK
+
+    reasons = set(get_args(get_type_hints(ControlCoverageFinding)["reason"]))
+    assert reasons
+    assert set(GAP_REASON_RANK) == reasons
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "worse"),
+    [
+        ("output_not_post_dominated", "output_error_route_not_post_dominated", False),
+        ("output_not_post_dominated", "output_validation_failure_route_not_post_dominated", False),
+        ("output_error_route_not_post_dominated", "output_not_post_dominated", True),
+        ("output_validation_failure_route_not_post_dominated", "output_not_post_dominated", True),
+        ("input_fields_unprovable", "input_not_dominated", False),
+        ("input_not_dominated", "input_fields_unprovable", True),
+        ("output_not_post_dominated", "output_not_post_dominated", False),
+        ("output_not_post_dominated", "no_such_reason", True),
+        ("no_such_reason", "output_error_route_not_post_dominated", True),
+    ],
+)
+def test_gap_reason_order_refuses_only_a_worse_or_unknown_reason(before: str, after: str, worse: bool) -> None:
+    from elspeth.web.composer.required_controls import gap_reason_worsened
+
+    assert gap_reason_worsened(before, after) is worse
+
+
+def test_required_control_without_selection_is_not_an_authoring_refusal(tmp_path: Path) -> None:
+    from elspeth.web.composer.required_controls import required_control_refusal
+
+    selected_view, selected_snapshot = _guardrail_profile_view(tmp_path)
+    snapshot = PluginAvailabilitySnapshot.create(
+        policy_hash=selected_snapshot.policy_hash,
+        principal_scope=selected_snapshot.principal_scope,
+        available=selected_snapshot.available,
+        unavailable=selected_snapshot.unavailable,
+        selected=tuple((capability, None) for capability, _ in selected_snapshot.selected),
+        usable_profile_aliases=selected_snapshot.usable_profile_aliases,
+        selected_profile_aliases=selected_snapshot.selected_profile_aliases,
+        binding_generation_fingerprint=selected_snapshot.binding_generation_fingerprint,
+        control_modes=selected_snapshot.control_modes,
     )
-    def test_malformed_source_candidates_fail_closed_without_raising(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-        malformation: dict[str, Any],
-    ) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-
-        assert wire_required_controls(malformation, snapshot, view) is malformation
-
-    @pytest.mark.parametrize(
-        ("surface", "malformed_value"),
-        [
-            ("node_id", 17),
-            ("route_destination", ["generated"]),
-            ("sink_name", 17),
-            ("source_name", "Briefing"),
-        ],
-    )
-    def test_malformed_adjacent_graph_shape_prevents_partial_source_certification(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-        surface: str,
-        malformed_value: object,
-    ) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_source_candidate(container="sources", source_name="briefing")
-        if surface == "source_name":
-            candidate["sources"] = {malformed_value: candidate["sources"]["briefing"]}
-        elif surface == "sink_name":
-            candidate["outputs"][0]["sink_name"] = malformed_value
-        else:
-            candidate["nodes"] = [
-                {
-                    "id": malformed_value if surface == "node_id" else "gate",
-                    "node_type": "gate",
-                    "plugin": None,
-                    "input": "unrelated",
-                    "on_success": None,
-                    "on_error": None,
-                    "options": {},
-                    "condition": "true",
-                    "routes": {"true": malformed_value if surface == "route_destination" else "generated"},
-                }
-            ]
-
-        assert wire_required_controls(candidate, snapshot, view) is candidate
-
-    def test_unsupported_source_prevents_later_repairable_source_mutation(
-        self,
-        tmp_path: Path,
-        llm_source_policy_manager: PluginManager,
-    ) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_source_candidate(container="sources", source_name="briefing")
-        candidate["sources"] = {
-            "unknown": {
-                "plugin": "not_registered",
-                "on_success": "unknown_rows",
-                "options": {"schema": {"mode": "observed"}},
-                "on_validation_failure": "discard",
-            },
-            **candidate["sources"],
-        }
-
-        assert wire_required_controls(candidate, snapshot, view) is candidate
-
-
-class TestAutoWireIdempotence:
-    def test_second_pass_is_a_no_op(self, tmp_path: Path) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-
-        wired = wire_required_controls(_bare_llm_candidate(), snapshot, view)
-        rewired = wire_required_controls(wired, snapshot, view)
-
-        # Identity, not just equality: a no-op finalizer must return the SAME
-        # object (the pre-existing contract pinned by
-        # test_shared_planner_surfaces — load-bearing for byte-exactness and
-        # authority hashing downstream).
-        assert rewired is wired
-
-    def test_already_covered_graph_is_returned_unchanged(self, tmp_path: Path) -> None:
-        from elspeth.web.composer.planner_authoring_aids import fork_coalesce_exemplar_args
-
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        covered = fork_coalesce_exemplar_args(view)
-        assert covered is not None
-
-        assert wire_required_controls(covered, snapshot, view) is covered
-
-    def test_every_no_op_path_is_identity_preserving(self, tmp_path: Path) -> None:
-        """Regression (fix round 2): the pass returned a NEW equal dict on
-        no-op paths, breaking the finalizer identity contract pinned by
-        the planner's ordinary authoring path.
-        Every refusal path must return the input object itself — including for
-        read-only mapping inputs such as a frozen proposal pipeline."""
-        from types import MappingProxyType
-
-        # Recommend mode (no REQUIRED selections).
-        view, snapshot = _guardrail_profile_view(tmp_path, control_mode="recommend")
-        candidate = _bare_llm_candidate()
-        assert wire_required_controls(candidate, snapshot, view) is candidate
-
-        # REQUIRED posture, but no LLM node / empty frozen candidate.
-        req_view, req_snapshot = _guardrail_profile_view(tmp_path)
-        frozen = MappingProxyType({"sources": MappingProxyType({}), "nodes": (), "edges": (), "outputs": ()})
-        assert wire_required_controls(frozen, req_snapshot, req_view) is frozen
-
-        # REQUIRED posture through the service finalizer factory (the seam the
-        # regression test exercises).
-        from elspeth.web.composer.planning_application import _required_controls_candidate_finalizer
-
-        finalize = _required_controls_candidate_finalizer(policy_catalog=req_view, plugin_snapshot=req_snapshot)
-        assert finalize(frozen) is frozen
-
-
-class TestAutoWireRefusals:
-    def test_recommend_mode_inserts_nothing(self, tmp_path: Path) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path, control_mode="recommend")
-        candidate = _bare_llm_candidate()
-
-        assert wire_required_controls(candidate, snapshot, view) is candidate
-
-    def test_required_but_unselected_inserts_nothing(self) -> None:
-        from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
-
-        catalog = create_catalog_service()
-        trained = PluginAvailabilitySnapshot.for_trained_operator(catalog)
-        unselected = PluginAvailabilitySnapshot.create(
-            policy_hash="autowire-required-unselected",
-            principal_scope="local:autowire-required-unselected",
-            available=trained.available,
-            unavailable=(),
-            selected=tuple(
-                (capability, plugin)
-                for capability, plugin in dict(trained.selected).items()
-                if capability not in (PluginCapability.PROMPT_SHIELD, PluginCapability.CONTENT_SAFETY)
-            ),
-            usable_profile_aliases=(),
-            selected_profile_aliases=(),
-            binding_generation_fingerprint="autowire-required-unselected",
-            control_modes=(
-                (PluginCapability.PROMPT_SHIELD, ControlMode.REQUIRED),
-                (PluginCapability.CONTENT_SAFETY, ControlMode.REQUIRED),
-            ),
-        )
-        view = PolicyCatalogView(catalog, unselected, MagicMock(spec=OperatorProfileRegistry))
-        candidate = _bare_llm_candidate()
-
-        assert wire_required_controls(candidate, unselected, view) is candidate
-
-    def test_unprovable_prompt_fields_leave_the_input_finding_alone(self, tmp_path: Path) -> None:
-        """The ``[]`` opt-out lets the template see the whole row (ADR-051), which
-        defeats field-scoped shielding: insert nothing on the input edge (the
-        scope repair is the author's), but the output edge is independent and
-        still gets its safety control."""
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_candidate(
-            prompt_template="Assess {{ row[key] }} for ticket {{ row.ticket_id }}.",
-            required_input_fields=[],
-        )
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        nodes = _nodes_by_id(wired)
-        assert "prompt_shield_auto_1" not in nodes
-        assert "content_safety_auto_1" in nodes
-
-    def test_error_route_quarantine_sink_is_not_authored_around(self, tmp_path: Path) -> None:
-        """on_error naming a sink is the operator-decision case: the pass wires
-        the on_success edge and leaves the error route exactly as authored."""
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_candidate()
-        candidate["nodes"][0]["on_error"] = "quarantine"
-        candidate["outputs"].append(
-            {
-                "sink_name": "quarantine",
-                "plugin": "json",
-                "options": {
-                    "path": "outputs/quarantine.json",
-                    "format": "json",
-                    "schema": {"mode": "observed"},
-                    "mode": "write",
-                    "collision_policy": "auto_increment",
-                },
-                "on_write_failure": "discard",
-            }
-        )
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        nodes = _nodes_by_id(wired)
-        assert nodes["assess_ticket"]["on_error"] == "quarantine"
-        assert "content_safety_auto_1" in nodes
-        # Exactly one safety node — the residual error-route finding must not
-        # provoke splice churn.
-        safety_nodes = [node for node in nodes.values() if node.get("plugin") == "aws_bedrock_content_safety"]
-        assert len(safety_nodes) == 1
-
-    def test_uncreditable_control_inserts_nothing_instead_of_churning(self, tmp_path: Path, monkeypatch: Any) -> None:
-        """If the selected implementation would not be credited by the coverage
-        authority, the pass must insert NOTHING — not chain redundant nodes
-        until the splice budget exhausts."""
-        from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
-
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        shield_cls = get_shared_plugin_manager().get_transform_by_name("aws_bedrock_prompt_shield")
-        safety_cls = get_shared_plugin_manager().get_transform_by_name("aws_bedrock_content_safety")
-        for cls in (shield_cls, safety_cls):
-            monkeypatch.setattr(cls, "is_effective_blocking_control", classmethod(lambda _cls, **_kwargs: False))
-        candidate = _bare_llm_candidate()
-
-        assert wire_required_controls(candidate, snapshot, view) is candidate
-
-    def test_malformed_candidate_is_returned_unchanged_without_raising(self, tmp_path: Path) -> None:
-        """The pass runs inside the planner finalizer seam (T1): it must never
-        raise on a malformed candidate — downstream validation owns rejection."""
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        for malformed in (
-            {"nodes": "not-a-list", "edges": [], "outputs": []},
-            {"nodes": [17], "edges": [], "outputs": []},
-            {"nodes": [{"id": "x"}], "edges": [], "outputs": "nope"},
-            {},
-        ):
-            assert wire_required_controls(malformed, snapshot, view) is malformed
-
-    def test_falsy_non_str_on_write_failure_is_not_coerced_to_discard(self, tmp_path: Path) -> None:
-        """A present-but-malformed on_write_failure must fail the projection,
-        not be silently rewritten into the default — the boundary returns the
-        candidate unchanged and downstream validation owns the rejection."""
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        for bad in (0, False, []):
-            candidate = _bare_llm_candidate()
-            candidate["outputs"][0]["on_write_failure"] = bad
-            assert wire_required_controls(candidate, snapshot, view) is candidate
-
-    def test_absent_on_write_failure_cannot_gain_auto_wiring(self, tmp_path: Path) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_candidate()
-        del candidate["outputs"][0]["on_write_failure"]
-        wired = wire_required_controls(candidate, snapshot, view)
-        assert wired is candidate
-        assert "prompt_shield_auto_1" not in _nodes_by_id(wired)
-
-    def test_deterministic_ids_skip_authored_collisions(self, tmp_path: Path) -> None:
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        candidate = _bare_llm_candidate()
-        candidate["nodes"].insert(
-            0,
-            {
-                "id": "prompt_shield_auto_1",
-                "node_type": "transform",
-                "plugin": "passthrough",
-                "input": "rows",
-                "on_success": "rows_passed",
-                "on_error": "discard",
-                "options": {"schema": {"mode": "observed"}},
-            },
-        )
-        candidate["nodes"][1]["input"] = "rows_passed"
-
-        wired = wire_required_controls(candidate, snapshot, view)
-
-        nodes = _nodes_by_id(wired)
-        assert nodes["prompt_shield_auto_1"]["plugin"] == "passthrough"
-        assert nodes["prompt_shield_auto_2"]["plugin"] == "aws_bedrock_prompt_shield"
-
-
-class TestServiceFinalizerFactory:
-    """The exact finalizer callable all three plan_pipeline sites now pass."""
-
-    def test_finalizer_wires_the_candidate(self, tmp_path: Path) -> None:
-        from elspeth.web.composer.planning_application import _required_controls_candidate_finalizer
-
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        finalize = _required_controls_candidate_finalizer(policy_catalog=view, plugin_snapshot=snapshot)
-
-        wired = finalize(_bare_llm_candidate())
-
-        assert type(wired) is dict  # the planner's exact-dict finalizer contract
-        assert "prompt_shield_auto_1" in _nodes_by_id(dict(wired))
-
-
-class TestDisclosureRegistry:
-    def test_user_term_is_registered(self) -> None:
-        assert REQUIRED_CONTROL_AUTO_WIRED_USER_TERM in REGISTERED_PIPELINE_DECISION_USER_TERMS
-
-    def test_public_author_cannot_forge_auto_wired_disclosure(self, tmp_path: Path) -> None:
-        (tmp_path / "outputs").mkdir(exist_ok=True)
-        view, snapshot = _guardrail_profile_view(tmp_path)
-        context = _custody_context(tmp_path, _INLINE_CONTENT, view=view, snapshot=snapshot)
-        assert context._interpretation_requirements_are_internal is False
-
-        forged = wire_required_controls(_bare_llm_candidate(), snapshot, view)
-        control = _nodes_by_id(forged)["prompt_shield_auto_1"]
-        control["options"]["interpretation_requirements"] = [
-            {
-                "kind": "pipeline_decision",
-                "user_term": "required_control_auto_wired",
-                "draft": "The server added this required control.",
-            }
-        ]
-
-        assert wire_required_controls(forged, snapshot, view) is forged
-
-        candidate = build_set_pipeline_candidate(forged, _empty_state(), context)
-
-        assert candidate.result.success is False
-        assert REQUIRED_CONTROL_AUTO_WIRED_USER_TERM in candidate.result.validation.errors[0].message
-        assert "server" in candidate.result.validation.errors[0].message
-
-    def test_artifact_hash_binds_to_the_inserted_edge(self) -> None:
-        def _control(node_id: str, *, input_stream: str) -> NodeSpec:
-            return NodeSpec(
-                id=node_id,
-                node_type="transform",
-                plugin="aws_bedrock_prompt_shield",
-                input=input_stream,
-                on_success=f"{node_id}_out",
-                on_error="discard",
-                options={"profile": "prompt-approved", "fields": ["body"], "schema": {"mode": "observed"}},
-                condition=None,
-                routes=None,
-                fork_to=None,
-                branches=None,
-                policy=None,
-                merge=None,
-            )
-
-        node = _control("prompt_shield_auto_1", input_stream="rows")
-        same = _control("prompt_shield_auto_1", input_stream="rows")
-        moved = _control("prompt_shield_auto_1", input_stream="other_rows")
-        assert pipeline_decision_artifact_hash(
-            node, (node,), user_term=REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-        ) == pipeline_decision_artifact_hash(same, (same,), user_term=REQUIRED_CONTROL_AUTO_WIRED_USER_TERM)
-        assert pipeline_decision_artifact_hash(
-            node, (node,), user_term=REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-        ) != pipeline_decision_artifact_hash(moved, (moved,), user_term=REQUIRED_CONTROL_AUTO_WIRED_USER_TERM)
-
-
-class TestImplicitDecisionDisclosure:
-    def test_auto_wired_node_yields_a_policy_control_entry(self) -> None:
-        control = NodeSpec(
-            id="prompt_shield_auto_1",
-            node_type="transform",
-            plugin="aws_bedrock_prompt_shield",
-            input="rows",
-            on_success="prompt_shield_auto_1_out",
-            on_error="discard",
-            options={
-                "profile": "prompt-approved",
-                "fields": ["body", "ticket_id"],
-                "schema": {"mode": "observed"},
-                "interpretation_requirements": [
-                    {
-                        "id": f"{REQUIRED_CONTROL_AUTO_WIRED_USER_TERM}:prompt_shield_auto_1",
-                        "kind": "pipeline_decision",
-                        "user_term": REQUIRED_CONTROL_AUTO_WIRED_USER_TERM,
-                        "status": "pending",
-                        "draft": "auto-wired disclosure",
-                        "event_id": None,
-                        "accepted_value": None,
-                        "accepted_artifact_hash": None,
-                        "resolved_prompt_template_hash": None,
-                    }
-                ],
-            },
-            condition=None,
-            routes=None,
-            fork_to=None,
-            branches=None,
-            policy=None,
-            merge=None,
-        )
-        state = CompositionState(
-            nodes=(control,),
-            edges=(),
-            outputs=(),
-            metadata=PipelineMetadata(),
-            version=1,
-        )
-
-        report = build_implicit_decisions_report(state)
-
-        entries = [entry for entry in report["entries"] if entry["category"] == "policy_control"]
-        assert len(entries) == 1
-        entry = entries[0]
-        assert entry["path"] == "node.prompt_shield_auto_1.auto_wired_control"
-        assert entry["value"] == "aws_bedrock_prompt_shield"
-        assert entry["provenance"] == "policy_required"
-
-    def test_hand_authored_control_yields_no_policy_control_entry(self) -> None:
-        control = NodeSpec(
-            id="my_shield",
-            node_type="transform",
-            plugin="aws_bedrock_prompt_shield",
-            input="rows",
-            on_success="shielded",
-            on_error="discard",
-            options={"profile": "prompt-approved", "fields": ["body"], "schema": {"mode": "observed"}},
-            condition=None,
-            routes=None,
-            fork_to=None,
-            branches=None,
-            policy=None,
-            merge=None,
-        )
-        state = CompositionState(nodes=(control,), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
-
-        report = build_implicit_decisions_report(state)
-
-        assert [entry for entry in report["entries"] if entry["category"] == "policy_control"] == []
-
-
-class TestSpliceRefusalContracts:
-    """Early-return contracts of the splice helpers, called directly.
-
-    These helpers run inside the planner ``candidate_finalizer`` seam, where an
-    unprefixed exception is a terminal failure rather than repair feedback, so
-    every malformed shape must return ``False`` and leave the node list
-    untouched. The integration tests above only reach these helpers along the
-    happy path, so the refusal branches are pinned here at unit level -- in
-    particular the two the trust-tier burn-down touched: the ``on_success``
-    falsiness test (an owned ``NodeSpec`` field declared ``str | None``) and the
-    id-membership index lookup.
-    """
-
-    @staticmethod
-    def _node_spec(*, node_id: str, on_success: str | None) -> NodeSpec:
-        return NodeSpec(
-            id=node_id,
-            node_type="transform",
-            plugin="llm",
-            input="in",
-            on_success=on_success,
-            on_error="discard",
-            options={},
-            condition=None,
-            routes=None,
-            fork_to=None,
-            branches=None,
-            policy=None,
-            merge=None,
-        )
-
-    @staticmethod
-    def _empty_state() -> CompositionState:
-        return CompositionState(
-            sources={},
-            nodes=(),
-            edges=(),
-            outputs=(),
-            metadata=PipelineMetadata(),
-            version=1,
-        )
-
-    @pytest.mark.parametrize("on_success", [None, ""])
-    def test_output_splice_refuses_a_node_with_no_on_success_edge(self, on_success: str | None) -> None:
-        """A gate carries None and an unrouted node carries "": both mean there
-        is no on_success edge to interpose a control on, so the pass inserts
-        nothing rather than authoring an edge the author never wrote."""
-        from elspeth.web.composer.required_controls import _splice_output_control
-
-        nodes: list[dict[str, object]] = [{"id": "assess", "node_type": "transform"}]
-
-        spliced = _splice_output_control(
-            nodes,
-            target=self._node_spec(node_id="assess", on_success=on_success),
-            state=self._empty_state(),
-            capability=PluginCapability.CONTENT_SAFETY,
-            plugin_name="aws_bedrock_content_safety",
-            alias=None,
-            summaries={},
-            reserved=set(),
-        )
-
-        assert spliced is False
-        assert nodes == [{"id": "assess", "node_type": "transform"}]
-
-    def test_output_splice_refuses_a_node_block_carrying_no_id(self) -> None:
-        """The index lookup is membership-form over Tier-3 candidate blocks: a
-        block with no 'id' key simply does not match, and must never raise into
-        the never-raise finalizer seam."""
-        from elspeth.web.composer.required_controls import _splice_output_control
-
-        nodes: list[dict[str, object]] = [{"node_type": "transform"}]
-
-        spliced = _splice_output_control(
-            nodes,
-            target=self._node_spec(node_id="assess", on_success="out"),
-            state=self._empty_state(),
-            capability=PluginCapability.CONTENT_SAFETY,
-            plugin_name="aws_bedrock_content_safety",
-            alias=None,
-            summaries={},
-            reserved=set(),
-        )
-
-        assert spliced is False
-        assert nodes == [{"node_type": "transform"}]
-
-    def test_input_splice_refuses_a_node_block_carrying_no_id(self) -> None:
-        """Same membership-form index lookup on the input edge."""
-        from elspeth.web.composer.required_controls import _splice_input_control
-
-        nodes: list[dict[str, object]] = [{"node_type": "transform", "input": "in"}]
-
-        spliced = _splice_input_control(
-            nodes,
-            target_id="assess",
-            protected_fields=("body",),
-            scanned_fields=(),
-            capability=PluginCapability.PROMPT_SHIELD,
-            plugin_name="aws_bedrock_prompt_shield",
-            alias=None,
-            summaries={},
-            reserved=set(),
-        )
-
-        assert spliced is False
-        assert nodes == [{"node_type": "transform", "input": "in"}]
-
-    def test_input_splice_refuses_a_target_with_no_input_edge(self) -> None:
-        """'input' is optional on a candidate node block (``_parse_node``
-        defaults it to ""), so its absence is a value fact the boundary reports
-        as a refusal, not a KeyError."""
-        from elspeth.web.composer.required_controls import _splice_input_control
-
-        nodes: list[dict[str, object]] = [{"id": "assess", "node_type": "transform"}]
-
-        spliced = _splice_input_control(
-            nodes,
-            target_id="assess",
-            protected_fields=("body",),
-            scanned_fields=(),
-            capability=PluginCapability.PROMPT_SHIELD,
-            plugin_name="aws_bedrock_prompt_shield",
-            alias=None,
-            summaries={},
-            reserved=set(),
-        )
-
-        assert spliced is False
-        assert nodes == [{"id": "assess", "node_type": "transform"}]
-
-
-class TestParseBoundaryHonesty:
-    """Raising-shape honesty tests for the ``@trust_boundary``-decorated candidate parsers.
-
-    ``_parse_node`` and ``_parse_source`` project one untrusted set_pipeline
-    candidate block into an owned dataclass and raise ``TypeError`` on any
-    malformed field shape (elspeth-lints rule R5 disposition, R2-Fx trust-tier
-    sweep). These tests are the ``trust_boundary.tests`` honesty-gate evidence
-    the decorators on both functions reference by ``test_ref``: each calls the
-    decorated function through its declared ``source_param`` inside a
-    ``pytest.raises(TypeError)`` block.
-    """
-
-    def test_parse_node_rejects_non_string_id(self) -> None:
-        """A non-string node id is a malformed-shape rejection, not a KeyError."""
-        from elspeth.web.composer.required_controls import _parse_node
-
-        with pytest.raises(TypeError):
-            _parse_node({"id": 123, "node_type": "transform"})
-
-    def test_parse_source_rejects_non_string_plugin(self) -> None:
-        """A non-string source plugin name is a malformed-shape rejection."""
-        from elspeth.web.composer.required_controls import _parse_source
-
-        with pytest.raises(TypeError):
-            _parse_source({"plugin": 123})
+    view = PolicyCatalogView(selected_view._full, snapshot, selected_view._profiles)
+    node = NodeSpec.from_dict(_bare_llm_candidate()["nodes"][0])
+    after = CompositionState(sources={}, nodes=(node,), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
+
+    assert required_control_refusal(None, after, snapshot, view) is None
+
+
+def test_a_refusal_naming_both_controls_names_aids_the_planner_receives(tmp_path: Path) -> None:
+    from elspeth.web.composer.required_controls import required_control_refusal
+
+    view, snapshot = _guardrail_profile_view(tmp_path)
+    authored = NodeSpec.from_dict(_bare_llm_candidate()["nodes"][0])
+    source = SourceSpec(plugin="csv", on_success="rows", options={"schema": {"mode": "observed"}}, on_validation_failure="discard")
+    before = CompositionState(sources={"source": source}, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
+    after = replace(before, nodes=(authored,), version=2)
+    refusal = required_control_refusal(before, after, snapshot, view)
+    assert refusal is not None
+    assert [control.to_dict() for control in refusal.missing_controls] == [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY]
+    # Naming every capability is the worst case: the message interpolates only capability values.
+    assert_bounded_refusal_naming(refusal.message, ["content_safety", "prompt_shield"])
+    # The message sends the planner to authoring_aids.<capability>: every one it names is built for this policy.
+    aids = build_planner_authoring_aids(view)
+    assert {control.capability.value for control in refusal.missing_controls} <= set(aids)
+    assert "no_such_aid" not in aids

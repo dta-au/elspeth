@@ -89,19 +89,20 @@ def test_nonnull_private_facts_preserve_exact_public_serialization_and_repr():
     from dataclasses import replace
 
     from elspeth.contracts.composer_audit import PrivateFailureFacts, PrivateReceivedDiagnostic
-    from elspeth.web.composer.audit import audit_envelope, llm_call_audit_envelope
+    from elspeth.web.composer.audit import llm_call_audit_envelope
+    from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
     from tests.unit.contracts.test_composer_audit import _make_invocation
     from tests.unit.contracts.test_composer_llm_audit import _make_call
 
     facts = PrivateFailureFacts('{"text":"PRIVATE FACT CANARY"}')
     receipt = PrivateReceivedDiagnostic("evidence", "call", "unknown_tool", '{"text":"PRIVATE FACT CANARY"}', "{}", "PRIVATE FACT CANARY")
-    original_call, original_invocation = _make_call(), _make_invocation()
+    original_call, original_invocation = _make_call(), _make_invocation(tool_name="unknown_tool")
     call = replace(original_call, private_failure=facts, private_diagnostics=(receipt,))
     invocation = replace(original_invocation, private_failure=facts)
     assert call.to_dict() == original_call.to_dict()
     assert invocation.to_dict() == original_invocation.to_dict()
     assert llm_call_audit_envelope(call) == llm_call_audit_envelope(original_call)
-    assert audit_envelope(invocation) == audit_envelope(original_invocation)
+    assert redacted_tool_invocation_content_and_envelope(invocation) == redacted_tool_invocation_content_and_envelope(original_invocation)
     assert "PRIVATE FACT CANARY" not in repr((facts, receipt, call, invocation))
 
 
@@ -795,7 +796,7 @@ async def test_owned_physical_receipt_reaches_private_sql_read_without_reaccount
                 ),
                 lifecycle=_lifecycle(),
                 recorder=recorder,
-                candidate_finalizer=lambda value: value,
+                candidate_finalizer=lambda _before, _candidate: None,
                 provider_service=service,
                 provider_owner=owner,
             )
@@ -853,3 +854,38 @@ async def test_owned_physical_receipt_reaches_private_sql_read_without_reaccount
     finally:
         authority.release(context)
         engine.dispose()
+
+
+def test_diagnostic_evidence_identity_keeps_domain_and_raw_utf8_correlation() -> None:
+    from elspeth.web.composer.diagnostic_evidence import diagnostic_evidence_identity
+
+    correlation = " provider:雪/row \n"
+    digest = "9a2423fba1f3fc65652dc79bf8aa288f015850e025382be2ecb0c94f336360ff"
+    identities = {
+        "tool-authoring": diagnostic_evidence_identity("tool-authoring", correlation),
+        "tool-failure": diagnostic_evidence_identity("tool-failure", correlation),
+        "provider-failure": diagnostic_evidence_identity("provider-failure", correlation),
+        "provider-request": diagnostic_evidence_identity("provider-request", correlation),
+        "planner-candidate": diagnostic_evidence_identity("planner-candidate", correlation),
+        "operation-failure": diagnostic_evidence_identity("operation-failure", correlation),
+    }
+    assert identities == {domain: f"{domain}:{digest}" for domain in identities}
+    assert diagnostic_evidence_identity("tool-authoring", correlation + " ") != identities["tool-authoring"]
+    bad_domain = json.loads('"planner-candiate"')
+    with pytest.raises(AuditIntegrityError, match="Unknown private evidence identity domain"):
+        diagnostic_evidence_identity(bad_domain, correlation)
+
+
+def test_each_declared_private_evidence_domain_is_accepted_by_the_runtime_guard() -> None:
+    from elspeth.contracts.literal_values import literal_values
+    from elspeth.web.composer.diagnostic_evidence import DiagnosticEvidenceDomain, diagnostic_evidence_identity
+
+    domains = literal_values(DiagnosticEvidenceDomain)
+    admitted: list[str] = []
+    for domain in domains:
+        try:
+            identity = diagnostic_evidence_identity(domain, "")
+        except AuditIntegrityError:
+            continue
+        admitted.append(identity.split(":", maxsplit=1)[0])
+    assert tuple(admitted) == domains

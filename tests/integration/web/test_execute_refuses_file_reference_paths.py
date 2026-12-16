@@ -194,12 +194,6 @@ def _node_persist_directory(state: dict[str, Any], marker: dict[str, str], sessi
                 "provider": "chroma",
                 "provider_config": {"collection": "notes", "mode": "persistent", "persist_directory": marker},
             },
-            "condition": None,
-            "routes": None,
-            "fork_to": None,
-            "branches": None,
-            "policy": None,
-            "merge": None,
         }
     ]
     state["outputs"][0]["options"]["path"] = f"outputs/{session_id}/names.txt"

@@ -379,9 +379,8 @@ class BatchTransformMixin(BatchTransformRuntime):
 
             if isinstance(result, ExceptionResult):
                 if isinstance(result.exception, SchedulerLeaseLostError):
-                    # The evicted attempt's own lease is gone; its row is
-                    # already recorded as timed out, so this loss belongs to
-                    # no live row and is not a run-level fence failure
+                    # The evicted attempt's own lease is gone and its waiter
+                    # has timed out. This loss belongs to no live row
                     # (staging 0.8.12, 2026-11-16).
                     _logger.debug(
                         "late_result_discarded",
@@ -412,8 +411,8 @@ class BatchTransformMixin(BatchTransformRuntime):
     def _raise_orphaned_late_failure(self, late: BaseException, token: TokenInfo, state_id: str | None) -> NoReturn:
         """Raise a timed-out (evicted) row's late worker failure without misattributing it.
 
-        The row this failure belongs to was evicted: its waiter timed out and
-        it is already recorded FAILED. Re-raised as-is, a non-Tier-1 failure
+        The row this failure belongs to was evicted after its waiter timed out.
+        Re-raised as-is, a non-Tier-1 failure
         would surface from the NEXT accept() under the next token's
         NodeStateGuard and be recorded as that row's own failure. As a Tier-1
         framework failure naming its origin, it ends the run instead of being
@@ -427,7 +426,7 @@ class BatchTransformMixin(BatchTransformRuntime):
             raise FrameworkBugError(
                 f"Worker for evicted submission token_id={token.token_id!r} state_id={state_id!r} of "
                 f"{self._batch_name} raised {type(orphaned).__name__}: {orphaned} after its waiter timed out. "
-                f"That row is already recorded as timed out; this failure belongs to no later row."
+                "This failure belongs to the evicted attempt."
             ) from orphaned
 
     def _release_loop(self) -> None:

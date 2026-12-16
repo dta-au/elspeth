@@ -10,14 +10,12 @@ shape (``vague_term_query_override``).
 ``wire_blob_inline_ref`` used to be the one door without that check: it wrote
 the marker, left a pending review nothing could resolve, and from then on
 ``patch_node_options``, ``upsert_node`` and ``splice_transform`` refused edits to
-every node in the pipeline. The wire now refuses instead, writes nothing, and
-names its repairs: have the user approve the pending term (always open: the
-term gets its card at the end of the turn as usual) and wire again, or, only
-when the file is meant for every query, bind it to the node-level prompt.
+every node in the pipeline. The wire now refuses without writing. It names the
+target, the count, the required user approval and the state inspection that
+returns the pending reviews.
 
-The refusal's sentences are guidance text and are asserted by their stable
-parts only (code, ids, field paths, "Nothing was changed."). The older doors'
-text is asserted verbatim: this change must not alter it.
+The refusal is asserted by its stable facts (code, node ID, field path,
+count, "Nothing was changed."). The older doors' text is asserted verbatim.
 
 Sessions stranded before the fix still hold that state. The tests named
 ``test_recovery_of_an_already_stranded_session_by_...`` and
@@ -35,6 +33,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
+from json import loads
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -98,8 +97,6 @@ _OTHER = "copy"
 _TERM = "tone"
 _TERM_ROW = f"{_TERM}:{_NODE}"
 _DRAFT = "Use a concise factual tone."
-_SECOND_TERM = "style"
-_SECOND_TERM_ROW = f"{_SECOND_TERM}:{_NODE}"
 _QUERY_OVERRIDE_CODE = "vague_term_query_override"
 _INHERITING_QUERIES: dict[str, Any] = {name: {"input_fields": {"text": "text"}} for name in ("first", "second")}
 _OTHER_NODE_PATCH: dict[str, Any] = {"node_id": _OTHER, "patch": {"schema": {"mode": "observed"}}}
@@ -116,27 +113,17 @@ _DOOR_REFUSAL = (
 _NOTHING_CHANGED = "Nothing was changed."
 
 
-def _assert_wire_refusal(result: ToolResult, *, node_id: str, option_path: str, terms: Mapping[str, str]) -> str:
-    """The stable facts of the wire's refusal: the code, and every id the planner has to send back.
-
-    The sentences around them are guidance text and may be reworded; these parts may not.
-    """
+def _assert_wire_refusal(result: ToolResult, *, node_id: str, field_path: str, count: int) -> str:
+    """Assert the facts needed to understand and identify the refused wire."""
     assert result.success is False
     assert [error.error_code for error in result.validation.errors] == [_QUERY_OVERRIDE_CODE]
     message = result.validation.errors[0].message
-    assert f"Binding a file to {option_path} " in message
+    assert f"field_path {field_path!r}" in message
     assert _NOTHING_CHANGED in message
     assert _QUERY_OVERRIDE_CODE in message
     assert f"node {node_id!r}" in message
-    for requirement_id, user_term in terms.items():
-        assert f"requirement {requirement_id!r}" in message
-        assert repr(user_term) in message
-    # Approving the pending review comes first; the node-level path is named with what it costs.
-    assert message.index("(a)") < message.index("(b)")
-    assert "wire_blob_inline_ref again with the same field_path" in message
-    assert "EVERY query" in message
-    assert f"node:{node_id}.options.prompt_template" in message
-    assert "retires its term reviews" in message
+    assert f"(count {count})" in message
+    assert "The user must approve the pending term reviews on this node before this wire can succeed." in message
     return message
 
 
@@ -145,21 +132,14 @@ def _assert_wire_refusal(result: ToolResult, *, node_id: str, option_path: str, 
 # --------------------------------------------------------------------------- #
 
 
-def _arguments(tmp_path: Path, *, list_form: bool = False, term: bool = True, second_term: bool = False) -> dict[str, Any]:
+def _arguments(tmp_path: Path, *, list_form: bool = False, term: bool = True, node_id: str = _NODE) -> dict[str, Any]:
     """csv -> llm ``classify`` (two queries, both inheriting the node prompt) -> passthrough ``copy`` -> json."""
     arguments = _structured_llm_args(tmp_path)
     node = arguments["nodes"][0]
+    node["id"] = node_id
     node["on_success"] = "classified"
     if term:
         _wire_pending_tone_review(node)
-    if second_term:
-        options = node["options"]
-        options["prompt_template"] += " Style: Plain."
-        options[PROMPT_TEMPLATE_PARTS_KEY] += [
-            {"kind": "text", "text": " Style: "},
-            {"kind": "interpretation_ref", "requirement_id": _SECOND_TERM_ROW},
-        ]
-        options[INTERPRETATION_REQUIREMENTS_KEY].append({"kind": "vague_term", "user_term": _SECOND_TERM, "draft": "Plain."})
     node["options"]["queries"] = (
         [{"name": name, **query} for name, query in _INHERITING_QUERIES.items()] if list_form else dict(_INHERITING_QUERIES)
     )
@@ -177,14 +157,44 @@ def _arguments(tmp_path: Path, *, list_form: bool = False, term: bool = True, se
     return arguments
 
 
-def _admitted_state(tmp_path: Path, *, list_form: bool = False, term: bool = True, second_term: bool = False) -> CompositionState:
+def _admit_arguments(arguments: dict[str, Any], tmp_path: Path) -> CompositionState:
     candidate = build_set_pipeline_candidate(
-        _arguments(tmp_path, list_form=list_form, term=term, second_term=second_term),
+        arguments,
         _empty_state(),
         _trained_context(data_dir=tmp_path),
     )
     assert candidate.acceptable, candidate.result.to_dict()
     return candidate.result.updated_state
+
+
+def _admitted_state(tmp_path: Path, *, list_form: bool = False, term: bool = True) -> CompositionState:
+    return _admit_arguments(_arguments(tmp_path, list_form=list_form, term=term), tmp_path)
+
+
+def _admitted_state_with_terms(tmp_path: Path, terms: tuple[str, ...], *, node_id: str = _NODE) -> CompositionState:
+    arguments = _arguments(tmp_path, node_id=node_id)
+    options = arguments["nodes"][0]["options"]
+    for term in terms:
+        options["prompt_template"] += "x"
+        options[PROMPT_TEMPLATE_PARTS_KEY].append({"kind": "interpretation_ref", "requirement_id": f"{term}:{node_id}"})
+        options[INTERPRETATION_REQUIREMENTS_KEY].append({"kind": "vague_term", "user_term": term, "draft": "x"})
+    return _admit_arguments(arguments, tmp_path)
+
+
+def _with_more_pending_terms(state: CompositionState, terms: tuple[str, ...]) -> CompositionState:
+    """The admitted one-term node with further pending term reviews wired the same way.
+
+    An inline prompt cannot carry 100 term slots (inline prompts are capped at 100
+    words), so the size measurement copies the admitted row and its slot for each
+    extra term instead of admitting a 100-slot inline prompt.
+    """
+    options = _options(state)
+    (admitted,) = [row for row in options[INTERPRETATION_REQUIREMENTS_KEY] if row["kind"] == "vague_term"]
+    for term in terms:
+        requirement_id = f"{term}:{_NODE}"
+        options[INTERPRETATION_REQUIREMENTS_KEY].append({**admitted, "id": requirement_id, "user_term": term})
+        options[PROMPT_TEMPLATE_PARTS_KEY].append({"kind": "interpretation_ref", "requirement_id": requirement_id})
+    return replace(state, nodes=tuple(replace(node, options=options) if node.id == _NODE else node for node in state.nodes))
 
 
 def _node(state: CompositionState, node_id: str = _NODE) -> NodeSpec:
@@ -383,21 +393,22 @@ def _stored_files(data_dir: str) -> list[tuple[str, bytes]]:
 
 
 # --------------------------------------------------------------------------- #
-# The fix: the wire refuses, names both repairs, and writes nothing
+# The wire refuses with facts and writes nothing
 # --------------------------------------------------------------------------- #
 
 
 @pytest.mark.parametrize("list_form", [False, True])
-def test_query_file_wire_over_a_pending_node_term_is_refused_with_both_repairs(
+def test_query_file_wire_over_a_pending_node_term_is_refused_without_changing_the_state(
     env: dict[str, Any], tmp_path: Path, list_form: bool
 ) -> None:
     state = _admitted_state(tmp_path, list_form=list_form)
     blob = _prompt_file(env)
     assert vague_term_wiring_count(_options(state), user_term=_TERM) == 1
 
-    result = _wire(env, state, _query_path(list_form=list_form), blob)
+    path = _query_path(list_form=list_form)
+    result = _wire(env, state, path, blob)
 
-    _assert_wire_refusal(result, node_id=_NODE, option_path=_option_path(list_form=list_form), terms={_TERM_ROW: _TERM})
+    _assert_wire_refusal(result, node_id=_NODE, field_path=path, count=1)
     assert result.updated_state is state
     # The state handed back is the one the caller had: the term is still wired and its card can still be raised.
     assert _query_template(result.updated_state, list_form=list_form) is None
@@ -406,21 +417,69 @@ def test_query_file_wire_over_a_pending_node_term_is_refused_with_both_repairs(
     assert unsurfaceable_pending_interpretation_review_sites(result.updated_state) == ()
 
 
-def test_a_refused_query_file_wire_names_every_pending_term(env: dict[str, Any], tmp_path: Path) -> None:
-    state = _admitted_state(tmp_path, second_term=True)
-    assert _term_rows(state) == [(_TERM_ROW, "pending"), (_SECOND_TERM_ROW, "pending")]
+def test_query_file_wire_refusal_size_only_grows_with_count_digits(env: dict[str, Any], tmp_path: Path) -> None:
+    blob = _prompt_file(env)
+    counts = (1, 3, 10, 100)
+    sizes: dict[int, int] = {}
+    for count in counts:
+        terms = tuple(f"term{i:02d}" for i in range(1, count))
+        state = _with_more_pending_terms(_admitted_state(tmp_path), terms)
+        assert _term_rows(state) == [(f"{term}:{_NODE}", "pending") for term in (_TERM, *terms)]
+        options = _options(state)
+        assert all(vague_term_wiring_count(options, user_term=term) == 1 for term in (_TERM, *terms))
+        result = _wire(env, state, _query_path(), blob)
+        assert result.success is False
+        assert _codes(result) == [_QUERY_OVERRIDE_CODE]
+        message = result.validation.errors[0].message
+        sizes[count] = len(message.encode("utf-8"))
+        if count in (1, 10):
+            print(f"{count} pending term reviews: {message}")
+    print(f"Refusal UTF-8 bytes by term count: {sizes}")
+    assert sizes == {count: sizes[1] + len(str(count)) - 1 for count in counts}
 
-    result = _wire(env, state, _query_path(), _prompt_file(env))
 
-    _assert_wire_refusal(result, node_id=_NODE, option_path=_option_path(), terms={_TERM_ROW: _TERM, _SECOND_TERM_ROW: _SECOND_TERM})
+def test_query_file_wire_refusal_gives_no_alternate_wiring_recipe(env: dict[str, Any], tmp_path: Path) -> None:
+    result = _wire(env, _admitted_state(tmp_path), _query_path(), _prompt_file(env))
+
+    assert result.success is False
+    assert _codes(result) == [_QUERY_OVERRIDE_CODE]
+    message = result.validation.errors[0].message
+    assert "(b)" not in message
+    assert "prompt_template instead" not in message
+
+
+@pytest.mark.parametrize("node_id", [_NODE, "set_pipeline_arguments"])
+def test_query_file_wire_refusal_points_to_the_pending_term_rows(env: dict[str, Any], tmp_path: Path, node_id: str) -> None:
+    path = f"node:{node_id}.options.queries.first.template"
+    state = _admitted_state_with_terms(tmp_path, ("style",), node_id=node_id)
+    result = _wire(env, state, path, _prompt_file(env))
+
+    message = _assert_wire_refusal(result, node_id=node_id, field_path=path, count=2)
     assert result.updated_state is state
+    assert f"tone:{node_id}" not in message
+    assert f"style:{node_id}" not in message
+    _, tool_marker, encoded_arguments = message.partition("get_pipeline_state with arguments ")
+    assert tool_marker
+    arguments = loads(encoded_arguments.removesuffix("."))
+    content: list[str] = []
+    while True:
+        inspected = _call(env, "get_pipeline_state", arguments, result.updated_state)
+        assert inspected.success, inspected.to_dict()
+        page = inspected.data
+        assert page["view"] == "field"
+        assert page["encoding"] == "json"
+        content.append(page["content"])
+        if page["next_offset_chars"] is None:
+            break
+        assert page["next_offset_chars"] > arguments.get("offset_chars", 0)
+        arguments = {**arguments, "offset_chars": page["next_offset_chars"], "expected_sha256": page["sha256"]}
+    pending_terms = {
+        (row["id"], row["user_term"]) for row in loads("".join(content)) if row["kind"] == "vague_term" and row["status"] == "pending"
+    }
+    assert pending_terms == {(f"tone:{node_id}", "tone"), (f"style:{node_id}", "style")}
 
 
-def test_a_refused_query_file_wire_keeps_a_long_term_and_a_long_query_name_whole(env: dict[str, Any], tmp_path: Path) -> None:
-    """The planner sends the field path and the requirement id back, so neither is shortened.
-
-    The other doors echo both unshortened too (``unwired_vague_term_error``, ``vague_term_query_override_error``).
-    """
+def test_a_refused_query_file_wire_keeps_the_full_path_without_echoing_a_long_term(env: dict[str, Any], tmp_path: Path) -> None:
     long_term = "tone-" + "t" * 595
     long_query = "query_" + "q" * 194
     arguments = _arguments(tmp_path, term=False)
@@ -433,14 +492,14 @@ def test_a_refused_query_file_wire_keeps_a_long_term_and_a_long_query_name_whole
     ]
     options[INTERPRETATION_REQUIREMENTS_KEY] = [{"kind": "vague_term", "user_term": long_term, "draft": _DRAFT}]
     options["queries"] = {long_query: {"input_fields": {"text": "text"}}, "second": {"input_fields": {"text": "text"}}}
-    candidate = build_set_pipeline_candidate(arguments, _empty_state(), _trained_context(data_dir=tmp_path))
-    assert candidate.acceptable, candidate.result.to_dict()
-    state = candidate.result.updated_state
+    state = _admit_arguments(arguments, tmp_path)
     assert _term_rows(state) == [(f"{long_term}:{_NODE}", "pending")]
 
-    result = _wire(env, state, f"node:{_NODE}.options.queries.{long_query}.template", _prompt_file(env))
+    path = f"node:{_NODE}.options.queries.{long_query}.template"
+    result = _wire(env, state, path, _prompt_file(env))
 
-    _assert_wire_refusal(result, node_id=_NODE, option_path=f"queries.{long_query}.template", terms={f"{long_term}:{_NODE}": long_term})
+    message = _assert_wire_refusal(result, node_id=_NODE, field_path=path, count=1)
+    assert long_term not in message
     assert result.updated_state is state
 
 
@@ -448,13 +507,16 @@ def test_the_refusal_text_pasted_into_explain_validation_error_finds_the_code(en
     """The message carries the code literal, so a model that pastes the message (not the code) still gets the guidance."""
     state = _admitted_state(tmp_path)
     refused = _wire(env, state, _query_path(), _prompt_file(env))
-    message = _assert_wire_refusal(refused, node_id=_NODE, option_path=_option_path(), terms={_TERM_ROW: _TERM})
+    message = _assert_wire_refusal(refused, node_id=_NODE, field_path=_query_path(), count=1)
 
     explained = _call(env, "explain_validation_error", {"error_text": message}, state)
 
     assert explained.success, explained.to_dict()
     assert explained.data["error_code"] == _QUERY_OVERRIDE_CODE
-    assert "A refusal from wire_blob_inline_ref lists its own repairs" in explained.data["suggested_fix"]
+    assert "own template" in explained.data["explanation"]
+    # The refusal states facts and a pointer, not repairs: the guidance must not send the model back to it for any.
+    assert "lists its own repairs" not in explained.data["suggested_fix"]
+    assert "Nothing was changed" in message
 
 
 @pytest.mark.asyncio
@@ -680,8 +742,10 @@ async def test_accepting_a_proposed_query_file_wire_is_refused_and_leaves_the_he
     assert detail["tool_name"] == "wire_blob_inline_ref"
     refusals = [entry["message"] for entry in detail["validation_errors"] if _NOTHING_CHANGED in entry["message"]]
     assert len(refusals) == 1
-    assert f"Binding a file to {_option_path()} " in refusals[0]
-    assert f"requirement {_TERM_ROW!r}" in refusals[0]
+    assert f"field_path {_query_path()!r}" in refusals[0]
+    assert _QUERY_OVERRIDE_CODE in refusals[0]
+    assert f"node {_NODE!r} (count 1)" in refusals[0]
+    assert _TERM_ROW not in refusals[0]
     with service._engine.connect() as connection:
         stored = connection.execute(select(composition_proposals_table)).one()
     assert stored.status == "rejected"
@@ -779,7 +843,7 @@ def test_set_pipeline_restating_a_stranded_node_is_refused(env: dict[str, Any], 
 async def test_a_refused_query_file_wire_leaves_the_term_to_get_its_card_and_succeeds_once_it_is_approved(
     env: dict[str, Any], tmp_path: Path
 ) -> None:
-    """Term staged and file wire attempted in one turn: repair (a) of the refusal is always open.
+    """Term staged and file wire attempted in one turn: approval remains available.
 
     The refused wire hands back the state it was given, so the turn ends on the
     healthy head; the end-of-turn surfacer raises the term's card as for any
@@ -791,7 +855,7 @@ async def test_a_refused_query_file_wire_leaves_the_term_to_get_its_card_and_suc
     blob = _prompt_file(env)
 
     refused = _wire(env, healthy, _query_path(), blob)
-    _assert_wire_refusal(refused, node_id=_NODE, option_path=_option_path(), terms={_TERM_ROW: _TERM})
+    _assert_wire_refusal(refused, node_id=_NODE, field_path=_query_path(), count=1)
     assert refused.updated_state is healthy
     assert unsurfaceable_pending_interpretation_review_sites(refused.updated_state) == ()
 

@@ -10,6 +10,8 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import stable_hash
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
@@ -26,11 +28,13 @@ from elspeth.web.sessions.models import (
     proposal_events_table,
     session_operation_fences_table,
 )
+from elspeth.web.sessions.proposal_authority import _validated_pipeline_rejection_reason
 from elspeth.web.sessions.proposal_blob_effects import blob_row_snapshot_payload
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
     CompositionStateProvenance,
     CompositionStateRecord,
+    PipelineProposalRejectionReason,
     StaleComposeStateError,
 )
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -38,6 +42,20 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
+
+
+@pytest.mark.parametrize("reason", literal_values(PipelineProposalRejectionReason))
+def test_rejection_authority_admits_each_owned_reason(reason: str) -> None:
+    try:
+        admitted = _validated_pipeline_rejection_reason(reason)
+    except AuditIntegrityError:
+        pytest.fail(f"Declared proposal rejection reason was refused: {reason}")
+    assert admitted == reason
+
+
+def test_rejection_authority_refuses_a_foreign_reason() -> None:
+    with pytest.raises(AuditIntegrityError, match="closed vocabulary"):
+        _validated_pipeline_rejection_reason("foreign_reason")
 
 
 async def _save_composition_state(

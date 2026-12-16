@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -12,12 +12,16 @@ from unittest.mock import patch
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.response_contracts import _AdmittedResponse
 from elspeth.web.composer.tools import blobs
 from elspeth.web.sessions.engine import create_session_engine
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _trained_context
+from tests.unit.web.composer.tool_parity import ArgumentErrorFields
 
 _ID = "00000000-0000-4000-8000-000000000001"
 _RECORD = {
@@ -54,6 +58,60 @@ _CASES = [
     pytest.param(blobs._BLOB_INVENTORY_RESPONSE, [_INVENTORY], id="inventory"),
     pytest.param(blobs._COMPOSER_BLOBS_RESPONSE, {"blobs": [_INLINE]}, id="composer-list"),
 ]
+
+
+@pytest.mark.parametrize("tool", ["get_blob_content", "read_attachment", "create_blob", "update_blob"])
+def test_blob_session_refusal_precedes_model_admission(tool: str) -> None:
+    state = _empty_state()
+    result = call_declared_tool(tool, {}, state, _trained_context())
+    assert not result.success
+    assert result.updated_state is state
+    error = result.validation.errors[0]
+    assert (error.error_code, error.message) == (None, "Blob tools require session context.")
+
+
+@pytest.mark.parametrize("tool", ["create_blob", "update_blob"])
+def test_blob_storage_context_refusal_precedes_model_admission(tool: str) -> None:
+    engine = create_session_engine("sqlite://")
+    try:
+        state = _empty_state()
+        context = _trained_context(session_engine=engine, session_id="test-session")
+        result = call_declared_tool(tool, {}, state, context)
+        assert not result.success
+        assert result.updated_state is state
+        error = result.validation.errors[0]
+        assert (error.error_code, error.message) == (None, "Blob tools require data_dir for storage.")
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("mime_type", "expected"),
+    [
+        (
+            "application/unknown",
+            ArgumentErrorFields("mime_type", "one of: the allowed values", "str", ToolArgumentErrorCategory.MODEL_VALIDATION),
+        ),
+        (
+            5,
+            ArgumentErrorFields(
+                "create_blob arguments",
+                "object conforming to CreateBlobArgumentsModel",
+                "ValidationError",
+                ToolArgumentErrorCategory.MODEL_VALIDATION,
+            ),
+        ),
+    ],
+)
+def test_create_blob_preserves_field_specific_model_diagnostic(mime_type: str | int, expected: ArgumentErrorFields, tmp_path: Path) -> None:
+    engine = create_session_engine("sqlite://")
+    try:
+        context = replace(_trained_context(data_dir=tmp_path), session_engine=engine)
+        with pytest.raises(ToolArgumentError) as caught:
+            call_declared_tool("create_blob", {"filename": "note.txt", "content": "note", "mime_type": mime_type}, _empty_state(), context)
+    finally:
+        engine.dispose()
+    assert ArgumentErrorFields.from_error(caught.value) == expected
 
 
 @pytest.mark.parametrize(("contract", "payload"), _CASES)
@@ -192,14 +250,14 @@ def test_actual_list_producers_preserve_legacy_roots_and_order(empty: bool) -> N
         return blobs._BlobListRead(records=records, matching_total=len(records), ready_only=ready_only)
 
     with patch.object(blobs, "_sync_read_blob_list", autospec=True, return_value=listing(ready_only=False)) as read:
-        result = blobs._handle_list_blobs({}, _empty_state(), context)
+        result = call_declared_tool("list_blobs", {}, _empty_state(), context)
         assert read.call_args.kwargs == {"ready_only": False}
     contract = blobs._LIST_BLOBS_DECLARATION.response_contract
     assert contract is blobs._BLOB_INVENTORY_RESPONSE
     assert json.dumps(contract.admit(result.data).to_wire()) == json.dumps(inventory)
     assert result.post_call_hints == ()
     with patch.object(blobs, "_sync_read_blob_list", autospec=True, return_value=listing(ready_only=True)) as read:
-        result = blobs._handle_list_composer_blobs({}, _empty_state(), context)
+        result = call_declared_tool("list_composer_blobs", {}, _empty_state(), context)
         assert read.call_args.kwargs == {"ready_only": True}
     assert result.post_call_hints == ()
     contract = blobs._LIST_COMPOSER_BLOBS_DECLARATION.response_contract
@@ -216,7 +274,7 @@ def test_actual_content_producer_preserves_truncation_and_origin_pair(large: boo
     text = "x" * 50001 if large else "\u03b1\ntext"
     record = {**_RECORD, "created_by": created_by, "size_bytes": len(text.encode())}
     with patch.object(blobs, "_locked_read_ready_blob", autospec=True, return_value=(record, text.encode())):
-        result = blobs._execute_get_blob_content({"blob_id": _ID}, _empty_state(), context)
+        result = call_declared_tool("get_blob_content", {"blob_id": _ID}, _empty_state(), context)
     contract = blobs._GET_BLOB_CONTENT_DECLARATION.response_contract
     assert contract is blobs._BLOB_CONTENT_RESPONSE
     wire = contract.admit(result.data).to_wire()
@@ -250,7 +308,7 @@ def test_actual_metadata_producer_preserves_explicit_null(pending: bool) -> None
     context = _trained_context(session_id="response", session_engine=create_session_engine("sqlite://"))
     record = {**_RECORD, "content_hash": None, "status": "pending"} if pending else _RECORD
     with patch.object(blobs, "_sync_get_blob", autospec=True, return_value=record):
-        result = blobs._handle_get_blob_metadata({"blob_id": _ID}, _empty_state(), context)
+        result = call_declared_tool("get_blob_metadata", {"blob_id": _ID}, _empty_state(), context)
     contract = blobs._GET_BLOB_METADATA_DECLARATION.response_contract
     assert contract is blobs._BLOB_METADATA_RESPONSE
     assert json.dumps(contract.admit(result.data).to_wire()) == json.dumps(deep_thaw(result.data))
@@ -270,7 +328,7 @@ def test_complete_selected_page_bound_includes_variable_metadata(filename_chars:
     )
     record = {**_RECORD, "filename": "🙂" * filename_chars}
     with patch.object(blobs, "_locked_read_ready_blob", autospec=True, return_value=(record, b"x" * 50_001)):
-        result = blobs._execute_get_blob_content({"blob_id": _ID}, _empty_state(), context)
+        result = call_declared_tool("get_blob_content", {"blob_id": _ID}, _empty_state(), context)
     if filename_chars >= 1_000:
         assert not result.success
         assert result.data is None

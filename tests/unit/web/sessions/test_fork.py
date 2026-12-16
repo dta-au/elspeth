@@ -14,10 +14,11 @@ from unittest.mock import patch
 import pytest
 import structlog
 from fastapi import FastAPI
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, null, select, text, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import StorageAccountingUnavailableError
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.middleware import get_current_user
@@ -31,6 +32,8 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     blobs_table,
     chat_messages_table,
+    composition_states_table,
+    interpretation_events_table,
     message_ingress_receipts_table,
     session_operation_fences_table,
     session_operation_receipts_table,
@@ -50,6 +53,7 @@ from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.schemas import ForkSessionResponse
 from elspeth.web.sessions.service import SessionServiceImpl
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers.session_fences import create_blob_under_fence, read_blob_content_under_fence
@@ -150,6 +154,76 @@ class TestForkSession:
     """Tests for SessionServiceImpl.fork_session."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "envelope",
+        [
+            pytest.param({"_version": True, "data": []}, id="boolean-version"),
+            pytest.param({"_version": 1.0, "data": []}, id="float-version"),
+            pytest.param({"_version": 1, "data": [], "extra": None}, id="extra-field"),
+            pytest.param({"_version": 1, "data": None}, id="wrapped-null"),
+        ],
+    )
+    async def test_fork_refuses_a_noncanonical_state_envelope_without_staging(self, service, engine, envelope: object) -> None:
+        session = await service.create_session("alice", "Parent", "local")
+        saved = await service.save_composition_state(
+            session.id, CompositionStateData(metadata_={"name": "Draft", "description": ""}), provenance="session_seed"
+        )
+        message = await service.add_message(
+            session.id, "user", "Continue the draft", composition_state_id=saved.id, writer_principal="route_user_message"
+        )
+        with engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(saved.id)).values(edges=envelope))
+
+        tables = (sessions_table, composition_states_table, chat_messages_table, interpretation_events_table)
+        with engine.connect() as conn:
+            before = tuple(conn.execute(select(table).order_by(table.c.id)).all() for table in tables)
+
+        with pytest.raises(AuditIntegrityError, match="Saved composition state column has"):
+            await _fork_session(
+                service,
+                source_session_id=session.id,
+                fork_message_id=message.id,
+                new_message_content="Continue here instead",
+                user_id="alice",
+                auth_provider_type="local",
+            )
+
+        with engine.connect() as conn:
+            assert tuple(conn.execute(select(table).order_by(table.c.id)).all() for table in tables) == before
+
+    @pytest.mark.asyncio
+    async def test_fork_refuses_populated_singular_source_before_staging_a_child(self, service, engine) -> None:
+        session = await service.create_session("alice", "Parent", "local")
+        source = {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {}}
+        saved = await service.save_composition_state(
+            session.id,
+            CompositionStateData(sources={"primary": source}, metadata_={"name": "Parent", "description": ""}),
+            provenance="session_seed",
+        )
+        message = await service.add_message(
+            session.id, "user", "Read the CSV", composition_state_id=saved.id, writer_principal="route_user_message"
+        )
+        bad_column = envelope_state_column(source)
+        with engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(saved.id)).values(source=bad_column))
+
+        with pytest.raises(AuditIntegrityError, match="populated singular source column"):
+            await _fork_session(
+                service,
+                source_session_id=session.id,
+                fork_message_id=message.id,
+                new_message_content="Read the CSV again",
+                user_id="alice",
+                auth_provider_type="local",
+            )
+
+        with engine.connect() as conn:
+            assert conn.execute(select(sessions_table.c.id)).scalars().all() == [str(session.id)]
+            assert conn.execute(select(composition_states_table.c.id, composition_states_table.c.source)).all() == [
+                (str(saved.id), bad_column)
+            ]
+
+    @pytest.mark.asyncio
     async def test_fork_does_not_copy_private_composer_evidence(self, service) -> None:
         session = await service.create_session("alice", "Private evidence", "local")
         await service.add_message(session.id, "user", "First", writer_principal="route_user_message")
@@ -241,7 +315,8 @@ class TestForkSession:
         state_v1 = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"plugin": "csv", "options": {"path": "data.csv"}},
+                source={"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "data.csv"}},
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -260,8 +335,19 @@ class TestForkSession:
         state_v2 = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"plugin": "json", "options": {"path": "data.json"}},
-                nodes=[{"id": "n1", "plugin": "llm"}],
+                source={"plugin": "json", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "data.json"}},
+                nodes=[
+                    {
+                        "id": "n1",
+                        "node_type": "transform",
+                        "plugin": "llm",
+                        "input": "rows",
+                        "on_success": None,
+                        "on_error": "discard",
+                        "options": {},
+                    }
+                ],
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -303,7 +389,7 @@ class TestForkSession:
         }
         state = await service.save_composition_state(
             session.id,
-            CompositionStateData(sources=sources, is_valid=True),
+            CompositionStateData(sources=sources, metadata_={"name": "Draft", "description": ""}, is_valid=True),
             provenance="session_seed",
         )
         fork_msg = await service.add_message(
@@ -346,7 +432,8 @@ class TestForkSession:
         state_in_a = await service.save_composition_state(
             session_a.id,
             CompositionStateData(
-                source={"plugin": "csv", "options": {"path": "a.csv"}},
+                source={"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "a.csv"}},
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -858,7 +945,8 @@ class TestForkSession:
         state = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"plugin": "csv", "options": {"path": "data.csv"}},
+                source={"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "data.csv"}},
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -916,7 +1004,8 @@ class TestForkSession:
         state = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                sources={"s": {"plugin": "csv", "options": {"path": "x.csv"}}},
+                sources={"s": {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "x.csv"}}},
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
                 composer_meta={"repair_turns_used": 2},
             ),
@@ -1136,6 +1225,134 @@ class TestForkEndpoint:
         )
         assert failing.call_count == 1
         assert len(await service.list_sessions("alice", "local")) == 1
+
+    @pytest.mark.asyncio
+    async def test_fork_from_an_earlier_release_checkpoint_answers_and_repeats_the_earlier_release_409(self, tmp_path) -> None:
+        """The fork point's checkpoint holds a decision review an earlier release wrote, with a term this release does not register.
+
+        The fork is refused as an earlier release's session before an operation
+        is reserved, so the first request and a repeat of the same operation id
+        both answer the earlier-release 409; no child session and no operation
+        row exist.
+        """
+        from elspeth.web.middleware.request_id import RequestIdMiddleware
+        from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+        from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
+
+        app, service, _blob_service = _make_fork_app(tmp_path)
+        app.add_middleware(RequestIdMiddleware)
+        _install_stored_review_handlers(app, tmp_path)
+        session = await service.create_session("alice", "Earlier release", "local")
+        data = earlier_release_state_dict()
+        saved = await service.save_composition_state(
+            session.id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+        )
+        message = await service.add_message(
+            session.id, "user", "Continue the draft", composition_state_id=saved.id, writer_principal="route_user_message"
+        )
+        body = {"operation_id": str(uuid.uuid4()), "from_message_id": str(message.id), "new_message_content": "Continue differently"}
+        client = TestClient(app)
+        first = client.post(f"/api/sessions/{session.id}/fork", json=body)
+        repeat = client.post(f"/api/sessions/{session.id}/fork", json=body)
+
+        assert first.status_code == 409, first.text
+        first_detail = first.json()["detail"]
+        assert type(first_detail.pop("request_id")) is str
+        assert first_detail == EARLIER_RELEASE_PUBLIC_DETAIL
+        assert repeat.status_code == 409, repeat.text
+        repeat_detail = repeat.json()["detail"]
+        assert type(repeat_detail.pop("request_id")) is str
+        assert repeat_detail == EARLIER_RELEASE_PUBLIC_DETAIL
+        assert len(await service.list_sessions("alice", "local")) == 1
+        with service._engine.connect() as conn:
+            assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "damage", ["unreadable_envelope", "malformed_edges", "nontext_checkpoint_term", "cross_session_checkpoint", "null_metadata"]
+    )
+    async def test_fork_from_a_damaged_checkpoint_answers_and_repeats_the_audit_integrity_500(self, tmp_path, damage: str) -> None:
+        """The fork point's checkpoint is unreadable, or belongs to another session.
+
+        The fork route reads the checkpoint before an operation is reserved, so
+        the damaged row fails closed with the audit-integrity 500 on the first
+        request and on a repeat of the same operation id; no child session and
+        no operation row exist.
+        """
+        from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+        from elspeth.web.middleware.request_id import RequestIdMiddleware
+        from tests.helpers.earlier_release_reviews import earlier_release_node
+        from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
+
+        app, service, _blob_service = _make_fork_app(tmp_path)
+        app.add_middleware(RequestIdMiddleware)
+        _install_stored_review_handlers(app, tmp_path)
+        session = await service.create_session("alice", "Damaged", "local")
+        if damage != "cross_session_checkpoint":
+            saved = await service.save_composition_state(
+                session.id, CompositionStateData(metadata_={"name": "Draft", "description": ""}), provenance="session_seed"
+            )
+            message = await service.add_message(
+                session.id, "user", "Continue the draft", composition_state_id=saved.id, writer_principal="route_user_message"
+            )
+            with service._engine.begin() as conn:
+                checkpoint = update(composition_states_table).where(composition_states_table.c.id == str(saved.id))
+                if damage == "nontext_checkpoint_term":
+                    node = earlier_release_node()
+                    node["options"][INTERPRETATION_REQUIREMENTS_KEY][0]["user_term"] = 17
+                    conn.execute(checkpoint.values(nodes=envelope_state_column([node])))
+                elif damage == "null_metadata":
+                    conn.execute(checkpoint.values(metadata_=null()))
+                else:
+                    edges = {"_version": True, "data": []} if damage == "unreadable_envelope" else envelope_state_column({})
+                    conn.execute(checkpoint.values(edges=edges))
+        else:
+            other = await service.create_session("alice", "Other", "local")
+            foreign = await service.save_composition_state(
+                other.id, CompositionStateData(metadata_={"name": "Foreign", "description": ""}), provenance="session_seed"
+            )
+            message = await service.add_message(session.id, "user", "Continue the draft", writer_principal="route_user_message")
+            raw = service._engine.raw_connection()
+            try:
+                cursor = raw.cursor()
+                try:
+                    cursor.execute("PRAGMA foreign_keys=OFF")
+                    cursor.execute("UPDATE chat_messages SET composition_state_id = ? WHERE id = ?", (str(foreign.id), str(message.id)))
+                    raw.commit()
+                    cursor.execute("PRAGMA foreign_keys=ON")
+                    raw.commit()
+                finally:
+                    cursor.close()
+            finally:
+                raw.close()
+        if damage == "null_metadata":
+            history_before = await service.get_state_versions(session.id)
+            messages_before = await service.get_messages(session.id, limit=None)
+        body = {"operation_id": str(uuid.uuid4()), "from_message_id": str(message.id), "new_message_content": "Continue differently"}
+        client = TestClient(app, raise_server_exceptions=False)
+        first = client.post(f"/api/sessions/{session.id}/fork", json=body)
+        repeat = client.post(f"/api/sessions/{session.id}/fork", json=body)
+
+        assert first.status_code == 500, first.text
+        assert first.json()["error_type"] == "audit_integrity_error"
+        assert repeat.status_code == 500, repeat.text
+        assert repeat.json()["error_type"] == "audit_integrity_error"
+        expected_sessions = 2 if damage == "cross_session_checkpoint" else 1
+        assert len(await service.list_sessions("alice", "local")) == expected_sessions
+        with service._engine.connect() as conn:
+            assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
+        if damage == "null_metadata":
+            assert await service.get_state_versions(session.id) == history_before
+            assert await service.get_messages(session.id, limit=None) == messages_before
 
     @pytest.mark.asyncio
     async def test_partial_copy_stale_worker_takeover_completes_without_stale_cleanup(self, tmp_path) -> None:
@@ -1712,12 +1929,15 @@ class TestForkEndpoint:
                 sources={
                     "my_csv": {
                         "plugin": "csv",
+                        "on_success": "rows",
+                        "on_validation_failure": "discard",
                         "options": {
                             "blob_ref": str(blob.id),
                             "path": blob.storage_path,
                         },
                     }
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -1880,10 +2100,13 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {
                         source_key: original_blob.storage_path,
                     },
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -1945,6 +2168,8 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {
                         "path": original_blob.storage_path,
                     },
@@ -1954,6 +2179,9 @@ class TestForkEndpoint:
                         "id": "classify",
                         "node_type": "transform",
                         "plugin": "llm",
+                        "input": "rows",
+                        "on_success": "results",
+                        "on_error": "discard",
                         "options": {"prompt_template": marker},
                     }
                 ],
@@ -1961,9 +2189,11 @@ class TestForkEndpoint:
                     {
                         "name": "results",
                         "plugin": "json",
+                        "on_write_failure": "discard",
                         "options": {"header": marker},
                     }
                 ],
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2003,7 +2233,7 @@ class TestForkEndpoint:
             "encoding": "utf-16",
         }
         assert copied_output_marker == copied_node_marker
-        state_blob_refs = repr((copied_state.source, copied_state.nodes, copied_state.outputs))
+        state_blob_refs = repr((copied_state.sources, copied_state.nodes, copied_state.outputs))
         assert str(original_blob.id) not in state_blob_refs
 
     @pytest.mark.asyncio
@@ -2021,6 +2251,9 @@ class TestForkEndpoint:
                         "id": "classify",
                         "node_type": "transform",
                         "plugin": "llm",
+                        "input": "rows",
+                        "on_success": "results",
+                        "on_error": "discard",
                         "options": {
                             "prompt_template": {
                                 "blob_ref": str(missing_blob_id),
@@ -2030,6 +2263,7 @@ class TestForkEndpoint:
                         },
                     }
                 ],
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2235,8 +2469,11 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {"blob_ref": "not-a-valid-uuid", "path": "/data/x.csv"},
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2290,8 +2527,11 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {"blob_ref": 123, "path": "/data/x.csv"},
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2398,8 +2638,11 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {"blob_ref": str(blob.id), "path": blob.storage_path},
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2583,12 +2826,15 @@ class TestForkEndpoint:
                 sources={
                     "my_csv": {
                         "plugin": "csv",
+                        "on_success": "rows",
+                        "on_validation_failure": "discard",
                         "options": {
                             "blob_ref": str(missing_blob_id),
                             "path": "/data/deleted.csv",
                         },
                     }
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",

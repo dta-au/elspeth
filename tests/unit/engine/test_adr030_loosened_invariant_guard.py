@@ -58,6 +58,7 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import token_work_items_table
 from elspeth.engine.clock import MockClock
@@ -104,6 +105,7 @@ def _build_processor(*, scheduler_lease_owner: str | None) -> tuple[RowProcessor
         run_id=setup.run_id,
         source_node_id=NodeID(setup.source_node_id),
         source_on_success="default",
+        group_bindings=GroupBindingRegistry(bindings=()),
         traversal=DAGTraversalContext(node_step_map={}, node_to_plugin={}, node_to_next={}, coalesce_node_map={}),
         scheduler=setup.factory.scheduler,
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),

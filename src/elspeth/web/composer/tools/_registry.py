@@ -12,7 +12,7 @@ derived projections every consumer reads:
 - ``_TOOL_DEFS_BY_NAME`` — name → ``get_tool_definitions()``-shaped dict.
 - ``_DISCOVERY_TOOLS`` / ``_MUTATION_TOOLS`` / ``_BLOB_DISCOVERY_TOOLS`` /
   ``_BLOB_MUTATION_TOOLS`` / ``_SECRET_DISCOVERY_TOOLS`` /
-  ``_SECRET_MUTATION_TOOLS`` — derived name → handler maps consumed by
+  ``_SECRET_MUTATION_TOOLS`` — derived name → declaration maps consumed by
   ``_dispatch.execute_tool``.
 - ``_DISCOVERY_TOOL_NAMES`` / ``_MUTATION_TOOL_NAMES`` / ...
   ``_CACHEABLE_DISCOVERY_TOOL_NAMES`` / ``_BLOB_STORE_ONLY_MUTATION_TOOL_NAMES``
@@ -32,16 +32,14 @@ from here without cycle:
     plane modules → declarations.py (pure leaf)
     plane modules ← _registry.py (aggregates planes)
     _registry.py ← discovery.py (derives name frozensets)
-    _registry.py ← _dispatch.py (derives handler maps)
+    _registry.py ← _dispatch.py (consumes declaration maps)
     discovery.py ← _dispatch.py
 
 ``request_interpretation_review`` (the session-aware async carve-out) is
 intentionally NOT in ``_REGISTERED_TOOLS`` — see ``declarations.py`` and
 ticket ``elspeth-f5da936747`` for the design rationale. Its
 session-aware classification lives in ``discovery._SESSION_AWARE_TOOL_NAMES``
-as a hand-maintained one-element frozenset; widening
-``ToolDeclaration.handler`` to admit async handlers is deferred to a later
-ticket.
+as a hand-maintained one-element frozenset.
 """
 
 from __future__ import annotations
@@ -51,7 +49,6 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from elspeth.web.composer.response_contracts import ResponseContract
-from elspeth.web.composer.tools._common import ToolHandler
 from elspeth.web.composer.tools.blobs import (
     TOOLS_IN_MODULE as _BLOBS_TOOLS_IN_MODULE,
 )
@@ -145,15 +142,15 @@ _TOOL_DEFS_BY_NAME: Final[Mapping[str, Mapping[str, Any]]] = derive_tool_definit
 
 
 # ---------------------------------------------------------------------------
-# Derived per-kind handler maps (consumed by ``_dispatch.execute_tool``)
+# Derived per-kind declaration maps (consumed by ``_dispatch.execute_tool``)
 # ---------------------------------------------------------------------------
 
-_DISCOVERY_TOOLS: Final[Mapping[str, ToolHandler]] = derive_handler_map_for(_REGISTERED_TOOLS, ToolKind.DISCOVERY)
-_MUTATION_TOOLS: Final[Mapping[str, ToolHandler]] = derive_handler_map_for(_REGISTERED_TOOLS, ToolKind.MUTATION)
-_BLOB_DISCOVERY_TOOLS: Final[Mapping[str, ToolHandler]] = derive_handler_map_for(_REGISTERED_TOOLS, ToolKind.BLOB_DISCOVERY)
-_BLOB_MUTATION_TOOLS: Final[Mapping[str, ToolHandler]] = derive_handler_map_for(_REGISTERED_TOOLS, ToolKind.BLOB_MUTATION)
-_SECRET_DISCOVERY_TOOLS: Final[Mapping[str, ToolHandler]] = derive_handler_map_for(_REGISTERED_TOOLS, ToolKind.SECRET_DISCOVERY)
-_SECRET_MUTATION_TOOLS: Final[Mapping[str, ToolHandler]] = derive_handler_map_for(_REGISTERED_TOOLS, ToolKind.SECRET_MUTATION)
+_DISCOVERY_TOOLS: Final[Mapping[str, ToolDeclaration]] = derive_handler_map_for(_REGISTERED_TOOLS, ToolKind.DISCOVERY)
+_MUTATION_TOOLS: Final[Mapping[str, ToolDeclaration]] = derive_handler_map_for(_REGISTERED_TOOLS, ToolKind.MUTATION)
+_BLOB_DISCOVERY_TOOLS: Final[Mapping[str, ToolDeclaration]] = derive_handler_map_for(_REGISTERED_TOOLS, ToolKind.BLOB_DISCOVERY)
+_BLOB_MUTATION_TOOLS: Final[Mapping[str, ToolDeclaration]] = derive_handler_map_for(_REGISTERED_TOOLS, ToolKind.BLOB_MUTATION)
+_SECRET_DISCOVERY_TOOLS: Final[Mapping[str, ToolDeclaration]] = derive_handler_map_for(_REGISTERED_TOOLS, ToolKind.SECRET_DISCOVERY)
+_SECRET_MUTATION_TOOLS: Final[Mapping[str, ToolDeclaration]] = derive_handler_map_for(_REGISTERED_TOOLS, ToolKind.SECRET_MUTATION)
 
 
 # ---------------------------------------------------------------------------

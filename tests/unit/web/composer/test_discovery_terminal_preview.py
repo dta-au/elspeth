@@ -8,14 +8,17 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.no_tool_policy import AssistantTextSegment, visible_message_segments
+from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.protocol import ComposerConvergenceError
 from elspeth.web.composer.service import (
     _reply_only_messages,
     _reply_only_protocol_echo,
 )
 from elspeth.web.composer.state import OutputSpec, SourceSpec
+from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview
 from elspeth.web.execution.schemas import ValidationResult
 from tests.unit.web.composer._helpers import (
@@ -44,13 +47,19 @@ _USER_QUOTED_JSON = 'The quoted user data {"tool_calls": [{"name": "example"}]} 
 
 
 def test_reply_only_history_preserves_attribution_and_echo_check_needs_internal_provenance() -> None:
+    preview = '{"success": true}'
     history = [
         {
             "role": "assistant",
             "content": "Previewing.",
             "tool_calls": [{"id": "real-preview", "type": "function", "function": {"name": "preview_pipeline", "arguments": "{}"}}],
         },
-        {"role": "tool", "tool_call_id": "real-preview", "content": '{"success": true}'},
+        build_tool_result_message(
+            "real-preview",
+            preview,
+            json_content_parts(preview),
+            ToolResultOrigin("preview_pipeline", ToolResultVariant.COMPLETED),
+        ),
         {"role": "user", "content": _USER_QUOTED_JSON},
     ]
     projected = _reply_only_messages(history)
@@ -59,7 +68,9 @@ def test_reply_only_history_preserves_attribution_and_echo_check_needs_internal_
     assert projected[1]["role"] == "user"
     assert projected[0]["content"].endswith("[End historical tool evidence; this was not a current assistant reply.]")
     assert json.loads(projected[0]["content"].split("\n", 2)[1]) == history[0]
-    assert json.loads(projected[1]["content"].split("\n", 2)[1]) == history[1]
+    quoted_tool = json.loads(projected[1]["content"].split("\n", 2)[1])
+    assert set(quoted_tool) == {"role", "tool_call_id", "content"}
+    assert (quoted_tool["role"], quoted_tool["tool_call_id"], quoted_tool["content"]) == ("tool", "real-preview", preview)
     assert projected[2] == history[2]
     has_tool_protocol = any(row["role"] == "tool" or "tool_calls" in row for row in history)
     user_only_has_tool_protocol = any(row["role"] == "tool" or "tool_calls" in row for row in [history[2]])

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from evals.lib.battery_topology import TNode, Topology
-from evals.lib.scenario_from_example import extract_structural_target
+from evals.lib.scenario_from_example import BUILD_FAILURE_SENTINELS, extract_structural_target
+
+if TYPE_CHECKING:
+    from elspeth.web.catalog.policy_view import PolicyCatalogView
+    from elspeth.web.composer.redaction import SetPipelineArgumentsModel
 
 _REQUIRED_KEYS = (
     "case",
@@ -24,12 +28,6 @@ _REQUIRED_KEYS = (
     "red_criteria",
     "green_criteria",
 )
-# CLOSED criteria vocabularies (spec §2). rgr's open string vocabulary has already drifted three ways; here an
-# unknown key is a load error, so a misspelled criterion can never silently disable a gate.
-GREEN_KEYS: frozenset[str] = frozenset(
-    {"topology_matches_expected", "option_assertions_hold", "must_discover_schema_before_first_mutation", "is_valid"}
-)
-RED_KEYS: frozenset[str] = frozenset({"passivity_phrases", "build_failure_sentinels"})
 _FLOOR_KEYS = ("tool_bearing_calls", "components", "repairs", "backtracks", "derivation", "pre_calibration", "post_calibration")
 _SURFACE_KEYS = ("required", "classifier_decision")
 
@@ -45,6 +43,39 @@ class Floor:
     post_calibration: int | None
 
 
+@dataclass(frozen=True)
+class GreenCriteria:
+    topology_matches_expected: bool = True
+    must_discover_schema_before_first_mutation: bool = True
+    is_valid: bool = True
+
+
+def _load_criteria(path: Path, red: dict[str, Any], green: dict[str, Any]) -> GreenCriteria:
+    """Check the policy recorded in the historical files and retain the switches the scorer uses."""
+    if not isinstance(red, dict) or not isinstance(green, dict):
+        raise ValueError(f"{path}: red_criteria and green_criteria must be objects")
+    fixed_red = {"passivity_phrases", "build_failure_sentinels"}
+    green_switches = {f.name for f in fields(GreenCriteria)}
+    unknown = (red.keys() - fixed_red) | (green.keys() - green_switches - {"option_assertions_hold"})
+    if unknown:
+        raise ValueError(f"{path}: unknown criteria keys {sorted(unknown)}")
+    if red.get("passivity_phrases", "rgr_default") != "rgr_default":
+        raise ValueError(f"{path}: passivity_phrases must select rgr_default")
+    if "build_failure_sentinels" in red:
+        sentinels = red["build_failure_sentinels"]
+        if (
+            not isinstance(sentinels, list)
+            or not all(isinstance(s, str) for s in sentinels)
+            or tuple(s.lower() for s in sentinels) != BUILD_FAILURE_SENTINELS
+        ):
+            raise ValueError(f"{path}: build_failure_sentinels must match the shared scoring vocabulary")
+    if any(not isinstance(v, bool) for v in green.values()):
+        raise ValueError(f"{path}: green_criteria values must be booleans")
+    if green.get("option_assertions_hold", True) is False:
+        raise ValueError(f"{path}: option_assertions_hold must be true because topology matching enforces every option assertion")
+    return GreenCriteria(**{k: v for k, v in green.items() if k in green_switches})
+
+
 @dataclass
 class Scenario:
     case: str
@@ -57,8 +88,7 @@ class Scenario:
     expected_topology: dict[str, Any]
     option_assertions: list[list[Any]]
     floor: Floor
-    red_criteria: dict[str, Any]
-    green_criteria: dict[str, Any]
+    green_criteria: GreenCriteria
     path: Path = field(default_factory=Path)
 
 
@@ -75,14 +105,6 @@ def load_scenario(path: Path) -> Scenario:
     smissing = [k for k in _SURFACE_KEYS if k not in surface]
     if smissing:
         raise ValueError(f"{path}: surface missing keys {smissing}")
-    bad_green = sorted(set(doc["green_criteria"]) - GREEN_KEYS)
-    bad_red = sorted(set(doc["red_criteria"]) - RED_KEYS)
-    if bad_green or bad_red:
-        raise ValueError(
-            f"{path}: unknown criteria keys green={bad_green} red={bad_red} (closed vocabulary: {sorted(GREEN_KEYS)} / {sorted(RED_KEYS)})"
-        )
-    if any(not isinstance(v, bool) for v in doc["green_criteria"].values()):
-        raise ValueError(f"{path}: green_criteria values must be booleans")
     return Scenario(
         case=str(doc["case"]),
         example=doc["example"],
@@ -94,8 +116,7 @@ def load_scenario(path: Path) -> Scenario:
         expected_topology=dict(doc["expected_topology"]),
         option_assertions=[list(a) for a in doc["option_assertions"]],
         floor=Floor(**{k: floor_doc[k] for k in _FLOOR_KEYS}),
-        red_criteria=dict(doc["red_criteria"]),
-        green_criteria=dict(doc["green_criteria"]),
+        green_criteria=_load_criteria(path, doc["red_criteria"], doc["green_criteria"]),
         path=Path(path),
     )
 
@@ -116,12 +137,20 @@ def topology_from_dict(d: Mapping[str, Any]) -> Topology:
     return Topology(nodes, edges)
 
 
-def validate_canonical_arguments(args: Mapping[str, Any]) -> None:
-    """Same two checks the parity fixtures get: schema + trained-operator plugin availability."""
+def trained_operator_catalog() -> PolicyCatalogView:
     from elspeth.web.catalog.policy_view import PolicyCatalogView
-    from elspeth.web.composer.redaction import SetPipelineArgumentsModel
     from elspeth.web.dependencies import create_catalog_service
-    from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
+    from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    return PolicyCatalogView.for_trained_operator(catalog, snapshot)
+
+
+def validate_canonical_arguments(args: Mapping[str, Any], *, catalog: PolicyCatalogView | None = None) -> SetPipelineArgumentsModel:
+    """Validate argument shape and plugin availability for a battery or parity fixture."""
+    from elspeth.web.composer.redaction import SetPipelineArgumentsModel
+    from elspeth.web.plugin_policy.models import PluginId
 
     model = SetPipelineArgumentsModel.model_validate(dict(args))
     # A pipeline needs a terminal sink, but NOT a node: an ``llm`` source wired straight to a sink is a
@@ -129,9 +158,7 @@ def validate_canonical_arguments(args: Mapping[str, Any]) -> None:
     # passthrough into that scenario's canonical payload that no faithful live run would ever author.
     if not model.outputs:
         raise ValueError("canonical_arguments must declare at least one output")
-    catalog = create_catalog_service()
-    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
-    view = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    view = trained_operator_catalog() if catalog is None else catalog
     refs: set[PluginId] = set()
     if model.source is not None:
         refs.add(PluginId("source", model.source.plugin))
@@ -147,6 +174,7 @@ def validate_canonical_arguments(args: Mapping[str, Any]) -> None:
         reason = view.unavailable_reason(plugin_id)
         if reason is not None:
             raise ValueError(f"plugin {plugin_id} unavailable to a trained operator ({reason})")
+    return model
 
 
 def extractor_cross_check(scenario: Scenario, repo_root: Path) -> list[str]:
@@ -173,5 +201,6 @@ __all__ = [
     "load_scenario",
     "topology_from_dict",
     "topology_to_dict",
+    "trained_operator_catalog",
     "validate_canonical_arguments",
 ]

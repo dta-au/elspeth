@@ -17,7 +17,7 @@ from elspeth.core.secrets import (
 from elspeth.core.template_materialization import FILE_BACKED_TEMPLATE_OPTION_REGISTRY, TemplateOptionMaterializer
 from elspeth.plugins.infrastructure.base import BaseSink, BaseSource, BaseTransform
 from elspeth.plugins.infrastructure.manager import PluginManager
-from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
+from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields, emitted_option_values_for_secret_placement
 
 BuiltinPluginClass = type[BaseSource] | type[BaseTransform] | type[BaseSink]
 
@@ -230,6 +230,7 @@ def parse_and_validate_example(reference: BuiltinReference) -> None:
     secret_ref_violations = collect_disallowed_secret_ref_markers(
         options,
         additional_allowed_fields=plugin_specific_credential_fields,
+        emitted_option_values=emitted_option_values_for_secret_placement(reference.kind, plugin_cls.name, options),
     )
     assert not secret_ref_violations, (
         f"{plugin_cls.name}.example_use contains secret refs in disallowed fields: "

@@ -146,6 +146,7 @@ from elspeth.web.execution.validation import validate_pipeline
 from elspeth.web.execution.websocket_ticket import WebSocketTicketStore
 from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
 from elspeth.web.external_state_startup import _CONNECT_TIMEOUT_SECONDS
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.key_derivation import (
     derive_binding_generation_key,
     derive_rate_limit_key,
@@ -2076,6 +2077,20 @@ def _create_app(
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=[
+            "Accept-Ranges",
+            "Content-Disposition",
+            "Content-Range",
+            "Retry-After",
+            "WWW-Authenticate",
+            "X-Content-SHA256",
+            "X-Elspeth-End-Review-Rows-Omitted",
+            "X-Elspeth-Instance",
+            "X-ELSPETH-Plugin-Snapshot",
+            "X-Preview-Limit",
+            "X-Preview-Truncated",
+            "X-Request-ID",
+        ],
     )
 
     # Request-id middleware registered AFTER CORS so it runs outermost
@@ -2946,6 +2961,10 @@ def _create_app(
         if isinstance(selected, StarletteHTTPException):
             return await handle_http_exception(request, selected)
         return JSONResponse(status_code=projected.http_status, content=projected.body)
+
+    @app.exception_handler(EarlierReleaseStoredDataError)
+    async def handle_earlier_release_stored_data(request: Request, exc: EarlierReleaseStoredDataError) -> Response:
+        return await handle_http_exception(request, HTTPException(status_code=409, detail=exc.http_detail()))
 
     @app.get("/api/health")
     async def health() -> dict[str, str]:

@@ -13,6 +13,7 @@ from elspeth.plugins.transforms.value_transform import ValueTransform
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.catalog.routes import catalog_router
+from elspeth.web.catalog.schemas import PluginKind
 from elspeth.web.catalog.service import CatalogServiceImpl
 from elspeth.web.config import WebSettings
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
@@ -263,6 +264,27 @@ class TestGetSchema:
         response = client.get("/api/catalog/transforms/azure_prompt_shield/schema")
         assert response.status_code == 404
         assert "azure_prompt_shield" not in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "name"),
+    [("source", "sources", "csv"), ("transform", "transforms", "field_mapper"), ("sink", "sinks", "csv")],
+)
+def test_catalog_http_projects_all_hint_texts_in_order(
+    client: TestClient, catalog: CatalogServiceImpl, kind: PluginKind, path: str, name: str
+) -> None:
+    owned = catalog.get_schema(kind, name)
+    assert owned.composer_hints
+    expected = [hint.text for hint in owned.composer_hints]
+
+    listing = client.get(f"/api/catalog/{path}")
+    detail = client.get(f"/api/catalog/{path}/{name}/schema")
+    assert listing.status_code == detail.status_code == 200
+    summary = next(item for item in listing.json() if item["name"] == name)
+    assert summary["composer_hints"] == detail.json()["composer_hints"] == expected
+    if kind == "source":
+        assert any(hint.requires_tools == frozenset({"inspect_source"}) for hint in owned.composer_hints)
+    assert owned.model_dump()["composer_hints"] == [hint.to_wire() for hint in owned.composer_hints]
 
 
 def test_policy_and_catalog_responses_are_private_and_fingerprinted(client: TestClient) -> None:

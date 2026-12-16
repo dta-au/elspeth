@@ -275,6 +275,7 @@ def test_postgres_validation_error_link_is_compare_and_set(
                 source_row_index=index,
                 ingest_sequence=index,
                 row={"candidate": index},
+                substitutions=(),
                 validation_error_id=error_id,
                 quarantine_sink="quarantine_sink",
                 quarantine_error="invalid row",

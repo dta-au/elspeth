@@ -40,7 +40,6 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
-    ServerStagedRequiredControlUserTerm,
     parse_interpretation_requirements,
     project_planner_context_interpretation_requirement,
 )
@@ -341,6 +340,21 @@ def test_authoring_serializer_fails_loudly_on_owned_requirement_contract_violati
     )
 
     with pytest.raises(TypeError):
+        common_tools._serialize_authoring_options({})
+
+
+@pytest.mark.parametrize("malformed", [None, 7, {"unexpected": "row"}, "not an array"])
+def test_authoring_serializer_refuses_non_array_owned_requirements(
+    monkeypatch: pytest.MonkeyPatch,
+    malformed: object,
+) -> None:
+    monkeypatch.setattr(
+        common_tools,
+        "serialize_authoring_review_options",
+        lambda _options: {INTERPRETATION_REQUIREMENTS_KEY: malformed},
+    )
+
+    with pytest.raises(TypeError, match="Authoring interpretation requirements must be an array"):
         common_tools._serialize_authoring_options({})
 
 
@@ -1015,12 +1029,16 @@ def test_runtime_guard_rejects_unregistered_pipeline_decision_with_bounded_repai
         tool_name="upsert_node",
     )
 
+    from elspeth.web.interpretation_state import RAW_HTML_CLEANUP_USER_TERM, composer_pipeline_decision_user_term_error
+
+    # The guard returns the registry authority's own guidance for this site,
+    # and a registered term at the same site passes.
     assert error is not None
-    assert "pipeline_decision user_term is not registered" in error
-    assert "closest registered term: 'drop_raw_html_fields'" in error
-    assert "prompt_injection_shield_recommendation" in error
-    assert "web_scrape_http_identity" in error
-    assert "required_control_auto_wired" not in error
+    assert error == composer_pipeline_decision_user_term_error(
+        user_term="drop_raw_extracted_fields", context=f"upsert_node options.{INTERPRETATION_REQUIREMENTS_KEY}[0]"
+    )
+    registered = {"kind": "pipeline_decision", "user_term": RAW_HTML_CLEANUP_USER_TERM, "draft": "Drop extracted document fields."}
+    assert _runtime_owned_llm_option_error("passthrough", {INTERPRETATION_REQUIREMENTS_KEY: [registered]}, tool_name="upsert_node") is None
 
 
 def test_runtime_guard_keeps_non_pipeline_user_terms_open() -> None:
@@ -1039,43 +1057,6 @@ def test_runtime_guard_keeps_non_pipeline_user_terms_open() -> None:
     )
 
     assert error is None
-
-
-def test_runtime_guard_preserves_nominal_server_staged_required_control_authority() -> None:
-    error = _runtime_owned_llm_option_error(
-        "passthrough",
-        {
-            INTERPRETATION_REQUIREMENTS_KEY: [
-                {
-                    "kind": "pipeline_decision",
-                    "user_term": ServerStagedRequiredControlUserTerm("required_control_auto_wired"),
-                    "draft": "The server inserted the required control.",
-                }
-            ]
-        },
-        tool_name="required_control_finalizer",
-    )
-
-    assert error is None
-
-
-def test_runtime_guard_rejects_plain_required_control_term_as_server_owned() -> None:
-    error = _runtime_owned_llm_option_error(
-        "passthrough",
-        {
-            INTERPRETATION_REQUIREMENTS_KEY: [
-                {
-                    "kind": "pipeline_decision",
-                    "user_term": "required_control_auto_wired",
-                    "draft": "The model claims it inserted the required control.",
-                }
-            ]
-        },
-        tool_name="upsert_node",
-    )
-
-    assert error is not None
-    assert "server-owned user_term 'required_control_auto_wired'" in error
 
 
 @pytest.mark.parametrize(
@@ -1101,10 +1082,17 @@ def test_every_node_writer_rejects_unregistered_pipeline_decision_before_publica
 
     assert result.success is False, (writer, result.to_dict())
     assert result.updated_state is state
-    assert "pipeline_decision user_term is not registered" in result.validation.errors[0].message
-    assert "closest registered term: 'drop_raw_html_fields'" in result.validation.errors[0].message
-    assert "required_control_auto_wired" not in result.validation.errors[0].message
+    rejected = result.validation.errors[0]
+    assert (rejected.error_code, rejected.component) == ("interpretation_requirements_invalid", "rejected_mutation")
     assert state.nodes == result.updated_state.nodes
+
+    # Control: the same call with a registered term is not refused for its requirements.
+    from elspeth.web.interpretation_state import RAW_HTML_CLEANUP_USER_TERM
+
+    registered, _ = _node_writer_result(
+        writer, "passthrough", [{**requirements[0], "user_term": RAW_HTML_CLEANUP_USER_TERM}], catalog=catalog
+    )
+    assert "interpretation_requirements_invalid" not in {entry.error_code for entry in registered.validation.errors}
 
 
 @pytest.mark.parametrize(
@@ -1416,7 +1404,6 @@ def test_public_composition_mutations_reject_preexisting_output_review_metadata(
 
 
 def test_composition_gate_registry_covers_every_public_state_mutation() -> None:
-    from elspeth.web.composer.redaction import SetPipelineArgumentsModel
     from elspeth.web.composer.tools._registry import (
         _MUTATION_TOOL_NAMES,
         _REGISTERED_TOOLS,
@@ -1424,18 +1411,13 @@ def test_composition_gate_registry_covers_every_public_state_mutation() -> None:
         resolve_tool_effects,
     )
     from elspeth.web.composer.tools.declarations import EffectDomain
+    from tests.unit.web.composer.test_tool_path_parity import FIXTURES
 
-    pipeline_arguments = {
-        "source": {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard"},
-        "nodes": [],
-        "edges": [],
-        "outputs": [],
-    }
-    SetPipelineArgumentsModel.model_validate(pipeline_arguments)
+    arguments_by_name = {fixture.tool_name: fixture.valid_arguments for fixture in FIXTURES}
     covered = frozenset(
         decl.name
         for decl in _REGISTERED_TOOLS
-        if EffectDomain.GRAPH in resolve_tool_effects(decl.name, pipeline_arguments if decl.name == "set_pipeline" else {}).domains
+        if EffectDomain.GRAPH in resolve_tool_effects(decl.name, arguments_by_name[decl.name]).domains
     )
 
     assert covered == (

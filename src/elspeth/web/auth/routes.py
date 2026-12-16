@@ -26,7 +26,7 @@ from elspeth.core.url_validation import validate_credential_safe_https_url
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError, run_auth_audit_in_worker, run_sync_in_worker
 from elspeth.web.auth.audit import AuthAuditWriter, classify_authentication_failure
 from elspeth.web.auth.local import LocalAuthProvider, LocalAuthRegistrationConflict, bcrypt_password_bytes
-from elspeth.web.auth.middleware import get_current_user
+from elspeth.web.auth.middleware import get_current_user, user_bearer
 from elspeth.web.auth.models import AuthenticationError, AuthProviderUnavailable, IdentityClaims, UserIdentity
 from elspeth.web.auth.protocol import AuthProvider, CredentialAuthProvider
 from elspeth.web.auth.sso import (
@@ -473,7 +473,7 @@ def create_auth_router() -> APIRouter:
         _mark_sensitive_auth_response_uncacheable(response)
         return TokenResponse(access_token=token)
 
-    @router.post("/token", response_model=TokenResponse)
+    @router.post("/token", response_model=TokenResponse, dependencies=[Depends(user_bearer)])
     async def refresh_token(
         request: Request,
         response: Response,
@@ -516,7 +516,7 @@ def create_auth_router() -> APIRouter:
         _mark_sensitive_auth_response_uncacheable(response)
         return TokenResponse(access_token=new_token)
 
-    @router.post("/logout", status_code=204, response_class=Response)
+    @router.post("/logout", status_code=204, response_class=Response, dependencies=[Depends(user_bearer)])
     async def logout(request: Request) -> Response:
         """Revoke the bearer family for every provider, then record logout.
 

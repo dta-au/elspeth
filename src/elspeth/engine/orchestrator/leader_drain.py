@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
     from elspeth.engine.orchestrator.ports import EndOfInputBarrierProcessorPort, LateWorkDrainPort
     from elspeth.engine.orchestrator.run_context_factory import RunContextFactory
+    from elspeth.engine.orchestrator.run_mode_policy import AdmittedRun
     from elspeth.engine.orchestrator.run_state import (
         GraphArtifacts,
         PendingTokenMap,
@@ -108,6 +109,7 @@ class LeaderDrainCoordinator:
         graph: ExecutionGraph,
         settings: ElspethSettings | None = None,
         *,
+        admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
         shutdown_event: threading.Event | None = None,
         coordination_token: CoordinationToken,
@@ -135,8 +137,6 @@ class LeaderDrainCoordinator:
             ``Orchestrator._register_graph_nodes_and_edges`` delegator so
             instance-level stubs on the orchestrator keep intercepting.
         """
-        self._checkpoints.set_active_graph(graph)
-
         # F1 design D4: sequence-0 run-start checkpoint. Written before any
         # source iteration so every checkpointing-enabled run carries a
         # topology baseline; a run with NO checkpoint row then genuinely
@@ -161,6 +161,7 @@ class LeaderDrainCoordinator:
             settings,
             artifacts,
             payload_store,
+            admitted_run=admitted_run,
             shutdown_event=shutdown_event,
             coordination_token=coordination_token,
         )
@@ -205,18 +206,8 @@ class LeaderDrainCoordinator:
             source_items = tuple(artifacts.source_id_map.items())
             for source_ordinal, (source_name, source_id) in enumerate(source_items):
                 active_source = config.sources[source_name]
-                source_loop_ctx = LoopContext(
-                    counters=loop_ctx.counters,
-                    pending_tokens=loop_ctx.pending_tokens,
-                    processor=loop_ctx.processor,
-                    ctx=loop_ctx.ctx,
-                    config=config,
-                    agg_transform_lookup=loop_ctx.agg_transform_lookup,
-                    coalesce_executor=loop_ctx.coalesce_executor,
-                    coalesce_node_map=loop_ctx.coalesce_node_map,
-                )
                 loop_result = self._source_driver.run_main_processing_loop(
-                    source_loop_ctx,
+                    loop_ctx,
                     factory,
                     run_id,
                     source_id,
@@ -302,6 +293,9 @@ class LeaderDrainCoordinator:
             # by a track_operation call in SinkExecutor. A boundary violation
             # that raises before the effect is reserved records its own failed
             # sink_write operation instead (elspeth-207c9fbb0b).
+            on_token_written_factory = self._checkpoints.make_checkpoint_after_sink_factory(
+                run_ctx.processor, coordination_token=coordination_token
+            )
             self._sink_flush.flush_and_write_sinks(
                 factory,
                 run_id,
@@ -309,9 +303,7 @@ class LeaderDrainCoordinator:
                 artifacts.sink_id_map,
                 artifacts.edge_map,
                 loop_result.interrupted,
-                on_token_written_factory=self._checkpoints.make_checkpoint_after_sink_factory(
-                    run_ctx.processor, coordination_token=coordination_token
-                ),
+                on_token_written_factory=on_token_written_factory,
                 scheduler_terminalizer=run_ctx.processor,
                 check_coordination_latch=check_coordination_latch,
                 coordination_token=coordination_token,
@@ -350,9 +342,7 @@ class LeaderDrainCoordinator:
                             artifacts.sink_id_map,
                             artifacts.edge_map,
                             interrupted_by_shutdown=interrupted_by_shutdown,
-                            on_token_written_factory=self._checkpoints.make_checkpoint_after_sink_factory(
-                                run_ctx.processor, coordination_token=coordination_token
-                            ),
+                            on_token_written_factory=on_token_written_factory,
                             scheduler_terminalizer=run_ctx.processor,
                             check_coordination_latch=check_coordination_latch,
                             coordination_token=coordination_token,
@@ -435,7 +425,6 @@ class LeaderDrainCoordinator:
 
         finally:
             cleanup_plugins(config, run_ctx.ctx, include_source=True, pending_exc=cleanup_pending_exc)
-            self._checkpoints.set_active_graph(None)
 
         return loop_ctx.counters.to_run_result(run_id, status=RunStatus.RUNNING)
 
@@ -478,8 +467,9 @@ def _record_cut_end_of_input_pass(processor: EndOfInputBarrierProcessorPort) -> 
     """Record that a stop cut the end-of-input pass while the run still owed work.
 
     The run's own durable state decides: waiting rows, barrier holds,
-    aggregation buffers, group losses no closer has answered, and groups with
-    no members awaiting a verdict. A pipeline that merely has a collector owes
+    aggregation buffers, group losses no closer has answered, groups with no
+    members awaiting a verdict, and parked group failures whose enclosing
+    member has no loss yet. A pipeline that merely has a collector owes
     nothing by that fact alone.
     """
     if processor.owed_barrier_work().any:
@@ -509,12 +499,17 @@ def run_end_of_input_barrier_flush(
     worker-pool slices (4/5).
 
     Step 3 — loop ``{ journal-first intake -> trigger evaluation
-    (END_OF_SOURCE) -> flush }`` until no BLOCKED barrier holds remain: a
-    flush output can itself block at a downstream barrier (passthrough
-    members feeding a coalesce, coalesce merges feeding an aggregation), so
-    one pass is not exhaustive. Late-branch rejections are journal-released
-    INSIDE the loop by the intake's §E.3a arm. Terminates because step 2
-    guarantees nothing outside the loop can newly ``mark_blocked``.
+    (END_OF_SOURCE) -> flush }`` until no BLOCKED barrier holds remain and
+    no group failure is still owed to its enclosing closer: a flush output
+    can itself block at a downstream barrier (passthrough members feeding a
+    coalesce, coalesce merges feeding an aggregation), so one pass is not
+    exhaustive. While a failure is owed, the round runs its intake and skips
+    the forced coalesce and row_union flush. Late-branch rejections are
+    journal-released INSIDE the loop by the intake's §E.3a arm. In a solo
+    drain (N=1), intake makes progress by consuming eligible owed work:
+    replaying losses and resolving settled failure notes. A loss staged in
+    one pass can be replayed in a later pass. ``escalation_fixpoint_bound``
+    caps the number of rounds, and exhausting it raises an invariant error.
     """
     row_union_executor = processor.row_union_executor
     collector_executor = processor.collector_executor
@@ -535,6 +530,7 @@ def run_end_of_input_barrier_flush(
         )
 
     flush_iteration_bound = config.escalation_fixpoint_bound
+    coalesce_nodes = dict(coalesce_node_map)
     for _ in range(flush_iteration_bound):
         if shutdown_requested(ctx.shutdown_event):
             _record_cut_end_of_input_pass(processor)
@@ -573,10 +569,17 @@ def run_end_of_input_barrier_flush(
                         f"These tokens would never reach a terminal state."
                     )
 
+        # Defer forced closes while escalation is owed. Intake replays losses
+        # before staging new ones, so a newly staged loss can be replayed on
+        # a later pass. Forcing the enclosing group first can give it an
+        # incomplete verdict before it accounts for the lost member.
+        if processor.owes_escalation():
+            continue
+
         if coalesce_executor is not None:
             flush_coalesce_pending(
                 coalesce_executor=coalesce_executor,
-                coalesce_node_map=dict(coalesce_node_map),
+                coalesce_node_map=coalesce_nodes,
                 processor=processor,
                 ctx=ctx,
                 counters=counters,
@@ -612,7 +615,9 @@ def run_end_of_input_barrier_flush(
                 # before terminal run accounting, including on resume.
                 intake_results = processor.run_barrier_intake(ctx)
                 accumulate_row_outcomes(intake_results, counters, pending_tokens)
-            if not processor.has_blocked_barrier_work():
+            # The flush above can itself fail a group whose verdict still has
+            # to reach an enclosing closer; the next round's intake carries it.
+            if not processor.has_blocked_barrier_work() and not processor.owes_escalation():
                 return
 
     collector_detail = ""
@@ -620,6 +625,7 @@ def run_end_of_input_barrier_flush(
         collector_detail = f" Collector members still buffered in memory: {collector_executor.buffered_member_count()}."
     raise OrchestrationInvariantError(
         f"End-of-input barrier flush for run '{processor.run_id}' did not converge within "
-        f"{flush_iteration_bound} intake/flush rounds; durable BLOCKED barrier holds remain. "
+        f"{flush_iteration_bound} intake/flush rounds; durable BLOCKED barrier holds or group failures not yet "
+        "carried to their enclosing closer remain. "
         f"Possible barrier cycle or a flush that re-deposits its own inputs.{collector_detail}"
     )

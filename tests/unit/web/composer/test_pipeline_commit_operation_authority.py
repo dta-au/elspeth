@@ -17,6 +17,7 @@ from elspeth.contracts.blobs import InlineCustodyRequest
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -277,6 +278,50 @@ async def test_equal_candidate_only_rejects_after_recovery_integrity(proposal: _
             assert caught.value.invocation is None
         assert recorder.invocations == ()
         assert current.version == 19
+    finally:
+        operations.release(context)
+
+
+@pytest.mark.asyncio
+async def test_required_control_gap_is_refused_before_dispatch(proposal: _Proposal, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The candidate is checked against the current composition for an LLM step
+    # it would leave without a required control, and that refusal is decided
+    # before any dispatch, carrying the bounded message that names the
+    # controls. The check is replaced only to say "this edit opens a gap"; the
+    # whole-graph accept test drives the same arm with a real required-control
+    # policy. Imported here so the module still collects on a release without the typed refusal.
+    from elspeth.web.composer.required_controls import RequiredControlRefusal
+    from elspeth.web.composer.state import MissingRequiredControl
+
+    operations = proposal.service.session_operation_authority
+    context = operations.acquire(
+        session_id=proposal.authority.row.session_id,
+        operation_kind=SessionOperationKind.PROPOSAL,
+        owner_instance_id=proposal.service.session_operation_owner_instance_id,
+        lease_seconds=300,
+    )
+    try:
+        checked: list[tuple[CompositionState | None, CompositionState]] = []
+        missing = (MissingRequiredControl(PluginCapability.CONTENT_SAFETY, ControlRole.OUTPUT, "aws_bedrock_content_safety", 1),)
+
+        def candidate_opens_a_gap(before: CompositionState | None, after: CompositionState, snapshot: Any, catalog: Any) -> Any:
+            checked.append((before, after))
+            return RequiredControlRefusal("Nothing was changed. Named control gap.", missing)
+
+        monkeypatch.setattr(pipeline_commit, "required_control_refusal", candidate_opens_a_gap)
+        recorder = BufferingRecorder()
+        with pytest.raises(PipelineCommitError) as caught:
+            await _prepare(proposal, context, recorder=recorder)
+        assert caught.value.code == "REQUIRED_CONTROLS_CHANGED"
+        assert str(caught.value) == "Nothing was changed. Named control gap."
+        # The typed entries travel to the route's 422 unchanged.
+        assert caught.value.missing_controls is missing
+        assert caught.value.invocation is None
+        ((before, after),) = checked
+        # Before is the empty current composition; after is the proposal's candidate (source to sink "rows").
+        assert before is not None and (dict(before.sources), before.outputs) == ({}, ())
+        assert len(after.sources) == 1 and [output.name for output in after.outputs] == ["rows"]
+        assert recorder.invocations == ()
     finally:
         operations.release(context)
 

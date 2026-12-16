@@ -48,7 +48,6 @@ def test_sink_partial_open_refusal_does_not_cleanup_prior_state(refusal: Excepti
             rows=[first.row_data.to_dict(), second.row_data.to_dict()],
             sink_node_id="sink",
             step_in_pipeline=1,
-            ctx=ctx,
         )
 
     assert propagated.value is refusal

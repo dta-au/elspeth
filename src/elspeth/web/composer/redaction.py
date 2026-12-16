@@ -41,6 +41,7 @@ from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.config import RuntimeNodeName, validate_runtime_node_name
 from elspeth.web.composer.authority_hashing import composer_authority_hash
@@ -177,6 +178,10 @@ _SAFE_PUBLIC_RESPONSE_TEXT_BY_FIELD: Mapping[str, frozenset[str]] = MappingProxy
         # server-authored identifier. Only codes in the emitted-code registry
         # survive; any other value is summarized like free text.
         "error_code": REGISTERED_ERROR_CODES,
+        # A required-control refusal's ``missing_controls[]`` entries name the
+        # control by closed enum values; the selected plugin name is summarized.
+        "control_capability": frozenset(capability.value for capability in PluginCapability),
+        "control_role": frozenset(role.value for role in ControlRole),
     }
 )
 _SAFE_PUBLIC_RESPONSE_INTEGER_FIELDS = frozenset(
@@ -194,6 +199,7 @@ _SAFE_PUBLIC_RESPONSE_INTEGER_FIELDS = frozenset(
         "start_char",
         "end_char",
         "next_offset_chars",
+        "uncovered_llm_steps",
     }
 )
 # Exactly the classes the web ARG_ERROR producers raise, pinned by the
@@ -2332,13 +2338,6 @@ class PromptPartSubstringTarget(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class BlobSubstringTarget(BaseModel):
-    kind: Literal["blob"]
-    blob_id: str
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
 class SubstringEditModel(BaseModel):
     old: Annotated[str, Sensitive(summarizer=_summarize_inline_blob_content)]
     replacement: Annotated[str, Sensitive(summarizer=_summarize_inline_blob_content)]
@@ -2348,7 +2347,7 @@ class SubstringEditModel(BaseModel):
 
 
 class ChangeSubstringArgumentsModel(BaseModel):
-    target: Annotated[NodeOptionSubstringTarget | PromptPartSubstringTarget | BlobSubstringTarget, Field(discriminator="kind")]
+    target: Annotated[NodeOptionSubstringTarget | PromptPartSubstringTarget, Field(discriminator="kind")]
     expected_sha256: str
     expected_state_id: str | None = None
     edits: list[SubstringEditModel] = Field(min_length=1, max_length=32)
@@ -3123,30 +3122,15 @@ def _summarize_blob_content(content: str) -> str:
     return "<redacted-blob-content>"
 
 
-class _AffectedConsumerShadowModel(BaseModel):
-    """Redaction shadow for ``_AffectedConsumer`` (tools/_common.py).
-
-    One pipeline-structural scalar string, the consumer's node id; it carries
-    no operator payload.
-    """
-
-    id: str
-
-    model_config = ConfigDict(extra="forbid")
-
-
 class _GraphRepairSuggestionShadowModel(BaseModel):
     """Redaction shadow for ``_GraphRepairSuggestion`` (tools/_common.py).
 
-    Mirrors a serialized ``graph_repair_suggestions[*]`` dict: the facts of one
-    duplicate consumer. Every field is a structural scalar or a list of
-    :class:`_AffectedConsumerShadowModel`; there is no open-carrier leaf.
+    Mirrors a serialized ``graph_repair_suggestions[*]`` dict. Both fields
+    are scalar strings. Only validation errors name connections and readers.
     """
 
     code: str
-    connection: str
     reason: str
-    affected_consumers: list[_AffectedConsumerShadowModel]
 
     model_config = ConfigDict(extra="forbid")
 
@@ -3237,6 +3221,22 @@ class _CoalesceUnionTypeDetailShadowModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class _MissingRequiredControlShadowModel(BaseModel):
+    """Redaction shadow for ``MissingRequiredControl.to_dict()`` (state.py).
+
+    ``control_capability`` and ``control_role`` are closed enum values that the
+    scalar projection keeps; ``control_plugin`` is summarized like any text;
+    ``uncovered_llm_steps`` is a public count.
+    """
+
+    control_capability: str
+    control_role: str
+    control_plugin: str
+    uncovered_llm_steps: int
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class _ValidationEntryShadowModel(BaseModel):
     """Redaction shadow for ``ValidationEntry.to_dict()`` (state.py).
 
@@ -3269,6 +3269,7 @@ class _ValidationEntryShadowModel(BaseModel):
     row_union_schema: _RowUnionSchemaDetailShadowModel | None = None
     coalesce_union_type: _CoalesceUnionTypeDetailShadowModel | None = None
     rejected_component: str | None = None
+    missing_controls: list[_MissingRequiredControlShadowModel] | None = None
 
     model_config = ConfigDict(extra="forbid")
 

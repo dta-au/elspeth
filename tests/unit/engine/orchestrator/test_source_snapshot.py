@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -48,6 +49,20 @@ def test_snapshot_rejects_oversized_input_before_dispatch() -> None:
     rows = (SourceRow.valid({"query": "x" * 1000}, contract=contract, source_row_index=0),)
     with pytest.raises(ValueError, match="snapshot exceeds"):
         encode_source_snapshot(rows, source_name="primary", max_bytes=100)
+
+
+def test_quarantine_spelling_round_trip_refuses_a_stored_validation_contract() -> None:
+    contract = SchemaContract("OBSERVED", (FieldContract("value", "Value", object, False, "inferred", nullable=True),))
+    row = SourceRow.quarantined(
+        {"value": "bad"}, "invalid", "quarantine", source_row_index=0, validation_error_id="e1", header_contract=contract
+    )
+    encoded = encode_source_snapshot((row,), source_name="primary", max_bytes=4096)
+    assert decode_source_snapshot(encoded, source_name="primary") == (row,)
+    header, row_line = encoded.decode().splitlines()
+    record = checkpoint_loads(row_line)
+    record["contract"] = replace(contract, locked=True).to_checkpoint_format()
+    with pytest.raises(AuditIntegrityError, match="snapshot row is invalid"):
+        decode_source_snapshot(f"{header}\n{checkpoint_dumps(record)}\n".encode(), source_name="primary")
 
 
 def test_snapshot_preserves_distinct_error_identities_for_equal_payloads() -> None:
@@ -102,6 +117,26 @@ def test_snapshot_header_requires_exact_integer_version(version: object) -> None
     else:
         with pytest.raises(AuditIntegrityError, match="identity or version"):
             decode_source_snapshot(content, source_name="primary")
+
+
+def test_snapshot_metadata_requires_decodable_json(tmp_path: Path) -> None:
+    store = FilesystemPayloadStore(tmp_path / "payloads")
+    setup = make_recorder_with_run(payload_store=store)
+    operation = setup.factory.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+    setup.factory.execution.complete_operation(
+        operation.operation_id,
+        "completed",
+        coordination_token=setup.coordination_token,
+        output_data={"source_snapshot_version": 1, "source_snapshot_ref": "snapshot-ref"},
+        duration_ms=0,
+    )
+    record = setup.factory.execution.get_operations_for_run(setup.run_id)[0]
+    factory = MagicMock(spec=RecorderFactory)
+    factory.execution = MagicMock(spec=ExecutionRepository)
+    factory.execution.get_operations_for_run.return_value = [replace(record, output_data_ref=store.store(b"\xff"))]
+
+    with pytest.raises(AuditIntegrityError, match="snapshot metadata is invalid"):
+        load_committed_source_snapshot(factory, store, run_id=setup.run_id, source_id=setup.source_node_id, source_name="primary")
 
 
 @pytest.mark.parametrize("version", [True, 1.0, 1])

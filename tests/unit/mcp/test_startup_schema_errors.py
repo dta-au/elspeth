@@ -111,7 +111,7 @@ async def test_stale_schema_status_tool_returns_mcp_error_result(tmp_path: Path)
     assert "Landscape MCP server cannot open the configured audit database" in message
     assert "Landscape database schema is outdated" in message
     assert "token_outcomes.completed" in message
-    assert "docs/operator/migrations/adr-019.md" in message
+    assert "docs/runbooks/staging-session-db-recreation.md#current-procedure" in message
 
 
 @pytest.mark.asyncio

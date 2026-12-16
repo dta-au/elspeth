@@ -38,6 +38,7 @@ from elspeth.web.sessions.models import (
     session_operation_fences_table,
     session_operation_receipts_table,
 )
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import seed_live_operation_context
 from tests.unit.web.blobs import test_service as service_fixtures
 from tests.unit.web.blobs.test_atomic_deletion_recovery import _fork_cleanup_obligation
@@ -200,7 +201,7 @@ async def test_admission_is_stageable_without_any_resource_effect(
     assert result is None
     assert _resources(db_engine, tmp_path) == before
     # A real writer proves the snapshot oracle sees both metadata and bytes.
-    result = (blobs._execute_update_blob if tool_name == "update_blob" else blobs._execute_delete_blob)(arguments, _empty_state(), context)
+    result = call_declared_tool(tool_name, arguments, _empty_state(), context)
     assert result.success
     assert _resources(db_engine, tmp_path) != before
 
@@ -712,8 +713,11 @@ async def test_admission_effect_oracle_detects_destructive_dispatch_and_changed_
                 if mutation == "handler":
                     # An isolated admission mutant that dispatches the actual
                     # destructive handler trips before it can prepare debt.
-                    blobs._execute_delete_blob(
-                        {"blob_id": str(record.id)}, _empty_state(), _context(blob_service, db_engine, compose_context, tmp_path)
+                    call_declared_tool(
+                        "delete_blob",
+                        {"blob_id": str(record.id)},
+                        _empty_state(),
+                        _context(blob_service, db_engine, compose_context, tmp_path),
                     )
                 else:
                     with db_engine.begin() as connection:

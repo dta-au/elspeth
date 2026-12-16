@@ -101,19 +101,15 @@ class _LLMPolicyComponent:
         freeze_fields(self, "options")
 
 
-def _source_policy_component_id(source_name: object) -> str:
-    """Return a stable, value-safe id for one possibly malformed source key."""
-    if type(source_name) is not str:
-        return "source:<invalid>"
+def _source_policy_component_id(source_name: str) -> str:
+    """Return the stable component id for one source name."""
     return "source" if source_name == "source" else f"source:{source_name}"
 
 
 def _llm_policy_components(state: CompositionState) -> tuple[_LLMPolicyComponent, ...]:
     """Return source-first, stable components for shared LLM egress gates."""
-    source_items = sorted(
-        cast("Mapping[object, Any]", state.sources).items(),
-        key=lambda item: (0, item[0]) if type(item[0]) is str else (1, ""),
-    )
+    # ``CompositionState`` admits only text source names, so a lexical sort is total.
+    source_items = sorted(state.sources.items(), key=lambda item: item[0])
     components = [
         _LLMPolicyComponent(
             component_id=_source_policy_component_id(source_name),

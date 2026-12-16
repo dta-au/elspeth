@@ -37,6 +37,7 @@ from scripts.ci_test_shards import (
     shard_index,
     validate_long_run_shards,
 )
+from tests.unit.cicd.test_workflow_runner_isolation import _interpolate
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # The single CI interpreter lane. It is also the coverage lane, so every
@@ -48,7 +49,15 @@ LANE = "3.14"
 @pytest.fixture(autouse=True)
 def _local_producer_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     # Parent CI/xdist identity must not leak into these synthetic producers.
-    for name in ("GITHUB_ACTIONS", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"):
+    for name in (
+        "CI_CHECKOUT_SHA",
+        "GITHUB_ACTIONS",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_SHA",
+        "GITHUB_RUN_ID",
+        "GITHUB_RUN_ATTEMPT",
+        "GITHUB_JOB",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -67,6 +76,24 @@ def _init_checkout(checkout: Path) -> str:
     commit = evidence_identity(checkout)["tested_commit"]
     assert commit is not None
     return commit
+
+
+@pytest.mark.parametrize("pr_head", ["checkout", "different", None], ids=["head", "wrong-head", "missing-head"])
+def test_evidence_identity_requires_the_pr_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pr_head: str | None) -> None:
+    commit = _init_checkout(tmp_path)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_SHA", "0" * 40 if pr_head == "checkout" else commit)
+    monkeypatch.setenv("GITHUB_RUN_ID", "1234")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    if pr_head is not None:
+        monkeypatch.setenv("CI_CHECKOUT_SHA", commit if pr_head == "checkout" else "0" * 40)
+
+    if pr_head == "checkout":
+        assert evidence_identity(tmp_path) == {"tested_commit": commit, "github_run_id": "1234", "github_run_attempt": "2"}
+    else:
+        with pytest.raises(ValueError, match="expected CI_CHECKOUT_SHA"):
+            evidence_identity(tmp_path)
 
 
 def test_shards_are_stable_disjoint_and_complete() -> None:
@@ -600,6 +627,7 @@ def test_plugin_verifies_native_actions_commit_and_removes_stale_report(tmp_path
     commit = evidence_identity(REPO_ROOT)["tested_commit"]
     environment.update(
         GITHUB_ACTIONS="true",
+        GITHUB_EVENT_NAME="push",
         GITHUB_SHA="0" * 40 if wrong_sha else commit,
         GITHUB_RUN_ID="1234",
         GITHUB_RUN_ATTEMPT="2",
@@ -1903,13 +1931,10 @@ def test_workflow_requires_all_shards_and_combined_unchanged_floors() -> None:
     assert jobs["test"]["env"]["PYTEST_WORKERS"] == "4"
     assert "matrix.shard" in jobs["test"]["env"]["CI_CHECKOUT_PATH"]
     aggregate = jobs["coverage"]
-    assert aggregate["needs"] == ["test", "landscape-proof", "timing-sensitive"]
+    assert aggregate["needs"] == ["release-gate", "test", "landscape-proof", "timing-sensitive"]
     # Runs after failed shards but not after a cancelled run: with always() the
     # job started once a cancelled run's shards finished and held a runner.
-    assert (
-        aggregate["if"]
-        == "${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}"
-    )
+    assert aggregate["if"] == "${{ !cancelled() && (" + jobs["test"]["if"] + ") }}"
     commands = "\n".join(step.get("run", "") for step in aggregate["steps"])
     assert "needs.test.result" in commands
     assert "needs.landscape-proof.result" in commands
@@ -1933,9 +1958,10 @@ def _activation_step(job: dict[str, Any], name: str) -> dict[str, Any]:
 
 def _assert_activation_contract(jobs: dict[str, Any]) -> None:
     caller = jobs["landscape-proof"]
-    assert set(caller) == {"name", "if", "uses"}
+    assert set(caller) == {"name", "if", "needs", "uses"}
     assert caller["uses"] == "./.github/workflows/landscape-long-run.yml"
-    assert caller["if"] == "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+    assert caller["needs"] == ["release-gate"]
+    assert caller["if"] == jobs["test"]["if"]
     for name in ("Run tests with coverage",):
         run = _activation_step(jobs["test"], name)["run"]
         tokens = shlex.split(run.replace("\\\n", " "), comments=True)
@@ -1957,7 +1983,7 @@ def _assert_activation_contract(jobs: dict[str, Any]) -> None:
     assert junit["if"] == "always()"
     assert junit["with"]["name"] == "pytest-junit-${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}"
     aggregate = jobs["coverage"]
-    assert aggregate["needs"] == ["test", "landscape-proof", "timing-sensitive"]
+    assert aggregate["needs"] == ["release-gate", "test", "landscape-proof", "timing-sensitive"]
     gate = _activation_step(aggregate, "Require every test shard and exhaustive proof to pass")
     assert aggregate["steps"][0] is gate
     for producer in ("test", "landscape-proof", "timing-sensitive"):
@@ -2001,7 +2027,7 @@ def _assert_activation_contract(jobs: dict[str, Any]) -> None:
     assert validations == [validation["name"]], f"unexpected evidence validations: {validations}"
     success = jobs["ci-success"]
     assert {"landscape-proof", "timing-sensitive", "coverage"} <= set(success["needs"])
-    assert success["if"] == "always()"
+    assert " ".join(success["if"].split()).startswith("${{ always() && ")
     assert 'if [[ "${{ needs.landscape-proof.result }}" != "success" ]]; then' in _activation_step(success, "Check all jobs passed")["run"]
     assert 'if [[ "${{ needs.timing-sensitive.result }}" != "success" ]]; then' in _activation_step(success, "Check all jobs passed")["run"]
     report = _activation_step(aggregate, "Upload combined coverage report")
@@ -2122,12 +2148,10 @@ def test_native_proof_result_must_succeed_before_evidence_or_ci_success(
 ) -> None:
     job = _activation_workflow_jobs()[job_name]
     run = _activation_step(job, step_name)["run"]
-    run = run.replace("${{ needs." + required_producer + ".result }}", proof_result)
-    for producer in job["needs"]:
-        if producer != required_producer:
-            run = run.replace(f"${{{{ needs.{producer}.result }}}}", "success")
-    assert "${{" not in run
-    completed = subprocess.run(["bash", "-e", "-c", run], capture_output=True, text=True, check=False, timeout=5)
+    needs = {producer: {"result": proof_result if producer == required_producer else "success"} for producer in job["needs"]}
+    run = _interpolate(run, {"needs": needs})
+    env = {**os.environ, "RUN_FULL": "true", "INTEGRATION_SKIP_ALLOWED": "false"}
+    completed = subprocess.run(["bash", "-e", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=5)
     assert completed.returncode == (0 if proof_result == "success" else 1), completed.stdout + completed.stderr
 
 

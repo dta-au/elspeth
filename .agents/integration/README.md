@@ -1,0 +1,224 @@
+# Integration tools
+
+Tools that the integration lead, the register keeper and every agent run against a
+lane folder. `scheduler.py` and `branch-drift.sh` are read-only: they measure; they
+never merge, push, fetch, write a ref or edit a register. `checkins.py set` writes
+the check-in file it is given, and `register_edit.py` writes the register file it
+is given. None is part of the
+product: `.dockerignore` keeps this folder out of the image, and the default
+`pytest tests/` selection does not reach it.
+
+| Tool | What it does |
+|---|---|
+| `scheduler.py` | Landing scheduler. Reads the branch and work-package registers and the `scheduler/*.tsv` side files, runs trial merges in a private object store, and writes `REPORT.md`, `ALERTS.tsv`, `TRANSITIONS.txt` and `last-run.json` into `<lane>/scheduler/`. |
+| `branch-drift.sh` | Compares `BRANCH-REGISTER.md` with local branches and worktrees and writes `BRANCH-DRIFT.md` beside the register. The scheduler runs it on a private copy of the register and folds its sections in as `DRIFT-*` alerts. |
+| `checkins.py` | Updates a named agent's check-in row or lists overdue check-ins. |
+| `register_edit.py` | Updates, inserts or repairs one row in a Markdown register. |
+
+The inputs and the exit codes are described in each tool's own header.
+
+## checkins.py
+
+`set --file PATH --agent NAME --doing TEXT [--every MIN]` updates the agent's
+work and check-in times and prints the row before and after. Both times come
+from the local clock. The next check-in is due in 30 minutes by default.
+`--stood-down WORD` in place of `--doing` records a stand-down and its reason.
+An exclusive `PATH.lock` protects the read, edit, and atomic replacement.
+
+`overdue --file PATH` reads without a lock, skips stood-down agents, and lists
+overdue or unreadable deadlines and a summary. A deadline cell starts with
+`YYYY-MM-DD HH:MM` and a zone word, read as local time; a note may follow it
+after a space. Anything else is unreadable. It uses the local clock by
+default. The controls can give it `--now ISO`.
+
+Exit 0 means success, 1 means overdue rows, 2 means a usage error, and 3 means
+an unreadable or invalid file or deadline, or a tool error.
+
+## register_edit.py
+
+Every operation takes `--file PATH` and optionally `--section S`. The section
+matches the first token of a heading, with an optional trailing dot. Select a
+section when the file has multiple tables.
+
+- `set --key K --column NAME --value V` changes one cell. With `--keep-before`
+  the cell becomes `V Before: <old text>` (just `V` when the old cell is empty).
+  `--replace OLD --with NEW` replaces a substring that occurs exactly once.
+- `add --after K --cell COL=VAL …` inserts a complete row immediately after
+  the anchor.
+- `rewrite --line N --key K --cell COL=VAL …` repairs a row whose raw line
+  starts with `| K |`. Supply every column for `add` and `rewrite`.
+
+`--key-column NAME` overrides the first column as the key. `set --key-token K`
+and `add --after-token K` match a whole whitespace-separated token instead of
+the full cell. Only the header and the edited row are validated because a
+register can contain unrelated malformed rows. `--cell COL=` writes an empty
+cell; `--value` must be nonempty.
+
+Supplied text must not contain a pipe: `--value`, `--replace`, `--with`, each
+`--cell` value, and every key or anchor (`--key`, `--key-token`, `--after`,
+`--after-token`). A pipe, a newline or a carriage return is a usage error
+(exit 2). `branch-drift.sh`, `scheduler.py` and `checkins.py` read the same
+registers and split cells on every pipe, so an escaped pipe written by this
+tool would give them an extra cell. A cell that already holds `\|` is read as
+a literal pipe and written back escaped, so editing another cell of its row
+leaves it intact.
+
+`--file` must not be a symlink (exit 3, before the lock is taken). An
+exclusive lock on `PATH.lock` protects the atomic edit. Each operation prints
+the old and new row only after the file has been replaced.
+
+Exit 0 means success, 2 means a usage error, and 3 means a refused edit, an
+unreadable file, or a tool error.
+
+## The integration line
+
+The scheduler and branch drift tools find the line from one git config key in the main checkout:
+
+```bash
+git config elspeth.integrationBranch integration/<version>
+```
+
+`scripts/worktree-cleanup.sh` reads the same key. `--line REF` overrides it; with
+neither, both tools refuse with exit 2.
+
+## Flags
+
+`scheduler.py --lane DIR [--repo PATH] [--line REF] [--drift PATH] [--landing-wt PATH] [--runs-glob GLOB] [--tmp DIR] [--now ISO] [--check]`
+
+| Flag | Default and refusals |
+|---|---|
+| `--lane DIR` | Required: the lane folder. Missing or not a directory: exit 2. |
+| `--repo PATH` | The main checkout (the first `git worktree list` entry) of the repository holding the current directory. Outside a repository: exit 2. |
+| `--line REF` | `git config elspeth.integrationBranch`, read in `--repo`. Unset: exit 2. |
+| `--drift PATH` | `branch-drift.sh` beside `scheduler.py`. |
+| `--landing-wt PATH` | No default. Absent: the report says "landing worktree: not given" and nothing is measured against a line-to-be. Not a directory, or not the top of a git worktree whose HEAD resolves: exit 2. |
+| `--runs-glob GLOB` | No default. Absent: the report says the windows are "not measured". Given: the report states how many files matched. |
+| `--tmp DIR` | `~/.pt/scheduler`, created if absent. Each run works in its own `run-*` child and removes it at the end; nothing else under `--tmp` is touched. |
+| `--now ISO` | Now. An ISO-8601 time with a UTC offset to judge ages against. |
+| `--check` | Parses the lane files only (the registers and `scheduler/*.tsv`): it does not resolve the line, run drift or read run results. Writes nothing to the lane folder (it may create `--tmp`, as above). Exit 0 or 3. |
+
+Exit: 0 no open alert; 1 at least one open alert; 2 usage (any flag given an empty
+value included); 3 incomplete (unreadable input such as an invalid `sha` cell or an
+indented register table row, a git or tool failure, a failed runtime control, or
+inputs that moved during the run). A full run first replaces `REPORT.md` and `last-run.json`
+with a "no result yet" stub, which its normal end overwrites; a run that stops early
+leaves the stub, never the previous result. On an incomplete measurement (exit 3
+with a full report), alerts whose inputs could not be read become `unknown`. After a
+tool crash, `ALERTS.tsv` is left as it was (the next run reads it as its baseline)
+and `REPORT.md` is the stub.
+
+`LANDING-BASE-STALE` alerts when the landing HEAD and the line tip diverge from
+a shared merge base. The landing was prepared on an older line tip. If they
+have no merge base, the scheduler reports both tips and exits 3.
+
+`branch-drift.sh --register FILE [--repo PATH] [--line REF]`
+
+| Flag | Default and refusals |
+|---|---|
+| `--register FILE` | Required: the `BRANCH-REGISTER.md` to compare. Missing: exit 2. |
+| any flag | Given with no value, or with an empty one: exit 2, never 1 (the drift code). |
+| `--repo PATH` | As for the scheduler. |
+| `--line REF` | As for the scheduler. |
+
+Exit 0 means no drift, 1 means drift (sections A-G have entries), 2 means a usage
+error, and 3 means the report is incomplete (section P). Sections M and I never
+change the exit code.
+
+Section G lists dirty detached worktrees outside the main checkout whose exact
+name has no §6 entry of the form `Known: <worktree-name> DETACHED`, with a space,
+comma, or end of line after `DETACHED`. Untracked files always count, whatever
+the git config says. A dirty detached worktree whose directory name another
+detached worktree shares is listed whatever §6 says, since one name cannot
+identify it. A detached worktree whose directory is gone (git marks it
+prunable) is listed too, with how to prune it. A `git status` that fails on a
+worktree that is still present makes the report incomplete (exit 3).
+
+Known limits: a locked detached worktree is not yet distinguished. Git never
+marks a locked worktree prunable, so one whose directory is removed makes the
+report incomplete (exit 3), and a prunable worktree whose directory still
+exists is reported as gone. A locked detached worktree inside the main
+checkout whose `.git` file is deleted is read as CLEAN even with uncommitted
+work: git status climbs to the main checkout. None of these cases existed as of
+2026-12-14 (no locked worktrees).
+
+## The lane folder
+
+The lane folder lives outside the tracked tree (by convention under the
+gitignored `.claude/lanes/<run>/`). It holds data and configuration only; the
+tools live here.
+
+```text
+.claude/lanes/<run>/
+  BRANCH-REGISTER.md           §1 landing order; §2 branches (Branch, sha, State, Owner); §3 dispositions
+  BRANCH-DRIFT.md              written by branch-drift.sh
+  WP-REGISTER.md               the "## Register" table of WP-* work packages
+  scheduler/edges.tsv          ordering edges between packages: file, behaviour, capacity
+  scheduler/holds.tsv          open holds; bookings.tsv: booked windows; acks.tsv: acknowledged alerts
+                               (booking kinds: landing, run, evidence, external; any other is exit 3)
+  scheduler/pins.tsv           pin classes: soft, broad, hard, info
+  scheduler/STATUS-<owner>.tsv one per owner: the tips and ready ETAs of the branches it owns in §2
+  scheduler/REPORT.md          written by the scheduler, with ALERTS.tsv, TRANSITIONS.txt, last-run.json
+```
+
+## What "landed" means
+
+A branch is landed on the line when its tip is an ancestor of the line **and**
+either the tip is not on the line's first-parent chain (a merge brought it in) or
+§2 records it as LANDED. Bare ancestry is not a landing: a branch whose tip is a
+line commit (cut from the line with no commits of its own, or fast-forwarded
+onto it) sits on the first-parent chain and counts as landed only once it is
+recorded. Both tools apply this rule;
+`branch-drift.sh` reports a branch on the chain in section I, not as landed.
+
+For detached worktrees, `scripts/worktree-cleanup.sh` treats a worktree as landed
+when its HEAD is an ancestor of the base.
+
+## Tests
+
+From the repository root:
+
+```bash
+python -m pytest .agents/integration/tests -n 0
+```
+
+This runs:
+
+- `test_scheduler.py`: the scheduler's control harness (`scheduler_controls.py`), then its mutants;
+- `test_branch_drift.py`: the drift control harness (`drift_controls.py`), then its mutants;
+- `test_checkins.py`: the check-in control harness (`checkins_controls.py`), then its mutants;
+- `test_register_edit.py`: the register editor control harness (`register_edit_controls.py`), then its mutants;
+- `test_private_text.py`: tracked text under this folder and `docs/maintainer` names no
+  home path, runtime `$HOME`, or concrete lane or worktree folder.
+
+Each wrapper takes the expected names from the harness's own `--list`, so a case or
+mutant that errors, is skipped, or is listed but not run fails the test. One deleted
+from the file is not detected: `--list` reads the same file. The harnesses also run
+on their own; give them absolute tool paths, since some controls run the tool from
+another directory. From the repository root, for example:
+`python .agents/integration/tests/scheduler_controls.py --scheduler
+"$PWD/.agents/integration/scheduler.py" --drift
+"$PWD/.agents/integration/branch-drift.sh" --work <empty dir> [--only CASE]`. Every
+harness lists its names with `--list`, and `tests/mutants.py` takes
+`--tool scheduler|drift|checkins|register-edit`. A mutant whose anchor is not found exactly once, or whose
+kill is a crash, counts as surviving. A crash is read from the whole output of every
+run in the control case (a Python traceback, a compile error, or the tool's
+crash-handler line), not from the tail the harness prints; a run that drives the tool
+into its crash handler on purpose is marked so and checks that crash itself.
+`test_scheduler.py` and `test_branch_drift.py` each plant a long-message crash to
+prove the detector still sees one.
+
+Lint is the repository's ruff configuration; `print` is allowed here (T20), since it
+is how these CLIs report.
+
+### Which gates a change here needs
+
+A test change outside every gate root does not need `tests/unit/elspeth_lints`; a
+test change under `tests/` does. This folder is outside them all:
+
+- the masquerade AST gate scans `src/elspeth`, `tests`, `scripts` and
+  `elspeth-lints/src` (`SCAN_SUBDIRS` in
+  `elspeth-lints/src/elspeth_lints/rules/masquerade/metadata.py`);
+- the stable-AST corpus is `src`, `elspeth-lints/src` and `tests` (`CORPUS_ROOTS`
+  in `tests/unit/elspeth_lints/test_stable_ast_dump.py`);
+- `testpaths = ["tests"]` in `pyproject.toml`, and pytest does not recurse into
+  dot-directories, so only an explicit path collects these tests.

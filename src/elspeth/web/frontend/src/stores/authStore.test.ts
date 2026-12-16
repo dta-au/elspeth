@@ -44,6 +44,19 @@ describe("authStore interactive login", () => {
     expect(apiClient.logoutSession).toHaveBeenCalledExactlyOnceWith("old-token");
   });
 
+  it("retains execution recovery on expiry and clears all execution keys on explicit logout", async () => {
+    const keys = ["alice", "bob"].map(user => "elspeth_execution:" + JSON.stringify(["local", user, "session", "revision"]));
+    for (const key of keys) sessionStorage.setItem(key, crypto.randomUUID());
+    sessionStorage.setItem("unrelated", "keep");
+    await useAuthStore.getState().logout({ expired: true, revoke: false });
+    for (const key of keys) expect(sessionStorage.getItem(key)).not.toBeNull();
+    // An explicit sign-out can also arrive during a duplicate expiry cleanup.
+    const expired = useAuthStore.getState().logout({ expired: true, revoke: false });
+    await Promise.all([expired, useAuthStore.getState().logout()]);
+    for (const key of keys) expect(sessionStorage.getItem(key)).toBeNull();
+    expect(sessionStorage.getItem("unrelated")).toBe("keep");
+  });
+
   it("cleans a rejected credential without recursively calling logout", async () => {
     localStorage.setItem("auth_token", "rejected-token");
     await useAuthStore.getState().logout({ revoke: false });

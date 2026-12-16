@@ -19,11 +19,11 @@ from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools._common import ToolContext, _prevalidate_transform_for_context
 from elspeth.web.composer.tools._dispatch import execute_tool, get_tool_definitions
-from elspeth.web.composer.tools.transforms import _execute_splice_transform
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 
 def _node(
@@ -215,7 +215,7 @@ def test_splice_transform_manifest_is_type_driven() -> None:
 def test_splice_transform_inserts_once_with_canonical_node_and_edge_order() -> None:
     state = _state()
 
-    result = _execute_splice_transform(_arguments(), state, _context())
+    result = call_declared_tool("splice_transform", _arguments(), state, _context())
 
     assert result.success, result.data
     assert result.updated_state.version == state.version + 1
@@ -242,7 +242,7 @@ def test_splice_transform_supports_a_source_predecessor() -> None:
         "successor_id": "before",
     }
 
-    result = _execute_splice_transform(arguments, state, _context())
+    result = call_declared_tool("splice_transform", arguments, state, _context())
 
     assert result.success, result.data
     assert [node.id for node in result.updated_state.nodes] == ["inserted", "before", "after"]
@@ -311,7 +311,7 @@ def test_splice_transform_without_visual_edges_retains_logical_guards(ambiguity:
     else:
         state = replace(state, nodes=(replace(before, fork_to=("result",)), after))
 
-    result = _execute_splice_transform(_arguments(), state, _context())
+    result = call_declared_tool("splice_transform", _arguments(), state, _context())
 
     assert not result.success
     assert result.validation.errors[0].error_code == "splice_topology_unsupported"
@@ -338,12 +338,12 @@ def test_splice_transform_identical_review_staged_replay_is_same_object() -> Non
         },
     }
 
-    first = _execute_splice_transform(arguments, state, _context())
+    first = call_declared_tool("splice_transform", arguments, state, _context())
     assert first.success, first.data
     staged = first.updated_state.nodes[1].options[INTERPRETATION_REQUIREMENTS_KEY]
     assert staged
 
-    replay = _execute_splice_transform(arguments, first.updated_state, _context())
+    replay = call_declared_tool("splice_transform", arguments, first.updated_state, _context())
 
     assert replay.success, replay.data
     assert replay.data["already_applied"] is True
@@ -390,7 +390,7 @@ def test_splice_transform_replay_preserves_all_trusted_requirement_ids() -> None
             "on_error": "discard",
         },
     }
-    first = _execute_splice_transform(arguments, state, _context())
+    first = call_declared_tool("splice_transform", arguments, state, _context())
     assert first.success, first.data
     before, inserted, after = first.updated_state.nodes
     custom_ids = {
@@ -443,7 +443,7 @@ def test_splice_transform_replay_preserves_all_trusted_requirement_ids() -> None
         },
     }
 
-    replay = _execute_splice_transform(replay_arguments, retained, _context())
+    replay = call_declared_tool("splice_transform", replay_arguments, retained, _context())
 
     assert replay.success, replay.data
     assert replay.data["already_applied"] is True
@@ -471,7 +471,7 @@ def test_splice_transform_identical_replay_rejects_noncanonical_retained_require
             "on_error": "discard",
         },
     }
-    first = _execute_splice_transform(arguments, state, _context())
+    first = call_declared_tool("splice_transform", arguments, state, _context())
     assert first.success, first.data
     before, inserted, after = first.updated_state.nodes
     legacy_requirements = [
@@ -502,7 +502,7 @@ def test_splice_transform_identical_replay_rejects_noncanonical_retained_require
         ),
     )
 
-    replay = _execute_splice_transform(arguments, retained, _context())
+    replay = call_declared_tool("splice_transform", arguments, retained, _context())
 
     assert not replay.success
     assert replay.validation.errors[0].error_code == "interpretation_requirements_invalid"
@@ -512,12 +512,12 @@ def test_splice_transform_identical_replay_rejects_noncanonical_retained_require
 
 def test_splice_transform_same_id_divergent_retry_is_atomic() -> None:
     context = _context()
-    first = _execute_splice_transform(_arguments(), _state(), context)
+    first = call_declared_tool("splice_transform", _arguments(), _state(), context)
     assert first.success
     divergent = _arguments(options={"schema": {"mode": "observed"}, "required_input_fields": ["text"]})
     assert _prevalidate_transform_for_context(context, "passthrough", divergent["node"]["options"]) is None
 
-    replay = _execute_splice_transform(divergent, first.updated_state, context)
+    replay = call_declared_tool("splice_transform", divergent, first.updated_state, context)
 
     assert not replay.success
     assert replay.validation.errors[0].error_code == "splice_replay_conflict"
@@ -526,12 +526,12 @@ def test_splice_transform_same_id_divergent_retry_is_atomic() -> None:
 
 
 def test_splice_transform_same_id_noncanonical_topology_retry_is_atomic() -> None:
-    first = _execute_splice_transform(_arguments(), _state(), _context())
+    first = call_declared_tool("splice_transform", _arguments(), _state(), _context())
     assert first.success
     before, inserted, after = first.updated_state.nodes
     noncanonical = replace(first.updated_state, nodes=(before, after, inserted))
 
-    replay = _execute_splice_transform(_arguments(), noncanonical, _context())
+    replay = call_declared_tool("splice_transform", _arguments(), noncanonical, _context())
 
     assert not replay.success
     assert replay.updated_state is noncanonical
@@ -539,7 +539,7 @@ def test_splice_transform_same_id_noncanonical_topology_retry_is_atomic() -> Non
 
 
 def test_splice_transform_same_id_non_transform_retry_is_atomic() -> None:
-    first = _execute_splice_transform(_arguments(), _state(), _context())
+    first = call_declared_tool("splice_transform", _arguments(), _state(), _context())
     assert first.success
     before, inserted, after = first.updated_state.nodes
     noncanonical = replace(
@@ -547,7 +547,7 @@ def test_splice_transform_same_id_non_transform_retry_is_atomic() -> None:
         nodes=(before, replace(inserted, node_type="gate", condition="True"), after),
     )
 
-    replay = _execute_splice_transform(_arguments(), noncanonical, _context())
+    replay = call_declared_tool("splice_transform", _arguments(), noncanonical, _context())
 
     assert not replay.success
     assert replay.updated_state is noncanonical
@@ -581,7 +581,7 @@ def test_splice_transform_bounds_derived_edge_identity_with_long_direct_edge_id(
     long_direct_edge = replace(state.edges[1], id="e" * 160)
     state = replace(state, edges=(state.edges[0], long_direct_edge, state.edges[2]))
 
-    result = _execute_splice_transform(_arguments(), state, _context())
+    result = call_declared_tool("splice_transform", _arguments(), state, _context())
 
     assert result.success, result.data
     assert len(result.data["new_edge_id"]) == 160
@@ -755,7 +755,7 @@ def test_splice_transform_rejects_unsupported_topology_atomically(
 ) -> None:
     state = state_factory()
 
-    result = _execute_splice_transform(arguments, state, _context())
+    result = call_declared_tool("splice_transform", arguments, state, _context())
 
     assert not result.success
     assert result.updated_state is state
@@ -773,7 +773,7 @@ def test_splice_transform_rejects_derived_edge_collision_atomically() -> None:
     )
     state = replace(state, edges=(*state.edges, collision))
 
-    result = _execute_splice_transform(_arguments(), state, _context())
+    result = call_declared_tool("splice_transform", _arguments(), state, _context())
 
     assert not result.success
     assert result.updated_state is state
@@ -792,7 +792,7 @@ def test_splice_transform_rejects_connection_name_exhaustion_atomically() -> Non
     )
     state = replace(state, outputs=(*state.outputs, *extra_outputs))
 
-    result = _execute_splice_transform(_arguments(), state, _context())
+    result = call_declared_tool("splice_transform", _arguments(), state, _context())
 
     assert not result.success
     assert result.updated_state is state

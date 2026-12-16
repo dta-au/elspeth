@@ -4,6 +4,7 @@ from typing import Annotated
 
 from fastapi import Response
 
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.sessions.schemas import ComposerOperationAcceptedResponse
 
 from ._helpers import (
@@ -153,14 +154,13 @@ def register_message_routes(router: APIRouter) -> None:
         # from durable rows — never from tool names. The version map is a
         # lean id/version projection, fetched only when tool rows exist.
         has_tool_rows = any(m.role == "tool" and m.tool_call_id is not None for m in messages)
-        tool_outcomes = (
-            _tool_call_outcomes_by_call_id(
+        try:
+            tool_outcomes = _tool_call_outcomes_by_call_id(
                 messages,
-                state_versions_by_id=await service.get_state_version_numbers(session.id),
+                state_versions_by_id=await service.get_state_version_numbers(session.id) if has_tool_rows else {},
             )
-            if has_tool_rows
-            else None
-        )
+        except EarlierReleaseStoredDataError as exc:
+            raise HTTPException(status_code=409, detail=exc.http_detail()) from exc
         rejections = (
             _rejections_by_tool_call_id(await service.list_composition_rejection_events(session.id)) if include_rejection_reasons else None
         )

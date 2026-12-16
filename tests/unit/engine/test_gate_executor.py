@@ -19,6 +19,7 @@ from elspeth.contracts.enums import (
 )
 from elspeth.contracts.errors import (
     OrchestrationInvariantError,
+    SchedulerLeaseLostError,
 )
 from elspeth.contracts.events import EngineSpanCompleted, EngineSpanName, EngineSpanStatus
 from elspeth.contracts.results import GateResult
@@ -254,8 +255,11 @@ class TestGateExecutor:
             resume_checkpoint_id="cp-recovery",
         )
 
-        outcome = executor.execute_config_gate(config, "cg_1", token, make_context(), attempt_offset=0)
+        ctx = make_context()
+        previous_contract = ctx.contract
+        outcome = executor.execute_config_gate(config, "cg_1", token, ctx, attempt_offset=0)
 
+        assert ctx.contract is previous_contract
         assert outcome.updated_token is token
         assert outcome.updated_token.resume_attempt_offset == 3
         assert outcome.updated_token.resume_checkpoint_id == "cp-recovery"
@@ -589,8 +593,9 @@ class TestGateExecutor:
         assert isinstance(error_obj, ExecutionError)
         assert secret_label not in error_obj.exception
 
-    def test_config_gate_fork_destination_creates_children(self) -> None:
-        """Config gate with 'fork' destination creates child tokens."""
+    @pytest.mark.parametrize("lease_loss", [None, "fork", "routing"])
+    def test_config_gate_fork_destination_creates_children(self, lease_loss: str | None) -> None:
+        """An item-fenced refusal leaves the gate attempt for its next owner."""
         factory = _make_factory()
         edge_map = {
             (NodeID("cg_1"), "path_a"): "edge_a",
@@ -621,6 +626,19 @@ class TestGateExecutor:
         contract = _make_contract()
         token = _make_token(contract=contract)
         ctx = make_context()
+
+        if lease_loss is not None:
+            refusal = SchedulerLeaseLostError(work_item_id="old", lease_owner="worker", run_id=ctx.run_id)
+            if lease_loss == "fork":
+                token_manager.fork_token.side_effect = refusal
+            else:
+                factory.execution.record_routing_events.side_effect = refusal
+            with pytest.raises(SchedulerLeaseLostError) as caught:
+                executor.execute_config_gate(config, "cg_1", token, ctx, token_manager=token_manager, attempt_offset=0)
+            assert caught.value is refusal
+            factory.execution.begin_node_state.assert_called_once()
+            factory.execution.complete_node_state.assert_not_called()
+            return
 
         outcome = executor.execute_config_gate(
             config,

@@ -112,6 +112,47 @@ def validate_resume(output: Path, config: dict[str, Any], current: dict[str, Any
         raise ValueError("Acceptance configuration changed; choose a fresh output directory")
 
 
+def build_settings(args: argparse.Namespace, config: dict[str, Any], output: Path, secret_path: Path) -> WebSettings:
+    from elspeth.web.config import WebSettings
+
+    return WebSettings(
+        host="127.0.0.1",
+        port=args.port,
+        data_dir=output / "data",
+        composer_model=args.planner,
+        composer_advisor_model=args.advisor,
+        composer_max_composition_turns=12,
+        composer_context_max_prompt_tokens=200_000,
+        composer_max_discovery_turns=6,
+        composer_timeout_seconds=900,
+        composer_transport_idle_ceiling_seconds=960,
+        composer_planner_max_provider_calls=20,
+        composer_planner_max_cumulative_provider_cost=str(args.max_known_cost),
+        composer_rate_limit_per_minute=100,
+        composer_strict_tools="preferred",
+        # The product's local-run mode: this isolated loopback service configures no guard; deployments keep "required".
+        composer_prompt_guard_mode=config["composer_prompt_guard_mode"],
+        plugin_allowlist=ACCEPTANCE_PLUGIN_ALLOWLIST,
+        secret_key=secret_path.read_text(),
+        shareable_link_signing_key=SecretBytes(hashlib.sha256(secret_path.read_bytes()).digest()),
+        server_secret_allowlist=("OPENROUTER_API_KEY",),
+        user_secrets_enabled=False,
+        llm_profiles={
+            "sonnet": {
+                "provider": "openrouter",
+                "model": args.runtime_model,
+                "credential_scope": "server",
+                "credential_ref": "OPENROUTER_API_KEY",
+            }
+        },
+        default_llm_profile="sonnet",
+        secret_wiring_allowlist=(
+            {"secret": "OPENROUTER_API_KEY", "component_type": "transform", "plugin": "llm", "option_key": "api_key"},
+        ),
+        registration_mode="open",
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true", help="Start real provider-backed service; otherwise print settings only")
@@ -135,6 +176,7 @@ def main() -> None:
         "plugin_allowlist": list(ACCEPTANCE_PLUGIN_ALLOWLIST),
         "max_provider_calls": args.max_provider_calls,
         "max_known_cost": args.max_known_cost,
+        "composer_prompt_guard_mode": "debug-when-unconfigured",
         "base_url": f"http://127.0.0.1:{args.port}",
         "execute": args.execute,
     }
@@ -153,42 +195,8 @@ def main() -> None:
     import uvicorn
 
     from elspeth.web.app import create_app
-    from elspeth.web.config import WebSettings
 
-    settings = WebSettings(
-        host="127.0.0.1",
-        port=args.port,
-        data_dir=output / "data",
-        composer_model=args.planner,
-        composer_advisor_model=args.advisor,
-        composer_max_composition_turns=12,
-        composer_context_max_prompt_tokens=200_000,
-        composer_max_discovery_turns=6,
-        composer_timeout_seconds=900,
-        composer_transport_idle_ceiling_seconds=960,
-        composer_planner_max_provider_calls=20,
-        composer_planner_max_cumulative_provider_cost=str(args.max_known_cost),
-        composer_rate_limit_per_minute=100,
-        composer_strict_tools="preferred",
-        plugin_allowlist=ACCEPTANCE_PLUGIN_ALLOWLIST,
-        secret_key=secret_path.read_text(),
-        shareable_link_signing_key=SecretBytes(hashlib.sha256(secret_path.read_bytes()).digest()),
-        server_secret_allowlist=("OPENROUTER_API_KEY",),
-        user_secrets_enabled=False,
-        llm_profiles={
-            "sonnet": {
-                "provider": "openrouter",
-                "model": args.runtime_model,
-                "credential_scope": "server",
-                "credential_ref": "OPENROUTER_API_KEY",
-            }
-        },
-        default_llm_profile="sonnet",
-        secret_wiring_allowlist=(
-            {"secret": "OPENROUTER_API_KEY", "component_type": "transform", "plugin": "llm", "option_key": "api_key"},
-        ),
-        registration_mode="open",
-    )
+    settings = build_settings(args, config, output, secret_path)
     check_fixture_availability(settings, root / "tests/fixtures/composer_convergence")
     before = fingerprint(root)
     (output / "source-before.json").write_text(json.dumps(before, indent=2) + "\n")

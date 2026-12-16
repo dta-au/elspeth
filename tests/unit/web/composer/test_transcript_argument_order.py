@@ -43,14 +43,15 @@ from tests.integration.web.composer.test_freeform_proposal_prevalidation import 
     _harness,
     _incremental_base_state,
     _inline_pipeline_args,
-    _ScriptedLLM,
-    _tool_turn,
+    _raw_tool_turn,
+    _ScriptedProvider,
 )
 from tests.integration.web.composer.test_freeform_required_controls import (
     _required_textract_policy,
     _textract_llm_mapper_args,
 )
 from tests.unit.web.composer.conftest import _fake_llm_response, _FakeComposeLLM
+from tests.unit.web.composer.test_required_control_autowire import _with_authored_controls
 
 _MODEL_ORDER = ["zeta", "alpha"]
 _SOURCE_ORDER = ["zeta_src", "alpha_src"]
@@ -306,15 +307,17 @@ async def test_auto_commit_finalization_replay_keeps_coalesce_order(tmp_path: Pa
         density_default="high",
         actor="user:proposal-prevalidation-user",
     )
-    args = _with_reversed_coalesce(_textract_llm_mapper_args(tmp_path), sink="output_rows")
+    args = _with_authored_controls(
+        _with_reversed_coalesce(_textract_llm_mapper_args(tmp_path), sink="output_rows"), llm_id="summarise_document"
+    )
     canary = "private-inline-auto-7f45"
     args["source"]["inline_blob"]["content"] = f"doc_key\ninbox/{canary}.pdf\n"
-    llm = _ScriptedLLM(_tool_turn("call_auto", "set_pipeline", args))
+    llm = _ScriptedProvider(_raw_tool_turn("call_auto", "set_pipeline", args))
     caller_lines = _record_replay_callers(monkeypatch)
 
     with (
         patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch("litellm.acompletion", new=llm.complete),
     ):
         result = await harness.service.compose(
             "Build and apply a Textract to LLM pipeline.",
@@ -325,14 +328,14 @@ async def test_auto_commit_finalization_replay_keeps_coalesce_order(tmp_path: Pa
             user_message_id=harness.user_message_id,
         )
 
-    # Success-path rewrite, then the finalization rewrite (the controls were wired).
+    # Success-path replay and canonical review authority retain the authored controls.
     assert len(caller_lines) == 2, caller_lines
     replayed = _replayed_pipeline(llm.message_snapshots[1], "call_auto")
     assert canary not in json.dumps(llm.message_snapshots[1])
     invocation = next(invocation for invocation in result.tool_invocations if invocation.tool_call_id == "call_auto")
     authority = json.loads(invocation.arguments_canonical)
     assert authority["source"]["options"]["interpretation_requirements"][0]["draft"] == args["source"]["inline_blob"]["content"]
-    assert _node_plugins(replayed) == _WIRED_PLUGINS, "the transcript must be the finalized (auto-wired) arguments"
+    assert _node_plugins(replayed) == _WIRED_PLUGINS, "replay retains the authored controls and their order"
     assert list(_node(replayed, "merge")["branches"]) == _MODEL_ORDER
 
 
@@ -362,15 +365,7 @@ def _with_reversed_sources(args: dict[str, Any], tmp_path: Path) -> dict[str, An
 
 @pytest.mark.asyncio
 async def test_auto_commit_finalization_replay_keeps_sources_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Characterization: required-control finalization keeps multi-source ``sources`` order.
-
-    Finalization replaces the arguments with a detached, re-canonicalized copy
-    (``deep_thaw``, ``canonicalize_authored_node_review_requirements``, which
-    rebuilds ``sources`` when a source block changes, and ``wire_required_controls``,
-    which rebuilds it when it splices a source control). This pins that the
-    finalized arguments the transcript replays still declare the sources in the
-    model's order, not only the success-path copy.
-    """
+    """Review canonicalization keeps multi-source order in replayed arguments."""
     harness = _harness(tmp_path)
     view, snapshot = _required_textract_policy(tmp_path)
     await harness.sessions.update_composer_preferences(
@@ -380,15 +375,17 @@ async def test_auto_commit_finalization_replay_keeps_sources_order(tmp_path: Pat
         actor="user:proposal-prevalidation-user",
     )
     args = _with_reversed_sources(
-        _with_reversed_coalesce(_textract_llm_mapper_args(tmp_path), sink="output_rows"),
+        _with_authored_controls(
+            _with_reversed_coalesce(_textract_llm_mapper_args(tmp_path), sink="output_rows"), llm_id="summarise_document"
+        ),
         tmp_path,
     )
-    llm = _ScriptedLLM(_tool_turn("call_sources", "set_pipeline", args))
+    llm = _ScriptedProvider(_raw_tool_turn("call_sources", "set_pipeline", args))
     caller_lines = _record_replay_callers(monkeypatch)
 
     with (
         patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch("litellm.acompletion", new=llm.complete),
     ):
         await harness.service.compose(
             "Build and apply a Textract to LLM pipeline over two manifests.",
@@ -399,10 +396,10 @@ async def test_auto_commit_finalization_replay_keeps_sources_order(tmp_path: Pat
             user_message_id=harness.user_message_id,
         )
 
-    # Success-path rewrite, then the finalization rewrite (the controls were wired).
+    # Success-path replay and canonical review authority retain the authored controls.
     assert len(caller_lines) == 2, caller_lines
     replayed = _replayed_pipeline(llm.message_snapshots[1], "call_sources")
-    assert _node_plugins(replayed) == _WIRED_PLUGINS, "the transcript must be the finalized (auto-wired) arguments"
+    assert _node_plugins(replayed) == _WIRED_PLUGINS, "replay retains the authored controls and their order"
     assert "source" not in replayed
     assert list(replayed["sources"]) == _SOURCE_ORDER
     assert list(_node(replayed, "merge")["branches"]) == _MODEL_ORDER
@@ -413,14 +410,20 @@ async def test_explicit_finalization_and_custody_replay_keeps_coalesce_order(tmp
     """Explicit approval: success path, finalization rewrite, then the inline-custody rewrite."""
     harness = _harness(tmp_path)
     view, snapshot = _required_textract_policy(tmp_path)
-    llm = _ScriptedLLM(
-        _tool_turn("call_explicit", "set_pipeline", _with_reversed_coalesce(_textract_llm_mapper_args(tmp_path), sink="output_rows"))
+    llm = _ScriptedProvider(
+        _raw_tool_turn(
+            "call_explicit",
+            "set_pipeline",
+            _with_authored_controls(
+                _with_reversed_coalesce(_textract_llm_mapper_args(tmp_path), sink="output_rows"), llm_id="summarise_document"
+            ),
+        )
     )
     caller_lines = _record_replay_callers(monkeypatch)
 
     with (
         patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch("litellm.acompletion", new=llm.complete),
     ):
         await harness.service.compose(
             "Build a Textract to LLM pipeline and prepare it for review.",
@@ -463,10 +466,10 @@ async def test_inline_custody_replay_keeps_coalesce_order(tmp_path: Path, monkey
             "branches": {"zeta": "zeta", "alpha": "alpha"},
         },
     ]
-    llm = _ScriptedLLM(_tool_turn("call_inline", "set_pipeline", args))
+    llm = _ScriptedProvider(_raw_tool_turn("call_inline", "set_pipeline", args))
     caller_lines = _record_replay_callers(monkeypatch)
 
-    with patch.object(harness.service._provider_gateway, "_call_llm", new=llm):
+    with patch("litellm.acompletion", new=llm.complete):
         result = await harness.service.compose(
             "Prepare this pipeline for review.",
             [],

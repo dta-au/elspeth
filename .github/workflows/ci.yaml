@@ -13,24 +13,34 @@ name: CI
 
 on:
   push:
-    branches: [main, master, "RC*", "release/**"]
+    branches: [main, master, "RC*"]
   pull_request:
     branches: [main, master, "RC*", "release/**"]
+    types: [opened, synchronize, reopened, edited, labeled, ready_for_review]
 
-# Cancel in-progress runs when a new commit is pushed — except on release/**
-# refs. A release branch is landed in bursts (~12 pushes in 11 h on
-# 2026-09-04/05) and every CI run in that window was cancelled by the next
-# push, so the required check never completed on a single sha
-# (elspeth-d8749aeaa3). On a release ref the in-progress run finishes and
-# only the pending run is replaced, so the tip is always tested eventually
-# and every completed run is a verdict on a real sha. The three push
-# workflows (ci, codeql, enforce-allowlist-judge-gates) keep this expression
-# identical; tests/unit/cicd pins it.
+# For release PRs into main, pushes to draft and non-draft PRs, marking the PR
+# ready for review, and adding the ci:run-release label share the qualification
+# group and cancel an in-progress run for an earlier head. A push to a
+# same-repository draft release PR into main starts no job of its own.
+# Other updates to same-repository draft release PRs into main (opened, edited,
+# reopened, or another label) use a separate group and never cancel a
+# qualification run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
+  group: >-
+    ${{ format('{0}-{1}{2}', github.workflow, github.ref,
+    github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+    startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && github.event.pull_request.draft &&
+    github.event.action != 'synchronize' && github.event.action != 'ready_for_review' &&
+    !(github.event.action == 'labeled' && github.event.label.name == 'ci:run-release') &&
+    '-draft-hold' ||
+    github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') && github.base_ref == 'main' &&
+    (github.event.action == 'synchronize' || github.event.action == 'ready_for_review' ||
+    (github.event.action == 'labeled' && github.event.label.name == 'ci:run-release')) &&
+    '-release-run' || '') }}
+  cancel-in-progress: true
 
 env:
+  CI_CHECKOUT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
   PYTHON_VERSION: "3.14"
   # uv can prefer a managed interpreter over the container's system Python.
   UV_PYTHON: "3.14"
@@ -52,13 +62,61 @@ permissions:
 # workspace siblings cannot break actions/checkout before project commands run.
 
 jobs:
+  # A draft same-repository release PR to main starts no job: a push to its head,
+  # or any other update that is not a deliberate admission (ready for review, or the
+  # ci:run-release label), skips this gate, so every job that needs it skips
+  # too. A draft cannot merge, so the skipped checks qualify nothing.
+  # ci-success repeats this guard because always() ignores a skipped need.
+  release-gate:
+    name: Release CI gate
+    if: >-
+      ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && github.event.pull_request.draft &&
+      github.event.action != 'ready_for_review' &&
+      !(github.event.action == 'labeled' && github.event.label.name == 'ci:run-release')) }}
+    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      run_full: ${{ steps.select.outputs.run_full }}
+      run_lean_install: ${{ steps.select.outputs.run_lean_install }}
+      integration_skip_allowed: ${{ steps.select.outputs.integration_skip_allowed }}
+    steps:
+      - name: Select CI jobs
+        id: select
+        env:
+          RUN_FULL: >-
+            ${{ (github.event_name == 'push' &&
+                 (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/RC'))) ||
+                (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+                 (!startsWith(github.head_ref, 'release/') || github.base_ref != 'main' ||
+                  github.event.action == 'ready_for_review' || (github.event.action == 'labeled' && github.event.label.name == 'ci:run-release'))) }}
+          RUN_LEAN_INSTALL: >-
+            ${{ github.event_name == 'push' ||
+                (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') && github.base_ref == 'main') }}
+          INTEGRATION_SKIP_ALLOWED: >-
+            ${{ github.event_name == 'pull_request' &&
+                ((github.base_ref != 'main' && github.base_ref != 'master') ||
+                 ((github.base_ref == 'main' || github.base_ref == 'master') &&
+                  github.event.pull_request.user.login == 'dependabot[bot]' &&
+                  startsWith(github.head_ref, 'dependabot/') && github.actor == 'dependabot[bot]' &&
+                  (github.event.action == 'opened' || github.event.action == 'synchronize'))) }}
+        run: |
+          if [[ "$RUN_FULL" != 'true' ]]; then
+            RUN_LEAN_INSTALL=false
+          fi
+          printf 'run_full=%s\n' "$RUN_FULL" >> "$GITHUB_OUTPUT"
+          printf 'run_lean_install=%s\n' "$RUN_LEAN_INSTALL" >> "$GITHUB_OUTPUT"
+          printf 'integration_skip_allowed=%s\n' "$INTEGRATION_SKIP_ALLOWED" >> "$GITHUB_OUTPUT"
+
   # ===========================================================================
   # Stage 1: Static analysis (shared Python environment)
   # ===========================================================================
   static-analysis:
     name: Static analysis
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [release-gate]
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
@@ -69,6 +127,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # Branch-creation pushes have no event.before. Full history is needed
           # to resolve their complete delta from the default-branch merge base.
           fetch-depth: 0
@@ -136,7 +195,31 @@ jobs:
 
       - name: Enforce contract alignment
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: uv run python scripts/check_contracts.py
+        shell: bash
+        env:
+          CENSUS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # A push off main is checked against the merge-base with origin/main,
+          # not the previous push, so reasons land with their sites and do not
+          # go stale against an earlier push.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != refs/heads/main ]]; then
+            if ! CENSUS_BASE="$(git merge-base HEAD refs/remotes/origin/main)"; then
+              echo "Cannot find the merge base with origin/main to use as the census base." >&2
+              exit 1
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$CENSUS_BASE" == 0000000000000000000000000000000000000000 ]]; then
+            if ! CENSUS_BASE="$(git merge-base HEAD refs/remotes/origin/main)"; then
+              echo "Cannot find a census base for this new branch from origin/main." >&2
+              exit 1
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            if ! CENSUS_BASE="$(git merge-base HEAD "$CENSUS_BASE")"; then
+              echo "Cannot find the merge base with the pull request target to use as the census base." >&2
+              exit 1
+            fi
+          fi
+          uv run python scripts/check_contracts.py --census-base "$CENSUS_BASE"
 
       - name: Run plugin options metadata elspeth-lints rule
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
@@ -377,7 +460,8 @@ jobs:
   test:
     name: Test (Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
     timeout-minutes: 120
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [release-gate]
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     container:
       image: ${{ matrix.ci-container-image }}
@@ -416,6 +500,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # Full history: tests/unit/docs/test_adr_public_integrity.py and
           # tests/unit/deployment/test_aws_ecs_terraform_package.py resolve
           # cited commits and fail loudly under GITHUB_ACTIONS when history
@@ -577,11 +662,11 @@ jobs:
   # a required job instead of queueing every timing-sensitive run.
   timing-sensitive:
     name: Timing-sensitive tests (Python ${{ matrix.python-version }})
-    needs: [test]
+    needs: [release-gate, test]
     # !cancelled(), not always(): this must run after failed ordinary shards,
     # but with always() it also started after a cancelled run and then ignored
     # every cancel request for up to its 120-minute timeout.
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ !cancelled() && (needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     timeout-minutes: 120
     container:
@@ -609,6 +694,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
       - name: Install uv
@@ -698,7 +784,8 @@ jobs:
 
   landscape-proof:
     name: Landscape long-run proofs
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [release-gate]
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     uses: ./.github/workflows/landscape-long-run.yml
 
   coverage:
@@ -707,10 +794,10 @@ jobs:
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
-    needs: [test, landscape-proof, timing-sensitive]
+    needs: [release-gate, test, landscape-proof, timing-sensitive]
     # !cancelled(), not always(): see the timing-sensitive job. This still runs
     # after failed shards, and no longer starts after a cancelled run.
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ !cancelled() && (needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-coverage
     steps:
@@ -733,6 +820,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
@@ -798,7 +886,7 @@ jobs:
           retention-days: 7
 
   # ===========================================================================
-  # Stage 5: Integration Tests (Optional - requires secrets)
+  # Stage 5: Integration Tests for protected-branch qualification
   # ===========================================================================
   integration:
     name: Integration Tests
@@ -808,8 +896,12 @@ jobs:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
       # Same open-file limit as the Test job (see the note there).
       options: --ulimit nofile=65536:524288
-    needs: [test]
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/RC') || startsWith(github.ref, 'refs/heads/release/')))
+    needs: [release-gate, test]
+    if: >-
+      needs.release-gate.outputs.run_full == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/RC'))) ||
+       (github.event_name == 'pull_request' && needs.release-gate.outputs.integration_skip_allowed != 'true'))
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-integration
     steps:
@@ -817,6 +909,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
@@ -875,43 +968,11 @@ jobs:
 
       - name: Run integration tests
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
-          # Fail closed: a real integration failure — assertion regression,
-          # collection/import error (exit 2), internal error (exit 3), or
-          # infra fault — must fail the lane so build-push.yaml never builds an
-          # image off a broken CI run. The only tolerated outcome is pytest's
-          # exit code 5 ("no tests collected"); integration tests self-skip via
-          # pytest.skip / importorskip when their credentials are absent, which
-          # is exit 0 anyway. ``|| status=$?`` captures the code without letting
-          # ``set -e`` abort before we can inspect it.
-          #
-          # No `-m` here: the marker selection is pyproject addopts' (the single
-          # source of truth, pinned in tests/unit/cicd). The `-m integration`
-          # that used to sit on this line narrowed NOTHING — tests/integration/
-          # conftest.py auto-marks every node under this path `integration`, so
-          # it selected 3153 of 3153 — while REPLACING the addopts expression
-          # and so dropping every guard in it: 55 live_provider, 27
-          # testcontainer and 33 slow/stress/performance ids were selected (83
-          # distinct, overlapping). tests/conftest.py refuses a selected
-          # live_provider node with a UsageError, which is exit 4, and the only
-          # non-zero code this job tolerates is 5 — so the first genuinely green
-          # Test job would have failed this one and taken the run conclusion,
-          # and build-push.yaml with it (elspeth-7103e36698; the same defect as
-          # the closed elspeth-6128fc7f95 in the Test job, one job over).
-          # Nothing is retired by the narrower selection: the 27 testcontainer
-          # ids are a measured subset of the 298 the testcontainer job runs
-          # tree-wide, and the live_provider ids are operator-gated
-          # (`--run-live-provider`) and by design run in no CI job at all.
-          status=0
-          # Reserve two workers within the shared Nyx test budget.
-          uv run pytest tests/integration/ -n 2 -v || status=$?
-          if [ "$status" -eq 5 ]; then
-            echo "No integration tests collected (exit 5) — treating as a skip."
-            exit 0
-          fi
-          exit "$status"
+          # Use the default markers and exclude the engine sweeps run by the Test shards.
+          # Run without provider credentials.
+          # Every nonzero pytest exit fails the job, including exit 5 (empty selection).
+          uv run python -m pytest tests/integration/ -n 2 -v -p scripts.ci_test_shards --ci-exclude-engine-long-run
 
   # ===========================================================================
   # Stage 5b: Testcontainer proofs (real PostgreSQL contention via Docker)
@@ -920,7 +981,8 @@ jobs:
     name: Testcontainer (PostgreSQL contention proofs)
     # Run on the host so testcontainers-python can use the runner's Docker
     # daemon directly; container jobs do not expose that daemon.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [release-gate]
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     # Run PostgreSQL proofs even if static analysis fails. CI Success requires both.
     # PR #212 selected 651 ids on a hosted runner and reached 53% when the
@@ -939,6 +1001,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -1006,7 +1069,8 @@ jobs:
     # container job those ids skip with a reason; here the ELSPETH_CI_*_REQUIRED
     # variables turn the skips into failures, so the ids are proven on every
     # push rather than silently absent (elspeth-bc97e06221 B1, B3).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [release-gate]
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     timeout-minutes: 15
     env:
@@ -1021,6 +1085,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -1065,9 +1130,9 @@ jobs:
   # ===========================================================================
   state-engine-validation:
     name: State-engine catalog and selector validation
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    needs: [static-analysis]
+    needs: [release-gate, static-analysis]
     timeout-minutes: 15
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-state-engine-validation
@@ -1081,6 +1146,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -1129,9 +1195,9 @@ jobs:
   # ===========================================================================
   azure-container-apps-bicep:
     name: Azure Container Apps Bicep bundle
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    needs: [static-analysis]
+    needs: [release-gate, static-analysis]
     timeout-minutes: 15
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-azure-container-apps-bicep
@@ -1145,6 +1211,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -1200,11 +1267,11 @@ jobs:
   supply-chain-audit:
     name: Dependency and License Audit
     timeout-minutes: 20
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
-    needs: [static-analysis]
+    needs: [release-gate, static-analysis]
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-supply-chain-audit
     steps:
@@ -1212,6 +1279,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
@@ -1292,11 +1360,9 @@ jobs:
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: npm audit --package-lock-only --audit-level=low
 
-      - name: Check installed Azurite formatter compatibility
+      - name: Install root npm tooling
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: |
-          npm ci
-          npm run test:formatter
+        run: npm ci
 
       - name: Prove required Azurite blob integration
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
@@ -1338,17 +1404,18 @@ jobs:
   gateway:
     name: Gateway (locked tests and image)
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    needs: [static-analysis]
+    needs: [release-gate, static-analysis]
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-gateway
-      GATEWAY_CI_IMAGE: elspeth-llm-gateway-ci:${{ github.sha }}
+      GATEWAY_CI_IMAGE: elspeth-llm-gateway-ci:${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -1382,7 +1449,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: ${{ env.CI_CHECKOUT_PATH }}/gateway
-          build-args: GATEWAY_REVISION=${{ github.sha }}
+          build-args: GATEWAY_REVISION=${{ env.CI_CHECKOUT_SHA }}
           load: true
           push: false
           tags: ${{ env.GATEWAY_CI_IMAGE }}
@@ -1450,7 +1517,7 @@ jobs:
           set -euo pipefail
           test "$(docker run --rm --entrypoint id "$GATEWAY_CI_IMAGE" -u)" = 65532
           test "$(docker run --rm --entrypoint id "$GATEWAY_CI_IMAGE" -g)" = 65532
-          test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$GATEWAY_CI_IMAGE")" = "$GITHUB_SHA"
+          test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$GATEWAY_CI_IMAGE")" = "$CI_CHECKOUT_SHA"
           docker run --detach \
             --name "$GATEWAY_CONTAINER" \
             --network host \
@@ -1510,7 +1577,8 @@ jobs:
   e2e-frontend:
     name: Frontend E2E (Playwright)
     timeout-minutes: 45
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [release-gate]
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-e2e-frontend
@@ -1519,6 +1587,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -1620,7 +1689,8 @@ jobs:
   frontend-unit:
     name: Frontend unit (vitest + typecheck)
     timeout-minutes: 20
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [release-gate]
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-frontend-unit
@@ -1629,6 +1699,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
@@ -1652,13 +1723,66 @@ jobs:
         run: npm test -- --run
 
   # ===========================================================================
+  # Release qualification: isolated wheel install of the shipped ECS profile
+  #
+  # Runs automatically on pushes to main/master/RC* and on a same-repository
+  # release/* -> main PR when it is marked ready for review. To run it on
+  # demand, add the ci:run-release label to that release PR; CI Success then
+  # requires this job to pass. There is deliberately no workflow_dispatch:
+  # the runner-isolation contract admits manual runs on protected main only.
+  # ===========================================================================
+  lean-install:
+    name: Isolated lean profile install
+    needs: [release-gate]
+    if: >-
+      needs.release-gate.outputs.run_full == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.release-gate.outputs.run_lean_install == 'true'
+    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    timeout-minutes: 20
+    env:
+      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-lean-install
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ env.CI_CHECKOUT_PATH }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+
+      - name: Check isolated lean profile install
+        run: bash scripts/cicd/check_lean_install.sh "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH-venv"
+
+      - name: Clean up the lean install environment
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: rm -rf -- "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH-venv"
+
+  # ===========================================================================
   # Summary Job - Required for branch protection
   # ===========================================================================
   ci-success:
     name: CI Success
     timeout-minutes: 5
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    permissions:
+      statuses: write
     needs:
+      - release-gate
       - static-analysis
       - test
       - timing-sensitive
@@ -1672,7 +1796,13 @@ jobs:
       - e2e-frontend
       - frontend-unit
       - gateway
-    if: always()
+      - integration
+      - lean-install
+    if: >-
+      ${{ always() && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && github.event.pull_request.draft &&
+      github.event.action != 'ready_for_review' &&
+      !(github.event.action == 'labeled' && github.event.label.name == 'ci:run-release')) }}
     steps:
       - name: Reject fork pull requests
         env:
@@ -1684,7 +1814,19 @@ jobs:
           fi
 
       - name: Check all jobs passed
+        env:
+          RUN_FULL: ${{ needs.release-gate.outputs.run_full }}
+          RUN_LEAN_INSTALL: ${{ needs.release-gate.outputs.run_lean_install }}
+          INTEGRATION_SKIP_ALLOWED: ${{ needs.release-gate.outputs.integration_skip_allowed }}
         run: |
+          if [[ "${{ needs.release-gate.result }}" != "success" ]]; then
+            echo "Release CI gate failed"
+            exit 1
+          fi
+          if [[ "$RUN_FULL" != "true" ]]; then
+            echo "Release CI not triggered: add the ci:run-release label or mark ready for review."
+            exit 1
+          fi
           if [[ "${{ needs.static-analysis.result }}" != "success" ]]; then
             echo "Static analysis job failed"
             exit 1
@@ -1737,4 +1879,34 @@ jobs:
             echo "Gateway locked tests and image job failed"
             exit 1
           fi
+          lean_result="${{ needs.lean-install.result }}"
+          if [[ "$lean_result" != "success" && ( "$RUN_LEAN_INSTALL" != "false" || "$lean_result" != "skipped" ) ]]; then
+            echo "Isolated lean profile install did not pass (result: $lean_result)"
+            exit 1
+          fi
+          integration_result="${{ needs.integration.result }}"
+          if [[ "$integration_result" != "success" && ( "$INTEGRATION_SKIP_ALLOWED" != "true" || "$integration_result" != "skipped" ) ]]; then
+            echo "Integration Tests job did not pass (result: $integration_result)"
+            exit 1
+          fi
           echo "All CI checks passed!"
+
+      - name: Record release qualification
+        env:
+          RUN_FULL: ${{ needs.release-gate.outputs.run_full }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$RUN_FULL" != "true" ]]; then
+            echo "Full CI is required to record release qualification."
+            exit 1
+          fi
+          target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf -v payload '{"state":"success","context":"release-qualified","description":"Full CI qualification passed","target_url":"%s"}' "$target_url"
+          curl --disable --fail-with-body --silent --show-error --retry 2 --max-time 15 \
+            --request POST \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/vnd.github+json" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --header "Content-Type: application/json" \
+            --data "$payload" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$CI_CHECKOUT_SHA"

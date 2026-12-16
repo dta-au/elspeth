@@ -1,4 +1,5 @@
 import { canonicalUuid, operationKind, validateComposerRecoveryBody, decodeComposerOperationAck, decodeComposerOperationSnapshot, decodeComposerOperationFailurePage } from "./composerOperationDecoder";
+import { keyedRunId } from "@/utils/executionKeys";
 import { authFetch, currentAuthGeneration, isCurrentAuthGeneration, responseOwnsCredential } from "./authSession";
 import { BLOB_LIST_MAX_FILES, BLOB_LIST_PAGE_SIZE, BlobListTruncatedError } from "./blobListing";
 // ============================================================================
@@ -13,6 +14,7 @@ import { BLOB_LIST_MAX_FILES, BLOB_LIST_PAGE_SIZE, BlobListTruncatedError } from
 import { isValidationCheck, isValidationReadiness } from "./validationReadiness";
 import type {
   ApiError,
+  MissingRequiredControl,
   ApiStructuredError,
   AuthConfig,
   BlobCreationModalityWire,
@@ -291,6 +293,43 @@ function decodeForkSessionLocator(value: unknown): { session_id: string } {
   return { session_id: record.session_id };
 }
 
+const MISSING_CONTROL_KEYS = ["control_capability", "control_role", "control_plugin", "uncovered_llm_steps"] as const;
+
+/**
+ * Decode a refusal's `missing_controls` exactly. Any other shape is a broken
+ * contract: it throws rather than being dropped, so no caller acts on a
+ * refusal whose controls it could not read.
+ */
+export function decodeMissingRequiredControls(value: unknown): MissingRequiredControl[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error("missing_controls must be a non-empty array");
+  }
+  return value.map((entry: unknown): MissingRequiredControl => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new Error("missing_controls entry must be an exact object");
+    }
+    const record = entry as Record<string, unknown>;
+    const keys = Object.keys(record);
+    if (keys.length !== MISSING_CONTROL_KEYS.length || !MISSING_CONTROL_KEYS.every((key) => Object.prototype.hasOwnProperty.call(record, key))) {
+      throw new Error("missing_controls entry has unexpected keys");
+    }
+    const { control_capability, control_role, control_plugin, uncovered_llm_steps } = record;
+    if (control_capability !== "prompt_shield" && control_capability !== "content_safety") {
+      throw new Error("missing_controls entry names an unknown control capability");
+    }
+    if (control_role !== "input" && control_role !== "output") {
+      throw new Error("missing_controls entry names an unknown control role");
+    }
+    if (typeof control_plugin !== "string" || control_plugin.length === 0) {
+      throw new Error("missing_controls entry needs its plugin name");
+    }
+    if (typeof uncovered_llm_steps !== "number" || !Number.isSafeInteger(uncovered_llm_steps) || uncovered_llm_steps < 1) {
+      throw new Error("missing_controls entry needs a positive step count");
+    }
+    return { control_capability, control_role, control_plugin, uncovered_llm_steps };
+  });
+}
+
 export async function parseResponse<T>(
   response: Response,
   options: ParseResponseOptions = {},
@@ -321,6 +360,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
     // responses.
     let detail = statusText;
     let errorType: string | undefined;
+    let earlierReleaseConversation: ApiError["earlier_release_conversation"];
     let currentState: string | undefined;
     let unavailableStateHead: ApiError["unavailable_state_head"];
     let storageQuota: ApiError["storage_quota"];
@@ -341,6 +381,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
     let reason: string | undefined;
     let recoveryText: ApiError["recovery_text"];
     let timeoutSeconds: number | undefined;
+    let rawMissingControls: unknown;
     let retryAfter: number | undefined;
     let partialState: ApiError["partial_state"];
     let failedTurn: ApiError["failed_turn"];
@@ -357,6 +398,12 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
         [body, nestedDetail],
         ["error_type", "error_code", "refusal", "code", "kind"],
       );
+      if (status === 409 && ownField(nestedDetail, "code") === "session_conversation_earlier_release") {
+        const message = ownField(nestedDetail, "message");
+        if (typeof message === "string" && message.trim().length > 0) {
+          earlierReleaseConversation = message;
+        }
+      }
       currentState = firstStringField([body, nestedDetail], ["current_state"]);
       if (status === 409 && errorType === "composition_state_unavailable") {
         const stateId = firstStringField([body, nestedDetail], ["state_id"]);
@@ -467,6 +514,8 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
       validationErrors =
         (body.validation_errors ?? nestedDetail?.validation_errors) as ApiError["validation_errors"];
 
+      rawMissingControls = firstDefined(ownField(body, "missing_controls"), ownField(nestedDetail, "missing_controls"));
+
       const rawErrors = firstDefined(
         ownField(body, "errors"),
         ownField(nestedDetail, "errors"),
@@ -536,11 +585,16 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
     } catch {
       // Response body wasn't JSON -- use statusText as detail fallback
     }
+    // Outside the fallback above on purpose: a malformed list rejects the
+    // whole response instead of yielding an error that silently lacks it.
+    const missingControls = rawMissingControls === undefined ? undefined : decodeMissingRequiredControls(rawMissingControls);
 
     const error: ApiError = {
       status: status,
       detail,
       error_type: errorType,
+      ...(missingControls === undefined ? {} : { missing_controls: missingControls }),
+      ...(earlierReleaseConversation === undefined ? {} : { earlier_release_conversation: earlierReleaseConversation }),
       current_state: currentState,
       unavailable_state_head: unavailableStateHead,
       storage_quota: storageQuota,
@@ -1429,7 +1483,13 @@ export async function executePipeline(
   fanoutAck?: ExecutionFanoutAck,
   secretAck?: ExecutionSecretAck,
   stateId?: string,
+  executionKey?: string,
 ): Promise<{ run_id: string }> {
+  const expectedRunId = executionKey === undefined ? null : keyedRunId(sessionId, executionKey);
+  if (executionKey !== undefined) {
+    if (!stateId) throw new Error("A keyed execution requires a reviewed state ID.");
+    if (expectedRunId === null) throw new Error("A keyed execution requires a valid session ID and execution key.");
+  }
   const params = new URLSearchParams();
   if (stateId) {
     params.set("state_id", stateId);
@@ -1439,10 +1499,11 @@ export async function executePipeline(
     method: "POST",
     headers: authHeaders("application/json"),
   };
-  if (fanoutAck || secretAck) {
+  if (fanoutAck || secretAck || executionKey) {
     // Both guards can fire on one run; an acknowledged re-send must carry
     // every token acquired so far, never just the most recent one.
     const body: Record<string, string> = {};
+    if (executionKey) body.execution_key = executionKey;
     if (fanoutAck) {
       body.fanout_ack_token = fanoutAck.token;
     }
@@ -1452,7 +1513,12 @@ export async function executePipeline(
     init.body = JSON.stringify(body);
   }
   const response = await authFetch(`/api/sessions/${sessionId}/execute${query}`, init);
-  return parseResponse<{ run_id: string }>(response);
+  const run = await parseResponse<{ run_id?: unknown } | null>(response);
+  const runId = canonicalUuid(run?.run_id);
+  if (expectedRunId !== null && runId !== expectedRunId) {
+    throw new Error("Execution confirmation identifies a different run.");
+  }
+  return { run_id: runId };
 }
 
 /** Get the status of a specific run. */

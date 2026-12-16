@@ -8,6 +8,167 @@ The full history is in the repository's releases and commit history.
 
 ---
 
+## 0.8.21 - 2026-12-17
+
+The Web Composer no longer adds a required prompt-shield or content-safety
+control for you: an edit that would leave an LLM step without a control the
+deployment requires is refused and changes nothing. Composer conversations
+with tool calls recorded by an earlier release cannot show their transcript or
+continue in this release; the pipeline, its YAML export and its runs stay
+readable. Composer reads saved graphs only in the current snapshot format, and
+this release does not migrate stored graphs. Payload purge is not available in
+this release. The session epoch stays at 79 and the Landscape epoch at 51, so
+0.8.20 session stores open unchanged. A 0.8.20 Landscape store is refused on
+open until the index statements its refusal names have been run, and a store
+created or upgraded by 0.8.21 is refused by earlier releases. Resuming a run
+across a release is not supported; finish or abandon interrupted runs before
+upgrading. The dated entry does not establish qualification, a published tag
+or an image.
+
+### Upgrade notes
+
+- **No schema epoch change.** The session epoch stays at 79 and the Landscape
+  epoch at 51, and no table, column or CHECK changes, so 0.8.20 session and
+  Landscape stores keep their epochs. A 0.8.20 Landscape store is refused on
+  open until the index statements below that its refusal names have been run.
+  Apart from those index statements, this authorizes no migration, reset,
+  restamping or downgrade.
+- **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
+  notes first.**
+- **Finish or abandon interrupted runs before upgrading.** Resuming a run across
+  a release is not supported.
+
+- Composer reads saved graphs using the current snapshot format. Sources are stored in the plural `sources` object. The reserved `source` column must decode to null. The single-source authoring form still writes a named entry in `sources`.
+- Restore checks the snapshot's fields and their types, including the positive integer version, text metadata, and component records. An optional field whose writer omits `None` must be absent when it has no value. Required nullable fields still accept `null`. Partially configured graphs can still be saved and reopened when their fields have the current shapes.
+- Inspect affected saved drafts and proposal snapshots before upgrading. Reconstruct records that use the retired singular storage form or malformed fields from their original authoring inputs. This release does not migrate stored graphs or refresh their hashes.
+- A shared import with a non-text pipeline name returns HTTP 422 before creating the recipient's session.
+- Web settings that authorise secret wiring (`secret_wiring_allowlist`) to an option a plugin declares as written to output, or to a key inside one, are refused when the settings load. Remove or retarget such a rule before upgrading.
+- Textract replay refuses archives whose Textract calls were recorded before this release, because they carry no record of which in-flight call each follower joined. Re-run the original pipeline to produce a replayable archive.
+- Execution refuses an existing unreadable saved graph with HTTP 500 (`audit_integrity_error`) before starting a run. A missing state still returns HTTP 404, and policy refusals for readable graphs keep their existing status.
+- Composer conversations with tool calls recorded by an earlier release (every such 0.8.16 to 0.8.20 session) cannot show their transcript or continue in this release. The message listing, new messages and forks answer HTTP 409 (`session_conversation_earlier_release`) with "This session was recorded by an earlier release. Start a new session to continue in this release.", and the session's banner offers the pipeline's YAML export. The pipeline, its YAML export and its runs stay readable. Keep the original store and use the release that recorded it to view that conversation. This release does not migrate those rows.
+- A stored Composer tool call whose recorded hashes no longer match its stored content is reported as an audit integrity error (HTTP 500 `audit_integrity_error`) by the message listing and by fork, where the listing showed it as a normal result before.
+- With `include_tool_rows=true`, the message listing's tool envelopes name their digests `stored_payload_hash`, `stored_display_arguments_hash` and `stored_display_result_hash` (on a fallback receipt, `stored_arguments_hash`, `stored_result_hash` and `stored_authority_arguments_hash`). API clients reading the earlier names must change.
+- Finish interrupted web runs before upgrading. This release changes plugin code, so the plugin policy hash of a deployment that authorises an affected plugin changes. A web run admitted under 0.8.20 is then refused on resume as `POLICY_CHANGED`: drain in-flight web runs before upgrading, or run them again afterwards.
+- Flat and stored semantic proposals with an explicit null metadata description are refused. Reconstruct a pending proposal that carries one before accepting it.
+- MCP clients must inspect prompt targets again after a change, checkout or server restart before an exact substring edit.
+- `change_substring` accepts only inline prompt targets. A stored or replayed call with a file target is refused at argument admission.
+- Accepting a pending proposal whose tool is never staged for approval returns HTTP 422 (`proposal_tool_not_eligible`) and rejects the proposal; a repeat accept returns 409.
+- Replay and verify refuse a run in which any quarantined source row needed a value replaced before it could be stored.
+- Replay may refuse an older run whose stored validation diagnostic contains a raw NUL character.
+- A CSV source whose header cannot be encoded as UTF-8 is refused when the source starts, before any row is read. JSON and JSONL rows with such a key are quarantined individually.
+- Source schemas quarantine an otherwise valid row that contains text that is not valid UTF-8.
+- The Composer no longer adds a required prompt-shield or content-safety control for you. An edit that would leave an LLM step without a control this deployment requires is refused and changes nothing, both when it is proposed and when the proposal is accepted, unless that step already lacked the control before the edit and the edit does not widen that gap. The refusal lists each control the edit leaves missing, its role and plugin, and how many LLM steps are uncovered where the edit opens or widens a gap. Accepting such a proposal returns HTTP 422 (`proposal_required_controls_changed`), rejects it and applies nothing; ask the Composer to propose the change again with the control. A step that already lacked the control does not block other edits, and neither does a required control that has no plugin available in this deployment; in both cases the run is refused before it starts. Earlier releases inserted the missing control steps into the edit. A single change staged before the session had a saved state is now refused as stale (HTTP 409 `proposal_base_state_changed`, the proposal stays pending) once a state exists, before it runs, instead of failing later at commit.
+- Sessions recorded before 0.8.21 whose pipeline holds a review of a control the Composer added in an earlier release cannot be used while the pipeline holds that review. Sending a message, resolving a review, accepting a proposal, validating, running, requesting an approval, saving a prompt file, exporting YAML, publishing to the library, marking the session ready for review and the audit-readiness view each refuse it (HTTP 409) with the message that the session was recorded by an earlier release. Forking, reverting and attesting a review refuse it the same way when the saved version they fork from, revert to or attest holds such a review. Sending a message and reverting are also refused while such a review is still waiting for a decision. Start a new session to continue. This release does not migrate those reviews.
+- This release does not migrate or clean up records stored by earlier releases. These upgrade notes list the stored records it refuses.
+- Payload purge is not available in this release. `elspeth purge` prints an error, exits 1 and changes nothing, whatever options are given; its earlier options are no longer listed. Remove or disable scheduled purge jobs. Stored payloads are kept: `payload_store.retention_days` and the web setting `payload_store_retention_days` are still accepted but have no effect, so plan payload storage accordingly. The audit-readiness Retention row and the Explain narrative state that payload purge is not available instead of showing a retention period. Library callers: `PurgeManager.purge_payloads` raises `PurgeUnavailableError`, and `elspeth.core.retention` no longer re-exports `PurgeManager` or `PurgeResult`.
+- A Dataverse write already recorded as UNKNOWN before upgrading stays UNKNOWN when its run is resumed. Start a new run of the affected pipeline to perform the write.
+- A sink that declares `FreshMemberReconcileCapability` must implement `reconcile_fresh_member_effect`. Preflight refuses a sink that does not, before the run starts.
+- CI no longer runs on pushes to `release/**`. A release pull request into main runs CI when it is marked ready for review or labelled `ci:run-release`. The required `CI Success` check fails unless every gating job succeeded, and required checks test the exact head commit they report on. Runtime behaviour does not change.
+- `scripts/check_contracts.py` (and the `check-contracts` console script) exits 2 unless given a census base (`--census-base REF`, for example `"$(git merge-base HEAD refs/remotes/origin/main)"` as CI and the full-suite gate use) or `--no-census-base` to skip the increase-reason ratchet. The full-suite gate's contracts stage fails when `refs/remotes/origin/main` cannot be resolved.
+- Landscape stores created before 0.8.21 are refused on open until up to three indexes exist. The schema epoch does not
+  change. The refusal names each missing index and prints its statement. Run them before starting
+  0.8.21 against an existing store; the statements are the same on SQLite and PostgreSQL:
+
+  ```sql
+  CREATE INDEX ix_tokens_run_id ON tokens (run_id);
+  CREATE INDEX ix_token_lineage_frames_group_member_token ON token_lineage_frames (run_id, group_id, member_key, token_id);
+  CREATE INDEX ix_token_lineage_frames_group_kind ON token_lineage_frames (run_id, group_id, kind);
+  ```
+
+  Then drop the index this release no longer uses: `DROP INDEX ix_token_lineage_frames_group;`. A store that keeps it
+  still opens. Building the indexes reads the whole `tokens` and `token_lineage_frames` tables. Create only the indexes
+  the refusal names. A store created or upgraded by 0.8.21 is refused by earlier releases.
+- If an index with one of these names already exists on SQLite under a different letter case, the store is refused
+  without the statements. Inspect it before upgrading.
+- Resume, export, run diagnostics and the lineage analyzer refuse stored lineage that this release would not write,
+  with an audit integrity error that names the run and token. Run diagnostics for a run with one such frame now fail
+  as a whole instead of showing the frame as stored. `can_resume` raises that error instead of returning a result.
+  Minting a token from a parent whose stored lineage has a gap stops with the same error.
+- A run interrupted after a nested group failed, which earlier releases refused to resume, now resumes and settles the
+  enclosing member.
+
+### Changed
+
+- CI: release branches run CI on demand (ready for review, or the `ci:run-release` label on a pull request into main); `CI Success` requires every gating job to succeed; required checks run on the exact commit they report on.
+- CI: an update to a draft release pull request into main (a push, an edit, or a label other than `ci:run-release`) starts no CI, CodeQL or judge-gates job, and its checks show as skipped. Ready for review or the `ci:run-release` label still runs release CI. A push to a draft release pull request still cancels a release CI run in progress for an earlier head; its other updates do not.
+- CI: when a full CI run passes, `CI Success` posts the commit status `release-qualified` on the commit it tested.
+- CI: release CI checks that the lean PostgreSQL install profile installs from the locked, hashed dependency set in an isolated environment, and that the installed package, web application and CLI start without development packages.
+- CI: the Integration job runs without provider credentials and excludes the long engine sweeps, which run in the test shards; an empty Integration selection now fails.
+- Tests: the composer test helper gives each service its own file-backed session database.
+- Scripts: `scripts/worktree-cleanup.sh` takes a repeatable `--branch NAME` filter that limits every action to the named branches. A relative `--path`, or a `--path` or `--branch` that matches nothing, is refused with exit 2, so repeating a filtered run after it has acted also exits 2. A worktree on `main`, `master`, `release/*` or `integration/*` is always kept (the new `PROTECTED` class). An empty `.env` no longer holds a tree. A run with no chosen base prints a warning.
+- Scripts: `scripts/worktree-cleanup.sh` takes `--link-node-modules`, a repair-only mode beside `--link-venv` that symlinks the main checkout's frontend `node_modules` into worktrees that lack it. The run is refused with exit 2, and nothing is linked, when a worktree's `package-lock.json` is not byte-identical to the main checkout's; an existing `node_modules` directory is never touched. A symlinked frontend `node_modules` no longer holds a landed worktree, and `.gitignore` now ignores a symlinked `node_modules`.
+- Scripts: `scripts/worktree-cleanup.sh --execute --delete-branches` now refuses to run (exit 2) unless `--branch` or `--path` names what to delete; an unfiltered dry run still previews worktree removals and notes that branch deletion needs a filter. An IGNORED worktree shows `-` under AHEAD and its item count on the holds line, and an ignored directory that contains only directories no longer holds a tree.
+- Scripts: `scripts/worktree-cleanup.sh` now counts a branch as landed only when its tip is reachable from the base and off the base's first-parent chain. A branch cut from the line with no commits of its own (or landed by fast-forward) now classifies FRESH and is kept; a fast-forward landing is removed only with a `--superseded` verdict. Merged local branches with no worktree are listed as LANDED-REF and are deleted only when named with `--branch` together with `--delete-branches --execute`.
+- Scripts: the contracts check refuses to run unless given a census base (`--census-base REF`) or told to skip the increase-reason ratchet (`--no-census-base`). The full-suite gate's contracts stage passes the merge base with `refs/remotes/origin/main`, as CI does, and fails if it cannot resolve it. The pre-commit hook skips the ratchet explicitly.
+- Composer plugin hints now carry the tools they depend on. Model and MCP tool results include only the hints whose tools the request offers, as plain text; the catalog API and the `elspeth plugins` commands return every hint as text.
+- Knob schemas report defaults in their field's type (a float default authored as `90` is reported as `90.0`).
+- JSON-mode CLI output keeps stdout to JSON; `.env` warnings are written to stderr.
+- The Composer advisor's hint and checkpoint requests are built as one typed, immutable record with a fixed set of triggers, in place of an untyped argument mapping; ownership of transcripts, reviews and summary parts is checked when the record is built. The provider request is unchanged.
+- Two indexes on lineage frames replace one. Existing stores need the upgrade step in the upgrade notes; a store missing
+  only registered indexes is refused with the statements to create them.
+- Web UI: message actions, header menus, disclosure toggles and status marks are now drawn as the app's own icons
+  instead of text characters, so they look the same on every machine instead of depending on its installed fonts.
+
+### Fixed
+
+- Resolving an interpretation for a plugin with composer hints no longer fails with a server error.
+- The YAML export from a refused session's banner now opens the YAML view and names the file after the session.
+- A turn refused for earlier-release stored data during its audit or settlement step now returns the earlier-release refusal instead of a server error, and the session shows the earlier-release banner when the refusal arrives through a running composer operation.
+- Inline file custody now confirms, after it re-reads a settled file, that the composer still holds the session. When another server instance took the session over during that check, custody could report a file the new owner had legitimately changed or removed as an audit integrity failure, or report a file as settled for a request that no longer held the session. It now reports that the session was lost, and the request ends with the ordinary "reload and resubmit" message.
+- A quarantined source row holding a value the audit trail cannot store (invalid UTF-8 text, sets, non-text keys, unsupported objects, out-of-range numbers) no longer ends the run. The stored and sink copy holds null in place of that value, and the source quarantine record lists each replaced value's location, type and a bounded description.
+- Composer tool calls that complete with a refusal are recorded as failed operations, with their result kept and no revision change; MCP returns them with `isError`. Conversation history shows them as rejected, with guidance.
+- Accepting a proposal whose final pipeline write is refused rejects it as `validation_failed` (HTTP 422) instead of failing with a server error.
+- MCP prompt-target inspection returns a working revision, so exact substring edits can succeed after inspection.
+- `set_metadata` refuses an explicit null description on every path; omit it to keep the description, or pass an empty string to clear it.
+- `explain_validation_error` explains every validation code the Composer can emit, looked up by its exact name.
+- The Composer no longer advertises a file target for `change_substring` that it could never edit; such calls are refused at admission.
+- Accepting a stored proposal for a tool that is never staged for approval is refused and the proposal is rejected, instead of replaying the call.
+- The planner is no longer told that a pending proposal made before the session had any saved pipeline can still be accepted once one exists.
+- The refusal for a query-template file that would strand pending term reviews stays the same size however many reviews are pending.
+- When a row's first Dataverse write finds one existing record with the same alternate key and different values, the sink now updates that record instead of stopping the write as UNKNOWN. Rows sharing an alternate key in different batches of one run are written in order, and the last row's values remain. Rows sharing a key within one batch are still refused before any write.
+- YAML export and the Composer MCP server's preview no longer reject a pipeline whose database URL or Power Automate trigger URL is wired as a secret reference. Checks that need the secret's value run on the resolved value before the run starts.
+- The Composer can check a Power Automate source whose SAS trigger URL is wired as a secret reference.
+- Secret references nested inside a step's options are recognised when the Composer checks those options.
+- Runtime validation reports a step placed where its plugin cannot run as `runtime_plugin_placement_invalid`, naming the step, and reports construction failures caused by a step's configuration, a stored secret value or a deployment setting as `runtime_plugin_instantiation_failed`, instead of failing with a server error.
+- The validation summary counts skipped checks as skipped rather than passed.
+- The database sink's guidance states that web runs accept only PostgreSQL URLs; command-line runs also accept SQLite.
+- A row whose inner coalesce lost every branch inside a require_all coalesce now fails only that row, and its enclosing group records the lost branch. When that row was released at the end of input, the run ended in an internal invariant error; it now completes with failures.
+- Accepting a proposal reports a broken internal invariant or unreadable stored data as a server error instead of a conflict. A proposal refused because the session moved on, because a review card or its prompt file no longer matches, or because the session was recorded by an earlier release, still returns HTTP 409.
+- A session's run list no longer fails when one of its saved pipeline versions can no longer be opened; the list reads only each run's version number.
+- Forking from, reverting to or attesting a saved pipeline version that cannot be read is refused as an integrity error before anything is recorded, and a repeat of the same request gets the same answer, instead of recording a failed operation.
+- A run stopped or interrupted after a nested group failed, before the enclosing member's loss was recorded, can now be
+  resumed. Resume rebuilds the failed group from its recorded losses and settles the enclosing member as an
+  uninterrupted run would. Collector verdicts are checked against the declared roster on resume.
+- Resume and group settlement accept a recorded group loss only when the member's stored lineage matches it, and check
+  every member's lineage against the group opener's recorded path. Stored lineage frames are read through one strict
+  loader, and the query that skips already-delivered group failures applies the same checks.
+- Routes that close a session operation now answer with one error when closing fails in more than one way: the client
+  refusal, the original integrity failure, or a server error, instead of a generic server error.
+- A fork whose new session was created is reported as created, never as failed, and is no longer undone when a later
+  step fails; when the outcome cannot be read, the original error is returned and nothing is undone.
+- Run diagnostics keep their recorded model calls when admission is refused; tutorial cleanup counts a rename that was
+  written even if the session lease is lost; a failed archive of a half-built import is counted.
+- A cancelled fork or import no longer hides the cancellation behind an earlier error; any integrity failure that
+  occurs with it is still logged.
+- Resuming a run whose pipeline forks into many groups now reads the audit trail in time proportional to the number of
+  groups. Restore previously probed every lineage frame in the run for each completed node state, so resume time grew
+  with the square of the group count.
+- Opening a session no longer leaves a stale "Jump to latest" control showing.
+
+### Dependencies
+
+- filelock moves to 4.3.3 in the application and gateway locks, for published advisories. A `filelock>=4.3.0` floor in the application's dependency constraints keeps earlier releases out of its lock.
+- The gateway image requires sqlite-libs 3.54.1-r0 or later, for published advisories in the version its pinned base image ships.
+- The release image's runtime base moves to the current distroless Debian 13 image, which carries the fixed C library (libc6 2.41-12+deb13u6) for a published advisory.
+- The frontend's vite development dependency moves to 6.4.6, for a published advisory. The release image is unaffected: it carries only the built frontend, not the development server.
+
+### Publication and acceptance
+
+Automatic image publication from main remains held. The 0.8.21 tag and
+container publication follow successful required checks and the protected
+merge. Operator signing, live-provider acceptance and deployment remain
+separate steps.
+
 ## 0.8.20 - 2026-12-01
 
 The Web Composer's per-row input cost estimate on LLM nodes, added in

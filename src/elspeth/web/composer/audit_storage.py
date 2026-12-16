@@ -13,7 +13,7 @@ from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToo
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json as primitive_canonical_json
-from elspeth.contracts.hashing import is_lower_sha256_hex
+from elspeth.contracts.hashing import canonical_json_loads, is_lower_sha256_hex
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.authority_hashing import (
@@ -40,6 +40,7 @@ from elspeth.web.composer.redaction import (
     redact_tool_call_response,
 )
 from elspeth.web.composer.redaction_telemetry import OtelRedactionTelemetry
+from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, StoredToolInvocationEnvelope
 from elspeth.web.composer.tool_error_payloads import (
     INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
     arg_error_arguments_projection,
@@ -235,8 +236,8 @@ def _load_canonical_mapping(canonical_payload: str | None) -> dict[str, object] 
     if canonical_payload is None:
         return None
     try:
-        decoded = json.loads(canonical_payload)
-    except json.JSONDecodeError as exc:
+        decoded = canonical_json_loads(canonical_payload)
+    except ValueError as exc:
         raise AuditIntegrityError("Tier 1 audit anomaly: composer tool-invocation canonical payload is not valid JSON.") from exc
     if type(decoded) is not dict:
         raise AuditIntegrityError("Tier 1 audit anomaly: composer tool-invocation canonical payload must decode to a JSON object.")
@@ -339,7 +340,10 @@ def _redacted_result_canonical(
     *,
     telemetry: OtelRedactionTelemetry,
 ) -> str | None:
+    if invocation.status is ComposerToolStatus.FAILED:
+        _validate_refusal_result(invocation)
     result = _load_canonical_mapping(invocation.result_canonical)
+    _validate_successful_result(invocation.status, result)
     if invocation.status in {ComposerToolStatus.PLUGIN_CRASH, ComposerToolStatus.CANCELLED}:
         return None
     if invocation.tool_name not in MANIFEST:
@@ -355,18 +359,34 @@ def _redacted_result_canonical(
                 result=result,
             )
         )
-    return canonical_json(
-        redact_tool_call_response(
-            invocation.tool_name,
-            result,
-            telemetry=telemetry,
-        )
-    )
+    return canonical_json(redact_tool_call_response(invocation.tool_name, result, telemetry=telemetry))
+
+
+def _validate_refusal_result(invocation: ComposerToolInvocation) -> None:
+    """Validate a completed refusal before projecting it into either audit view."""
+    if invocation.result_canonical is None or invocation.result_hash is None:
+        raise AuditIntegrityError("Completed tool refusal is missing its result binding")
+    result = _validated_canonical_mapping_pair(invocation.result_canonical, invocation.result_hash, label="completed tool refusal")
+    if "success" not in result or result["success"] is not False:
+        raise AuditIntegrityError("Failed tool invocation does not carry a refusal result")
+
+
+def _validate_successful_result(status: ComposerToolStatus, result: object) -> None:
+    if status is ComposerToolStatus.SUCCESS and type(result) is dict and "success" in result and result["success"] is False:
+        raise AuditIntegrityError("Successful tool invocation carries a refusal result")
 
 
 def redacted_tool_invocation_content_and_envelope(
     invocation: ComposerToolInvocation,
-) -> tuple[str, dict[str, object]]:
+) -> tuple[str, StoredToolInvocationEnvelope]:
+    """Return the redacted display content and its chat storage envelope."""
+    content, stored = redacted_tool_invocation_content_and_record(invocation)
+    return content, stored.to_envelope()
+
+
+def redacted_tool_invocation_content_and_record(
+    invocation: ComposerToolInvocation,
+) -> tuple[str, StoredToolInvocation]:
     """Return the one manifest-redacted projection allowed in chat storage.
 
     ``ComposerToolInvocation`` retains exact in-memory arguments/results for
@@ -421,21 +441,21 @@ def redacted_tool_invocation_content_and_envelope(
             redacted_result["pipeline_content_hash"] = executor_content_hash
             result_canonical = canonical_json(redacted_result)
 
-    invocation_payload: dict[str, Any] = invocation.to_dict()
-    invocation_payload["arguments_canonical"] = arguments_canonical
-    invocation_payload["arguments_hash"] = _hash_canonical_payload(arguments_canonical)
-    if invocation.tool_name == "set_pipeline":
-        authority_arguments_canonical = composer_authority_canonical_json(redacted_arguments)
-        invocation_payload["authority_arguments_canonical"] = authority_arguments_canonical
-        invocation_payload["authority_arguments_hash"] = _hash_canonical_payload(authority_arguments_canonical)
-    invocation_payload["result_canonical"] = result_canonical
-    invocation_payload["result_hash"] = _hash_canonical_payload(result_canonical) if result_canonical is not None else None
-    if arg_error_projection is not None:
-        invocation_payload["error_class"] = arg_error_projection["error_class"]
-        invocation_payload["error_message"] = arg_error_projection["error_message"]
-    elif failure_projection is not None:
-        invocation_payload["error_class"] = failure_projection["error_class"]
-        invocation_payload["error_message"] = failure_projection["error_message"]
+    error_projection = arg_error_projection if arg_error_projection is not None else failure_projection
+    error_class = error_projection["error_class"] if error_projection is not None else invocation.error_class
+    error_message = error_projection["error_message"] if error_projection is not None else invocation.error_message
+    if (error_class is not None and type(error_class) is not str) or (error_message is not None and type(error_message) is not str):
+        raise AuditIntegrityError("Public tool invocation error projection is malformed")
+    stored = StoredToolInvocation.for_write(
+        invocation,
+        arguments_canonical=arguments_canonical,
+        authority_arguments_canonical=(
+            composer_authority_canonical_json(redacted_arguments) if invocation.tool_name == "set_pipeline" else None
+        ),
+        result_canonical=result_canonical,
+        error_class=error_class,
+        error_message=error_message,
+    )
 
     if arg_error_projection is not None:
         content = canonical_json(arg_error_projection)
@@ -451,7 +471,7 @@ def redacted_tool_invocation_content_and_envelope(
                 error_message=invocation.error_message,
             )
         )
-    return content, {"_kind": "audit", "invocation": invocation_payload}
+    return content, stored
 
 
 def private_tool_invocation_draft(
@@ -465,10 +485,13 @@ def private_tool_invocation_draft(
     from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
 
     _validated_invocation_arguments(invocation)
-    if invocation.result_canonical is not None:
+    if invocation.status is ComposerToolStatus.FAILED:
+        _validate_refusal_result(invocation)
+    elif invocation.result_canonical is not None:
         if invocation.result_hash is None:
             raise AuditIntegrityError("private tool evidence result has no binding")
-        _validated_canonical_mapping_pair(invocation.result_canonical, invocation.result_hash, label="private tool result")
+        result = _validated_canonical_mapping_pair(invocation.result_canonical, invocation.result_hash, label="private tool result")
+        _validate_successful_result(invocation.status, result)
     fence = session_operation_context.fence
     if fence.session_id != session_id:
         raise AuditIntegrityError("private tool evidence belongs to another session")

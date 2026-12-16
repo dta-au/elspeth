@@ -17,10 +17,11 @@ import pytest
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata
-from elspeth.web.composer.tools import execute_tool, outputs
+from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 _SINK = "battery_out"
 
@@ -73,7 +74,7 @@ def _context(tmp_path: Path) -> ToolContext:
 def _patch(surface: str, patch: dict[str, object], state: CompositionState, context: ToolContext) -> ToolResult:
     arguments = {"sink_name": _SINK, "patch": patch}
     if surface == "handler":
-        return outputs._handle_patch_output_options(arguments, state, context)
+        return call_declared_tool("patch_output_options", arguments, state, context)
     return execute_tool(
         "patch_output_options",
         arguments,

@@ -26,7 +26,7 @@ from elspeth.contracts.coordination import (
     WorkerMembershipToken,
     mint_worker_id,
 )
-from elspeth.contracts.enums import NodeType
+from elspeth.contracts.enums import NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, JoinNotReadyError, JoinRefusedError
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import resolve_config
@@ -34,6 +34,7 @@ from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFa
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.engine.orchestrator.implementation_compatibility import check_implementation_compatibility
+from elspeth.engine.orchestrator.run_mode_policy import configured_run_mode
 
 if TYPE_CHECKING:
     from elspeth.contracts.audit import Run
@@ -73,6 +74,8 @@ class JoinAdmissionService:
         *,
         defer_to_admission_on_dead_leader: bool = True,
     ) -> None:
+        if run.run_mode is not RunMode.LIVE:
+            raise JoinRefusedError(run_id, f"{run.run_mode.value} runs require a single worker")
         if run.canonical_version != hashing.CANONICAL_VERSION:
             raise JoinRefusedError(
                 run_id,
@@ -244,6 +247,10 @@ class JoinAdmissionService:
                 config hash mismatches, or no live leader seat.
             JoinNotReadyError: The leader is live but has not finished registering the graph.
         """
+
+        runtime_mode = configured_run_mode(config, settings)
+        if runtime_mode.mode is not RunMode.LIVE:
+            raise JoinRefusedError(run_id, f"{runtime_mode.mode.value} runs require a single worker")
 
         _window = window_seconds if window_seconds is not None else DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 

@@ -278,6 +278,7 @@ def test_web_scrape_auth_secret_ref_preflight_and_literal_policy() -> None:
         collect_disallowed_secret_ref_markers,
         redact_secret_refs_for_validation,
     )
+    from elspeth.web.secrets.ref_policy import emitted_option_values_for_secret_placement
 
     options = _make_basic_transform_options()
     options["auth"] = {
@@ -287,7 +288,13 @@ def test_web_scrape_auth_secret_ref_preflight_and_literal_policy() -> None:
     }
     options["http"]["allowed_origins"] = ["https://example.com"]
     assert collect_credential_field_violations(options) == []
-    assert collect_disallowed_secret_ref_markers(options) == []
+    assert (
+        collect_disallowed_secret_ref_markers(
+            options,
+            emitted_option_values=emitted_option_values_for_secret_placement("transform", "web_scrape", options),
+        )
+        == []
+    )
     redacted = redact_secret_refs_for_validation({"options": options})["options"]
     # The redacted secret ref passes the origin binding and reaches the
     # reservation refusal, not a credential or binding diagnostic.
@@ -3033,7 +3040,7 @@ class TestWebScrapeAssistance:
         assert result.composer_hints  # non-empty
         # web_scrape's discovery-time hints document the SSRF guard and the
         # audit recording — those are the load-bearing properties.
-        joined = "\n".join(result.composer_hints)
+        joined = "\n".join(hint.text for hint in result.composer_hints)
         assert "audit" in joined.lower()
 
     def test_assistance_does_not_leak_secret_options(self):
@@ -3101,7 +3108,7 @@ class TestWebScrapeAssistance:
         for fix in result.suggested_fixes:
             _scan(fix)
         for hint in result.composer_hints:
-            _scan(hint)
+            _scan(hint.text)
         for example in result.examples:
             assert isinstance(example, PluginAssistanceExample)
             _scan(example.title)

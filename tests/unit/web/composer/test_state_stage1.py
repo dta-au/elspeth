@@ -1578,24 +1578,9 @@ class TestStage1Validation:
         assert any("plugin" in e.message for e in result.errors)
 
     def test_unknown_node_type_is_invalid(self) -> None:
-        """Stage 1 must reject node types outside the closed runtime set."""
-        node = NodeSpec.from_dict(
-            {
-                "id": "mystery",
-                "node_type": "bogus",
-                "plugin": "passthrough",
-                "input": "source_out",
-                "on_success": "main",
-                "on_error": "discard",
-                "options": {},
-                "condition": None,
-                "routes": None,
-                "fork_to": None,
-                "branches": None,
-                "policy": None,
-                "merge": None,
-            }
-        )
+        """Stage 1 guards even an in-process author bypassing raw admission."""
+        unchecked: Any = "bogus"
+        node = replace(self._make_transform("mystery", input="source_out", on_success="main"), node_type=unchecked)
         state = self._empty_state().with_source(self._make_source(on_success="source_out"))
         state = state.with_output(self._make_output())
         state = state.with_node(node)

@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer import no_tool_policy
 from elspeth.web.composer.no_tool_policy import (
     AssistantTextSegment,
@@ -408,11 +409,8 @@ class TestWrappedDiagnosticWireShapeLinkage:
     def test_the_round_trip_parametrization_covers_every_wrapped_template(self) -> None:
         """The case list above is hand-maintained — this is what makes it complete.
 
-        ``docs/agents/recent-code-hints.md`` claimed a new template would fail
-        the round-trip test. It would not: the parametrization is a literal
-        list, so a template added without a matching entry was simply never
-        exercised. ``_INTERPRETATION_REVIEW_HANDOFF_FINDINGS_SUFFIX_WITH_DETAIL``
-        is the case that exposed the gap (elspeth-2ed41f0a4a R2).
+        The round-trip test exercises only the cases in its parameter list.
+        Comparing that list with the declared templates catches omissions.
 
         Discovery is by AST over the module source rather than by reflection:
         resolving module attributes from parametrized NAMES is exactly the
@@ -978,11 +976,62 @@ def test_transient_advisor_blocker_offers_retry_without_graph_edit(reason: str) 
 
 
 def test_every_end_block_reason_has_an_explicit_withheld_reply_notice() -> None:
-    from typing import get_args
-
     from elspeth.web.composer.advisor_audit import AdvisorTerminalBlockReason
 
-    assert set(no_tool_policy._REVIEW_REPLY_SUFFIX_BY_REASON) == set(get_args(AdvisorTerminalBlockReason))
+    assert set(no_tool_policy._REVIEW_REPLY_SUFFIX_BY_REASON) == set(literal_values(AdvisorTerminalBlockReason))
+
+
+def test_publication_withheld_has_distinct_policies_at_each_surface() -> None:
+    from elspeth.web.composer.advisor_checkpoint import _unrendered_failure_class
+
+    pending = no_tool_policy.advisor_signoff_pending_handoff_wording(reason="publication_withheld", findings="fixed finding")
+    assert "review could not be obtained" in pending
+    assert pending.endswith("fixed finding")
+    assert no_tool_policy.compose_review_reply_withheld_message("reply", reason="publication_withheld") == (
+        "reply" + no_tool_policy._REVIEW_REPLY_WITHHELD_SUFFIX
+    )
+    assert _unrendered_failure_class("publication_withheld") == "malformed"
+
+
+@pytest.mark.parametrize("reason", ["flagged_final_pass", "flagged_no_repair", "flagged_unrepairable"])
+@pytest.mark.parametrize("backend_authored", [False, True])
+def test_flagged_wording_embeds_only_backend_authored_findings(reason: str, backend_authored: bool) -> None:
+    from elspeth.web.composer.advisor_policy import advisor_signoff_blocked_wording
+
+    finding = "finding-provenance-canary"
+    pending = no_tool_policy.advisor_signoff_pending_handoff_wording(
+        reason=reason, findings=finding, findings_backend_authored=backend_authored
+    )
+    blocked, suggestion = advisor_signoff_blocked_wording(
+        reason=reason, findings=finding, findings_backend_authored=backend_authored, draft_has_content=False
+    )
+    assert (finding in pending) is backend_authored
+    assert (finding in blocked) is backend_authored
+    assert finding not in suggestion
+
+
+def test_review_not_run_notices_cover_both_draft_states_for_each_reason() -> None:
+    from elspeth.web.composer.advisor_audit import AdvisorReviewNotRunReason
+
+    reasons = literal_values(AdvisorReviewNotRunReason)
+    assert set(no_tool_policy._ADVISOR_REVIEW_NOT_RUN_NOTICES) == {(reason, draft) for reason in reasons for draft in (False, True)}
+
+
+def test_each_end_block_reason_has_a_cause_and_an_unrendered_failure_class() -> None:
+    from elspeth.web.composer.advisor_audit import AdvisorTerminalBlockReason, AdvisorUnrenderedFailureClass
+    from elspeth.web.composer.advisor_checkpoint import _BLOCK_CAUSE_BY_REASON, _UNRENDERED_FAILURE_CLASS_BY_REASON
+
+    reasons = set(literal_values(AdvisorTerminalBlockReason))
+    assert set(_BLOCK_CAUSE_BY_REASON) == reasons
+    assert set(_UNRENDERED_FAILURE_CLASS_BY_REASON) == reasons
+    assert set(_UNRENDERED_FAILURE_CLASS_BY_REASON.values()) == set(literal_values(AdvisorUnrenderedFailureClass))
+
+
+def test_advisor_category_headers_cover_every_owned_category() -> None:
+    from elspeth.web.composer.advisor_output import AdvisorFindingCategory
+    from elspeth.web.composer.advisor_policy import _ADVISOR_CATEGORY_HEADERS
+
+    assert set(_ADVISOR_CATEGORY_HEADERS) == set(literal_values(AdvisorFindingCategory))
 
 
 def test_an_unknown_end_block_reason_is_refused_not_relabelled() -> None:
@@ -998,3 +1047,15 @@ def test_an_unknown_end_block_reason_is_refused_not_relabelled() -> None:
         _unrendered_failure_class(unknown)
     with pytest.raises(AuditIntegrityError):
         advisor_signoff_blocked_wording(reason=unknown, findings="", draft_has_content=False)
+    with pytest.raises(AuditIntegrityError, match="Pending handoff has no wording"):
+        no_tool_policy.advisor_signoff_pending_handoff_wording(reason=unknown, findings="")
+
+
+def test_every_current_end_block_reason_has_both_signoff_wordings() -> None:
+    from elspeth.web.composer.advisor_audit import AdvisorTerminalBlockReason
+    from elspeth.web.composer.advisor_policy import advisor_signoff_blocked_wording
+
+    for reason in literal_values(AdvisorTerminalBlockReason):
+        detail, suggestion = advisor_signoff_blocked_wording(reason=reason, findings="", draft_has_content=False)
+        assert detail and suggestion
+        assert no_tool_policy.advisor_signoff_pending_handoff_wording(reason=reason, findings="")

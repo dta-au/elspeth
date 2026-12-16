@@ -359,7 +359,8 @@ def test_programmatic_bootstrap_uses_filtered_registry_with_valid_source(tmp_pat
     construct.assert_called_once()
 
 
-def test_resume_refuses_persisted_replay_run_before_secrets_or_plugins(tmp_path: Path) -> None:
+@pytest.mark.parametrize("flags", [[], ["--execute"]], ids=["dry-run", "execute"])
+def test_resume_refuses_persisted_replay_run_before_secrets_or_plugins(tmp_path: Path, flags: list[str]) -> None:
     settings_path = _settings_path(tmp_path, mode="live")
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
     try:
@@ -379,7 +380,7 @@ def test_resume_refuses_persisted_replay_run_before_secrets_or_plugins(tmp_path:
         patch("elspeth.cli.load_settings", side_effect=AssertionError("plugin import")) as loader,
         patch("elspeth.cli._instantiate_plugins_for_runtime_preflight", side_effect=AssertionError("constructor")) as construct,
     ):
-        result = CliRunner().invoke(app, ["--no-dotenv", "resume", "replay-attempt", "--settings", str(settings_path), "--execute"])
+        result = CliRunner().invoke(app, ["--no-dotenv", "resume", "replay-attempt", "--settings", str(settings_path), *flags])
     assert result.exit_code == 1, result.output
     assert "Cannot resume replay run" in result.output
     secrets.assert_not_called()
@@ -388,7 +389,10 @@ def test_resume_refuses_persisted_replay_run_before_secrets_or_plugins(tmp_path:
 
 
 @pytest.mark.parametrize("authority", ["uppercase_yaml", "mixed_case_env"])
-def test_resume_refuses_case_variant_nonlive_mode_before_secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authority: str) -> None:
+@pytest.mark.parametrize("flags", [[], ["--execute"]], ids=["dry-run", "execute"])
+def test_resume_refuses_case_variant_nonlive_mode_before_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authority: str, flags: list[str]
+) -> None:
     settings_path = _settings_path(tmp_path, mode="replay" if authority == "uppercase_yaml" else "live", keyvault=True)
     if authority == "uppercase_yaml":
         raw = yaml.safe_load(settings_path.read_text())
@@ -397,7 +401,7 @@ def test_resume_refuses_case_variant_nonlive_mode_before_secrets(tmp_path: Path,
     else:
         monkeypatch.setenv("ELSPETH_run_mode", "replay")
     with patch("elspeth.cli.load_secrets_from_config", side_effect=AssertionError("Key Vault contacted")) as secrets:
-        result = CliRunner().invoke(app, ["--no-dotenv", "resume", "run-id", "--settings", str(settings_path), "--execute"])
+        result = CliRunner().invoke(app, ["--no-dotenv", "resume", "run-id", "--settings", str(settings_path), *flags])
 
     assert result.exit_code == 1, result.output
     assert "run_mode" in result.output or "cannot be resumed" in result.output

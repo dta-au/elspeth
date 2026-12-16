@@ -13,7 +13,9 @@ from elspeth.contracts.composer_progress import (
     COMPOSER_PROGRESS_MAX_EVIDENCE,
     NON_TERMINAL_PROGRESS_PHASES,
     ComposerProgressEvent,
+    ComposerProgressPhase,
 )
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.progress import (
     CONTEXT_BUDGET_REFUSAL_DETAIL,
     ComposerProgressRegistry,
@@ -825,3 +827,10 @@ async def test_database_finish_request_survives_caller_cancellation_while_queued
         occupant.result(10)
         executor.shutdown(wait=True)
         engine.dispose()
+
+
+def test_active_progress_phases_partition_the_declared_vocabulary() -> None:
+    inactive = {"idle", "complete", "failed", "cancelled"}
+    declared = set(literal_values(ComposerProgressPhase))
+    assert inactive <= declared
+    assert declared - inactive == NON_TERMINAL_PROGRESS_PHASES

@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.sessions.http_group_reduction import http_route_template, route_session_operation
 from elspeth.web.sessions.prompt_file_approval import PromptFileApprovalStale
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 
@@ -140,12 +141,16 @@ def register_interpretation_routes(router: APIRouter) -> None:
             compose_lock = await _get_session_compose_lock_registry(raw_request).get_lock(str(session_id))
             async with (
                 compose_lock,
-                await SessionOperationLease.acquire(
-                    service.session_operation_authority,
-                    session_id=session_id,
-                    operation_kind=SessionOperationKind.COMPOSE,
-                    owner_instance_id=service.session_operation_owner_instance_id,
-                    lease_seconds=service.session_operation_lease_seconds,
+                route_session_operation(
+                    await SessionOperationLease.acquire(
+                        service.session_operation_authority,
+                        session_id=session_id,
+                        operation_kind=SessionOperationKind.COMPOSE,
+                        owner_instance_id=service.session_operation_owner_instance_id,
+                        lease_seconds=service.session_operation_lease_seconds,
+                    ),
+                    method=raw_request.method,
+                    route=http_route_template(raw_request),
                 ) as compose_operation_lease,
             ):
                 event, new_state = await service.resolve_interpretation_event(
@@ -336,12 +341,16 @@ def register_interpretation_routes(router: APIRouter) -> None:
         compose_lock = await _get_session_compose_lock_registry(raw_request).get_lock(str(session_id))
         async with (
             compose_lock,
-            await SessionOperationLease.acquire(
-                service.session_operation_authority,
-                session_id=session_id,
-                operation_kind=SessionOperationKind.COMPOSE,
-                owner_instance_id=service.session_operation_owner_instance_id,
-                lease_seconds=service.session_operation_lease_seconds,
+            route_session_operation(
+                await SessionOperationLease.acquire(
+                    service.session_operation_authority,
+                    session_id=session_id,
+                    operation_kind=SessionOperationKind.COMPOSE,
+                    owner_instance_id=service.session_operation_owner_instance_id,
+                    lease_seconds=service.session_operation_lease_seconds,
+                ),
+                method=raw_request.method,
+                route=http_route_template(raw_request),
             ) as compose_operation_lease,
         ):
             record = await service.record_session_interpretation_opt_out(

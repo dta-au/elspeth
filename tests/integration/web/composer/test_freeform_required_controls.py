@@ -1,11 +1,10 @@
-"""Freeform compose-loop required-control finalization regressions."""
+"""Offline compose-loop admission for deployment-required controls."""
 
 from __future__ import annotations
 
-import asyncio
 import json
+from copy import deepcopy
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import patch
 from uuid import UUID
@@ -13,44 +12,26 @@ from uuid import UUID
 import pytest
 from pydantic import SecretBytes
 
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.session_operation import SessionOperationKind
-from elspeth.core.canonical import stable_hash
 from elspeth.plugins.transforms.aws.guardrail_profiles import BedrockGuardrailProfileSettings
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
-from elspeth.web.composer.authority_hashing import composer_authority_hash
-from elspeth.web.composer.implicit_decisions import build_implicit_decisions_report
-from elspeth.web.composer.protocol import ComposerPluginCrashError
-from elspeth.web.composer.required_controls import (
-    wire_required_controls as real_wire_required_controls,
-)
-from elspeth.web.composer.required_controls import (
-    wire_required_controls_state,
-)
-from elspeth.web.composer.state import CompositionState, OutputSpec, SourceSpec
-from elspeth.web.composer.tools import execute_tool
+from elspeth.web.composer.hint_projection import project_request_messages
+from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.tools import ToolResult, execute_tool
+from elspeth.web.composer.tools._common import _serialize_set_pipeline_arguments
 from elspeth.web.config import WebSettings
-from elspeth.web.interpretation_state import (
-    INTERPRETATION_REQUIREMENTS_KEY,
-    REQUIRED_CONTROL_AUTO_WIRED_USER_TERM,
-)
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
+from elspeth.web.plugin_policy.coverage import control_coverage_findings
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
-from elspeth.web.sessions.models import (
-    blobs_table,
-    chat_messages_table,
-    composition_proposals_table,
-    composition_states_table,
-)
-from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.session_fences import fenced_operation_context
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
-    _clean_advisor_checkpoint,
-    _count_rows,
+    _Harness,
     _harness,
     _incremental_base_state,
     _persisted_tool_content,
@@ -58,11 +39,8 @@ from tests.integration.web.composer.test_freeform_proposal_prevalidation import 
     _ScriptedLLM,
     _tool_turn,
 )
-from tests.unit.web.composer.test_planner_authoring_aids import (
-    _catalog_with_llm_source,
-    _compiler_manager_with_llm_source,
-    _empty_state,
-)
+from tests.unit.web.composer.test_planner_authoring_aids import _catalog_with_llm_source, _compiler_manager_with_llm_source, _empty_state
+from tests.unit.web.composer.test_required_control_autowire import _bare_llm_candidate, _with_authored_controls
 
 
 class _ProfileInventory:
@@ -300,925 +278,406 @@ async def _incremental_textract_state(
     return result.updated_state, output
 
 
-async def _incremental_named_blob_state(
-    tmp_path: Path,
-    *,
-    harness: Any,
+def _apply_fixture_tool(
+    harness: _Harness,
     view: PolicyCatalogView,
     snapshot: PluginAvailabilitySnapshot,
-    source_count: Literal[1, 2],
-) -> tuple[CompositionState, dict[str, Any]]:
-    initial_state, output = await _incremental_textract_state(
-        tmp_path,
-        harness=harness,
-        view=view,
-        snapshot=snapshot,
-    )
-    original_source = initial_state.sources["source"]
-    sources = {"primary": original_source}
-    outputs: tuple[OutputSpec, ...] = ()
-    if source_count == 2:
-        with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as create_context:
-            extra_blob = await BlobServiceImpl(harness.engine, tmp_path).create_blob(
-                UUID(harness.session_id),
-                "secondary.csv",
-                b"doc_key\ninbox/secondary.pdf\n",
-                "text/csv",
-                session_operation_context=create_context,
-            )
-        sources["secondary"] = SourceSpec(
-            plugin=original_source.plugin,
-            on_success="secondary_manifest_rows",
-            options={
-                **deep_thaw(original_source.options),
-                "path": extra_blob.storage_path,
-                "blob_ref": str(extra_blob.id),
-                "mode": "bind_source",
-            },
-            on_validation_failure=original_source.on_validation_failure,
-        )
-        outputs = (
-            OutputSpec(
-                name="secondary_manifest_rows",
-                plugin="json",
-                options={
-                    "path": str(tmp_path / "outputs" / harness.session_id / "secondary.jsonl"),
-                    "schema": {"mode": "observed"},
-                    "format": "jsonl",
-                    "mode": "write",
-                    "collision_policy": "auto_increment",
-                },
-                on_write_failure="discard",
-            ),
-        )
-    named_source_state = CompositionState(
-        sources=sources,
-        nodes=initial_state.nodes,
-        edges=initial_state.edges,
-        outputs=outputs,
-        metadata=initial_state.metadata,
-        version=initial_state.version,
-    )
-    assert view.validate_composition_state(named_source_state).validation.is_valid is False
-    return named_source_state, output
-
-
-def _assert_required_control_disclosures(candidate: dict[str, Any]) -> None:
-    controls = [node for node in candidate["nodes"] if node["plugin"] in {"aws_bedrock_prompt_shield", "aws_bedrock_content_safety"}]
-    assert len(controls) == 2
-    for control in controls:
-        rows = control["options"][INTERPRETATION_REQUIREMENTS_KEY]
-        assert len(rows) == 1
-        assert rows[0]["user_term"] == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-
-
-@pytest.mark.asyncio
-async def test_explicit_approval_seals_auto_wired_textract_candidate_and_hash(tmp_path: Path) -> None:
-    harness = _harness(tmp_path)
-    view, snapshot = _required_textract_policy(tmp_path)
-    original = _textract_llm_mapper_args(tmp_path)
-    llm = _ScriptedLLM(
-        _tool_turn("call_required_controls_explicit", "set_pipeline", original),
-    )
-    initial_state = _incremental_base_state(tmp_path)
-
-    with (
-        patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
-    ):
-        result = await harness.service.compose(
-            "Build a Textract to LLM pipeline and prepare it for review.",
-            [],
-            initial_state,
-            session_id=harness.session_id,
-            user_id="proposal-prevalidation-user",
-            user_message_id=harness.user_message_id,
-        )
-
-    proposals = await harness.sessions.list_composition_proposals(UUID(harness.session_id))
-    assert len(proposals) == 1
-    authority = await harness.sessions.get_authoritative_composition_proposal(
-        session_id=UUID(harness.session_id),
-        proposal_id=proposals[0].id,
-    )
-    assert authority.pipeline is not None
-    assert proposals[0].pipeline_metadata is not None
-    assert authority.pipeline.proposal.draft_hash == proposals[0].pipeline_metadata.draft_hash
-    from elspeth.web.composer.audit import BufferingRecorder
-    from elspeth.web.composer.pipeline_commit import PipelineCommitConfig, prepare_pipeline_proposal_commit
-
-    with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.PROPOSAL) as operation:
-        prepared = await prepare_pipeline_proposal_commit(
-            authority=authority.pipeline,
-            current_state=initial_state,
-            current_state_id=None,
-            policy_catalog=view,
-            plugin_snapshot=snapshot,
-            config=PipelineCommitConfig(
-                data_dir=str(tmp_path),
-                session_engine=harness.engine,
-                session_operation_context=operation,
-                session_operation_authority=harness.sessions.session_operation_authority,
-                secret_service=None,
-                user_id="proposal-prevalidation-user",
-                user_message_content="Build a Textract to LLM pipeline and prepare it for review.",
-                max_blob_storage_per_session_bytes=10_000_000,
-                runtime_preflight=None,
-                timeout_seconds=5.0,
-            ),
-            recorder=BufferingRecorder(),
-            actor="user:proposal-prevalidation-user",
-        )
-    assert prepared.result.success is True
-    assert prepared.result.validation.is_valid is True
-    sealed = deep_thaw(proposals[0].arguments_json)
-    assert _node_plugins(sealed) == [
-        "aws_textract_document_analysis",
-        "aws_bedrock_prompt_shield",
-        "llm",
-        "aws_bedrock_content_safety",
-        "field_mapper",
-    ]
-    _assert_required_control_disclosures(sealed)
-    assert proposals[0].tool_arguments_hash == stable_hash(sealed)
-    assert result.state is initial_state
-    assert original == _textract_llm_mapper_args(tmp_path), "server finalization must not mutate provider arguments"
-
-
-@pytest.mark.asyncio
-async def test_auto_commit_persists_auto_wired_textract_state_and_disclosure(tmp_path: Path) -> None:
-    harness = _harness(tmp_path)
-    view, snapshot = _required_textract_policy(tmp_path)
-    await harness.sessions.update_composer_preferences(
-        UUID(harness.session_id),
-        trust_mode="auto_commit",
-        density_default="high",
-        actor="user:proposal-prevalidation-user",
-    )
-    original = _textract_llm_mapper_args(tmp_path)
-    llm = _ScriptedLLM(
-        _tool_turn("call_required_controls_auto", "set_pipeline", original),
-    )
-
-    with (
-        patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
-    ):
-        result = await harness.service.compose(
-            "Build and apply a Textract to LLM pipeline.",
-            [],
-            _incremental_base_state(tmp_path),
-            session_id=harness.session_id,
-            user_id="proposal-prevalidation-user",
-            user_message_id=harness.user_message_id,
-        )
-
-    state_payload = result.state.to_dict()
-    assert _node_plugins(state_payload) == [
-        "aws_textract_document_analysis",
-        "aws_bedrock_prompt_shield",
-        "llm",
-        "aws_bedrock_content_safety",
-        "field_mapper",
-    ], (result.message, result.tool_invocations)
-    _assert_required_control_disclosures(state_payload)
-    report = build_implicit_decisions_report(result.state)
-    policy_entries = [entry for entry in report["entries"] if entry["category"] == "policy_control"]
-    assert [entry["value"] for entry in policy_entries] == [
-        "aws_bedrock_prompt_shield",
-        "aws_bedrock_content_safety",
-    ]
-    assert _count_rows(harness.engine, composition_states_table) == 1
-    assert await harness.sessions.list_composition_proposals(UUID(harness.session_id)) == []
-
-    invocation = next(item for item in result.tool_invocations if item.tool_call_id == "call_required_controls_auto")
-    with harness.engine.connect() as conn:
-        assistant_calls = (
-            conn.execute(
-                chat_messages_table.select()
-                .with_only_columns(chat_messages_table.c.tool_calls)
-                .where(chat_messages_table.c.session_id == harness.session_id)
-                .where(chat_messages_table.c.role == "assistant")
-                .where(chat_messages_table.c.tool_calls.is_not(None))
-            )
-            .scalars()
-            .all()
-        )
-    persisted_call = next(call for calls in assistant_calls for call in calls if call.get("id") == "call_required_controls_auto")
-    persisted_args = json.loads(persisted_call["function"]["arguments"])
-    assert _node_plugins(persisted_args) == _node_plugins(state_payload)
-    audit_args = json.loads(invocation.arguments_canonical)
-    assert _node_plugins(audit_args) == _node_plugins(state_payload)
-    _assert_required_control_disclosures(audit_args)
-    assert invocation.arguments_hash == stable_hash(audit_args)
-    assert original == _textract_llm_mapper_args(tmp_path), "server finalization must not mutate provider arguments"
-
-
-@pytest.mark.asyncio
-async def test_auto_commit_does_not_wire_an_incomplete_set_pipeline_candidate(tmp_path: Path) -> None:
-    harness = _harness(tmp_path)
-    view, snapshot = _required_textract_policy(tmp_path)
-    await harness.sessions.update_composer_preferences(
-        UUID(harness.session_id),
-        trust_mode="auto_commit",
-        density_default="high",
-        actor="user:proposal-prevalidation-user",
-    )
-    incomplete = _textract_llm_mapper_args(tmp_path)
-    incomplete["outputs"] = []
-    llm = _ScriptedLLM(_tool_turn("call_incomplete", "set_pipeline", incomplete))
-
-    with (
-        patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
-        patch(
-            "elspeth.web.composer.tool_batch.wire_required_controls",
-            wraps=real_wire_required_controls,
-        ) as finalizer,
-    ):
-        result = await harness.service.compose(
-            "Build this pipeline incrementally; the sink will follow.",
-            [],
-            _incremental_base_state(tmp_path),
-            session_id=harness.session_id,
-            user_id="proposal-prevalidation-user",
-            user_message_id=harness.user_message_id,
-        )
-
-    assert finalizer.call_count == 0
-    assert _node_plugins(result.state.to_dict()) == [
-        "aws_textract_document_analysis",
-        "llm",
-        "field_mapper",
-    ]
-    assert not any(plugin.startswith("aws_bedrock_") for plugin in _node_plugins(result.state.to_dict()))
-
-
-@pytest.mark.asyncio
-async def test_auto_commit_does_not_duplicate_already_covered_controls(tmp_path: Path) -> None:
-    harness = _harness(tmp_path)
-    view, snapshot = _required_textract_policy(tmp_path)
-    await harness.sessions.update_composer_preferences(
-        UUID(harness.session_id),
-        trust_mode="auto_commit",
-        density_default="high",
-        actor="user:proposal-prevalidation-user",
-    )
-    covered = deep_thaw(real_wire_required_controls(_textract_llm_mapper_args(tmp_path), snapshot, view))
-    assert type(covered) is dict
-    for node in covered["nodes"]:
-        if node["plugin"] in {"aws_bedrock_prompt_shield", "aws_bedrock_content_safety"}:
-            del node["options"][INTERPRETATION_REQUIREMENTS_KEY]
-    llm = _ScriptedLLM(_tool_turn("call_already_covered", "set_pipeline", covered))
-
-    with (
-        patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
-        patch(
-            "elspeth.web.composer.tool_batch.wire_required_controls",
-            wraps=real_wire_required_controls,
-        ) as finalizer,
-    ):
-        result = await harness.service.compose(
-            "Apply this already-covered pipeline.",
-            [],
-            _incremental_base_state(tmp_path),
-            session_id=harness.session_id,
-            user_id="proposal-prevalidation-user",
-            user_message_id=harness.user_message_id,
-        )
-
-    plugins = _node_plugins(result.state.to_dict())
-    assert plugins == _node_plugins(covered)
-    assert plugins.count("aws_bedrock_prompt_shield") == 1
-    assert plugins.count("aws_bedrock_content_safety") == 1
-    assert finalizer.call_count == 1
-
-
-@pytest.mark.asyncio
-async def test_auto_commit_wires_controls_when_set_output_completes_incremental_pipeline(tmp_path: Path) -> None:
-    harness = _harness(tmp_path)
-    view, snapshot = _required_textract_policy(tmp_path)
-    await harness.sessions.update_composer_preferences(
-        UUID(harness.session_id),
-        trust_mode="auto_commit",
-        density_default="high",
-        actor="user:proposal-prevalidation-user",
-    )
-    initial_state, output = await _incremental_textract_state(
-        tmp_path,
-        harness=harness,
-        view=view,
-        snapshot=snapshot,
-    )
-    llm = _ScriptedLLM(_tool_turn("call_complete_with_output", "set_output", output))
-
-    with (
-        patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
-    ):
-        result = await harness.service.compose(
-            "Add the final JSON output.",
-            [],
-            initial_state,
-            session_id=harness.session_id,
-            user_id="proposal-prevalidation-user",
-            user_message_id=harness.user_message_id,
-        )
-
-    payload = result.state.to_dict()
-    assert result.state.version == initial_state.version + 1
-    assert _node_plugins(payload) == [
-        "aws_textract_document_analysis",
-        "aws_bedrock_prompt_shield",
-        "llm",
-        "aws_bedrock_content_safety",
-        "field_mapper",
-    ]
-    _assert_required_control_disclosures(payload)
-    assert _count_rows(harness.engine, composition_states_table) == 1
-    invocation = next(item for item in result.tool_invocations if item.tool_call_id == "call_complete_with_output")
-    assert invocation.tool_name == "set_output"
-    assert invocation.result_canonical is not None
-    invocation_result = json.loads(invocation.result_canonical)
-    assert invocation_result["validation"]["is_valid"] is True
-    assert invocation_result["affected_nodes"] == [
-        "output_rows",
-        "prompt_shield_auto_1",
-        "content_safety_auto_1",
-    ]
-
-
-@pytest.mark.asyncio
-async def test_explicit_incremental_completion_stages_one_canonical_wired_pipeline_proposal(tmp_path: Path) -> None:
-    harness = _harness(tmp_path)
-    view, snapshot = _required_textract_policy(tmp_path)
-    initial_state, output = await _incremental_textract_state(
-        tmp_path,
-        harness=harness,
-        view=view,
-        snapshot=snapshot,
-    )
-    llm = _ScriptedLLM(_tool_turn("call_review_incremental_completion", "set_output", output))
-
-    with (
-        patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
-    ):
-        result = await harness.service.compose(
-            "Add the final JSON output and prepare the complete pipeline for review.",
-            [],
-            initial_state,
-            session_id=harness.session_id,
-            user_id="proposal-prevalidation-user",
-            user_message_id=harness.user_message_id,
-        )
-
-    proposals = await harness.sessions.list_composition_proposals(UUID(harness.session_id))
-    assert len(proposals) == 1
-    proposal = proposals[0]
-    assert proposal.tool_name == "set_pipeline"
-    assert proposal.pipeline_metadata is not None
-    authority = await harness.sessions.get_authoritative_composition_proposal(
-        session_id=UUID(harness.session_id),
-        proposal_id=proposal.id,
-    )
-    assert authority.pipeline is not None
-    sealed = deep_thaw(authority.pipeline.proposal.pipeline)
-    assert _node_plugins(sealed) == [
-        "aws_textract_document_analysis",
-        "aws_bedrock_prompt_shield",
-        "llm",
-        "aws_bedrock_content_safety",
-        "field_mapper",
-    ]
-    _assert_required_control_disclosures(sealed)
-    assert type(sealed["sources"]) is dict
-    assert proposal.tool_arguments_hash == composer_authority_hash(sealed)
-    assert set(proposal.affects) >= {"graph", "validation"}
-    assert result.state is initial_state
-    invocation = next(item for item in result.tool_invocations if item.tool_call_id == "call_review_incremental_completion")
-    assert invocation.tool_name == "set_output"
-    assert json.loads(invocation.arguments_canonical) == output
-
-
-@pytest.mark.asyncio
-async def test_auto_commit_wires_incremental_named_blob_sources_without_public_round_trip(tmp_path: Path) -> None:
-    harness = _harness(tmp_path)
-    view, snapshot = _required_textract_policy(tmp_path)
-    await harness.sessions.update_composer_preferences(
-        UUID(harness.session_id),
-        trust_mode="auto_commit",
-        density_default="high",
-        actor="user:proposal-prevalidation-user",
-    )
-    named_source_state, output = await _incremental_named_blob_state(
-        tmp_path,
-        harness=harness,
-        view=view,
-        snapshot=snapshot,
-        source_count=2,
-    )
-    llm = _ScriptedLLM(_tool_turn("call_complete_named_sources", "set_output", output))
-
-    with (
-        patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
-    ):
-        result = await harness.service.compose(
-            "Add the final JSON output.",
-            [],
-            named_source_state,
-            session_id=harness.session_id,
-            user_id="proposal-prevalidation-user",
-            user_message_id=harness.user_message_id,
-        )
-
-    assert result.state.sources.keys() == named_source_state.sources.keys()
-    assert _node_plugins(result.state.to_dict()) == [
-        "aws_textract_document_analysis",
-        "aws_bedrock_prompt_shield",
-        "llm",
-        "aws_bedrock_content_safety",
-        "field_mapper",
-    ]
-    _assert_required_control_disclosures(result.state.to_dict())
-    assert _count_rows(harness.engine, composition_states_table) == 1
-
-
-@pytest.mark.parametrize("source_count", [1, 2], ids=("named", "multiple"))
-@pytest.mark.asyncio
-async def test_explicit_incremental_named_blob_completion_proposes_and_accepts_exact_owned_state(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    source_count: Literal[1, 2],
-) -> None:
-    from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
-    from elspeth.web.composer.tools import execute_tool
-    from elspeth.web.execution.schemas import ValidationResult
-    from elspeth.web.sessions.converters import state_from_record
-    from elspeth.web.sessions.protocol import CompositionStateData, CompositionValidationError
-    from tests.unit.web._sync_asgi_client import SyncASGITestClient
-    from tests.unit.web.composer.conftest import _make_settings
-    from tests.unit.web.sessions.test_routes import _async_return, _make_app
-
-    app, sessions = _make_app(tmp_path)
-    session = await sessions.create_session("alice", "Owned-state proposal", "local")
-    await sessions.update_composer_preferences(
-        session.id,
-        trust_mode="explicit_approve",
-        density_default="high",
-        actor="user:alice",
-    )
-    user_message = await sessions.add_message(
-        session.id,
-        "user",
-        "Add the final JSON output and prepare the complete pipeline for review.",
-        writer_principal="route_user_message",
-    )
-    view, snapshot = _required_textract_policy(tmp_path)
-    app.state.catalog_service = view._full
-    app.state.operator_profile_registry = view._profiles
-    app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
-    harness = SimpleNamespace(engine=sessions._engine, session_id=str(session.id))
-    initial_state, output = await _incremental_named_blob_state(
-        tmp_path,
-        harness=harness,
-        view=view,
-        snapshot=snapshot,
-        source_count=source_count,
-    )
-    initial_payload = initial_state.to_dict()
-    initial_record = await sessions.save_composition_state(
-        session.id,
-        CompositionStateData(
-            sources=initial_payload["sources"],
-            nodes=initial_payload["nodes"],
-            edges=initial_payload["edges"],
-            outputs=initial_payload["outputs"],
-            metadata_=initial_payload["metadata"],
-            is_valid=False,
-            validation_errors=[
-                CompositionValidationError(message=entry.message, error_code=entry.error_code, component=entry.component)
-                for entry in initial_state.validate().errors
-            ],
-        ),
-        provenance="session_seed",
-    )
-    persisted_initial = state_from_record(initial_record)
-    preview = execute_tool(
-        "set_output",
-        output,
-        persisted_initial,
+    state: CompositionState,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> CompositionState:
+    result = execute_tool(
+        tool_name,
+        arguments,
+        state,
         view,
         plugin_snapshot=snapshot,
         data_dir=str(tmp_path),
-        session_engine=sessions._engine,
-        session_id=str(session.id),
-        user_id="alice",
+        session_engine=harness.engine,
+        session_id=harness.session_id,
+        user_id="proposal-prevalidation-user",
         validate_arguments=True,
         require_data_dir_for_paths=True,
-        raise_schema_argument_errors=True,
     )
-    assert preview.success is True, preview.data
-    assert preview.validation.is_valid is True, preview.validation
-    expected = wire_required_controls_state(preview.updated_state, snapshot, view)
-    assert expected is not preview.updated_state
-    expected_plugins = _node_plugins(expected.to_dict())
+    assert result.success and result.validation.is_valid, result.validation.errors
+    return result.updated_state
 
-    with patch(
-        "elspeth.web.composer.service.compute_availability",
-        return_value=ComposerAvailability(available=True, model="test-model", provider="test"),
-    ):
-        composer = ComposerServiceImpl.for_trained_operator(
-            catalog=view._full,
-            settings=_make_settings(tmp_path),
-            sessions_service=sessions,
-            session_engine=sessions._engine,
-        )
-    app.state.composer_service = composer
-    llm = _ScriptedLLM(_tool_turn(f"call_review_{source_count}_blob_sources", "set_output", output))
+
+async def _fixture_graph(
+    harness: _Harness, view: PolicyCatalogView, snapshot: PluginAvailabilitySnapshot, tmp_path: Path
+) -> tuple[CompositionState, dict[str, Any]]:
+    incomplete, output = await _incremental_textract_state(tmp_path, harness=harness, view=view, snapshot=snapshot)
+    complete = _apply_fixture_tool(harness, view, snapshot, tmp_path, incomplete, "set_output", output)
+    arguments, error = _serialize_set_pipeline_arguments(complete)
+    assert error is None and arguments is not None
+    return complete, arguments
+
+
+async def _compose(
+    harness: _Harness,
+    view: PolicyCatalogView,
+    before: CompositionState,
+    tool: str,
+    arguments: dict[str, Any],
+    *,
+    expect_refusal: bool = False,
+) -> Any:
+    projected_requests: list[list[dict[str, Any]]] = []
+
+    def capture_projection(messages: list[dict[str, Any]], offered: frozenset[str]) -> list[dict[str, Any]]:
+        projected = project_request_messages(messages, offered)
+        projected_requests.append(deepcopy(projected))
+        return projected
+
+    with patch("elspeth.web.composer.service.project_request_messages", side_effect=capture_projection):
+        result, _llm = await _compose_seen_by_model(harness, view, before, tool, arguments)
+    if expect_refusal:
+        refusal_rows = [
+            message
+            for messages in projected_requests
+            for message in messages
+            if message["role"] == "tool" and message["tool_call_id"] == "call_control_admission"
+        ]
+        assert refusal_rows
+        for row in refusal_rows:
+            assert row[TOOL_RESULT_ORIGIN_KEY] == ToolResultOrigin(tool, ToolResultVariant.COMPLETED)
+    return result
+
+
+async def _compose_seen_by_model(
+    harness: _Harness, view: PolicyCatalogView, before: CompositionState, tool: str, arguments: dict[str, Any]
+) -> tuple[Any, _ScriptedLLM]:
+    llm = _ScriptedLLM(_tool_turn("call_control_admission", tool, arguments))
     with (
-        patch.object(composer._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(composer._provider_gateway, "_call_llm", new=llm),
-        patch.object(composer._advisor_checkpoint, "_run_advisor_checkpoint", new=_clean_advisor_checkpoint),
-    ):
-        result = await composer.compose(
-            "Add the final JSON output and prepare the complete pipeline for review.",
-            [],
-            persisted_initial,
-            session_id=str(session.id),
-            current_state_id=str(initial_record.id),
-            user_id="alice",
-            user_message_id=str(user_message.id),
-        )
-
-    proposals = await sessions.list_composition_proposals(session.id)
-    assert len(proposals) == 1
-    proposal = proposals[0]
-    assert proposal.pipeline_metadata is not None
-    assert result.state is persisted_initial
-    redacted_text = json.dumps(deep_thaw(proposal.arguments_redacted_json), sort_keys=True)
-    for source in persisted_initial.sources.values():
-        assert str(source.options["blob_ref"]) not in redacted_text
-        assert str(source.options["path"]) not in redacted_text
-    invocation = next(item for item in result.tool_invocations if item.tool_call_id == f"call_review_{source_count}_blob_sources")
-    assert invocation.tool_name == "set_output"
-    assert json.loads(invocation.arguments_canonical) == output
-
-    monkeypatch.setattr(
-        "elspeth.web.sessions.routes._helpers._runtime_preflight_for_state",
-        _async_return(
-            ValidationResult(
-                is_valid=True,
-                checks=[],
-                errors=[],
-                readiness={
-                    "authoring_valid": True,
-                    "execution_ready": True,
-                    "completion_ready": True,
-                    "blockers": [],
-                },
-            )
-        ),
-    )
-    accepted = SyncASGITestClient(app).post(
-        f"/api/sessions/{session.id}/proposals/{proposal.id}/accept",
-        json={"draft_hash": proposal.pipeline_metadata.draft_hash},
-    )
-    assert accepted.status_code == 200, accepted.text
-    committed = await sessions.get_current_state(session.id)
-    assert committed is not None
-    committed_state = state_from_record(committed)
-    assert committed_state.sources.keys() == persisted_initial.sources.keys()
-    assert _node_plugins(committed_state.to_dict()) == expected_plugins
-    _assert_required_control_disclosures(committed_state.to_dict())
-    for source_name, source in persisted_initial.sources.items():
-        assert committed_state.sources[source_name].options["blob_ref"] == source.options["blob_ref"]
-
-
-@pytest.mark.asyncio
-async def test_auto_commit_does_not_wire_incremental_mutation_while_pipeline_is_invalid(tmp_path: Path) -> None:
-    harness = _harness(tmp_path)
-    view, snapshot = _required_textract_policy(tmp_path)
-    await harness.sessions.update_composer_preferences(
-        UUID(harness.session_id),
-        trust_mode="auto_commit",
-        density_default="high",
-        actor="user:proposal-prevalidation-user",
-    )
-    initial_state, _output = await _incremental_textract_state(
-        tmp_path,
-        harness=harness,
-        view=view,
-        snapshot=snapshot,
-    )
-    llm = _ScriptedLLM(_tool_turn("call_still_incomplete", "set_metadata", {"patch": {"name": "Still incomplete"}}))
-
-    with (
-        patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
+        patch.object(harness.service._policy_context, "build", return_value=(view.snapshot, view)),
         patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
-        patch(
-            "elspeth.web.composer.tool_batch.wire_required_controls",
-            wraps=real_wire_required_controls,
-        ) as finalizer,
     ):
         result = await harness.service.compose(
-            "Name this draft before I add the output.",
+            "Apply the requested composition edit.",
             [],
-            initial_state,
+            before,
             session_id=harness.session_id,
             user_id="proposal-prevalidation-user",
             user_message_id=harness.user_message_id,
         )
+    return result, llm
 
-    assert finalizer.call_count == 0
-    assert result.state.metadata.name == "Still incomplete"
-    assert _node_plugins(result.state.to_dict()) == [
-        "aws_textract_document_analysis",
-        "llm",
-        "field_mapper",
-    ]
+
+async def _assert_outcome(
+    harness: _Harness,
+    before: CompositionState,
+    result: Any,
+    mode: str,
+    case: str,
+    tool: str,
+    arguments: dict[str, Any],
+    accepted_ids: set[str],
+) -> None:
+    proposals = await harness.sessions.list_composition_proposals(UUID(harness.session_id))
+    if case == "new-gap":
+        feedback = json.loads(_persisted_tool_content(harness, "call_control_admission"))
+        assert feedback["success"] is False
+        assert feedback["validation"]["errors"][0]["error_code"] == "required_control_coverage"
+        assert not proposals
+        assert result.state is before
+        assert {node.id for node in result.state.nodes} == {node.id for node in before.nodes}
+    elif mode == "explicit_approve":
+        (proposal,) = proposals
+        assert result.state is before
+        assert proposal.tool_name == tool
+        if tool != "set_pipeline":
+            assert deep_thaw(proposal.arguments_json) == arguments
+        else:
+            assert {node["id"] for node in proposal.arguments_json["nodes"]} == accepted_ids
+            assert _wiring(deep_thaw(proposal.arguments_json["nodes"])) == _wiring(arguments["nodes"])
+    else:
+        assert not proposals
+        assert result.state.version > before.version
+        assert {node.id for node in result.state.nodes} == accepted_ids
+        if tool == "set_pipeline":
+            assert _wiring(result.state.to_dict()["nodes"]) == _wiring(arguments["nodes"])
+
+
+def _wiring(nodes: list[dict[str, Any]]) -> list[tuple[str, str, str, str, str]]:
+    return [(node["id"], node["plugin"], node["input"], node["on_success"], node["on_error"]) for node in nodes]
 
 
 @pytest.mark.asyncio
-async def test_incremental_required_control_failure_does_not_publish_completed_graph(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["auto_commit", "explicit_approve"])
+@pytest.mark.parametrize("case", ["new-gap", "unrelated", "covered"])
+async def test_set_pipeline_admits_only_edits_without_new_required_control_gaps(
+    tmp_path: Path, mode: Literal["auto_commit", "explicit_approve"], case: str
+) -> None:
     harness = _harness(tmp_path)
     view, snapshot = _required_textract_policy(tmp_path)
+    bare, args = await _fixture_graph(harness, view, snapshot, tmp_path)
+    before = bare if case == "unrelated" else _incremental_base_state(tmp_path)
+    args["metadata"]["description"] = "A revised description."
+    if case == "covered":
+        args = _with_authored_controls(args, llm_id="summarise_document")
+    authored = deepcopy(args)
     await harness.sessions.update_composer_preferences(
-        UUID(harness.session_id),
-        trust_mode="auto_commit",
-        density_default="high",
-        actor="user:proposal-prevalidation-user",
+        UUID(harness.session_id), trust_mode=mode, density_default="high", actor="user:proposal-prevalidation-user"
     )
-    initial_state, output = await _incremental_textract_state(
-        tmp_path,
-        harness=harness,
-        view=view,
-        snapshot=snapshot,
-    )
-    llm = _ScriptedLLM(_tool_turn("call_incremental_finalizer_failure", "set_output", output))
-    failure = RuntimeError("private incremental finalizer failure detail")
-
-    with (
-        patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
-        _record_phase3_outcomes(harness.service) as outcome_batches,
-        patch("elspeth.web.composer.tool_batch.wire_required_controls_state", side_effect=failure) as finalizer,
-        pytest.raises(ComposerPluginCrashError) as exc_info,
-    ):
-        await harness.service.compose(
-            "Add the final JSON output.",
-            [],
-            initial_state,
-            session_id=harness.session_id,
-            user_id="proposal-prevalidation-user",
-            user_message_id=harness.user_message_id,
-        )
-
-    assert exc_info.value.original_exc is failure
-    assert finalizer.call_count == 1
-    assert _count_rows(harness.engine, blobs_table) == 1
-    assert _count_rows(harness.engine, composition_proposals_table) == 0
-    assert _count_rows(harness.engine, composition_states_table) == 0
-    outcome = outcome_batches[-1][-1]
-    assert outcome.call.id == "call_incremental_finalizer_failure"
-    assert outcome.error_class == "RuntimeError"
-    persisted_feedback = _persisted_tool_content(harness, "call_incremental_finalizer_failure")
-    assert json.loads(persisted_feedback) == {
-        "_redaction_status": "plugin_crash",
-        "error_class": "RuntimeError",
-        "error_message": "<redacted-failure-message>",
-    }
+    result = await _compose(harness, view, before, "set_pipeline", args, expect_refusal=case == "new-gap")
+    assert args == authored
+    await _assert_outcome(harness, before, result, mode, case, "set_pipeline", args, {node["id"] for node in args["nodes"]})
 
 
 @pytest.mark.asyncio
-async def test_incremental_owned_state_projection_failure_does_not_publish_proposal(tmp_path: Path) -> None:
-    harness = _harness(tmp_path)
-    view, snapshot = _required_textract_policy(tmp_path)
-    initial_state, output = await _incremental_named_blob_state(
-        tmp_path,
-        harness=harness,
-        view=view,
-        snapshot=snapshot,
-        source_count=2,
-    )
-    llm = _ScriptedLLM(_tool_turn("call_owned_state_projection_failure", "set_output", output))
-    failure = RuntimeError("private owned-state projection failure detail")
-
-    with (
-        patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
-        _record_phase3_outcomes(harness.service) as outcome_batches,
-        patch("elspeth.web.composer.tool_batch.owned_composition_state_authority", side_effect=failure) as projector,
-        pytest.raises(ComposerPluginCrashError) as exc_info,
-    ):
-        await harness.service.compose(
-            "Add the final JSON output and prepare it for review.",
-            [],
-            initial_state,
-            session_id=harness.session_id,
-            user_id="proposal-prevalidation-user",
-            user_message_id=harness.user_message_id,
-        )
-
-    assert exc_info.value.original_exc is failure
-    assert projector.call_count == 1
-    assert _count_rows(harness.engine, blobs_table) == 2
-    assert _count_rows(harness.engine, composition_proposals_table) == 0
-    assert _count_rows(harness.engine, composition_states_table) == 0
-    outcome = outcome_batches[-1][-1]
-    assert outcome.call.id == "call_owned_state_projection_failure"
-    assert outcome.error_class == "RuntimeError"
-    persisted_feedback = _persisted_tool_content(harness, "call_owned_state_projection_failure")
-    assert json.loads(persisted_feedback) == {
-        "_redaction_status": "plugin_crash",
-        "error_class": "RuntimeError",
-        "error_message": "<redacted-failure-message>",
-    }
-
-
-@pytest.mark.parametrize("trust_mode", ["explicit_approve", "auto_commit"])
-@pytest.mark.asyncio
-async def test_required_control_finalizer_failure_is_audited_without_publication(
-    tmp_path: Path,
-    trust_mode: Literal["explicit_approve", "auto_commit"],
+@pytest.mark.parametrize("mode", ["auto_commit", "explicit_approve"])
+@pytest.mark.parametrize("case", ["new-gap", "unrelated", "covered"])
+async def test_incremental_admission_preserves_the_planner_call_and_node_ids(
+    tmp_path: Path, mode: Literal["auto_commit", "explicit_approve"], case: str
 ) -> None:
     harness = _harness(tmp_path)
     view, snapshot = _required_textract_policy(tmp_path)
-    if trust_mode == "auto_commit":
-        await harness.sessions.update_composer_preferences(
-            UUID(harness.session_id),
-            trust_mode=trust_mode,
-            density_default="high",
-            actor="user:proposal-prevalidation-user",
-        )
-    args = _textract_llm_mapper_args(tmp_path)
-    llm = _ScriptedLLM(_tool_turn(f"call_finalizer_failure_{trust_mode}", "set_pipeline", args))
-    failure = RuntimeError("private finalizer failure detail")
-    initial_state = _incremental_base_state(tmp_path)
-
-    with (
-        patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
-        _record_phase3_outcomes(harness.service) as outcome_batches,
-        patch("elspeth.web.composer.tool_batch.wire_required_controls", side_effect=failure) as finalizer,
-        pytest.raises(ComposerPluginCrashError) as exc_info,
-    ):
-        await harness.service.compose(
-            "Build a Textract to LLM pipeline.",
-            [],
-            initial_state,
-            session_id=harness.session_id,
-            user_id="proposal-prevalidation-user",
-            user_message_id=harness.user_message_id,
-        )
-
-    assert exc_info.value.original_exc is failure
-    assert finalizer.call_count == 1
-    assert await harness.sessions.list_composition_proposals(UUID(harness.session_id)) == []
-    assert _count_rows(harness.engine, blobs_table) == 0
-    assert _count_rows(harness.engine, composition_proposals_table) == 0
-    assert _count_rows(harness.engine, composition_states_table) == 0
-    outcome = outcome_batches[-1][-1]
-    assert outcome.call.id == f"call_finalizer_failure_{trust_mode}"
-    assert outcome.error_class == "RuntimeError"
-    persisted_feedback = _persisted_tool_content(harness, f"call_finalizer_failure_{trust_mode}")
-    assert json.loads(persisted_feedback) == {
-        "_redaction_status": "plugin_crash",
-        "error_class": "RuntimeError",
-        "error_message": "<redacted-failure-message>",
-    }
-    assert "private finalizer failure detail" not in persisted_feedback
-
-
-@pytest.mark.parametrize("finalizer_fails", [False, True])
-def test_accept_incremental_proposal_wires_controls_before_state_publication(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    finalizer_fails: bool,
-) -> None:
-    from elspeth.web.composer.redaction import redact_tool_call_arguments
-    from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-    from elspeth.web.execution.schemas import ValidationResult
-    from elspeth.web.sessions.protocol import CompositionStateData, CompositionValidationError
-    from tests.unit.web._sync_asgi_client import SyncASGITestClient
-    from tests.unit.web.sessions.test_routes import _async_return, _make_app
-
-    app, service = _make_app(tmp_path)
-    view, snapshot = _required_textract_policy(tmp_path)
-    app.state.catalog_service = view._full
-    app.state.operator_profile_registry = view._profiles
-    app.state.plugin_snapshot_factory = lambda _user: snapshot
-    monkeypatch.setattr(
-        "elspeth.web.sessions.routes._helpers._runtime_preflight_for_state",
-        _async_return(
-            ValidationResult(
-                is_valid=True,
-                checks=[],
-                errors=[],
-                readiness={
-                    "authoring_valid": True,
-                    "execution_ready": True,
-                    "completion_ready": True,
-                    "blockers": [],
-                },
-            )
-        ),
-    )
-
-    async def _setup() -> tuple[UUID, UUID, UUID]:
-        session = await service.create_session("alice", "Required-control settlement", "local")
-        harness = SimpleNamespace(engine=service._engine, session_id=str(session.id))
-        initial_state, output = await _incremental_textract_state(
-            tmp_path,
-            harness=harness,
-            view=view,
-            snapshot=snapshot,
-        )
-        output = deep_thaw(output)
-        output["options"]["path"] = str(tmp_path / "outputs" / str(session.id) / "summary.jsonl")
-        state_payload = initial_state.to_dict()
-        state_record = await service.save_composition_state(
-            session.id,
-            CompositionStateData(
-                sources=state_payload["sources"],
-                nodes=state_payload["nodes"],
-                edges=state_payload["edges"],
-                outputs=state_payload["outputs"],
-                metadata_=state_payload["metadata"],
-                is_valid=False,
-                validation_errors=[
-                    CompositionValidationError(message=entry.message, error_code=entry.error_code, component=entry.component)
-                    for entry in initial_state.validate().errors
-                ],
-            ),
-            provenance="session_seed",
-        )
-        proposal = await service.create_composition_proposal(
-            session_id=session.id,
-            tool_call_id="call_accept_incremental_output",
-            tool_name="set_output",
-            summary="Add the final JSON output.",
-            rationale="Complete the reviewed pipeline.",
-            affects=("outputs", "validation"),
-            arguments_json=output,
-            arguments_redacted_json=redact_tool_call_arguments(
-                "set_output",
-                output,
-                telemetry=NoopRedactionTelemetry(),
-            ),
-            base_state_id=state_record.id,
-            actor="composer-web:user:alice",
-        )
-        return session.id, proposal.id, state_record.id
-
-    session_id, proposal_id, initial_state_id = asyncio.run(_setup())
-    if finalizer_fails:
-
-        def _fail_finalization(*_args: Any, **_kwargs: Any) -> CompositionState:
-            raise RuntimeError("private settlement finalizer detail")
-
-        monkeypatch.setattr(
-            "elspeth.web.sessions.routes.composer.proposals.wire_required_controls_state",
-            _fail_finalization,
-        )
-    response = SyncASGITestClient(app, raise_server_exceptions=not finalizer_fails).post(
-        f"/api/sessions/{session_id}/proposals/{proposal_id}/accept"
-    )
-
-    if finalizer_fails:
-        assert response.status_code == 500
-        unchanged = asyncio.run(service.get_current_state(session_id))
-        assert unchanged is not None
-        assert unchanged.id == initial_state_id
-        proposal = asyncio.run(
-            service.get_authoritative_composition_proposal(
-                session_id=session_id,
-                proposal_id=proposal_id,
-            )
-        )
-        assert proposal.row.status == "pending"
-        assert "private settlement finalizer detail" not in response.text
-        return
-    assert response.status_code == 200, response.text
-    persisted = asyncio.run(service.get_current_state(session_id))
-    assert persisted is not None
-    persisted_state = CompositionState.from_dict(
-        {
-            "sources": persisted.sources,
-            "nodes": persisted.nodes,
-            "edges": persisted.edges,
-            "outputs": persisted.outputs,
-            "metadata": persisted.metadata_,
-            "version": persisted.version,
+    bare, args = await _fixture_graph(harness, view, snapshot, tmp_path)
+    if case == "unrelated":
+        before = bare
+        tool = "set_metadata"
+        arguments = {"patch": {"name": "Revised pipeline title"}}
+    else:
+        covered = _with_authored_controls(args, llm_id="summarise_document")
+        if case == "covered":
+            llm_node = next(node for node in covered["nodes"] if node["id"] == "summarise_document")
+            llm_node["on_error"] = "output_rows"
+        before = _apply_fixture_tool(harness, view, snapshot, tmp_path, bare, "set_pipeline", covered)
+        tool = "upsert_node"
+        arguments = {
+            "routing_only": True,
+            "id": "summarise_document",
+            "node_type": "transform",
+            "input": "shielded_rows",
+            "on_error": "output_rows" if case == "new-gap" else "discard",
         }
+    await harness.sessions.update_composer_preferences(
+        UUID(harness.session_id), trust_mode=mode, density_default="high", actor="user:proposal-prevalidation-user"
     )
-    assert _node_plugins(persisted_state.to_dict()) == [
-        "aws_textract_document_analysis",
-        "aws_bedrock_prompt_shield",
-        "llm",
-        "aws_bedrock_content_safety",
-        "field_mapper",
-    ]
-    _assert_required_control_disclosures(persisted_state.to_dict())
+    result = await _compose(harness, view, before, tool, arguments, expect_refusal=case == "new-gap")
+    await _assert_outcome(harness, before, result, mode, case, tool, arguments, {node.id for node in before.nodes})
+
+
+def _tighten_summary_node() -> dict[str, Any]:
+    """A second LLM step that reads the first step's summary, authored without either control."""
+    return {
+        "id": "tighten_summary",
+        "plugin": "llm",
+        "options": {
+            "profile": "sonnet",
+            "system_prompt": "You tighten summaries. Reply with the tightened summary only.",
+            "prompt_template": "Tighten this summary: {{ row.summary }}",
+            "required_input_fields": ["summary"],
+            "response_field": "tight_summary",
+            "schema": {"mode": "observed", "guaranteed_fields": ["tight_summary"]},
+        },
+        "on_error": "discard",
+    }
+
+
+def _with_added_llm_step(pipeline: dict[str, Any]) -> dict[str, Any]:
+    """Whole-graph arguments with ``tighten_summary`` inserted between the first LLM step and the mapper."""
+    drafted = deepcopy(pipeline)
+    mapper = next(node for node in drafted["nodes"] if node["id"] == "shape_result")
+    added = {**_tighten_summary_node(), "node_type": "transform", "input": mapper["input"], "on_success": "tightened_rows"}
+    mapper["input"] = "tightened_rows"
+    drafted["nodes"].insert(drafted["nodes"].index(mapper), added)
+    return drafted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["auto_commit", "explicit_approve"])
+async def test_adding_an_llm_step_without_its_controls_is_refused_at_propose(
+    tmp_path: Path, mode: Literal["auto_commit", "explicit_approve"]
+) -> None:
+    # The most common way to open a gap: the graph's one LLM step is fully
+    # covered, and the edit inserts a second LLM step with no control of its
+    # own. Under REQUIRED the call is refused, names the control, publishes no
+    # proposal and leaves the graph as it was.
+    harness = _harness(tmp_path)
+    view, snapshot = _required_textract_policy(tmp_path)
+    bare, args = await _fixture_graph(harness, view, snapshot, tmp_path)
+    before = _apply_fixture_tool(
+        harness, view, snapshot, tmp_path, bare, "set_pipeline", _with_authored_controls(args, llm_id="summarise_document")
+    )
+    arguments = {"predecessor_id": "screen_response", "successor_id": "shape_result", "node": _tighten_summary_node()}
+    await harness.sessions.update_composer_preferences(
+        UUID(harness.session_id), trust_mode=mode, density_default="high", actor="user:proposal-prevalidation-user"
+    )
+    result = await _compose(harness, view, before, "splice_transform", arguments, expect_refusal=True)
+    await _assert_outcome(harness, before, result, mode, "new-gap", "splice_transform", arguments, {node.id for node in before.nodes})
+
+
+@pytest.mark.asyncio
+async def test_auto_commit_refuses_new_required_control_gap_even_on_an_incomplete_candidate(tmp_path: Path) -> None:
+    harness = _harness(tmp_path)
+    view, snapshot = _required_textract_policy(tmp_path)
+    _, args = await _fixture_graph(harness, view, snapshot, tmp_path)
+    args["outputs"] = []
+    before = _incremental_base_state(tmp_path)
+    await harness.sessions.update_composer_preferences(
+        UUID(harness.session_id), trust_mode="auto_commit", density_default="high", actor="user:proposal-prevalidation-user"
+    )
+    result = await _compose(harness, view, before, "set_pipeline", args, expect_refusal=True)
+    await _assert_outcome(harness, before, result, "auto_commit", "new-gap", "set_pipeline", args, set())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "named"),
+    [
+        ("whole-graph", ("prompt_shield", "content_safety")),
+        ("routing-edit", ("content_safety",)),
+        ("added-llm-step", ("prompt_shield", "content_safety")),
+    ],
+)
+async def test_refusal_names_each_missing_control_to_the_model_and_the_record(
+    tmp_path: Path, scenario: str, named: tuple[str, ...]
+) -> None:
+    # Imported here: the typed refusal exists only from this change, and this
+    # file's other tests also run against the release before it.
+    from elspeth.web.composer.redaction import _REDACTED_RESPONSE_TEXT
+    from tests.unit.web.composer.test_required_control_autowire import (
+        CONTENT_SAFETY_ENTRY,
+        PROMPT_SHIELD_ENTRY,
+        assert_bounded_refusal_naming,
+        authoring_aids_sent,
+    )
+
+    harness = _harness(tmp_path)
+    view, snapshot = _required_textract_policy(tmp_path)
+    bare, args = await _fixture_graph(harness, view, snapshot, tmp_path)
+    covered = _with_authored_controls(args, llm_id="summarise_document")
+    if scenario == "whole-graph":
+        before, tool, arguments = _incremental_base_state(tmp_path), "set_pipeline", args
+    elif scenario == "routing-edit":
+        before = _apply_fixture_tool(harness, view, snapshot, tmp_path, bare, "set_pipeline", covered)
+        tool = "upsert_node"
+        arguments = {
+            "routing_only": True,
+            "id": "summarise_document",
+            "node_type": "transform",
+            "input": "shielded_rows",
+            "on_error": "output_rows",
+        }
+    else:
+        before = _apply_fixture_tool(harness, view, snapshot, tmp_path, bare, "set_pipeline", covered)
+        tool = "splice_transform"
+        arguments = {"predecessor_id": "screen_response", "successor_id": "shape_result", "node": _tighten_summary_node()}
+    await harness.sessions.update_composer_preferences(
+        UUID(harness.session_id), trust_mode="auto_commit", density_default="high", actor="user:proposal-prevalidation-user"
+    )
+    result, llm = await _compose_seen_by_model(harness, view, before, tool, arguments)
+    assert result.state is before
+    # Capability order: the producer's contract.
+    expected = [entry for entry in (CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY) if entry["control_capability"] in named]
+
+    # What the model received: the typed entries, a bounded message, and every aid the message names.
+    (tool_message,) = [m for m in llm.message_snapshots[1] if m["role"] == "tool" and m["tool_call_id"] == "call_control_admission"]
+    (received,) = json.loads(tool_message["content"])["validation"]["errors"]
+    assert received["error_code"] == "required_control_coverage"
+    assert received["missing_controls"] == expected
+    assert_bounded_refusal_naming(received["message"], named)
+    aids = authoring_aids_sent(llm.message_snapshots[1])
+    assert set(named) <= set(aids)
+    assert "no_such_aid" not in aids
+
+    # What the record keeps: the closed values survive by declaration; the plugin name is summarized.
+    (persisted,) = json.loads(_persisted_tool_content(harness, "call_control_admission"))["validation"]["errors"]
+    assert persisted["missing_controls"] == [{**entry, "control_plugin": _REDACTED_RESPONSE_TEXT} for entry in expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_first", ["prompt_shield", "content_safety"])
+async def test_incremental_required_control_must_precede_llm(tmp_path: Path, missing_first: str) -> None:
+    harness = _harness(tmp_path)
+    view, snapshot = _required_textract_policy(tmp_path)
+    assert dict(snapshot.control_modes) == {
+        PluginCapability.PROMPT_SHIELD: ControlMode.REQUIRED,
+        PluginCapability.CONTENT_SAFETY: ControlMode.REQUIRED,
+    }
+    bare = _bare_llm_candidate(schema={"mode": "observed", "guaranteed_fields": ["assessment"]})
+    source = bare["source"]
+    inline = source["inline_blob"]
+    with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as operation:
+        blob = await BlobServiceImpl(harness.engine, tmp_path).create_blob(
+            UUID(harness.session_id),
+            inline["filename"],
+            inline["content"].encode(),
+            inline["mime_type"],
+            session_operation_context=operation,
+        )
+    sink = bare["outputs"][0]
+    before = CompositionState(
+        source=SourceSpec(
+            plugin=source["plugin"],
+            on_success=source["on_success"],
+            options={**source["options"], "path": blob.storage_path, "blob_ref": str(blob.id)},
+            on_validation_failure=source["on_validation_failure"],
+        ),
+        nodes=(),
+        edges=(),
+        outputs=(
+            OutputSpec(
+                name=sink["sink_name"],
+                plugin=sink["plugin"],
+                options={**sink["options"], "path": str(tmp_path / "outputs" / harness.session_id / "assessments.json")},
+                on_write_failure=sink["on_write_failure"],
+            ),
+        ),
+        metadata=PipelineMetadata(name="Assess support tickets"),
+        version=1,
+    )
+    shield, llm_node, safety = _with_authored_controls(bare, llm_id="assess_ticket")["nodes"]
+    complement, missing = (safety, shield) if missing_first == "prompt_shield" else (shield, safety)
+    assert shield["input"] == source["on_success"]
+    assert llm_node["input"] == shield["on_success"]
+    assert safety["input"] == llm_node["on_success"]
+
+    await harness.sessions.update_composer_preferences(
+        UUID(harness.session_id), trust_mode="auto_commit", density_default="high", actor="user:proposal-prevalidation-user"
+    )
+    # Keep the other REQUIRED capability satisfied so the refused LLM call
+    # isolates this one. The exact same LLM arguments work after adding it.
+    llm = _ScriptedLLM(
+        _tool_turn("call_complement", "upsert_node", complement),
+        _tool_turn("call_llm_too_early", "upsert_node", llm_node),
+        _tool_turn("call_missing_control", "upsert_node", missing),
+        _tool_turn("call_covered_llm", "upsert_node", llm_node),
+    )
+    with (
+        patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
+        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        _record_phase3_outcomes(harness.service) as batches,
+    ):
+        result = await harness.service.compose(
+            "Build the controlled ticket assessment pipeline.",
+            [],
+            before,
+            session_id=harness.session_id,
+            user_id="proposal-prevalidation-user",
+            user_message_id=harness.user_message_id,
+        )
+
+    complement_result, refusal, missing_result, covered = [outcome for batch in batches for outcome in batch]
+    for outcome in (complement_result, missing_result, covered):
+        assert isinstance(outcome.response, ToolResult)
+        assert outcome.response.success is True
+        assert outcome.post_version > outcome.pre_version
+
+    assert isinstance(refusal.response, ToolResult)
+    assert refusal.response.success is False
+    assert refusal.pre_version == refusal.post_version == complement_result.post_version
+    assert refusal.response.updated_state is complement_result.response.updated_state
+    (reason,) = refusal.response.validation.errors
+    assert reason.error_code == "required_control_coverage"
+    # Only the control still missing is named; the complement is already in place.
+    assert [control.plugin for control in reason.missing_controls] == [missing["plugin"]]
+
+    # Content safety is admitted even while the LLM stream has no producer.
+    safety_result = complement_result if missing_first == "prompt_shield" else missing_result
+    assert any(error.error_code == "node_input_not_reachable" for error in safety_result.response.validation.errors)
+    assert set(_wiring(result.state.to_dict()["nodes"])) == set(_wiring([shield, llm_node, safety]))
+    assert not control_coverage_findings(result.state, PluginCapability.PROMPT_SHIELD)
+    assert not control_coverage_findings(result.state, PluginCapability.CONTENT_SAFETY)

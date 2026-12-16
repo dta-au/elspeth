@@ -882,7 +882,7 @@ class TestSchemaCompatibilityGuards:
         assert "token_outcomes.completed" in msg
         assert "token_outcomes.path" in msg
         assert "token_outcomes.is_terminal" in msg
-        assert "docs/operator/migrations/adr-019.md" in msg
+        assert "docs/runbooks/staging-session-db-recreation.md#current-procedure" in msg
 
     def test_validate_schema_rejects_token_outcomes_outcome_not_nullable(
         self,
@@ -928,7 +928,7 @@ class TestSchemaCompatibilityGuards:
 
         msg = str(exc_info.value)
         assert "token_outcomes.outcome nullable" in msg
-        assert "docs/operator/migrations/adr-019.md" in msg
+        assert "docs/runbooks/staging-session-db-recreation.md#current-procedure" in msg
         instance.close()
 
     def test_validate_schema_rejects_partial_manual_schema_with_stale_is_terminal(
@@ -976,7 +976,7 @@ class TestSchemaCompatibilityGuards:
 
         msg = str(exc_info.value)
         assert "token_outcomes.is_terminal" in msg
-        assert "docs/operator/migrations/adr-019.md" in msg
+        assert "docs/runbooks/staging-session-db-recreation.md#current-procedure" in msg
         instance.close()
 
     def test_validate_schema_rejects_stale_terminal_index_predicate(
@@ -1026,7 +1026,7 @@ class TestSchemaCompatibilityGuards:
         msg = str(exc_info.value)
         assert "stale terminal index predicate" in msg
         assert "is_terminal" in msg
-        assert "docs/operator/migrations/adr-019.md" in msg
+        assert "docs/runbooks/staging-session-db-recreation.md#current-procedure" in msg
         instance.close()
 
     def test_validate_schema_rejects_adr018_postgres_shape(
@@ -1081,7 +1081,7 @@ class TestSchemaCompatibilityGuards:
         assert "token_outcomes.path" in msg
         assert "token_outcomes.is_terminal" in msg
         assert "token_outcomes.outcome nullable" in msg
-        assert "docs/operator/migrations/adr-019.md" in msg
+        assert "docs/runbooks/staging-session-db-recreation.md#current-procedure" in msg
         instance.close()
 
     def test_validate_schema_reports_missing_tables_with_actionable_guidance(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1605,6 +1605,38 @@ class TestRequiredCompositeForeignKeysExhaustive:
 class TestJournalPathGuards:
     """Coverage for from_url journal path derivation failure modes."""
 
+    @pytest.mark.parametrize(
+        ("missing_indexes", "statement_count"),
+        [
+            pytest.param(tuple(database_module._ADDITIVE_INDEX_OWNERS), 3, id="all-additive-indexes"),
+            pytest.param(("ix_tokens_run_id",), 1, id="tokens-run-id-only"),
+        ],
+    )
+    def test_from_url_admits_store_after_applying_additive_index_guidance(
+        self, tmp_path: Path, missing_indexes: tuple[str, ...], statement_count: int
+    ) -> None:
+        url = f"sqlite:///{tmp_path / 'landscape.db'}"
+        with LandscapeDB.from_url(url) as opened, opened.engine.begin() as conn:
+            for name in missing_indexes:
+                conn.exec_driver_sql(f"DROP INDEX {name}")
+
+        with pytest.raises(SchemaCompatibilityError) as raised:
+            LandscapeDB.from_url(url)
+        statements = [line for line in str(raised.value).splitlines() if line.startswith("CREATE INDEX ") and line.endswith(";")]
+        assert len(statements) == statement_count
+        assert {statement.split()[2] for statement in statements} == set(missing_indexes)
+
+        engine = create_engine(url)
+        try:
+            with engine.begin() as conn:
+                for statement in statements:
+                    conn.exec_driver_sql(statement)
+        finally:
+            engine.dispose()
+
+        with LandscapeDB.from_url(url) as opened:
+            assert database_module.probe_schema_shape(opened.engine) is database_module.LandscapeSchemaShape.MATCHES
+
     def test_from_url_refuses_missing_tokens_run_id_index_for_existing_current_db(self, tmp_path: Path) -> None:
         """An existing incomplete store is refused before writable setup."""
         db_path = tmp_path / "missing_tokens_run_id_index.db"
@@ -1617,8 +1649,12 @@ class TestJournalPathGuards:
         engine.dispose()
 
         before = db_path.read_bytes()
-        with pytest.raises(SchemaCompatibilityError, match="Preserve this store unchanged"):
+        with pytest.raises(SchemaCompatibilityError) as raised:
             LandscapeDB.from_url(f"sqlite:///{db_path}")
+        assert "CREATE INDEX ix_tokens_run_id ON tokens (run_id);" in str(raised.value)
+        assert "0.8.21 upgrade notes in CHANGELOG.md" in str(raised.value)
+        assert str(raised.value).endswith(f"\n\nDatabase: sqlite:///{db_path}")
+        assert "configure an explicitly new Landscape database" not in str(raised.value)
         assert db_path.read_bytes() == before
         assert not Path(f"{db_path}-wal").exists()
         assert not Path(f"{db_path}-shm").exists()
@@ -1643,8 +1679,9 @@ class TestJournalPathGuards:
             conn.exec_driver_sql(f"PRAGMA user_version = {SQLITE_SCHEMA_EPOCH}")
         engine.dispose()
 
-        with pytest.raises(SchemaCompatibilityError, match="Preserve this store unchanged"):
+        with pytest.raises(SchemaCompatibilityError) as raised:
             LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False)
+        assert "CREATE INDEX ix_tokens_run_id ON tokens (run_id);" in str(raised.value)
 
         engine = create_engine(f"sqlite:///{db_path}")
         indexes = {idx["name"] for idx in inspect(engine).get_indexes("tokens")}
@@ -1654,6 +1691,108 @@ class TestJournalPathGuards:
 
         assert "ix_tokens_run_id" not in indexes
         assert epoch == SQLITE_SCHEMA_EPOCH
+
+    @pytest.mark.parametrize(
+        "missing_indexes",
+        [
+            ("ix_token_lineage_frames_group_member_token",),
+            ("ix_token_lineage_frames_group_kind",),
+            ("ix_token_lineage_frames_group_member_token", "ix_token_lineage_frames_group_kind"),
+        ],
+        ids=["member-token", "kind", "both"],
+    )
+    @pytest.mark.parametrize("mode", ["default", "no-create", "read-only"])
+    def test_from_url_refuses_missing_lineage_frame_indexes_until_created_by_operator(
+        self, tmp_path: Path, missing_indexes: tuple[str, ...], mode: str
+    ) -> None:
+        db_path = tmp_path / "landscape.db"
+        url = f"sqlite:///{db_path}"
+        old_index = "ix_token_lineage_frames_group"
+        index_ddl = {
+            "ix_token_lineage_frames_group_member_token": (
+                "CREATE INDEX ix_token_lineage_frames_group_member_token ON token_lineage_frames (run_id, group_id, member_key, token_id)"
+            ),
+            "ix_token_lineage_frames_group_kind": (
+                "CREATE INDEX ix_token_lineage_frames_group_kind ON token_lineage_frames (run_id, group_id, kind)"
+            ),
+        }
+        engine = create_engine(url)
+        try:
+            metadata.create_all(engine)
+            assert old_index not in {index["name"] for index in inspect(engine).get_indexes("token_lineage_frames")}
+            _stamp_current_landscape_identity(engine)
+            with engine.begin() as conn:
+                conn.exec_driver_sql(f"PRAGMA user_version = {SQLITE_SCHEMA_EPOCH}")
+                conn.exec_driver_sql(f"CREATE INDEX {old_index} ON token_lineage_frames (run_id, group_id, member_key)")
+                for name in missing_indexes:
+                    conn.exec_driver_sql(f"DROP INDEX {name}")
+            assert database_module.probe_schema_shape(engine) is database_module.LandscapeSchemaShape.INCOMPLETE
+
+            original = db_path.read_bytes()
+            with pytest.raises(SchemaCompatibilityError) as exc_info:
+                if mode == "default":
+                    LandscapeDB.from_url(url)
+                else:
+                    LandscapeDB.from_url(url, create_tables=False, read_only=mode == "read-only")
+            lines = str(exc_info.value).splitlines()
+            assert [line for line in lines if line.startswith("CREATE INDEX ")] == [
+                f"{index_ddl[name]};" for name in sorted(missing_indexes)
+            ]
+            assert "See the 0.8.21 upgrade notes in CHANGELOG.md." in lines
+            assert "configure an explicitly new Landscape database" not in str(exc_info.value)
+            assert db_path.read_bytes() == original
+            assert not db_path.with_suffix(".db-wal").exists()
+            assert not db_path.with_suffix(".db-shm").exists()
+
+            indexes = {item["name"] for item in inspect(engine).get_indexes("token_lineage_frames")}
+            assert indexes.isdisjoint(missing_indexes)
+            assert old_index in indexes
+            with engine.begin() as conn:
+                assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == SQLITE_SCHEMA_EPOCH
+                for name in missing_indexes:
+                    conn.exec_driver_sql(index_ddl[name])
+        finally:
+            engine.dispose()
+
+        with LandscapeDB.from_url(url) as opened:
+            assert database_module.probe_schema_shape(opened.engine) is database_module.LandscapeSchemaShape.MATCHES
+        with LandscapeDB.from_url(url, create_tables=False, read_only=True) as opened:
+            assert database_module.probe_schema_shape(opened.engine) is database_module.LandscapeSchemaShape.MATCHES
+            indexes = {index["name"] for index in inspect(opened.engine).get_indexes("token_lineage_frames")}
+            assert indexes == index_ddl.keys() | {old_index}
+            with opened.read_only_connection() as conn:
+                assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == SQLITE_SCHEMA_EPOCH
+
+    @pytest.mark.parametrize(
+        "other_drift",
+        [
+            pytest.param("ALTER TABLE tokens ADD COLUMN unexpected TEXT", id="column"),
+            pytest.param("DROP TABLE auth_events", id="additive-table"),
+            pytest.param("DROP TRIGGER trg_run_prompt_inputs_no_update", id="required-trigger"),
+            pytest.param("UPDATE elspeth_schema_identity SET schema_epoch = 1", id="identity"),
+            pytest.param("PRAGMA user_version = 1", id="epoch"),
+            pytest.param("CREATE INDEX ix_tokens_run_id ON rows (row_id)", id="wrong-index-owner"),
+            pytest.param("CREATE INDEX IX_TOKENS_RUN_ID ON rows (row_id)", id="nocase-index-owner"),
+        ],
+    )
+    def test_missing_additive_index_with_other_drift_keeps_original_refusal(self, tmp_path: Path, other_drift: str) -> None:
+        db_path = tmp_path / "other_drift.db"
+        url = f"sqlite:///{db_path}"
+        with LandscapeDB.from_url(url) as opened, opened.engine.begin() as conn:
+            conn.exec_driver_sql("DROP INDEX ix_tokens_run_id")
+            conn.exec_driver_sql(other_drift)
+
+        before = db_path.read_bytes()
+        with pytest.raises(SchemaCompatibilityError) as raised:
+            LandscapeDB.from_url(url, create_tables=False, read_only=True)
+
+        assert str(raised.value).endswith(
+            "\n\nPre-1.0 schemas are not migrated in place. Preserve this store unchanged\n"
+            "and configure an explicitly new Landscape database.\n\n"
+            f"Database: {url}"
+        )
+        assert "CREATE INDEX" not in str(raised.value)
+        assert db_path.read_bytes() == before
 
     def test_from_url_preserves_missing_auth_events_table_for_existing_db(self, tmp_path: Path) -> None:
         """A partial existing store is refused before bootstrap or journal changes."""

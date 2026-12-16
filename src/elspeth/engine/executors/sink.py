@@ -8,6 +8,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC
+from functools import reduce
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
@@ -29,9 +30,11 @@ from elspeth.contracts.declaration_contracts import (
     BoundaryInputs,
     BoundaryOutputs,
     DeclarationContractViolation,
+    DispatchSite,
+    registered_declaration_contracts_for_site,
 )
 from elspeth.contracts.diversion import RowDiversion
-from elspeth.contracts.enums import NodeStateStatus, RoutingMode, RunMode, TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import NodeStateStatus, NodeType, RoutingMode, RunMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     FrameworkBugError,
@@ -46,10 +49,12 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.field_spelling import DeclaredSpellings
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
+from elspeth.contracts.header_modes import merge_original_header_contracts, with_rendered_headers
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
+from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.sink_effect_http import HTTPSinkEffectCapability, SinkEffectHTTPEnvironment, SinkEffectHTTPPostFactory
 from elspeth.contracts.sink_effects import (
     SinkEffectAttemptAction,
@@ -76,7 +81,7 @@ from elspeth.core.operations import _render_exception
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors.declaration_dispatch import run_boundary_checks
-from elspeth.engine.executors.replay_sink_effect import VirtualReplaySinkEffect
+from elspeth.engine.executors.replay_sink_effect import VirtualReplaySinkEffect, durable_diversion_attributions
 from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
     SinkEffectExecutionRequest,
@@ -91,7 +96,90 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     import threading
 
+    from elspeth.contracts.routing import EdgeInfo
+    from elspeth.core.dag import ExecutionGraph
     from elspeth.core.landscape.factory import RecorderFactory
+
+
+def _resume_target_headers(
+    factory: RecorderFactory, run_id: str, graph: ExecutionGraph, node_id: str, fields: set[str], target_fields: tuple[str, ...]
+) -> dict[str, str]:
+    """Read each incoming producer's evidence; walk through single-input transforms for fields it hasn't recorded yet."""
+    sources = factory.run_lifecycle.get_source_field_resolutions(run_id)
+
+    def producer_headers(edge: EdgeInfo) -> dict[str, str]:
+        stages = []
+        while True:
+            producer = graph.get_node_info(edge.from_node)
+            observed: dict[str, str] = {}
+            if edge.mode is not RoutingMode.DIVERT or producer.node_type is NodeType.SOURCE:
+                _, output = factory.data_flow.get_node_contracts(run_id, producer.node_id)
+                if output is not None:
+                    observed = {field.normalized_name: field.original_name for field in output.fields}
+            if producer.node_type is NodeType.SOURCE:
+                record = sources.get(producer.node_id)
+                mapping = record.resolution_mapping if record is not None else None
+                if mapping is None and len(graph.get_sources()) == 1:
+                    mapping = factory.run_lifecycle.get_source_field_resolution(run_id)
+                if mapping is not None:
+                    if len(set(mapping.values())) != len(mapping):
+                        raise ValueError("Source field-resolution mapping has duplicate normalized names")
+                    observed.update((key, original) for original, key in mapping.items())
+                break
+            incoming = graph.get_incoming_edges(producer.node_id)
+            if producer.node_type not in (NodeType.TRANSFORM, NodeType.GATE, NodeType.QUEUE) or len(incoming) != 1:
+                break
+            if producer.node_type is NodeType.TRANSFORM and edge.mode is not RoutingMode.DIVERT:
+                stages.append((producer, observed))
+            # A failed transform forwards its input, before any successful rename.
+            edge = incoming[0]
+
+        for transform, durable in reversed(stages):
+            observed = transform.forwarded_original_headers(observed) | durable
+        return observed
+
+    candidates = [producer_headers(edge) for edge in graph.get_incoming_edges(node_id)]
+    known: dict[str, str] = {}
+    for key in fields:
+        names = {candidate.get(key) for candidate in candidates}
+        if len(names) == 1 and None not in names:
+            known[key] = candidates[0][key]
+        elif len(names) > 1 and (key in target_fields or names.intersection(target_fields)):
+            raise ValueError(f"Original header spelling for {key!r} is ambiguous across incoming routes")
+    return known
+
+
+def validate_original_header_target(
+    factory: RecorderFactory, run_id: str, node_id: str, sink: SinkProtocol, *, graph: ExecutionGraph
+) -> OutputValidationResult:
+    """Restore this sink's post-transform names before inspecting its existing target."""
+    _, contract = factory.data_flow.get_node_contracts(run_id, node_id)
+    if contract is not None:
+        sink.bind_original_header_contract(contract)
+    result = sink.validate_output_target()
+    if not result.target_fields or not sink.input_schema.model_fields:
+        return result
+    observed = {} if contract is None else {field.normalized_name: field.original_name for field in contract.fields}
+    fields = set(sink.input_schema.model_fields) - observed.keys()
+    if not fields or (result.valid and set(result.target_fields) <= set(observed.values())):
+        return result
+    # The target can predate the run. A sparse first append may have recorded
+    # only some of its fields; a default normalized spelling is no proof of identity.
+    known = _resume_target_headers(factory, run_id, graph, node_id, fields, result.target_fields)
+    if not known:
+        return result
+    # Once a rename has transferred a spelling, the old key cannot explain a
+    # second on-disk field through the renderer's identity fallback.
+    occupied = set(observed.values())
+    if any(
+        original in occupied and (key in result.target_fields or key in sink.declared_required_fields) for key, original in known.items()
+    ):
+        return OutputValidationResult.failure("Original header spelling is already owned by a different recorded sink field")
+    resolution = {original: key for key, original in known.items()}
+    if len(known) != len(resolution):
+        return OutputValidationResult.failure("Multiple declared fields map to the same original header")
+    sink.set_resume_field_resolution(resolution)
+    return sink.validate_output_target()
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,16 +265,13 @@ class SinkExecutor:
         Args:
             execution: Execution repository for node states, routing, artifacts
             data_flow: Data flow repository for token outcomes
-            span_factory: Span factory for tracing
+            span_factory: Retained for callers. SinkFlushCoordinator owns the sink span.
             run_id: Run identifier for artifact registration
             coordination_token: The run's current leader token (ADR-048).
-                Every durable sink effect this executor drives fences on it;
-                like ``factory``, it is required on the effect path and
-                checked there, so a plain (non-effect) sink write needs neither.
+                Every durable sink effect requires this token and its owning factory.
         """
         self._execution = execution
         self._data_flow = data_flow
-        self._spans = span_factory
         self._run_id = run_id
         self._factory = factory
         self._coordination_token = coordination_token
@@ -527,8 +612,8 @@ class SinkExecutor:
                     f"Original violation: {violation!s}"
                 ) from record_failure
 
-    @staticmethod
     def _run_sink_boundary_checks(
+        self,
         *,
         sink: SinkProtocol,
         rows: list[dict[str, object]],
@@ -536,6 +621,7 @@ class SinkExecutor:
         run_id: str,
         node_id: str,
         row_contracts: Sequence[SchemaContract | None] | None,
+        run_mode: RunMode,
     ) -> None:
         """Run Layer 1 boundary contracts once per row before sink validation.
 
@@ -557,25 +643,45 @@ class SinkExecutor:
         # Resolved through each token's own contract — the one a lookup of the
         # row would use — on the failsink path too, whose enriched rows carry
         # no contract of their own but keep every field of the token's.
-        for token, row in zip(tokens, rows, strict=True):
-            spellings = declared_spellings.in_row(row_keys=frozenset(row), forwarded_keys=(), contract=token.row_data.contract)
-            if spellings:
-                raise HeaderSpelledDeclarationViolation(component=f"Sink '{sink.name}'", spellings=spellings)
-        for row_index, (token, row) in enumerate(zip(tokens, rows, strict=True)):
-            row_contract = None if row_contracts is None else row_contracts[row_index]
-            run_boundary_checks(
-                inputs=BoundaryInputs(
-                    plugin=sink,
-                    node_id=node_id,
-                    run_id=run_id,
-                    row_id=token.row_id,
-                    token_id=token.token_id,
-                    static_contract=sink.declared_required_fields,
-                    row_data=row,
-                    row_contract=row_contract,
-                ),
-                outputs=BoundaryOutputs(),
+        if len(tokens) != len(rows) or (row_contracts is not None and len(row_contracts) != len(rows)):
+            raise OrchestrationInvariantError("sink boundary rows, tokens and supplied contracts must align")
+        if not declared_spellings.is_empty:
+            for token, row in zip(tokens, rows, strict=True):
+                spellings = declared_spellings.in_row(row_keys=frozenset(row), forwarded_keys=(), contract=token.row_data.contract)
+                if spellings:
+                    raise HeaderSpelledDeclarationViolation(component=f"Sink '{sink.name}'", spellings=spellings)
+        if any(contract.applies_to(sink) for contract in registered_declaration_contracts_for_site(DispatchSite.BOUNDARY)):
+            outputs = BoundaryOutputs()
+            for row_index, (token, row) in enumerate(zip(tokens, rows, strict=True)):
+                row_contract = None if row_contracts is None else row_contracts[row_index]
+                run_boundary_checks(
+                    inputs=BoundaryInputs(
+                        plugin=sink,
+                        node_id=node_id,
+                        run_id=run_id,
+                        row_id=token.row_id,
+                        token_id=token.token_id,
+                        static_contract=sink.declared_required_fields,
+                        row_data=row,
+                        row_contract=row_contract,
+                    ),
+                    outputs=outputs,
+                )
+        # Batch joins can normalize disagreeing spellings. Bind each member's
+        # own contract, including only the diverted members for a failsink.
+        if run_mode is RunMode.LIVE and sink.needs_resume_field_resolution:
+            try:
+                descriptions = (with_rendered_headers(token.row_data.contract, row) for token, row in zip(tokens, rows, strict=True))
+                candidate = reduce(merge_original_header_contracts, descriptions)
+            except ValueError as conflict:
+                raise PluginContractViolation(str(conflict)) from conflict
+            durable = self._data_flow.update_node_output_contract(
+                node_id,
+                candidate,
+                member_token=self._require_coordination_token().membership,
+                rendered_headers=sink.declared_display_headers(),
             )
+            sink.bind_original_header_contract(durable)
 
     def _merge_batch_contract(self, tokens: list[TokenInfo]) -> SchemaContract:
         """Describe the sink-bound tokens' row contracts with one batch contract.
@@ -598,6 +704,10 @@ class SinkExecutor:
         contract_merge_start = time.perf_counter()
         try:
             batch_contract = tokens[0].row_data.contract
+            if len(tokens) > 2 and all(token.row_data.contract is batch_contract for token in tokens):
+                # A multi-row join normalizes field order even when every row
+                # shares one contract. One self-join preserves that result.
+                return batch_contract.merge_for_batch(batch_contract)
             for token in tokens[1:]:
                 batch_contract = batch_contract.merge_for_batch(token.row_data.contract)
         except contract_errors.TIER_1_ERRORS:
@@ -614,14 +724,13 @@ class SinkExecutor:
         rows: list[dict[str, object]],
         sink_node_id: str,
         step_in_pipeline: int,
-        ctx: PluginContext,
     ) -> list[tuple[TokenInfo, NodeStateOpen]]:
         """Open node_states for ALL tokens at the primary sink (PRE-PHASE).
 
         Opened BEFORE I/O so that Phase 1 failures can record FAILED states,
         preserving the invariant that every token reaches a terminal state. We
         don't yet know which tokens will be diverted — that's discovered by
-        sink.write() — so we open states for ALL tokens and partition later. On a
+        effect preparation or commit — so we open states for ALL tokens and partition later. On a
         begin failure, best-effort close any partially-opened states before
         re-raising (TIER_1 and generic paths both clean up then propagate).
         """
@@ -677,7 +786,6 @@ class SinkExecutor:
         rows: list[dict[str, object]],
         sink_node_id: str,
         step_in_pipeline: int,
-        ctx: PluginContext,
         role: SinkEffectRole = SinkEffectRole.PRIMARY,
     ) -> tuple[list[tuple[TokenInfo, NodeState]], frozenset[str]]:
         """Reuse current states and return their durable sink-effect member IDs."""
@@ -704,7 +812,6 @@ class SinkExecutor:
                     rows=rows,
                     sink_node_id=sink_node_id,
                     step_in_pipeline=step_in_pipeline,
-                    ctx=ctx,
                 )
             ], durable_token_ids
         # A retry batch may mix interrupted members (durable membership or an
@@ -726,7 +833,6 @@ class SinkExecutor:
                 rows=fresh_rows,
                 sink_node_id=sink_node_id,
                 step_in_pipeline=step_in_pipeline,
-                ctx=ctx,
             ):
                 fresh_state_by_token[token.token_id] = opened
         states: list[tuple[TokenInfo, NodeState]] = []
@@ -777,6 +883,7 @@ class SinkExecutor:
                 run_id=self._run_id,
                 node_id=sink_node_id,
                 row_contracts=row_contracts,
+                run_mode=ctx.run_mode,
             )
             self._validate_sink_input(sink, rows, contracts=row_contracts)
         except (DeclarationContractViolation, AggregateDeclarationContractViolation, PluginContractViolation) as violation:
@@ -917,6 +1024,9 @@ class SinkExecutor:
             effect_adapter = VirtualReplaySinkEffect(factory=self._factory, source_run_id=ctx.replay_from, sink_node_id=sink_node_id)
         http_factory = self._http_factory_for_sink(sink_name, sink, ctx)
         result = SinkEffectCoordinator(
+            bind_original_headers=sink.bind_original_header_contract
+            if ctx.run_mode is RunMode.LIVE and sink.needs_resume_field_resolution
+            else None,
             factory=self._factory,
             worker_id=self._worker_id,
             coordination_token=self._require_coordination_token(),
@@ -971,26 +1081,7 @@ class SinkExecutor:
         attribution_by_key: dict[tuple[str, int], tuple[str, str]] = {}
 
         def merge_attribution(effect_id: str, raw_attribution: object) -> None:
-            if type(raw_attribution) is not list:
-                raise AuditIntegrityError("effect diversion attribution must be a list")
-            for item in raw_attribution:
-                if type(item) is not dict:
-                    raise AuditIntegrityError("effect diversion attribution is not a mapping")
-                if set(item) != {"error_hash", "ordinal", "reason_hash"}:
-                    raise AuditIntegrityError("effect diversion attribution has a divergent field set")
-                ordinal = item["ordinal"]
-                reason_hash = item["reason_hash"]
-                error_hash = item["error_hash"]
-                if (
-                    type(ordinal) is not int
-                    or type(reason_hash) is not str
-                    or len(reason_hash) != 64
-                    or any(character not in "0123456789abcdef" for character in reason_hash)
-                    or type(error_hash) is not str
-                    or len(error_hash) != 16
-                    or any(character not in "0123456789abcdef" for character in error_hash)
-                ):
-                    raise AuditIntegrityError("effect diversion attribution is incomplete or invalid")
+            for ordinal, reason_hash, error_hash in durable_diversion_attributions(raw_attribution):
                 key = (effect_id, ordinal)
                 value = (reason_hash, error_hash)
                 if key in attribution_by_key:
@@ -1179,7 +1270,6 @@ class SinkExecutor:
             rows=enriched_rows,
             sink_node_id=failsink_node_id,
             step_in_pipeline=step_in_pipeline + 1,
-            ctx=ctx,
             role=SinkEffectRole.FAILSINK,
         )
         try:
@@ -1190,6 +1280,7 @@ class SinkExecutor:
                 run_id=self._run_id,
                 node_id=failsink_node_id,
                 row_contracts=None,
+                run_mode=ctx.run_mode,
             )
             self._validate_sink_input(failsink, enriched_rows, skip_schema=True)
         except (DeclarationContractViolation, AggregateDeclarationContractViolation, PluginContractViolation) as violation:
@@ -1311,6 +1402,9 @@ class SinkExecutor:
             )
         http_factory = self._http_factory_for_sink(failsink_name, failsink, ctx)
         result = SinkEffectCoordinator(
+            bind_original_headers=failsink.bind_original_header_contract
+            if ctx.run_mode is RunMode.LIVE and failsink.needs_resume_field_resolution
+            else None,
             factory=self._factory,
             worker_id=self._worker_id,
             coordination_token=self._require_coordination_token(),
@@ -1540,6 +1634,7 @@ class SinkExecutor:
             effect_mode: Validated sink-effect mode. Required for non-empty batches.
             failsink: Resolved failsink instance (or None for discard mode)
             failsink_name: Config-level name of the failsink (for outcome recording)
+            failsink_effect_mode: Validated publication mode for the linked failsink.
             failsink_edge_id: Edge ID of the __failsink__ DIVERT edge in the DAG
             on_token_written: Optional callback called for each token after its
                              path completes durably. Primary tokens are checkpointed
@@ -1593,11 +1688,7 @@ class SinkExecutor:
             rows=rows,
             sink_node_id=sink_node_id,
             step_in_pipeline=step_in_pipeline,
-            ctx=primary_ctx,
         )
-
-        # Index by token_id for O(1) lookup in Phases 2 and 3.
-        state_by_token_id: dict[str, NodeState] = {token.token_id: state for token, state in all_states}
 
         effect_write = self._write_primary_effect(
             sink=sink,
@@ -1620,13 +1711,6 @@ class SinkExecutor:
         diverted_tokens = [(token, i) for i, token in enumerate(tokens) if i in diverted_indices]
 
         artifact = effect_write.artifact
-
-        # Retrieve pre-opened states for diverted tokens. Built BEFORE Phase 2
-        # so its cleanup envelope can close these anchors if Phase 2 fails —
-        # Phase 3 would never run to terminalize them (elspeth-5a5e83d3e5).
-        primary_divert_states: list[tuple[TokenInfo, int, NodeState]] = [
-            (token, idx, state_by_token_id[token.token_id]) for token, idx in diverted_tokens
-        ]
 
         if primary_tokens and on_token_written is not None:
             for token, _index in primary_tokens:
@@ -1652,6 +1736,8 @@ class SinkExecutor:
         failsink_count = 0
         discard_count = 0
         if diverted_tokens:
+            state_by_token_id = {token.token_id: state for token, state in all_states}
+            primary_divert_states = [(token, idx, state_by_token_id[token.token_id]) for token, idx in diverted_tokens]
             diversion_by_index = {d.row_index: d for d in diversions}
 
             if failsink is not None:

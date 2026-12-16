@@ -35,17 +35,19 @@ receipt is required for that source), as in ``test_graph_review_facts.py``.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
 import structlog
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, update
+from sqlalchemy import null, select, update
 
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.errors import AuditIntegrityError
@@ -57,14 +59,26 @@ from elspeth.web.composer.tools._common import _options_with_default_prompt_temp
 from elspeth.web.composer.tools.sessions import _handle_request_interpretation_review
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
+from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.execution.protocol import StateAccessError
+from elspeth.web.execution.service import acquire_execute_lease, close_execute_lease_before_transfer
 from elspeth.web.interpretation_state import prompt_review_draft_from_options
 from elspeth.web.sessions.composer_operations import ComposerOperationRunning
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.inline_blob_preflight import InlinePreflightState, inline_blob_refs
-from elspeth.web.sessions.models import blobs_table, composition_states_table, interpretation_events_table
-from elspeth.web.sessions.protocol import CompositionStateRecord
+from elspeth.web.sessions.models import (
+    approvals_table,
+    blobs_table,
+    composition_states_table,
+    interpretation_events_table,
+    runs_table,
+    session_operation_fences_table,
+    session_operation_receipts_table,
+)
+from elspeth.web.sessions.protocol import CompositionStateNotFoundError, CompositionStateRecord
 from elspeth.web.sessions.schemas import SendMessageRequest
 from elspeth.web.sessions.service import SessionServiceImpl
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import wire_test_pipeline_user_authority
@@ -570,7 +584,7 @@ async def test_resolve_with_committed_graph_review_compares_projected_records(st
 FORK_CSV_TEXT = "text\nhello\n"
 
 
-def _fork_app(tmp_path: Path) -> Any:
+def _fork_app(tmp_path: Path, *, workflow_governance: Literal["off", "on"] = "off") -> Any:
 
     data_dir = tmp_path / "data"
     for name in ("blobs", "outputs", "runs"):
@@ -590,6 +604,7 @@ def _fork_app(tmp_path: Path) -> Any:
             # The fork route is driven directly; the async composer worker must not claim this test's operations.
             composer_async_scan_interval_seconds=60.0,
             shareable_link_signing_key=b"\x00" * 32,
+            workflow_governance=workflow_governance,
         )
     )
     app.state.auth_provider.create_user("forkuser", "testpass123", display_name="Fork User")
@@ -625,9 +640,12 @@ async def _app_commit_graph_review(app: Any, sid: UUID, state: CompositionStateR
     _engine, repository, authority, service, _sid = store
     owner = service.session_operation_owner_instance_id
     request = SendMessageRequest(operation_id=str(uuid4()), content="Explain", state_id=state.id)
-    record, _ = admit(authority, sid, request, actor="forkuser")
+    session = await service.get_session(sid)
+    record, _ = admit(authority, sid, request, actor=session.user_id, provider=session.auth_provider_type)
     (claim,) = authority.claim_next(limit=1)
-    context = repository.start_composer_async_operation(claim, owner_instance_id=owner, lease_seconds=30, auth_provider_type="local")
+    context = repository.start_composer_async_operation(
+        claim, owner_instance_id=owner, lease_seconds=30, auth_provider_type=session.auth_provider_type
+    )
     running = ComposerOperationRunning(claim=claim, session_operation_context=context)
     await service.add_message_with_transcript(
         sid,
@@ -643,6 +661,398 @@ async def _app_commit_graph_review(app: Any, sid: UUID, state: CompositionStateR
     terminal = await finish(store, running, blocked(store, running, state))
     assert terminal.status == "completed"
     repository.release(running.session_operation_context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reviewed", [False, True], ids=["unreviewed", "reviewed"])
+@pytest.mark.parametrize(
+    "problem",
+    ["nontext", "missing", "hydration", "undecodable", "null_metadata"],
+    ids=["nontext-plugin", "missing-plugin", "row-hydration", "undecodable-column", "null_metadata"],
+)
+async def test_execute_corrupt_checkpoint_is_an_integrity_failure(tmp_path: Path, reviewed: bool, problem: str) -> None:
+    """An owned unreadable graph fails closed even when effective reads restore it before execution."""
+    app = _fork_app(tmp_path)
+    service = app.state.session_service
+    engine = app.state.session_engine
+    app.state.auth_provider.create_user("viewer", "testpass123", display_name="Viewer")
+    wire_test_pipeline_user_authority(app, identity_id="viewer", engine=engine)
+    async with (
+        LifespanManager(app),
+        AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client,
+    ):
+
+        async def create_session(username: str) -> tuple[UUID, dict[str, str]]:
+            login = await client.post("/api/auth/login", json={"username": username, "password": "testpass123"})
+            assert login.status_code == 200, login.text
+            headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+            created = await client.post("/api/sessions", headers=headers, json={"title": "Execution checkpoint"})
+            assert created.status_code == 201, created.text
+            return UUID(created.json()["id"]), headers
+
+        async def execute(sid: UUID, headers: dict[str, str], checkpoint: UUID | None = None):
+            response = await client.post(
+                f"/api/sessions/{sid}/execute",
+                params={"state_id": str(checkpoint)} if checkpoint is not None else None,
+                json={"execution_key": str(uuid4())} if checkpoint is not None else None,
+                headers=headers,
+            )
+            with engine.connect() as conn:
+                fence = conn.execute(
+                    select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == str(sid))
+                ).one()
+                assert fence.operation_kind == "execute"
+                assert fence.released_at is not None
+                for table in (runs_table, session_operation_receipts_table):
+                    assert conn.execute(select(table).where(table.c.session_id == str(sid))).first() is None
+            return response
+
+        owner_sid, owner_headers = await create_session("forkuser")
+        viewer_sid, viewer_headers = await create_session("viewer")
+        graph = _two_step_state(tmp_path, label_prompt=PLAIN_LABEL_PROMPT)
+        context = _app_acquire(app, owner_sid)
+        try:
+            saved = await _save_state(service, {"session_id": str(owner_sid), "operation": context}, graph)
+        finally:
+            service.session_operation_authority.release(context)
+        if reviewed:
+            await _app_commit_graph_review(app, owner_sid, saved)
+        current = await service.get_current_state(owner_sid)
+        assert current is not None and current.id == saved.id
+        assert (current.review_projection is not None) is reviewed
+        missing = await execute(viewer_sid, viewer_headers, uuid4())
+        foreign_before = await execute(viewer_sid, viewer_headers, saved.id)
+        assert missing.status_code == foreign_before.status_code == 404
+        assert missing.content == foreign_before.content == b'{"detail":"State not found"}'
+
+        canary = "STORED_PLUGIN_CANARY_DO_NOT_RENDER"
+        if problem == "undecodable":
+            with engine.begin() as conn:
+                # Bypass the JSON encoder: the stored column no longer decodes when the row is fetched.
+                conn.exec_driver_sql("UPDATE composition_states SET nodes = ? WHERE id = ?", ("{" + canary, str(saved.id)))
+        elif problem == "null_metadata":
+            with engine.begin() as conn:
+                conn.execute(
+                    update(composition_states_table).where(composition_states_table.c.id == str(saved.id)).values(metadata_=null())
+                )
+        elif problem != "hydration":
+            sources = graph.to_dict()["sources"]
+            if problem == "nontext":
+                sources["source"]["plugin"] = [canary]
+            else:
+                del sources["source"]["plugin"]
+            with engine.begin() as conn:
+                conn.execute(
+                    update(composition_states_table)
+                    .where(composition_states_table.c.id == str(saved.id))
+                    .values(sources=envelope_state_column(sources))
+                )
+        with (
+            patch(
+                "elspeth.web.execution.service.validate_semantic_contracts",
+                side_effect=AssertionError("stored corruption reached executable-state policy"),
+            ) as semantic_validation,
+            patch.object(service, "_row_to_state_record", side_effect=RecursionError(canary)) if problem == "hydration" else nullcontext(),
+        ):
+            foreign_after = await execute(viewer_sid, viewer_headers, saved.id)
+            explicit = await execute(owner_sid, owner_headers, saved.id)
+            latest = await execute(owner_sid, owner_headers)
+        semantic_validation.assert_not_called()
+        assert (foreign_after.status_code, foreign_after.content) == (missing.status_code, missing.content)
+        for response in (explicit, latest):
+            assert response.status_code == 500, response.text
+            assert response.json()["error_type"] == "audit_integrity_error"
+            assert "run_id" not in response.json()
+            assert "source.plugin" not in response.text
+            assert canary not in response.text
+
+        if reviewed and problem == "nontext":
+            # Validate reads under the same session scope: an absent id and another
+            # session's unreadable row answer alike.
+            for checkpoint in (uuid4(), saved.id):
+                validation = await client.post(
+                    f"/api/sessions/{viewer_sid}/validate",
+                    params={"state_id": str(checkpoint)},
+                    headers=viewer_headers,
+                )
+                assert (validation.status_code, validation.content) == (missing.status_code, missing.content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reviewed", [False, True], ids=["unreviewed", "reviewed"])
+@pytest.mark.parametrize(
+    ("problem", "entry"),
+    [(problem, entry) for problem in ("restore", "undecodable") for entry in ("validate", "validate-latest", "revert", "approvals")]
+    + [("null_metadata", entry) for entry in ("validate", "validate-latest", "approvals")],
+)
+async def test_saved_state_entry_points_separate_absent_from_unreadable_checkpoints(
+    tmp_path: Path, reviewed: bool, entry: str, problem: str
+) -> None:
+    """Every session-scoped saved-state read answers absent and foreign ids alike and an unreadable owned row as integrity.
+
+    ``reviewed`` commits a graph review on the target, so the effective read restores the graph before the route sees it.
+    The foreign request names the owner's unreadable row: a readable foreign row would be refused by the route's own
+    session check and prove nothing about the read order.
+    """
+    app = _fork_app(tmp_path, workflow_governance="on")
+    service = app.state.session_service
+    engine = app.state.session_engine
+    app.state.auth_provider.create_user("viewer", "testpass123", display_name="Viewer")
+    wire_test_pipeline_user_authority(app, identity_id="viewer", engine=engine)
+    async with (
+        LifespanManager(app),
+        AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client,
+    ):
+
+        async def create_session(username: str) -> tuple[UUID, dict[str, str]]:
+            login = await client.post("/api/auth/login", json={"username": username, "password": "testpass123"})
+            assert login.status_code == 200, login.text
+            headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+            created = await client.post("/api/sessions", headers=headers, json={"title": "Saved-state entry point"})
+            assert created.status_code == 201, created.text
+            return UUID(created.json()["id"]), headers
+
+        async def call(sid: UUID, headers: dict[str, str], checkpoint: UUID | None) -> Any:
+            if entry in ("validate", "validate-latest"):
+                return await client.post(
+                    f"/api/sessions/{sid}/validate",
+                    params={"state_id": str(checkpoint)} if checkpoint is not None else None,
+                    headers=headers,
+                )
+            if entry == "revert":
+                return await client.post(
+                    f"/api/sessions/{sid}/state/revert",
+                    json={"operation_id": str(uuid4()), "state_id": str(checkpoint)},
+                    headers=headers,
+                )
+            return await client.post(
+                f"/api/sessions/{sid}/approvals",
+                json={"state_id": str(checkpoint), "approver_identity_id": "viewer"},
+                headers=headers,
+            )
+
+        owner_sid, owner_headers = await create_session("forkuser")
+        viewer_sid, viewer_headers = await create_session("viewer")
+        graph = _two_step_state(tmp_path, label_prompt=PLAIN_LABEL_PROMPT)
+        context = _app_acquire(app, owner_sid)
+        try:
+            target = await _save_state(service, {"session_id": str(owner_sid), "operation": context}, graph)
+        finally:
+            service.session_operation_authority.release(context)
+        if reviewed:
+            await _app_commit_graph_review(app, owner_sid, target)
+        if entry == "revert":
+            # Revert copies an older checkpoint forward, so the target must not be the head.
+            context = _app_acquire(app, owner_sid)
+            try:
+                await _save_state(service, {"session_id": str(owner_sid), "operation": context}, graph)
+            finally:
+                service.session_operation_authority.release(context)
+        assert ((await service.get_state(target.id)).review_projection is not None) is reviewed
+
+        canary = "STORED_PLUGIN_CANARY_DO_NOT_RENDER"
+        with engine.begin() as conn:
+            if problem == "undecodable":
+                # Bypass the JSON encoder: the stored column no longer decodes when the row is fetched.
+                conn.exec_driver_sql("UPDATE composition_states SET nodes = ? WHERE id = ?", ("{" + canary, str(target.id)))
+            elif problem == "null_metadata":
+                conn.execute(
+                    update(composition_states_table).where(composition_states_table.c.id == str(target.id)).values(metadata_=null())
+                )
+            else:
+                sources = graph.to_dict()["sources"]
+                sources["source"]["plugin"] = [canary]
+                conn.execute(
+                    update(composition_states_table)
+                    .where(composition_states_table.c.id == str(target.id))
+                    .values(sources=envelope_state_column(sources))
+                )
+
+        if problem == "null_metadata":
+            history = await service.get_state_versions(owner_sid)
+            messages = await service.get_messages(owner_sid, limit=None)
+            events = await service.list_interpretation_events(owner_sid, status="all")
+        latest = entry == "validate-latest"
+        missing = await call(viewer_sid, viewer_headers, uuid4())
+        foreign = await call(viewer_sid, viewer_headers, target.id)
+        owned = await call(owner_sid, owner_headers, None if latest else target.id)
+
+        def public(response: Any) -> tuple[int, object]:
+            body = response.json()
+            if type(body["detail"]) is dict:
+                body["detail"].pop("request_id")
+            return response.status_code, body
+
+        assert missing.status_code == 404, missing.text
+        assert public(foreign) == public(missing)
+        assert owned.status_code == 500, owned.text
+        assert owned.headers["content-type"] == "application/json", owned.text
+        assert owned.json()["error_type"] == "audit_integrity_error"
+        assert canary not in owned.text
+        assert "source.plugin" not in owned.text
+        if problem == "null_metadata":
+            assert await service.get_state_versions(owner_sid) == history
+            assert await service.get_messages(owner_sid, limit=None) == messages
+            assert await service.list_interpretation_events(owner_sid, status="all") == events
+            with engine.connect() as conn:
+                for table in (approvals_table, runs_table, session_operation_receipts_table):
+                    assert conn.execute(select(table).where(table.c.session_id == str(owner_sid))).first() is None
+
+
+@pytest.mark.asyncio
+async def test_approval_binding_refuses_an_earlier_release_review(tmp_path: Path) -> None:
+    """The saved state is the one an earlier release wrote: a decision review whose term this release does not register.
+
+    Compiling it for approval refuses the session as an earlier release's
+    before any semantic check, and no run is created.
+    """
+    from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
+    from elspeth.web.sessions.protocol import CompositionStateData
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM, earlier_release_state_dict
+
+    app = _fork_app(tmp_path)
+    service = app.state.session_service
+    async with LifespanManager(app):
+        execution = app.state.execution_service
+        owner = await service.create_session("forkuser", "Owner", "local")
+        data = earlier_release_state_dict()
+        context = _app_acquire(app, owner.id)
+        try:
+            saved = await service.save_composition_state(
+                owner.id,
+                CompositionStateData(
+                    sources=data["sources"],
+                    nodes=data["nodes"],
+                    edges=data["edges"],
+                    outputs=data["outputs"],
+                    metadata_=data["metadata"],
+                    is_valid=False,
+                ),
+                provenance="session_seed",
+                session_operation_context=context,
+            )
+        finally:
+            service.session_operation_authority.release(context)
+
+        read_lease = await SessionOperationLease.acquire(
+            service.session_operation_authority,
+            session_id=owner.id,
+            operation_kind=SessionOperationKind.BLOB_READ,
+            owner_instance_id=service.session_operation_owner_instance_id,
+            lease_seconds=30,
+        )
+        try:
+            with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
+                await execution.compile_approval_binding(
+                    owner.id, saved.id, user_id="forkuser", session_operation_context=read_lease.context
+                )
+        finally:
+            await read_lease.close()
+        assert (raised.value.component_id, raised.value.user_term) == (EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM)
+        with app.state.session_engine.connect() as conn:
+            assert conn.execute(select(runs_table)).first() is None
+
+
+@pytest.mark.asyncio
+async def test_audit_readiness_answers_the_earlier_release_409_and_a_clean_session_still_reads(tmp_path: Path) -> None:
+    """The head is the state an earlier release wrote: a decision review whose term this release does not register.
+
+    The readiness read refuses it with the earlier-release conversation 409
+    through the production handler; a session whose head holds no such review
+    still reads its snapshot.
+    """
+    from elspeth.web.sessions.protocol import CompositionStateData
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+
+    app = _fork_app(tmp_path)
+    service = app.state.session_service
+    async with LifespanManager(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post("/api/auth/login", json={"username": "forkuser", "password": "testpass123"})
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        data = earlier_release_state_dict()
+        clean_nodes = [
+            {**node, "options": {k: v for k, v in node["options"].items() if k != "interpretation_requirements"}} for node in data["nodes"]
+        ]
+        session_ids = {}
+        for label, nodes in (("earlier", data["nodes"]), ("clean", clean_nodes)):
+            created = await client.post("/api/sessions", headers=headers, json={"title": label})
+            assert created.status_code == 201, created.text
+            session_ids[label] = UUID(created.json()["id"])
+            context = _app_acquire(app, session_ids[label])
+            try:
+                await service.save_composition_state(
+                    session_ids[label],
+                    CompositionStateData(
+                        sources=data["sources"],
+                        nodes=nodes,
+                        edges=data["edges"],
+                        outputs=data["outputs"],
+                        metadata_=data["metadata"],
+                        is_valid=False,
+                    ),
+                    provenance="session_seed",
+                    session_operation_context=context,
+                )
+            finally:
+                service.session_operation_authority.release(context)
+
+        refused = await client.get(f"/api/sessions/{session_ids['earlier']}/audit-readiness", headers=headers)
+        clean = await client.get(f"/api/sessions/{session_ids['clean']}/audit-readiness", headers=headers)
+
+    assert refused.status_code == 409, refused.text
+    body = refused.json()
+    assert type(body["detail"].pop("request_id")) is str
+    assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    assert clean.status_code == 200, clean.text
+
+
+@pytest.mark.asyncio
+async def test_services_read_a_saved_state_only_within_the_requesting_session(tmp_path: Path) -> None:
+    """Execution admission and approval binding refuse another session's checkpoint at the service, not only at a route."""
+    app = _fork_app(tmp_path)
+    service = app.state.session_service
+    async with LifespanManager(app):
+        execution = app.state.execution_service
+        owner = await service.create_session("forkuser", "Owner", "local")
+        other = await service.create_session("forkuser", "Other", "local")
+        context = _app_acquire(app, owner.id)
+        try:
+            saved = await _save_state(
+                service, {"session_id": str(owner.id), "operation": context}, _two_step_state(tmp_path, label_prompt=PLAIN_LABEL_PROMPT)
+            )
+        finally:
+            service.session_operation_authority.release(context)
+
+        assert (await service.get_state(saved.id, visible_session_id=owner.id)).id == saved.id
+        with pytest.raises(CompositionStateNotFoundError):
+            await service.get_state(saved.id, visible_session_id=other.id)
+
+        _obligation, execute_lease = await acquire_execute_lease(service, app.state.execution_lease_release_registry, session_id=other.id)
+        try:
+            with pytest.raises(StateAccessError):
+                await execution.execute(
+                    other.id, saved.id, session_operation_lease=execute_lease, user_id="forkuser", auth_provider_type="local"
+                )
+        finally:
+            await close_execute_lease_before_transfer(execute_lease)
+
+        read_lease = await SessionOperationLease.acquire(
+            service.session_operation_authority,
+            session_id=other.id,
+            operation_kind=SessionOperationKind.BLOB_READ,
+            owner_instance_id=service.session_operation_owner_instance_id,
+            lease_seconds=30,
+        )
+        try:
+            with pytest.raises(StateAccessError):
+                await execution.compile_approval_binding(
+                    other.id, saved.id, user_id="forkuser", session_operation_context=read_lease.context
+                )
+        finally:
+            await read_lease.close()
+        with app.state.session_engine.connect() as conn:
+            assert conn.execute(select(runs_table)).first() is None
 
 
 async def _seed_fork_parent(app: Any, sid: UUID) -> tuple[CompositionStateRecord, str]:

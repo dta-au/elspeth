@@ -1,7 +1,6 @@
 """Adversarial controls for recovery admission before graph hydration."""
 
 from datetime import UTC, datetime
-from json import JSONDecodeError
 from sys import getrecursionlimit
 from uuid import uuid4
 
@@ -68,8 +67,9 @@ def _insert_unreadable_head(engine, session_id, *, corruption: str):
     ("corruption", "decode_failure"),
     [
         ("invalid-envelope", AuditIntegrityError),
-        ("invalid-json", JSONDecodeError),
-        ("excessive-json-depth", RecursionError),
+        ("invalid-json", AuditIntegrityError),
+        # The column decodes lazily inside row hydration, which reports an unreadable row as integrity.
+        ("excessive-json-depth", AuditIntegrityError),
         ("wrong-sources-shape", ValueError),
     ],
 )
