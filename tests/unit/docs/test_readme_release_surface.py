@@ -59,20 +59,33 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     readme = _readme_text()
     text = _section(readme, f"\n## What changed in {version}\n")
 
-    assert f"{version} removes the per-row input cost estimate on LLM nodes" in text
-    assert "The `/validate` response no longer carries `known_costs`" in text
-    assert f"Session epoch {SESSION_SCHEMA_EPOCH} and Landscape epoch {SQLITE_SCHEMA_EPOCH} are unchanged from 0.8.19" in text
+    assert f"In {version} the Web Composer no longer adds a required prompt-shield or content-safety control for you" in text
+    assert "payload purge is not available in this release" in text
+    assert f"Session epoch {SESSION_SCHEMA_EPOCH} and Landscape epoch {SQLITE_SCHEMA_EPOCH} are unchanged from 0.8.20" in text
     assert "this release adds no schema-epoch cutover" in text
-    assert "existing 0.8.19 session and Landscape stores open unchanged" in text
-    assert "Resuming a run across a release is not supported: finish or abandon interrupted runs before upgrading" in text
-    assert "every interrupted web run is refused, and so is a CLI run with an LLM step" in text
-    assert "Upgrading from 0.8.18 or earlier means applying the 0.8.19 and 0.8.18 upgrade notes first" in text
+    assert "existing 0.8.20 session stores open unchanged" in text
+    assert "A 0.8.20 Landscape store is refused on open until the index statements its refusal names have been run" in text
+    assert "a store created or upgraded by 0.8.21 is refused by earlier releases" in text
+    assert "Resuming a run across a release is not supported; finish or abandon interrupted runs before upgrading" in text
+    assert "Upgrading from 0.8.19 or earlier means applying the 0.8.20 and 0.8.19 upgrade notes first" in text
     assert "There is no backwards compatibility before 1.0; 1.0 will carry full backwards compatibility" in text
-    assert "authorizes no in-place migration, reset or downgrade" in text
+    assert "Apart from the index statements in the release notes, this release authorizes no in-place migration, reset or downgrade" in text
     assert f"Package metadata is {version};" in text
     assert "the package version alone does not establish qualification or image publication" in text
     assert "Automatic image publication from main is held" in text
     assert "verify the release tag and image digest" in text
+
+
+def test_readme_keeps_the_0_8_20_upgrade_actions_as_a_historical_pin() -> None:
+    """The 0.8.20 entry keeps its run and validate-response guidance."""
+    text = _upgrade_notes(_readme_text(), "0.8.20")
+
+    assert "0.8.20 changed no schema epoch; 0.8.19 session and Landscape stores open unchanged" in text
+    assert "Finish or abandon interrupted runs before upgrading" in text
+    assert "every interrupted web run is refused on resume, and so is a CLI run with an LLM step" in text
+    assert "Upgrading from 0.8.18 or earlier means applying the 0.8.19 and 0.8.18 upgrade notes first" in text
+    assert "The `/validate` response no longer carries `known_costs`" in text
+    assert "Package metadata is" not in text
 
 
 def test_readme_keeps_the_0_8_19_upgrade_actions_as_a_historical_pin() -> None:
