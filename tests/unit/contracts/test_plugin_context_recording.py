@@ -14,6 +14,7 @@ from elspeth.contracts import CallStatus, CallType, FrameworkBugError
 from elspeth.contracts.audit import Call, TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.errors import RecordedReason
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.plugin_context import PluginContext, TransformErrorToken, ValidationErrorToken
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -78,6 +79,7 @@ class _FakePluginAuditWriter:
         row_data: Any,
         error_details: Any,
         destination: str,
+        recorded_reason: RecordedReason | None = None,
     ) -> str:
         error_id = f"terr-{len(self.transform_error_calls)}"
         self.transform_error_calls.append(
@@ -86,6 +88,7 @@ class _FakePluginAuditWriter:
                 "transform_id": transform_id,
                 "row_data": row_data,
                 "error_details": error_details,
+                "recorded_reason": recorded_reason,
                 "destination": destination,
                 "error_id": error_id,
             }
@@ -108,12 +111,14 @@ class _FailingTransformErrorWriter:
         row_data: Any,
         error_details: Any,
         destination: str,
+        recorded_reason: RecordedReason | None = None,
     ) -> str:
         self.record_transform_error_kwargs = {
             "ref": ref,
             "transform_id": transform_id,
             "row_data": row_data,
             "error_details": error_details,
+            "recorded_reason": recorded_reason,
             "destination": destination,
         }
         raise self.failure
@@ -435,6 +440,7 @@ class TestRecordTransformErrorHappyPath:
                 "transform_id": "transform-1",
                 "row_data": {"data": "test"},
                 "error_details": {"reason": "api_error", "error": "API returned 500"},
+                "recorded_reason": None,
                 "destination": "error_sink",
                 "error_id": "terr-0",
             }
@@ -464,5 +470,6 @@ class TestRecordTransformErrorHappyPath:
             "transform_id": "transform-1",
             "row_data": {"data": "test"},
             "error_details": {"reason": "api_error", "error": "API returned 500"},
+            "recorded_reason": None,
             "destination": "discard",
         }

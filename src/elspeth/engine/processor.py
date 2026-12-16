@@ -143,6 +143,7 @@ from elspeth.contracts.errors import (
     PluginContractViolation,
     PluginRetryableError,
     QuarantineSubstitution,
+    RecordedReason,
     TransformErrorCategory,
     TransformErrorReason,
     TransformSuccessReason,
@@ -158,11 +159,12 @@ from elspeth.contracts.scheduler import (
     TokenWorkStatus,
 )
 from elspeth.contracts.secret_scrub import render_exception_for_audit
-from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
 from elspeth.core.config import AggregationSettings, GateSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.core.ids import generate_id
+from elspeth.core.landscape.data_flow.serialization import restore_recorded_reason
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
@@ -341,15 +343,15 @@ class _PreparedAggregationRoute:
 class _FailedFlushDisposition:
     """A FAILED batch verdict's disposition inputs: live flush or recorded verdict on resume.
 
-    ``error_detail`` is the reason's canonical JSON — the recorded text every
-    member's message and error_hash derive from.
+    ``recorded_reason`` carries the text every member's message and
+    error_hash derive from.
     """
 
     node_id: NodeID
     on_error: str
     buffered_tokens: tuple[TokenInfo, ...]
     batch_id: str
-    error_detail: str
+    recorded_reason: RecordedReason
 
 
 def make_step_resolver(
@@ -1279,7 +1281,7 @@ class RowProcessor:
           processor-side terminal (that would be a second terminal for the
           same token).
         """
-        failure = FailureInfo(exception_type="TransformError", message=disposition.error_detail)
+        failure = FailureInfo.from_recorded(disposition.recorded_reason)
         if disposition.on_error == "discard":
             results = tuple(
                 RowResult(
@@ -1298,7 +1300,7 @@ class RowProcessor:
                 [],
                 batch_id=disposition.batch_id,
                 members_terminate=True,
-                quarantine_error_hash=compute_error_hash(disposition.error_detail),
+                quarantine_error_hash=disposition.recorded_reason.digest[:16],
             )
             return discarded_results
         results = tuple(
@@ -2133,17 +2135,15 @@ class RowProcessor:
                 raise OrchestrationInvariantError(
                     f"Aggregation {settings.name!r} flush failed without a reason; refusing to fabricate one for audit hashing"
                 )
-            # The reason renders as its canonical JSON: byte for byte the
-            # recorded transform_errors.error_details_json / node_states.error_json
-            # a resume reads back (RecordedAggregationFailure.reason_json), so
-            # every member's message and error_hash are identical whether the
-            # disposition runs here or after a crash.
+            if result.recorded_reason is None:
+                raise OrchestrationInvariantError(f"Aggregation {settings.name!r} flush failed without a recorded verdict")
+            # Use the committed bytes, just as resume uses RecordedAggregationFailure.reason_json.
             disposition = _FailedFlushDisposition(
                 node_id=node_id,
                 on_error=settings.on_error,
                 buffered_tokens=tuple(buffered_tokens),
                 batch_id=batch_id,
-                error_detail=canonical_json(result.reason),
+                recorded_reason=result.recorded_reason,
             )
             return self._dispose_failed_flush(disposition), []
 
@@ -2271,7 +2271,7 @@ class RowProcessor:
         # error-result branch. Here the guard already auto-failed the state on
         # exception exit, so recording happens after completion by design —
         # the helper is sequencing-agnostic.
-        record_transform_error_with_routing(
+        recorded = record_transform_error_with_routing(
             ctx=ctx,
             execution=self._execution,
             error_edge_ids=self._error_edge_ids,
@@ -2283,11 +2283,9 @@ class RowProcessor:
             on_error=on_error,
         )
 
-        return (
-            TransformResult.error(error_details, retryable=retryable),
-            token,
-            on_error,
-        )
+        result = TransformResult.error(recorded.reason, retryable=retryable)
+        result.recorded_reason = recorded
+        return result, token, on_error
 
     def _convert_contract_violation_to_error_result(
         self,
@@ -2330,7 +2328,7 @@ class RowProcessor:
             )
 
         error_details = exc.to_transform_error_reason()
-        record_transform_error_with_routing(
+        recorded = record_transform_error_with_routing(
             ctx=ctx,
             execution=self._execution,
             error_edge_ids=self._error_edge_ids,
@@ -2342,11 +2340,9 @@ class RowProcessor:
             on_error=on_error,
         )
 
-        return (
-            TransformResult.error(error_details, retryable=False),
-            token,
-            on_error,
-        )
+        result = TransformResult.error(recorded.reason, retryable=False)
+        result.recorded_reason = recorded
+        return result, token, on_error
 
     def _record_pre_attempt_shutdown_state(
         self,
@@ -4510,7 +4506,7 @@ class RowProcessor:
                 self._work_codec.work_item_from_scheduler(items_by_id[token_id]).token for token_id in verdict.member_token_ids
             ),
             batch_id=verdict.batch_id,
-            error_detail=verdict.reason_json,
+            recorded_reason=restore_recorded_reason(verdict.reason_json),
         )
 
     def _load_committed_barrier_payload(

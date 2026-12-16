@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import bindparam, func, or_, select
@@ -43,7 +44,7 @@ from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape._helpers import now
-from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded_hash
+from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded_hash, recorded_text
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.item_fencing import fenced_item_transaction
@@ -60,7 +61,7 @@ from elspeth.core.landscape.schema import (
 )
 
 if TYPE_CHECKING:
-    from elspeth.contracts.errors import TransformSuccessReason
+    from elspeth.contracts.errors import RecordedReason, TransformSuccessReason
     from elspeth.contracts.node_state_context import NodeStateContext
     from elspeth.contracts.payload_store import PayloadStore
 
@@ -565,6 +566,7 @@ class NodeStateRepository:
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
         serialized_metadata: SerializedCompletionMetadata | None = None,
+        recorded_reason: RecordedReason | None = None,
     ) -> NodeStatePending | NodeStateCompleted | NodeStateFailed:
         """Complete one state under the writer's current membership."""
         with fenced_member_transaction(self._db.engine, member_token=member_token, verb="complete_node_state") as conn:
@@ -579,6 +581,7 @@ class NodeStateRepository:
                 success_reason=success_reason,
                 context_after=context_after,
                 serialized_metadata=serialized_metadata,
+                recorded_reason=recorded_reason,
             )
 
     def complete_node_state_on(
@@ -593,6 +596,7 @@ class NodeStateRepository:
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
         serialized_metadata: SerializedCompletionMetadata | None = None,
+        recorded_reason: RecordedReason | None = None,
         conn: Connection,
     ) -> NodeStatePending | NodeStateCompleted | NodeStateFailed:
         """Complete a node state.
@@ -607,6 +611,7 @@ class NodeStateRepository:
             output_data: Output data for hashing (if success)
             duration_ms: Processing duration (required)
             error: Error details (if failed)
+            recorded_reason: Exact rendering shared with the transform error and optional DIVERT route.
             context_after: Optional context snapshot after processing
             serialized_metadata: ``success_reason`` and ``context_after`` already
                 validated and serialised by :func:`serialize_completion_metadata`;
@@ -620,6 +625,8 @@ class NodeStateRepository:
             ValueError: If duration_ms is not provided
             ValueError: If serialized_metadata is passed with a raw success_reason or context_after
         """
+        if recorded_reason is not None and error is None:
+            raise AuditIntegrityError("Recorded transform reason requires a reason")
         if serialized_metadata is not None and (success_reason is not None or context_after is not None):
             raise ValueError("complete_node_state takes success_reason/context_after or serialized_metadata, not both")
         validate_node_state_completion_fields(
@@ -634,13 +641,14 @@ class NodeStateRepository:
 
         timestamp = now()
         output_hash = stable_hash(output_data) if output_data is not None else None
-        # ExecutionError and CoalesceFailureReason are frozen dataclasses with
-        # to_dict(); TransformErrorReason is a TypedDict (already a dict).
-        if error is not None:
-            error_data = error.to_dict() if isinstance(error, (ExecutionError, CoalesceFailureReason, RowUnionFailureReason)) else error
-            error_json = canonical_json(error_data)
-        else:
+        if error is None:
             error_json = None
+        elif isinstance(error, (ExecutionError, CoalesceFailureReason, RowUnionFailureReason)):
+            if recorded_reason is not None:
+                raise AuditIntegrityError("Only a transform error accepts a recorded reason")
+            error_json = canonical_json(error.to_dict())
+        else:
+            error_json = recorded_text(recorded_reason, error) if recorded_reason is not None else canonical_json(error)
         if serialized_metadata is None:
             serialized_metadata = serialize_completion_metadata(success_reason=success_reason, context_after=context_after)
         context_json = serialized_metadata.context_after_json
@@ -1016,6 +1024,7 @@ class NodeStateRepository:
         routing_group_id: str | None = None,
         ordinal: int = 0,
         reason_ref: str | None = None,
+        recorded_reason: RecordedReason | None = None,
     ) -> RoutingEvent:
         """Record one complete one-route routing decision.
 
@@ -1045,6 +1054,7 @@ class NodeStateRepository:
             mode,
             reason,
             owner="record_routing_event",
+            recorded_reason=recorded_reason,
             event_id=event_id,
             routing_group_id=routing_group_id,
             ordinal=ordinal,
@@ -1068,6 +1078,7 @@ class NodeStateRepository:
         reason: RoutingReason | None = None,
         *,
         owner: str,
+        recorded_reason: RecordedReason | None = None,
         event_id: str | None = None,
         routing_group_id: str | None = None,
         ordinal: int = 0,
@@ -1080,6 +1091,8 @@ class NodeStateRepository:
         materialized in the payload store BEFORE any transaction that inserts
         the event (so a crash can never leave an event whose ``reason_ref``
         points at nothing). :meth:`record_routing_event_on` inserts it.
+
+        A transform verdict binds its scrubbed reason to its recorded bytes.
         """
         if reason is not None and self._payload_store is not None:
             self._assert_routing_targets_recordable(state_id=state_id, edge_ids=(edge_id,), owner=owner)
@@ -1088,6 +1101,7 @@ class NodeStateRepository:
             edge_id,
             mode,
             reason,
+            recorded_reason=recorded_reason,
             event_id=event_id,
             routing_group_id=routing_group_id,
             ordinal=ordinal,
@@ -1126,6 +1140,7 @@ class NodeStateRepository:
         mode: RoutingMode,
         reason: RoutingReason | None,
         *,
+        recorded_reason: RecordedReason | None = None,
         event_id: str | None = None,
         routing_group_id: str | None = None,
         ordinal: int = 0,
@@ -1134,9 +1149,13 @@ class NodeStateRepository:
         """Assemble one route with its stable identities and durable reason bytes."""
         routing_group_id = routing_group_id or self._default_routing_group_id(state_id)
         event_id = event_id or self._default_routing_event_id(routing_group_id, ordinal)
-        reason_hash = stable_hash(reason) if reason is not None else None
+        if recorded_reason is None:
+            reason_bytes = canonical_json(reason).encode("utf-8") if reason is not None else None
+        else:
+            reason_bytes = recorded_text(recorded_reason, reason).encode("utf-8")
+        reason_hash = sha256(reason_bytes).hexdigest() if reason_bytes is not None else None
         materialized_reason_ref = self._materialize_routing_reason_before_insert(
-            reason=reason,
+            reason_bytes=reason_bytes,
             reason_hash=reason_hash,
             supplied_reason_ref=reason_ref,
         )
@@ -1192,7 +1211,8 @@ class NodeStateRepository:
             List of RoutingEvent models
         """
         routing_group_id = self._default_routing_group_id(state_id)
-        reason_hash = stable_hash(reason) if reason is not None else None
+        reason_bytes = canonical_json(reason).encode("utf-8") if reason is not None else None
+        reason_hash = sha256(reason_bytes).hexdigest() if reason_bytes is not None else None
         if routes and reason is not None and self._payload_store is not None:
             self._assert_routing_targets_recordable(
                 state_id=state_id,
@@ -1200,7 +1220,7 @@ class NodeStateRepository:
                 owner="record_routing_events",
             )
         reason_ref = self._materialize_routing_reason_before_insert(
-            reason=reason if routes else None,
+            reason_bytes=reason_bytes if routes else None,
             reason_hash=reason_hash,
             supplied_reason_ref=None,
         )
@@ -1308,24 +1328,25 @@ class NodeStateRepository:
     def _materialize_routing_reason_before_insert(
         self,
         *,
-        reason: RoutingReason | None,
+        reason_bytes: bytes | None,
         reason_hash: str | None,
         supplied_reason_ref: str | None,
     ) -> str | None:
         """Durably store and verify reason bytes before an event can refer to them."""
-        if supplied_reason_ref is not None and reason is None:
-            raise AuditIntegrityError("A supplied routing reason_ref requires canonical reason bytes for verification")
+        if supplied_reason_ref is not None and reason_bytes is None:
+            raise AuditIntegrityError("A supplied routing reason_ref requires recorded reason bytes for verification")
         if supplied_reason_ref is not None and self._payload_store is None:
             raise AuditIntegrityError("A supplied routing reason_ref requires a configured payload store for verification")
-        if reason is None or self._payload_store is None:
+        if reason_bytes is None or self._payload_store is None:
             return None
-        reason_bytes = canonical_json(reason).encode("utf-8")
         try:
             reason_ref = supplied_reason_ref or self._payload_store.store(reason_bytes)
             if reason_hash is None or reason_ref != reason_hash:
-                raise AuditIntegrityError("Payload store returned a routing reason ref that does not match its canonical SHA-256 hash")
+                raise AuditIntegrityError(
+                    "Payload store returned a routing reason ref that does not match the SHA-256 hash of the recorded bytes"
+                )
             if self._payload_store.retrieve(reason_ref) != reason_bytes:
-                raise AuditIntegrityError("Payload store readback did not match the canonical routing reason bytes")
+                raise AuditIntegrityError("Payload store readback did not match the recorded routing reason bytes")
         except AuditIntegrityError:
             raise
         except Exception as exc:

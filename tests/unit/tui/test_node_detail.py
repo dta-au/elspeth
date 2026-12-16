@@ -131,6 +131,28 @@ class TestNodeDetailPanel:
         assert "api_error" in content
         assert "Connection refused" in content
 
+    def test_display_non_canonical_transform_reason(self) -> None:
+        import json
+
+        from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded_error_details_json
+        from elspeth.tui.widgets.node_detail import NodeDetailPanel
+
+        error_json = canonical_or_recorded_error_details_json({"reason": "batch_failed", "elapsed_seconds": float("nan")})
+        envelope = json.loads(error_json)
+        assert set(envelope) == {"__non_canonical__", "representation", "serialization_error", "reason"}
+        assert envelope["reason"] == "batch_failed"
+
+        panel = NodeDetailPanel(
+            {
+                "node_id": "batch",
+                "plugin_name": "llm_transform",
+                "node_type": "transform",
+                "status": "failed",
+                "error_json": error_json,
+            }
+        )
+        assert "  Reason:  batch_failed" in panel.render_content().splitlines()
+
     def test_display_source_state(self) -> None:
         """Display details for a source node."""
         from elspeth.tui.widgets.node_detail import NodeDetailPanel

@@ -43,7 +43,5 @@ def render_exception_for_audit(exc: BaseException) -> str:
 
 def scrub_transform_error_reason(reason: TransformErrorReason) -> TransformErrorReason:
     """Return ``reason`` with credential-bearing control evidence redacted."""
-    scrubbed = scrub_payload_for_audit(reason)
-    if scrubbed == reason:
-        return reason
-    return cast("TransformErrorReason", scrubbed)
+    # Always detach the evidence. Equality could invoke row-defined methods.
+    return cast("TransformErrorReason", scrub_payload_for_audit(reason))

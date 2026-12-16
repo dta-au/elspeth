@@ -45,6 +45,7 @@ from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.sink_effects import SinkEffectAttemptAction, SinkEffectAttemptRequest
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.collector_group_failure_holds import collector_group_failure_hold_error
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.lineage import explain
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import transform_errors_table
@@ -64,6 +65,7 @@ from elspeth.mcp.analyzers.queries import (
 from elspeth.mcp.analyzers.reports import get_error_analysis, get_run_summary
 from elspeth.mcp.types import ErrorResult
 from tests.fixtures.landscape import (
+    RecorderSetup,
     claim_test_work_item,
     leader_coordination_token,
     leader_member_token,
@@ -2070,6 +2072,78 @@ class TestQueryResultLimit:
 # ===========================================================================
 # get_node_states include_context tests
 # ===========================================================================
+
+
+def _record_non_canonical_transform_failure() -> tuple[RecorderSetup, dict[str, object]]:
+    setup = make_recorder_with_run()
+    transform_id = register_test_node(setup.data_flow, setup.run_id, "batch")
+    leader = setup.coordination_token
+    member = leader.membership
+    data = {"x": 1}
+    _, token = setup.data_flow.create_row_with_token(
+        setup.source_node_id, 0, data, source_row_index=0, ingest_sequence=0, coordination_token=leader
+    )
+    item = claim_test_work_item(setup.factory, member_token=member, token_id=token.token_id, node_id=transform_id, step_index=1)
+    state = setup.execution.begin_node_state(token.token_id, transform_id, 1, data, member_token=member)
+    recorded = record_transform_reason({"reason": "batch_failed", "elapsed_seconds": float("nan")})
+    envelope = json.loads(recorded.text)
+    assert set(envelope) == {"__non_canonical__", "representation", "serialization_error", "reason"}
+    assert envelope["reason"] == "batch_failed"
+
+    setup.execution.complete_node_state(
+        state.state_id, NodeStateStatus.FAILED, duration_ms=1.0, error=recorded.reason, recorded_reason=recorded, member_token=member
+    )
+    ref = TokenRef(token_id=token.token_id, run_id=setup.run_id)
+    setup.data_flow.record_transform_error(
+        ref=ref,
+        transform_id=transform_id,
+        row_data=data,
+        error_details=recorded.reason,
+        recorded_reason=recorded,
+        destination="discard",
+        member_token=member,
+        work_item=item,
+    )
+    setup.factory.scheduler.mark_terminal(member_token=member, work_item_id=item.work_item_id, expected_lease_owner=member.worker_id)
+    setup.data_flow.record_token_outcome_leader(
+        ref=ref,
+        outcome=TerminalOutcome.FAILURE,
+        path=TerminalPath.QUARANTINED_AT_SOURCE,
+        error_hash=recorded.digest[:16],
+        coordination_token=leader,
+    )
+    setup.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=leader)
+    return setup, envelope
+
+
+class TestNonCanonicalTransformFailure:
+    def test_get_errors_preserves_envelope(self) -> None:
+        from elspeth.mcp.analyzers.queries import get_errors
+
+        setup, envelope = _record_non_canonical_transform_failure()
+        result = get_errors(setup.db, setup.factory, setup.run_id, error_type="transform")
+        (error,) = result["transform_errors"]
+        assert error["error_details"] == envelope
+
+    def test_get_node_states_preserves_envelope_with_context(self) -> None:
+        from elspeth.mcp.analyzers.queries import get_node_states
+
+        setup, envelope = _record_non_canonical_transform_failure()
+        (state,) = get_node_states(setup.db, setup.factory, setup.run_id, include_context=True)
+        assert state["error"] == envelope
+
+    def test_get_failure_context_preserves_envelope(self) -> None:
+        setup, envelope = _record_non_canonical_transform_failure()
+        result = get_failure_context(setup.db, setup.factory, setup.run_id)
+        assert "error" not in result
+        (error,) = result["transform_errors"]
+        assert error["details"] == envelope
+
+    def test_get_error_analysis_preserves_sample_envelope(self) -> None:
+        setup, envelope = _record_non_canonical_transform_failure()
+        result = get_error_analysis(setup.db, setup.factory, setup.run_id)
+        assert "error" not in result
+        assert result["transform_errors"]["sample_details"] == [envelope]
 
 
 class TestGetNodeStatesIncludeContext:

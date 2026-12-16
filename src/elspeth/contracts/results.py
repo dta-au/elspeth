@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qs, quote, urlparse
@@ -28,9 +28,11 @@ if TYPE_CHECKING:
 
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
+    AuditIntegrityError,
     FrameworkBugError,
     OrchestrationInvariantError,
     PluginContractViolation,
+    RecordedReason,
     TransformErrorReason,
     TransformSuccessReason,
 )
@@ -238,12 +240,21 @@ class FailureInfo:
     message: str
     attempts: int | None = None
     last_error: str | None = None
+    _recorded: InitVar[RecordedReason | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, _recorded: RecordedReason | None) -> None:
         """Scrub freeform failure text before it reaches durable audit fields."""
-        object.__setattr__(self, "message", scrub_text_for_audit(self.message))
+        if _recorded is None:
+            object.__setattr__(self, "message", scrub_text_for_audit(self.message))
+        elif not isinstance(_recorded, RecordedReason) or type(self.message) is not str or self.message != _recorded.text:
+            raise AuditIntegrityError("Failure message does not match the recorded verdict")
         if self.last_error is not None:
             object.__setattr__(self, "last_error", scrub_text_for_audit(self.last_error))
+
+    @classmethod
+    def from_recorded(cls, carrier: RecordedReason) -> FailureInfo:
+        """Preserve structured redaction and the bytes that the audit writer hashed."""
+        return cls(exception_type="TransformError", message=carrier.text, _recorded=carrier)
 
     @classmethod
     def from_max_retries_exceeded(cls, e: MaxRetriesExceeded) -> FailureInfo:
@@ -291,6 +302,7 @@ class TransformResult:
     success_reason: TransformSuccessReason | None = None
 
     # Audit fields - set by executor, not by plugin
+    recorded_reason: RecordedReason | None = field(default=None, init=False, repr=False)
     input_hash: str | None = field(default=None, repr=False)
     output_hash: str | None = field(default=None, repr=False)
     duration_ms: float | None = field(default=None, repr=False)

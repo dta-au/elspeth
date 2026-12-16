@@ -28,6 +28,7 @@ from elspeth.contracts.errors import (
     RunWorkerEvictedError,
     SinkTransactionalInvariantError,
 )
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.types import BranchName, CoalesceName, NodeID, RowUnionName
 from elspeth.core.landscape import LandscapeDB
@@ -558,6 +559,8 @@ class TestExecuteTransformNoRetry:
 
         transform_errors = factory.data_flow.get_transform_errors_for_run(setup.run_id)
         assert len(transform_errors) == 1
+        assert result.recorded_reason is not None
+        assert result.recorded_reason.text == transform_errors[0].error_details_json
         transform_error_payload = json.loads(transform_errors[0].error_details_json)
         assert transform_error_payload["error"] == "<redacted-secret>"
 
@@ -585,7 +588,7 @@ class TestExecuteTransformNoRetry:
 
         durable_text = json.dumps(
             {
-                "result": result.reason,
+                "result": deep_thaw(dict(result.reason)),
                 "transform_error": transform_error_payload,
                 "routing_reason": routing_reason_payload,
                 "transform_error_export": transform_error_export,
@@ -777,7 +780,8 @@ class TestExecuteTransformNoRetry:
         assert result.reason["error"] == "<redacted-secret>"
         assert result.reason["message"] == "<redacted-secret>"
         assert result.reason["provider"] == "azure"
-        assert result.reason["response"] == {
+        projection = deep_thaw(dict(result.reason))
+        assert projection["response"] == {
             "headers": {"authorization": "<redacted-secret>"},
             "events": [{"message": "<redacted-secret>"}],
         }
@@ -786,7 +790,7 @@ class TestExecuteTransformNoRetry:
         transform_errors = factory.data_flow.get_transform_errors_for_run(setup.run_id)
         assert len(transform_errors) == 1
         transform_error_payload = json.loads(transform_errors[0].error_details_json)
-        assert transform_error_payload == result.reason
+        assert transform_error_payload == projection
 
         from sqlalchemy import select
 
@@ -800,13 +804,13 @@ class TestExecuteTransformNoRetry:
             ).scalar_one()
         assert node_state_error_json is not None
         node_state_error_payload = json.loads(node_state_error_json)
-        assert node_state_error_payload == result.reason
+        assert node_state_error_payload == projection
 
         routing_events = factory.query.get_all_routing_events_for_run(setup.run_id)
         assert len(routing_events) == 1
         assert routing_events[0].reason_ref is not None
         routing_reason_payload = json.loads(payload_store.retrieve(routing_events[0].reason_ref).decode("utf-8"))
-        assert routing_reason_payload == result.reason
+        assert routing_reason_payload == projection
 
         # Settle the direct executor's claim before taking an immutable export.
         # The row was routed to its error sink, which this harness never
@@ -822,11 +826,11 @@ class TestExecuteTransformNoRetry:
         export_records = list(LandscapeExporter(setup.db, compartment_id="test-compartment").export_run(setup.run_id))
         transform_error_export = next(record for record in export_records if record["record_type"] == "transform_error")
         exported_error_payload = json.loads(transform_error_export["error_details_json"])
-        assert exported_error_payload == result.reason
+        assert exported_error_payload == projection
 
         durable_text = json.dumps(
             {
-                "result": result.reason,
+                "result": projection,
                 "node_state": node_state_error_payload,
                 "transform_error": transform_error_payload,
                 "routing_reason": routing_reason_payload,
@@ -958,6 +962,9 @@ class TestExecuteTransformNoRetry:
 
         assert result.status == "error"
         assert error_sink == "quarantine"
+        assert result.recorded_reason is not None
+        assert result.recorded_reason.reason == result.reason
+        assert json.loads(result.recorded_reason.text) == result.reason
         record_event.assert_called_once()
         assert record_event.call_args.kwargs["state_id"] == "state-attempt-0"
 

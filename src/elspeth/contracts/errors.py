@@ -5,8 +5,10 @@ in the audit trail.  These provide consistent shapes for executor error
 recording.
 """
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Required, TypedDict, cast
 
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
@@ -651,6 +653,26 @@ TransformErrorCategory = Literal[
     # on_miss is fail.
     "file_inject_miss",
 ]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class RecordedReason(ABC):
+    """The exact recorded text is the only stored fact about the verdict."""
+
+    text: str
+
+    @property
+    def digest(self) -> str:
+        return sha256(self.text.encode("utf-8")).hexdigest()
+
+    @property
+    def category(self) -> TransformErrorCategory:
+        return self.reason["reason"]
+
+    @property
+    @abstractmethod
+    def reason(self) -> "TransformErrorReason":
+        """Detached read-only view for consumers of a transform result."""
 
 
 class TransformErrorReason(TypedDict):
@@ -1959,6 +1981,11 @@ class PluginContractViolation(AuditEvidenceBase, RuntimeError):
         schema checks render ``contracts.safe_validation_errors``).
         """
         return {"reason": "contract_violation", "error": render_exception_for_audit(self)}
+
+
+@tier_1_error(reason="A plugin supplied an invalid transform evidence type or ambiguous structure", caller_module=__name__)
+class TransformEvidenceViolation(PluginContractViolation):
+    """A malformed plugin verdict cannot itself be routed as an ordinary row failure."""
 
 
 # TIER-2: Pipeline configuration fault seen on the arriving row — a declaration spelled by the header of a field the row carries; routed via on_error like the field-collision preflight, never audit corruption.

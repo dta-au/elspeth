@@ -1252,6 +1252,41 @@ class TestRunDiagnosticsEndpoint:
     """GET/POST /api/runs/{run_id}/diagnostics."""
 
     @pytest.mark.asyncio
+    async def test_run_diagnostics_returns_non_canonical_transform_error(self, tmp_path: Path) -> None:
+        from elspeth.core.landscape.database import LandscapeDB
+        from tests.unit.web.execution.test_diagnostics import _seed_non_canonical_failed_state
+
+        run_id = uuid4()
+        settings = _FakeWebSettings(data_dir=tmp_path)
+        (tmp_path / "runs").mkdir()
+        with LandscapeDB.from_url(settings.get_landscape_url()) as db:
+            envelope = _seed_non_canonical_failed_state(db, str(run_id))
+
+        run = _run_record(run_id=run_id, status="failed", error="Transform failed", landscape_run_id=str(run_id))
+        svc = _execution_service()
+        svc.get_status.return_value = RunStatusResponse(
+            run_id=str(run_id),
+            status="failed",
+            started_at=run.started_at,
+            finished_at=run.finished_at,
+            error=run.error,
+            landscape_run_id=run.landscape_run_id,
+        )
+        app = _create_test_app(execution_service=svc)
+        app.state.settings = settings
+        app.state.session_service.get_run.return_value = run
+        app.state.session_service.get_session.return_value = _session_record(session_id=run.session_id)
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get(f"/api/runs/{run_id}/diagnostics")
+
+        assert response.status_code == 200
+        (token,) = response.json()["tokens"]
+        (state,) = token["states"]
+        assert state["status"] == "failed"
+        assert state["error"] == envelope
+
+    @pytest.mark.asyncio
     async def test_run_diagnostics_accepts_fanout_accounting(self, monkeypatch: pytest.MonkeyPatch) -> None:
         run_id = UUID("a2a7354a-5732-475b-a4ac-ed166a9e0f25")
         session_id = UUID("a95eb527-fc07-4169-bb44-9366b0d84d1f")

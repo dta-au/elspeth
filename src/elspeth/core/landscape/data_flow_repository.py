@@ -69,7 +69,7 @@ from elspeth.core.landscape.ports import LandscapeConnectionProvider
 from elspeth.core.landscape.schema import token_lineage_frames_table
 
 if TYPE_CHECKING:
-    from elspeth.contracts.errors import ContractViolation
+    from elspeth.contracts.errors import ContractViolation, RecordedReason
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.schema import SchemaConfig
     from elspeth.contracts.schema_contract import PipelineRow
@@ -138,7 +138,7 @@ class DataFlowRepository:
         """Serialize external row data, recording a non-canonical fallback on failure."""
         return canonical_or_recorded_json(data)
 
-    def _canonical_or_recorded_error_details_json(self, error_details: Any) -> str:
+    def _canonical_or_recorded_error_details_json(self, error_details: TransformErrorReason) -> str:
         """Serialize transform error_details, recording a non-canonical fallback."""
         return canonical_or_recorded_error_details_json(error_details)
 
@@ -657,12 +657,20 @@ class DataFlowRepository:
         error_details: TransformErrorReason,
         destination: str,
         *,
+        recorded_reason: RecordedReason | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
     ) -> str:
         """Record a transform processing error in the audit trail."""
         return self.errors.record_transform_error(
-            ref, transform_id, row_data, error_details, destination, member_token=member_token, work_item=work_item
+            ref,
+            transform_id,
+            row_data,
+            error_details,
+            destination,
+            recorded_reason=recorded_reason,
+            member_token=member_token,
+            work_item=work_item,
         )
 
     def get_validation_errors_for_row(

@@ -1161,7 +1161,15 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 155
 # metadata_by_state (9e5ea854d66cd366 -> 1ba889449a0b3026). 154 edges remain.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # 47ce88025: two moved, no arrivals/departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "93fdb50f664aef4267e29a3d7d14608fade4408c954ae7d4e8a14c8441ca0b03"
+# Passing the recorded transform reason changes three call fingerprints among
+# 155 edges. complete_node_state and complete_aggregation_failure pass it to
+# complete_node_state_on, and the latter also to insert_batch_transform_errors_on.
+# Measured on 5d54f3545 plus that change with scripts/fencing_inventory.py:
+# 155 edges, 0 arrived, 0 departed, 3 moved.
+# On aed522356 plus the bound verdict change, complete_aggregation_failure
+# passes its carrier's own reason to insert_batch_transform_errors_on and
+# complete_node_state_on. Measured 155 edges, 0 arrived, 0 departed, 2 moved.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "a4241f0642379f92ddcf0bf15f0f4803ae574e5fba0614d2418e37f6363bc24e"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -10021,10 +10029,13 @@ def _reserve_sink_effect_disjoint_receipts(units):
     """
     classes = (
         ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "883ec1082207dc8a433355633053f294ea8882ffb5342f871e16279612359c4e"),
+        # On aed522356 plus the bound verdict change, only record_routing_event
+        # and complete_aggregation_failure moved. The sink-effect owner chain
+        # and reserve remain separate.
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "5cb6827ae56b4eca16c68889a5cd10aa6e68972852072d8fd90566c0d49ada76",
+            "f8100d5e162ad807b1db12c31fb859eb671a613364b48769cf4c0986d1683d3d",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",

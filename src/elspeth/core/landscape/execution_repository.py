@@ -61,7 +61,7 @@ from elspeth.contracts.audit import CallVerification, TokenRef
 from elspeth.contracts.call_data import CallPayload
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CollectorGroupFailureReason
-from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, TransformErrorReason
+from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, RecordedReason, TransformErrorReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
@@ -73,6 +73,7 @@ from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids_on
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_group_failure_holds import COLLECTOR_GROUP_FAILURE_TYPE
 from elspeth.core.landscape.data_flow.errors import insert_batch_transform_errors_on
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.execution import (
@@ -356,6 +357,7 @@ class ExecutionRepository:
         duration_ms: float | None = None,
         error: ExecutionError | TransformErrorReason | CoalesceFailureReason | RowUnionFailureReason | None = None,
         context_after: NodeStateContext | None = None,
+        recorded_reason: RecordedReason | None = None,
     ) -> NodeStateFailed: ...
 
     def complete_node_state(
@@ -370,6 +372,7 @@ class ExecutionRepository:
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
         serialized_metadata: SerializedCompletionMetadata | None = None,
+        recorded_reason: RecordedReason | None = None,
     ) -> NodeStatePending | NodeStateCompleted | NodeStateFailed:
         """Complete a node state (PENDING, COMPLETED, or FAILED)."""
         return self.node_states.complete_node_state(
@@ -382,6 +385,7 @@ class ExecutionRepository:
             success_reason=success_reason,
             context_after=context_after,
             serialized_metadata=serialized_metadata,
+            recorded_reason=recorded_reason,
         )
 
     def get_node_state(self, state_id: str) -> NodeState | None:
@@ -571,6 +575,7 @@ class ExecutionRepository:
         routing_group_id: str | None = None,
         ordinal: int = 0,
         reason_ref: str | None = None,
+        recorded_reason: RecordedReason | None = None,
     ) -> RoutingEvent:
         """Record one complete one-route decision for a state.
 
@@ -589,6 +594,7 @@ class ExecutionRepository:
             routing_group_id=routing_group_id,
             ordinal=ordinal,
             reason_ref=reason_ref,
+            recorded_reason=recorded_reason,
         )
 
     def record_routing_events(
@@ -1557,14 +1563,14 @@ class ExecutionRepository:
         destination: str,
         divert_edge_id: str | None,
         duration_ms: float,
-    ) -> None:
+    ) -> RecordedReason:
         """Record a batch transform's FAILED verdict atomically: the batch's one durable failure.
 
         A batch transform that returns ``TransformResult.error`` fails the
         whole batch. Its verdict is recorded in ONE leader-fenced transaction:
 
         - one ``transform_errors`` row per member, in member order, with the
-          (already scrubbed) ``reason`` and ``destination`` = the aggregation's
+          scrubbed ``reason`` and ``destination`` = the aggregation's
           ``on_error`` (a sink name or ``"discard"``) — operator ruling B5;
         - for a named sink, the flush state's ONE DIVERT ``routing_event``
           along ``divert_edge_id``;
@@ -1579,7 +1585,7 @@ class ExecutionRepository:
         the one predicate for that fact; ``BatchRepository.get_incomplete_batches``
         excludes such a batch and
         ``BarrierRestoreReadModel.list_recorded_aggregation_failures`` reads it
-        back for resume.
+        back for resume. Return the committed rendering for live disposition.
 
         Raises:
             AuditIntegrityError: The members are empty, repeated or cross the
@@ -1597,13 +1603,15 @@ class ExecutionRepository:
                 f"aggregation failure verdict destination {destination!r} disagrees with its DIVERT edge {divert_edge_id!r}: "
                 "a named on_error sink routes along exactly one DIVERT edge, and discard along none"
             )
+        recorded_reason = record_transform_reason(reason)
         divert_event = (
             self.node_states.prepare_routing_event(
                 state_id,
                 divert_edge_id,
                 RoutingMode.DIVERT,
-                reason,
+                recorded_reason.reason,
                 owner="complete_aggregation_failure",
+                recorded_reason=recorded_reason,
             )
             if divert_edge_id is not None
             else None
@@ -1659,8 +1667,9 @@ class ExecutionRepository:
                 run_id=coordination_token.run_id,
                 members=members,
                 transform_id=aggregation_node_id,
-                error_details=reason,
+                error_details=recorded_reason.reason,
                 destination=destination,
+                recorded_reason=recorded_reason,
             )
             if divert_event is not None:
                 self.node_states.record_routing_event_on(
@@ -1671,7 +1680,8 @@ class ExecutionRepository:
                 state_id=state_id,
                 status=NodeStateStatus.FAILED,
                 duration_ms=duration_ms,
-                error=reason,
+                error=recorded_reason.reason,
+                recorded_reason=recorded_reason,
                 conn=conn,
             )
             self.batches.complete_batch_on(
@@ -1682,6 +1692,7 @@ class ExecutionRepository:
                 state_id=state_id,
                 conn=conn,
             )
+        return recorded_reason
 
     def get_batch(self, batch_id: str) -> Batch | None:
         """Get a batch by ID."""

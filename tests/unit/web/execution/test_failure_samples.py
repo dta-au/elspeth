@@ -220,6 +220,31 @@ class TestClientSafeCategory:
 
 
 class TestLoadTopFailureCategories:
+    def test_non_canonical_envelope_takes_precedence_over_known_reason(self) -> None:
+        db, run_id, transform_id = _make_run_with_transform()
+        _record_error(
+            db,
+            run_id,
+            transform_id,
+            error_details={**_canary_details("batch_failed"), "elapsed_seconds": float("nan")},
+            token_id="tok_batch",
+            row_index=0,
+        )
+        with db.connection() as conn:
+            envelope = json.loads(conn.execute(select(transform_errors_table.c.error_details_json)).scalar_one())
+        assert set(envelope) == {"__non_canonical__", "representation", "serialization_error", "reason"}
+        assert envelope["reason"] == "batch_failed"
+
+        summaries = load_top_failure_categories(db, run_id)
+        assert NON_CANONICAL_CATEGORY == "non_canonical_error_details"
+        assert summaries == [
+            ClientSafeFailureSummary(kind="transform_error", transform_id=transform_id, category=NON_CANONICAL_CATEGORY, count=1)
+        ]
+        rendered = format_failure_categories(summaries)
+        for value in (envelope["reason"], envelope["representation"], envelope["serialization_error"], CANARY_ROW, CANARY_PROVIDER):
+            assert value not in str(summaries)
+            assert value not in rendered
+
     def test_no_row_or_provider_text_survives_the_load(self) -> None:
         db, run_id, transform_id = _make_run_with_transform()
         for index in range(3):

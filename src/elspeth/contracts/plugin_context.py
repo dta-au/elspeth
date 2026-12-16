@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.call_data import CallPayload
     from elspeth.contracts.call_mode import CallModeSession
     from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig
-    from elspeth.contracts.errors import ContractViolation
+    from elspeth.contracts.errors import ContractViolation, RecordedReason
     from elspeth.contracts.identity import TokenInfo
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -655,6 +655,8 @@ class PluginContext:
         row: dict[str, Any] | PipelineRow,
         error_details: TransformErrorReason,
         destination: str,
+        *,
+        recorded_reason: RecordedReason | None = None,
     ) -> TransformErrorToken:
         """Record a transform processing error for audit trail.
 
@@ -688,6 +690,7 @@ class PluginContext:
             row_data=row,
             error_details=error_details,
             destination=destination,
+            recorded_reason=recorded_reason,
         )
 
         return TransformErrorToken(

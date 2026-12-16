@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from elspeth.contracts import AggregationResultMember, PipelineRow
     from elspeth.contracts.audit import TokenRef
     from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-    from elspeth.contracts.errors import CoalesceFailureReason, TransformErrorReason, TransformSuccessReason
+    from elspeth.contracts.errors import CoalesceFailureReason, RecordedReason, TransformErrorReason, TransformSuccessReason
     from elspeth.contracts.node_state_context import NodeStateContext, SerializedCompletionMetadata
 
 logger = logging.getLogger(__name__)
@@ -378,6 +378,7 @@ class NodeStateGuard:
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
         serialized_metadata: SerializedCompletionMetadata | None = None,
+        recorded_reason: RecordedReason | None = None,
     ) -> None:
         """Complete the node state.  Guard will not intervene after this.
 
@@ -410,6 +411,8 @@ class NodeStateGuard:
 
         try:
             if status is NodeStateStatus.COMPLETED:
+                if recorded_reason is not None:
+                    raise AuditIntegrityError("A recorded transform reason requires a failed node state")
                 self._execution.complete_node_state(
                     member_token=self._member_token,
                     state_id=self.state_id,
@@ -436,6 +439,7 @@ class NodeStateGuard:
                     duration_ms=duration_ms,
                     error=error,
                     context_after=context_after,
+                    recorded_reason=recorded_reason,
                 )
         except LandscapePostCommitError:
             self._terminal_persisted = True
@@ -497,9 +501,9 @@ class NodeStateGuard:
         destination: str,
         divert_edge_id: str | None,
         duration_ms: float,
-    ) -> None:
+    ) -> RecordedReason:
         """Record the batch's FAILED verdict — node, batch, transform_errors and DIVERT — atomically."""
-        self._execution.complete_aggregation_failure(
+        recorded_reason = self._execution.complete_aggregation_failure(
             batch_id=batch_id,
             coordination_token=coordination_token,
             aggregation_node_id=aggregation_node_id,
@@ -513,6 +517,7 @@ class NodeStateGuard:
         )
         self._terminal_persisted = True
         self._completed = True
+        return recorded_reason
 
     def complete_collector_failure(
         self,

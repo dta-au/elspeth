@@ -326,7 +326,7 @@ class TestTransformErrorRoutesToDataFlow:
 
         assert result == "err-1"
         data_flow.record_transform_error.assert_called_once_with(
-            ref, "xform-1", {"field": "val"}, reason, "sink-1", member_token=_TOKEN.membership, work_item=_WORK_ITEM
+            ref, "xform-1", {"field": "val"}, reason, "sink-1", member_token=_TOKEN.membership, work_item=_WORK_ITEM, recorded_reason=None
         )
 
 

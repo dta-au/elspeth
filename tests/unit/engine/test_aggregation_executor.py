@@ -37,6 +37,7 @@ from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import AggregationSettings, TriggerConfig
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.engine.clock import MockClock
 from elspeth.engine.executors import (
@@ -161,6 +162,7 @@ class TestAggregationExecutor:
         """Create an AggregationExecutor with a single configured node."""
         if factory is None:
             factory = _make_factory()
+        factory.execution.complete_aggregation_failure.side_effect = lambda **kwargs: record_transform_reason(kwargs["reason"])
         if span_factory is None:
             span_factory = _make_span_factory()
         nid = NodeID(node_id)
@@ -759,7 +761,7 @@ class TestAggregationExecutor:
         executor, _factory, nid = self._make_agg_executor(count=1, span_factory=spans)
         _accept_adopted_aggregation_row(executor, nid, _make_token(data={"value": "a"}, token_id="t1"))
         transform = _make_aggregation_transform("agg_transform")
-        transform.process.return_value = TransformResult.error(reason={"reason": "rejected"})
+        transform.process.return_value = TransformResult.error(reason={"reason": "invalid_input"})
 
         with spans.trace_scope("test-run", datetime.now(UTC)):
             result, _tokens, _batch_id = executor.execute_flush(
@@ -805,15 +807,14 @@ class TestAggregationExecutor:
         assert verdict["state_id"] == "state_001"
         assert verdict["divert_edge_id"] == "edge_err_1"
         assert verdict["destination"] == "quarantine"
-        assert verdict["reason"] == result.reason
+        assert result.recorded_reason is not None
+        assert result.recorded_reason.reason == result.reason
         assert verdict["trigger_type"] is TriggerType.COUNT
         assert verdict["duration_ms"] >= 0
 
     def test_failed_flush_reason_is_scrubbed_and_written_back(self) -> None:
-        """The scrubbed reason replaces result.reason (the processor builds the
-        routed FailureInfo, and so pending_error_message, from it) and is the
-        dict stored on the FAILED node_state — never a Python repr."""
-        executor, factory, nid = self._make_agg_executor(count=2, on_error="quarantine", error_edge_ids={NodeID("agg_1"): "edge_err_1"})
+        """The writer returns the scrubbed reason and the text used for disposition."""
+        executor, _factory, nid = self._make_agg_executor(count=2, on_error="quarantine", error_edge_ids={NodeID("agg_1"): "edge_err_1"})
 
         result, _tokens = self._flush_error_result(executor, nid)
 
@@ -821,7 +822,9 @@ class TestAggregationExecutor:
         assert self._SECRET_SHAPED not in repr(result.reason)
         assert result.reason["reason"] == "invalid_input"
         assert result.reason["field"] == "value"
-        assert self._verdict_kwargs(factory)["reason"] == result.reason
+        assert result.recorded_reason is not None
+        assert self._SECRET_SHAPED not in result.recorded_reason.text
+        assert result.recorded_reason.reason == result.reason
 
     @pytest.mark.parametrize("on_error", ["quarantine", "discard"])
     def test_failed_flush_records_one_transform_error_per_buffered_token(self, on_error: str) -> None:
@@ -837,7 +840,8 @@ class TestAggregationExecutor:
         assert [(ref.token_id, ref.run_id) for ref, _row in recorded["members"]] == [("t1", "test-run"), ("t2", "test-run")]
         assert [row for _ref, row in recorded["members"]] == [token.row_data for token in tokens]
         assert recorded["aggregation_node_id"] == "agg_1"
-        assert recorded["reason"] == result.reason
+        assert result.recorded_reason is not None
+        assert result.recorded_reason.reason == result.reason
         assert recorded["destination"] == on_error
         assert recorded["coordination_token"] == _AGGREGATION_LEADER
 
@@ -1690,6 +1694,7 @@ class TestAggregationExecutorTerminality:
         """Create executor + mock factory + node_id."""
         nid = NodeID("agg_1")
         factory = _make_factory()
+        factory.execution.complete_aggregation_failure.side_effect = lambda **kwargs: record_transform_reason(kwargs["reason"])
         settings = AggregationSettings(
             name="test_agg",
             plugin="batch_stats",
