@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import threading
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -3467,15 +3468,35 @@ async def test_cancellation_during_sync_tool_waits_for_result_audit_persist(
             session_id=result_session_id,
         )
     )
-    await asyncio.wait_for(worker_started.wait(), timeout=2.0)
-    compose_task.cancel()
-    await asyncio.sleep(0)
-
+    started_waiter = asyncio.create_task(worker_started.wait())
     try:
-        assert not compose_task.done(), "cancellation escaped while the synchronous tool still owned an in-flight side effect"
-    finally:
-        release_worker.set()
-        await run_sync_in_worker(worker_finished.wait, 5.0)
+        try:
+            done, _ = await asyncio.wait({started_waiter, compose_task}, timeout=30, return_when=asyncio.FIRST_COMPLETED)
+            if compose_task in done:
+                compose_task.result()
+                pytest.fail("compose turn finished before the synchronous tool started")
+            assert started_waiter in done, "neither the synchronous tool started nor the compose turn finished within 30 seconds"
+
+            compose_task.cancel()
+            await asyncio.sleep(0)
+            assert not compose_task.done(), "cancellation escaped while the synchronous tool still owned an in-flight side effect"
+        finally:
+            release_worker.set()
+            if started_waiter.cancel():
+                with suppress(asyncio.CancelledError):
+                    await started_waiter
+            if worker_started.is_set():
+                await run_sync_in_worker(worker_finished.wait, 5.0)
+    except BaseException as failure:
+        compose_task.cancel()
+        drained, _ = await asyncio.wait({compose_task}, timeout=30)
+        if not drained:
+            raise AssertionError("the compose turn did not settle within 30 seconds of the test's cancellation") from failure
+        if not compose_task.cancelled():
+            outcome = compose_task.exception()
+            if outcome is not None and outcome is not failure:
+                raise outcome from failure
+        raise
 
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(compose_task, timeout=5.0)
