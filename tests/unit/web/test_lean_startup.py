@@ -317,6 +317,7 @@ if fileless_child is not None:
 check_loaded_modules()
 original_finders = tuple(sys.meta_path)
 sys.meta_path[:] = [ProfileImportFinder()]
+print(json.dumps({"finder_armed": True}), flush=True)
 if stdlib_symlink is not None:
     control = Path(stdlib_symlink)
     sys.path.insert(0, str(control.parent))
@@ -472,6 +473,16 @@ def _run_startup(
     )
 
 
+def _startup_records(stdout: str) -> Iterator[dict[str, object]]:
+    for line in stdout.splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            yield record
+
+
 def _assert_completed(result: subprocess.CompletedProcess[str], target: str) -> None:
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1:] == [json.dumps({"lean_startup_completed": target})], "missing startup completion record"
@@ -531,7 +542,9 @@ def test_lean_startup_refuses_a_new_object_under_a_startup_module_name(tmp_path:
     result = _run_startup(tmp_path, "cli-list", startup_replacement=module)
     assert result.returncode != 0
     assert "lean_startup_completed" not in result.stdout
-    name = json.loads(result.stdout.splitlines()[-1])["replaced_startup_module"]
+    records = list(_startup_records(result.stdout))
+    assert {"finder_armed": True} not in records
+    name = next(record["replaced_startup_module"] for record in records if "replaced_startup_module" in record)
     assert f"outside dependency profile: {name}\n" in result.stderr
 
 
