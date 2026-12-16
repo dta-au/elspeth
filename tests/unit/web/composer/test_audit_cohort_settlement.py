@@ -58,6 +58,7 @@ from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.models import chat_messages_table, composition_proposals_table
 from elspeth.web.sessions.routes import _handle_convergence_error
+from tests.helpers.async_rendezvous import at_worker_gate
 from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
@@ -642,11 +643,10 @@ async def test_cancel_mid_cohort_drains_the_shield_and_lands_the_whole_cohort(
     task = asyncio.create_task(
         sessions_service.add_messages_atomic(UUID(result_session_id), _COHORT_DRAFTS, writer_principal="compose_loop")
     )
-    await asyncio.wait_for(gate.entered.wait(), timeout=2.0)
-    task.cancel()
-    await asyncio.sleep(0)
-    assert not task.done(), "cancellation escaped while the cohort transaction was still open"
-    gate.release.set()
+    async with at_worker_gate(task, gate.entered, gate.release.set, label="the first cohort insert"):
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done(), "cancellation escaped while the cohort transaction was still open"
 
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=5.0)
@@ -675,11 +675,10 @@ async def test_cancel_then_mid_cohort_failure_lands_nothing_and_keeps_the_cancel
     task = asyncio.create_task(
         sessions_service.add_messages_atomic(UUID(result_session_id), _COHORT_DRAFTS, writer_principal="compose_loop")
     )
-    await asyncio.wait_for(gate.entered.wait(), timeout=2.0)
-    task.cancel()
-    await asyncio.sleep(0)
-    assert not task.done()
-    gate.release.set()
+    async with at_worker_gate(task, gate.entered, gate.release.set, label="the first cohort insert"):
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
 
     with pytest.raises(asyncio.CancelledError) as exc_info:
         await asyncio.wait_for(task, timeout=5.0)
@@ -726,11 +725,10 @@ async def test_planner_cohort_cancelled_mid_settlement_lands_whole_and_creates_n
 
     with patch.object(service._preflight, "cached_runtime_preflight", preflight):
         task = asyncio.create_task(_stage())
-        await asyncio.wait_for(gate.entered.wait(), timeout=2.0)
-        task.cancel()
-        await asyncio.sleep(0)
-        assert not task.done(), "cancellation escaped while the planner cohort transaction was still open"
-        gate.release.set()
+        async with at_worker_gate(task, gate.entered, gate.release.set, label="the first planner cohort insert"):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done(), "cancellation escaped while the planner cohort transaction was still open"
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=5.0)
 
