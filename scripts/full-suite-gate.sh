@@ -47,6 +47,11 @@
 #     resolve inside this tree. Both `-o pythonpath=` (in-process; the ini setting
 #     beats PYTHONPATH) AND an exported PYTHONPATH (for spawned interpreters) are
 #     set, because each alone leaves a class of test importing the MAIN checkout
+#   - refuses unless the uv that built the venv (the "uv =" line of its
+#     pyvenv.cfg) is the version every setup-uv step under .github/workflows
+#     resolves to: a venv built by another uv certified a tree that CI then
+#     failed. An unreadable pyvenv.cfg, a venv not built by uv, or no setup-uv
+#     step refuses too
 #   - counts sibling pytest processes on this box from /proc (never a pgrep
 #     pattern) and caps workers at 8 unless --workers is given
 #   - opt-in box sharing, all off by default: --lock PATH runs every stage under
@@ -172,6 +177,59 @@ else
         pre "              elspeth_lints -> $L_FILE"
     else
         pre "REFUSED     : imports resolve outside this tree: $(tr '\n' ' ' <<<"$PROV")"
+        REFUSE=1
+    fi
+fi
+
+# uv toolchain: the venv must be built by the uv that CI installs (see the header).
+# The workflows are parsed as YAML; ${{ env.NAME }} resolves against the job's and
+# the workflow's env, as the supply-chain test resolves it.
+if [ -x "$PY" ]; then
+    UVRC=0
+    UVCHK="$("$PY" -I - "$ROOT" 2>&1 <<'PYUV'
+import glob
+import os
+import re
+import sys
+
+import yaml
+
+root = sys.argv[1]
+venv = os.path.realpath(os.path.join(root, ".venv"))
+try:
+    with open(os.path.join(venv, "pyvenv.cfg"), encoding="utf-8") as f:
+        cfg = f.read()
+except OSError as exc:
+    sys.exit(f"cannot read {venv}/pyvenv.cfg: {exc}")
+built_by = re.search(r"^uv = (\S+)$", cfg, re.M)
+if built_by is None:
+    sys.exit(f"{venv}/pyvenv.cfg records no uv version: the venv was not built by uv")
+pins = []
+for path in sorted(glob.glob(os.path.join(root, ".github", "workflows", "*.y*ml"))):
+    with open(path, encoding="utf-8") as f:
+        workflow = yaml.safe_load(f) or {}
+    workflow_env = workflow.get("env") or {}
+    for name, job in (workflow.get("jobs") or {}).items():
+        env = {**workflow_env, **(job.get("env") or {})}
+        for step in job.get("steps") or []:
+            if not str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
+                continue
+            requested = str((step.get("with") or {}).get("version", ""))
+            ref = re.fullmatch(r"\$\{\{ env\.([A-Za-z0-9_]+) }}", requested)
+            pins.append((os.path.basename(path), name, str(env.get(ref[1], "")) if ref else requested))
+if not pins:
+    sys.exit("no setup-uv step under .github/workflows")
+mismatched = [p for p in pins if p[2] != built_by[1]]
+if mismatched:
+    shown = "; ".join(f"{f}:{j}={v or 'unset'}" for f, j, v in mismatched[:5])
+    sys.exit(f"the venv was built by uv {built_by[1]}, but {len(mismatched)} of {len(pins)} setup-uv steps resolve otherwise: {shown}")
+print(f"venv built by uv {built_by[1]} = all {len(pins)} setup-uv steps")
+PYUV
+)" || UVRC=$?
+    if [ "$UVRC" = 0 ]; then
+        pre "uv toolchain: $UVCHK"
+    else
+        pre "REFUSED     : uv toolchain: $(tr '\n' ' ' <<<"$UVCHK")"
         REFUSE=1
     fi
 fi
