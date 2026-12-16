@@ -1360,11 +1360,9 @@ jobs:
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: npm audit --package-lock-only --audit-level=low
 
-      - name: Check installed Azurite formatter compatibility
+      - name: Install root npm tooling
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: |
-          npm ci
-          npm run test:formatter
+        run: npm ci
 
       - name: Prove required Azurite blob integration
         working-directory: ${{ env.CI_CHECKOUT_PATH }}

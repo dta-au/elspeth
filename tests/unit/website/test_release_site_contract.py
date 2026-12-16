@@ -51,7 +51,7 @@ def test_changelog_describes_release_boundaries_precisely() -> None:
 
 def test_changelog_preserves_historical_epochs_and_documents_current_compatibility() -> None:
     changelog = _text(ROOT / "CHANGELOG.md")
-    candidate = changelog.split("\n## 0.8.21 (unreleased)\n", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
+    candidate = changelog.split(f"\n## {CURRENT_VERSION} - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     upgrade = " ".join(candidate.split("### Upgrade notes", maxsplit=1)[1].split("\n### ", maxsplit=1)[0].split())
     assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in upgrade
     assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} adds the Composer tool effect receipt table" in upgrade
@@ -68,6 +68,7 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     current_heading = f"\n## {CURRENT_VERSION} - "
     assert changelog.count(current_heading) == 1
     current_release = changelog.split(current_heading, maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
+    release_0820 = changelog.split("\n## 0.8.20 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     release_0819 = changelog.split("\n## 0.8.19 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     release_0818 = changelog.split("\n## 0.8.18 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     release_0817 = changelog.split("\n## 0.8.17 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
@@ -88,13 +89,21 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     current_text = " ".join(current_release.split())
     release_date = current_release.splitlines()[0].strip()
     assert date.fromisoformat(release_date).isoformat() == release_date
-    assert "The session epoch stays at 79 and the Landscape epoch at 51" in current_text
-    assert "0.8.19 session and Landscape stores open unchanged" in current_text
-    assert "**Upgrading from 0.8.18 or earlier: apply the 0.8.19 and 0.8.18 upgrade notes first.**" in current_text
-    assert "**Finish or abandon interrupted runs before upgrading.** Resuming a run across a release is not supported" in current_text
-    assert "**Breaking: the `/validate` response no longer carries `known_costs`.**" in current_text
-    assert "This authorizes no migration, reset, restamping or downgrade" in current_text
-    assert "The 0.8.20 tag and container publication follow successful required checks and the protected merge" in current_text
+    assert "A 0.8.20 Landscape store is refused on open until the index statements" in current_text
+    assert "**Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade notes first.**" in current_text
+    assert "Resuming a run across a release is not supported; finish or abandon interrupted runs before upgrading" in current_text
+    assert "Apart from those index statements, this authorizes no migration, reset, restamping or downgrade" in current_text
+    assert f"The {CURRENT_VERSION} tag and container publication follow successful required checks and the protected merge" in current_text
+    # 0.8.20 is history, pinned against its own section.
+    text_0820 = " ".join(release_0820.split())
+    assert release_0820.splitlines()[0].strip() == "2026-12-01"
+    assert "The session epoch stays at 79 and the Landscape epoch at 51" in text_0820
+    assert "0.8.19 session and Landscape stores open unchanged" in text_0820
+    assert "**Upgrading from 0.8.18 or earlier: apply the 0.8.19 and 0.8.18 upgrade notes first.**" in text_0820
+    assert "**Finish or abandon interrupted runs before upgrading.** Resuming a run across a release is not supported" in text_0820
+    assert "**Breaking: the `/validate` response no longer carries `known_costs`.**" in text_0820
+    assert "This authorizes no migration, reset, restamping or downgrade" in text_0820
+    assert "The 0.8.20 tag and container publication follow successful required checks and the protected merge" in text_0820
     # 0.8.19 is history, pinned against its own section.
     text_0819 = " ".join(release_0819.split())
     assert release_0819.splitlines()[0].strip() == "2026-11-30"
@@ -313,16 +322,10 @@ def test_get_started_has_runnable_cli_and_complete_composer_paths() -> None:
     assert "ELSPETH_WEB__SECRET_KEY" in html
     assert "elspeth composer users add" in html and "--password" in html
     soup = _soup("get-started.html")
-    published = soup.select(f'[data-release="{CURRENT_VERSION}"]')
-    assert len(published) == 1
-    published_text = published[0].get_text(" ", strip=True)
-    assert f"From 0.8.0 to {CURRENT_VERSION}" in published_text
-    assert "Releases 0.8.15 through 0.8.20 used Sessions epoch 79 and Landscape epoch 51" in published_text
-    assert "0.8.20 introduced no schema cutover" in published_text
-    assert "Existing 0.8.19 session and Landscape stores opened unchanged under 0.8.20" in published_text
-    current = soup.select('[data-release="0.8.21"]')
+    current = soup.select(f'[data-release="{CURRENT_VERSION}"]')
     assert len(current) == 1
     current_text = current[0].get_text(" ", strip=True)
+    assert f"From 0.8.0 to {CURRENT_VERSION}" in current_text
     assert "Before upgrading to 0.8.21, use the earlier application to finish interrupted runs and export what you need" in current_text
     assert "refuses Sessions stores from earlier releases on open" in current_text
     assert "Preserve the old store" in current_text

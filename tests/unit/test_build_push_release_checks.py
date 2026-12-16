@@ -698,7 +698,7 @@ def test_release_dockerfile_keeps_builder_os_packages_out_of_the_runtime() -> No
 
     assert (
         "FROM gcr.io/distroless/cc-debian13:debug-nonroot"
-        "@sha256:36978857457484568ebc541e7b47b291c30ffa2ae292d3d15ea5d294c0247f27 AS runtime"
+        "@sha256:c366020d90478ea2a9deee4bc99aac7517a43728d717cf3b5e1c9b61a996b68f AS runtime"
     ) in runtime
     # Distroless ships no Python 3.14, so the uv-managed interpreter the venv
     # records travels with it, at the same /opt/python path as in the builder.

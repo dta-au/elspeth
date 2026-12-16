@@ -3,7 +3,7 @@
  *
  * Inspector Audit-tab panel showing six rows of audit-readiness state.
  * Auto-fetches on compositionState.version change; collapses to a single
- * "Audit ready ✓" summary when nothing actionable is present.
+ * "Audit ready" summary when nothing actionable is present.
  *
  * Design spec: docs/composer/ux-redesign-2026-05/07-audit-readiness-panel.md
  *
@@ -27,7 +27,7 @@ import type {
   ReadinessRowId,
   ReadinessStatus,
 } from "../../types/api";
-import { Button } from "@/components/ui";
+import { Button, Icon, type IconName } from "@/components/ui";
 import { ReadinessRowDetail } from "./ReadinessRowDetail";
 import { ExplainDialog } from "./ExplainDialog";
 import { AuditReadinessRow, type RowPresentation } from "./AuditReadinessRow";
@@ -38,17 +38,17 @@ import {
   useAuditReadinessSync,
 } from "./useAuditReadinessSync";
 
-/** Glyph + accessible label for each row status. */
-function statusGlyph(status: ReadinessStatus): { glyph: string; aria: string } {
+/** Icon and accessible label for each row status. */
+function statusIcon(status: ReadinessStatus): { icon: IconName | null; aria: string } {
   switch (status) {
     case "ok":
-      return { glyph: "✓", aria: "OK" };
+      return { icon: "status-ready", aria: "OK" };
     case "warning":
-      return { glyph: "⚠", aria: "Warning" };
+      return { icon: "status-warning", aria: "Warning" };
     case "error":
-      return { glyph: "✗", aria: "Error" };
+      return { icon: "status-error", aria: "Error" };
     case "not_applicable":
-      return { glyph: "—", aria: "Not applicable" };
+      return { icon: null, aria: "Not applicable" };
     default: {
       const _exhaustive: never = status;
       throw new Error(`unknown readiness status: ${String(_exhaustive)}`);
@@ -132,8 +132,8 @@ interface LlmInterpretationsRenderInputs {
 interface LlmInterpretationsRenderOutput {
   /** Visible summary text (replaces backend row.summary). */
   summaryText: string;
-  /** Visible glyph (replaces backend status glyph). */
-  glyph: string;
+  /** Visible icon after interpretation-specific overrides. */
+  icon: IconName | null;
   /** Accessible status label (read by SRs before the heading). */
   ariaStatusLabel: string;
 }
@@ -162,7 +162,7 @@ function formatLlmInterpretationsRow(
   if (optedOut) {
     return {
       summaryText: `Opted out for this session (${total} drafted, not reviewed)`,
-      glyph: "◎", // ◎ — neutral "circled dot" per spec table row
+      icon: "status-opted-out",
       ariaStatusLabel: "Opted out",
     };
   }
@@ -176,7 +176,7 @@ function formatLlmInterpretationsRow(
   if (status === "not_applicable" && hasLlmSource && !hasLlmTransform) {
     return {
       summaryText: backendSummaryText,
-      glyph: "—",
+      icon: null,
       ariaStatusLabel: "Not applicable",
     };
   }
@@ -185,13 +185,13 @@ function formatLlmInterpretationsRow(
     case "warning":
       return {
         summaryText: `${pendingCount} pending review (${resolvedCount} resolved)`,
-        glyph: "⚠", // ⚠
+        icon: "status-warning",
         ariaStatusLabel: "Warning",
       };
     case "ok":
       return {
         summaryText: `all ${total} resolved`,
-        glyph: "✓", // ✓
+        icon: "status-ready",
         ariaStatusLabel: "OK",
       };
     case "not_applicable":
@@ -203,7 +203,7 @@ function formatLlmInterpretationsRow(
       if (hasLlmTransform && total === 0) {
         return {
           summaryText: "Not yet surfaced",
-          glyph: "—", // — (em-dash)
+          icon: null,
           ariaStatusLabel: "Not yet surfaced",
         };
       }
@@ -216,7 +216,7 @@ function formatLlmInterpretationsRow(
       // produces visible output rather than silent emptiness.
       return {
         summaryText: "Interpretation review error",
-        glyph: "✗", // ✗
+        icon: "status-error",
         ariaStatusLabel: "Error",
       };
     default: {
@@ -428,7 +428,7 @@ export function AuditReadinessPanel({
           aria-label="Audit ready. Show details."
         >
           <span className="audit-readiness-summary-status">
-            <span aria-hidden="true">{"✓"}</span>
+            <Icon name="status-ready" width="1em" height="1em" />
             Audit ready
           </span>
           {/* No aria-label here: on a role-less span it is never exposed
@@ -583,7 +583,7 @@ export function AuditReadinessPanel({
                 status: row.status,
                 heading,
                 summaryText: formatted.summaryText,
-                glyph: formatted.glyph,
+                icon: formatted.icon,
                 ariaStatusLabel: formatted.ariaStatusLabel,
                 blocksRun: isRunGatingReadinessRow(
                   row.id,
@@ -606,7 +606,7 @@ export function AuditReadinessPanel({
                 />
               );
             }
-            const { glyph, aria } = statusGlyph(row.status);
+            const { icon, aria } = statusIcon(row.status);
             const heading = row.label || rowHeading(row.id);
             // Phase 5a Task 7: inline-source provenance override. The
             // backend `summary` is replaced (not appended to) with a
@@ -623,7 +623,7 @@ export function AuditReadinessPanel({
               status: row.status,
               heading,
               summaryText,
-              glyph,
+              icon,
               ariaStatusLabel: aria,
               blocksRun: isRunGatingReadinessRow(
                 row.id,

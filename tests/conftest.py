@@ -734,40 +734,59 @@ def explicit_owned_process_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(web_app, "_FAILED_BOOTSTRAP_RECOVERY", None)
 
 
+class _FunctionTelemetryIsolation:
+    """How many ``explicit_owned_test_telemetry`` scopes are active now."""
+
+    active = 0
+
+
+@pytest.fixture(scope="session", autouse=True)
+def refuse_production_operator_telemetry() -> Iterator[None]:
+    """Refuse a production telemetry owner made outside a test function's isolation.
+
+    The rule: while no ``explicit_owned_test_telemetry`` scope is active, an
+    owner that selects the production installation (no installation, or
+    ``PRODUCTION_TELEMETRY_INSTALLATION``) raises at once. An owner given an
+    explicit test installation is never refused, and inside a test function's
+    isolation nothing is refused.
+
+    The production installation is write-once and cannot be reset, so an app
+    booted on it would refuse every later test that resets telemetry in the same
+    worker. A module-, class-, package- or session-scoped fixture runs before the
+    per-test isolation; refusing here makes such a fixture fail at its own first
+    test, naming the cause, instead of in a later file.
+    """
+    from elspeth.web.operator_telemetry_custody import OperatorTelemetryCleanupOwner
+    from elspeth.web.operator_telemetry_installation import PRODUCTION_TELEMETRY_INSTALLATION, TelemetryInstallation
+
+    original_init = OperatorTelemetryCleanupOwner.__init__
+
+    def refusing_init(self: OperatorTelemetryCleanupOwner, *, installation: TelemetryInstallation | None = None) -> None:
+        selects_production = installation is None or installation is PRODUCTION_TELEMETRY_INSTALLATION
+        if selects_production and _FunctionTelemetryIsolation.active == 0:
+            raise AssertionError(
+                "A telemetry owner took the production installation outside a test function's "
+                "isolation. A fixture wider than one test that boots the web app must wrap it in "
+                "tests.fixtures.operator_telemetry.owned_test_telemetry."
+            )
+        original_init(self, installation=installation)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(OperatorTelemetryCleanupOwner, "__init__", refusing_init)
+        yield
+
+
 @pytest.fixture(autouse=True)
 def explicit_owned_test_telemetry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Every ordinary app owns an isolated SDK provider with no exporter I/O."""
-    from opentelemetry.sdk.metrics.export import MetricExporter, MetricExportResult, MetricsData
+    from tests.fixtures.operator_telemetry import owned_test_telemetry
 
-    from elspeth.web import operator_telemetry
-    from elspeth.web.operator_telemetry_custody import OperatorTelemetryCleanupOwner
-    from elspeth.web.operator_telemetry_installation import OwnedTestTelemetryInstallation
-
-    class OfflineExporter(MetricExporter):
-        def export(self, metrics_data: MetricsData, timeout_millis: float = 10_000, **kwargs: object) -> MetricExportResult:
-            return MetricExportResult.SUCCESS
-
-        def force_flush(self, timeout_millis: float = 10_000) -> bool:
-            return True
-
-        def shutdown(self, timeout_millis: float = 30_000, **kwargs: object) -> None:
-            return None
-
-    owners: list[OperatorTelemetryCleanupOwner] = []
-
-    def create_owner(cls: type[OperatorTelemetryCleanupOwner]) -> OperatorTelemetryCleanupOwner:
-        owner = cls(installation=OwnedTestTelemetryInstallation())
-        owners.append(owner)
-        return owner
-
-    def factories() -> operator_telemetry.OwnedTestOperatorTelemetryFactories:
-        return operator_telemetry.OwnedTestOperatorTelemetryFactories(exporter_factory=lambda **kwargs: OfflineExporter())
-
-    monkeypatch.setattr(OperatorTelemetryCleanupOwner, "create_for_application", classmethod(create_owner))
-    monkeypatch.setattr(operator_telemetry, "_production_factories", factories)
-    yield
-    for owner in owners:
-        owner.shutdown_sync()
+    _FunctionTelemetryIsolation.active += 1
+    try:
+        with owned_test_telemetry(monkeypatch):
+            yield
+    finally:
+        _FunctionTelemetryIsolation.active -= 1
 
 
 # ---------------------------------------------------------------------------

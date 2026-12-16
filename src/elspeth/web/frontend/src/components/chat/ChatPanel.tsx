@@ -8,7 +8,7 @@ import {
   useState,
   type SetStateAction,
 } from "react";
-import { Button } from "@/components/ui";
+import { Button, Icon } from "@/components/ui";
 import {
   createInterpretationResolutionHandler,
   useSessionStore,
@@ -153,9 +153,7 @@ function InterpretationConfirmation({
       role="status"
     >
       <div className="interpretation-approval-note">
-        <span className="interpretation-approval-check" aria-hidden="true">
-          ✓
-        </span>{" "}
+        <Icon className="interpretation-approval-check" name="status-ready" width="1em" height="1em" />{" "}
         {approvalLabel ?? <>
           Got it — using your interpretation of{" "}
           <em className="interpretation-review-confirmation-user-term">

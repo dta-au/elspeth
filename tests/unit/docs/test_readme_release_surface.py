@@ -57,27 +57,37 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     """Current release guidance names its epochs and preservation policy."""
     version = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     readme = _readme_text()
-    candidate = _section(readme, "\n## Upgrading to 0.8.21 (unreleased)\n")
-    assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in candidate
-    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} adds the Composer tool effect receipt table" in candidate
-    assert "refuses Sessions stores from earlier releases on open" in candidate
-    assert f"Preserve the old store and provision a new epoch-{SESSION_SCHEMA_EPOCH} Sessions store" in candidate
-    assert f"There is no migration. Landscape remains at epoch {SQLITE_SCHEMA_EPOCH}" in candidate
     text = _section(readme, f"\n## What changed in {version}\n")
 
-    assert f"{version} removes the per-row input cost estimate on LLM nodes" in text
-    assert "The `/validate` response no longer carries `known_costs`" in text
-    assert "0.8.20 used Sessions epoch 79 and Landscape epoch 51. It introduced no schema cutover" in text
-    assert "Existing 0.8.19 session and Landscape stores opened unchanged under 0.8.20" in text
-    assert "Resuming a run across a release is not supported: finish or abandon interrupted runs before upgrading" in text
-    assert "every interrupted web run is refused, and so is a CLI run with an LLM step" in text
-    assert "Upgrading from 0.8.18 or earlier means applying the 0.8.19 and 0.8.18 upgrade notes first" in text
+    assert f"In {version} the Web Composer no longer adds a required prompt-shield or content-safety control for you" in text
+    assert "payload purge is not available in this release" in text
+    assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in text
+    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} adds the Composer tool effect receipt table" in text
+    assert "refuses Sessions stores from earlier releases on open" in text
+    assert f"Preserve the old store and provision a new epoch-{SESSION_SCHEMA_EPOCH} Sessions store" in text
+    assert f"There is no migration. Landscape remains at epoch {SQLITE_SCHEMA_EPOCH}" in text
+    assert "A 0.8.20 Landscape store is refused on open until the index statements its refusal names have been run" in text
+    assert "a store created or upgraded by 0.8.21 is refused by earlier releases" in text
+    assert "Resuming a run across a release is not supported; finish or abandon interrupted runs before upgrading" in text
+    assert "Upgrading from 0.8.19 or earlier means applying the 0.8.20 and 0.8.19 upgrade notes first" in text
     assert "There is no backwards compatibility before 1.0; 1.0 will carry full backwards compatibility" in text
-    assert "authorizes no in-place migration, reset or downgrade" in text
+    assert "Apart from the index statements in the release notes, this release authorizes no in-place migration, reset or downgrade" in text
     assert f"Package metadata is {version};" in text
     assert "the package version alone does not establish qualification or image publication" in text
     assert "Automatic image publication from main is held" in text
     assert "verify the release tag and image digest" in text
+
+
+def test_readme_keeps_the_0_8_20_upgrade_actions_as_a_historical_pin() -> None:
+    """The 0.8.20 entry keeps its run and validate-response guidance."""
+    text = _upgrade_notes(_readme_text(), "0.8.20")
+
+    assert "0.8.20 changed no schema epoch; 0.8.19 session and Landscape stores open unchanged" in text
+    assert "Finish or abandon interrupted runs before upgrading" in text
+    assert "every interrupted web run is refused on resume, and so is a CLI run with an LLM step" in text
+    assert "Upgrading from 0.8.18 or earlier means applying the 0.8.19 and 0.8.18 upgrade notes first" in text
+    assert "The `/validate` response no longer carries `known_costs`" in text
+    assert "Package metadata is" not in text
 
 
 def test_readme_keeps_the_0_8_19_upgrade_actions_as_a_historical_pin() -> None:

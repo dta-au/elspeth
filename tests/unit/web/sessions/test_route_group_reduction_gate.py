@@ -25,6 +25,7 @@ from elspeth.web.app import create_app
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.http_group_reduction import CALL_PLACES, PUBLIC_REFUSALS
+from tests.fixtures.operator_telemetry import owned_test_telemetry
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.tree_gate import iter_gate_files
 from tests.unit.web.test_app import _settings
@@ -129,14 +130,17 @@ class _LeaseSite(NamedTuple):
 
 @pytest.fixture(scope="module")
 def app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[FastAPI]:
-    application = create_app(
-        _settings(tmp_path_factory.mktemp("group-gate"), composer_boot_probe_enabled=False),
-        process_watchdog_factory=OwnedTestProcessWatchdog,
-    )
-    try:
-        yield application
-    finally:
-        application.state.session_engine.dispose()
+    # Module scope runs before the per-test telemetry isolation, so this app owns
+    # its own isolated installation (tests/fixtures/operator_telemetry.py).
+    with pytest.MonkeyPatch.context() as monkeypatch, owned_test_telemetry(monkeypatch):
+        application = create_app(
+            _settings(tmp_path_factory.mktemp("group-gate"), composer_boot_probe_enabled=False),
+            process_watchdog_factory=OwnedTestProcessWatchdog,
+        )
+        try:
+            yield application
+        finally:
+            application.state.session_engine.dispose()
 
 
 def _route_modules(app: FastAPI) -> set[str]:
