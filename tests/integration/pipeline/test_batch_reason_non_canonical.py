@@ -218,7 +218,8 @@ def test_batch_reason_survives_resume(tmp_path: Path, monkeypatch: pytest.Monkey
     _assert_resolved_batch(env["db"], run_id, kind, divert_store=env["payload_store"] if error_sink is not None else None)
 
 
-def test_resume_refuses_corrupt_failed_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("earlier_release", [False, True], ids=["malformed-envelope", "earlier-release"])
+def test_resume_refuses_corrupt_failed_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier_release: bool) -> None:
     transform = _NaNBatchTransform()
     env = _pipeline(tmp_path, transform, error_sink=None)
     _crash_sequence([(AggregationExecutor, "execute_flush", AggregationExecutor.execute_flush, True)], 1, monkeypatch)
@@ -226,14 +227,25 @@ def test_resume_refuses_corrupt_failed_verdict(tmp_path: Path, monkeypatch: pyte
         env["orchestrator"].run(env["config"], graph=env["graph"], payload_store=env["payload_store"])
     db = env["db"]
     run_id = _run_id(db)
-    forged = '{"__non_canonical__":true,"reason":"batch_failed"}'
+    if earlier_release:
+        forged = '{"__non_canonical__":true,"repr":"old row detail","serialization_error":"old serializer detail"}'
+    else:
+        forged = '{"__non_canonical__":true,"reason":"batch_failed"}'
     with db.engine.begin() as conn:
         assert (
             conn.execute(node_states_table.update().where(node_states_table.c.status == "failed").values(error_json=forged)).rowcount == 1
         )
         assert conn.execute(transform_errors_table.update().values(error_details_json=forged)).rowcount == 3
-    with pytest.raises(AuditIntegrityError):
+    with pytest.raises(AuditIntegrityError) as caught:
         _resume(env, run_id)
+    if earlier_release:
+        # New contract with no base red. Keep the other cases collectable on 8eaae0213c.
+        from elspeth.contracts.errors import EarlierReleaseTransformVerdictError
+
+        assert type(caught.value) is EarlierReleaseTransformVerdictError
+        assert caught.value.code == "earlier_release_transform_verdict"
+    else:
+        assert type(caught.value) is AuditIntegrityError
     assert transform.batch_calls == 1
     assert _audit(db, run_id)["terminals"] == []
 

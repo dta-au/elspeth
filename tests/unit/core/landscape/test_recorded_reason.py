@@ -20,7 +20,7 @@ import pandas as pd
 import pytest
 
 import elspeth.contracts.errors as contract_errors
-from elspeth.contracts import NodeStateStatus, NodeType, RoutingMode
+from elspeth.contracts import EarlierReleaseTransformVerdictError, NodeStateStatus, NodeType, RoutingMode
 from elspeth.contracts.errors import AuditIntegrityError, PluginContractViolation, TransformErrorReason
 from elspeth.contracts.results import FailureInfo
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
@@ -295,6 +295,44 @@ _ENVELOPE = {
     "serialization_error": "ValueError: value outside JSON range",
     "reason": "batch_failed",
 }
+
+
+@pytest.mark.parametrize("with_category", [True, False], ids=["with-category", "without-category"])
+def test_restore_refuses_earlier_release_transform_verdict(with_category: bool) -> None:
+    details = {"__non_canonical__": True, "repr": "DISTINCT_ROW_VALUE", "serialization_error": "DISTINCT_SERIALIZER_DETAIL"}
+    if with_category:
+        details["reason"] = "batch_failed"
+    text = json.dumps(details)
+
+    with pytest.raises(EarlierReleaseTransformVerdictError) as caught:
+        audit.restore_recorded_reason(text)
+    exc = caught.value
+    assert type(exc) is EarlierReleaseTransformVerdictError
+    assert exc.code == "earlier_release_transform_verdict"
+    message = str(exc)
+    assert "earlier release" in message
+    assert "Rerun the pipeline from its source" in message
+    assert "DISTINCT_ROW_VALUE" not in message
+    assert "DISTINCT_SERIALIZER_DETAIL" not in message
+
+    if with_category:
+        with pytest.raises(EarlierReleaseTransformVerdictError) as read_error:
+            audit.read_transform_verdict(text)
+        assert str(read_error.value) == message
+    else:
+        with pytest.raises(AuditIntegrityError, match="Invalid recorded transform verdict") as missing:
+            audit.read_transform_verdict(text)
+        assert type(missing.value) is AuditIntegrityError
+
+
+def test_unknown_transform_category_stays_an_audit_integrity_error() -> None:
+    text = '{"reason":"unknown"}'
+    with pytest.raises(AuditIntegrityError) as caught:
+        audit.restore_recorded_reason(text)
+    assert type(caught.value) is AuditIntegrityError
+    with pytest.raises(AuditIntegrityError, match="Invalid recorded transform verdict") as invalid:
+        audit.read_transform_verdict(text)
+    assert type(invalid.value) is AuditIntegrityError
 
 
 @pytest.mark.parametrize(

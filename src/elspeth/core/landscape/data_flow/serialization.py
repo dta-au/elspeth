@@ -89,6 +89,10 @@ _DIAGNOSTICS = {
     TypeError: "TypeError: unsupported JSON type",
 }
 _WITHHELD = "SerializationError: detail withheld"
+_EARLIER_RELEASE_VERDICT_MESSAGE = (
+    "The recorded transform verdict uses the fallback format of an earlier release (with 'repr'). "
+    "This release cannot resume the run. Rerun the pipeline from its source."
+)
 _CATEGORIES = frozenset(get_args(TransformErrorCategory))
 _ENVELOPE_KEYS = frozenset({"__non_canonical__", "serialization_error", "representation", "repr"})
 type _RecordedObject = dict[str, JsonValue]
@@ -271,8 +275,10 @@ def decode_recorded_json(value: object) -> _RecordedObject:
 
 
 def _check_verdict(details: _RecordedObject) -> None:
-    if "reason" not in details or not _known_category(details["reason"]) or "repr" in details:
+    if "reason" not in details or not _known_category(details["reason"]):
         raise AuditIntegrityError("Invalid recorded transform verdict")
+    if "repr" in details:
+        raise contract_errors.EarlierReleaseTransformVerdictError(_EARLIER_RELEASE_VERDICT_MESSAGE)
     # With the required category and no repr, only the current four-field
     # envelope or an ordinary verdict without reserved fields can pass.
     envelope_diagnostic(details)
@@ -357,7 +363,7 @@ def validate_recorded_transform_reason(text: str) -> None:
     if type(text) is not str or type(details) is not dict:
         raise AuditIntegrityError("Invalid recorded transform reason")
     if "repr" in details:
-        raise AuditIntegrityError("Historical diagnostic detail cannot be used as a transform verdict")
+        raise contract_errors.EarlierReleaseTransformVerdictError(_EARLIER_RELEASE_VERDICT_MESSAGE)
     if "__non_canonical__" not in details and ("reason" not in details or not _known_category(details["reason"])):
         raise AuditIntegrityError("Invalid recorded transform category")
 
