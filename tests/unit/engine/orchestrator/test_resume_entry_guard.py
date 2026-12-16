@@ -53,6 +53,7 @@ from elspeth.engine.spans import SpanFactory
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import make_landscape_db
 from tests.fixtures.stores import MockPayloadStore
+from tests.helpers.checkpoint import current_run_manifest_json
 from tests.helpers.run_coordination import make_worker_settings, register_run_leader
 
 
@@ -70,6 +71,7 @@ def _insert_run(db: LandscapeDB, run_id: str, *, status: RunStatus | str) -> Non
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
                 canonical_version=CANONICAL_VERSION,
+                runtime_val_manifest_json=current_run_manifest_json(),
                 status=status,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",

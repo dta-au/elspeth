@@ -12,6 +12,7 @@ from elspeth.cli import _emit_not_resumable_event, app
 from elspeth.contracts import Checkpoint
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.hashing import canonical_json
 from elspeth.core.checkpoint.recovery import NonResumableRunError, RecoveryManager
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
@@ -173,6 +174,30 @@ def test_cli_advisory_reports_old_version_as_not_resumable(tmp_path: Path, comma
         assert payload["event"] == "abandon_preflight"
         assert payload["resumable"] is False
         assert "canonical version changed" in payload["resume_reason"]
+
+
+def test_cli_resume_reports_restart_for_unversioned_manifest(tmp_path: Path) -> None:
+    settings = _make_jsonl_settings(tmp_path)
+    initial = CliRunner().invoke(app, ["run", "-s", str(settings), "--execute"])
+    assert initial.exit_code == 0, initial.output
+    db_path = tmp_path / "landscape.db"
+    with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db, db.engine.begin() as connection:
+        run_id, recorded = connection.execute(select(runs_table.c.run_id, runs_table.c.runtime_val_manifest_json)).one()
+        manifest = json.loads(recorded)
+        manifest.pop("engine_version", None)
+        connection.execute(
+            update(runs_table)
+            .where(runs_table.c.run_id == run_id)
+            .values(status="failed", completed_at=None, runtime_val_manifest_json=canonical_json(manifest))
+        )
+
+    result = CliRunner().invoke(app, ["resume", run_id, "-s", str(settings), "--format", "json"])
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stderr)
+    assert payload["event"] == "not_resumable"
+    assert payload["reason"] == "engine_version_changed"
+    assert "an earlier release" in payload["message"]
+    assert "Restart" in payload["message"]
 
 
 @pytest.mark.parametrize("exists, expected", [(False, "run_not_found"), (True, "run_terminal")])

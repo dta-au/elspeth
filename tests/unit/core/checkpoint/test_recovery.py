@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import pytest
 from sqlalchemy import Connection, select, update
 
+from elspeth import __version__
 from elspeth.contracts import (
     Checkpoint,
     Determinism,
@@ -19,7 +21,7 @@ from elspeth.contracts.barrier_scalars import AggregationNodeScalars, BarrierSca
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.contract_records import ContractAuditRecord
 from elspeth.contracts.errors import EmptyResumeStateError, OrchestrationInvariantError
-from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.hashing import CANONICAL_VERSION, canonical_json, canonical_json_loads
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.core.checkpoint import CheckpointCorruptionError, CheckpointManager, RecoveryManager
@@ -27,6 +29,8 @@ from elspeth.core.checkpoint import recovery as recovery_module
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.factory import RunLifecycleReadRepository
 from elspeth.core.landscape.schema import (
     checkpoints_table,
     nodes_table,
@@ -38,7 +42,7 @@ from elspeth.core.landscape.schema import (
 )
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import insert_crashed_leader_seat, make_landscape_db
-from tests.helpers.checkpoint import create_checkpoint
+from tests.helpers.checkpoint import create_checkpoint, current_run_manifest_json
 from tests.helpers.run_coordination import register_run_leader
 
 
@@ -138,6 +142,7 @@ def _insert_run(
             config_hash=fake_sha256("cfg"),
             settings_json="{}",
             canonical_version=CANONICAL_VERSION,
+            runtime_val_manifest_json=current_run_manifest_json(),
             status=status,
             openrouter_catalog_sha256="0" * 64,
             openrouter_catalog_source="bundled",
@@ -440,6 +445,96 @@ def test_can_resume_true_for_failed_run_with_valid_checkpoint(
     check = recovery_manager.can_resume(run_id, graph)
     assert check.can_resume is True
     assert check.reason is None
+
+
+@pytest.mark.parametrize("version", ["0.0.0-forged", None], ids=["changed", "missing"])
+def test_recovery_refuses_another_engine_release(
+    db: LandscapeDB, checkpoint_manager: CheckpointManager, recovery_manager: RecoveryManager, version: str | None
+) -> None:
+    run_id = "run-another-release"
+    graph = _create_failed_run_with_checkpoint(db, checkpoint_manager, run_id)
+    manifest = canonical_json_loads(current_run_manifest_json())
+    if version is None:
+        manifest.pop("engine_version", None)
+    else:
+        manifest["engine_version"] = version
+    with db.write_connection() as conn:
+        conn.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(runtime_val_manifest_json=canonical_json(manifest)))
+
+    check = recovery_manager.can_resume(run_id, graph)
+    assert not check.can_resume
+    assert check.cause is ResumeRefusalCause.ENGINE_VERSION_CHANGED
+    assert check.reason is not None and "Restart" in check.reason
+    assert (version or "an earlier release") in check.reason
+    assert __version__ in check.reason
+    with pytest.raises(NonResumableRunError) as exc_info:
+        recovery_manager.get_resume_point(run_id, graph)
+    assert exc_info.value.cause is ResumeRefusalCause.ENGINE_VERSION_CHANGED
+    assert exc_info.value.reason == check.reason
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        None,
+        "{",
+        "[]",
+        '{"engine_version":null}',
+        '{"engine_version":42}',
+        f'{{"engine_version":"earlier","engine_version":"{__version__}"}}',
+        '{"nested":' + "[" * sys.getrecursionlimit() + "]" * sys.getrecursionlimit() + "}",
+        '{"engine_version":""}',
+    ],
+    ids=["missing-manifest", "invalid", "array", "null", "number", "duplicate", "deep", "empty"],
+)
+def test_recovery_rejects_corrupt_engine_version_evidence(
+    db: LandscapeDB, checkpoint_manager: CheckpointManager, recovery_manager: RecoveryManager, manifest: str | None
+) -> None:
+    run_id = "run-corrupt-manifest"
+    graph = _create_failed_run_with_checkpoint(db, checkpoint_manager, run_id)
+    with db.write_connection() as conn:
+        conn.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(runtime_val_manifest_json=manifest))
+    with pytest.raises(CheckpointCorruptionError, match="manifest"):
+        recovery_manager.can_resume(run_id, graph)
+
+
+def test_manifest_read_preserves_recorder_failure(
+    db: LandscapeDB, checkpoint_manager: CheckpointManager, recovery_manager: RecoveryManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = "run-manifest-read-failure"
+    graph = _create_failed_run_with_checkpoint(db, checkpoint_manager, run_id)
+    failure = LandscapeRecordError("manifest query failed")
+    read_manifest = RunLifecycleReadRepository.get_runtime_val_manifest
+
+    def fail_read(repo: RunLifecycleReadRepository, requested_run_id: str) -> str:
+        if requested_run_id == run_id:
+            raise failure
+        return read_manifest(repo, requested_run_id)
+
+    monkeypatch.setattr(RunLifecycleReadRepository, "get_runtime_val_manifest", fail_read)
+    with pytest.raises(LandscapeRecordError) as exc_info:
+        recovery_manager.can_resume(run_id, graph)
+    assert exc_info.value is failure
+
+
+def test_manifest_decoder_recursion_is_checkpoint_corruption(
+    db: LandscapeDB, checkpoint_manager: CheckpointManager, recovery_manager: RecoveryManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = "run-decoder-recursion"
+    graph = _create_failed_run_with_checkpoint(db, checkpoint_manager, run_id)
+    manifest = current_run_manifest_json()
+    failure = RecursionError("manifest decoder exhausted")
+
+    # A decoder can exhaust its stack before reaching the explicit nesting bound.
+    def decode(text: str | bytes, **kwargs: Any) -> Any:
+        if text == manifest:
+            raise failure
+        return canonical_json_loads(text, **kwargs)
+
+    monkeypatch.setattr(recovery_module.hashing, "canonical_json_loads", decode)
+    with pytest.raises(CheckpointCorruptionError, match="manifest") as exc_info:
+        recovery_manager.can_resume(run_id, graph)
+    assert exc_info.value.__cause__ is failure
 
 
 def test_can_resume_refuses_web_search_post_without_effect_reservation(

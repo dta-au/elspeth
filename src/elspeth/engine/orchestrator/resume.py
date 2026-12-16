@@ -61,6 +61,7 @@ from elspeth.core.checkpoint.recovery import (
     check_group_satisfiability_resumable,
     check_http_effects_resumable,
     check_run_canonical_version_resumable,
+    check_run_engine_version_resumable,
     check_run_status_resumable,
     check_source_lifecycle_resumable,
     group_binding_view_from_graph,
@@ -670,12 +671,11 @@ class ResumeCoordinator:
         recorded_runtime_val_manifest = factory.run_lifecycle.get_runtime_val_manifest(run_id)
         current_runtime_val_manifest = canonical_json(build_runtime_val_manifest())
         if current_runtime_val_manifest != recorded_runtime_val_manifest:
-            raise OrchestrationInvariantError(
-                f"Cannot resume run '{run_id}': runtime VAL manifest drift detected. "
-                "The current contract registry no longer matches the registry "
-                "captured in the original run header, so inherited source-boundary "
-                "evidence is no longer trustworthy. Resume requires identical "
-                "declaration-contract and Tier-1 registries."
+            raise NonResumableRunError(
+                run_id,
+                "This run cannot continue because ELSPETH's contract code changed since it started. "
+                "Restart the pipeline from the beginning.",
+                cause=ResumeRefusalCause.RUNTIME_VAL_MANIFEST_CHANGED,
             )
 
         # ADR-025 §3 Decision 5 (G6): schema contracts are plural-by-source and
@@ -898,6 +898,13 @@ class ResumeCoordinator:
                 version_check.reason,
                 cause=version_check.cause,
             )
+
+        # Engine-owned nodes also record the release in their plugin metadata.
+        # Report the restart requirement before comparing individual nodes.
+        engine_check = check_run_engine_version_resumable(self._db, guarded_run_id)
+        if not engine_check.can_resume:
+            assert engine_check.reason is not None and engine_check.cause is not None
+            raise NonResumableRunError(guarded_run_id, engine_check.reason, cause=engine_check.cause)
 
         # ---- resume() entry guard, part 2: checkpoint currency + topology ----
         # (elspeth-5129406607) RecoveryManager.get_resume_point() is ADVISORY

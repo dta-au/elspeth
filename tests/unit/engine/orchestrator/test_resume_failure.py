@@ -60,6 +60,7 @@ from elspeth.testing import make_row_result, make_source_row
 from tests.fixtures.audit_hashing import fake_error_hash, fake_sha256
 from tests.fixtures.landscape import leader_coordination_token, make_landscape_db, make_recorder_with_run
 from tests.fixtures.stores import MockPayloadStore
+from tests.helpers.checkpoint import current_run_manifest_json
 
 
 def _registered_context(run_id: str) -> PluginContext:
@@ -151,6 +152,7 @@ def _insert_failed_run(db: LandscapeDB, run_id: str) -> None:
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
                 canonical_version=CANONICAL_VERSION,
+                runtime_val_manifest_json=current_run_manifest_json(),
                 status=RunStatus.FAILED,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",

@@ -19,6 +19,7 @@ an auditor can answer:
 Shape:
 
     {
+      "engine_version": "<ELSPETH version>",
       "declaration_contracts": [
         {"name": "passes_through_input",
          "class_name": "PassThroughDeclarationContract",
@@ -64,6 +65,7 @@ from types import (
 )
 from typing import Any, NotRequired, Required, get_args, get_origin, get_type_hints, is_typeddict
 
+from elspeth import __version__ as ENGINE_VERSION
 from elspeth.contracts.declaration_contracts import (
     EXPECTED_CONTRACT_SITES,
     DeclarationContract,
@@ -1819,7 +1821,7 @@ def cached_frozen_runtime_val_manifest_json() -> str:
 
 
 def build_runtime_val_manifest() -> dict[str, Any]:
-    """Return a dict describing the runtime-VAL registries at call time."""
+    """Record the engine version and the runtime-VAL registries at call time."""
     _assert_runtime_val_registries_frozen()
     cache_token = _MANIFEST_BUILD_CACHE.set(_ManifestBuildCache())
     try:
@@ -1844,6 +1846,7 @@ def build_runtime_val_manifest() -> dict[str, Any]:
         ]
         expected_contract_sites_serialized: dict[str, list[str]] = {name: sorted(sites) for name, sites in EXPECTED_CONTRACT_SITES.items()}
         return {
+            "engine_version": ENGINE_VERSION,
             "declaration_contracts": declarations,
             "expected_contract_sites": expected_contract_sites_serialized,
             "tier_1_errors": tier_1_entries,
