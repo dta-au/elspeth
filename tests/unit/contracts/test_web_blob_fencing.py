@@ -191,6 +191,7 @@ _EFFECT_CALL_SHAPES: dict[tuple[str, str], tuple[tuple[str, ...], dict[str, str]
             "mime_type": "effective_mime_typed",
             "created_by": "'user'",
             "source_description": "'uploaded'",
+            "origin": "UserRequest()",
         },
     ),
     ("create_blob_inline", "create_blob"): (
@@ -202,6 +203,7 @@ _EFFECT_CALL_SHAPES: dict[tuple[str, str], tuple[tuple[str, ...], dict[str, str]
             "mime_type": "body.mime_type",
             "created_by": "'user'",
             "source_description": "'created inline'",
+            "origin": "UserRequest()",
         },
     ),
     ("get_blob_metadata", "_get_owned_blob"): (("blob_service", "session_id", "blob_id"), {}),
@@ -209,7 +211,7 @@ _EFFECT_CALL_SHAPES: dict[tuple[str, str], tuple[tuple[str, ...], dict[str, str]
     ("download_blob_content", "read_blob_content"): (("blob_id",), {}),
     ("preview_blob_content", "_get_owned_blob"): (("blob_service", "session_id", "blob_id"), {}),
     ("preview_blob_content", "read_blob_preview"): (("blob_id",), {"limit_bytes": "limit"}),
-    ("delete_blob", "delete_blob"): (("blob_id",), {}),
+    ("delete_blob", "delete_blob"): (("blob_id",), {"origin": "UserRequest()"}),
 }
 
 _TRUSTED_ROUTE_SYMBOLS = frozenset(
@@ -246,6 +248,7 @@ _CLOSE_REDUCTION_IMPORT_SOURCE = f"from {_CLOSE_REDUCTION_MODULE} import {', '.j
 _CALLABLE_IMPORTS = {
     "binary_document_signature_matches": "elspeth.contracts.binary_documents",
     "detect_binary_document_signature": "elspeth.contracts.binary_documents",
+    "UserRequest": "elspeth.contracts.composer_effect_receipts",
     "cast": "typing",
     "quote": "urllib.parse",
     "APIRouter": "fastapi",
@@ -319,10 +322,10 @@ _PRODUCTION_ENDPOINT_PREAMBLE_AST_SHA256 = {
     # delete_blob: the docstring names the idempotent, cleanup-capable contract.
     "delete_blob": "24bded45619a8b1ff30e436119136e59b1a8e8427fd205cac69cd09d3a96a04e",
 }
-_PRODUCTION_IMPORTS_AST_SHA256 = "0d004f387fd8f53f5208432d638b61309797967b4775e3768574e6344261a769"
+_PRODUCTION_IMPORTS_AST_SHA256 = "9d3cbda298cc4b5737847609fd19ec67dee343023b5223f884845595cb79230c"
 _DOWNLOAD_REGISTRATION = '@router.get("/{blob_id}/content", response_class=Response, responses={200: BLOB_DOWNLOAD_RESPONSE})'
 _SYNTHETIC_IMPORTS_AST_SHA256 = "bf22ef9fa736a3b377459ffb25425e51850ed2d339a2c51f72351e5375010eff"
-_SYNTHETIC_DELETE_IMPORTS_AST_SHA256 = "7625db99226ad98f7265fe66e5e3458a8b99c48ed3f3fc7e94783280228c0a0a"
+_SYNTHETIC_WRITE_IMPORTS_AST_SHA256 = "0431decf9ad787dbcdc2524b11016fcf8d7ff4777c6ed4881ee1c8a977c4bdb5"
 _ROUTER_FACTORY_SIGNATURE_AST_SHA256 = "6662cca5c620abce45dd4871654fd02fea18f10e2ebfcb15db05f466dd165115"
 _PRODUCTION_TOP_LEVEL_DEFINITIONS = (
     (ast.FunctionDef, "_blob_response"),
@@ -331,19 +334,19 @@ _PRODUCTION_TOP_LEVEL_DEFINITIONS = (
     (ast.FunctionDef, "create_blobs_router"),
 )
 _PRODUCTION_ENDPOINT_POST_ACQUIRE_AST_SHA256 = {
-    # Exact decimal quota response fields changed; lease custody and effects did not.
-    "create_blob_upload": "9cafc3eaaf3ee766287e9d18bd7c2a07e8736ad7b6acecedf4fdf4afb75a2c43",
-    "create_blob_inline": "fe5ccc6ab61a059fa352073a40eba738d07a36bea600c1d600e9383d9f234950",
+    # Both creates and the delete bind the user origin inside the lease.
+    "create_blob_upload": "7cbfcac7c1d5e25caa69dcca81909172cfe0c0339fc515e73696d6622e3afb32",
+    "create_blob_inline": "29d49a010ef1ad74e5305eecc44cd3fae117aca12026a4526195b525ae7e5374",
     "get_blob_metadata": "adb9f4e1d2d73c3acf7783031fcc1b70ba31776e277458cd0d51f753284356aa",
     # The download response exposes a digest of the same fenced bytes the editor shows.
     "download_blob_content": "bae2531d9f7a98b3df3008d6cfe4efba236a83a29cc3615b1cc947db799505bc",
     "preview_blob_content": "d81dc87f1aadd083f1e2ea6a0a3f356f2ffb1e30d4894a2216156c8d66971619",
-    "delete_blob": "bf8f97c75d40cb75d7bf6d0438e3eb9ca319b9f9970aff95e25f79841682101b",
+    "delete_blob": "25787388a1119c211c8b57dd80f426f2726184d86b19234e1f0de82173ba56ab",
 }
 _SYNTHETIC_ENDPOINT_POST_ACQUIRE_AST_SHA256 = {
-    "create_blob_inline": "69a6e0df36c98eaf15ea158515a566979f587024d0c7082aaa3d78fad8a8bba4",
+    "create_blob_inline": "71143194e50dd51a967414387a8b28ac6746bb261dc34e6067bcbe3bb3fe26de",
     "download_blob_content": "bca11d7b1855626ebe15ce50add95e3c3c7d788b33887d984d49a7c0edcf0b21",
-    "delete_blob": "bf8f97c75d40cb75d7bf6d0438e3eb9ca319b9f9970aff95e25f79841682101b",
+    "delete_blob": "25787388a1119c211c8b57dd80f426f2726184d86b19234e1f0de82173ba56ab",
 }
 _ALLOWED_ROUTE_CALLABLES = {
     "create_blob_upload": frozenset(
@@ -363,6 +366,7 @@ _ALLOWED_ROUTE_CALLABLES = {
             "cast",
             "SessionOperationLease.acquire",
             "blob_service.create_blob",
+            "UserRequest",
             "_blob_response",
             "lease.close",
         }
@@ -377,6 +381,7 @@ _ALLOWED_ROUTE_CALLABLES = {
             "require_no_credential_material",
             "SessionOperationLease.acquire",
             "blob_service.create_blob",
+            "UserRequest",
             "str",
             "_blob_response",
             "lease.close",
@@ -422,6 +427,7 @@ _ALLOWED_ROUTE_CALLABLES = {
             "SessionOperationLease.acquire",
             "_get_owned_blob",
             "blob_service.delete_blob",
+            "UserRequest",
             "HTTPException",
             "str",
             "lease.close",
@@ -433,6 +439,9 @@ from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 """
 _SYNTHETIC_IMPORT_SOURCE = _CLOSE_REDUCTION_IMPORT_SOURCE + _TRUSTED_IMPORT_SOURCE
+_SYNTHETIC_WRITE_IMPORT_SOURCE = (
+    "from fastapi import HTTPException\nfrom elspeth.contracts.composer_effect_receipts import UserRequest\n" + _SYNTHETIC_IMPORT_SOURCE
+)
 _CLOSE_FINALLY_SOURCE = """\
 close_error: BaseExceptionGroup[BaseException] | None = None
 try:
@@ -831,7 +840,7 @@ def _import_surface_violations(tree: ast.AST) -> list[str]:
     if import_digest not in {
         _PRODUCTION_IMPORTS_AST_SHA256,
         _SYNTHETIC_IMPORTS_AST_SHA256,
-        _SYNTHETIC_DELETE_IMPORTS_AST_SHA256,
+        _SYNTHETIC_WRITE_IMPORTS_AST_SHA256,
     }:
         violations.append("standalone blob routes require an exact closed canonical import inventory")
     factories = [statement for statement in tree.body if isinstance(statement, ast.FunctionDef) and statement.name == "create_blobs_router"]
@@ -1880,6 +1889,7 @@ def test_prompt_text_editor_route_gate_rejects_broken_custody(before: str, after
 
 
 _DELETE_CLOSE_VIOLATION = "delete_blob: finally body must match the exact lease close and HTTP reduction"
+_DELETE_FOURTH_CALLABLE_VIOLATION = "delete_blob: endpoint call targets must come from the exact callable allowlist; found ['log_it']"
 _CLOSE_REDUCTION_RAISE = "raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))"
 _CLOSE_REDUCTION_CONTROLS = (
     pytest.param(
@@ -1907,7 +1917,7 @@ _CLOSE_REDUCTION_CONTROLS = (
     pytest.param(
         _CLOSE_REDUCTION_RAISE,
         f"log_it(close_error)\n                    {_CLOSE_REDUCTION_RAISE}",
-        "delete_blob: endpoint call targets must come from the exact callable allowlist; found ['log_it']",
+        _DELETE_FOURTH_CALLABLE_VIOLATION,
         id="fourth_tail_callable",
     ),
     pytest.param(
@@ -1937,6 +1947,8 @@ def test_blob_route_gates_reject_noncanonical_close_reduction(before: str, after
     contract = next(item for item in _ENDPOINTS if item.name == "delete_blob")
     violations = _route_violations(ast.parse(_mutate_last_occurrence(source, before, after)), contract)
     assert expected_violation in violations
+    if expected_violation == _DELETE_FOURTH_CALLABLE_VIOLATION:
+        assert [item for item in violations if "exact callable allowlist" in item] == [expected_violation]
 
     prompt_source = _PROMPT_TEXT_ROUTES.read_text(encoding="utf-8")
     prompt_violations = _prompt_text_route_violations(_mutate_last_occurrence(prompt_source, before, after))
@@ -1946,6 +1958,22 @@ def test_blob_route_gates_reject_noncanonical_close_reduction(before: str, after
         else "save_prompt_text: finally must match the exact lease close and HTTP reduction"
     )
     assert expected_prompt_violation in prompt_violations
+
+
+@pytest.mark.parametrize("endpoint_name", ("create_blob_upload", "create_blob_inline", "delete_blob"))
+def test_user_request_route_rejects_an_additional_callable(endpoint_name: str) -> None:
+    tree = ast.parse(_BLOB_ROUTES.read_text(encoding="utf-8"))
+    contract = next(item for item in _ENDPOINTS if item.name == endpoint_name)
+    assert _route_violations(tree, contract) == []
+    (endpoint,) = _endpoint_definitions(tree, endpoint_name)
+    lease_try = _lease_protecting_try(endpoint)
+    assert lease_try is not None
+    lease_try[1].body.insert(0, ast.parse("other_callable()").body[0])
+
+    violations = _route_violations(tree, contract)
+    assert [item for item in violations if "exact callable allowlist" in item] == [
+        f"{endpoint_name}: endpoint call targets must come from the exact callable allowlist; found ['other_callable']"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2177,7 +2205,7 @@ def _delete_endpoint_source(*, preliminary_get: bool) -> str:
         if preliminary_get
         else ""
     )
-    return f"""{_SYNTHETIC_IMPORT_SOURCE}from fastapi import HTTPException
+    return f"""{_SYNTHETIC_WRITE_IMPORT_SOURCE}
 @router.delete("/{{blob_id}}", status_code=204)
 async def delete_blob(session_id, blob_id, request, user):
     session_service = request.app.state.session_service
@@ -2190,7 +2218,7 @@ async def delete_blob(session_id, blob_id, request, user):
         lease_seconds=session_service.session_operation_lease_seconds,
     )
     try:
-{preget}        await blob_service.delete_blob(blob_id, session_operation_context=lease.context)
+{preget}        await blob_service.delete_blob(blob_id, session_operation_context=lease.context, origin=UserRequest())
     except BlobNotFoundError:
         return
     except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError) as exc:
@@ -2252,7 +2280,7 @@ def test_delete_gate_rejects_cleanup_blocking_or_forged_shapes(mutation: str) ->
 
 def _inline_create_endpoint_source(*, unreachable: bool) -> str:
     effect_indent = "        if False:\n            " if unreachable else "        "
-    return f"""{_SYNTHETIC_IMPORT_SOURCE}
+    return f"""{_SYNTHETIC_WRITE_IMPORT_SOURCE}
 @router.post("/inline", status_code=201, response_model=BlobMetadataResponse)
 async def create_blob_inline(session_id, body, request, user):
     session_service = request.app.state.session_service
@@ -2273,6 +2301,7 @@ async def create_blob_inline(session_id, body, request, user):
             created_by="user",
             source_description="created inline",
             session_operation_context=lease.context,
+            origin=UserRequest(),
         )
         return record
     finally:

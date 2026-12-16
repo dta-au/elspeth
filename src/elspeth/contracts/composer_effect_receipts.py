@@ -10,6 +10,7 @@ from uuid import UUID
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.session_operation import SessionOperationFence
 from elspeth.contracts.tool_calls import PROVIDER_TOOL_CALL_ID_MAX_LENGTH
 
@@ -95,6 +96,7 @@ class EffectKind(StrEnum):
 
 type EffectOutcome = Literal["missing_evidence", "audited_partial", "settled", "proposal_backed"]
 type EffectSnapshotStatus = Literal["ready", "deleted"]
+_EFFECT_SNAPSHOT_STATUSES: Final = literal_values(EffectSnapshotStatus)
 
 # Planner candidates, proposals and receipts share one stored identity.
 PLANNER_TOOL_CALL_ID_MAX_LENGTH: Final = 512
@@ -188,7 +190,7 @@ class EffectResultSnapshot:
         if not is_lower_sha256_hex(self.content_hash) or type(self.size_bytes) is not int or self.size_bytes < 0:
             raise AuditIntegrityError("Composer effect snapshot has invalid blob metadata")
         status: object = self.status
-        if type(status) is not str or status not in {"ready", "deleted"}:
+        if type(status) is not str or status not in _EFFECT_SNAPSHOT_STATUSES:
             raise AuditIntegrityError("Composer effect snapshot has invalid status")
 
     def to_dict(self) -> EffectSnapshotWire:

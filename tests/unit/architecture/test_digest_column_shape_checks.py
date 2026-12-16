@@ -80,6 +80,7 @@ _INVENTORY: dict[tuple[str, str], dict[str, str]] = {
     },
     ("sessions", "blobs"): {"content_hash": "hex64", "creating_composer_skill_hash": "hex64", "creating_arguments_hash": "hex64"},
     ("sessions", "composer_completion_events"): {"payload_digest": "prefixed64"},
+    ("sessions", "composer_tool_effect_receipts"): {"arguments_hash": "hex64", "result_hash": "hex64"},
     ("sessions", "composition_proposals"): {"composer_skill_hash": "hex64", "tool_arguments_hash": "hex64"},
     ("sessions", "interpretation_events"): {
         "composer_skill_hash": "hex64",
