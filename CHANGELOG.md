@@ -83,6 +83,8 @@ The full history is in the repository's releases and commit history.
 - The Composer advisor's hint and checkpoint requests are built as one typed, immutable record with a fixed set of triggers, in place of an untyped argument mapping; ownership of transcripts, reviews and summary parts is checked when the record is built. The provider request is unchanged.
 - Two indexes on lineage frames replace one. Existing stores need the upgrade step in the upgrade notes; a store missing
   only registered indexes is refused with the statements to create them.
+- Web UI: message actions, header menus, disclosure toggles and status marks are now drawn as the app's own icons
+  instead of text characters, so they look the same on every machine instead of depending on its installed fonts.
 
 ### Fixed
 

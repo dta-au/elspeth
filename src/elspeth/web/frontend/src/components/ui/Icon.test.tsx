@@ -2,36 +2,43 @@ import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { Icon, type IconName } from "./Icon";
 
-const ALL_NAMES: IconName[] = [
-  "assistant",
-  "check",
-  "chevron-down",
-  "chevron-up",
-  "chevrons-left",
-  "chevrons-right",
-  "cross",
-  "download",
-  "eye",
-  "folder",
-  "key",
-  "more",
-  "pipeline",
-  "play",
-  "status-error",
-  "status-pending",
-  "status-ready",
-  "status-unknown",
-  "trash",
-  "upload",
-  "user",
-];
+const ALL_NAMES: Record<IconName, true> = {
+  assistant: true,
+  check: true,
+  "chevron-down": true,
+  "chevron-right": true,
+  "chevron-up": true,
+  "chevrons-left": true,
+  "chevrons-right": true,
+  copy: true,
+  cross: true,
+  download: true,
+  edit: true,
+  eye: true,
+  folder: true,
+  key: true,
+  maximise: true,
+  more: true,
+  pipeline: true,
+  play: true,
+  "status-empty": true,
+  "status-error": true,
+  "status-opted-out": true,
+  "status-pending": true,
+  "status-ready": true,
+  "status-unknown": true,
+  "status-warning": true,
+  trash: true,
+  upload: true,
+  user: true,
+};
 
 describe("Icon", () => {
   it("renders non-empty geometry for every IconName (exhaustiveness net)", () => {
     // renderIcon is a switch with no default; a name added to the union but
     // not the switch would render an EMPTY svg — invisible, not a type error
     // at the call site. Pin that every name emits at least one shape.
-    for (const name of ALL_NAMES) {
+    for (const name of Object.keys(ALL_NAMES) as IconName[]) {
       const { container, unmount } = render(<Icon name={name} />);
       const svg = container.querySelector("svg")!;
       expect(svg, name).not.toBeNull();
@@ -41,6 +48,15 @@ describe("Icon", () => {
       ).toBeGreaterThan(0);
       unmount();
     }
+  });
+
+  it("distinguishes errors from warnings by shape", () => {
+    const { container } = render(<><Icon name="status-error" /><Icon name="status-warning" /></>);
+    const error = container.querySelector('[data-icon="status-error"]')!;
+    const warning = container.querySelector('[data-icon="status-warning"]')!;
+    expect(error.querySelector("circle")).toHaveAttribute("r", "8");
+    expect(warning.querySelector("circle")).toBeNull();
+    expect(error.innerHTML).not.toBe(warning.innerHTML);
   });
 
   it("stamps data-icon, hides from AT, and defaults to the 16px box", () => {
