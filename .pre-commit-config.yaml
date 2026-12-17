@@ -87,28 +87,28 @@ repos:
 
       - id: elspeth-lints-no-new-bespoke-enforcers
         name: elspeth-lints forbids new bespoke CI enforcers
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules meta.no-new-bespoke-cicd-enforcer --root .
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules meta.no-new-bespoke-cicd-enforcer --root .
         language: system
         files: ^(scripts/cicd/enforce_.*\.py|config/cicd/lint_migration_status\.yaml|elspeth-lints/src/elspeth_lints/rules/meta_no_new_bespoke_cicd_enforcer/)
         pass_filenames: false
 
       - id: elspeth-lints-options-metadata
         name: elspeth-lints plugin options metadata
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules plugin_contract.options_metadata --root .
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules plugin_contract.options_metadata --root .
         language: system
         files: ^(config/cicd/enforce_options_metadata/|elspeth-lints/src/elspeth_lints/rules/plugin_contract/options_metadata/)
         pass_filenames: false
 
       - id: elspeth-lints-plugin-contract
         name: elspeth-lints plugin contract
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules plugin_contract.component_type,plugin_contract.plugin_hashes --root src/elspeth
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules plugin_contract.component_type,plugin_contract.plugin_hashes --root src/elspeth
         language: system
         files: ^(config/cicd/enforce_component_type/|elspeth-lints/src/elspeth_lints/rules/plugin_contract/(component_type|plugin_hashes)/)
         pass_filenames: false
 
       - id: elspeth-lints-freeze-guards
         name: elspeth-lints freeze guards
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules immutability.freeze_guards --root src/elspeth
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules immutability.freeze_guards --root src/elspeth
         language: system
         files: ^(config/cicd/enforce_freeze_guards/|elspeth-lints/src/elspeth_lints/rules/immutability/freeze_guards/)
         pass_filenames: false
@@ -118,42 +118,42 @@ repos:
         # WHOLE_REPO rule: ``--files`` is inert for it (the rule rescans
         # ``--root`` regardless), so it runs as a policy check keyed to its
         # rule and allowlist, and CI is the per-commit gate of record.
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules immutability.frozen_annotations --root src/elspeth
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules immutability.frozen_annotations --root src/elspeth
         language: system
         files: ^(config/cicd/enforce_frozen_annotations/|elspeth-lints/src/elspeth_lints/rules/immutability/frozen_annotations/)
         pass_filenames: false
 
       - id: elspeth-lints-audit-evidence
         name: elspeth-lints audit-evidence
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules audit_evidence.nominal_base,audit_evidence.tier_1_decoration,audit_evidence.guard_symmetry,audit_evidence.gve_attribution --root src/elspeth
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules audit_evidence.nominal_base,audit_evidence.tier_1_decoration,audit_evidence.guard_symmetry,audit_evidence.gve_attribution --root src/elspeth
         language: system
         files: ^(config/cicd/enforce_audit_evidence_nominal/|config/cicd/enforce_tier_1_decoration/|config/cicd/enforce_guard_symmetry/|config/cicd/enforce_gve_attribution/|elspeth-lints/src/elspeth_lints/rules/audit_evidence/)
         pass_filenames: false
 
       - id: elspeth-lints-composer-policy
         name: elspeth-lints composer policy
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules 'composer/*' --root src/elspeth --fail-on-inert
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules 'composer/*' --root src/elspeth --fail-on-inert
         language: system
         files: ^(config/cicd/enforce_composer_(catch_order|exception_channel)/|elspeth-lints/src/elspeth_lints/rules/composer/)
         pass_filenames: false
 
       - id: elspeth-lints-composer-incremental
         name: elspeth-lints composer (changed files)
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules 'composer/*' --root src/elspeth --files
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules 'composer/*' --root src/elspeth --files
         language: system
         types: [python]
         files: ^src/elspeth/web/.*\.py$
 
       - id: elspeth-lints-contract-invariants-policy
         name: elspeth-lints contract invariants
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules 'contract_invariants/*' --root src/elspeth --fail-on-inert
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules 'contract_invariants/*' --root src/elspeth --fail-on-inert
         language: system
         files: ^elspeth-lints/src/elspeth_lints/rules/contract_invariants/
         pass_filenames: false
 
       - id: elspeth-lints-session-engine-factory-policy
         name: elspeth-lints session engine factory
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules contract_invariants.session_engine_factory --root . --fail-on-inert
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules contract_invariants.session_engine_factory --root . --fail-on-inert
         language: system
         files: ^(config/cicd/enforce_session_engine_factory/|elspeth-lints/src/elspeth_lints/rules/contract_invariants/session_engine_factory/)
         pass_filenames: false
@@ -163,35 +163,35 @@ repos:
         # Only the INCREMENTAL rules: ``contract_invariants/*`` would also pull in
         # the WHOLE_REPO adapter_method_budget, for which ``--files`` is inert.
         # That rule runs under the policy hook above and in CI.
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules contract_invariants.portable_sqlite_insert,contract_invariants.session_engine_factory,contract_invariants.validation_theatre --root src/elspeth --files
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules contract_invariants.portable_sqlite_insert,contract_invariants.session_engine_factory,contract_invariants.validation_theatre --root src/elspeth --files
         language: system
         types: [python]
         files: ^src/elspeth/.*\.py$
 
       - id: elspeth-lints-session-engine-factory-incremental
         name: elspeth-lints session engine factory (changed files)
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules contract_invariants.session_engine_factory --root . --files
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules contract_invariants.session_engine_factory --root . --files
         language: system
         types: [python]
         files: ^(src/elspeth/web/.*\.py|tests/(unit|integration|property|e2e|testcontainer|fixtures)/web/.*\.py)$
 
       - id: elspeth-lints-contract-manifest
         name: elspeth-lints contract manifest
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules manifest.contract_manifest --root src/elspeth
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules manifest.contract_manifest --root src/elspeth
         language: system
         files: ^(config/cicd/enforce_contract_manifest/|elspeth-lints/src/elspeth_lints/rules/manifest/contract_manifest/)
         pass_filenames: false
 
       - id: elspeth-lints-symbol-inventory
         name: elspeth-lints symbol inventory
-        entry: env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules manifest.symbol_inventory --root .
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules manifest.symbol_inventory --root .
         language: system
         files: ^(config/cicd/symbol_inventory/|elspeth-lints/src/elspeth_lints/rules/manifest/symbol_inventory/)
         pass_filenames: false
 
       - id: elspeth-lints-trust-tier
         name: elspeth-lints trust-tier (ratchet against HEAD)
-        entry: .venv/bin/python -m scripts.trust_tier_ratchet
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m scripts.trust_tier_ratchet
         language: system
         # RATCHET, not the fail-closed CLI gate. The trust_tier.tier_model
         # corpus is deliberately non-empty until the operator signs the package
@@ -235,7 +235,7 @@ repos:
 
       - id: check-contracts
         name: Check Contracts
-        entry: .venv/bin/python -m scripts.check_contracts --no-census-base
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m scripts.check_contracts --no-census-base
         language: system
         # Whole-repo check under the defer-to-CI contract above: it scans all of
         # src/elspeth, but fires locally only when the contracts package, the
@@ -258,7 +258,7 @@ repos:
       # See elspeth-6c9972ccbf Step 6 / falsification recovery.
       - id: generate-skill-inventory-check
         name: composer skill tool-inventory drift check
-        entry: .venv/bin/python scripts/cicd/generate_skill_inventory.py --check
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python scripts/cicd/generate_skill_inventory.py --check
         language: system
         pass_filenames: false
         files: ^(src/elspeth/web/composer/(skills/pipeline_composer\.md|tools/(declarations|_registry|_dispatch|blobs|generation|outputs|reports|secrets|sessions|sources|transforms)\.py)|scripts/cicd/generate_skill_inventory\.py)$
