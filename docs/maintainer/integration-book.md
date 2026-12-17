@@ -62,10 +62,14 @@ with one of them, tell the lead integrator.
    Lanes send red on base (bug fixes and behaviour changes only) and their
    scoped tests.
 4. **Reviews scaled to risk.** Review what could plausibly hold an error,
-   scoped to that risk. Product code always gets the other vendor's final
-   review, kept light for a mechanical diff. Mechanical changes outside
-   product code (pin moves, renames, dead code, docs) get the author's diff
-   check only.
+   scoped to that risk. Product code and any gate that blocks work or
+   changes state (both as section 9 defines them) always get a final review
+   from the other vendor, kept light for a mechanical diff; when only one
+   vendor is in use, from a separate agent that neither built nor
+   first-reviewed the change. Other non-mechanical changes get a risk-scaled
+   review by someone other than the author, which may be the lead's landing
+   review. Other mechanical changes (pin moves, renames, dead code, docs)
+   get the author's diff check only.
 5. **Justify and concur.** Routine destructive work on something you do not
    own or cannot cheaply undo needs a stated case and an independent
    concurrence, in full, never shortened (section 8).
@@ -1718,13 +1722,25 @@ Every brief names:
 
 - Brief a reviewer with the code, not with your conclusion. Review is
   independent only when the context is.
-- Review scaled to risk. Product code always gets the other vendor's final
-  review, kept light for a mechanical diff. Mechanical changes outside
-  product code (pin moves, renames, dead code, docs) get the author's diff
-  check only, with no review file. A risk review
-  is written to a file. The reviewer must not edit; when the reviewer can
-  write, hash the diff before and after (`git diff HEAD | sha256sum`), and a
-  changed hash voids the review.
+- Review scaled to risk. [M 2026-12-14] Generally, a final review comes
+  from a different vendor from the author's. [I] Product code is the shipped
+  package `src/elspeth`, plus `elspeth-lints/src` where it gates the
+  product; test files are outside it wherever they sit, including the
+  frontend `*.test.ts(x)` files under `src/elspeth`. Product code, and any
+  gate that blocks work or changes state wherever it lives (tests, scripts
+  or tooling), always gets that final review, kept light for a mechanical
+  diff. When only one
+  vendor is in use, the final review comes from a separate agent that
+  neither built nor first-reviewed the change. Any other non-mechanical
+  change (tests, agent tooling, scripts) gets a risk-scaled review by
+  someone other than the author, which may be the lead's landing review.
+  Any other mechanical change (pin moves, renames, dead code, docs) gets
+  the author's diff check only, with no review file. A review agent's risk
+  review is written to a file. [I] When the lead's landing review is the
+  one used, the lead's landing record counts as the review file when it
+  names the sha, the checks run and the findings. The reviewer must not
+  edit; when the reviewer can write, hash the diff before and after
+  (`git diff HEAD | sha256sum`), and a changed hash voids the review.
 - Treat a subagent's decisive claims as claims. Verify them from the evidence
   before you hand off. Record each finding as CONFIRMED or REJECTED with
   evidence; only confirmed findings get a fix round.
@@ -1943,8 +1959,12 @@ and there are no tutorial-special paths. Read them there.
       codes from files.
 - [ ] Risk-reviewed change: review done, findings settled as closed or
       open (section 9), and the diff hash unchanged if the reviewer could
-      write. Mechanical change outside product code: your own diff check.
-      Product code, mechanical or not: the other vendor's final review.
+      write. Product code or a blocking gate (section 9), mechanical or
+      not: the final review from the other vendor, or under one vendor from
+      a separate agent that neither built nor first-reviewed it. Other
+      non-mechanical change: a risk review by someone other than you, or
+      named in the HANDOFF as left to the lead's landing review. Other
+      mechanical change: your own diff check.
 - [ ] Commit messages checked against section 10.
 - [ ] `HANDOFF.md` complete (section 5): the six items.
 - [ ] Basetemps pruned on green; no stray processes.
