@@ -1273,7 +1273,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "The plugin cannot use this node type, trigger or output mode. A collector has no aggregation flush window.",
         "Check list_transforms and get_plugin_schema. Resubmit the complete set_pipeline proposal using row-level transforms. "
         "Keep collector scope and wiring. Use a batch-aware collector needing no flush window and omit trigger, output_mode and on_error. "
-        "To retain the refused plugin, wire it downstream outside all bound regions as an aggregation with explicit on_error. "
+        "To retain the refused plugin, wire it downstream outside all bound regions as node_type='aggregation' with explicit on_error. "
         "Use output_mode='transform' unless aggregation_output_modes lists passthrough (one row per buffered row). "
         f"{_AGGREGATION_TRIGGER_FIX}",
     ),

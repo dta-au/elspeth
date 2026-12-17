@@ -2850,9 +2850,15 @@ def _runtime_connection_targets(
     return targets
 
 
+# Node kinds that declare their inbound wiring through ``branches`` rather than
+# the scalar ``input``. The frontend's FAN_IN_NODE_TYPES mirrors this tuple, and
+# test_graph_topology_parity imports it to check the two agree.
+_FAN_IN_NODE_TYPES: Final[tuple[str, ...]] = ("coalesce", "row_union")
+
+
 def _runtime_node_input_connections(node: NodeSpec) -> tuple[str, ...]:
     """Return a node's input connections, including identity branches for barriers."""
-    return _coalesce_branch_connections(node.branches) if node.node_type in ("coalesce", "row_union") else (node.input,)
+    return _coalesce_branch_connections(node.branches) if node.node_type in _FAN_IN_NODE_TYPES else (node.input,)
 
 
 def _runtime_consumer_connections(nodes: tuple[NodeSpec, ...]) -> set[str]:
@@ -2909,7 +2915,7 @@ def _runtime_connection_lineage(
         producer_node = resolver.get_node(producer.producer_id)
         if producer_node is None:
             return False, frozenset()
-        if producer_node.node_type in ("coalesce", "row_union"):
+        if producer_node.node_type in _FAN_IN_NODE_TYPES:
             dependencies = _coalesce_branch_connections(producer_node.branches)
             if not dependencies:
                 return False, frozenset()
@@ -3062,7 +3068,7 @@ def _closer_backward_reach_connections(nodes: tuple[NodeSpec, ...], closer_node:
                 continue
             seen_node_ids.add(node.id)
             changed = True
-            inputs = _coalesce_branch_connections(node.branches) if node.node_type in ("coalesce", "row_union") else (node.input,)
+            inputs = _coalesce_branch_connections(node.branches) if node.node_type in _FAN_IN_NODE_TYPES else (node.input,)
             target_connections.update(inputs)
     return target_connections
 
@@ -3114,7 +3120,7 @@ def _fork_branch_reaches_sink_before_closer(
         for node in nodes:
             if node.id in visited_node_ids:
                 continue
-            inputs = _coalesce_branch_connections(node.branches) if node.node_type in ("coalesce", "row_union") else (node.input,)
+            inputs = _coalesce_branch_connections(node.branches) if node.node_type in _FAN_IN_NODE_TYPES else (node.input,)
             if reachable_connections.isdisjoint(inputs):
                 continue
             visited_node_ids.add(node.id)
@@ -3215,7 +3221,7 @@ def _node_topology_cycle(nodes: tuple[NodeSpec, ...]) -> tuple[str, ...] | None:
         # a queue carve-out in the same commit.
         if node.node_type == "queue":
             continue
-        inputs = _coalesce_branch_connections(node.branches) if node.node_type in ("coalesce", "row_union") else (node.input,)
+        inputs = _coalesce_branch_connections(node.branches) if node.node_type in _FAN_IN_NODE_TYPES else (node.input,)
         for connection in inputs:
             if connection is not None:
                 consumers_by_connection.setdefault(connection, []).append(node.id)
@@ -8436,7 +8442,7 @@ def _check_schema_contracts(
         return resolution
 
     def _node_input_connections(node: NodeSpec) -> tuple[str, ...]:
-        return _coalesce_branch_connections(node.branches) if node.node_type in ("coalesce", "row_union") else (node.input,)
+        return _coalesce_branch_connections(node.branches) if node.node_type in _FAN_IN_NODE_TYPES else (node.input,)
 
     def _publishes_live(entry: ProducerEntry, connection: str) -> bool:
         """Whether the producer delivers ROWS on ``connection`` — success, a route or a fork, never ``on_error``.
