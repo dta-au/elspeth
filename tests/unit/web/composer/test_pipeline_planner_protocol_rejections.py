@@ -271,6 +271,34 @@ async def test_unusable_hatch_turn_reraises_the_original_exhaustion(
     assert hatch_attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hatch", [False, True], ids=["primary", "hatch"])
+async def test_unexpected_recovery_parser_error_escapes_planner(tmp_path: Path, tool_context: ToolContext, hatch: bool) -> None:
+    recovery = _response(("handoff_to_user", {"action": "park", "message": "Please pause."}))
+    responses = (_terminal_with_sibling(tmp_path), recovery) if hatch else (recovery,)
+    completion = _ScriptedCompletion(*responses)
+    failure = TypeError("unexpected recovery parser failure")
+
+    with (
+        patch.object(pipeline_planner, "parse_recovery_tool_call", side_effect=failure) as parse_recovery,
+        pytest.raises(TypeError) as caught,
+    ):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides=_HATCH_OVERRIDES if hatch else None,
+        )
+
+    assert caught.type is TypeError
+    assert caught.value is failure
+    parse_recovery.assert_called_once()
+    assert len(completion.requests) == (2 if hatch else 1)
+    if hatch:
+        assert completion.requests[-1]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]
+
+
 # --------------------------------------------------------------------------- #
 # Parse-time malformed replies                                                 #
 # --------------------------------------------------------------------------- #
@@ -548,6 +576,52 @@ async def test_unparseable_arguments_below_cap_without_length_finish_are_rereque
     ]
     for request in completion.requests[1:]:
         assert request["messages"][-1] == {"role": "user", "content": _MALFORMED_NOTICE}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(_native_thinking_with_invalid_wire_arguments(), id="unreplayable-thinking"),
+        pytest.param(
+            _response(("list_sources", {}), ("handoff_to_user", {"action": "park", "message": "Please pause."})),
+            id="mixed-recovery",
+        ),
+        pytest.param(_malformed_recovery_response(), id="malformed-recovery"),
+        pytest.param(
+            _response(("emit_pipeline_proposal", {}), ("emit_pipeline_proposal", {})),
+            id="two-terminal-proposals",
+        ),
+    ],
+)
+async def test_repeated_protocol_refusals_exhaust_rerequests_without_dispatch(
+    tmp_path: Path, tool_context: ToolContext, response: _Response | ModelResponse
+) -> None:
+    completion = _ScriptedCompletion(response, response, response)
+    recorder = BufferingRecorder()
+
+    with (
+        patch.object(pipeline_planner, "execute_discovery_tool_with_context") as discovery,
+        pytest.raises(PipelinePlannerError) as caught,
+    ):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            model_overrides={"tool_contract_dialect": ToolContractDialect.OPENAI_STRICT},
+        )
+
+    assert caught.value.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+    assert len(completion.requests) == pipeline_planner._RESPONSE_REREQUEST_BUDGET + 1
+    assert [attempt.led_to for attempt in recorder.planner_attempts] == [
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.TERMINAL,
+    ]
+    assert all(attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE for attempt in recorder.planner_attempts)
+    discovery.assert_not_called()
+    assert recorder.invocations == ()
 
 
 @pytest.mark.asyncio

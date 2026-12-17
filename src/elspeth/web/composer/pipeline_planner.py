@@ -1610,8 +1610,11 @@ class _PlannerModelReply:
     message: Any
     calls: tuple[_ParsedToolCall, ...]
     audit: ComposerLLMCall
+    delivery: BlobDeliveryAttempt | None
     recovery_intent: GraphRecoveryIntent | None
-    protocol_error: PipelinePlannerError | CredentialMaterialRefused | None
+    protocol_refusal: PipelinePlannerError | None
+    credential_refusal: CredentialMaterialRefused | None
+    preflight_error: Exception | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2050,20 +2053,22 @@ def _unusable_response_error(message: str, notice: str) -> PipelinePlannerError:
     return error
 
 
-def _parse_planner_recovery_control(calls: tuple[_ParsedToolCall, ...]) -> GraphRecoveryIntent | None:
+def _parse_planner_recovery_control(calls: tuple[_ParsedToolCall, ...]) -> tuple[GraphRecoveryIntent | None, PipelinePlannerError | None]:
     recovery_call = next((call for call in calls if call.name in PLANNER_RECOVERY_TOOL_NAMES), None)
     if recovery_call is None:
-        return None
+        return None, None
     if len(calls) != 1:
-        raise _unusable_response_error(
+        return None, _unusable_response_error(
             "recovery control must be the only tool call", _recovery_control_not_alone_notice(recovery_call.name)
         )
     try:
         recovery_intent = parse_recovery_tool_call(recovery_call.name, recovery_call.arguments, recovery_call.call_id)
     except ValueError as exc:
-        raise _unusable_response_error("recovery control arguments are malformed", _malformed_response_notice()) from exc
+        refusal = _unusable_response_error("recovery control arguments are malformed", _malformed_response_notice())
+        refusal.__cause__ = exc
+        return None, refusal
     assert recovery_intent is not None
-    return recovery_intent
+    return recovery_intent, None
 
 
 def _escape_hatch_notice() -> str:
@@ -2086,9 +2091,10 @@ def _escape_hatch_notice() -> str:
     )
 
 
-def _require_replayable_tool_calls(calls: tuple[_ParsedToolCall, ...], *, has_native_thinking: bool) -> None:
+def _replayability_refusal(calls: tuple[_ParsedToolCall, ...], *, has_native_thinking: bool) -> PipelinePlannerError | None:
     if has_native_thinking and any(call.wire_error is not None for call in calls):
-        raise _unusable_response_error("Native thinking cannot be replayed with rewritten tool arguments", _malformed_response_notice())
+        return _unusable_response_error("Native thinking cannot be replayed with rewritten tool arguments", _malformed_response_notice())
+    return None
 
 
 def _assistant_tool_calls_message(message: Any, calls: tuple[_ParsedToolCall, ...], *, thinking_blocks: object = None) -> dict[str, Any]:
@@ -2121,7 +2127,9 @@ def _assistant_tool_calls_message(message: Any, calls: tuple[_ParsedToolCall, ..
         },
         thinking_blocks,
     )
-    _require_replayable_tool_calls(calls, has_native_thinking="thinking_blocks" in replay)
+    refusal = _replayability_refusal(calls, has_native_thinking="thinking_blocks" in replay)
+    if refusal is not None:
+        raise refusal
     return replay
 
 
@@ -3837,8 +3845,6 @@ async def _plan_pipeline_inner(
         selected_schema_contracts.append(contract_payload)
         return contract_payload
 
-    pending_delivery: BlobDeliveryAttempt | None = None
-
     async def call_model_body(
         *,
         model_override: str | None = None,
@@ -3849,8 +3855,7 @@ async def _plan_pipeline_inner(
         provider_custody: ProviderCallCustody | None = None,
         shed_all_history: bool = False,
     ) -> _PlannerModelReply:
-        nonlocal total_calls, total_cost, pending_delivery
-        pending_delivery = None
+        nonlocal total_calls, total_cost
         effective_model = model_override or model_config.model_identifier
         effective_pricing_model = model_config.escape_hatch_pricing_model if model_override is not None else model_config.pricing_model
         # Endpoint affordance: select by the SAME condition that selects
@@ -4504,25 +4509,40 @@ async def _plan_pipeline_inner(
                     ) from exc
                 raise
             message, calls = parsed_response
-            protocol_error: PipelinePlannerError | CredentialMaterialRefused | None = None
+            protocol_refusal = None
+            credential_refusal = None
+            preflight_error = None
             recovery_intent = None
             try:
-                recovery_intent = _parse_planner_recovery_control(calls)
+                recovery_intent, protocol_refusal = _parse_planner_recovery_control(calls)
                 # Reject before transcript admission or dispatch so a discarded
                 # reply can never reach either the primary or hatch replay.
-                _require_replayable_tool_calls(
-                    calls, has_native_thinking=type(call.thinking_blocks) is tuple and bool(call.thinking_blocks)
-                )
-            except (PipelinePlannerError, CredentialMaterialRefused) as exc:
-                protocol_error = exc
+                if protocol_refusal is None:
+                    protocol_refusal = _replayability_refusal(
+                        calls, has_native_thinking=type(call.thinking_blocks) is tuple and bool(call.thinking_blocks)
+                    )
+            except CredentialMaterialRefused as exc:
+                credential_refusal = exc
+            except Exception as exc:
+                # Carry the original error through custody settlement so it
+                # can be raised outside the hatch's model-failure handler.
+                preflight_error = exc
             finally:
-                if isinstance(protocol_error, PipelinePlannerError):
-                    record_response_call(call, protocol_error.code)
+                if protocol_refusal is not None:
+                    record_response_call(call, protocol_refusal.code)
                 else:
                     record_response_with_transcript(call, None)
                 begin_response_attempt(call, calls)
-            pending_delivery = delivery
-            return _PlannerModelReply(message, calls, call, recovery_intent, protocol_error)
+            return _PlannerModelReply(
+                message=message,
+                calls=calls,
+                audit=call,
+                delivery=delivery,
+                recovery_intent=recovery_intent,
+                protocol_refusal=protocol_refusal,
+                credential_refusal=credential_refusal,
+                preflight_error=preflight_error,
+            )
         raise AssertionError("provider attempt loop exited without return or exception")
 
     @quota_provider_calls
@@ -4570,10 +4590,12 @@ async def _plan_pipeline_inner(
                         attempt_phase_hint=attempt_phase_hint,
                         provider_custody=provider_custody,
                     )
+        if result.preflight_error is not None:
+            return result
         # Body success is insufficient: owned settlement must have unwound.
-        if turn_evidence is not None and pending_delivery is not None:
-            turn_evidence.confirm_delivery(pending_delivery, recorder.llm_calls)
-        if not isinstance(result.protocol_error, PipelinePlannerError):
+        if turn_evidence is not None and result.delivery is not None:
+            turn_evidence.confirm_delivery(result.delivery, recorder.llm_calls)
+        if result.protocol_refusal is None:
             transcript_owner.admit_provider_reply(result.audit.call_id)
         # The result must have reached a successful physical round. A schema
         # merely read or staged before a request/guard refusal is not loaded.
@@ -4690,8 +4712,8 @@ async def _plan_pipeline_inner(
                         else model_config.discovery_reasoning_effort
                     ),
                 )
-            if isinstance(reply.protocol_error, PipelinePlannerError):
-                raise reply.protocol_error
+            if reply.protocol_refusal is not None:
+                raise reply.protocol_refusal
         except PipelinePlannerError as exc:
             if exc.code == ComposerPlannerCode.TIMEOUT.value and _planner_deadline_time() >= deadline:
                 # A spent operation budget takes precedence over the hatch's
@@ -4795,8 +4817,10 @@ async def _plan_pipeline_inner(
                 assert hatch_error is not None
                 raise hatch_error from None
             raise
-        if isinstance(reply.protocol_error, CredentialMaterialRefused):
-            raise reply.protocol_error
+        if reply.preflight_error is not None:
+            raise reply.preflight_error
+        if reply.credential_refusal is not None:
+            raise reply.credential_refusal
         message, calls, audited_call = reply.message, reply.calls, reply.audit
         if reply.recovery_intent is not None:
             trail.finish_attempt(

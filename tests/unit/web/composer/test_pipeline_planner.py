@@ -7167,7 +7167,7 @@ async def test_planner_blob_pages_require_owned_admitted_delivery(tmp_path: Path
                 max_cumulative_provider_cost=Decimal("0.015") if delivery == "cost_refused" else Decimal("1"),
             )
             if delivery in ("cost_refused", "malformed"):
-                with pytest.raises(PipelinePlannerError):
+                with pytest.raises(PipelinePlannerError) as caught:
                     await _plan(
                         tmp_path=tmp_path,
                         tool_context=tool_context,
@@ -7178,6 +7178,13 @@ async def test_planner_blob_pages_require_owned_admitted_delivery(tmp_path: Path
                         budget=budget,
                         turn_evidence=evidence,
                     )
+                if delivery == "malformed":
+                    assert caught.value.planner_code is ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED
+                    malformed_attempt = recorder.planner_attempts[-1]
+                    assert malformed_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+                    assert malformed_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+                else:
+                    assert caught.value.planner_code is ComposerPlannerCode.COST_CAP_EXCEEDED
             else:
                 await _plan(
                     tmp_path=tmp_path,
@@ -7289,8 +7296,12 @@ async def test_planner_inspect_source_metadata_reaches_actual_end_only_after_del
                 "intent": intent,
             }
             if delivery == "malformed":
-                with pytest.raises(PipelinePlannerError):
+                with pytest.raises(PipelinePlannerError) as caught:
                     await _plan(**arguments)
+                assert caught.value.planner_code is ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED
+                malformed_attempt = recorder.planner_attempts[-1]
+                assert malformed_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+                assert malformed_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
             else:
                 await _plan(**arguments)
             assert len(completion.requests) == 2
@@ -10314,7 +10325,7 @@ async def test_malformed_tool_call_exhaustion_preserves_physical_and_semantic_au
         assert attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
         assert attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
         assert attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
-    assert vars(excinfo.value)["planner_attempts"] == attempts
+    assert excinfo.value.__dict__["planner_attempts"] == attempts
 
 
 @pytest.mark.asyncio
