@@ -14,7 +14,7 @@ guarantees on SQLite.
 
 PRAGMA discipline mirrors ``core/landscape/database.py:_configure_sqlite``:
 both Tier 1 databases (Landscape and session) use the same WAL + FK +
-busy_timeout + synchronous=NORMAL settings.
+busy_timeout + synchronous=FULL settings.
 """
 
 from __future__ import annotations
@@ -64,14 +64,14 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
 
     - ``foreign_keys=ON`` — Tier 1 referential integrity.
     - ``journal_mode=WAL`` — concurrent-read tolerance under writer load.
-    - ``synchronous=NORMAL`` — WAL-paired durability/perf tradeoff matching
-      the Landscape DB; safe with WAL because the WAL itself is fsynced.
+    - ``synchronous=FULL`` — WAL keeps the database consistent after a crash.
+      FULL also syncs acknowledged commits so they survive power loss on
+      storage that honours sync requests.
     - ``busy_timeout=5000`` — survive transient contention without
       raising ``SQLITE_BUSY`` to the application layer.
 
-    If FK enforcement or WAL mode is not active on a file-backed DB,
-    raises ``RuntimeError`` rather than returning a Tier 1 engine that
-    silently weakens its own guarantees.
+    Raises ``RuntimeError`` if SQLite rejects FK enforcement, WAL mode on a
+    writable file database, or full sync on a writable connection.
 
     The WAL probe is gated to file-backed DBs because SQLite's
     ``:memory:`` databases cannot enter WAL — they report
@@ -135,7 +135,7 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
                 cursor.execute("PRAGMA query_only=ON")
             else:
                 cursor.execute("PRAGMA journal_mode=WAL")
-            cursor.execute("PRAGMA synchronous=NORMAL")
+                cursor.execute("PRAGMA synchronous=FULL")
             cursor.execute("PRAGMA busy_timeout=5000")
         finally:
             cursor.close()
@@ -182,11 +182,18 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
     with engine.connect() as conn:
         foreign_keys = conn.execute(text("PRAGMA foreign_keys")).scalar_one()
         journal_mode = conn.execute(text("PRAGMA journal_mode")).scalar_one()
+        synchronous = conn.execute(text("PRAGMA synchronous")).scalar_one() if not read_only else None
     if foreign_keys != 1:
         raise RuntimeError(
             f"Session engine {engine.url!r} rejected PRAGMA foreign_keys=ON "
             f"(got {foreign_keys!r}). Refusing to start — Tier 1 integrity requires "
             f"foreign-key enforcement on SQLite."
+        )
+    if not read_only and synchronous != 2:
+        engine.dispose()
+        raise RuntimeError(
+            f"Session engine {engine.url!r} rejected PRAGMA synchronous=FULL "
+            f"(got {synchronous!r}). Refusing to start — writable SQLite connections require full sync."
         )
     # WAL mode is meaningless on ``:memory:`` databases — SQLite reports
     # ``journal_mode='memory'`` and there is no on-disk file to journal

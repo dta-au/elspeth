@@ -114,9 +114,18 @@ def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
         "foreign_keys": 1,
         "journal_mode": "wal",
         "busy_timeout": 5000,
-        "synchronous": 1,
+        "synchronous": 2,
     }
     assert second == first
+
+
+def test_create_session_engine_sets_full_sync_on_memory_db() -> None:
+    engine = create_session_engine("sqlite:///:memory:")
+    try:
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+    finally:
+        engine.dispose()
 
 
 def _attach_trace(engine: Engine) -> list[str]:

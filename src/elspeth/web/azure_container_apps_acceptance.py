@@ -30,6 +30,8 @@ from uuid import UUID
 
 from sqlalchemy import Engine, create_engine, text
 
+from elspeth.core.sqlite import install_sqlite_full_sync
+
 from ._acceptance_common.compatibility_gate import compatibility_record_gate
 from ._acceptance_common.compatibility_gate import main as _compatibility_gate_main
 from ._acceptance_common.errors import (
@@ -198,7 +200,9 @@ def _required_env(env: Mapping[str, str], name: str) -> str:
 
 
 def _engine(env: Mapping[str, str], name: str) -> Engine:
-    return create_engine(_required_env(env, name), pool_pre_ping=True)
+    engine = create_engine(_required_env(env, name), pool_pre_ping=True)
+    install_sqlite_full_sync(engine)
+    return engine
 
 
 def _session_factory(engine: Engine) -> Callable[[], SqlSession]:

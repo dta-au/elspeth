@@ -256,6 +256,7 @@ class RateLimiter:
         if persistence_path:
             Path(persistence_path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._conn = sqlite3.connect(persistence_path, check_same_thread=False)
+            self._conn.execute("PRAGMA synchronous=FULL")
             table_name = f"ratelimit_{name}"
             self._conn.execute(SQLiteQueries.CREATE_BUCKET_TABLE.format(table=table_name))
             self._conn.commit()

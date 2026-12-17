@@ -22,6 +22,7 @@ from sqlalchemy.engine import make_url
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.landscape.database import SchemaCompatibilityError, additive_index_upgrade_guidance
+from elspeth.core.sqlite import install_sqlite_full_sync
 from elspeth.web import aws_rds_trust
 from elspeth.web.config import WebSettings
 from elspeth.web.deployment_contract import (
@@ -344,7 +345,9 @@ def _build_engine(label: str, raw_url: str) -> Engine:
     if label == "session_schema":
         return create_session_engine(raw_url, **kwargs)
     if label == "landscape_schema":
-        return create_engine(raw_url, **kwargs)
+        engine = create_engine(raw_url, **kwargs)
+        install_sqlite_full_sync(engine)
+        return engine
     raise ValueError("unknown doctor schema label")
 
 

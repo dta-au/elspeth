@@ -1,0 +1,119 @@
+"""Read back full sync on SQLite connections whose prior setting was implicit."""
+
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+import sqlalchemy
+from sqlalchemy import Engine, event
+from typer.testing import CliRunner
+
+from elspeth.core.rate_limit.limiter import RateLimiter
+from elspeth.web import azure_container_apps_acceptance, doctor, readiness
+from elspeth.web.auth import local, local_schema
+from elspeth.web.schema_probe import SchemaState
+
+
+def _assert_full_sync(connection: sqlite3.Connection) -> None:
+    assert connection.execute("PRAGMA synchronous").fetchone() == (2,)
+
+
+def _check_full_sync_and_negative_control(connection: sqlite3.Connection) -> None:
+    _assert_full_sync(connection)
+    connection.execute("PRAGMA synchronous=NORMAL")
+    try:
+        with pytest.raises(AssertionError):
+            _assert_full_sync(connection)
+    finally:
+        connection.execute("PRAGMA synchronous=FULL")
+
+
+def test_persistent_rate_limiter_connection_has_full_sync(tmp_path: Path) -> None:
+    limiter = RateLimiter("sync_guard", 10, persistence_path=str(tmp_path / "limiter.db"))
+    try:
+        assert limiter._conn is not None
+        _check_full_sync_and_negative_control(limiter._conn)
+    finally:
+        limiter.close()
+
+
+def test_writable_local_auth_connection_has_full_sync(tmp_path: Path) -> None:
+    with closing(local._connect_owner_only_database(tmp_path / "auth.db")) as connection:
+        _check_full_sync_and_negative_control(connection)
+
+
+def test_local_auth_reference_catalogue_has_full_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    create_schema = local_schema.create_local_auth_schema
+    checked: list[None] = []
+
+    def check_reference_schema_connection(reference: sqlite3.Connection) -> None:
+        _check_full_sync_and_negative_control(reference)
+        checked.append(None)
+        create_schema(reference)
+
+    with closing(sqlite3.connect(":memory:")) as existing:
+        create_schema(existing)
+        monkeypatch.setattr(local_schema, "create_local_auth_schema", check_reference_schema_connection)
+        assert local_schema.admit_local_auth_schema(existing) is False
+    assert checked == [None]
+
+
+def test_cli_health_sqlite_connection_has_full_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.cli import app
+
+    url = f"sqlite:///{tmp_path / 'health.db'}"
+    engine = sqlalchemy.create_engine(url)
+    checked: list[None] = []
+
+    @event.listens_for(engine, "checkout")
+    def check_health_connection(connection: sqlite3.Connection, record: object, proxy: object) -> None:
+        _check_full_sync_and_negative_control(connection)
+        checked.append(None)
+
+    def health_engine(db_url: str) -> Engine:
+        assert db_url == url
+        return engine
+
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setattr(sqlalchemy, "create_engine", health_engine)
+    try:
+        result = CliRunner().invoke(app, ["health", "--json", "--skip-web"])
+        assert json.loads(result.stdout)["checks"]["database"] == {"status": "ok", "value": "connected"}
+        assert checked == [None]
+    finally:
+        engine.dispose()
+
+
+def test_readiness_landscape_sqlite_connection_has_full_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def inspect_connection(conn: sqlalchemy.Connection) -> SchemaState:
+        raw = conn.connection.driver_connection
+        assert isinstance(raw, sqlite3.Connection)
+        _check_full_sync_and_negative_control(raw)
+        return SchemaState.CURRENT
+
+    monkeypatch.setattr(readiness, "probe_landscape_schema", inspect_connection)
+    checks = readiness._owned_database_check(
+        f"sqlite:///{tmp_path / 'readiness.db'}", kind="landscape", schema_verdicts=readiness.SchemaShapeVerdicts()
+    )
+    assert checks[1].ok
+
+
+def _check_engine_connection(engine: Engine) -> None:
+    try:
+        with engine.connect() as conn:
+            raw = conn.connection.driver_connection
+            assert isinstance(raw, sqlite3.Connection)
+            _check_full_sync_and_negative_control(raw)
+    finally:
+        engine.dispose()
+
+
+def test_doctor_landscape_sqlite_connection_has_full_sync(tmp_path: Path) -> None:
+    _check_engine_connection(doctor._build_engine("landscape_schema", f"sqlite:///{tmp_path / 'doctor.db'}"))
+
+
+def test_azure_acceptance_sqlite_connection_has_full_sync(tmp_path: Path) -> None:
+    key = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
+    _check_engine_connection(azure_container_apps_acceptance._engine({key: f"sqlite:///{tmp_path / 'acceptance.db'}"}, key))

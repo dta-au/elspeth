@@ -133,9 +133,10 @@ class TestSQLCipherCreateAndRead:
 
 
 class TestSQLCipherPragmaOrdering:
-    """PRAGMA key must execute before WAL/FK/busy_timeout."""
+    """PRAGMA key must execute before the other connection PRAGMAs."""
 
-    def test_sqlcipher_pragma_key_first(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("use_constructor", [False, True], ids=["from-url", "constructor"])
+    def test_sqlcipher_pragma_key_first(self, tmp_path: Path, use_constructor: bool) -> None:
         """Verify that PRAGMA key runs before other PRAGMAs by checking
         that WAL mode is active (which requires a valid connection)."""
         from elspeth.core.landscape.database import LandscapeDB
@@ -143,7 +144,8 @@ class TestSQLCipherPragmaOrdering:
         db_path = tmp_path / "pragma_order.db"
         passphrase = "pragma-test"
 
-        db = LandscapeDB.from_url(f"sqlite:///{db_path}", passphrase=passphrase)
+        open_db = LandscapeDB if use_constructor else LandscapeDB.from_url
+        db = open_db(f"sqlite:///{db_path}", passphrase=passphrase)
         try:
             # If PRAGMA key wasn't first, the WAL/FK PRAGMAs would have
             # failed and this query would fail too
@@ -153,6 +155,7 @@ class TestSQLCipherPragmaOrdering:
                 result = conn.execute(text("PRAGMA journal_mode")).fetchone()
                 assert result is not None
                 assert result[0] == "wal"
+                assert conn.execute(text("PRAGMA synchronous")).scalar_one() == 2
         finally:
             db.close()
 

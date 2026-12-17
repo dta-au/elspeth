@@ -3,7 +3,7 @@
 The token scheduler (``TokenSchedulerRepository``) persists its work queue in
 ``token_work_items`` / ``scheduler_events`` and depends on four SQLite PRAGMA
 invariants for correctness: ``journal_mode=WAL`` (writer/reader concurrency),
-``synchronous=NORMAL`` (crash-safe WAL pairing), ``foreign_keys=ON``
+``synchronous=FULL`` (power-loss durability), ``foreign_keys=ON``
 (composite-FK run ownership actually enforced), and ``busy_timeout=5000``
 (claim races wait instead of failing fast).  ``LandscapeDB._configure_sqlite``
 applies them per-connection and ``_verify_sqlite_pragmas`` probe-and-asserts
@@ -151,7 +151,7 @@ def _enqueue_one_ready(repo: TokenSchedulerRepository, *, now: datetime) -> Toke
 
 def _assert_pragma_contract(conn: Connection) -> None:
     assert conn.execute(text("PRAGMA journal_mode")).scalar_one() == "wal"
-    assert conn.execute(text("PRAGMA synchronous")).scalar_one() == 1
+    assert conn.execute(text("PRAGMA synchronous")).scalar_one() == 2
     assert conn.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
     assert conn.execute(text("PRAGMA busy_timeout")).scalar_one() == 5000
 
