@@ -1,8 +1,7 @@
-"""The architecture scans' parent-link helpers must not write onto CPython's shared AST context nodes.
+"""The architecture scans must leave CPython's shared AST contexts and operators untouched.
 
-``ast.parse`` reuses one ``Load``/``Store``/``Del`` instance across every tree it builds. A parent link
-written onto one of them points every later tree in the process at the scanned tree, so a later
-``copy.deepcopy`` of an unrelated tree follows it and can exhaust the recursion limit.
+``ast.parse`` reuses one instance of each such kind across trees. A parent link on
+one of them can send ``copy.deepcopy`` into unrelated trees and exhaust the recursion limit.
 """
 
 from __future__ import annotations
@@ -19,32 +18,62 @@ _HELPERS: dict[str, tuple[Callable[[ast.AST], None], str]] = {
     "inventory": (attach_inventory_parents, "_inventory_parent"),
 }
 
+_SHARED_BASES = (ast.expr_context, ast.boolop, ast.operator, ast.unaryop, ast.cmpop)
+_SOURCE = """\
+value = source.field
+del value
+a and b or not c
++a - -b + ~c
+a * b @ c / d // e % f ** g
+a << b >> c & d ^ e | f
+a == b != c < d <= e > f >= g is h is not i in j not in k
+for item in items:
+    pass
+    break
+    continue
+"""
 
-def _shared_contexts() -> tuple[ast.expr_context, ...]:
-    tree = ast.parse("x = y\ndel z")
-    assign = tree.body[0]
-    delete = tree.body[1]
-    assert isinstance(assign, ast.Assign) and isinstance(delete, ast.Delete)
-    target, value, deleted = assign.targets[0], assign.value, delete.targets[0]
-    assert isinstance(target, ast.Name) and isinstance(value, ast.Name) and isinstance(deleted, ast.Name)
-    return (value.ctx, target.ctx, deleted.ctx)
+
+def _shared_nodes(tree: ast.Module) -> dict[type[ast.AST], ast.AST]:
+    return {type(node): node for node in ast.walk(tree) if isinstance(node, _SHARED_BASES)}
 
 
 @pytest.mark.parametrize("helper", sorted(_HELPERS))
 def test_parent_links_stay_inside_the_scanned_tree(helper: str) -> None:
     attach, attribute = _HELPERS[helper]
-    scanned = ast.parse("value = source.field\nother = value\ndel other")
+    expected = {
+        cls
+        for cls in vars(ast).values()
+        if isinstance(cls, type)
+        and issubclass(cls, _SHARED_BASES)
+        and cls not in _SHARED_BASES
+        # These legacy context classes are unused by the Python 3 grammar.
+        and cls.__name__ not in {"AugLoad", "AugStore", "Param"}
+    }
+    scanned = ast.parse(_SOURCE)
+    shared = _shared_nodes(scanned)
+    fresh = _shared_nodes(ast.parse(_SOURCE))
+    assert shared.keys() == expected
+    for cls, node in shared.items():
+        assert node is fresh[cls], cls.__name__
+
+    before = {node: vars(node).copy() for node in shared.values()}
     try:
         attach(scanned)
-        fresh = ast.parse("x").body[0]
-        assert isinstance(fresh, ast.Expr) and isinstance(fresh.value, ast.Name)
-        assert attribute not in vars(fresh.value.ctx)
-        for shared in _shared_contexts():
-            assert attribute not in vars(shared)
+        for node, state in before.items():
+            assert vars(node) == state, f"{helper} changed shared ast.{type(node).__name__}"
+            assert vars(node).keys() <= set(node._fields + node._attributes), type(node).__name__
         # Control: the helper still links the scanned tree's own nodes.
         field = next(node for node in ast.walk(scanned) if isinstance(node, ast.Attribute))
-        assert isinstance(vars(field)[attribute], ast.Assign)
+        assert vars(field)[attribute] is scanned.body[0]
+        # Control: field-less statements are not shared, so they keep their links.
+        loop = scanned.body[-1]
+        assert isinstance(loop, ast.For)
+        for statement in loop.body:
+            assert not statement._fields
+            assert vars(statement).get(attribute) is loop, type(statement).__name__
     finally:
         # Keep a failing run from contaminating the rest of the worker.
-        for shared in _shared_contexts():
-            vars(shared).pop(attribute, None)
+        for node, state in before.items():
+            vars(node).clear()
+            vars(node).update(state)

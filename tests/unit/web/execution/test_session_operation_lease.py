@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import copy
 import faulthandler
 import inspect
 import json
@@ -5374,7 +5373,7 @@ def test_recovery_settlement_callback_runs_only_while_the_caller_owns_the_lease(
         handler.body[0] = refusal_if.body[0]
     elif mutation == "third_handler":
         admitted_restore = statement_index("if restored is None:")
-        recovery.body.insert(admitted_restore + 1, copy.deepcopy(recovery.body[admitted_restore]))
+        recovery.body.insert(admitted_restore + 1, copy_ast_fields(recovery.body[admitted_restore]))
     elif mutation == "passes_lease":
         callback_calls[0].args.append(ast.Name(id="session_operation_lease", ctx=ast.Load()))
     elif mutation == "scheduled_call":
