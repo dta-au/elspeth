@@ -187,7 +187,6 @@ fi
 if [ -x "$PY" ]; then
     UVRC=0
     UVCHK="$("$PY" -I - "$ROOT" 2>&1 <<'PYUV'
-import glob
 import os
 import re
 import sys
@@ -205,7 +204,10 @@ built_by = re.search(r"^uv = (\S+)$", cfg, re.M)
 if built_by is None:
     sys.exit(f"{venv}/pyvenv.cfg records no uv version: the venv was not built by uv")
 pins = []
-for path in sorted(glob.glob(os.path.join(root, ".github", "workflows", "*.y*ml"))):
+workflows = os.path.join(root, ".github", "workflows")
+# os.listdir, not glob: a checkout path with [ or ] would be read as a glob pattern and match nothing.
+names = sorted(n for n in os.listdir(workflows) if n.endswith((".yml", ".yaml"))) if os.path.isdir(workflows) else []
+for path in (os.path.join(workflows, n) for n in names):
     with open(path, encoding="utf-8") as f:
         workflow = yaml.safe_load(f) or {}
     workflow_env = workflow.get("env") or {}

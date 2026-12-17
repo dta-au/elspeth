@@ -28,11 +28,17 @@ The built-in registry currently covers:
 
 ## Local Usage
 
-Run every registered rule through `uv` from the repository root:
+Run every registered rule through `uv` from the repository root. Without the
+judge-metadata signing key, select the keyless diagnostic mode, or the
+tier-model allowlist cannot be loaded and the command exits 2:
 
 ```bash
-uv run elspeth-lints check --rules all --root src/elspeth --repo-root .
+ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
+  uv run elspeth-lints check --rules all --root src/elspeth --repo-root .
 ```
+
+Shape-only verification cannot detect forged judge metadata, so a keyless run
+is a diagnostic: signed allowlist clearance needs an operator run with the key.
 
 For a smaller local smoke check, pass changed files explicitly:
 

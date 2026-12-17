@@ -31,6 +31,27 @@ def _git(repo: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
 
 
+def _venv_uv() -> str:
+    """The uv version recorded in the running venv's pyvenv.cfg (the venv every fixture tree links)."""
+    cfg = (Path(sys.prefix) / "pyvenv.cfg").read_text(encoding="utf-8")
+    return next(line.split("=", 1)[1].strip() for line in cfg.splitlines() if line.startswith("uv ="))
+
+
+def _write_workflow(root: Path, uv_version: str) -> None:
+    workflows = root / ".github" / "workflows"
+    workflows.mkdir(parents=True, exist_ok=True)
+    (workflows / "ci.yaml").write_text(
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        f"      - uses: astral-sh/setup-uv@{'a' * 40}\n"
+        "        with:\n"
+        f'          version: "{uv_version}"\n',
+        encoding="utf-8",
+    )
+
+
 def _tree(tmp_path: Path, test_body: str) -> Path:
     """A committed tree the gate accepts: pyproject, both packages, a venv python and one test."""
     root = tmp_path / "tree"
@@ -48,6 +69,9 @@ def _tree(tmp_path: Path, test_body: str) -> Path:
     # Link the whole venv, as worktrees do: a lone python symlink outside the venv
     # does not find pyvenv.cfg, so it runs without the venv's site-packages.
     (root / ".venv").symlink_to(Path(sys.prefix), target_is_directory=True)
+    # The gate refuses a venv built by another uv than CI's, so the tree's one workflow pins the uv that built
+    # the linked venv.
+    _write_workflow(root, _venv_uv())
     (root / ".gitignore").write_text(".venv\n.pytest_cache/\n__pycache__/\n", encoding="utf-8")
     _git(root, "init", "--quiet", "--initial-branch=task")
     _git(root, "config", "user.name", "Gate Test")
@@ -343,3 +367,20 @@ def test_bad_lock_or_cores_is_refused(tmp_path: Path, flag: str, value: str, mes
     assert message in result.stdout
     assert not log_dir.exists()
     assert not (tmp_path / "absent.lock").exists()
+
+
+def test_a_venv_built_by_another_uv_than_ci_is_refused(tmp_path: Path) -> None:
+    root = _tree(tmp_path, PASSING)
+    _write_workflow(root, "0.0.1")
+    _git(root, "commit", "--quiet", "-am", "pin another uv")
+    result = _invoke_gate(root, tmp_path / "logs", "--stages", "pytest")
+    assert result.returncode == 2, result.stdout + result.stderr
+    refusal = next(line for line in result.stdout.splitlines() if line.startswith("REFUSED     : uv toolchain:"))
+    assert f"built by uv {_venv_uv()}" in refusal and "ci.yaml:test=0.0.1" in refusal
+
+
+def test_the_uv_toolchain_line_records_the_match(tmp_path: Path) -> None:
+    root = _tree(tmp_path, PASSING)
+    result = _invoke_gate(root, tmp_path / "logs", "--stages", "pytest")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"uv toolchain: venv built by uv {_venv_uv()} = all 1 setup-uv steps" in result.stdout

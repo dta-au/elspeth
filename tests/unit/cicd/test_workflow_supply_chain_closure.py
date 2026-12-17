@@ -403,20 +403,25 @@ def test_setup_uv_checksum_resolver_controls_direct_environment_and_missing_chec
     assert not all(_SHA256_RE.fullmatch(value) for value in _resolved_setup_uv_checksums(workflow))
 
 
-def _checks_root_lock(run: str) -> bool:
-    """A run block checks the ROOT lock only with a bare `uv lock --check` line (a --project line checks another one)."""
-    return "uv lock --check" in [line.strip() for line in run.splitlines()]
+def _checks_root_lock_first(run: str) -> bool:
+    """The run block's first command is a bare `uv lock --check`: the ROOT lock (a --project line checks another),
+    before anything installs or exports from it, and not inside a shell conditional."""
+    commands = [line.strip() for line in run.splitlines() if line.strip() and not line.strip().startswith("#")]
+    return bool(commands) and commands[0] == "uv lock --check"
 
 
 def test_required_ci_checks_the_root_lock_matches_pyproject() -> None:
-    audit = _one_step(_workflow(CI_WORKFLOW)["jobs"]["supply-chain-audit"], "Audit Python dependencies")["run"]
-    assert _checks_root_lock(audit), "the root uv.lock is installed --frozen, so CI must check it matches pyproject.toml"
+    step = _one_step(_workflow(CI_WORKFLOW)["jobs"]["supply-chain-audit"], "Audit Python dependencies")
+    assert step["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}", "the check must run in the root checkout"
+    assert _checks_root_lock_first(step["run"]), "the root uv.lock is installed --frozen, so CI must check it first"
 
 
-def test_root_lock_check_control_rejects_a_project_scoped_check() -> None:
-    assert _checks_root_lock("uv lock --check\nuv export --frozen")
-    assert not _checks_root_lock("uv lock --check --project gateway\nuv export --frozen")
-    assert not _checks_root_lock("uv export --frozen")
+def test_root_lock_check_control_rejects_misplaced_or_scoped_checks() -> None:
+    assert _checks_root_lock_first("uv lock --check\nuv export --frozen")
+    assert not _checks_root_lock_first("uv lock --check --project gateway\nuv export --frozen")
+    assert not _checks_root_lock_first("uv export --frozen\nuv lock --check")
+    assert not _checks_root_lock_first("if false; then\n  uv lock --check\nfi\nuv export --frozen")
+    assert not _checks_root_lock_first("uv export --frozen")
 
 
 @pytest.mark.parametrize("lock", LOCKS, ids=lambda path: str(path.relative_to(REPO_ROOT)))
