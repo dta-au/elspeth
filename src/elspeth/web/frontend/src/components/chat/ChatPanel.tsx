@@ -439,7 +439,7 @@ export function ChatPanelContent({
   // Track whether the user has scrolled up from the bottom
   function handleScroll() {
     const container = scrollContainerRef.current;
-    if (!container) return;
+    if (!container || messages.length === 0) return;
     const threshold = 40; // pixels from bottom
     const atBottom =
       container.scrollHeight - container.scrollTop - container.clientHeight <
@@ -531,15 +531,27 @@ export function ChatPanelContent({
     return rejection;
   }, [activeSessionId, composerProgress, messages, terminalComposerProgressRetired]);
 
-  // Auto-scroll to bottom when new messages arrive (unless user scrolled up).
-  // Empty sessions render template cards above the sentinel; scrolling to the
-  // bottom on first paint clips the top row of cards under the header.
+  // Reset the reused scroll container before following the new transcript.
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (container) container.scrollTop = 0;
+    setShowScrollButton(false);
+  }, [activeSessionId]);
+
+  // A refresh can clear the transcript without changing the active session.
+  useEffect(() => {
+    if (messages.length === 0) setShowScrollButton(false);
+  }, [messages.length]);
+
+  // Follow messages unless the user scrolled up. Empty sessions render
+  // template cards above the sentinel; scrolling to the bottom on first paint
+  // clips the top row of cards under the header, so an idle empty transcript
+  // stays at the top. A turn in progress is still followed.
   useEffect(() => {
     if (messages.length === 0 && !isComposing) return;
-    if (!showScrollButton) {
-      scrollTranscriptToEnd();
-    }
-  }, [messages, isComposing, showScrollButton, scrollTranscriptToEnd]);
+    if (showScrollButton) return;
+    scrollTranscriptToEnd();
+  }, [activeSessionId, messages, isComposing, showScrollButton, scrollTranscriptToEnd]);
 
   // Return focus to input when composing ends only if focus stayed in the
   // composer. Do not steal focus from proposal buttons, recovery actions, or
@@ -554,11 +566,6 @@ export function ChatPanelContent({
       inputRef.current?.focus();
     }
   }, [isComposing]);
-
-  // Reset scroll state when switching sessions
-  useEffect(() => {
-    setShowScrollButton(false);
-  }, [activeSessionId]);
 
 
 
@@ -1274,7 +1281,7 @@ export function ChatPanelContent({
 
         {/* Scroll-to-bottom button — sibling of the scrolling element, so it
             floats over the messages instead of scrolling away with them. */}
-        {showScrollButton && (
+        {messages.length > 0 && showScrollButton && (
           <Button
             onClick={scrollToBottom}
             aria-label="Scroll to bottom"
