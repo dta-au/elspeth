@@ -354,6 +354,40 @@ async def test_unexpected_recovery_parser_error_escapes_planner(tmp_path: Path, 
         assert reply["admission"] == "admitted"
 
 
+@pytest.mark.asyncio
+async def test_unexpected_recovery_parser_error_still_marks_delivered_schema(tmp_path: Path, tool_context: ToolContext) -> None:
+    recovery_arguments = {"action": "park", "message": "Please pause."}
+    completion = _ScriptedCompletion(
+        _response_with_call_id("discover-schema", "get_plugin_schema", {"plugin_type": "source", "name": "csv"}),
+        _response_with_call_id("recovery-after-schema", "handoff_to_user", recovery_arguments),
+    )
+    failure = TypeError("unexpected recovery parser failure")
+    marks: list[tuple[str, str]] = []
+    mark_rounds: list[int] = []
+
+    def mark_schema_loaded(plugin_type: str, name: str) -> None:
+        marks.append((plugin_type, name))
+        mark_rounds.append(len(completion.requests))
+
+    with (
+        patch.object(pipeline_planner, "parse_recovery_tool_call", autospec=True, side_effect=failure) as parse_recovery,
+        pytest.raises(TypeError) as caught,
+    ):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            mark_schema_loaded=mark_schema_loaded,
+            turn_evidence_initial_state=_empty_state(),
+        )
+
+    assert caught.value is failure
+    parse_recovery.assert_called_once_with("handoff_to_user", recovery_arguments, "recovery-after-schema")
+    assert len(completion.requests) == 2
+    assert marks == [("source", "csv")]
+    assert mark_rounds == [2]
+
+
 # --------------------------------------------------------------------------- #
 # Parse-time malformed replies                                                 #
 # --------------------------------------------------------------------------- #
