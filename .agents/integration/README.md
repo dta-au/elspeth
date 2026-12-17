@@ -3,9 +3,10 @@
 Tools that the integration lead, the register keeper and every agent run against a
 lane folder. `scheduler.py` and `branch-drift.sh` are read-only: they measure; they
 never merge, push, fetch, write a ref or edit a register. `checkins.py set` writes
-the check-in file it is given, and `register_edit.py` writes the register file it
-is given, and `records.py` appends to the ledger or log file it is given. None is part of the
-product: `.dockerignore` keeps this folder out of the image, and the default
+the check-in file it is given, `register_edit.py` writes the register file it
+is given, and `records.py` appends to the ledger or log file it is given.
+`booking_check.py` writes nothing. None is part of the product. `.dockerignore`
+keeps this folder out of the image, and the default
 `pytest tests/` selection does not reach it.
 
 | Tool | What it does |
@@ -15,6 +16,7 @@ product: `.dockerignore` keeps this folder out of the image, and the default
 | `checkins.py` | Updates a named agent's check-in row or lists overdue check-ins. |
 | `register_edit.py` | Updates, inserts or repairs one row in a Markdown register. |
 | `records.py` | Appends a stamped line to a ledger or a verbatim entry to a log and prints the line numbers to cite; checks that a quote occurs byte for byte. |
+| `booking_check.py` | Finds test files missing from a booking that import or patch modules changed by a branch. |
 
 The inputs and the exit codes are described in each tool's own header.
 
@@ -237,3 +239,57 @@ A ruling line that carries an embedded `RECORD (` note is refused (exit 2).
 `quote --file PATH TEXT` exits 0 only when TEXT occurs exactly, whitespace
 included. When it matches only with whitespace collapsed, it prints the exact
 line to copy and still exits 1.
+
+## booking_check.py
+
+```bash
+booking_check.py [--repo PATH] --base REF --tip REF --selection FILE [--collect]
+```
+
+`--repo` defaults to the current directory's repository. List one test file or
+pytest node ID per line in the selection file. Node IDs book the whole file.
+Blank lines and lines beginning with `#` are ignored.
+
+The checker reports changes to Python modules under `src/` and
+`elspeth-lints/src/` from the merge-base of BASE and TIP to TIP. It lists
+deleted source files separately, including in a deletion-only diff, and reads
+the Python files under `tests/` from TIP's git objects.
+
+Test file basenames match `test_*.py` or `*_test.py`. Helpers are the other
+Python files under `tests/`, with `conftest.py` handled separately.
+
+- **DIRECT** lists test files that import a changed module.
+- **ONE-HOP** lists test files that reach a changed module through one
+  helper under `tests/`, with the helper shown for each missing file.
+- **CONFTEST** lists `conftest.py` files that import a changed module or a
+  helper that does. Each entry shows its directory and the booked files in
+  that directory or below. An entry with no booked files is flagged.
+- **PATCH-TARGET** lists test files that patch a changed module by dotted
+  path. Each hit shows the file and line, patched path, and touched module. A
+  DIRECT file shows its hits under DIRECT as `also patches` notes. Missing
+  PATCH-TARGET files affect the exit code just like missing DIRECT files.
+
+The import lists count import statements, including relative imports and
+imports inside functions or conditional blocks. They ignore dynamic imports
+such as `importlib.import_module()`. PATCH-TARGET counts `patch(...)`,
+`X.patch(...)`, `patch.object(...)`, `X.patch.object(...)`, `X.setattr(...)`,
+and `X.delattr(...)` for any receiver `X`. The first positional argument
+must be a string constant equal to the touched module or starting with its
+name followed by a dot. Computed targets, including f-strings, are ignored.
+The report counts test functions and methods in the AST for missing DIRECT,
+ONE-HOP, and PATCH-TARGET files.
+
+`--collect` executes test imports and requires the working tree's HEAD to
+match TIP. It reports pytest collection counts for the missing DIRECT,
+ONE-HOP, and PATCH-TARGET files using the default markers, `-m timing_sensitive`,
+and `-m testcontainer`. An empty set of missing test files gives three zero
+counts without invoking pytest.
+
+- **0** means the diff touched source Python and every DIRECT and PATCH-TARGET
+  file is booked.
+- **1** means at least one DIRECT or PATCH-TARGET file is missing. ONE-HOP and
+  CONFTEST entries are informational.
+- **2** means invalid arguments, a bad ref, a bad selection file, or the
+  wrong worktree for `--collect`.
+- **3** means an unparseable test file, a git failure, or failed collection.
+- **4** means the diff touched no source Python files and the scan did not run.
