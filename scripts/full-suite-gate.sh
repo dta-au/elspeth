@@ -224,7 +224,11 @@ if not pins:
 mismatched = [p for p in pins if p[2] != built_by[1]]
 if mismatched:
     shown = "; ".join(f"{f}:{j}={v or 'unset'}" for f, j, v in mismatched[:5])
-    sys.exit(f"the venv was built by uv {built_by[1]}, but {len(mismatched)} of {len(pins)} setup-uv steps resolve otherwise: {shown}")
+    ci = sorted({v for _, _, v in pins if v})
+    sys.exit(
+        f"the venv was built by uv {built_by[1]}, but {len(mismatched)} of {len(pins)} setup-uv steps resolve otherwise: {shown}. "
+        f"Rebuild the venv with the uv CI installs ({', '.join(ci) or 'none pinned'}), or align the workflow pins"
+    )
 print(f"venv built by uv {built_by[1]} = all {len(pins)} setup-uv steps")
 PYUV
 )" || UVRC=$?
