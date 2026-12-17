@@ -340,6 +340,17 @@ def _type_expression_nodes(node: ast.AST) -> Iterator[ast.AST]:
         yield from _type_expression_nodes(child)
 
 
+def _class_body_assignments(node: ast.AST) -> Iterator[ast.Assign | ast.AnnAssign]:
+    """Find assignments in a class-body statement without entering nested namespaces."""
+    if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+        return
+    if isinstance(node, ast.Assign | ast.AnnAssign):
+        yield node
+        return
+    for child in ast.iter_child_nodes(node):
+        yield from _class_body_assignments(child)
+
+
 class _HintScan(ast.NodeVisitor):
     def __init__(self, file: str, module: ast.Module, tool_names: re.Pattern[str]) -> None:
         self.file = file
@@ -355,9 +366,15 @@ class _HintScan(ast.NodeVisitor):
             for name in node.names
             if name.name == "ComposerHint"
         }
-        # Direct class assignments create attributes, which the bare-name aliases cannot represent.
-        class_statements = {statement for node in nodes if isinstance(node, ast.ClassDef) for statement in node.body}
-        alias_nodes = [node for node in nodes if node not in class_statements]
+        # Class-body assignments create attributes. Each class is scanned separately.
+        class_assignments = {
+            assignment
+            for node in nodes
+            if isinstance(node, ast.ClassDef)
+            for statement in node.body
+            for assignment in _class_body_assignments(statement)
+        }
+        alias_nodes = [node for node in nodes if node not in class_assignments]
         # Aliases made by assignment (``Hint = ComposerHint``, ``A = B = ComposerHint``), to a fixed point.
         aliases = [
             (target.id, node.value)
@@ -665,6 +682,27 @@ _MISSING = "names tools missing"
             _UNREADABLE_MESSAGE,
         ),
         (
+            "class Guidance:\n    if enabled:\n        make = ComposerHint\n"
+            'ComposerHint("General guidance", frozenset())\nGuidance.make("Call inspect_source", frozenset())',
+            {},
+            2,
+            _UNREADABLE_MESSAGE,
+        ),
+        (
+            "class Guidance:\n    try:\n        make = ComposerHint\n    except E:\n        pass\n"
+            'ComposerHint("General guidance", frozenset())\nGuidance.make("Call inspect_source", frozenset())',
+            {},
+            2,
+            _UNREADABLE_MESSAGE,
+        ),
+        (
+            'class G:\n    def f(self):\n        make = ComposerHint\n        return make("Call inspect_source", frozenset())\n'
+            'ComposerHint("General guidance", frozenset())',
+            {},
+            2,
+            _MISSING,
+        ),
+        (
             "type H = tuple[ComposerHint, ...]\ndef f(h: ComposerHint) -> list[ComposerHint]:\n"
             "    assert isinstance(h, ComposerHint) and type(h) is ComposerHint\n    return cast(list[ComposerHint], [h])\n"
             'ComposerHint("General", frozenset())',
@@ -717,6 +755,9 @@ _MISSING = "names tools missing"
         "walrus-type-test",
         "walrus-cast",
         "class-alias",
+        "class-alias-conditional",
+        "class-alias-try",
+        "method-alias",
         "type-uses",
     ],
 )
