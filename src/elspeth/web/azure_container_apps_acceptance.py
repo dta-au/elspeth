@@ -29,8 +29,8 @@ from typing import TypedDict
 from uuid import UUID
 
 from sqlalchemy import Engine, create_engine, text
-from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import ArgumentError
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError, NoSuchModuleError
 
 from ._acceptance_common.compatibility_gate import compatibility_record_gate
 from ._acceptance_common.compatibility_gate import main as _compatibility_gate_main
@@ -200,21 +200,19 @@ def _required_env(env: Mapping[str, str], name: str) -> str:
 
 
 def _engine(env: Mapping[str, str], name: str) -> Engine:
-    """A PostgreSQL engine for one acceptance variable; any other URL is refused by name.
+    """Build a PostgreSQL engine and refuse invalid URL arguments by variable name."""
 
-    The Azure Container Apps target keeps its state in PostgreSQL only. The
-    refusal is raised after the parser's handler has exited, so neither the
-    error nor its context carries the URL, which may hold credentials.
-    """
-
-    url: URL | None
     try:
         url = make_url(_required_env(env, name))
+        if url.get_backend_name() == "postgresql":
+            return create_engine(url, pool_pre_ping=True)
+    except NoSuchModuleError:
+        raise
     except (ArgumentError, ValueError):
-        url = None
-    if url is None or url.get_backend_name() != "postgresql":
-        raise AcceptanceCheckError("env_validate", cause_fields=(name,))
-    return create_engine(url, pool_pre_ping=True)
+        # Let the handler exit so the named refusal has no SQLAlchemy context.
+        pass
+
+    raise AcceptanceCheckError("env_validate", cause_fields=(name,))
 
 
 def _session_factory(engine: Engine) -> Callable[[], SqlSession]:

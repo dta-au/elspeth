@@ -20,6 +20,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from sqlalchemy.exc import NoSuchModuleError
 
 from elspeth.web import azure_container_apps_acceptance as facade
 from elspeth.web._acceptance_common.errors import AcceptanceCheckError, AcceptanceHttpError, AcceptanceInputError
@@ -276,6 +277,34 @@ def test_engine_refuses_invalid_database_url_before_creating_an_engine(
         assert fragment not in str(error)
         assert fragment not in repr(error)
         assert fragment not in repr(envelope)
+
+
+def test_engine_refuses_invalid_postgresql_query_port() -> None:
+    name = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
+    marker = "query-port-marker"
+
+    with pytest.raises(AcceptanceCheckError) as rejected:
+        facade._engine({name: f"postgresql+psycopg://user@host/db?port={marker}"}, name)
+
+    error = rejected.value
+    assert type(error) is AcceptanceCheckError
+    assert error.check == "env_validate"
+    assert error.missing is None
+    assert error.cause_fields == (name,)
+    envelope = facade.acceptance_error_envelope(error)
+    assert envelope["check"] == "env_validate"
+    assert marker not in str(error)
+    assert marker not in repr(error)
+    assert marker not in repr(envelope)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+def test_engine_preserves_unknown_postgresql_driver_error() -> None:
+    name = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
+
+    with pytest.raises(NoSuchModuleError):
+        facade._engine({name: "postgresql+nosuchdriver://user@host/db"}, name)
 
 
 @pytest.mark.parametrize("drivername", ["postgresql", "postgresql+psycopg"])
