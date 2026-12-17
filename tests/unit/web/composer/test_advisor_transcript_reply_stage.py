@@ -44,6 +44,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.validation import _redact_sensitive_content
 from tests.fixtures.identities import ensure_test_identity
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _empty_state, _make_llm_response, _make_settings
+from tests.unit.web.composer._hint_selection import one_hint
 from tests.unit.web.composer.test_advisor_transcript_budget import _Session as _HistorySession
 from tests.unit.web.composer.test_compose_loop_interpretation_review_dispatch import (
     _fake_response_with_tool_call,
@@ -607,7 +608,7 @@ async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: s
     """The ordinary and final Web request use their actual registrar offer."""
     catalog = create_catalog_service()
     csv_hints = catalog.get_schema("source", "csv").composer_hints
-    inspect_text = csv_hints[2].text
+    inspect_text = one_hint(csv_hints, "Call inspect_source before declaring").text
     review_text = next(hint.text for hint in csv_hints if hint.requires_tools == frozenset({"request_interpretation_review"}))
     settings = _make_settings(composer_max_composition_turns=1 if receiving_path == "last_chance" else 15)
     service, session_id = _composer_service_with_session(catalog, settings)
@@ -653,8 +654,8 @@ async def test_csv_discovery_hints_match_intercepted_recovery_offer_and_preserve
     """The recovery request and size resend project copies of one stored discovery event."""
     catalog = create_catalog_service()
     csv_hints = catalog.get_schema("source", "csv").composer_hints
-    plain_text = csv_hints[6] if isinstance(csv_hints[6], str) else csv_hints[6].text
-    inspect_text = csv_hints[2] if isinstance(csv_hints[2], str) else csv_hints[2].text
+    plain_text = one_hint(csv_hints, "CSV headers are normalized to lowercase").text
+    inspect_text = one_hint(csv_hints, "Call inspect_source before declaring").text
     service, session_id = _composer_service_with_session(catalog, _make_settings())
     responses = [
         _fake_response_with_tool_call(

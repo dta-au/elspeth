@@ -161,6 +161,7 @@ from tests.helpers.prompt_guard_audit import (
 )
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient
 from tests.helpers.session_fences import fenced_operation_context
+from tests.unit.web.composer._hint_selection import one_hint
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 _TEST_SESSION_ID = "11111111-1111-4111-8111-111111111111"
@@ -1902,7 +1903,7 @@ async def test_csv_discovery_hints_match_intercepted_planner_offer(
     from elspeth.web.dependencies import create_catalog_service
 
     csv_hints = create_catalog_service().get_schema("source", "csv").composer_hints
-    inspect_text = csv_hints[2].text
+    inspect_text = one_hint(csv_hints, "Call inspect_source before declaring").text
     review_text = next(hint.text for hint in csv_hints if hint.requires_tools == frozenset({"request_interpretation_review"}))
 
     responses = [_response(("get_plugin_schema", {"plugin_type": "source", "name": "csv"}))]

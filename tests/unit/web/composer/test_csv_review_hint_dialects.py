@@ -13,12 +13,14 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.service import ComposerAvailability
 from elspeth.web.composer.source_demand import SOURCE_DATA_CONTRACT_USER_TERM, build_source_data_contract_draft
+from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.tools.wire_projection import decode_wire_arguments, wire_tool_definitions
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, SOURCE_AUTHORING_KEY
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.helpers.session_fences import acquire_compose_context, ensure_session_fence
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _composer_service_with_session, _make_settings
+from tests.unit.web.composer._hint_selection import one_hint
 from tests.unit.web.composer.test_compose_loop_interpretation_review_dispatch import (
     _fake_response_with_tool_call,
     _fake_text_response,
@@ -32,24 +34,32 @@ from tests.unit.web.composer.test_tools import _empty_state, execute_tool
 _TOOL = "request_interpretation_review"
 _INVENTED_TERM = "staged_csv_term"
 _INVENTED_DRAFT = "name\nAda\n"
+_CONTRACT_REVIEW = "In observed mode, call request_interpretation_review"
+_INVENTED_REVIEW = "Then call request_interpretation_review"
+_NAMED_SOURCE_FORM = "affected_node_id='source' (or 'source:<name>' for a named source)"
 _REVIEWS = [
-    pytest.param(12, "source_data_contract", SOURCE_DATA_CONTRACT_USER_TERM, id="source-data-contract"),
-    pytest.param(18, "invented_source", _INVENTED_TERM, id="invented-source"),
+    pytest.param(_CONTRACT_REVIEW, "source_data_contract", SOURCE_DATA_CONTRACT_USER_TERM, "source", id="source-data-contract"),
+    pytest.param(_INVENTED_REVIEW, "invented_source", _INVENTED_TERM, "source", id="invented-source"),
+    pytest.param(_INVENTED_REVIEW, "invented_source", _INVENTED_TERM, "orders", id="invented-named-source"),
 ]
 _DIALECTS = [ToolContractDialect.NONE, ToolContractDialect.OPENAI_STRICT]
 
 
-def _csv_hint(index: int) -> str:
+def _csv_hint(prefix: str) -> str:
     result = execute_tool(
         "get_plugin_schema", {"plugin_type": "source", "name": "csv"}, _empty_state(), create_catalog_service(), validate_arguments=True
     )
     assert result.success
     card = _wire("get_plugin_schema", result)["data"]
-    return card["composer_hints"][index]["text"]
+    return one_hint(card["composer_hints"], prefix)["text"]
 
 
-def _review_arguments(kind: str, term: str) -> dict[str, str]:
-    return {"affected_node_id": "source", "kind": kind, "user_term": term}
+def _component_id(source_key: str) -> str:
+    return "source" if source_key == "source" else f"source:{source_key}"
+
+
+def _review_arguments(kind: str, term: str, source_key: str = "source") -> dict[str, str]:
+    return {"affected_node_id": _component_id(source_key), "kind": kind, "user_term": term}
 
 
 def _wire_arguments(dialect: ToolContractDialect, semantic: dict[str, str]) -> dict[str, str | None]:
@@ -62,8 +72,8 @@ def _wire_arguments(dialect: ToolContractDialect, semantic: dict[str, str]) -> d
     return wire
 
 
-def _assert_hint_intent(index: int, kind: str) -> None:
-    hint = _csv_hint(index)
+def _assert_hint_intent(prefix: str, kind: str) -> None:
+    hint = _csv_hint(prefix)
     assert "omit llm_draft" not in hint
     assert "let the server supply the draft" in hint
     assert "request_interpretation_review" in hint
@@ -75,10 +85,20 @@ def _assert_hint_intent(index: int, kind: str) -> None:
         assert "the staged source's exact user_term" in hint
 
 
+@pytest.mark.parametrize("prefix", [_CONTRACT_REVIEW, _INVENTED_REVIEW], ids=["source-data-contract", "invented-source"])
+def test_csv_review_hints_give_the_named_source_target(prefix: str) -> None:
+    """Both review hints give the named-source form the review tool's contract states."""
+    [definition] = [tool for tool in get_tool_definitions() if tool["name"] == _TOOL]
+    assert "'source:<name>'" in definition["parameters"]["properties"]["affected_node_id"]["description"]
+    assert _NAMED_SOURCE_FORM in _csv_hint(prefix)
+
+
 @pytest.mark.parametrize("dialect", _DIALECTS)
-@pytest.mark.parametrize(("index", "kind", "term"), _REVIEWS)
-def test_csv_hint_intent_has_a_wire_conformant_call(dialect: ToolContractDialect, index: int, kind: str, term: str) -> None:
-    semantic = _review_arguments(kind, term)
+@pytest.mark.parametrize(("prefix", "kind", "term", "source_key"), _REVIEWS)
+def test_csv_hint_intent_has_a_wire_conformant_call(
+    dialect: ToolContractDialect, prefix: str, kind: str, term: str, source_key: str
+) -> None:
+    semantic = _review_arguments(kind, term, source_key)
     wire = _wire_arguments(dialect, semantic)
     decoded = decode_wire_arguments(_TOOL, dialect, wire)
     assert decoded.wire_conformant is True
@@ -89,14 +109,14 @@ def test_csv_hint_intent_has_a_wire_conformant_call(dialect: ToolContractDialect
     old_instruction = decode_wire_arguments(_TOOL, ToolContractDialect.OPENAI_STRICT, semantic)
     assert old_instruction.wire_conformant is False
     assert old_instruction.semantic == semantic
-    _assert_hint_intent(index, kind)
+    _assert_hint_intent(prefix, kind)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dialect", _DIALECTS)
-@pytest.mark.parametrize(("index", "kind", "term"), _REVIEWS)
+@pytest.mark.parametrize(("prefix", "kind", "term", "source_key"), _REVIEWS)
 async def test_csv_hint_call_creates_pending_review_with_server_draft(
-    dialect: ToolContractDialect, index: int, kind: str, term: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    dialect: ToolContractDialect, prefix: str, kind: str, term: str, source_key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     model = "openrouter/deepseek/deepseek-v4.1-flash" if dialect is ToolContractDialect.OPENAI_STRICT else "gpt-5.5"
     monkeypatch.setattr(
@@ -140,7 +160,7 @@ async def test_csv_hint_call_creates_pending_review_with_server_draft(
                 }
             ],
         }
-        state = replace(template, sources={"source": replace(source, options=options)})
+        state = replace(template, sources={source_key: replace(source, options=options)})
         expected_draft = _INVENTED_DRAFT
 
     snapshot = state.to_dict()
@@ -149,7 +169,7 @@ async def test_csv_hint_call_creates_pending_review_with_server_draft(
         CompositionStateData(sources=snapshot["sources"], nodes=snapshot["nodes"], metadata_=snapshot["metadata"], is_valid=True),
         provenance="tool_call",
     )
-    wire = _wire_arguments(dialect, _review_arguments(kind, term))
+    wire = _wire_arguments(dialect, _review_arguments(kind, term, source_key))
     call_id = "csv_review"
     script = _ScriptedLLM(
         [
@@ -174,6 +194,6 @@ async def test_csv_hint_call_creates_pending_review_with_server_draft(
     assert invocation.status.value == "success", result.tool_outcomes
     assert invocation.wire_conformant is True
     [event] = [item for item in await sessions.list_interpretation_events(session_uuid, status="pending") if item.tool_call_id == call_id]
-    assert (event.affected_node_id, event.kind.value, event.user_term) == ("source", kind, term)
+    assert (event.affected_node_id, event.kind.value, event.user_term) == (_component_id(source_key), kind, term)
     assert event.llm_draft == expected_draft
-    _assert_hint_intent(index, kind)
+    _assert_hint_intent(prefix, kind)

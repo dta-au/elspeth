@@ -20,16 +20,19 @@ from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
 from elspeth.web.dependencies import create_catalog_service
+from tests.unit.web.composer._hint_selection import one_hint
 
 
 def test_csv_source_hints_declare_tool_requirements() -> None:
     csv = get_shared_plugin_manager().get_source_by_name("csv")
     assistance = csv.get_agent_assistance(issue_code=None)
     assert assistance is not None
-    assert type(assistance.composer_hints[2]) is not str
-    assert assistance.composer_hints[2].requires_tools == frozenset({"inspect_source"})
-    assert assistance.composer_hints[7].requires_tools == frozenset({"inspect_source"})
-    assert assistance.composer_hints[8].requires_tools == frozenset()
+    assert type(one_hint(assistance.composer_hints, "Call inspect_source before declaring")) is not str
+    assert one_hint(assistance.composer_hints, "Call inspect_source before declaring").requires_tools == frozenset({"inspect_source"})
+    assert one_hint(assistance.composer_hints, "inspect_source returns raw observed_headers").requires_tools == frozenset(
+        {"inspect_source"}
+    )
+    assert one_hint(assistance.composer_hints, "Declare the runtime (normalized) header name").requires_tools == frozenset()
 
 
 @pytest.mark.parametrize(
@@ -99,9 +102,11 @@ def test_discovery_cache_key_separates_offered_sets() -> None:
 def test_catalog_keeps_full_hints_with_annotations() -> None:
     card = create_catalog_service().get_schema("source", "csv")
     assert len(card.composer_hints) >= 21
-    assert type(card.composer_hints[2]) is not str
-    assert card.composer_hints[2].requires_tools == frozenset({"inspect_source"})
-    assert card.composer_hints[14].requires_tools == frozenset({"request_interpretation_review"})
+    assert type(one_hint(card.composer_hints, "Call inspect_source before declaring")) is not str
+    assert one_hint(card.composer_hints, "Call inspect_source before declaring").requires_tools == frozenset({"inspect_source"})
+    assert one_hint(card.composer_hints, "In observed mode, call request_interpretation_review").requires_tools == frozenset(
+        {"request_interpretation_review"}
+    )
 
 
 def test_request_projection_drops_unoffered_hint_and_preserves_stored_bytes() -> None:
@@ -126,12 +131,12 @@ def test_request_projection_drops_unoffered_hint_and_preserves_stored_bytes() ->
     messages = [original]
     projected = module.project_request_messages(messages, frozenset({"inspect_source"}))
     hints = json.loads(projected[0]["content"])["data"]["composer_hints"]
-    assert card.composer_hints[2].text in hints
-    omitted = card.composer_hints[14]
+    assert one_hint(card.composer_hints, "Call inspect_source before declaring").text in hints
+    omitted = one_hint(card.composer_hints, "In observed mode, call request_interpretation_review")
     assert omitted.requires_tools == frozenset({"request_interpretation_review"})
     assert omitted.to_wire() in json.loads(stored_bytes)["data"]["composer_hints"]
     assert omitted.text not in hints
-    assert card.composer_hints[7].text in hints
+    assert one_hint(card.composer_hints, "inspect_source returns raw observed_headers").text in hints
     assert messages[0]["content"].encode() == stored_bytes
 
 
@@ -164,9 +169,9 @@ def test_recovery_reply_quotes_projected_copy_and_preserves_stored_event() -> No
     quoted_records = [record for message in reply for record in _reply_only_protocol_records(message["content"])]
     [quoted_tool] = [record for record in quoted_records if record["role"] == "tool"]
     hints = json.loads(quoted_tool["content"])["data"]["composer_hints"]
-    assert card.composer_hints[8].text in hints
-    assert card.composer_hints[7].text not in hints
-    assert card.composer_hints[2].text not in hints
+    assert one_hint(card.composer_hints, "Declare the runtime (normalized) header name").text in hints
+    assert one_hint(card.composer_hints, "inspect_source returns raw observed_headers").text not in hints
+    assert one_hint(card.composer_hints, "Call inspect_source before declaring").text not in hints
     assert stored_event["content"] == event_bytes
 
 
@@ -249,8 +254,8 @@ def test_catalog_json_keeps_hint_requirements_and_cli_json_lists_hint_text() -> 
     detail = catalog.get_schema("source", "csv")
     listed = next(card for card in list_plugins_payload("source")["source"] if card["name"] == "csv")
     inspected = inspect_plugin_payload("source", "csv")
-    assert type(summary.composer_hints[2]) is not str
-    assert detail.composer_hints[2].requires_tools == frozenset({"inspect_source"})
+    assert type(one_hint(summary.composer_hints, "Call inspect_source before declaring")) is not str
+    assert one_hint(detail.composer_hints, "Call inspect_source before declaring").requires_tools == frozenset({"inspect_source"})
     hints = [hint.to_wire() for hint in detail.composer_hints]
     assert summary.model_dump(mode="json")["composer_hints"] == detail.model_dump(mode="json")["composer_hints"] == hints
     assert listed["composer_hints"] == inspected["composer_hints"] == [hint.text for hint in detail.composer_hints]
