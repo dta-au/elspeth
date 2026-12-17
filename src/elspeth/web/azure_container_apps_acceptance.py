@@ -29,6 +29,8 @@ from typing import TypedDict
 from uuid import UUID
 
 from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError, NoSuchModuleError
 
 from ._acceptance_common.compatibility_gate import compatibility_record_gate
 from ._acceptance_common.compatibility_gate import main as _compatibility_gate_main
@@ -198,7 +200,28 @@ def _required_env(env: Mapping[str, str], name: str) -> str:
 
 
 def _engine(env: Mapping[str, str], name: str) -> Engine:
-    return create_engine(_required_env(env, name), pool_pre_ping=True)
+    """Build a PostgreSQL engine, preserving unknown-driver errors.
+
+    Refuse invalid URLs, other backends, and invalid engine arguments or plugin
+    lookup failures by variable name.
+    """
+
+    try:
+        resolving_dialect = False
+        url = make_url(_required_env(env, name))
+        if url.get_backend_name() == "postgresql":
+            resolving_dialect = True
+            url.get_dialect()
+            resolving_dialect = False
+            return create_engine(url, pool_pre_ping=True)
+    except NoSuchModuleError:
+        if resolving_dialect:
+            raise
+    except (ArgumentError, ValueError):
+        pass
+
+    # Let the handler exit so the named refusal has no SQLAlchemy context.
+    raise AcceptanceCheckError("env_validate", cause_fields=(name,))
 
 
 def _session_factory(engine: Engine) -> Callable[[], SqlSession]:

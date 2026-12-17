@@ -12,7 +12,7 @@ from typing import Any
 from unittest.mock import MagicMock, Mock, create_autospec
 
 import pytest
-from sqlalchemy import Connection, Engine, create_engine
+from sqlalchemy import Connection, create_engine
 
 import elspeth.web.doctor as doctor
 from elspeth.contracts.plugin_capabilities import (
@@ -1144,7 +1144,7 @@ def test_postgres_tls_check_is_named_redacted_and_fail_closed(
 
 
 def _engine_with_connection() -> tuple[MagicMock, MagicMock]:
-    engine = MagicMock(spec_set=Engine)
+    engine = MagicMock(spec_set=["connect", "dialect", "dispose"], dialect=SimpleNamespace(name="postgresql"))
     connection = MagicMock(spec_set=Connection)
     connection.__enter__.return_value = connection
     connection.__exit__.return_value = False

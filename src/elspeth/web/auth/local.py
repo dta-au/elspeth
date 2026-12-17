@@ -293,6 +293,8 @@ def _connect_owner_only_database(path: Path, *, read_only: bool = False) -> sqli
             current = os.stat(path, follow_symlinks=False)
             if not stat.S_ISREG(current.st_mode) or current.st_dev != identity.st_dev or current.st_ino != identity.st_ino:
                 raise LocalAuthStorageSecurityError("Local auth database path changed during secure open")
+            if not read_only:
+                conn.execute("PRAGMA synchronous=FULL")
         except BaseException:
             conn.close()
             raise

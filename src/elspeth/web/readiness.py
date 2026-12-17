@@ -19,6 +19,7 @@ from typing import Any, Final, Literal
 import structlog
 from sqlalchemy import Connection, Engine, create_engine, text
 
+from elspeth.core.sqlite import install_sqlite_full_sync
 from elspeth.web.auth.providers import PROFILE_REGISTRY, registered_provider_names
 from elspeth.web.config import WebSettings, configured_auth_settings
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
@@ -250,7 +251,11 @@ def _owned_database_check(
     engine: Engine | None = None
     try:
         kwargs = _readiness_engine_kwargs(url)
-        engine = create_session_engine(url, **kwargs) if kind == "session" else create_engine(url, **kwargs)
+        if kind == "session":
+            engine = create_session_engine(url, **kwargs)
+        else:
+            engine = create_engine(url, **kwargs)
+            install_sqlite_full_sync(engine)
         return _probe_database_engine(engine, kind=kind, schema_verdicts=schema_verdicts)
     finally:
         if engine is not None:

@@ -16,9 +16,11 @@ import sys
 import threading
 from functools import partial
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
+from sqlalchemy.exc import NoSuchModuleError
 
 from elspeth.web import azure_container_apps_acceptance as facade
 from elspeth.web._acceptance_common.errors import AcceptanceCheckError, AcceptanceHttpError, AcceptanceInputError
@@ -237,6 +239,108 @@ def test_static_failure_envelopes_never_carry_content() -> None:
         "error_code": "acceptance_internal",
         "step": None,
     }
+
+
+@pytest.mark.parametrize(
+    ("value", "url_fragments"),
+    [
+        pytest.param("sqlite:///private-store.db", ("sqlite://", "private-store.db"), id="sqlite"),
+        pytest.param("unparsed-user:placeholder@private-host", ("unparsed-user", "placeholder", "private-host"), id="malformed"),
+        pytest.param(
+            "postgresql://unparsed-user:placeholder@private-host:invalid-port/db",  # secret-scan: allow-this-line
+            ("postgresql://", "unparsed-user", "placeholder", "private-host", "invalid-port"),
+            id="malformed-port",
+        ),
+    ],
+)
+def test_engine_refuses_invalid_database_url_before_creating_an_engine(
+    monkeypatch: pytest.MonkeyPatch, value: str, url_fragments: tuple[str, ...]
+) -> None:
+    name = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
+    create_engine = Mock(spec=facade.create_engine)
+    monkeypatch.setattr(facade, "create_engine", create_engine)
+
+    with pytest.raises(AcceptanceCheckError) as rejected:
+        facade._engine({name: value}, name)
+
+    create_engine.assert_not_called()
+    error = rejected.value
+    assert type(error) is AcceptanceCheckError
+    assert error.check == "env_validate"
+    assert error.missing is None
+    assert error.cause_fields == (name,)
+    envelope = facade.acceptance_error_envelope(error)
+    assert envelope["check"] == "env_validate"
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    for fragment in (value, *url_fragments):
+        assert fragment not in str(error)
+        assert fragment not in repr(error)
+        assert fragment not in repr(envelope)
+
+
+def test_engine_refuses_invalid_postgresql_query_port() -> None:
+    name = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
+    marker = "query-port-marker"
+
+    with pytest.raises(AcceptanceCheckError) as rejected:
+        facade._engine({name: f"postgresql+psycopg://user@host/db?port={marker}"}, name)
+
+    error = rejected.value
+    assert type(error) is AcceptanceCheckError
+    assert error.check == "env_validate"
+    assert error.missing is None
+    assert error.cause_fields == (name,)
+    envelope = facade.acceptance_error_envelope(error)
+    assert envelope["check"] == "env_validate"
+    assert marker not in str(error)
+    assert marker not in repr(error)
+    assert marker not in repr(envelope)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+def test_engine_refuses_unknown_engine_plugin() -> None:
+    name = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
+    marker = "unknown-engine-plugin-marker"
+
+    with pytest.raises(AcceptanceCheckError) as rejected:
+        facade._engine({name: f"postgresql+psycopg://user@host/db?plugin={marker}"}, name)
+
+    error = rejected.value
+    assert type(error) is AcceptanceCheckError
+    assert error.check == "env_validate"
+    assert error.missing is None
+    assert error.cause_fields == (name,)
+    envelope = facade.acceptance_error_envelope(error)
+    assert envelope["check"] == "env_validate"
+    assert marker not in str(error)
+    assert marker not in repr(error)
+    assert marker not in repr(envelope)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+def test_engine_preserves_unknown_postgresql_driver_error() -> None:
+    name = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
+    marker = "unknown-engine-plugin-marker"
+
+    with pytest.raises(NoSuchModuleError):
+        facade._engine({name: "postgresql+nosuchdriver://user@host/db"}, name)
+
+    with pytest.raises(NoSuchModuleError) as rejected:
+        facade._engine({name: f"postgresql+nosuchdriver://user@host/db?plugin={marker}"}, name)
+    assert marker not in str(rejected.value)
+
+
+@pytest.mark.parametrize("drivername", ["postgresql", "postgresql+psycopg"])
+def test_engine_accepts_postgresql_without_connecting(drivername: str) -> None:
+    name = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
+    engine = facade._engine({name: f"{drivername}://postgres@unused.invalid/testdb"}, name)
+    try:
+        assert engine.dialect.name == "postgresql"
+    finally:
+        engine.dispose()
 
 
 def _protected(path: Path, document: object) -> str:

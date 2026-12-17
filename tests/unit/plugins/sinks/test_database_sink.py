@@ -1,5 +1,6 @@
 """Tests for database sink plugin."""
 
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +12,12 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.sink_effects import ResolvedSinkEffectMode, SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError, validate_sink_effect_capability
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from elspeth.plugins.sinks import database_sink
 from elspeth.plugins.sinks.database_sink import DatabaseSink, DatabaseSinkConfig
 from tests.fixtures.base_classes import inject_write_failure
 from tests.fixtures.factories import make_operation_context
+from tests.fixtures.sqlite_sync import PlantedSQLiteConnections, assert_planted
+from tests.fixtures.sqlite_sync import plant_sqlite_normal_sync as plant_sqlite_normal_sync
 
 # Strict schema config for tests - DataPluginConfig now requires schema
 # DatabaseSink requires fixed-column structure, so we use strict mode
@@ -108,6 +112,44 @@ class TestDatabaseSink:
     def db_url(self, tmp_path: Path) -> str:
         """Create a SQLite database URL."""
         return f"sqlite:///{tmp_path / 'test.db'}"
+
+    def test_sqlite_connection_has_full_sync(self, db_url: str, sqlite_starts_at_normal_sync: PlantedSQLiteConnections) -> None:
+        def assert_full_sync(connection: sqlite3.Connection) -> None:
+            assert connection.execute("PRAGMA synchronous").fetchone() == (2,)
+
+        sink = DatabaseSink({"url": db_url, "table": "output", "schema": STRICT_SCHEMA})
+        try:
+            sink._ensure_engine_and_metadata_initialized()
+            assert sink._engine is not None
+            with sink._engine.connect() as connection:
+                raw = connection.connection.driver_connection
+                assert isinstance(raw, sqlite3.Connection)
+                assert_planted(sqlite_starts_at_normal_sync, raw)
+                assert_full_sync(raw)
+                raw.execute("PRAGMA synchronous=NORMAL")
+                with pytest.raises(AssertionError):
+                    assert_full_sync(raw)
+        finally:
+            sink.close()
+
+    def test_postgresql_engine_has_no_sqlite_listener(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        pytest.importorskip("psycopg")
+        url = "postgresql+psycopg://unused.invalid/output"
+
+        def unexpected_connect() -> None:
+            pytest.fail("engine setup must not connect or issue SQL")
+
+        engine = create_engine(url, creator=unexpected_connect)
+        listeners = tuple(engine.pool.dispatch.connect)
+        monkeypatch.setattr(database_sink, "create_engine", lambda db_url: engine if db_url == url else pytest.fail(db_url))
+
+        sink = DatabaseSink({"url": url, "table": "output", "schema": STRICT_SCHEMA})
+        try:
+            sink._ensure_engine_and_metadata_initialized()
+            assert sink._engine is engine
+            assert tuple(engine.pool.dispatch.connect) == listeners
+        finally:
+            sink.close()
 
     @pytest.mark.parametrize("table_name", ["<OPERATOR_REQUIRED>", "operator required", "operator_required"])
     def test_config_rejects_placeholder_table_name(self, table_name: str) -> None:

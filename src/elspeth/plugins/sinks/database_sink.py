@@ -53,6 +53,7 @@ from elspeth.contracts.url import SanitizedDatabaseUrl
 from elspeth.contracts.wire_visible_identity import reject_operator_required_placeholder_value
 from elspeth.core.canonical import canonical_json
 from elspeth.core.secrets import is_deferred_secret_value
+from elspeth.core.sqlite import install_sqlite_full_sync
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
@@ -277,7 +278,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:60b571281f29b6ef"
+    source_file_hash: str | None = "sha256:f7049b32f70fbfc9"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -1094,7 +1095,9 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         This keeps validate_output_target() and the effect lifecycle paths consistent.
         """
         if self._engine is None:
-            self._engine = create_engine(self._url)
+            engine = create_engine(self._url)
+            install_sqlite_full_sync(engine)
+            self._engine = engine
         if self._metadata is None:
             self._metadata = MetaData()
 

@@ -106,22 +106,20 @@ _JOURNAL_WORKER_SUFFIX_RE = re.compile(r"[0-9a-f]+")
 # any of these PRAGMAs, the crash-safety / concurrency guarantees the audit
 # subsystem depends on are unmet and we MUST refuse to open the database.
 #
-# - journal_mode=WAL — file-backed DBs MUST run in WAL mode (better
-#   concurrency, fsync-on-checkpoint instead of fsync-per-write).  SQLite
+# - journal_mode=WAL — file-backed DBs MUST run in WAL mode for
+#   concurrent readers and crash consistency. SQLite
 #   silently downgrades to 'memory' for ``:memory:`` databases (WAL has no
 #   meaning without an on-disk journal file); the probe accepts that.
-# - synchronous=NORMAL — paired with WAL, this is the canonical
-#   write-heavy crash-safe shape: durable across application crashes and
-#   sufficiently durable across OS crashes when fsync semantics are honoured
-#   by the filesystem.  FULL is slower without meaningful added durability
-#   under WAL.  See https://www.sqlite.org/pragma.html#pragma_synchronous
+# - synchronous=FULL — WAL keeps the database consistent after a crash.
+#   FULL also syncs each WAL commit before acknowledgement so committed work
+#   survives power loss on storage that honours sync requests.
 # - foreign_keys=ON — referential integrity is mandatory for the audit
 #   schema (run_id / token_id / node_id FKs must enforce).
 # - busy_timeout=5000 ms — tolerate brief contention between recorders
 #   without surfacing SQLITE_BUSY to the caller.
 _SQLITE_PRAGMA_INVARIANTS_FILE: tuple[tuple[str, str], ...] = (
     ("journal_mode", "wal"),
-    ("synchronous", "1"),
+    ("synchronous", "2"),
     ("foreign_keys", "1"),
     ("busy_timeout", "5000"),
 )
@@ -130,7 +128,7 @@ _SQLITE_PRAGMA_INVARIANTS_MEMORY: tuple[tuple[str, str], ...] = (
     # ``journal_mode=memory`` regardless of what we requested.  That is
     # the only sanctioned deviation from the file-backed contract.
     ("journal_mode", "memory"),
-    ("synchronous", "1"),
+    ("synchronous", "2"),
     ("foreign_keys", "1"),
     ("busy_timeout", "5000"),
 )
@@ -1272,7 +1270,7 @@ class LandscapeDB:
 
         Registers a connection event hook that sets:
         - PRAGMA journal_mode=WAL (better concurrency, writable engines only)
-        - PRAGMA synchronous=NORMAL (canonical WAL crash-safety shape)
+        - PRAGMA synchronous=FULL (power-loss durability, writable engines only)
         - PRAGMA foreign_keys=ON (referential integrity)
         - PRAGMA busy_timeout=5000 (contention tolerance)
         - PRAGMA query_only=ON (read-only engines only)
@@ -1304,10 +1302,8 @@ class LandscapeDB:
             else:
                 # Enable WAL mode for better concurrency on writer-capable DBs.
                 cursor.execute("PRAGMA journal_mode=WAL")
-                # synchronous=NORMAL is the canonical pairing with WAL: durable
-                # across app crashes, sufficiently durable across OS crashes,
-                # without the per-write fsync overhead of FULL.
-                cursor.execute("PRAGMA synchronous=NORMAL")
+                # Sync acknowledged WAL commits before returning to the writer.
+                cursor.execute("PRAGMA synchronous=FULL")
             # Enable foreign key enforcement
             cursor.execute("PRAGMA foreign_keys=ON")
             # Set busy timeout to avoid immediate SQLITE_BUSY errors under contention
@@ -1439,7 +1435,7 @@ class LandscapeDB:
 
         PRAGMA key MUST be the first statement on a new SQLCipher connection.
         The creator issues it before returning, so SQLAlchemy's "connect" event
-        (used by _configure_sqlite for WAL/FK/busy_timeout) fires afterwards.
+        (used by _configure_sqlite for WAL, sync, FK and busy_timeout) fires afterwards.
 
         Args:
             url: SQLAlchemy SQLite URL (e.g., "sqlite:///./data/audit.db")

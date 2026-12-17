@@ -14570,7 +14570,9 @@ def _raw_attribute_collector(unit: SourceUnit, units: tuple[SourceUnit, ...]) ->
 # An index-only store is refused with the declared CREATE INDEX statements; the stamp is unchanged.
 _NEW_LANDSCAPE_STAMP_SOURCES = {
     "src/elspeth/web/schema_probe.py": "0e4ba641686cba00c9b459e3cc241ce686847211197c2563a4991f5a5d31c4cd",
-    "src/elspeth/core/landscape/database.py": "547b17237e7f88dd2f5a6be0048d3456b351cd8035208d609034142c31bd25e8",
+    # 6f8ac51139..e9c13618ff moves synchronous from NORMAL to FULL in the connect
+    # listener and both invariant tuples. Locked EMPTY admission, occupancy and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "2d02d1a7c00387d1f15e3cfa3f54e09736d67f17179db20afc0836daea6dd354",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -16224,7 +16226,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # The incompatible-store diagnostic now links the published operator procedure.
     # Two lineage-frame index names are registered as additive; no registry, stamp or admission change.
     # An index-only store is refused with the declared CREATE INDEX statements; admission re-raises that refusal.
-    "src/elspeth/core/landscape/database.py": "2995999f1a4fa8e66940c4f275e51e0f4b475884fad76c1ab5bbb6d9ffa672ca",
+    # 6f8ac51139..e9c13618ff moves synchronous from NORMAL to FULL in the connect listener
+    # and both invariant tuples. Deadline guard installation, journal attachment and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "598bcdd7a6fbe5de9468f8e79334d56906e32cd10540ba17754d94db93f88c05",
 }
 
 

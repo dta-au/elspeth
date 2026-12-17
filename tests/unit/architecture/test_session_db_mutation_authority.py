@@ -4805,7 +4805,8 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="health",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="0c568c7ee3b39bb2",
+        # 6f8ac51139..e9c13618ff installs full sync on the engine. The acquired connection still runs SELECT 1.
+        fingerprint="6f9f97b96a19a41c",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5375,7 +5376,8 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="create_session_engine",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="95902b022db8ac54",
+        # 6f8ac51139..e9c13618ff adds synchronous readback and refusal. The probe connection still stays in its with block.
+        fingerprint="b4d0c8cdd540bd63",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5990,12 +5992,13 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
     ),
+    # 6f8ac51139..e9c13618ff sets full sync after the writable open. Both opens remain local-auth-only and return the connection.
     WriterIdentity(
         "src/elspeth/web/auth/local.py",
         "_connect_owner_only_database",
         "<non-session-write-connection>",
         "write_connection",
-        "04f8f6924fdd0d05",
+        "9d835f562531004c",
         1,
         None,
         connection_escape=True,
@@ -6005,7 +6008,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "_connect_owner_only_database",
         "<non-session-write-connection>",
         "write_connection",
-        "04f8f6924fdd0d05",
+        "9d835f562531004c",
         2,
         None,
         connection_escape=True,
@@ -6020,13 +6023,13 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
     ),
-    # The reference schema exists only in a private sqlite3 :memory: store.
+    # 6f8ac51139..e9c13618ff sets full sync on the reference connection. The reference schema still uses a private :memory: store.
     WriterIdentity(
         "src/elspeth/web/auth/local_schema.py",
         "admit_local_auth_schema",
         "<non-session-write-connection>",
         "write_connection",
-        "f7269e1274dccdd6",
+        "62146de2460b2ee3",
         1,
         None,
         connection_escape=True,
@@ -6320,7 +6323,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "write_connection",
         # 2026-11-16 http-deadline: the same rate-limiter-owned SQLite file, now
         # wrapped in _RollbackSQLiteBucket (rolls back a failed bucket write).
-        "9885e663524766b2",
+        # 6f8ac51139..e9c13618ff sets full sync on that file. Its ownership and rollback wrapper are unchanged.
+        "7d1c31991e3e0be4",
         1,
         None,
         connection_escape=True,
@@ -6462,6 +6466,25 @@ _TRANSACTION_CONTROL_SQL = frozenset(
     }
 )
 _PRAGMA_ASSIGNMENT = re.compile(r"PRAGMA\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z0-9_]+", flags=re.IGNORECASE)
+
+# Each binding records the path, enclosing symbol, exact call, and AST scope
+# and digest. The scope covers the code that establishes the receiver.
+_REVIEWED_SQLITE_CONNECTION_SETTINGS: dict[str, tuple[str, str, Literal["function", "module"], str]] = {
+    # The initializer opens the rate limiter's connection and sets its sync mode.
+    "src/elspeth/core/rate_limit/limiter.py": (
+        "RateLimiter.__init__",
+        "self._conn.execute('PRAGMA synchronous=FULL')",
+        "function",
+        "3d0d75a6a65554b4f8ad57fe91079f4ab9be7772ddb9569eb9fccc37bd9eae69",
+    ),
+    # The module binds the listener's cursor and the installer's SQLite dialect guard.
+    "src/elspeth/core/sqlite.py": (
+        "_set_full_sync",
+        "cursor.execute('PRAGMA synchronous=FULL')",
+        "module",
+        "8e96bb244ef03cac9297e2bb7c92d1afa91e5110ea80a2c55d3fcb6a8a23b4fb",
+    ),
+}
 # The two SQLite header sentinels the session schema stamps (P4-D6 family S):
 # a statement of exactly this shape is a typed write on the schema-identity
 # table (operation ``stamp_sqlite_sentinel``), so it needs an authority and a
@@ -6581,6 +6604,7 @@ _READ_ONLY_BARE_PRAGMAS = frozenset(
         "PAGE_SIZE",
         "QUERY_ONLY",
         "SCHEMA_VERSION",
+        "SYNCHRONOUS",
         "TABLE_LIST",
         "USER_VERSION",
     }
@@ -7412,6 +7436,16 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         if text.upper() in _TRANSACTION_CONTROL_SQL:
             return True
         return _PRAGMA_ASSIGNMENT.fullmatch(text) is not None
+
+    def _is_reviewed_sqlite_connection_setting(self, execution: ast.Call) -> bool:
+        reviewed = _REVIEWED_SQLITE_CONNECTION_SETTINGS.get(self.path)
+        if reviewed is None:
+            return False
+        symbol, call, scope, digest = reviewed
+        if _symbol(execution) != symbol or ast.unparse(execution) != call:
+            return False
+        owner: ast.AST | None = self._enclosing_function(execution) if scope == "function" else self.tree
+        return owner is not None and hashlib.sha256(stable_ast_dump(owner).encode()).hexdigest() == digest
 
     def _record_connection(self, acquisition: ast.Call, *, escapes: bool) -> None:
         # A transparent hop (a factory-return call, or a wrapper that acquires
@@ -9833,7 +9867,10 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             if any(id(linked) == id(acquisition) for linked in self._connection_acquisitions_for(candidate)):
                 statement = candidate.args[0] if candidate.args else None
                 statement_domain = self._statement_database_domain(statement)
-                if statement_domain == "unknown" and self._is_obviously_read_only_statement(statement, use=candidate):
+                if statement_domain == "unknown" and (
+                    self._is_obviously_read_only_statement(statement, use=candidate)
+                    or self._is_reviewed_sqlite_connection_setting(candidate)
+                ):
                     continue
                 # Raw SQL that names no Sessions table cannot contradict a
                 # proven non-Sessions origin; raw SQL naming one still does.
@@ -10494,7 +10531,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                 if self._is_sqlite_sentinel_stamp(statement, use=call):
                     self._emit(call, _SCHEMA_IDENTITY_TABLE, "stamp_sqlite_sentinel")
                     continue
-                if self._is_session_engine_configuration(call, statement):
+                if self._is_session_engine_configuration(call, statement) or self._is_reviewed_sqlite_connection_setting(call):
                     self.classified_execution_calls.add(id(call))
                     continue
                 if self._is_local_session_setting(statement, use=call):
@@ -11763,7 +11800,9 @@ class _CallerSideProof:
             return False
         expected = {
             (local_path, "_ensure_schema"): "284f1553301ba2cce25a9a7bb498eb680241e217410794162fa9949412db1f03",
-            (schema_path, "<module>"): "c9a57c1f8ef403896f9beb041c92478c176709cd604a94ba22aa0a7ea5787f16",
+            # 6f8ac51139..e9c13618ff adds full sync on the private reference connection.
+            # Admission, canonical schema SQL and both create_local_auth_schema callers are unchanged.
+            (schema_path, "<module>"): "6c42f727ab1fb43fa67965b287a2965891d516d96fdaca20a3e9e1a5cb3cf6c1",
         }
         observed: dict[tuple[str, str], str] = {}
         for collector in self._collectors:
@@ -14467,6 +14506,15 @@ def test_pragma_reads_use_a_closed_allowlist_and_unknown_or_mutating_forms_fail_
             def known_bare_read(conn):
                 conn.exec_driver_sql("PRAGMA foreign_keys")
 
+            def sync_read(conn):
+                conn.exec_driver_sql("PRAGMA synchronous")
+
+            def sync_assignment(conn):
+                conn.exec_driver_sql("PRAGMA synchronous=FULL")
+
+            def sync_argument(conn):
+                conn.exec_driver_sql("PRAGMA synchronous(FULL)")
+
             def known_argument_read(conn):
                 conn.exec_driver_sql("PRAGMA table_info('runs')")
 
@@ -14491,6 +14539,8 @@ def test_pragma_reads_use_a_closed_allowlist_and_unknown_or_mutating_forms_fail_
     sites = scan_production_writers([source], anchor=tmp_path)
     assert Counter((site.symbol, site.table, site.operation) for site in sites) == Counter(
         {
+            ("sync_assignment", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
+            ("sync_argument", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
             ("optimize", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
             ("vacuum", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
             ("checkpoint", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,

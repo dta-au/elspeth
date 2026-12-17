@@ -25,13 +25,17 @@ so a meaningful WAL assertion requires a file-backed DB.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.pool import StaticPool
 
+import elspeth.web.sessions.engine as session_engine
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     SESSION_DB_APPLICATION_ID,
@@ -41,6 +45,8 @@ from elspeth.web.sessions.schema import (
     SessionSchemaError,
     initialize_session_schema,
 )
+from tests.fixtures.sqlite_sync import PlantedSQLiteConnections, assert_planted
+from tests.fixtures.sqlite_sync import plant_sqlite_normal_sync as plant_sqlite_normal_sync
 
 
 @pytest.fixture
@@ -84,6 +90,7 @@ def test_create_session_engine_enables_foreign_keys(file_db_url: str) -> None:
 
 def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
     file_db_url: str,
+    sqlite_starts_at_normal_sync: PlantedSQLiteConnections,
 ) -> None:
     """PRAGMA discipline MUST be per DBAPI connection, not one-shot setup.
 
@@ -93,6 +100,7 @@ def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
     """
     engine = create_session_engine(file_db_url)
     with engine.connect() as conn:
+        assert_planted(sqlite_starts_at_normal_sync, conn.connection.driver_connection)
         first = {
             "foreign_keys": conn.execute(text("PRAGMA foreign_keys")).scalar_one(),
             "journal_mode": conn.execute(text("PRAGMA journal_mode")).scalar_one(),
@@ -103,6 +111,7 @@ def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
     engine.dispose()
 
     with engine.connect() as conn:
+        assert_planted(sqlite_starts_at_normal_sync, conn.connection.driver_connection)
         second = {
             "foreign_keys": conn.execute(text("PRAGMA foreign_keys")).scalar_one(),
             "journal_mode": conn.execute(text("PRAGMA journal_mode")).scalar_one(),
@@ -114,9 +123,42 @@ def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
         "foreign_keys": 1,
         "journal_mode": "wal",
         "busy_timeout": 5000,
-        "synchronous": 1,
+        "synchronous": 2,
     }
     assert second == first
+
+
+def test_create_session_engine_sets_full_sync_on_memory_db(sqlite_starts_at_normal_sync: PlantedSQLiteConnections) -> None:
+    engine = create_session_engine("sqlite:///:memory:")
+    try:
+        with engine.connect() as conn:
+            assert_planted(sqlite_starts_at_normal_sync, conn.connection.driver_connection)
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+    finally:
+        engine.dispose()
+
+
+def test_create_session_engine_rejects_normal_sync_at_startup(file_db_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    def set_normal(dbapi_connection: DBAPIConnection, _record: object) -> None:
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA synchronous=NORMAL")
+        finally:
+            cursor.close()
+
+    def listens_for(engine: Engine, name: str) -> Callable[[Callable[..., None]], Callable[..., None]]:
+        def register(listener: Callable[..., None]) -> Callable[..., None]:
+            event.listen(engine, name, listener)
+            if name == "connect":
+                event.listen(engine, name, set_normal)
+            return listener
+
+        return register
+
+    # Run after the production connect listener and before the startup probe.
+    monkeypatch.setattr(session_engine, "event", SimpleNamespace(listens_for=listens_for))
+    with pytest.raises(RuntimeError, match=r"rejected PRAGMA synchronous=FULL \(got 1\)"):
+        create_session_engine(file_db_url).dispose()
 
 
 def _attach_trace(engine: Engine) -> list[str]:

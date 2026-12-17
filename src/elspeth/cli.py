@@ -4978,7 +4978,10 @@ def health(
         try:
             from sqlalchemy import create_engine, text
 
+            from elspeth.core.sqlite import install_sqlite_full_sync
+
             engine = create_engine(db_url)
+            install_sqlite_full_sync(engine)
             with engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
             checks["database"] = {

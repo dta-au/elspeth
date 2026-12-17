@@ -3,7 +3,7 @@
 The token scheduler (``TokenSchedulerRepository``) persists its work queue in
 ``token_work_items`` / ``scheduler_events`` and depends on four SQLite PRAGMA
 invariants for correctness: ``journal_mode=WAL`` (writer/reader concurrency),
-``synchronous=NORMAL`` (crash-safe WAL pairing), ``foreign_keys=ON``
+``synchronous=FULL`` (power-loss durability), ``foreign_keys=ON``
 (composite-FK run ownership actually enforced), and ``busy_timeout=5000``
 (claim races wait instead of failing fast).  ``LandscapeDB._configure_sqlite``
 applies them per-connection and ``_verify_sqlite_pragmas`` probe-and-asserts
@@ -56,6 +56,8 @@ from elspeth.core.landscape.schema import (
 )
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import landscape_database_now
+from tests.fixtures.sqlite_sync import PlantedSQLiteConnections, assert_planted
+from tests.fixtures.sqlite_sync import plant_sqlite_normal_sync as plant_sqlite_normal_sync
 
 RUN_ID = "run-pragma"
 SCHEDULER_TABLES = ("token_work_items", "scheduler_events")
@@ -149,9 +151,10 @@ def _enqueue_one_ready(repo: TokenSchedulerRepository, *, now: datetime) -> Toke
     )
 
 
-def _assert_pragma_contract(conn: Connection) -> None:
+def _assert_pragma_contract(conn: Connection, planted: PlantedSQLiteConnections) -> None:
     assert conn.execute(text("PRAGMA journal_mode")).scalar_one() == "wal"
-    assert conn.execute(text("PRAGMA synchronous")).scalar_one() == 1
+    assert_planted(planted, conn.connection.driver_connection)
+    assert conn.execute(text("PRAGMA synchronous")).scalar_one() == 2
     assert conn.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
     assert conn.execute(text("PRAGMA busy_timeout")).scalar_one() == 5000
 
@@ -159,32 +162,37 @@ def _assert_pragma_contract(conn: Connection) -> None:
 class TestSchedulerConnectionPragmaDiscipline:
     """The PRAGMA contract holds on every connection shape the scheduler uses."""
 
-    def test_every_pooled_connection_carries_the_pragma_contract(self, landscape_db: LandscapeDB) -> None:
+    def test_every_pooled_connection_carries_the_pragma_contract(
+        self, tmp_path: Path, sqlite_starts_at_normal_sync: PlantedSQLiteConnections
+    ) -> None:
         """Three simultaneously open connections each honour all four PRAGMAs.
 
         Holding the connections open concurrently forces the pool to mint
         distinct DBAPI connections, proving the ``connect`` listener fires per
         connection — not just on the probe connection at engine open.
         """
-        conns = [landscape_db.engine.connect() for _ in range(3)]
-        try:
-            distinct = {id(conn.connection.dbapi_connection) for conn in conns}
-            assert len(distinct) == 3
-            for conn in conns:
-                _assert_pragma_contract(conn)
-        finally:
-            for conn in conns:
-                conn.close()
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as landscape_db:
+            conns = [landscape_db.engine.connect() for _ in range(3)]
+            try:
+                distinct = {id(conn.connection.dbapi_connection) for conn in conns}
+                assert len(distinct) == 3
+                for conn in conns:
+                    _assert_pragma_contract(conn, sqlite_starts_at_normal_sync)
+            finally:
+                for conn in conns:
+                    conn.close()
 
-    def test_write_transaction_connection_carries_the_pragma_contract(self, landscape_db: LandscapeDB) -> None:
+    def test_write_transaction_connection_carries_the_pragma_contract(
+        self, tmp_path: Path, sqlite_starts_at_normal_sync: PlantedSQLiteConnections
+    ) -> None:
         """The ``engine.begin()`` shape — the repository's only write path — is covered.
 
         Every mutating method on ``TokenSchedulerRepository`` opens
         ``self._engine.begin()``; this pins that the transaction-scoped
         connection carries the same contract as a bare ``connect()``.
         """
-        with landscape_db.engine.begin() as conn:
-            _assert_pragma_contract(conn)
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as landscape_db, landscape_db.engine.begin() as conn:
+            _assert_pragma_contract(conn, sqlite_starts_at_normal_sync)
 
     def test_foreign_key_enforcement_is_immediate_not_deferred(self, landscape_db: LandscapeDB) -> None:
         """Scheduler-table FKs enforce at statement time, not at COMMIT.
