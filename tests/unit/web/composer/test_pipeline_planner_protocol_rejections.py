@@ -33,9 +33,11 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptPhase,
     ComposerPlannerCode,
 )
+from elspeth.contracts.errors import ComposerOwnedSettlementFailure
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer import pipeline_planner
+from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.pipeline_planner import (
     PipelinePlannerError,
@@ -43,9 +45,13 @@ from elspeth.web.composer.pipeline_planner import (
     PlannerOriginatingMessage,
     _parse_response_tool_calls,
 )
+from elspeth.web.composer.protocol import ComposerAdmissionRefused
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
+from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
+from elspeth.web.credential_scan import CredentialScanSurface
+from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.routes._helpers import freeform_planner_progress_reason
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer.test_pipeline_planner import (
@@ -386,6 +392,182 @@ async def test_unexpected_recovery_parser_error_still_marks_delivered_schema(tmp
     assert len(completion.requests) == 2
     assert marks == [("source", "csv")]
     assert mark_rounds == [2]
+
+
+_SYNTHETIC_CREDENTIAL = "ghp_" + "a" * 36
+
+
+def _credential_refusal(surface: CredentialScanSurface) -> CredentialMaterialRefused:
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        require_no_credential_material(_SYNTHETIC_CREDENTIAL, surface=surface)
+    return caught.value
+
+
+def _credential_bearing_recovery_reply() -> _Response:
+    return _response(("handoff_to_user", {"action": "park", "message": "Please pause. " + _SYNTHETIC_CREDENTIAL}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hatch", [False, True], ids=["primary", "hatch"])
+async def test_recovery_parser_credential_refusal_escapes_planner(tmp_path: Path, tool_context: ToolContext, hatch: bool) -> None:
+    recovery = _response(("handoff_to_user", {"action": "park", "message": "Please pause."}))
+    responses = (_terminal_with_sibling(tmp_path), recovery) if hatch else (recovery,)
+    completion = _ScriptedCompletion(*responses)
+    recorder = BufferingRecorder()
+    refusal = _credential_refusal("composer_recovery_reply")
+
+    with (
+        patch.object(pipeline_planner, "parse_recovery_tool_call", autospec=True, side_effect=refusal) as parse_recovery,
+        pytest.raises(CredentialMaterialRefused) as caught,
+    ):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            repair_budget=0,
+            model_overrides=_HATCH_OVERRIDES if hatch else None,
+        )
+
+    assert caught.value is refusal
+    assert caught.type is CredentialMaterialRefused
+    assert caught.value.surface == "composer_recovery_reply"
+    parse_recovery.assert_called_once()
+    assert len(completion.requests) == (2 if hatch else 1)
+    assert recorder.invocations == ()
+
+
+@pytest.mark.asyncio
+async def test_credential_bearing_recovery_control_refused_as_planner_response(tmp_path: Path, tool_context: ToolContext) -> None:
+    """The planner-response scan refuses the control before recovery parsing."""
+    completion = _ScriptedCompletion(_credential_bearing_recovery_reply())
+    recorder = BufferingRecorder()
+
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+
+    assert caught.type is CredentialMaterialRefused
+    assert caught.value.surface == "composer_planner_response"
+    assert caught.value.from_model_output is True
+    assert len(completion.requests) == 1
+    assert recorder.invocations == ()
+    (attempt,) = recorder.planner_attempts
+    assert attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
+    assert attempt.outcome is ComposerPlannerAttemptOutcome.INTERNAL_ERROR
+    assert attempt.planner_code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential", [True, False], ids=["credential", "direct"])
+async def test_hatch_admission_refusal_keeps_its_type(tmp_path: Path, tool_context: ToolContext, credential: bool) -> None:
+    hatch_reply = (
+        _credential_bearing_recovery_reply() if credential else _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}))
+    )
+    completion = _ScriptedCompletion(_terminal_with_sibling(tmp_path), hatch_reply)
+    recorder = BufferingRecorder()
+    refusal = ComposerAdmissionRefused("Hatch reply admission refused")
+    admit_provider_reply = AdvisorTranscriptOwner.admit_provider_reply
+
+    def refuse_hatch_reply(owner: AdvisorTranscriptOwner, provider_call_id: str | None) -> None:
+        # Transcript admission runs inside the model call after the attempt has begun.
+        if completion.requests[-1]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]:
+            raise refusal
+        admit_provider_reply(owner, provider_call_id)
+
+    admission = (
+        nullcontext()
+        if credential
+        else patch.object(AdvisorTranscriptOwner, "admit_provider_reply", autospec=True, side_effect=refuse_hatch_reply)
+    )
+    with admission, pytest.raises((ComposerAdmissionRefused, PipelinePlannerError)) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            repair_budget=0,
+            model_overrides=_HATCH_OVERRIDES,
+        )
+
+    if credential:
+        assert caught.type is CredentialMaterialRefused
+        assert cast(CredentialMaterialRefused, caught.value).surface == "composer_planner_response"
+    else:
+        assert caught.value is refusal
+    assert len(completion.requests) == 2
+    assert completion.requests[-1]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]
+    attempt = recorder.planner_attempts[-1]
+    assert attempt.phase is ComposerPlannerAttemptPhase.HATCH
+    assert attempt.outcome is ComposerPlannerAttemptOutcome.INTERNAL_ERROR
+    assert attempt.planner_code is None
+
+
+@pytest.mark.asyncio
+async def test_hatch_exception_group_with_admission_leaf_keeps_its_type(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(
+        _terminal_with_sibling(tmp_path),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    refusal = ComposerAdmissionRefused("Hatch reply admission refused")
+    settlement = ComposerOwnedSettlementFailure()
+    settlement.__cause__ = RequiredGenerationUnavailable("Required executor generation unavailable")
+    group = ExceptionGroup("Provider body and required settlement outcomes", [refusal, settlement])
+    admit_provider_reply = AdvisorTranscriptOwner.admit_provider_reply
+
+    def refuse_hatch_reply(owner: AdvisorTranscriptOwner, provider_call_id: str | None) -> None:
+        if completion.requests[-1]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]:
+            raise group
+        admit_provider_reply(owner, provider_call_id)
+
+    with (
+        patch.object(AdvisorTranscriptOwner, "admit_provider_reply", autospec=True, side_effect=refuse_hatch_reply),
+        pytest.raises((BaseExceptionGroup, PipelinePlannerError)) as caught,
+    ):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides=_HATCH_OVERRIDES,
+        )
+
+    assert caught.value is group
+    assert group.exceptions[0] is refusal
+    assert len(completion.requests) == 2
+    assert completion.requests[-1]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential", [True, False], ids=["credential", "direct"])
+async def test_hatch_candidate_admission_refusal_keeps_its_type(tmp_path: Path, tool_context: ToolContext, credential: bool) -> None:
+    completion = _ScriptedCompletion(
+        _terminal_with_sibling(tmp_path),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    refusal = (
+        _credential_refusal("composer_planner_response") if credential else ComposerAdmissionRefused("Hatch candidate admission refused")
+    )
+
+    with (
+        patch.object(pipeline_planner, "_build_valid_pipeline_plan", autospec=True, side_effect=refusal) as build_plan,
+        pytest.raises((ComposerAdmissionRefused, PipelinePlannerError)) as caught,
+    ):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides=_HATCH_OVERRIDES,
+        )
+
+    assert caught.type is type(refusal)
+    assert caught.value is refusal
+    assert len(completion.requests) == 2
+    assert completion.requests[-1]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]
+    build_plan.assert_awaited_once()
+    await_args = build_plan.await_args
+    assert await_args is not None
+    assert await_args.kwargs["model_identifier"] == _HATCH_OVERRIDES["escape_hatch_model"]
 
 
 # --------------------------------------------------------------------------- #

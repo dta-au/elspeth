@@ -172,7 +172,12 @@ from elspeth.web.composer.prompt_guard_rendering import json_argument_content_pa
 # identity closes a gap. (Runtime-safe: prompts reaches this module only
 # through protocol's TYPE_CHECKING block.)
 from elspeth.web.composer.prompts import _state_referenced_plugins
-from elspeth.web.composer.protocol import RetainedOperationContext, ToolArgumentError, retained_operation_context_message
+from elspeth.web.composer.protocol import (
+    ComposerAdmissionRefused,
+    RetainedOperationContext,
+    ToolArgumentError,
+    retained_operation_context_message,
+)
 from elspeth.web.composer.provider_context import capture_provider_context
 from elspeth.web.composer.provider_discovery_response import (
     argument_error_response,
@@ -820,11 +825,13 @@ def _planner_error(
     return PipelinePlannerError(message, code=code, detail_codes=detail_codes, provider_size_reason=provider_size_reason)
 
 
-def _carries_integrity_or_fence_failure(exc: BaseException) -> bool:
-    return isinstance(exc, (AuditIntegrityError, SessionOperationFenceLost, ComposerOperationFenceLost)) or any(
-        isinstance(leaf, (AuditIntegrityError, SessionOperationFenceLost, ComposerOperationFenceLost))
-        for leaf in required_failure_leaves(exc)
-    )
+def _carries_hatch_passthrough_failure(exc: BaseException) -> bool:
+    """Preserve the failure type through the escape-hatch fallback on every turn.
+
+    This covers integrity failures, lost ownership, and committed admission refusals.
+    """
+    failure_types = (AuditIntegrityError, ComposerAdmissionRefused, SessionOperationFenceLost, ComposerOperationFenceLost)
+    return isinstance(exc, failure_types) or any(isinstance(leaf, failure_types) for leaf in required_failure_leaves(exc))
 
 
 class PlannerDeclined(PipelinePlannerError):
@@ -1613,7 +1620,6 @@ class _PlannerModelReply:
     delivery: BlobDeliveryAttempt | None
     recovery_intent: GraphRecoveryIntent | None
     protocol_refusal: PipelinePlannerError | None
-    credential_refusal: CredentialMaterialRefused | None
     preflight_error: Exception | None
 
 
@@ -4510,7 +4516,6 @@ async def _plan_pipeline_inner(
                 raise
             message, calls = parsed_response
             protocol_refusal = None
-            credential_refusal = None
             preflight_error = None
             recovery_intent = None
             try:
@@ -4521,8 +4526,6 @@ async def _plan_pipeline_inner(
                     protocol_refusal = _replayability_refusal(
                         calls, has_native_thinking=type(call.thinking_blocks) is tuple and bool(call.thinking_blocks)
                     )
-            except CredentialMaterialRefused as exc:
-                credential_refusal = exc
             except Exception as exc:
                 # Carry the original error through custody settlement so it
                 # can be raised outside the hatch's model-failure handler.
@@ -4540,7 +4543,6 @@ async def _plan_pipeline_inner(
                 delivery=delivery,
                 recovery_intent=recovery_intent,
                 protocol_refusal=protocol_refusal,
-                credential_refusal=credential_refusal,
                 preflight_error=preflight_error,
             )
         raise AssertionError("provider attempt loop exited without return or exception")
@@ -4807,8 +4809,8 @@ async def _plan_pipeline_inner(
             # it is not the hatch's ordinary failure-to-propose fallback.
             raise
         except Exception as exc:
-            # Keep integrity failures and lost ownership available to the turn's settlement.
-            if _carries_integrity_or_fence_failure(exc):
+            # Preserve integrity failures, lost ownership, and admission refusals for turn settlement.
+            if _carries_hatch_passthrough_failure(exc):
                 raise
             if is_hatch_turn:
                 trail.finalize_active_exception(exc)
@@ -4817,8 +4819,6 @@ async def _plan_pipeline_inner(
             raise
         if reply.preflight_error is not None:
             raise reply.preflight_error
-        if reply.credential_refusal is not None:
-            raise reply.credential_refusal
         message, calls, audited_call = reply.message, reply.calls, reply.audit
         if reply.recovery_intent is not None:
             trail.finish_attempt(
@@ -5297,7 +5297,7 @@ async def _plan_pipeline_inner(
                 )
                 continue
             except Exception as exc:
-                if _carries_integrity_or_fence_failure(exc):
+                if _carries_hatch_passthrough_failure(exc):
                     raise
                 if is_hatch_turn:
                     trail.finalize_active_exception(exc)
