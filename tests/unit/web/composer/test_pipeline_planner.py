@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,7 +33,7 @@ from litellm import ModelResponse, Usage
 from litellm.exceptions import APIError as LiteLLMAPIError
 from litellm.exceptions import BadGatewayError, RateLimitError, RateLimitType, ServiceUnavailableError
 from litellm.exceptions import Timeout as LiteLLMTimeout
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation
@@ -69,6 +69,7 @@ from elspeth.web.composer.audit_storage import private_diagnostic_drafts
 from elspeth.web.composer.capability_skill import load_pipeline_capability_core
 from elspeth.web.composer.context_budget import ContextBudgetPolicy
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
+from elspeth.web.composer.diagnostic_evidence import diagnostic_evidence_identity
 from elspeth.web.composer.discovery_response import admit_discovery_result
 from elspeth.web.composer.pipeline_planner import (
     PLANNER_DISCOVERY_TOOL_NAMES,
@@ -152,6 +153,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.validation import _redact_sensitive_content
+from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.litellm_dispatch import Failure, Route, provider_failure
@@ -166,6 +168,7 @@ from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 _TEST_SESSION_ID = "11111111-1111-4111-8111-111111111111"
+operation_store = composer_operation_store.operation_store
 
 # Cost RATCHET on the planner's fixed scaffolding — the system message, fixed
 # payload, and tool palette re-sent uncached on EVERY planner turn. This is a
@@ -1001,6 +1004,7 @@ async def _plan(
     turn_evidence_initial_state: CompositionState | None = None,
     context_policy: ContextBudgetPolicy | None = None,
     context_budget_history: ContextBudgetHistory | None = None,
+    install_durable_tool_call_reader: bool = True,
 ) -> Any:
     # Candidate validation needs the real plugin contracts.  ``tool_context``
     # remains in the test signature so the standard composer fixture proves
@@ -1066,10 +1070,13 @@ async def _plan(
                 raise AssertionError("Planner fixture requires an actual COMPOSE operation context")
             custody = replace(
                 custody,
-                read_durable_tool_call_ids=lambda: provider_service.durable_composer_tool_call_ids(UUID(origin.session_id)),
                 session_operation_context=operation_context,
                 session_operation_authority=authority,
             )
+            if install_durable_tool_call_reader:
+                custody = replace(
+                    custody, read_durable_tool_call_ids=lambda: provider_service.durable_composer_tool_call_ids(UUID(origin.session_id))
+                )
             coordinator = RequiredWorkCoordinator(
                 RequiredWorkAuthority(RequiredAuthorityKind.SYNCHRONOUS_COMPOSE, operation_context, invocation_id=str(uuid4()))
             )
@@ -1195,6 +1202,61 @@ def test_planner_has_no_request_selected_terminal_contract() -> None:
     assert "terminal_contract" not in inspect.signature(plan_pipeline).parameters
     assert "terminal_contract" not in inspect.signature(planner_tool_definitions).parameters
     assert "terminal_contract" not in inspect.signature(pipeline_planner.planner_terminal_tool_definition).parameters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_form", ["raw", "projected"])
+async def test_planner_terminal_refuses_reused_durable_tool_call_id(
+    tmp_path: Path, tool_context: ToolContext, operation_store, stored_form: str
+) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    raw_call_id = "call_" + "x" * 512
+    stored_id = raw_call_id if stored_form == "raw" else diagnostic_evidence_identity("planner-candidate", raw_call_id)
+    now = datetime.now(UTC)
+    with engine.begin() as connection:
+        connection.execute(
+            insert(composition_proposals_table).values(
+                id=str(uuid4()),
+                session_id=str(session_id),
+                tool_call_id=stored_id,
+                tool_name="set_metadata",
+                status="pending",
+                summary="Retained edit",
+                rationale="Retained edit",
+                affects=["metadata"],
+                arguments_json={"patch": {"name": "Retained edit"}},
+                arguments_redacted_json={"patch": {"name": "Retained edit"}},
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    assert await service.durable_composer_tool_call_ids(session_id) == frozenset({stored_id})
+    origin = replace(_origin(), session_id=str(session_id), user_id="alice")
+    pipeline = _pipeline(tmp_path, session_id=str(session_id))
+    completion = _ScriptedCompletion(_response_with_call_id(raw_call_id, "emit_pipeline_proposal", {"pipeline": pipeline}))
+
+    with pytest.raises(AuditIntegrityError, match="Planner terminal call reuses a provider tool-call ID"):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            originating_message=origin,
+            custody_config=replace(_custody(tmp_path), session_engine=engine),
+        )
+    assert len(completion.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_planner_terminal_requires_durable_tool_call_reader(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
+    with pytest.raises(AuditIntegrityError, match="Session planner terminal admission requires a scoped durable tool-call reader"):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            install_durable_tool_call_reader=False,
+        )
+    assert len(completion.requests) == 1
 
 
 @pytest.mark.asyncio

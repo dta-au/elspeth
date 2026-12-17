@@ -3702,13 +3702,9 @@ def test_accept_proposal_refuses_fresh_inline_source_without_writing_blob(tmp_pa
         )
     )
 
-    response = client.post(f"/api/sessions/{session['id']}/proposals/{proposal.id}/accept")
+    with pytest.raises(AuditIntegrityError, match="Stored pipeline proposal contains inline file content"):
+        client.post(f"/api/sessions/{session['id']}/proposals/{proposal.id}/accept")
 
-    assert response.status_code == 422
-    detail = response.json()["detail"]
-    assert detail["error_type"] == "proposal_validation_failed"
-    assert detail["validation_errors"][0]["error_code"] == "proposal_resource_unavailable"
-    assert "Accepting a proposal cannot create source or prompt files" in detail["detail"]
     assert asyncio.run(service.get_current_state(session_id)) is None
     with service._engine.begin() as conn:
         assert conn.execute(select(blobs_table.c.id).where(blobs_table.c.session_id == session["id"])).first() is None

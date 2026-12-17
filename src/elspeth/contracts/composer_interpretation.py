@@ -263,8 +263,8 @@ class InterpretationEventRecord:
     auto_interpreted_no_surfaces rows — rate cap exhausted; LLM baked it in:
         composition_state_id, affected_node_id, user_term,
         llm_draft are NULL (no surfacing occurred — the rejected request
-        never produced a draft or a composition-state binding). The rejected
-        request can retain its tool_call_id.
+        never produced a draft or a composition-state binding).
+        tool_call_id MUST identify the rejected request.
         kind MUST be populated (the rejected review request still had a
         closed interpretation class)
         model_identifier, model_version, provider, composer_skill_hash MUST be
@@ -294,7 +294,7 @@ class InterpretationEventRecord:
     session_id: UUID
     composition_state_id: UUID | None  # None for opted_out rows
     affected_node_id: str | None  # None for opted_out rows
-    tool_call_id: str | None  # None for opted_out rows
+    tool_call_id: str | None  # None for session-wide opt-out markers
     user_term: str | None  # None for opted_out rows
     kind: InterpretationKind | None
     llm_draft: str | None  # None for opted_out rows
@@ -386,6 +386,8 @@ class InterpretationEventRecord:
         elif self.interpretation_source is InterpretationSource.AUTO_INTERPRETED_NO_SURFACES:
             non_null_fields = [name for name, value in (*surface_fields, *origin_field) if value is not None]
             missing_required_fields = [name for name, value in (*kind_field, *llm_provenance_fields) if value is None]
+            if type(self.tool_call_id) is not str or not self.tool_call_id.strip():
+                missing_required_fields.insert(0, "tool_call_id")
 
         if missing_required_fields or non_null_fields:
             raise ValueError(

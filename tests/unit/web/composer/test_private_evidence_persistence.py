@@ -39,6 +39,7 @@ from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND, Vis
 from elspeth.web.sessions._persist_payload import AuditMessageDraft, RedactedToolRow
 from elspeth.web.sessions.models import chat_messages_table, quota_provider_attempts_table
 from elspeth.web.sessions.routes import _helpers
+from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
 from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.composer._helpers import _empty_state, _make_llm_response
 from tests.unit.web.composer.conftest import _make_settings, _mock_catalog
@@ -281,22 +282,40 @@ async def test_private_failure_sibling_is_atomic_and_replays_with_primary(privat
         context=context,
     )
     original = service._insert_chat_message
+    injected = AuditIntegrityError("injected private failure sibling insert")
 
     def insert(conn, **kwargs):
-        if kwargs["role"] == "audit" and kwargs["tool_calls"][0]["evidence"]["status"] == "tool_failure":
-            raise AuditIntegrityError("injected private failure sibling insert")
+        evidence = kwargs.get("private_evidence")
+        if kwargs["role"] == "audit" and evidence is not None and evidence.status == "tool_failure":
+            raise injected
         return original(conn, **kwargs)
 
     kwargs = _normal_kwargs(session, context, evidence)
     kwargs["private_tool_failures"] = (failure,)
     with monkeypatch.context() as controlled:
         controlled.setattr(service, "_insert_chat_message", insert)
-        with pytest.raises(AuditIntegrityError, match="injected private failure sibling"):
+        with pytest.raises(AuditIntegrityError, match="injected private failure sibling insert") as caught:
             await service.persist_compose_turn_async(**kwargs)
+        assert caught.value is injected
     assert await service.get_messages(session.id, limit=None) == []
     await service.persist_compose_turn_async(**kwargs)
     before = await service.get_messages(session.id, limit=None)
     assert len(before) == 4
+    columns = chat_messages_table.c
+    with service._engine.connect() as conn:
+        private = conn.execute(
+            select(
+                columns.tool_calls,
+                columns.private_call_operation_id,
+                columns.private_call_operation_epoch,
+                columns.private_call_tool_call_id,
+            ).where(columns.session_id == str(session.id), columns.role == "audit")
+        ).all()
+    assert len(private) == 2
+    assert {
+        ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=str(session.id)).evidence_id for row in private
+    } == {evidence.evidence_id, failure.evidence_id}
+    assert all(row[1:] == (failure.operation_id, failure.operation_epoch, failure.tool_call_id) for row in private)
     await service.add_messages_atomic(
         session.id,
         tuple(
@@ -416,6 +435,21 @@ async def test_normal_private_evidence_retains_monotone_contiguous_cohort(privat
     assert rows[1].parent_assistant_id == rows[0].id
     assert rows[2].parent_assistant_id is None
     assert rows[2].tool_call_id is None
+    columns = chat_messages_table.c
+    with service._engine.connect() as conn:
+        assistant, tool, private = conn.execute(
+            select(
+                columns.tool_calls,
+                columns.private_call_operation_id,
+                columns.private_call_operation_epoch,
+                columns.private_call_tool_call_id,
+            )
+            .where(columns.session_id == str(session.id))
+            .order_by(columns.sequence_no)
+        ).all()
+    assert assistant[1:] == tool[1:] == (None, None, None)
+    decoded = ComposerDiagnosticEvidence.from_envelope(private.tool_calls[0], expected_session_id=str(session.id))
+    assert private[1:] == (decoded.operation_id, decoded.operation_epoch, decoded.tool_call_id)
 
 
 @pytest.mark.asyncio
@@ -452,10 +486,17 @@ async def test_transcript_sql_refuses_corrupt_private_custody_without_hydration(
     values = {"tool_calls": calls}
     if violation.startswith("mixed"):
         calls.insert(0 if violation == "mixed_last" else 1, {"_kind": "llm_call_audit"})
-    elif violation == "wrong_role":
-        values["role"] = "assistant"
     else:
-        values["writer_principal"] = "route_user_message"
+        # The database refuses a located private row with another role or writer
+        # (ck_chat_messages_private_call_custody), so the only stored shape this
+        # reader can meet is an unlocated one. The scan's role and writer arms are
+        # therefore subsumed by that CHECK and the unlocated-row arm; they stay as
+        # a defensive read.
+        values.update(private_call_operation_id=None, private_call_operation_epoch=None, private_call_tool_call_id=None)
+        if violation == "wrong_role":
+            values["role"] = "assistant"
+        else:
+            values["writer_principal"] = "route_user_message"
     with service._engine.begin() as conn:
         conn.execute(update(chat_messages_table).where(chat_messages_table.c.id == str(rows[2].id)).values(**values))
 
@@ -465,6 +506,47 @@ async def test_transcript_sql_refuses_corrupt_private_custody_without_hydration(
     monkeypatch.setattr(service, "_row_to_chat_message_record", forbid_hydration)
     with pytest.raises(AuditIntegrityError, match="dedicated Composer audit row"):
         await service.get_messages(session.id, limit=None, include_private_evidence=False)
+
+
+@pytest.mark.asyncio
+async def test_send_turn_propagates_unlocated_private_transcript_refusal(tmp_path):
+    from tests.unit.web.sessions.test_routes import _make_app, _make_composer_mock
+    from tests.unit.web.sessions.test_run_composer_turn import _run, _running_job
+
+    app, service = _make_app(tmp_path)
+    engine = app.state.session_engine
+    composer = _make_composer_mock()
+    app.state.composer_service = composer
+    try:
+        session = await service.create_session("alice", "Private transcript", "local")
+        async with acquire_compose_context(service, session.id) as context:
+            audit = begin_dispatch("prior-call", "get_pipeline_state", {}, version_before=0, actor="composer-web:user:alice")
+            draft = private_tool_invocation_draft(
+                finish_success(audit, result_payload={"success": True}, version_after=0),
+                session_id=str(session.id),
+                session_operation_context=context,
+            )
+            await service.add_messages_atomic(session.id, (draft,), writer_principal="compose_loop", session_operation_context=context)
+        (private_row,) = await service.get_messages(session.id, limit=None)
+        messages = chat_messages_table
+        with engine.begin() as conn:
+            assert (
+                conn.execute(
+                    update(messages)
+                    .where(messages.c.id == str(private_row.id), messages.c.session_id == str(session.id))
+                    .values(private_call_operation_id=None, private_call_operation_epoch=None, private_call_tool_call_id=None)
+                ).rowcount
+                == 1
+            )
+
+        async with _running_job(app, service, session.id, kind="compose_message", content="Continue.") as job:
+            with pytest.raises(AuditIntegrityError, match="Private Composer evidence requires a dedicated Composer audit row"):
+                await _run(app, job)
+
+        composer.compose.assert_not_awaited()
+        assert await service.get_messages(session.id, limit=None) == [private_row]
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -1243,6 +1325,8 @@ async def test_normal_tool_turn_retains_private_authored_content(composer_servic
     assert "top-secret" not in first.arguments.content
     assert "top-secret" in follow_up.arguments.content
     assert len(private) == 1
+    with service._engine.connect() as conn:
+        validate_transcript_private_custody(conn, result_session_id)
     assert "top-secret" in json.dumps(deep_thaw(private[0].tool_calls))
     display = [message for message in messages if message.role == "assistant"]
     assert "top-secret" not in json.dumps(deep_thaw([message.tool_calls for message in display]))

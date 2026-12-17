@@ -1,18 +1,35 @@
 """Session archival preserves Composer receipts with their accounting history."""
 
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 import structlog
-from sqlalchemy import Engine, delete, select
+from sqlalchemy import Engine, delete, select, update
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.schema import CreateTable
 
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionPolicy
-from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectKind, EffectResultSnapshot
+from elspeth.contracts.composer_effect_receipts import (
+    ComposerToolCall,
+    EffectArgumentsDigest,
+    EffectKind,
+    EffectResultSnapshot,
+    UserRequest,
+)
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.web.blobs.service import BlobServiceImpl
+from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit_storage import private_tool_invocation_draft
+from elspeth.web.composer.authority_hashing import composer_authority_hash
+from elspeth.web.composer.redaction import redact_tool_call_arguments
+from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.coordination.quota_authority import begin_provider_attempt_on_connection
 from elspeth.web.sessions.composer_effect_receipts import insert_composer_effect_receipt
+from elspeth.web.sessions.composer_operations import ComposerOperationRunning
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     chat_messages_table,
@@ -27,20 +44,26 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.composer_effect_origins import composer_origin
-from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.composer_effect_receipts import seed_create_effect_receipts
+from tests.helpers.session_fences import acquire_compose_context, acquire_operation_context
+from tests.unit.web.audit_readiness.test_service import _readiness_with_receipts
+from tests.unit.web.sessions.test_composer_proposals import _pipeline_plan_result
+from tests.unit.web.sessions.test_service import _admit_durable_ingress
 
 
 def test_sqlite_receipt_delete_rules(tmp_path: Path) -> None:
-    """Schema pin for both delete rules. The append-only trigger already blocks message deletion."""
+    """Pin the receipt's custody foreign keys and their delete rules."""
     engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
     try:
         initialize_session_schema(engine)
         with engine.connect() as conn:
             rows = conn.exec_driver_sql("PRAGMA foreign_key_list(composer_tool_effect_receipts)").mappings().all()
         # SQLite returns one row per column of each composite key.
-        assert len({row["id"] for row in rows}) == 2
+        assert len({row["id"] for row in rows}) == 3
         assert sorted((row["table"], row["seq"], row["from"], row["to"], row["on_delete"]) for row in rows) == [
+            ("chat_messages", 0, "settlement_message_id", "id", "RESTRICT"),
             ("chat_messages", 0, "user_message_id", "id", "RESTRICT"),
+            ("chat_messages", 1, "session_id", "session_id", "RESTRICT"),
             ("chat_messages", 1, "session_id", "session_id", "RESTRICT"),
             ("quota_provider_attempts", 0, "provider_attempt_id", "attempt_id", "RESTRICT"),
             ("quota_provider_attempts", 1, "session_id", "session_id", "RESTRICT"),
@@ -49,14 +72,213 @@ def test_sqlite_receipt_delete_rules(tmp_path: Path) -> None:
         engine.dispose()
 
 
-async def _new_session(engine: Engine) -> tuple[SessionServiceImpl, UUID]:
-    owner = str(uuid4())
+async def _new_session(
+    engine: Engine, *, owner: str | None = None, owner_instance_id: str | None = None
+) -> tuple[SessionServiceImpl, UUID]:
+    owner = owner if owner is not None else str(uuid4())
     with engine.begin() as conn:
         ensure_test_identity(conn, identity_id=owner)
         grant_test_pipeline_user(conn, identity_id=owner)
-    service = SessionServiceImpl(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
+    service = SessionServiceImpl(
+        engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"), owner_instance_id=owner_instance_id
+    )
     session = await service.create_session(owner, "Receipt archive", "local")
     return service, session.id
+
+
+async def assert_receipt_settlement_marker_values(engine: Engine) -> None:
+    service, session_id = await _new_session(engine)
+    async with acquire_compose_context(service, session_id) as context:
+        await seed_create_effect_receipts(service, context, {"settled": True})
+    receipts = composer_tool_effect_receipts_table
+    owned = receipts.c.session_id == str(session_id)
+    receipt = select(receipts).where(owned)
+    with engine.connect() as conn:
+        seeded = conn.execute(receipt).one()
+    prefix, delimiter, suffix = seeded.settlement_evidence_id.partition(":")
+    assert (prefix, delimiter) == ("tool-authoring", ":") and suffix
+
+    cases = (
+        ({"settlement_evidence_id": "tool-authoring:"}, True),
+        ({"settlement_evidence_id": seeded.settlement_evidence_id}, True),
+        ({"settlement_evidence_id": f"tool-authoring{suffix}"}, False),
+        ({"settlement_evidence_id": f"Tool-authoring:{suffix}"}, False),
+        ({"settlement_evidence_id": f" tool-authoring:{suffix}"}, False),
+        ({"settlement_evidence_id": None}, False),
+        (
+            {"settled_at": None, "settlement_kind": None, "settlement_evidence_id": None, "settlement_message_id": None},
+            True,
+        ),
+    )
+    for changes, admits in cases:
+        with engine.connect() as conn:
+            before = conn.execute(receipt).one()
+        assert before.settlement_kind == "invocation"
+        statement = update(receipts).where(owned).values(**changes)
+        if admits:
+            with engine.begin() as conn:
+                conn.execute(statement)
+            with engine.connect() as conn:
+                after = conn.execute(receipt).one()
+            assert {name: after._mapping[name] for name in changes} == changes
+        else:
+            with pytest.raises(IntegrityError, match="ck_composer_effect_receipts_settlement"), engine.begin() as conn:
+                conn.execute(statement)
+            with engine.connect() as conn:
+                assert conn.execute(receipt).one() == before
+
+
+@pytest.mark.asyncio
+async def test_sqlite_receipt_settlement_marker_values(tmp_path: Path) -> None:
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    try:
+        initialize_session_schema(engine)
+        await assert_receipt_settlement_marker_values(engine)
+    finally:
+        engine.dispose()
+
+
+async def _publish_approval_with_unlocated_evidence(
+    engine: Engine, tmp_path: Path, *, duplicate: bool, owner_instance_id: str | None
+) -> tuple[SessionServiceImpl, UUID]:
+    owner = "alice"  # The durable ingress fixture admits this actor.
+    service, session_id = await _new_session(engine, owner=owner, owner_instance_id=owner_instance_id)
+    blobs = BlobServiceImpl(engine, tmp_path, session_operation_authority=service.session_operation_authority)
+    async with acquire_compose_context(service, session_id) as context:
+        blob = await blobs.create_blob(
+            session_id, "input.csv", b"value\n1\n", "text/csv", session_operation_context=context, origin=UserRequest()
+        )
+    assert blob.content_hash is not None and blob.status == "ready"
+    proposal_id = uuid4()
+    operation_id = uuid4()
+    content = "Use the uploaded CSV."
+    authority, _, fresh = _admit_durable_ingress(service, session_id, operation_id=operation_id, content=content, requested_state_id=None)
+    assert fresh
+    (claim,) = authority.claim_next(limit=1)
+    context = service.session_operation_authority.start_composer_async_operation(
+        claim, owner_instance_id=service.session_operation_owner_instance_id, lease_seconds=30, auth_provider_type="local"
+    )
+    try:
+        ingress = await service.add_message_with_transcript(
+            session_id,
+            "user",
+            content,
+            operation_id=operation_id,
+            requested_state_id=None,
+            writer_principal="route_user_message",
+            session_operation_context=context,
+            running=ComposerOperationRunning(claim=claim, session_operation_context=context),
+        )
+        user_message_id = ingress.message.id
+        pipeline = {
+            "source": {
+                "plugin": "csv",
+                "blob_id": str(blob.id),
+                "on_success": "rows",
+                "on_validation_failure": "discard",
+                "options": {"schema": {"mode": "observed"}},
+            },
+            "nodes": [],
+            "edges": [],
+            "outputs": [],
+        }
+        origin = composer_origin(engine, context, "set_pipeline", str(user_message_id))
+        binding = replace(origin.binding, proposal_locator=proposal_id)
+        receipts = composer_tool_effect_receipts_table.c
+        receipt_mark = select(
+            receipts.settled_at, receipts.settlement_kind, receipts.settlement_evidence_id, receipts.settlement_message_id
+        ).where(receipts.session_id == str(session_id))
+        with engine.begin() as conn:
+            insert_composer_effect_receipt(
+                conn,
+                context=context,
+                origin=ComposerToolCall(binding),
+                effect_kind=EffectKind.APPROVAL_CUSTODY,
+                arguments=EffectArgumentsDigest(composer_authority_hash(pipeline)),
+                snapshot=EffectResultSnapshot(str(blob.id), blob.content_hash, blob.size_bytes, "ready"),
+            )
+
+        actor = f"composer-web:user:{owner}"
+        audit = begin_dispatch(binding.tool_call_id, binding.tool_name, pipeline, version_before=0, actor=actor)
+        draft = private_tool_invocation_draft(
+            finish_success(audit, result_payload={"success": True}, version_after=1),
+            session_id=str(session_id),
+            session_operation_context=context,
+        )
+        await service.add_messages_atomic(session_id, (draft,), writer_principal="compose_loop", session_operation_context=context)
+        messages = chat_messages_table
+        owned = messages.c.session_id == str(session_id)
+        with engine.begin() as conn:
+            row = conn.execute(select(messages).where(owned, messages.c.private_call_tool_call_id == binding.tool_call_id)).one()
+            assert (row.private_call_operation_id, row.private_call_operation_epoch) == (
+                context.fence.operation_id,
+                context.fence.operation_epoch,
+            )
+            assert conn.execute(receipt_mark).one() == (None, None, None, None)
+            corrupted_id = row.id
+            if duplicate:
+                corrupted_id = str(uuid4())
+                conn.execute(messages.insert().values({**row._mapping, "id": corrupted_id, "sequence_no": row.sequence_no + 1}))
+            assert (
+                conn.execute(
+                    update(messages)
+                    .where(owned, messages.c.id == corrupted_id)
+                    .values(private_call_operation_id=None, private_call_operation_epoch=None, private_call_tool_call_id=None)
+                ).rowcount
+                == 1
+            )
+
+        plan = replace(_pipeline_plan_result(tool_call_id=binding.tool_call_id, pipeline=pipeline), custody_result="ready")
+        proposal = await service.create_pipeline_composition_proposal(
+            session_id=session_id,
+            plan=plan,
+            preallocated_proposal_id=proposal_id,
+            summary="Use the CSV source",
+            rationale="The requested input is available",
+            affects=(),
+            arguments_redacted_json=redact_tool_call_arguments("set_pipeline", pipeline, telemetry=NoopRedactionTelemetry()),
+            actor=actor,
+            composer_model_identifier=plan.model_identifier,
+            composer_model_version=plan.model_version,
+            composer_provider=plan.provider,
+            user_message_id=user_message_id,
+            session_operation_context=context,
+        )
+        with engine.connect() as conn:
+            settled_at, kind, evidence_id, message_id = conn.execute(receipt_mark).one()
+        assert settled_at is not None and (kind, evidence_id, message_id) == ("proposal", str(proposal.audit_event_id), None)
+    finally:
+        service.session_operation_authority.release(context)
+    return service, session_id
+
+
+async def assert_readiness_refuses_unlocated_approval_evidence(
+    engine: Engine, tmp_path: Path, *, duplicate: bool, owner_instance_id: str | None = None
+) -> None:
+    service, session_id = await _publish_approval_with_unlocated_evidence(
+        engine, tmp_path, duplicate=duplicate, owner_instance_id=owner_instance_id
+    )
+    readiness = _readiness_with_receipts(service)
+    async with acquire_operation_context(service, session_id, SessionOperationKind.BLOB_READ) as context:
+        with pytest.raises(AuditIntegrityError, match="Private Composer evidence requires a dedicated Composer audit row"):
+            await readiness.compute_snapshot(session_id=session_id, user_id="alice", session_operation_context=context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate", [False, True], ids=["unlocated", "unlocated-duplicate"])
+async def test_sqlite_readiness_refuses_unlocated_approval_evidence(tmp_path: Path, duplicate: bool) -> None:
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    try:
+        initialize_session_schema(engine)
+        await assert_readiness_refuses_unlocated_approval_evidence(engine, tmp_path, duplicate=duplicate)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("dialect", [sqlite.dialect(), postgresql.dialect()], ids=["sqlite", "postgresql"])
+def test_receipt_ddl_has_one_settlement_check_per_dialect(dialect) -> None:
+    ddl = str(CreateTable(composer_tool_effect_receipts_table).compile(dialect=dialect))
+    assert ddl.count("CONSTRAINT ck_composer_effect_receipts_settlement CHECK") == 1, ddl
 
 
 async def _session_with_receipt(engine: Engine) -> tuple[SessionServiceImpl, UUID]:

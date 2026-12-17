@@ -104,6 +104,21 @@ def _non_blank_text_constraints(
     )
 
 
+def _rate_cap_call_nonblank_check(*, dialect: Literal["sqlite", "postgresql"]) -> CheckConstraint:
+    # Match the rate-cap writer's Python str.strip(), including Unicode spaces.
+    whitespace = (*range(9, 14), *range(28, 33), 133, 160, 5760, *range(8192, 8203), 8232, 8233, 8239, 8287, 12288)
+    if dialect == "sqlite":
+        characters = ", ".join(str(codepoint) for codepoint in whitespace)
+        trimmed = f"trim(tool_call_id, char({characters}))"
+    else:
+        characters = " || ".join(f"chr({codepoint})" for codepoint in whitespace)
+        trimmed = f"btrim(tool_call_id, {characters})"
+    return CheckConstraint(
+        f"interpretation_source != 'auto_interpreted_no_surfaces' OR length({trimmed}) > 0",
+        name="ck_interpretation_events_rate_cap_call_nonblank",
+    ).ddl_if(dialect=dialect)
+
+
 def _lower_sha256_check(column_name: str, *, dialect: Literal["sqlite", "postgresql"]) -> str:
     base = f"length({column_name}) = 64"
     if dialect == "sqlite":
@@ -124,6 +139,52 @@ def _lower_sha256_constraints(
     return (
         CheckConstraint(expression("sqlite"), name=name).ddl_if(dialect="sqlite"),
         CheckConstraint(expression("postgresql"), name=name).ddl_if(dialect="postgresql"),
+    )
+
+
+def _effect_settlement_check(*, dialect: Literal["sqlite", "postgresql"]) -> str:
+    invocation_prefix = (
+        "substr(settlement_evidence_id, 1, 15) = 'tool-authoring:'"
+        if dialect == "sqlite"
+        else "settlement_evidence_id ~ '^tool-authoring:'"
+    )
+    return (
+        "(settled_at IS NULL AND settlement_kind IS NULL AND settlement_evidence_id IS NULL AND settlement_message_id IS NULL)"
+        " OR (settled_at IS NOT NULL AND settlement_kind IS NOT NULL AND settlement_evidence_id IS NOT NULL AND ("
+        "(settlement_kind = 'proposal' AND proposal_locator IS NOT NULL AND settlement_message_id IS NULL)"
+        " OR (settlement_kind = 'planner_candidate' AND candidate_evidence_id IS NOT NULL"
+        " AND settlement_evidence_id = candidate_evidence_id AND settlement_message_id IS NOT NULL)"
+        " OR (settlement_kind = 'invocation' AND candidate_evidence_id IS NULL AND proposal_locator IS NULL"
+        f" AND {invocation_prefix} AND settlement_message_id IS NOT NULL)))"
+    )
+
+
+def _effect_snapshot_content_hash_check(*, dialect: Literal["sqlite", "postgresql"]) -> str:
+    if dialect == "sqlite":
+        hash_type = "json_type(result_snapshot, '$.content_hash')"
+        digest = "json_extract(result_snapshot, '$.content_hash')"
+        digest_type = "'text'"
+        null_type = "'null'"
+        deleted = "'deleted'"
+        digest_content = f"instr({digest}, char(0)) = 0 AND {_lower_sha256_check(digest, dialect=dialect)}"
+        zero_size = "json_type(result_snapshot, '$.size_bytes') = 'integer' AND json_extract(result_snapshot, '$.size_bytes') = 0"
+        status = "json_extract(result_snapshot, '$.status')"
+    else:
+        hash_path = "VARIADIC ARRAY['content_hash'::text]"
+        hash_type = f"json_typeof(json_extract_path(result_snapshot, {hash_path}))"
+        digest = f"json_extract_path_text(result_snapshot, {hash_path})"
+        digest_type = "'string'::text"
+        null_type = "'null'::text"
+        deleted = "'deleted'::text"
+        digest_content = f"{_lower_sha256_check(digest, dialect=dialect)}::text"
+        # JSON (rather than JSONB) preserves the number's spelling, so this
+        # accepts integer zero while rejecting a quoted zero or a float.
+        zero_size = "(json_extract_path(result_snapshot, VARIADIC ARRAY['size_bytes'::text]))::text = '0'::text"
+        status = "json_extract_path_text(result_snapshot, VARIADIC ARRAY['status'::text])"
+    # A missing field yields SQL NULL rather than the JSON null type.
+    return (
+        f"COALESCE(({hash_type} = {null_type} AND {zero_size} AND {status} = {deleted}) OR "
+        f"({hash_type} = {digest_type} AND {digest_content}), FALSE)"
     )
 
 
@@ -413,6 +474,10 @@ chat_messages_table = Table(
     Column("content", Text, nullable=False),
     Column("raw_content", Text, nullable=True),
     Column("tool_calls", JSON, nullable=True),
+    # The typed evidence writer supplies this locator in the envelope's INSERT.
+    Column("private_call_operation_id", String, nullable=True),
+    Column("private_call_operation_epoch", Integer, nullable=True),
+    Column("private_call_tool_call_id", String, nullable=True),
     Column("tool_call_id", String, nullable=True),
     Column("sequence_no", Integer, nullable=False),
     Column("writer_principal", String, nullable=False),
@@ -463,6 +528,12 @@ chat_messages_table = Table(
         "writer_principal IN ('compose_loop', 'route_user_message', 'route_system_message', 'admin_tool', 'session_fork', 'run_diagnostics')",
         name="ck_chat_messages_writer_principal",
     ),
+    CheckConstraint(
+        "(private_call_operation_id IS NULL AND private_call_operation_epoch IS NULL AND private_call_tool_call_id IS NULL) OR "
+        "(private_call_operation_id IS NOT NULL AND private_call_operation_epoch IS NOT NULL AND private_call_tool_call_id IS NOT NULL "
+        "AND role = 'audit' AND writer_principal = 'compose_loop')",
+        name="ck_chat_messages_private_call_custody",
+    ),
     Index(
         "ix_chat_messages_session_sequence",
         "session_id",
@@ -474,6 +545,17 @@ chat_messages_table = Table(
         "session_id",
         "tool_call_id",
     ),
+)
+
+_has_private_call = chat_messages_table.c.private_call_operation_id.is_not(None)
+Index(
+    "ix_chat_messages_private_call",
+    chat_messages_table.c.session_id,
+    chat_messages_table.c.private_call_operation_id,
+    chat_messages_table.c.private_call_operation_epoch,
+    chat_messages_table.c.private_call_tool_call_id,
+    sqlite_where=_has_private_call,
+    postgresql_where=_has_private_call,
 )
 
 message_ingress_receipts_table = Table(
@@ -1064,6 +1146,10 @@ composer_tool_effect_receipts_table = Table(
     Column("candidate_evidence_id", String),
     Column("proposal_locator", String),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("settled_at", DateTime(timezone=True)),
+    Column("settlement_kind", String),
+    Column("settlement_evidence_id", String),
+    Column("settlement_message_id", String),
     ForeignKeyConstraint(
         ["user_message_id", "session_id"],
         ["chat_messages.id", "chat_messages.session_id"],
@@ -1074,6 +1160,12 @@ composer_tool_effect_receipts_table = Table(
         ["provider_attempt_id", "session_id"],
         ["quota_provider_attempts.attempt_id", "quota_provider_attempts.session_id"],
         name="fk_composer_effect_receipts_attempt_session",
+        ondelete="RESTRICT",
+    ),
+    ForeignKeyConstraint(
+        ["settlement_message_id", "session_id"],
+        ["chat_messages.id", "chat_messages.session_id"],
+        name="fk_composer_effect_receipts_settlement_message_session",
         ondelete="RESTRICT",
     ),
     *_non_blank_text_constraints("tool_call_id", name="ck_composer_effect_receipts_call_nonblank"),
@@ -1096,6 +1188,10 @@ composer_tool_effect_receipts_table = Table(
         "(proposal_locator IS NOT NULL) = (effect_kind = 'approval_custody')",
         name="ck_composer_effect_receipts_proposal_locator",
     ),
+    CheckConstraint(_effect_settlement_check(dialect="sqlite"), name="ck_composer_effect_receipts_settlement").ddl_if(dialect="sqlite"),
+    CheckConstraint(_effect_settlement_check(dialect="postgresql"), name="ck_composer_effect_receipts_settlement").ddl_if(
+        dialect="postgresql"
+    ),
     CheckConstraint(_lower_sha256_check("arguments_hash", dialect="sqlite"), name="ck_composer_effect_receipts_arguments_hash").ddl_if(
         dialect="sqlite"
     ),
@@ -1108,6 +1204,22 @@ composer_tool_effect_receipts_table = Table(
     CheckConstraint(_lower_sha256_check("result_hash", dialect="postgresql"), name="ck_composer_effect_receipts_result_hash").ddl_if(
         dialect="postgresql"
     ),
+    CheckConstraint(_effect_snapshot_content_hash_check(dialect="sqlite"), name="ck_composer_effect_receipts_snapshot_content_hash").ddl_if(
+        dialect="sqlite"
+    ),
+    CheckConstraint(
+        _effect_snapshot_content_hash_check(dialect="postgresql"), name="ck_composer_effect_receipts_snapshot_content_hash"
+    ).ddl_if(dialect="postgresql"),
+)
+
+Index(
+    "ix_composer_effect_receipts_unsettled",
+    composer_tool_effect_receipts_table.c.session_id,
+    composer_tool_effect_receipts_table.c.created_at,
+    composer_tool_effect_receipts_table.c.tool_call_id,
+    composer_tool_effect_receipts_table.c.blob_id,
+    sqlite_where=composer_tool_effect_receipts_table.c.settled_at.is_(None),
+    postgresql_where=composer_tool_effect_receipts_table.c.settled_at.is_(None),
 )
 
 interpretation_events_table = Table(
@@ -1301,19 +1413,21 @@ interpretation_events_table = Table(
     ),
     # auto_interpreted_no_surfaces rows: the four surface fields
     # (composition_state_id, affected_node_id, user_term, llm_draft) and
-    # surface_origin must be NULL. The rejected call can retain its ID. Kind
+    # surface_origin must be NULL. The rejected call's ID, kind,
     # and the four LLM provenance fields must be NOT NULL (the LLM was
     # consulted for the rate-cap fallback auto-interpretation). This is the
     # middle shape between session opt-out marker rows and user_approved rows.
     CheckConstraint(
         "(interpretation_source != 'auto_interpreted_no_surfaces') OR "
         "(composition_state_id IS NULL AND affected_node_id IS NULL AND "
-        " user_term IS NULL AND kind IS NOT NULL AND llm_draft IS NULL AND "
+        " tool_call_id IS NOT NULL AND user_term IS NULL AND kind IS NOT NULL AND llm_draft IS NULL AND "
         " surface_origin IS NULL AND "
         " model_identifier IS NOT NULL AND model_version IS NOT NULL AND "
         " provider IS NOT NULL AND composer_skill_hash IS NOT NULL)",
         name="ck_interpretation_events_no_surfaces_shape",
     ),
+    _rate_cap_call_nonblank_check(dialect="sqlite"),
+    _rate_cap_call_nonblank_check(dialect="postgresql"),
     # If choice is anything other than 'pending', resolved_at MUST be
     # populated. For opted_out rows resolved_at records the opt-out
     # timestamp.

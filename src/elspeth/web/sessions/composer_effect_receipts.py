@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import Connection, Row, insert, or_, select
+from sqlalchemy import ColumnElement, Connection, Row, Select, String, insert, or_, select, tuple_, union, update
+from sqlalchemy import cast as sql_cast
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.composer_effect_receipts import (
@@ -25,6 +27,7 @@ from elspeth.contracts.composer_effect_receipts import (
     UserRequest,
 )
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.composer.audit import PrivateCandidateStatus
@@ -32,6 +35,7 @@ from elspeth.web.composer.diagnostic_evidence import (
     DIAGNOSTIC_EVIDENCE_KIND,
     ComposerDiagnosticEvidence,
     DiagnosticEvidenceIdentity,
+    is_diagnostic_evidence_envelope,
 )
 from elspeth.web.coordination.composer_operation_authority import verify_historical_proposal_composer_binding_on_connection
 from elspeth.web.coordination.database_clock import database_now
@@ -64,6 +68,16 @@ _EFFECT_ORIGIN_TYPES_BY_KIND: Mapping[SessionOperationKind, frozenset[type[Effec
     SessionOperationKind.BLOB_READ: frozenset(),
     SessionOperationKind.SESSION_FORK: frozenset({ForkCopy}),
 }
+
+
+def normalize_untyped_chat_tool_calls(tool_calls: object) -> object:
+    """Normalize chat JSON and refuse private envelopes at an untyped writer."""
+    normalized = deep_thaw(tool_calls)
+    if is_diagnostic_evidence_envelope(normalized) or (
+        type(normalized) in (list, tuple) and any(is_diagnostic_evidence_envelope(value) for value in normalized)
+    ):
+        raise AuditIntegrityError("Private diagnostic evidence requires the typed chat writer")
+    return normalized
 
 
 def validate_effect_origin(conn: Connection, context: SessionOperationContext, origin: EffectOrigin) -> None:
@@ -218,6 +232,10 @@ def _decode_receipt(row: Row[tuple[object, ...]]) -> ComposerEffectReceipt:
             raise ValueError("noncanonical proposal locator")
     except (AttributeError, TypeError, ValueError) as error:
         raise AuditIntegrityError("Stored Composer effect kind or proposal locator is invalid") from error
+    try:
+        snapshot = EffectResultSnapshot(**cast(EffectSnapshotWire, raw_snapshot))
+    except AuditIntegrityError as error:
+        raise AuditIntegrityError(f"Stored Composer effect snapshot failed validation: {error}") from error
     return ComposerEffectReceipt(
         session_id=row.session_id,
         operation_id=row.operation_id,
@@ -229,7 +247,7 @@ def _decode_receipt(row: Row[tuple[object, ...]]) -> ComposerEffectReceipt:
         blob_id=row.blob_id,
         effect_kind=effect_kind,
         arguments_hash=row.arguments_hash,
-        result_snapshot=EffectResultSnapshot(**cast(EffectSnapshotWire, raw_snapshot)),
+        result_snapshot=snapshot,
         result_hash=row.result_hash,
         candidate_evidence_id=row.candidate_evidence_id,
         proposal_locator=locator,
@@ -240,25 +258,88 @@ def _decode_receipt(row: Row[tuple[object, ...]]) -> ComposerEffectReceipt:
 type _CallKey = tuple[str, int, str]
 
 
-def _read_evidence(conn: Connection, session_id: str, calls: frozenset[_CallKey]) -> dict[tuple[_CallKey, str], ComposerDiagnosticEvidence]:
-    validate_transcript_private_custody(conn, session_id)
+@dataclass(frozen=True, slots=True)
+class _RetainedEvidence:
+    message_id: str
+    evidence: ComposerDiagnosticEvidence
+
+
+def _evidence_correlation(document: ColumnElement[object]) -> tuple[ColumnElement[str], ColumnElement[str], ColumnElement[str]]:
+    return (
+        document["operation_id"].as_string(),
+        sql_cast(document["operation_epoch"].as_string(), String),
+        document["tool_call_id"].as_string(),
+    )
+
+
+def _is_private_evidence(first_envelope: ColumnElement[object]) -> ColumnElement[bool]:
+    payload = first_envelope["evidence"]
+    return or_(
+        first_envelope["_kind"].as_string() == DIAGNOSTIC_EVIDENCE_KIND,
+        payload["schema_version"].as_string() == "composer.private-tool-evidence.v1",
+    )
+
+
+def _read_evidence(
+    conn: Connection, session_id: str, calls: frozenset[_CallKey], *, call_keys: Select[tuple[str, str, str]] | None
+) -> dict[tuple[_CallKey, str], _RetainedEvidence]:
     messages = chat_messages_table.c
     first_envelope = messages.tool_calls[0]
-    rows = conn.execute(
-        select(messages.role, messages.writer_principal, messages.tool_calls).where(
-            messages.session_id == session_id,
-            or_(
-                first_envelope["_kind"].as_string() == DIAGNOSTIC_EVIDENCE_KIND,
-                first_envelope["evidence"]["schema_version"].as_string() == "composer.private-tool-evidence.v1",
-            ),
-        )
+    payload = first_envelope["evidence"]
+    query = select(messages.id, messages.role, messages.writer_principal, messages.tool_calls).where(
+        messages.session_id == session_id, _is_private_evidence(first_envelope)
     )
-    evidence_by_call: dict[tuple[_CallKey, str], ComposerDiagnosticEvidence] = {}
+    if call_keys is not None:
+        # A disagreement between either copy of a selected call's identity is
+        # corruption. Retain the evidence if either copy refers to that call.
+        query = query.where(
+            or_(tuple_(*_evidence_correlation(first_envelope)).in_(call_keys), tuple_(*_evidence_correlation(payload)).in_(call_keys))
+        )
+    return _decode_evidence(conn.execute(query), session_id, calls)
+
+
+def _read_settling_evidence(
+    conn: Connection, session_id: str, call: _CallKey, *, message_id: str | None = None
+) -> dict[tuple[_CallKey, str], _RetainedEvidence]:
+    messages = chat_messages_table.c
+    operation_id, epoch, tool_call_id = call
+    locator = (
+        messages.session_id == session_id,
+        messages.private_call_operation_id == operation_id,
+        messages.private_call_operation_epoch == epoch,
+        messages.private_call_tool_call_id == tool_call_id,
+    )
+    query = select(
+        messages.id,
+        messages.role,
+        messages.writer_principal,
+        messages.tool_calls,
+        messages.private_call_operation_id,
+        messages.private_call_operation_epoch,
+        messages.private_call_tool_call_id,
+    )
+    if message_id is None:
+        query = query.where(*locator)
+    else:
+        # UNION deduplicates the new row and also finds it by PK if its key is corrupt.
+        ids = union(select(messages.id).where(*locator), select(messages.id).where(messages.id == message_id))
+        query = query.where(messages.id.in_(ids), messages.session_id == session_id)
+    return _decode_evidence(conn.execute(query), session_id, frozenset({call}), require_locator=True)
+
+
+def _decode_evidence(
+    rows: Iterable[Row[tuple[object, ...]]], session_id: str, calls: frozenset[_CallKey], *, require_locator: bool = False
+) -> dict[tuple[_CallKey, str], _RetainedEvidence]:
+    evidence_by_call: dict[tuple[_CallKey, str], _RetainedEvidence] = {}
     for row in rows:
         if row.role != "audit" or row.writer_principal != "compose_loop" or type(row.tool_calls) is not list or len(row.tool_calls) != 1:
             raise AuditIntegrityError("Composer effect settlement requires dedicated private evidence")
         evidence = ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=session_id)
         call = (evidence.operation_id, evidence.operation_epoch, evidence.tool_call_id)
+        if require_locator and (
+            call not in calls or call != (row.private_call_operation_id, row.private_call_operation_epoch, row.private_call_tool_call_id)
+        ):
+            raise AuditIntegrityError("Composer effect settlement evidence differs from its stored call key")
         if call not in calls:
             continue
         domain = DiagnosticEvidenceIdentity.parse(evidence.evidence_id).domain
@@ -271,7 +352,7 @@ def _read_evidence(conn: Connection, session_id: str, calls: frozenset[_CallKey]
             continue
         if key in evidence_by_call:
             raise AuditIntegrityError("Composer effect settlement evidence identity repeats")
-        evidence_by_call[key] = evidence
+        evidence_by_call[key] = _RetainedEvidence(row.id, evidence)
     return evidence_by_call
 
 
@@ -319,7 +400,7 @@ def _proposal_evidence(conn: Connection, receipt: ComposerEffectReceipt) -> str 
 
 
 def _classify_receipt(
-    receipt: ComposerEffectReceipt, evidence: Mapping[tuple[_CallKey, str], ComposerDiagnosticEvidence], proposal_evidence: str | None
+    receipt: ComposerEffectReceipt, evidence: Mapping[tuple[_CallKey, str], _RetainedEvidence], proposal_evidence: str | None
 ) -> ComposerEffectReceiptFinding:
     if proposal_evidence is not None:
         return ComposerEffectReceiptFinding(receipt, "proposal_backed", proposal_evidence)
@@ -332,7 +413,7 @@ def _classify_receipt(
         success_status = PrivateCandidateStatus.ACCEPTED.value
     if key not in evidence:
         return ComposerEffectReceiptFinding(receipt, "missing_evidence", None)
-    matching = evidence[key]
+    matching = evidence[key].evidence
     expected_tool = "composer_failure" if matching.status == "tool_failure" else receipt.tool_name
     if matching.tool_name != expected_tool:
         raise AuditIntegrityError("Composer effect evidence names a different tool")
@@ -343,11 +424,7 @@ def _classify_receipt(
     return ComposerEffectReceiptFinding(receipt, "audited_partial", matching.evidence_id)
 
 
-def read_composer_effect_receipts(
-    conn: Connection, session_id: UUID, *, unsettled_only: bool = False
-) -> tuple[ComposerEffectReceiptFinding, ...]:
-    """Classify receipts from one read snapshot of the session and its fence."""
-    sid = str(session_id)
+def _receipt_select(session_id: str, *, tool_call_id: str | None = None) -> Select[tuple[object, ...]]:
     table = composer_tool_effect_receipts_table
     attempts = quota_provider_attempts_table.c
     messages = chat_messages_table.c
@@ -379,30 +456,156 @@ def read_composer_effect_receipts(
             & (jobs.session_operation_id == receipt.operation_id)
             & (jobs.session_operation_epoch == receipt.operation_epoch),
         )
-        .where(receipt.session_id == sid)
-        .order_by(receipt.created_at, receipt.tool_call_id, receipt.blob_id)
+        .where(receipt.session_id == session_id)
     )
+    if tool_call_id is not None:
+        query = query.where(receipt.tool_call_id == tool_call_id)
+    return query
+
+
+@dataclass(frozen=True, slots=True)
+class _Settlement:
+    kind: str
+    evidence_id: str
+    message_id: str | None
+
+
+def _settlement(finding: ComposerEffectReceiptFinding, evidence: Mapping[tuple[_CallKey, str], _RetainedEvidence]) -> _Settlement | None:
+    evidence_id = finding.evidence_id
+    if evidence_id is None:
+        return None
+    if finding.outcome == "proposal_backed":
+        return _Settlement("proposal", evidence_id, None)
+    if finding.outcome != "settled":
+        return None
+    receipt = finding.receipt
+    call = (receipt.operation_id, receipt.operation_epoch, receipt.tool_call_id)
+    if receipt.candidate_evidence_id is not None:
+        return _Settlement("planner_candidate", evidence_id, evidence[call, receipt.candidate_evidence_id].message_id)
+    return _Settlement("invocation", evidence_id, evidence[call, "tool-authoring"].message_id)
+
+
+def _settle_receipt(conn: Connection, receipt: ComposerEffectReceipt, settlement: _Settlement) -> None:
+    """Record one validated settlement in the transaction that wrote its evidence."""
+    columns = composer_tool_effect_receipts_table.c
+    settled_at = database_now(conn)
+    result = conn.execute(
+        update(composer_tool_effect_receipts_table)
+        .where(
+            columns.session_id == receipt.session_id,
+            columns.tool_call_id == receipt.tool_call_id,
+            columns.blob_id == receipt.blob_id,
+            columns.settled_at.is_(None),
+        )
+        .values(
+            settled_at=settled_at,
+            settlement_kind=settlement.kind,
+            settlement_evidence_id=settlement.evidence_id,
+            settlement_message_id=settlement.message_id,
+        )
+    )
+    if result.rowcount != 1:
+        raise AuditIntegrityError("Composer effect receipt settlement lost its compare-and-set")
+
+
+def settle_composer_effect_receipts_for_evidence(conn: Connection, evidence: ComposerDiagnosticEvidence, *, message_id: str) -> None:
+    """Use the stored evidence verdict for receipts on this exact call and epoch."""
+    domain = DiagnosticEvidenceIdentity.parse(evidence.evidence_id).domain
+    if domain not in {"tool-authoring", "tool-failure", "planner-candidate"}:
+        return
+    columns = composer_tool_effect_receipts_table.c
+    candidate_id = evidence.evidence_id if domain == "planner-candidate" else None
+    query = _receipt_select(evidence.session_id, tool_call_id=evidence.tool_call_id).where(
+        columns.operation_id == evidence.operation_id,
+        columns.operation_epoch == evidence.operation_epoch,
+        columns.candidate_evidence_id == candidate_id,
+        columns.proposal_locator.is_(None),
+        columns.settled_at.is_(None),
+    )
+    receipts = tuple(_decode_receipt(row) for row in conn.execute(query))
+    if not receipts:
+        return
+    call = (evidence.operation_id, evidence.operation_epoch, evidence.tool_call_id)
+    retained = _read_settling_evidence(conn, evidence.session_id, call, message_id=message_id)
+    for receipt in receipts:
+        settlement = _settlement(_classify_receipt(receipt, retained, None), retained)
+        if settlement is not None and settlement.message_id == message_id:
+            _settle_receipt(conn, receipt, settlement)
+
+
+def settle_composer_effect_receipts_for_proposal(conn: Connection, *, session_id: str, tool_call_id: str, proposal_id: str) -> None:
+    """Settle approval receipts against the proposal just written on this connection."""
+    columns = composer_tool_effect_receipts_table.c
+    query = _receipt_select(session_id, tool_call_id=tool_call_id).where(
+        columns.proposal_locator == proposal_id, columns.settled_at.is_(None)
+    )
+    retained_by_call: dict[_CallKey, dict[tuple[_CallKey, str], _RetainedEvidence]] = {}
+    for row in conn.execute(query):
+        receipt = _decode_receipt(row)
+        call = (receipt.operation_id, receipt.operation_epoch, receipt.tool_call_id)
+        if call not in retained_by_call:
+            retained_by_call[call] = _read_settling_evidence(conn, session_id, call)
+        retained = retained_by_call[call]
+        settlement = _settlement(_classify_receipt(receipt, retained, _proposal_evidence(conn, receipt)), retained)
+        if settlement is not None:
+            _settle_receipt(conn, receipt, settlement)
+
+
+def read_composer_effect_receipts(
+    conn: Connection, session_id: UUID, *, unsettled_only: bool = False
+) -> tuple[ComposerEffectReceiptFinding, ...]:
+    """Classify receipts from one read snapshot of the session and its fence.
+
+    Readiness is a bounded projection of marker-NULL receipts outside live
+    fences. Corruption after settlement in the marker, evidence, proposal
+    rows or receipt is outside that projection. Full export is authoritative:
+    it reconstructs settlement and verifies any retained marker.
+    """
+    sid = str(session_id)
+    validate_transcript_private_custody(conn, sid)
+    columns = composer_tool_effect_receipts_table.c
+    query = _receipt_select(sid)
+    call_keys = None
     if unsettled_only:
         fences = session_operation_fences_table.c
         live = select(fences.session_id).where(
-            fences.session_id == receipt.session_id,
-            fences.operation_id == receipt.operation_id,
-            fences.operation_epoch == receipt.operation_epoch,
+            fences.session_id == columns.session_id,
+            fences.operation_id == columns.operation_id,
+            fences.operation_epoch == columns.operation_epoch,
             fences.operation_kind == SessionOperationKind.COMPOSE.value,
             fences.released_at.is_(None),
             fences.lease_expires_at > database_now(conn),
         )
-        query = query.where(~live.exists())
-    rows = conn.execute(query)
+        candidates = (columns.session_id == sid, columns.settled_at.is_(None), ~live.exists())
+        query = query.where(*candidates)
+        call_keys = select(columns.operation_id, sql_cast(columns.operation_epoch, String), columns.tool_call_id).where(*candidates)
+    rows = conn.execute(query.order_by(columns.created_at, columns.tool_call_id, columns.blob_id)).all()
     receipts = tuple(_decode_receipt(row) for row in rows)
     if not receipts:
         return ()
-    evidence = _read_evidence(conn, sid, frozenset((row.operation_id, row.operation_epoch, row.tool_call_id) for row in receipts))
+    evidence = _read_evidence(
+        conn,
+        sid,
+        frozenset((receipt.operation_id, receipt.operation_epoch, receipt.tool_call_id) for receipt in receipts),
+        call_keys=call_keys,
+    )
     findings: list[ComposerEffectReceiptFinding] = []
-    for row in receipts:
-        finding = _classify_receipt(row, evidence, _proposal_evidence(conn, row))
-        if not unsettled_only or finding.outcome in {"missing_evidence", "audited_partial"}:
-            findings.append(finding)
+    for row, receipt in zip(rows, receipts, strict=True):
+        finding = _classify_receipt(receipt, evidence, _proposal_evidence(conn, receipt))
+        if unsettled_only:
+            if finding.outcome in {"missing_evidence", "audited_partial"}:
+                findings.append(finding)
+            continue
+        stored_marker = (row.settlement_kind, row.settlement_evidence_id, row.settlement_message_id)
+        if row.settled_at is not None or any(value is not None for value in stored_marker):
+            settlement = _settlement(finding, evidence)
+            if (
+                type(row.settled_at) is not datetime
+                or settlement is None
+                or stored_marker != (settlement.kind, settlement.evidence_id, settlement.message_id)
+            ):
+                raise AuditIntegrityError("Stored Composer effect receipt marker conflicts with its settlement evidence")
+        findings.append(finding)
     return tuple(findings)
 
 

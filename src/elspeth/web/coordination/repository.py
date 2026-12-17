@@ -112,6 +112,7 @@ from elspeth.web.coordination.run_start_permit_authority import RepositoryRunSta
 from elspeth.web.coordination.upkeep_engine import LeaseUpkeepSiblingRefusal, LeaseUpkeepSiblingRefused
 from elspeth.web.sessions.composer_effect_receipts import (
     insert_composer_effect_receipt,
+    normalize_untyped_chat_tool_calls,
     validate_blob_creation_origin,
     validate_effect_origin,
 )
@@ -3714,8 +3715,6 @@ class _RepositoryBlobMutations:
             return existing
 
         blob = self._blob_record(state._require_blob(blob_id))
-        if type(origin) is ComposerToolCall and blob.content_hash is None and expected_file_hash is None:
-            raise AuditIntegrityError("Composer blob deletion requires a pre-delete content hash")
         self._require_blob_deletion_prerequisites(
             blob=blob,
             blob_snapshot_hash=blob_snapshot_hash,
@@ -3724,6 +3723,8 @@ class _RepositoryBlobMutations:
             expected_file_hash=expected_file_hash,
             accepting_proposal_id=accepting_proposal_id,
         )
+        if type(origin) is ComposerToolCall and blob.content_hash is None and not expected_file_present and blob.size_bytes != 0:
+            raise AuditIntegrityError("Composer blob deletion with no file or hash requires zero recorded bytes")
         created_at = state._database_now
         candidate = BlobDeletionPlan(
             blob_id=blob_id,
@@ -3946,9 +3947,9 @@ class _RepositoryBlobMutations:
         if deleted.rowcount != 1:
             raise AuditIntegrityError("blob left session custody during deletion commit")
         if type(origin) is ComposerToolCall:
+            # Present files always carry observed digest evidence, even when
+            # the catalog has no hash. Only a verified absent file can lack both.
             digest = exact.blob.content_hash if exact.blob.content_hash is not None else exact.expected_file_hash
-            if digest is None:
-                raise AuditIntegrityError("Committed Composer blob deletion requires the pre-delete content hash")
             insert_composer_effect_receipt(
                 connection,
                 context=operation_context,
@@ -4695,7 +4696,7 @@ class _ForkChildSessionMutations:
                 "role": message.role,
                 "content": message.content,
                 "raw_content": message.raw_content,
-                "tool_calls": deep_thaw(message.tool_calls),
+                "tool_calls": normalize_untyped_chat_tool_calls(message.tool_calls),
                 "tool_call_id": message.tool_call_id,
                 "parent_assistant_id": (str(message.parent_assistant_id) if message.parent_assistant_id is not None else None),
                 "writer_principal": message.writer_principal,
@@ -4707,6 +4708,7 @@ class _ForkChildSessionMutations:
         ]
         connection = self._require_exact_child_context()
         if rows:
+            # Fork preparation excludes private Composer evidence. Children inherit no effect receipts.
             connection.execute(insert(chat_messages_table), rows)
 
 

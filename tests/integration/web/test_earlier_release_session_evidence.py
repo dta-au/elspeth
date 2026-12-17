@@ -21,6 +21,7 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.schemas import RUN_STATUS_NON_TERMINAL_VALUES
+from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.models import session_operation_fences_table
 from elspeth.web.sessions.protocol import RunRecord
 from tests.helpers.composer_operations import SettledComposerOperation, message_body, settle_composer_operation
@@ -79,14 +80,14 @@ async def _seed_earlier_history(app: GovernedApp, session_id: UUID, state_id: UU
             arguments_canonical='{"node_id":"pass"}',
             result_canonical='{"success":true}',
         )
-        record = await service.add_message(
+        await service.add_messages_atomic(
             session_id,
-            "audit",
-            "Private evidence recorded.",
-            tool_calls=[evidence.to_envelope()],
+            (AuditMessageDraft(role="audit", content="Private evidence recorded.", tool_calls=(evidence.to_envelope(),)),),
             writer_principal="compose_loop",
             session_operation_context=lease.context,
         )
+        record = (await service.get_messages(session_id, limit=None))[-1]
+        assert record.tool_calls[0]["evidence_id"] == evidence.evidence_id
     return str(record.id)
 
 

@@ -153,7 +153,7 @@ def _no_surfaces_row(
     *,
     row_id: str,
     session_id: str,
-    tool_call_id: str | None = None,
+    tool_call_id: str | None = "call_rate_capped",
     user_term: str | None = None,
     kind: str | None = "vague_term",
     model_identifier: str | None = "anthropic/claude-opus-4-7",
@@ -790,6 +790,23 @@ class TestSourceNullability:
                 ).scalar_one()
                 == call_id
             )
+
+    def test_no_surfaces_with_null_tool_call_id_raises(self, engine) -> None:
+        session_id = str(uuid.uuid4())
+        with engine.begin() as conn:
+            _insert_session(conn, session_id)
+            row = _no_surfaces_row(row_id=str(uuid.uuid4()), session_id=session_id, tool_call_id=None)
+            with pytest.raises(IntegrityError, match="ck_interpretation_events_no_surfaces_shape"):
+                conn.execute(insert(interpretation_events_table).values(row))
+
+    @pytest.mark.parametrize("tool_call_id", ["", "   ", "\t\r\n", "\u00a0\u2003"])
+    def test_no_surfaces_with_blank_tool_call_id_raises(self, engine, tool_call_id: str) -> None:
+        session_id = str(uuid.uuid4())
+        with engine.begin() as conn:
+            _insert_session(conn, session_id)
+            row = _no_surfaces_row(row_id=str(uuid.uuid4()), session_id=session_id, tool_call_id=tool_call_id)
+            with pytest.raises(IntegrityError, match="ck_interpretation_events_rate_cap_call_nonblank"):
+                conn.execute(insert(interpretation_events_table).values(row))
 
     def test_no_surfaces_with_null_model_identifier_raises(self, engine) -> None:
         session_id = str(uuid.uuid4())

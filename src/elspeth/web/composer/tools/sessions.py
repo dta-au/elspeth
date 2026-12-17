@@ -2333,12 +2333,7 @@ def _execute_set_pipeline(
 
     origin = context.require_effect_origin()
     if type(origin) is ProposalAcceptance:
-        return _candidate_rejection_result(
-            state,
-            "Accepting a proposal cannot create source or prompt files. The composer must save them before proposing the pipeline.",
-            error_code="proposal_resource_unavailable",
-            rejected_component=None,
-        )
+        raise AuditIntegrityError("Stored pipeline proposal contains inline file content")
 
     session_engine = context.session_engine
     session_id = context.session_id

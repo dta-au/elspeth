@@ -17,6 +17,7 @@ from elspeth.web.sessions.models import (
     blob_deletion_cleanups_table,
     blob_replacement_cleanups_table,
     blobs_table,
+    chat_messages_table,
     composition_states_table,
     interpretation_events_table,
     metadata,
@@ -104,19 +105,42 @@ def test_open_refuses_current_identity_with_missing_session_table(tmp_path) -> N
         engine.dispose()
 
 
-def test_open_refuses_missing_session_index(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("table", "index_name"),
+    [
+        (blobs_table, "ix_blobs_created_from_message_id"),
+        (chat_messages_table, "ix_chat_messages_private_call"),
+    ],
+)
+def test_open_refuses_missing_session_index(tmp_path, table, index_name) -> None:
     engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
     try:
         initialize_session_schema(engine)
-        (index,) = (index for index in blobs_table.indexes if index.name == "ix_blobs_created_from_message_id")
-        assert index.name in {row["name"] for row in inspect(engine).get_indexes(blobs_table.name)}
+        (index,) = (index for index in table.indexes if index.name == index_name)
+        assert index.name in {row["name"] for row in inspect(engine).get_indexes(table.name)}
         index.drop(engine)
         assert not probe_current_schema(engine)
-        with pytest.raises(SessionSchemaError, match="ix_blobs_created_from_message_id"):
+        with pytest.raises(SessionSchemaError, match=index_name):
             initialize_session_schema(engine)
-        assert index.name not in {row["name"] for row in inspect(engine).get_indexes(blobs_table.name)}
+        assert index.name not in {row["name"] for row in inspect(engine).get_indexes(table.name)}
     finally:
         engine.dispose()
+
+
+def test_chat_private_call_locator_reflects_only_the_written_shape(engine) -> None:
+    inspector = inspect(engine)
+    columns = {column["name"]: column for column in inspector.get_columns("chat_messages")}
+    indexes = {index["name"]: index for index in inspector.get_indexes("chat_messages")}
+    fields = ("operation_id", "operation_epoch", "tool_call_id")
+    removed_columns = {f"private_{copy}_{field}" for copy in ("envelope", "payload") for field in fields}
+    removed_indexes = {"ix_chat_messages_private_envelope_call", "ix_chat_messages_private_payload_call"}
+    assert not removed_columns.intersection(columns)
+    assert not removed_indexes.intersection(indexes)
+    locator = [f"private_call_{field}" for field in fields]
+    assert all(columns[name]["nullable"] and "computed" not in columns[name] for name in locator)
+    index = indexes["ix_chat_messages_private_call"]
+    assert index["column_names"] == ["session_id", *locator]
+    assert str(index["dialect_options"]["sqlite_where"]) == "private_call_operation_id IS NOT NULL"
 
 
 @pytest.mark.parametrize(
@@ -125,6 +149,7 @@ def test_open_refuses_missing_session_index(tmp_path) -> None:
         ("pre_receipts", "table set mismatch"),
         ("pre_attempt_unique", "quota_provider_attempts UNIQUE constraint mismatch"),
         ("pre_rate_cap_check", r"interpretation_events\.ck_interpretation_events_no_surfaces_shape CHECK constraint SQL mismatch"),
+        ("pre_required_rate_cap_call", r"interpretation_events\.ck_interpretation_events_no_surfaces_shape CHECK constraint SQL mismatch"),
     ],
 )
 def test_open_refuses_pre_effect_receipt_schema(tmp_path, old_shape: str, diagnosis: str) -> None:
@@ -142,16 +167,17 @@ def test_open_refuses_pre_effect_receipt_schema(tmp_path, old_shape: str, diagno
         if isinstance(constraint, UniqueConstraint) and tuple(constraint.columns.keys()) == ("attempt_id", "session_id")
     )
     # Freeze the pre-amendment CHECK independently of the current declaration.
+    legacy_call_check = "tool_call_id IS NULL AND " if old_shape != "pre_required_rate_cap_call" else ""
     old_check = CheckConstraint(
         "(interpretation_source != 'auto_interpreted_no_surfaces') OR "
         "(composition_state_id IS NULL AND affected_node_id IS NULL AND "
-        "tool_call_id IS NULL AND user_term IS NULL AND kind IS NOT NULL AND llm_draft IS NULL AND "
+        f"{legacy_call_check}user_term IS NULL AND kind IS NOT NULL AND llm_draft IS NULL AND "
         "surface_origin IS NULL AND model_identifier IS NOT NULL AND model_version IS NOT NULL AND "
         "provider IS NOT NULL AND composer_skill_hash IS NOT NULL)",
         name=current_check.name,
     )
     legacy_attempt_key = old_shape in {"pre_receipts", "pre_attempt_unique"}
-    legacy_rate_cap = old_shape in {"pre_receipts", "pre_rate_cap_check"}
+    legacy_rate_cap = old_shape in {"pre_receipts", "pre_rate_cap_check", "pre_required_rate_cap_call"}
     try:
         # Keep the current sentinels and trigger DDL so each case reaches the
         # intended shape validator. The real metadata is restored before open.

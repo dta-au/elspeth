@@ -185,7 +185,12 @@ _TABLE_POLICIES: tuple[TablePolicy, ...] = (
     TablePolicy("prompt_review_snapshots", "session", "SessionInterpretationAuthority"),
     TablePolicy("prompt_file_approvals", "session", "SessionInterpretationAuthority"),
     TablePolicy("proposal_events", "session", "SessionComposerMutationAuthority"),
-    TablePolicy("composer_tool_effect_receipts", "session", "SessionBlobMutationAuthority"),
+    TablePolicy(
+        "composer_tool_effect_receipts",
+        "session",
+        "SessionBlobMutationAuthority",
+        (("SessionComposerMutationAuthority", frozenset({"update"})),),
+    ),
     TablePolicy(
         "proposal_blob_effect_receipts",
         "session",
@@ -276,6 +281,11 @@ _NAMED_AUTHORITY_SYMBOLS: tuple[AuthoritySymbol, ...] = (
         "src/elspeth/web/sessions/composer_effect_receipts.py",
         "insert_composer_effect_receipt",
         "SessionBlobMutationAuthority",
+    ),
+    AuthoritySymbol(
+        "src/elspeth/web/sessions/composer_effect_receipts.py",
+        "_settle_receipt",
+        "SessionComposerMutationAuthority",
     ),
     AuthoritySymbol(
         "src/elspeth/web/coordination/repository.py",
@@ -890,11 +900,6 @@ _NAMED_AUTHORITY_SYMBOLS: tuple[AuthoritySymbol, ...] = (
     AuthoritySymbol(
         "src/elspeth/web/blobs/service.py",
         "reconcile_inline_custody_publications",
-        "SessionBlobMutationAuthority",
-    ),
-    AuthoritySymbol(
-        "src/elspeth/web/blobs/service.py",
-        "persist_inline_custody_blob_on_connection",
         "SessionBlobMutationAuthority",
     ),
     AuthoritySymbol(
@@ -1895,16 +1900,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         fingerprint="58557289c6621c6c",
-        ordinal=1,
-        authority="SessionBlobMutationAuthority",
-        connection_escape=False,
-    ),
-    WriterIdentity(
-        path="src/elspeth/web/blobs/service.py",
-        symbol="persist_inline_custody_blob_on_connection",
-        table="blobs",
-        operation="update",
-        fingerprint="1a175ac622b37772",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
         connection_escape=False,
@@ -3250,6 +3245,16 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         connection_escape=False,
     ),
     WriterIdentity(
+        path="src/elspeth/web/sessions/composer_effect_receipts.py",
+        symbol="_settle_receipt",
+        table="composer_tool_effect_receipts",
+        operation="update",
+        fingerprint="347079896678dc5d",
+        ordinal=1,
+        authority="SessionComposerMutationAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
         path="src/elspeth/web/coordination/repository.py",
         symbol="_RepositoryBlobMutations.abort_blob_deletion",
         table="blob_deletion_cleanups",
@@ -4057,7 +4062,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRunDiagnosticsAuditAuthority.append_audit_messages",
         table="chat_messages",
         operation="insert",
-        fingerprint="92ca8bf5ed23f242",
+        fingerprint="f7b1a0f711a9c5ab",
         ordinal=1,
         authority="RunDiagnosticsAuditMutationAuthority",
         connection_escape=False,
@@ -4067,7 +4072,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRunDiagnosticsAuditAuthority.append_audit_messages",
         table="sessions",
         operation="update",
-        fingerprint="92ca8bf5ed23f242",
+        fingerprint="f7b1a0f711a9c5ab",
         ordinal=1,
         authority="RunDiagnosticsAuditMutationAuthority",
         connection_escape=False,
@@ -4537,7 +4542,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._insert_chat_message",
         table="chat_messages",
         operation="insert",
-        fingerprint="53042278a36c4c3d",
+        fingerprint="b9253386aa899adb",
         ordinal=1,
         authority="SessionMutationAuthority",
         connection_escape=False,
@@ -13009,7 +13014,6 @@ def test_blob_service_writers_are_exactly_bound_to_the_blob_mutation_authority()
         "_finalize_reserved_blob",
         "_discard_nonidempotent_reservation",
         "reconcile_inline_custody_publications",
-        "persist_inline_custody_blob_on_connection",
         "BlobServiceImpl._delete_fork_blob_row_locked",
         "BlobServiceImpl._finalize_registered_fork_blob_deletion",
         "BlobServiceImpl._cleanup_blobs_for_fork_sync",
@@ -13060,12 +13064,11 @@ def test_blob_service_writers_are_exactly_bound_to_the_blob_mutation_authority()
     }
     writes = [site for site in scanned if site.table in blob_tables]
     reviewed_writes = [site for site in _REVIEWED_WRITERS if site.path in {service_path, composer_path} and site.table in blob_tables]
-    assert len(writes) == len(reviewed_writes) == 7
+    assert len(writes) == len(reviewed_writes) == 6
     assert {(site.path, site.symbol, site.table, site.operation) for site in writes} == {
         (service_path, "_insert_pending_blob_row", "blobs", "insert"),
         (service_path, "_finalize_reserved_blob", "blobs", "update"),
         (service_path, "_discard_nonidempotent_reservation", "blobs", "delete"),
-        (service_path, "persist_inline_custody_blob_on_connection", "blobs", "update"),
         (
             service_path,
             "BlobServiceImpl._delete_fork_blob_row_locked",

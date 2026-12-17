@@ -1537,7 +1537,7 @@ def test_quoted_postgres_target_with_existing_object_is_not_empty(postgres_engin
         assert not database_target_is_empty(conn)
 
 
-@pytest.mark.parametrize("violation", [None, "mixed_first", "mixed_last", "wrong_role", "wrong_writer"])
+@pytest.mark.parametrize("violation", [None, "mixed_first", "mixed_last", "wrong_role", "wrong_writer", "unlocated"])
 def test_private_transcript_sql_on_postgres_preserves_custody_without_hydration(postgres_engine: Engine, violation, monkeypatch):
     init_session_schema(postgres_engine)
     with postgres_engine.begin() as conn:
@@ -1559,18 +1559,25 @@ def test_private_transcript_sql_on_postgres_preserves_custody_without_hydration(
                 calls,
             ),
         ]:
-            conn.execute(
-                insert(chat_messages_table).values(
-                    id=message_id,
-                    session_id=str(session.id),
-                    sequence_no=sequence,
-                    role=role,
-                    writer_principal=writer,
-                    content="retained",
-                    tool_calls=tool_calls,
-                    created_at=datetime.now(UTC),
-                )
+            message = insert(chat_messages_table).values(
+                id=message_id,
+                session_id=str(session.id),
+                sequence_no=sequence,
+                role=role,
+                writer_principal=writer,
+                content="retained",
+                tool_calls=tool_calls,
+                created_at=datetime.now(UTC),
             )
+            # Wrong-role and wrong-writer rows reach the read only unlocated.
+            # The custody CHECK rejects both if they carry a locator.
+            if message_id == private_id and violation in {None, "mixed_first", "mixed_last"}:
+                message = message.values(
+                    private_call_operation_id=str(uuid.uuid4()),
+                    private_call_operation_epoch=1,
+                    private_call_tool_call_id="private-call",
+                )
+            conn.execute(message)
     convert = service._row_to_chat_message_record
 
     def reject_private_hydration(row, *, operation_id=None):

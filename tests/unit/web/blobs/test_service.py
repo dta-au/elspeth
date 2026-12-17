@@ -19,7 +19,7 @@ import multiprocessing
 import os
 import threading
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -822,6 +822,16 @@ class TestDeleteBlob:
             ("patch_node_options", lambda blob_id: {"node_id": "enrich", "patch": {"prompt": {"blob_ref": blob_id}}}),
             ("patch_source_options", lambda blob_id: {"patch": {"prompt": {"blob_ref": blob_id}}}),
             ("patch_output_options", lambda blob_id: {"sink_name": "result", "patch": {"template": {"blob_ref": blob_id}}}),
+            pytest.param(
+                "set_pipeline",
+                lambda blob_id: {"nodes": [{"plugin": "llm", "options": {"prompt_template": {"blob_ref": blob_id}}}]},
+                id="set-pipeline-node-prompt",
+            ),
+            pytest.param(
+                "set_pipeline",
+                lambda blob_id: {"outputs": [{"plugin": "json", "options": {"template": {"blob_ref": blob_id}}}]},
+                id="set-pipeline-output-file",
+            ),
             ("upsert_node", lambda blob_id: {"node_id": "enrich", "options": {"prompt": {"blob_ref": blob_id}}}),
             ("set_source", lambda blob_id: {"options": {"prompt": {"blob_ref": blob_id}}}),
             ("set_output", lambda blob_id: {"sink_name": "result", "options": {"template": {"blob_ref": blob_id}}}),
@@ -1816,6 +1826,21 @@ def _custody_request(db_engine, session_id: UUID, *, content: bytes = b"value\n4
     )
 
 
+def _assert_live_custody_publication(db_engine, staged: blob_service_module.StagedInlineCustody, content: bytes) -> None:
+    record = staged.record
+    with db_engine.begin() as conn:
+        conn.execute(
+            insert(blobs_table).values(asdict(record) | {"id": str(record.id), "session_id": str(record.session_id), "status": "ready"})
+        )
+    publication = staged.publication
+    assert not publication.storage.exists()
+    assert publication.staging.read_bytes() == content
+    blob_service_module.publish_inline_custody_publication(db_engine, publication)
+    assert publication.storage.is_file()
+    assert publication.storage.read_bytes() == content
+    assert not publication.staging.exists()
+
+
 def _custody_process(
     database_url: str,
     data_dir: str,
@@ -2678,24 +2703,8 @@ class TestInlineCustody:
             ).scalar_one()
         assert charged == len(request.content)
 
-    def test_staged_inline_custody_refuses_user_origin(self, db_engine, session_id, tmp_path):
-        """blobs/service.py:2071 requires Composer custody before inserting the staged record."""
-        request = _custody_request(db_engine, session_id)
-        staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
-        with db_engine.begin() as conn:
-            with pytest.raises(AuditIntegrityError, match="Pre-staged inline custody requires its Composer origin"):
-                blob_service_module.persist_inline_custody_blob_on_connection(
-                    conn,
-                    staged=staged,
-                    max_storage_per_session=100,
-                    session_operation_context=self._operation_context,
-                    origin=UserRequest(),
-                    effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(staged.record.id)}})),
-                )
-            assert conn.execute(select(blobs_table)).all() == []
-
     @pytest.mark.asyncio
-    async def test_caller_transaction_rollback_removes_stage_created_for_existing_pending_row(
+    async def test_live_publication_discards_uncommitted_stage_for_existing_pending_row(
         self,
         db_engine,
         session_id: UUID,
@@ -2720,20 +2729,8 @@ class TestInlineCustody:
             )
         monkeypatch.setattr(blob_service_module, "_atomic_write_blob", original_write)
 
-        publication = None
         staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
-        with pytest.raises(RuntimeError, match="rollback caller-owned transaction"), db_engine.begin() as conn:
-            _, publication = blob_service_module.persist_inline_custody_blob_on_connection(
-                conn,
-                session_operation_context=self._operation_context,
-                origin=composer_origin(conn, self._operation_context, "set_pipeline", staged.record.created_from_message_id),
-                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(staged.record.id)}})),
-                staged=staged,
-                max_storage_per_session=100,
-            )
-            raise RuntimeError("rollback caller-owned transaction")
-
-        assert publication is not None
+        publication = staged.publication
         assert publication.staging.exists()
         blob_service_module.publish_inline_custody_publication(db_engine, publication)
 
@@ -2743,7 +2740,7 @@ class TestInlineCustody:
         assert row.status == "pending"
 
     @pytest.mark.asyncio
-    async def test_startup_discards_stage_left_by_rollback_to_existing_pending_row(
+    async def test_startup_discards_uncommitted_stage_for_existing_pending_row(
         self,
         db_engine,
         session_id: UUID,
@@ -2768,20 +2765,8 @@ class TestInlineCustody:
             )
         monkeypatch.setattr(blob_service_module, "_atomic_write_blob", original_write)
 
-        publication = None
         staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
-        with pytest.raises(RuntimeError, match="simulate process death"), db_engine.begin() as conn:
-            _, publication = blob_service_module.persist_inline_custody_blob_on_connection(
-                conn,
-                session_operation_context=self._operation_context,
-                origin=composer_origin(conn, self._operation_context, "set_pipeline", staged.record.created_from_message_id),
-                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(staged.record.id)}})),
-                staged=staged,
-                max_storage_per_session=100,
-            )
-            raise RuntimeError("simulate process death")
-
-        assert publication is not None
+        publication = staged.publication
         assert publication.staging.exists()
         blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
 
@@ -2806,23 +2791,26 @@ class TestInlineCustody:
 
         assert tuple(outside_root.rglob("*")) == ()
 
-    def test_live_publication_rejects_swapped_symbolic_link_custody_root(
+    @pytest.mark.asyncio
+    async def test_live_publication_rejects_swapped_symbolic_link_custody_root(
         self,
         db_engine,
         session_id: UUID,
         tmp_path: Path,
     ) -> None:
         request = _custody_request(db_engine, session_id)
+        service = BlobServiceImpl(db_engine, tmp_path, max_storage_per_session=100)
+        ready = await service.reserve_inline_custody(
+            request,
+            origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+            session_operation_context=self._operation_context,
+        )
         staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
-        with db_engine.begin() as conn:
-            _, publication = blob_service_module.persist_inline_custody_blob_on_connection(
-                conn,
-                session_operation_context=self._operation_context,
-                origin=composer_origin(conn, self._operation_context, "set_pipeline", staged.record.created_from_message_id),
-                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(staged.record.id)}})),
-                staged=staged,
-                max_storage_per_session=100,
-            )
+        assert ready.id == staged.record.id and ready.status == "ready"
+        publication = staged.publication
+        # Reconstruct the point after metadata commit and before stage promotion.
+        publication.storage.rename(publication.staging)
         custody_root = tmp_path / "blobs"
         parked_root = tmp_path / "parked-blobs"
         custody_root.rename(parked_root)
@@ -2873,22 +2861,12 @@ class TestInlineCustody:
         monkeypatch.setattr(blob_service_module.os, "mkdir", _tracked_mkdir)
         monkeypatch.setattr(blob_service_module.os, "fsync", _tracked_fsync)
         staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
-        with db_engine.begin() as conn:
-            _, publication = blob_service_module.persist_inline_custody_blob_on_connection(
-                conn,
-                session_operation_context=self._operation_context,
-                origin=composer_origin(conn, self._operation_context, "set_pipeline", staged.record.created_from_message_id),
-                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(staged.record.id)}})),
-                staged=staged,
-                max_storage_per_session=100,
-            )
 
         assert events.index("mkdir-root") < events.index("fsync-data-dir")
         assert events.index("fsync-data-dir") < events.index("mkdir-session")
         assert events.index("mkdir-session") < events.index("fsync-custody-root")
         assert events.index("fsync-custody-root") < events.index("fsync-stage-file")
-
-        blob_service_module.publish_inline_custody_publication(db_engine, publication)
+        _assert_live_custody_publication(db_engine, staged, request.content)
 
     @pytest.mark.parametrize("failure_target", ["data-dir", "custody-root"])
     def test_live_stage_retries_unproven_parent_directory_fsync(
@@ -2921,18 +2899,9 @@ class TestInlineCustody:
             blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
 
         staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
-        with db_engine.begin() as conn:
-            _, publication = blob_service_module.persist_inline_custody_blob_on_connection(
-                conn,
-                session_operation_context=self._operation_context,
-                origin=composer_origin(conn, self._operation_context, "set_pipeline", staged.record.created_from_message_id),
-                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(staged.record.id)}})),
-                staged=staged,
-                max_storage_per_session=100,
-            )
 
         assert target_events[:2] == ["failed", "succeeded"]
-        blob_service_module.publish_inline_custody_publication(db_engine, publication)
+        _assert_live_custody_publication(db_engine, staged, request.content)
 
     @pytest.mark.asyncio
     async def test_failed_ready_transition_leaves_pending_row_and_file_for_retry(

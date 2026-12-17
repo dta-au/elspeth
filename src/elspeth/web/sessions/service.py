@@ -1632,7 +1632,7 @@ class SessionServiceImpl:
         role: str,
         content: str,
         raw_content: str | None,
-        tool_calls: Any,
+        tool_calls: Any = None,
         sequence_no: int,
         writer_principal: ChatMessageWriterPrincipal,
         composition_state_id: str | None,
@@ -1642,6 +1642,7 @@ class SessionServiceImpl:
         session_operation_context: SessionOperationContext,
         message_id: str | None = None,
         audit_only: bool = False,
+        private_evidence: ComposerDiagnosticEvidence | None = None,
     ) -> str:
         """Single-row insert into ``chat_messages`` with the supplied fields.
 
@@ -1689,7 +1690,30 @@ class SessionServiceImpl:
         Returns the newly-allocated UUID-shaped message id (so the
         caller can persist downstream references — e.g.
         ``tool_call_id`` parents — without a follow-up SELECT).
+
+        Private diagnostic rows use ``private_evidence`` so the receipt verdict
+        and the evidence commit on the same connection.
         """
+        from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
+        from elspeth.web.sessions.composer_effect_receipts import (
+            normalize_untyped_chat_tool_calls,
+            settle_composer_effect_receipts_for_evidence,
+        )
+
+        tool_calls = normalize_untyped_chat_tool_calls(tool_calls)
+        if private_evidence is not None:
+            fence = session_operation_context.fence
+            if (
+                type(private_evidence) is not ComposerDiagnosticEvidence
+                or role != "audit"
+                or writer_principal != "compose_loop"
+                or tool_calls is not None
+                or private_evidence.session_id != session_id
+                or private_evidence.operation_id != fence.operation_id
+                or private_evidence.operation_epoch != fence.operation_epoch
+            ):
+                raise AuditIntegrityError("Private diagnostic evidence does not have dedicated chat custody")
+            tool_calls = [private_evidence.to_envelope()]
         self._assert_session_write_lock_held(
             conn,
             session_id,
@@ -1715,22 +1739,29 @@ class SessionServiceImpl:
                 caller="_insert_chat_message",
             )
         msg_id = message_id or str(uuid.uuid4())
-        conn.execute(
-            insert(chat_messages_table).values(
-                id=msg_id,
-                session_id=session_id,
-                role=role,
-                content=content,
-                raw_content=raw_content,
-                tool_calls=tool_calls,
-                sequence_no=sequence_no,
-                writer_principal=writer_principal,
-                composition_state_id=composition_state_id,
-                tool_call_id=tool_call_id,
-                parent_assistant_id=parent_assistant_id,
-                created_at=created_at,
-            )
+        statement = insert(chat_messages_table).values(
+            id=msg_id,
+            session_id=session_id,
+            role=role,
+            content=content,
+            raw_content=raw_content,
+            tool_calls=tool_calls,
+            sequence_no=sequence_no,
+            writer_principal=writer_principal,
+            composition_state_id=composition_state_id,
+            tool_call_id=tool_call_id,
+            parent_assistant_id=parent_assistant_id,
+            created_at=created_at,
         )
+        if private_evidence is not None:
+            statement = statement.values(
+                private_call_operation_id=private_evidence.operation_id,
+                private_call_operation_epoch=private_evidence.operation_epoch,
+                private_call_tool_call_id=private_evidence.tool_call_id,
+            )
+        conn.execute(statement)
+        if private_evidence is not None:
+            settle_composer_effect_receipts_for_evidence(conn, private_evidence, message_id=msg_id)
         return msg_id
 
     def _insert_message_ingress_receipt(
@@ -2266,7 +2297,7 @@ class SessionServiceImpl:
                             role="audit",
                             content="Private credential-filtered tool evidence",
                             raw_content=None,
-                            tool_calls=[evidence_by_id[tool_row.tool_call_id].to_envelope()],
+                            private_evidence=evidence_by_id[tool_row.tool_call_id],
                             sequence_no=base_seq + 2 * offset,
                             writer_principal=writer_principal,
                             composition_state_id=current_state_id,
@@ -2305,7 +2336,7 @@ class SessionServiceImpl:
                             role="audit",
                             content="Private credential-filtered failure facts",
                             raw_content=None,
-                            tool_calls=[failure.to_envelope()],
+                            private_evidence=failure,
                             sequence_no=base_seq + 2 * len(redacted_tool_rows) + offset,
                             writer_principal=writer_principal,
                             composition_state_id=current_state_id,
@@ -3467,7 +3498,9 @@ class SessionServiceImpl:
                     if binding is not None
                     else None
                 )
-                return transaction.composer.create_pipeline_composition_proposal(
+                from elspeth.web.sessions.composer_effect_receipts import settle_composer_effect_receipts_for_proposal
+
+                record = transaction.composer.create_pipeline_composition_proposal(
                     proposal_id=proposal_id,
                     event_id=event_id,
                     plan=plan,
@@ -3480,6 +3513,8 @@ class SessionServiceImpl:
                     payload=payload,
                     user_message_id=user_message_id,
                 )
+                settle_composer_effect_receipts_for_proposal(conn, session_id=sid, tool_call_id=plan.tool_call_id, proposal_id=proposal_id)
+                return record
 
         if finish_once:
             if required_work is None:
@@ -10388,6 +10423,7 @@ class SessionServiceImpl:
         effective_state_ids = tuple(d.effective_composition_state_id(csid) for d in drafts)
         if not drafts:
             return ()
+        from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, is_diagnostic_evidence_envelope
         from elspeth.web.composer.visible_tool_event import validate_visible_audit_row
 
         for draft in drafts:
@@ -10431,6 +10467,8 @@ class SessionServiceImpl:
                 envelopes = uncheckpointed_envelopes(conn, session_id=sid, envelopes=draft.tool_calls)
                 if not envelopes and draft.role == "audit":
                     continue
+                if envelopes and is_diagnostic_evidence_envelope(envelopes[0]) and len(envelopes) != 1:
+                    raise AuditIntegrityError("Private diagnostic evidence requires exactly one audit envelope")
                 draft = replace(draft, tool_calls=envelopes)
             active_drafts.append(draft)
             active_ids.append(message_ids[draft_index] if message_ids is not None else None)
@@ -10438,16 +10476,22 @@ class SessionServiceImpl:
             return ()
         base_seq = self._reserve_sequence_range(conn, sid, count=len(active_drafts))
         for offset, draft in enumerate(active_drafts):
+            private_evidence = None
+            if draft.tool_calls and is_diagnostic_evidence_envelope(draft.tool_calls[0]):
+                private_evidence = ComposerDiagnosticEvidence.from_envelope(
+                    draft.tool_calls[0], expected_session_id=sid, expected_operation_id=session_operation_context.fence.operation_id
+                )
+                tool_calls = None
+            else:
+                tool_calls = deep_thaw(draft.tool_calls) if draft.tool_calls else None
             self._insert_chat_message(
                 conn,
                 session_id=sid,
                 role=draft.role,
                 content=draft.content,
                 raw_content=None,
-                # Same deep_thaw rationale as add_message: the
-                # envelopes may carry MappingProxyType / tuple
-                # shapes from frozen-dataclass round-trips.
-                tool_calls=deep_thaw(draft.tool_calls) if draft.tool_calls else None,
+                tool_calls=tool_calls,
+                private_evidence=private_evidence,
                 sequence_no=base_seq + offset,
                 writer_principal=writer_principal,
                 composition_state_id=draft.effective_composition_state_id(csid),

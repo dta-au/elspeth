@@ -32,6 +32,8 @@ from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardTo
 from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem, WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.web.audit_readiness.models import ComposerEffectReadiness
+from elspeth.web.audit_readiness.service import ReadinessService
 from elspeth.web.blobs.protocol import BlobPendingProposalError
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -51,6 +53,7 @@ from elspeth.web.composer.diagnostic_evidence import (
 from elspeth.web.composer.pipeline_custody import inline_custody_audit_projection
 from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
+from elspeth.web.composer.provider_quota import ProviderInvocationOwner
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools import ToolResult
@@ -69,14 +72,23 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.validation import ProfileAwareValidationResult
+from elspeth.web.required_work import (
+    RequiredAuthorityKind,
+    RequiredWorkAuthority,
+    RequiredWorkBinding,
+    RequiredWorkCoordinator,
+    RequiredWorkRole,
+)
 from elspeth.web.secrets.wiring_policy import SecretWiringRuleSettings
 from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.composer_operations import ComposerOperationError
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
+    blob_deletion_cleanups_table,
     blobs_table,
     chat_messages_table,
     composer_async_operations_table,
+    composer_tool_effect_receipts_table,
     composition_proposals_table,
     composition_states_table,
     proposal_events_table,
@@ -103,6 +115,7 @@ from tests.helpers.composer_effect_receipts import (
 )
 from tests.helpers.session_fences import ensure_session_fence, fenced_operation_context, seed_session_operation_fence
 from tests.helpers.stage_entry import require_stage_entry
+from tests.unit.web.audit_readiness.test_service import _OK, _ExecutionServiceDouble
 from tests.unit.web.composer.conftest import (
     _fake_llm_response as _raw_fake_llm_response,
 )
@@ -113,6 +126,7 @@ from tests.unit.web.composer.conftest import (
 )
 from tests.unit.web.coordination.test_composer_operation_authority import admit
 from tests.unit.web.sessions.test_freeform_route_custody import _file_app
+from tests.unit.web.sessions.test_run_composer_turn import _run, _running_job
 
 _PROPOSAL_SESSION_ID = "00000000-0000-4000-8000-000000000001"
 
@@ -419,7 +433,7 @@ def _inline_prompt_pipeline_args(tmp_path: Path, prompt: str) -> dict[str, Any]:
 
 @pytest.mark.parametrize("kind", [SessionOperationKind.PROPOSAL, SessionOperationKind.COMPOSE])
 def test_proposal_replay_refuses_fresh_prompt_without_writing_blob(tmp_path: Path, kind: SessionOperationKind) -> None:
-    """tools/sessions.py:2333-2334 require an origin and reject fresh prompts on replay."""
+    """Stored proposals must already own their prompt files."""
     harness = _harness(tmp_path)
     prompt = "Summarize {{ row.value }}."
     args = _inline_prompt_pipeline_args(tmp_path, prompt)
@@ -430,11 +444,14 @@ def test_proposal_replay_refuses_fresh_prompt_without_writing_blob(tmp_path: Pat
     root = tmp_path / "blobs"
     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
     replay = kind is SessionOperationKind.PROPOSAL
+    message = (
+        "Stored pipeline proposal contains inline file content" if replay else "Composer blob mutation requires an exact effect origin"
+    )
     with (
         fenced_operation_context(harness.engine, harness.session_id, operation_kind=kind) as context,
-        nullcontext() if replay else pytest.raises(AuditIntegrityError, match="Composer blob mutation requires an exact effect origin"),
+        pytest.raises(AuditIntegrityError, match=message),
     ):
-        result = real_execute_tool(
+        real_execute_tool(
             "set_pipeline",
             args,
             state,
@@ -454,10 +471,6 @@ def test_proposal_replay_refuses_fresh_prompt_without_writing_blob(tmp_path: Pat
             composer_skill_hash="a" * 64,
             tool_arguments_hash="b" * 64,
         )
-        assert replay
-        assert not result.success and result.updated_state is state
-        assert result.validation.errors[0].error_code == "proposal_resource_unavailable"
-        assert "Accepting a proposal cannot create source or prompt files" in result.validation.errors[0].message
     assert _count_rows(harness.engine, blobs_table) == 0
     assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
@@ -590,6 +603,10 @@ async def _compose_effect_receipt_case(
         faults = fault_chat_insert(
             monkeypatch, harness.sessions, lambda fields: fields["role"] == "tool" and fields["tool_call_id"] == call_id
         )
+    coordinator = RequiredWorkCoordinator(
+        RequiredWorkAuthority(RequiredAuthorityKind.SYNCHRONOUS_COMPOSE, context, invocation_id=str(uuid4()))
+    )
+    required_work = RequiredWorkBinding(coordinator, 0, 0, RequiredWorkRole.TURN)
     with (
         require_stage_entry() if refuse_proposal else nullcontext() as entered,
         pytest.raises(AuditIntegrityError) if fail_audit else nullcontext() as raised,
@@ -602,7 +619,10 @@ async def _compose_effect_receipt_case(
             user_id="proposal-prevalidation-user",
             user_message_id=harness.user_message_id,
             session_operation_context=context,
+            required_work=required_work,
+            provider_owner=ProviderInvocationOwner(service=harness.sessions, required_work=required_work),
         )
+    coordinator.assert_completed()
     responses, invocations, audit_kinds = read_tool_audit(harness.engine, harness.session_id, call_id, expected_fence=context.fence)
     assert "llm_call_audit" in audit_kinds
     if fail_audit:
@@ -724,6 +744,145 @@ async def test_blob_effect_is_bound_to_its_tool_call(
         resources=(resource,),
         expected_outcome="missing_evidence" if fail_audit else "settled",
     )
+
+
+def _seed_hashless_output(harness: _Harness, tmp_path: Path, *, status: str, size_bytes: int = 0) -> tuple[str, Path]:
+    blob_id = str(uuid4())
+    filename = "output.csv"
+    storage = BlobServiceImpl(harness.engine, tmp_path)._storage_path(harness.session_id, blob_id, filename)
+    with harness.engine.begin() as conn:
+        conn.execute(
+            insert(blobs_table).values(
+                id=blob_id,
+                session_id=harness.session_id,
+                filename=filename,
+                mime_type="text/csv",
+                size_bytes=size_bytes,
+                content_hash=None,
+                storage_path=str(storage),
+                created_at=datetime.now(UTC),
+                created_by="pipeline",
+                status=status,
+            )
+        )
+    return blob_id, storage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "file_present"),
+    [
+        pytest.param("error", False, id="absent-error-output"),
+        pytest.param("pending", False, id="unretained-pending-output"),
+        pytest.param("pending", True, id="present-empty-output"),
+    ],
+)
+async def test_composer_deletes_hashless_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, file_present: bool) -> None:
+    harness = _harness(tmp_path, engine=create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}"))
+    await harness.sessions.update_composer_preferences(
+        UUID(harness.session_id), trust_mode="auto_commit", density_default="high", actor="user:proposal-prevalidation-user"
+    )
+    blob_id, storage = _seed_hashless_output(harness, tmp_path, status=status)
+    if file_present:
+        storage.parent.mkdir(parents=True, exist_ok=True)
+        storage.write_bytes(b"")
+
+    call_id = "call_delete_hashless_output"
+    with fenced_operation_context(
+        harness.engine, harness.session_id, owner_instance_id=harness.sessions.session_operation_owner_instance_id
+    ) as context:
+        attempt_id = await _compose_effect_receipt_case(
+            harness,
+            tmp_path,
+            monkeypatch,
+            context=context,
+            call_id=call_id,
+            tool_name="delete_blob",
+            arguments={"blob_id": blob_id},
+            fail_audit=False,
+        )
+
+    assert _count_rows(harness.engine, blobs_table) == 0
+    assert not storage.exists()
+    (finding,) = await EFFECT_RECEIPTS.read(harness.sessions, UUID(harness.session_id))
+    assert finding.outcome == "settled"
+    assert finding.receipt.tool_call_id == call_id
+    assert finding.receipt.provider_attempt_id == attempt_id
+    assert finding.receipt.result_snapshot.to_dict() == {
+        "blob_id": blob_id,
+        "content_hash": sha256(b"").hexdigest() if file_present else None,
+        "size_bytes": 0,
+        "status": "deleted",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size_bytes", [0, 1], ids=["zero-size", "missing-bytes"])
+async def test_composer_hashless_output_delete_preserves_pending_proposal_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size_bytes: int
+) -> None:
+    harness = _harness(tmp_path, engine=create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}"))
+    await harness.sessions.update_composer_preferences(
+        UUID(harness.session_id), trust_mode="auto_commit", density_default="high", actor="user:proposal-prevalidation-user"
+    )
+    blob_id, storage = _seed_hashless_output(harness, tmp_path, status="pending", size_bytes=size_bytes)
+    proposal_id = str(uuid4())
+    arguments = {"blob_id": blob_id}
+    now = datetime.now(UTC)
+    with harness.engine.begin() as conn:
+        conn.execute(
+            insert(composition_proposals_table).values(
+                id=proposal_id,
+                session_id=harness.session_id,
+                tool_call_id="call_pending_output_proposal",
+                tool_name="delete_blob",
+                status="pending",
+                summary="Review output deletion",
+                rationale="Review requested",
+                affects=["blob"],
+                arguments_json=arguments,
+                arguments_redacted_json=arguments,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    call_id = "call_delete_retained_hashless_output"
+    refusals: list[BlobPendingProposalError] = []
+    delete = BlobServiceImpl._delete_blob_with_ledger
+
+    def observe_delete(service: BlobServiceImpl, **kwargs: Any) -> None:
+        try:
+            delete(service, **kwargs)
+        except BlobPendingProposalError as error:
+            refusals.append(error)
+            raise
+
+    monkeypatch.setattr(BlobServiceImpl, "_delete_blob_with_ledger", observe_delete)
+    with fenced_operation_context(
+        harness.engine, harness.session_id, owner_instance_id=harness.sessions.session_operation_owner_instance_id
+    ) as context:
+        await _compose_effect_receipt_case(
+            harness,
+            tmp_path,
+            monkeypatch,
+            context=context,
+            call_id=call_id,
+            tool_name="delete_blob",
+            arguments=arguments,
+            fail_audit=False,
+            expected_status=ComposerToolStatus.FAILED,
+        )
+
+    payload = json.loads(_persisted_tool_content(harness, call_id))
+    assert payload["success"] is False
+    (refusal,) = refusals
+    assert refusal.blob_id == blob_id
+    assert refusal.proposal_id == proposal_id
+    assert _count_rows(harness.engine, blobs_table) == 1
+    assert not storage.exists()
+    assert _count_rows(harness.engine, blob_deletion_cleanups_table) == 0
+    assert await EFFECT_RECEIPTS.read(harness.sessions, UUID(harness.session_id)) == ()
 
 
 @pytest.mark.asyncio
@@ -1072,7 +1231,7 @@ async def test_new_provider_attempt_cannot_reuse_id_owned_only_by_effect_receipt
         fenced_operation_context(
             harness.engine, harness.session_id, owner_instance_id=harness.sessions.session_operation_owner_instance_id
         ) as context,
-        pytest.raises(AuditIntegrityError),
+        pytest.raises(AuditIntegrityError, match="reuses a provider tool-call ID"),
     ):
         await harness.service.compose(
             "Save another file.",
@@ -1086,6 +1245,195 @@ async def test_new_provider_attempt_cannot_reuse_id_owned_only_by_effect_receipt
     (second_attempt,) = returned_batch
     assert second_attempt != first_attempt
     assert _effect_resources(harness, {"notes.txt": b"Session notes.\n"}) == resources
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inline_kind", ["source", "prompt"])
+async def test_proposal_custody_refuses_retained_inline_preparations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inline_kind: str
+) -> None:
+    harness = _harness(tmp_path)
+    arguments = (
+        _inline_pipeline_args(tmp_path) if inline_kind == "source" else _inline_prompt_pipeline_args(tmp_path, "Summarize {{ row.value }}.")
+    )
+    prepare = tool_batch.prepare_pipeline_custody
+    dispatch = tool_batch.dispatch_with_audit
+    original_violations: list[AuditIntegrityError] = []
+
+    def retain_inline_arguments(arguments, *args, **kwargs):
+        custody = prepare(arguments, *args, **kwargs)
+        return replace(custody, arguments=arguments)
+
+    async def observe_dispatch(**kwargs):
+        try:
+            return await dispatch(**kwargs)
+        except AuditIntegrityError as error:
+            original_violations.append(error)
+            raise
+
+    monkeypatch.setattr(tool_batch, "prepare_pipeline_custody", retain_inline_arguments)
+    monkeypatch.setattr(tool_batch, "dispatch_with_audit", observe_dispatch)
+    monkeypatch.setattr("litellm.acompletion", _ScriptedProvider(_raw_tool_turn("retained-inline", "set_pipeline", arguments)).complete)
+    with _approval_job(harness) as context:
+        coordinator = RequiredWorkCoordinator(
+            RequiredWorkAuthority(RequiredAuthorityKind.SYNCHRONOUS_COMPOSE, context, invocation_id=str(uuid4()))
+        )
+        work = RequiredWorkBinding(coordinator, 0, 0, RequiredWorkRole.TURN)
+        with pytest.raises(ComposerToolFailure) as caught:
+            await harness.service.compose(
+                "Build a reviewed pipeline with its files.",
+                [],
+                _incremental_base_state(tmp_path),
+                session_id=harness.session_id,
+                user_id="proposal-prevalidation-user",
+                user_message_id=harness.user_message_id,
+                session_operation_context=context,
+                required_work=work,
+                provider_owner=ProviderInvocationOwner(service=harness.sessions, required_work=work),
+            )
+        coordinator.assert_completed()
+    (original,) = original_violations
+    assert type(original) is AuditIntegrityError
+    assert str(original) == "Custody-safe proposal retains prepared inline files"
+    assert caught.value.original_exception is caught.value.__cause__ is original
+    assert [call.tool_call_id for call in caught.value.tool_invocations] == ["retained-inline"]
+    assert await harness.sessions.list_composition_proposals(UUID(harness.session_id)) == []
+    assert _count_rows(harness.engine, proposal_events_table) == _count_rows(harness.engine, composition_states_table) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inline_kind", ["source", "prompt"])
+async def test_turn_reraises_original_retained_inline_custody_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inline_kind: str
+) -> None:
+    app, sessions, engine, _fake = _file_app(tmp_path)
+    settings = _make_settings(tmp_path)
+    app.state.settings = settings
+    monkeypatch.setattr(
+        "elspeth.web.composer.service.compute_availability",
+        lambda **_kwargs: ComposerAvailability(available=True, model=settings.composer_model, provider="test"),
+    )
+    composer = ComposerServiceImpl.for_trained_operator(
+        app.state.catalog_service, settings, sessions_service=sessions, session_engine=engine
+    )
+    app.state.composer_service = composer
+    monkeypatch.setattr(composer._advisor_checkpoint, "_run_advisor_checkpoint", _clean_advisor_checkpoint)
+    call_id = "retained-inline"
+    prompt = "Summarize {{ row.value }}."
+    original_violations: list[AuditIntegrityError] = []
+    try:
+        session = await sessions.create_session("alice", "File changes", settings.auth_provider)
+        sid = str(session.id)
+        source = tmp_path / "blobs" / sid / "existing.csv"
+        source.parent.mkdir(parents=True)
+        source.write_text("value\n1\n", encoding="utf-8")
+        arguments = _inline_pipeline_args(tmp_path) if inline_kind == "source" else _inline_prompt_pipeline_args(tmp_path, prompt)
+        if inline_kind == "prompt":
+            arguments["source"]["options"]["path"] = str(source)
+        for output in arguments["outputs"]:
+            output["options"]["path"] = output["options"]["path"].replace(_PROPOSAL_SESSION_ID, sid)
+        await sessions.update_composer_preferences(session.id, trust_mode="explicit_approve", density_default="high", actor="user:alice")
+        state = _incremental_base_state(tmp_path, sid).to_dict()
+        with fenced_operation_context(engine, session.id, owner_instance_id=sessions.session_operation_owner_instance_id) as context:
+            baseline = await sessions.save_composition_state(
+                session.id,
+                CompositionStateData(
+                    sources=state["sources"],
+                    nodes=state["nodes"],
+                    edges=state["edges"],
+                    outputs=state["outputs"],
+                    metadata_=state["metadata"],
+                ),
+                provenance="session_seed",
+                session_operation_context=context,
+            )
+        event_count = _count_rows(engine, proposal_events_table)
+        state_count = _count_rows(engine, composition_states_table)
+        prepare = tool_batch.prepare_pipeline_custody
+        build = tool_batch.build_set_pipeline_candidate
+        dispatch = tool_batch.dispatch_with_audit
+        preparations = []
+
+        def remember_preparation(arguments, prepared, **kwargs):
+            custody = prepare(arguments, prepared, **kwargs)
+            preparations.append((custody, prepared, kwargs["prompt_blobs"]))
+            return custody
+
+        def retain_preparation(arguments, state, context):
+            candidate = build(arguments, state, context)
+            if not preparations:
+                return candidate
+            ((custody, prepared, prompts),) = preparations
+            assert arguments == deep_thaw(custody.arguments)
+            assert composer_authority_hash(arguments) == custody.arguments_digest.value
+            assert candidate.prepared_inline_blob is None and not candidate.prepared_prompt_blobs
+            assert (prepared is not None, bool(prompts)) == (inline_kind == "source", inline_kind == "prompt")
+            return replace(candidate, prepared_inline_blob=prepared, prepared_prompt_blobs=prompts)
+
+        async def observe_dispatch(**kwargs):
+            try:
+                return await dispatch(**kwargs)
+            except AuditIntegrityError as error:
+                original_violations.append(error)
+                raise
+
+        monkeypatch.setattr(tool_batch, "prepare_pipeline_custody", remember_preparation)
+        monkeypatch.setattr(tool_batch, "build_set_pipeline_candidate", retain_preparation)
+        monkeypatch.setattr(tool_batch, "dispatch_with_audit", observe_dispatch)
+        monkeypatch.setattr("litellm.acompletion", _ScriptedProvider(_raw_tool_turn(call_id, "set_pipeline", arguments)).complete)
+        async with _running_job(app, sessions, session.id, kind="compose_message", content="Build a reviewed pipeline.") as job:
+            with pytest.raises(AuditIntegrityError, match="Custody-safe proposal retains prepared inline files") as caught:
+                await _run(app, job)
+            assert type(caught.value) is AuditIntegrityError
+            (original,) = original_violations
+            assert caught.value is original
+            assert job.observation.audit_cohort_durable
+            fence = job.lease.context.fence
+            responses, evidence, _ = read_tool_audit(engine, sid, call_id, expected_fence=fence)
+            assert responses == []
+            assert {item.status for item in evidence} == {"tool_failure", "plugin_crash"}
+        assert await sessions.list_composition_proposals(session.id) == []
+        assert await sessions.get_current_state(session.id) == baseline
+        assert _count_rows(engine, proposal_events_table) == event_count
+        assert _count_rows(engine, composition_states_table) == state_count
+
+        receipts = composer_tool_effect_receipts_table.c
+        with engine.connect() as conn:
+            receipt = conn.execute(select(composer_tool_effect_receipts_table).where(receipts.session_id == sid)).one()
+            assert receipt.tool_call_id == call_id and receipt.proposal_locator is not None
+            assert (receipt.settled_at, receipt.settlement_kind, receipt.settlement_evidence_id, receipt.settlement_message_id) == (
+                None,
+                None,
+                None,
+                None,
+            )
+            blob = conn.execute(select(blobs_table).where(blobs_table.c.session_id == sid)).one()
+        assert blob.id == receipt.blob_id and blob.status == "ready"
+        expected = ("candidate.csv", b"value\n42\n") if inline_kind == "source" else ("prompt.txt", prompt.encode())
+        assert (blob.filename, Path(blob.storage_path).read_bytes()) == expected
+        readiness = ReadinessService(
+            execution_service=_ExecutionServiceDouble(_OK),
+            session_service=sessions,
+            scoped_secret_resolver=app.state.scoped_secret_resolver,
+            settings=settings,
+        )
+        with fenced_operation_context(
+            engine,
+            session.id,
+            operation_kind=SessionOperationKind.BLOB_READ,
+            owner_instance_id=sessions.session_operation_owner_instance_id,
+        ) as context:
+            snapshot = await readiness.compute_snapshot(session_id=session.id, user_id="alice", session_operation_context=context)
+        assert snapshot.composer_effect_receipts == ComposerEffectReadiness(audited_partial=1)
+        (finding,) = await sessions.unsettled_effect_receipts(session.id)
+        assert (finding.tool_call_id, finding.blob_id) == (call_id, blob.id)
+        assert (finding.operation_id, finding.operation_epoch) == (fence.operation_id, fence.operation_epoch)
+        # The required turn drain retained failure evidence. The publication receipt is still pending.
+        assert finding.outcome == "audited_partial"
+        exported = await sessions.export_session_audit(session.id)
+        assert exported.composer_effect_receipts == (finding,)
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.asyncio

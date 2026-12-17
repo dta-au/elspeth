@@ -172,7 +172,7 @@ type EffectOrigin = ComposerToolCall | ProposalAcceptance | UserRequest | ForkCo
 
 class EffectSnapshotWire(TypedDict):
     blob_id: str
-    content_hash: str
+    content_hash: str | None
     size_bytes: int
     status: EffectSnapshotStatus
 
@@ -181,13 +181,18 @@ class EffectSnapshotWire(TypedDict):
 @dataclass(frozen=True, slots=True)
 class EffectResultSnapshot:
     blob_id: str
-    content_hash: str
+    content_hash: str | None
     size_bytes: int
     status: EffectSnapshotStatus
 
     def __post_init__(self) -> None:
         _require_identity(self.blob_id)
-        if not is_lower_sha256_hex(self.content_hash) or type(self.size_bytes) is not int or self.size_bytes < 0:
+        if type(self.size_bytes) is not int or self.size_bytes < 0:
+            raise AuditIntegrityError("Composer effect snapshot has invalid blob metadata")
+        if self.content_hash is None:
+            if self.size_bytes != 0 or self.status != "deleted":
+                raise AuditIntegrityError("Composer effect snapshot has invalid blob metadata for an absent file")
+        elif not is_lower_sha256_hex(self.content_hash):
             raise AuditIntegrityError("Composer effect snapshot has invalid blob metadata")
         status: object = self.status
         if type(status) is not str or status not in _EFFECT_SNAPSHOT_STATUSES:

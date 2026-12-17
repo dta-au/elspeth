@@ -4,16 +4,20 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import datetime, timedelta
 from inspect import signature
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import Delete, Insert, Update, event, select, update
+from sqlalchemy import Connection, Delete, Insert, Select, Update, event, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.sql import ClauseElement, operators, visitors
+from sqlalchemy.sql.elements import BinaryExpression, BindParameter, Label
+from sqlalchemy.sql.functions import Function
 
-from elspeth.contracts.blobs import BlobRecord
+from elspeth.contracts.blobs import BlobDeletionPlan, BlobRecord, blob_record_snapshot_hash
 from elspeth.contracts.composer_effect_receipts import (
     ComposerToolCall,
     EffectArgumentsDigest,
@@ -40,20 +44,27 @@ from elspeth.web.blobs.service import (
     reconcile_blob_storage_versions,
     reconcile_inline_custody_publications,
 )
-from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit import PrivateCandidateStatus, begin_dispatch, finish_success
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft
 from elspeth.web.composer.authority_hashing import composer_authority_hash
-from elspeth.web.composer.diagnostic_evidence import diagnostic_evidence_identity
+from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence, diagnostic_evidence_identity
 from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
+from elspeth.web.coordination import repository as coordination_repository
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
+from elspeth.web.coordination.database_clock import database_now, database_now_column, database_now_value
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.quota_authority import begin_provider_attempt_on_connection
 from elspeth.web.coordination.repository import _RepositoryBlobMutations
+from elspeth.web.sessions import composer_effect_receipts
+from elspeth.web.sessions import service as sessions_service
+from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.composer_effect_receipts import (
     _EFFECT_ORIGIN_TYPES_BY_KIND,
+    _settle_receipt,
+    _Settlement,
     insert_composer_effect_receipt,
     validate_blob_creation_origin,
     validate_effect_origin,
@@ -61,6 +72,8 @@ from elspeth.web.sessions.composer_effect_receipts import (
 from elspeth.web.sessions.composer_operations import ComposerOperationRunning
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.models import (
+    blob_deletion_cleanups_table,
+    blobs_table,
     chat_messages_table,
     composer_async_operations_table,
     composer_tool_effect_receipts_table,
@@ -72,6 +85,8 @@ from elspeth.web.sessions.models import (
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import grant_test_pipeline_user
+from tests.helpers.composer_effect_receipts import seed_create_effect_receipts, seed_planner_effect_receipts
+from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.blobs.test_prompt_editor import _live_prompt_setup, _save
 from tests.unit.web.composer.test_blob_inline_tools import _inline_ref_state
 from tests.unit.web.sessions.test_composer_async_worker import _admit, _file_app, _worker
@@ -285,19 +300,16 @@ def test_prompt_save_admits_user_origin_on_its_compose_fence(tmp_path: Path, mon
 
 @pytest_asyncio.fixture
 async def approval_receipt(operation_store):
-    engine, repository, _authority, service, session_id = operation_store
+    engine, _repository, _authority, service, session_id = operation_store
     with engine.begin() as conn:
         grant_test_pipeline_user(conn, identity_id="alice")
-    lease = await SessionOperationLease.acquire(
-        repository, session_id=session_id, operation_kind=SessionOperationKind.COMPOSE, owner_instance_id="test-owner", lease_seconds=30
-    )
-    async with lease:
+    with fenced_operation_context(engine, session_id, owner_instance_id="test-owner") as context:
         user = await service.add_message(
-            session_id, "user", "Build this pipeline", writer_principal="route_user_message", session_operation_context=lease.context
+            session_id, "user", "Build this pipeline", writer_principal="route_user_message", session_operation_context=context
         )
-        attempt = await service.begin_provider_attempt(session_operation_context=lease.context, source="composer")
+        attempt = await service.begin_provider_attempt(session_operation_context=context, source="composer")
         binding = ToolEffectBinding(
-            fence=lease.context.fence,
+            fence=context.fence,
             provider_attempt_id=attempt.attempt_id,
             user_message_id=str(user.id),
             tool_call_id="set-pipeline-call",
@@ -307,13 +319,13 @@ async def approval_receipt(operation_store):
         with engine.begin() as conn:
             insert_composer_effect_receipt(
                 conn,
-                context=lease.context,
+                context=context,
                 origin=ComposerToolCall(binding),
                 effect_kind=EffectKind.APPROVAL_CUSTODY,
                 arguments=EffectArgumentsDigest.empty(),
                 snapshot=EffectResultSnapshot(str(uuid4()), "a" * 64, 1, "ready"),
             )
-        yield engine, service, session_id, lease.context, binding
+        yield engine, service, session_id, context, binding
 
 
 @pytest.mark.asyncio
@@ -338,6 +350,9 @@ async def test_unrealised_approval_locator_stays_unsettled_after_exact_p4_succes
     with engine.connect() as conn:
         proposal_id = composition_proposals_table.c.id
         assert conn.execute(select(proposal_id).where(proposal_id == str(binding.proposal_locator))).one_or_none() is None
+        assert conn.execute(select(composer_tool_effect_receipts_table.c.settled_at)).scalar_one() is None
+    service.session_operation_authority.release(context)
+    assert await service.unsettled_effect_receipts(session_id) == (after,)
 
 
 @asynccontextmanager
@@ -437,6 +452,726 @@ async def test_job_receipt_read_refuses_another_user_message(bound_compose_turn)
         await service.read_composer_effect_receipts(session_id)
 
 
+@pytest.fixture
+def deletion_receipt(bound_compose_turn):
+    engine, service, session_id, context, binding, _earlier_id = bound_compose_turn
+    blob_id = uuid4()
+    snapshot = EffectResultSnapshot(str(blob_id), "a" * 64, 1, "deleted")
+    with engine.begin() as conn:
+        insert_composer_effect_receipt(
+            conn,
+            context=context,
+            origin=ComposerToolCall(replace(binding, tool_name="delete_blob")),
+            effect_kind=EffectKind.DELETE,
+            arguments=EffectArgumentsDigest.delete_blob(blob_id=blob_id),
+            snapshot=snapshot,
+        )
+    return engine, service, session_id, snapshot
+
+
+@pytest.mark.asyncio
+async def test_composer_deletion_without_file_or_hash_refuses_nonzero_size(tmp_path: Path) -> None:
+    files: list[BlobRecord] = []
+    async with _bound_compose_turn(tmp_path, files=files) as (engine, service, session_id, context, binding, _earlier_id):
+        blob = files[0]
+        repository = service.session_operation_authority
+        origin = ComposerToolCall(replace(binding, tool_name="delete_blob"))
+        blob_id_matches = blobs_table.c.id == str(blob.id)
+        blob_row = select(blobs_table).where(blob_id_matches)
+        receipts = select(composer_tool_effect_receipts_table).where(composer_tool_effect_receipts_table.c.session_id == str(session_id))
+        plans = select(blob_deletion_cleanups_table).where(blob_deletion_cleanups_table.c.session_id == str(session_id))
+
+        def prepare_deletion(expected: BlobRecord) -> BlobDeletionPlan:
+            return repository.mutate(
+                context,
+                lambda transaction: transaction.blobs.prepare_blob_deletion(
+                    blob_id=expected.id,
+                    tombstone_path=f"{expected.storage_path}.delete",
+                    blob_snapshot_hash=blob_record_snapshot_hash(expected),
+                    expected_file_present=False,
+                    expected_file_size=None,
+                    expected_file_hash=None,
+                    origin=origin,
+                ),
+            )
+
+        Path(blob.storage_path).unlink()
+        with engine.begin() as conn:
+            assert conn.execute(update(blobs_table).where(blob_id_matches).values(status="error", content_hash=None)).rowcount == 1
+            before = conn.execute(blob_row).one()
+            assert before.content_hash is None and before.size_bytes > 0
+            assert conn.execute(receipts).all() == []
+            assert conn.execute(plans).all() == []
+
+        expected = repository.mutate(context, lambda transaction: transaction.blobs.read_blob(blob_id=blob.id))
+        with pytest.raises(AuditIntegrityError, match=r"^Composer blob deletion with no file or hash requires zero recorded bytes$"):
+            prepare_deletion(expected)
+
+        with engine.begin() as conn:
+            assert conn.execute(blob_row).one() == before
+            assert conn.execute(receipts).all() == []
+            assert conn.execute(plans).all() == []
+            assert conn.execute(update(blobs_table).where(blob_id_matches).values(size_bytes=0)).rowcount == 1
+
+        expected = repository.mutate(context, lambda transaction: transaction.blobs.read_blob(blob_id=blob.id))
+        plan = prepare_deletion(expected)
+        assert plan.blob == expected
+        with engine.connect() as conn:
+            persisted = conn.execute(plans).one()
+            assert (persisted.blob_id, persisted.phase, persisted.expected_file_present) == (str(blob.id), "intent", False)
+
+
+@pytest.mark.parametrize(
+    ("content_hash", "size_bytes", "status", "accepted"),
+    [
+        pytest.param(None, 0, "deleted", True, id="absent-file"),
+        pytest.param(None, 1, "deleted", False, id="null-hash-with-bytes"),
+        pytest.param(None, 0, "ready", False, id="null-hash-on-ready"),
+        pytest.param("G" * 64, 0, "deleted", False, id="invalid-hash"),
+    ],
+)
+def test_sqlite_checks_result_snapshot_content_hash(deletion_receipt, content_hash, size_bytes, status, accepted) -> None:
+    engine, _service, session_id, snapshot = deletion_receipt
+    payload = snapshot.to_dict() | {"content_hash": content_hash, "size_bytes": size_bytes, "status": status}
+    receipts = composer_tool_effect_receipts_table
+    statement = (
+        update(receipts)
+        .where(receipts.c.session_id == str(session_id), receipts.c.blob_id == snapshot.blob_id)
+        .values(result_snapshot=payload, result_hash=stable_hash(payload))
+    )
+    if accepted:
+        with engine.begin() as conn:
+            assert conn.execute(statement).rowcount == 1
+    else:
+        with pytest.raises(IntegrityError, match="ck_composer_effect_receipts_snapshot_content_hash"), engine.begin() as conn:
+            conn.execute(statement)
+
+
+@pytest.mark.asyncio
+async def test_receipt_decoder_refuses_null_hash_with_nonzero_size(deletion_receipt) -> None:
+    engine, service, session_id, snapshot = deletion_receipt
+    (valid,) = await service.read_composer_effect_receipts(session_id)
+    assert valid.receipt.result_snapshot == snapshot
+    payload = snapshot.to_dict() | {"content_hash": None}
+    receipts = composer_tool_effect_receipts_table
+    with engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
+        try:
+            assert (
+                conn.execute(
+                    update(receipts)
+                    .where(receipts.c.session_id == str(session_id), receipts.c.blob_id == snapshot.blob_id)
+                    .values(result_snapshot=payload, result_hash=stable_hash(payload))
+                ).rowcount
+                == 1
+            )
+            conn.commit()
+        finally:
+            conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+
+    with pytest.raises(AuditIntegrityError, match="invalid blob metadata"):
+        await service.read_composer_effect_receipts(session_id)
+
+
+def _create_blob_evidence(context: SessionOperationContext, call_id: str):
+    fence = context.fence
+    return build_private_tool_evidence(
+        session_id=fence.session_id,
+        operation_id=fence.operation_id,
+        operation_epoch=fence.operation_epoch,
+        tool_call_id=call_id,
+        tool_name="create_blob",
+        status="success",
+        arguments_canonical="{}",
+        result_canonical='{"success":true}',
+    )
+
+
+@pytest.mark.asyncio
+async def test_chat_insert_requires_typed_private_evidence_and_settles_atomically(operation_store) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    sid = str(session_id)
+    messages = chat_messages_table
+    receipts = composer_tool_effect_receipts_table
+    audit_rows = select(
+        messages.c.id,
+        messages.c.tool_calls,
+        messages.c.private_call_operation_id,
+        messages.c.private_call_operation_epoch,
+        messages.c.private_call_tool_call_id,
+    ).where(messages.c.session_id == sid, messages.c.role == "audit")
+    marker = select(receipts.c.settled_at, receipts.c.settlement_kind, receipts.c.settlement_evidence_id, receipts.c.settlement_message_id)
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(service, context, {"typed": None})
+        evidence = _create_blob_evidence(context, "typed")
+        envelope = evidence.to_envelope()
+        with engine.connect() as conn:
+            assert conn.execute(audit_rows).all() == []
+            assert tuple(conn.execute(marker).one()) == (None, None, None, None)
+        with pytest.raises(AuditIntegrityError, match="requires the typed chat writer"):
+            await service.add_message(
+                session_id, "audit", "private", writer_principal="compose_loop", tool_calls=[envelope], session_operation_context=context
+            )
+        with service._session_process_locked_begin(sid) as conn, service._session_write_lock(conn, sid):
+            fields = {
+                "role": "audit",
+                "content": "private",
+                "raw_content": None,
+                "sequence_no": service._reserve_sequence_range(conn, sid, count=1),
+                "writer_principal": "compose_loop",
+                "composition_state_id": None,
+                "tool_call_id": None,
+                "parent_assistant_id": None,
+                "created_at": service._now(),
+                "session_operation_context": context,
+            }
+
+            class EnvelopeList(list):
+                pass
+
+            class EnvelopeDict(dict):
+                pass
+
+            for raw in ([{"_kind": "ordinary"}, envelope], EnvelopeList([envelope]), [EnvelopeDict(envelope)], EnvelopeDict(envelope)):
+                with pytest.raises(AuditIntegrityError, match="requires the typed chat writer"):
+                    service._insert_chat_message(conn, session_id=sid, **fields, tool_calls=raw)
+            assert conn.execute(audit_rows).all() == []
+            assert tuple(conn.execute(marker).one()) == (None, None, None, None)
+            message_id = service._insert_chat_message(conn, session_id=sid, **fields, private_evidence=evidence)
+            stored = conn.execute(audit_rows).one()
+            decoded = ComposerDiagnosticEvidence.from_envelope(stored.tool_calls[0], expected_session_id=sid)
+            assert stored == (message_id, [envelope], decoded.operation_id, decoded.operation_epoch, decoded.tool_call_id)
+            settled_at, kind, evidence_id, marker_message_id = conn.execute(marker).one()
+            assert settled_at is not None
+            assert (kind, evidence_id, marker_message_id) == ("invocation", evidence.evidence_id, message_id)
+            ordinary_fields = fields | {
+                "role": "system",
+                "content": "Ordinary system message",
+                "writer_principal": "route_system_message",
+                "sequence_no": service._reserve_sequence_range(conn, sid, count=1),
+            }
+            ordinary_id = service._insert_chat_message(conn, session_id=sid, **ordinary_fields, tool_calls=[{"_kind": "ordinary"}])
+    with engine.connect() as conn:
+        assert conn.execute(audit_rows).one() == stored
+        assert conn.execute(marker).one() == (settled_at, kind, evidence_id, marker_message_id)
+        assert conn.execute(
+            select(
+                messages.c.tool_calls,
+                messages.c.private_call_operation_id,
+                messages.c.private_call_operation_epoch,
+                messages.c.private_call_tool_call_id,
+            ).where(messages.c.id == ordinary_id)
+        ).one() == ([{"_kind": "ordinary"}], None, None, None)
+    assert await service.unsettled_effect_receipts(session_id) == ()
+
+
+@pytest.mark.asyncio
+async def test_ordinary_chat_writers_leave_call_locator_null(operation_store) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    messages = chat_messages_table.c
+    inserts = []
+
+    def capture(_conn, _cursor, statement, parameters, execution, _executemany):
+        compiled = execution.compiled
+        if compiled is not None and isinstance(compiled.statement, Insert) and compiled.statement.table is chat_messages_table:
+            inserts.append((statement, parameters))
+
+    with fenced_operation_context(engine, session_id) as context:
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            direct = await service.add_message(
+                session_id, "user", "Ordinary request", writer_principal="route_user_message", session_operation_context=context
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+        await service.add_messages_atomic(
+            session_id,
+            (AuditMessageDraft(role="audit", content="Ordinary audit", tool_calls=({"_kind": "ordinary"},)),),
+            writer_principal="compose_loop",
+            session_operation_context=context,
+        )
+        evidence = _create_blob_evidence(context, "typed-cohort")
+        await service.add_messages_atomic(
+            session_id,
+            (AuditMessageDraft(role="audit", content="Private audit", tool_calls=(evidence.to_envelope(),)),),
+            writer_principal="compose_loop",
+            session_operation_context=context,
+        )
+    ((sql, parameters),) = inserts
+    assert "private_call_" not in sql
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters).all() == []
+        rows = conn.execute(
+            select(
+                messages.content,
+                messages.tool_calls,
+                messages.private_call_operation_id,
+                messages.private_call_operation_epoch,
+                messages.private_call_tool_call_id,
+            )
+            .where(messages.session_id == str(session_id))
+            .order_by(messages.sequence_no)
+        ).all()
+    ordinary, audit, typed = rows
+    assert ordinary == (direct.content, None, None, None, None)
+    assert audit == ("Ordinary audit", [{"_kind": "ordinary"}], None, None, None)
+    decoded = ComposerDiagnosticEvidence.from_envelope(typed.tool_calls[0], expected_session_id=str(session_id))
+    assert typed[2:] == (decoded.operation_id, decoded.operation_epoch, decoded.tool_call_id)
+
+
+@pytest.mark.asyncio
+async def test_settling_read_refuses_new_message_with_a_different_stored_key(operation_store, monkeypatch) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    messages = chat_messages_table
+    settle = composer_effect_receipts.settle_composer_effect_receipts_for_evidence
+
+    def write_wrong_key(conn, evidence, *, message_id):
+        assert (
+            conn.execute(update(messages).where(messages.c.id == message_id).values(private_call_tool_call_id="different-call")).rowcount
+            == 1
+        )
+        settle(conn, evidence, message_id=message_id)
+
+    monkeypatch.setattr(composer_effect_receipts, "settle_composer_effect_receipts_for_evidence", write_wrong_key)
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(service, context, {"wrong-key": None})
+        evidence = _create_blob_evidence(context, "wrong-key")
+        draft = AuditMessageDraft(role="audit", content="Private audit", tool_calls=(evidence.to_envelope(),))
+        with pytest.raises(AuditIntegrityError, match="settlement evidence differs from its stored call key"):
+            await service.add_messages_atomic(session_id, (draft,), writer_principal="compose_loop", session_operation_context=context)
+    with engine.connect() as conn:
+        assert conn.execute(select(messages.c.id).where(messages.c.role == "audit")).all() == []
+        assert conn.execute(select(composer_tool_effect_receipts_table.c.settled_at)).scalar_one() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"role": "system"},
+        {"role": "assistant"},
+        {"writer_principal": "run_diagnostics"},
+        {"writer_principal": "route_user_message"},
+        {"private_call_operation_epoch": None},
+    ],
+)
+async def test_sqlite_chat_private_call_check(operation_store, change) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(service, context, {"located": True})
+    messages = chat_messages_table
+    owned = (messages.c.session_id == str(session_id), messages.c.private_call_tool_call_id == "located")
+    with engine.connect() as conn:
+        assert conn.execute(select(messages.c.role, messages.c.writer_principal).where(*owned)).one() == ("audit", "compose_loop")
+    with pytest.raises(IntegrityError, match="ck_chat_messages_private_call_custody"), engine.begin() as conn:
+        conn.execute(update(messages).where(*owned).values(**change))
+
+
+@pytest.mark.asyncio
+async def test_cohort_conversion_refuses_extra_private_envelope_before_any_insert(operation_store, monkeypatch) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    before = await service.get_messages(session_id, limit=None)
+    original = sessions_service.uncheckpointed_envelopes
+
+    def append_extra(conn, *, session_id, envelopes):
+        retained = original(conn, session_id=session_id, envelopes=envelopes)
+        return (*retained, {"_kind": "unexpected companion"})
+
+    monkeypatch.setattr(sessions_service, "uncheckpointed_envelopes", append_extra)
+    with fenced_operation_context(engine, session_id) as context:
+        evidence = _create_blob_evidence(context, "cohort")
+        draft = AuditMessageDraft(role="audit", content="private", tool_calls=(evidence.to_envelope(),))
+        writes: list[str] = []
+
+        def record_write(_conn, _cursor, statement, _parameters, execution, _executemany):
+            if execution.compiled is not None and isinstance(execution.compiled.statement, (Insert, Update, Delete)):
+                writes.append(statement)
+
+        with pytest.raises(AuditIntegrityError, match="requires exactly one audit envelope"):
+            event.listen(engine, "before_cursor_execute", record_write)
+            try:
+                await service.add_messages_atomic(session_id, (draft,), writer_principal="compose_loop", session_operation_context=context)
+            finally:
+                event.remove(engine, "before_cursor_execute", record_write)
+        assert writes == []
+    assert await service.get_messages(session_id, limit=None) == before
+
+
+def _reads_chat_messages(statement: ClauseElement) -> bool:
+    return any(
+        isinstance(node, Select) and any(part is chat_messages_table for part in visitors.iterate(node))
+        for node in visitors.iterate(statement)
+    )
+
+
+def _compiled_database_now(conn: Connection) -> datetime:
+    return database_now_value(conn.execute(select(database_now_column(conn.dialect.name))).scalar_one())
+
+
+def _settling_statement_kind(clause: ClauseElement | None) -> tuple[str, str] | None:
+    if isinstance(clause, Insert):
+        return ("insert", clause.table.name)
+    if isinstance(clause, Update):
+        return ("update", clause.table.name)
+    if not isinstance(clause, Select):
+        return None
+
+    columns = clause.selected_columns
+    froms = clause.get_final_froms()
+    if (
+        froms == [session_operation_fences_table]
+        and len(columns) == 1
+        and columns.contains_column(session_operation_fences_table.c.session_id)
+    ):
+        return ("select", "session_operation_fences")
+    if froms == [composer_async_operations_table] and columns.contains_column(composer_async_operations_table.c.operation_id):
+        return ("select", "composer_async_operations")
+    if froms == [chat_messages_table] and columns.contains_column(chat_messages_table.c.private_call_tool_call_id):
+        return ("select evidence", "chat_messages")
+    anchor = columns.get("anchor_id")
+    if (
+        isinstance(anchor, Label)
+        and anchor.element is chat_messages_table.c.id
+        and columns.contains_column(composer_tool_effect_receipts_table.c.session_id)
+    ):
+        return ("select anchor", "composer_tool_effect_receipts")
+    if clause.compare(select(database_now_column("sqlite"))):
+        return ("select clock", "")
+    return None
+
+
+def _assert_settling_chat_read_plans(conn, statements) -> int:
+    expected_inventory = [
+        ("select clock", ""),
+        ("select", "session_operation_fences"),
+        ("select", "composer_async_operations"),
+        ("insert", "chat_messages"),
+        ("select anchor", "composer_tool_effect_receipts"),
+        ("select evidence", "chat_messages"),
+        ("select clock", ""),
+        ("update", "composer_tool_effect_receipts"),
+    ]
+    inventory = [_settling_statement_kind(clause) for clause, _, _ in statements]
+    assert inventory == expected_inventory, [(kind, sql) for kind, (_, sql, _) in zip(inventory, statements, strict=True)]
+
+    evidence_read = inventory.index(("select evidence", "chat_messages"))
+    anchor_read = inventory.index(("select anchor", "composer_tool_effect_receipts"))
+    _, anchor_sql, anchor_params = statements[anchor_read]
+    anchor_plan = [row.detail for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + anchor_sql, anchor_params)]
+    assert [step for step in anchor_plan if "chat_messages" in step] == [
+        "SEARCH chat_messages USING INDEX sqlite_autoindex_chat_messages_2 (id=? AND session_id=?) LEFT-JOIN"
+    ], anchor_plan
+
+    _, sql, parameters = statements[evidence_read]
+    plan = [row.detail for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters)]
+    searches = [step for step in plan if "chat_messages" in step]
+    assert len(searches) == 3, plan
+    assert all(step.startswith("SEARCH chat_messages") for step in searches), plan
+    assert any(
+        "ix_chat_messages_private_call" in step
+        and "(session_id=? AND private_call_operation_id=? AND private_call_operation_epoch=? AND private_call_tool_call_id=?)" in step
+        for step in searches
+    ), plan
+    assert sum("(id=?" in step for step in searches) == 2, plan
+    return inventory.count(("select evidence", "chat_messages"))
+
+
+@pytest.mark.asyncio
+async def test_receipt_settling_write_uses_key_seeks_at_both_transcript_sizes(operation_store, monkeypatch) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    sid = str(session_id)
+    statements = []
+
+    def capture(_conn, _cursor, statement, parameters, execution, _executemany):
+        compiled = execution.compiled
+        statements.append((compiled.statement if compiled is not None else None, statement, parameters))
+
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(service, context, {"fixed-missing": None, "fixed-partial": False})
+        previous_turns = 0
+        evidence_select_counts = []
+        for prior_turns in (1, 8):
+            for turn in range(previous_turns, prior_turns):
+                await service.add_message(
+                    session_id, "user", f"Prior request {turn}", writer_principal="route_user_message", session_operation_context=context
+                )
+                await service.add_message(
+                    session_id, "assistant", f"Prior answer {turn}", writer_principal="compose_loop", session_operation_context=context
+                )
+            call_id = f"settle-after-{prior_turns}"
+            await seed_create_effect_receipts(service, context, {call_id: None})
+            evidence = _create_blob_evidence(context, call_id)
+            with (
+                service._session_process_locked_begin(sid) as conn,
+                service._session_write_lock(conn, sid),
+                monkeypatch.context() as patch,
+            ):
+                sequence_no = service._reserve_sequence_range(conn, sid, count=1)
+                statements.clear()
+                # Keep both database-clock reads inside the inventory as compiled SELECTs.
+                patch.setattr(sessions_service, "database_now", _compiled_database_now)
+                patch.setattr(composer_effect_receipts, "database_now", _compiled_database_now)
+                event.listen(conn, "before_cursor_execute", capture)
+                try:
+                    message_id = service._insert_chat_message(
+                        conn,
+                        session_id=sid,
+                        role="audit",
+                        content="private",
+                        raw_content=None,
+                        sequence_no=sequence_no,
+                        writer_principal="compose_loop",
+                        composition_state_id=None,
+                        tool_call_id=None,
+                        parent_assistant_id=None,
+                        created_at=service._now(),
+                        session_operation_context=context,
+                        private_evidence=evidence,
+                    )
+                finally:
+                    event.remove(conn, "before_cursor_execute", capture)
+                evidence_select_counts.append(_assert_settling_chat_read_plans(conn, statements))
+                receipts = composer_tool_effect_receipts_table.c
+                assert (
+                    conn.execute(select(receipts.settlement_message_id).where(receipts.tool_call_id == call_id)).scalar_one() == message_id
+                )
+            previous_turns = prior_turns
+        assert evidence_select_counts == [1, 1]
+    assert {item.tool_call_id: item.outcome for item in await service.unsettled_effect_receipts(session_id)} == {
+        "fixed-missing": "missing_evidence",
+        "fixed-partial": "audited_partial",
+    }
+
+
+def _assert_sequence_allocator_shape(clause: ClauseElement) -> None:
+    assert isinstance(clause, Select), clause
+    (coalesce,) = clause.selected_columns
+    assert isinstance(coalesce, Function) and coalesce.name == "coalesce", clause
+    maximum, fallback = coalesce.clauses
+    assert isinstance(maximum, Function) and maximum.name == "max", clause
+    (max_arg,) = maximum.clauses
+    assert max_arg is chat_messages_table.c.sequence_no, clause
+    assert isinstance(fallback, BindParameter) and fallback.value == 0, clause
+
+    where = clause.whereclause
+    assert isinstance(where, BinaryExpression), clause
+    assert where.left is chat_messages_table.c.session_id and where.operator is operators.eq, clause
+    assert isinstance(where.right, BindParameter), clause
+
+
+@pytest.mark.asyncio
+async def test_ordinary_add_message_has_fixed_write_cost_at_both_transcript_sizes(operation_store) -> None:
+    engine, _repository, _authority, service, _session_id = operation_store
+    statement_counts = []
+    statements = []
+    chat_insert_parameters = []
+    chat_reads = []
+
+    def capture(_conn, _cursor, statement, parameters, execution, _executemany):
+        statements.append(statement)
+        compiled = execution.compiled
+        if compiled is not None:
+            clause = compiled.statement
+            if isinstance(clause, Insert) and clause.table is chat_messages_table:
+                chat_insert_parameters.append(parameters)
+            if _reads_chat_messages(clause):
+                chat_reads.append((clause, statement, parameters))
+
+    for prior_turns in (1, 8):
+        session = await service.create_session("alice", f"History of {prior_turns} turns", "local")
+        with fenced_operation_context(engine, session.id, owner_instance_id=service.session_operation_owner_instance_id) as context:
+            for turn in range(prior_turns):
+                await service.add_message(
+                    session.id, "user", f"Prior request {turn}", writer_principal="route_user_message", session_operation_context=context
+                )
+                await service.add_message(
+                    session.id, "assistant", f"Prior answer {turn}", writer_principal="compose_loop", session_operation_context=context
+                )
+            statements.clear()
+            chat_insert_parameters.clear()
+            chat_reads.clear()
+            event.listen(engine, "before_cursor_execute", capture)
+            try:
+                message = await service.add_message(
+                    session.id, "user", "Ordinary request", writer_principal="route_user_message", session_operation_context=context
+                )
+            finally:
+                event.remove(engine, "before_cursor_execute", capture)
+
+        assert message.sequence_no == 2 * prior_turns + 1
+        (insert_parameters,) = chat_insert_parameters
+        assert len(insert_parameters) == 12
+        statement_counts.append(len(statements))
+        ((clause, sql, parameters),) = chat_reads
+        _assert_sequence_allocator_shape(clause)
+        with engine.connect() as conn:
+            plan = [row.detail for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters)]
+        assert (
+            len(plan) == 1 and plan[0].startswith("SEARCH chat_messages ") and "ix_chat_messages_session_sequence (session_id=?)" in plan[0]
+        ), plan
+    assert statement_counts == [11, 11]
+
+
+@pytest.mark.asyncio
+async def test_partial_evidence_with_tampered_success_digest_is_refused(operation_store) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(service, context, {"partial": False})
+    (partial,) = await service.unsettled_effect_receipts(session_id)
+    assert partial.outcome == "audited_partial"
+    messages = chat_messages_table
+    with engine.begin() as conn:
+        assert conn.execute(select(composer_tool_effect_receipts_table.c.settled_at)).scalar_one() is None
+        row = conn.execute(select(messages.c.id, messages.c.tool_calls).where(messages.c.role == "audit")).one()
+        (envelope,) = row.tool_calls
+        assert envelope["evidence"]["status"] != "success"
+        envelope["evidence"]["status"] = "success"
+        assert conn.execute(update(messages).where(messages.c.id == row.id).values(tool_calls=[envelope])).rowcount == 1
+    with pytest.raises(AuditIntegrityError, match="Private evidence correlation or integrity binding mismatch"):
+        await service.unsettled_effect_receipts(session_id)
+    with pytest.raises(AuditIntegrityError, match="Private evidence correlation or integrity binding mismatch"):
+        await service.export_session_audit(session_id)
+
+
+@pytest.mark.asyncio
+async def test_receipt_readiness_validates_custody_with_every_receipt_settled(operation_store) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(service, context, {"settled": True})
+    assert await service.unsettled_effect_receipts(session_id) == ()
+    messages = chat_messages_table
+    receipts = composer_tool_effect_receipts_table
+    with engine.begin() as conn:
+        marker_message_id = conn.execute(select(receipts.c.settlement_message_id).where(receipts.c.settled_at.is_not(None))).scalar_one()
+        tool_calls = conn.execute(select(messages.c.tool_calls).where(messages.c.id == marker_message_id)).scalar_one()
+        assert (
+            conn.execute(
+                update(messages).where(messages.c.id == marker_message_id).values(tool_calls=[{"_kind": "ordinary"}, *tool_calls])
+            ).rowcount
+            == 1
+        )
+    with pytest.raises(AuditIntegrityError, match="requires a dedicated Composer audit row"):
+        await service.unsettled_effect_receipts(session_id)
+
+
+@pytest.mark.asyncio
+async def test_receipt_settlement_compare_and_set_refuses_second_write(operation_store) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(service, context, {"settled": True})
+    (finding,) = await service.read_composer_effect_receipts(session_id)
+    receipts = composer_tool_effect_receipts_table
+    with engine.begin() as conn:
+        before = conn.execute(select(receipts)).one()
+        assert before.settled_at is not None
+        marker = _Settlement(before.settlement_kind, before.settlement_evidence_id, before.settlement_message_id)
+        with pytest.raises(AuditIntegrityError, match="lost its compare-and-set"):
+            _settle_receipt(conn, finding.receipt, marker)
+        assert conn.execute(select(receipts)).one() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["evidence_id", "message_id"])
+async def test_full_export_refuses_settlement_marker_with_inexact_evidence_identity(operation_store, changed) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(service, context, {"settled": True})
+    (finding,) = (await service.export_session_audit(session_id)).composer_effect_receipts
+    assert finding.outcome == "settled"
+    receipts = composer_tool_effect_receipts_table
+    with engine.begin() as conn:
+        original = conn.execute(select(receipts)).one()
+        if changed == "evidence_id":
+            replacement = diagnostic_evidence_identity("tool-authoring", "other-call")
+            assert replacement != original.settlement_evidence_id
+            changes = {"settlement_evidence_id": replacement}
+        else:
+            assert original.user_message_id != original.settlement_message_id
+            changes = {"settlement_message_id": original.user_message_id}
+        assert conn.execute(update(receipts).values(**changes)).rowcount == 1
+    with pytest.raises(AuditIntegrityError, match="marker conflicts with its settlement evidence"):
+        await service.export_session_audit(session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_operation", [False, True], ids=["new-operation", "epoch-only"])
+async def test_new_epoch_evidence_does_not_settle_dead_epoch_receipt(operation_store, monkeypatch, same_operation) -> None:
+    engine, repository, _authority, service, session_id = operation_store
+    stale = repository.acquire(
+        session_id=session_id, operation_kind=SessionOperationKind.COMPOSE, owner_instance_id="dead-owner", lease_seconds=30
+    )
+    await seed_create_effect_receipts(service, stale, {"reused-call": None})
+    assert await service.unsettled_effect_receipts(session_id) == ()
+    fences = session_operation_fences_table
+    with engine.begin() as conn:
+        assert (
+            conn.execute(
+                update(fences)
+                .where(fences.c.session_id == str(session_id))
+                .values(lease_expires_at=database_now(conn) - timedelta(seconds=1))
+            ).rowcount
+            == 1
+        )
+    if same_operation:
+        monkeypatch.setattr(coordination_repository, "_new_operation_id", lambda: stale.fence.operation_id)
+    decoded_epochs: list[int] = []
+    decode = composer_effect_receipts._decode_receipt
+
+    def record_epoch(row):
+        decoded_epochs.append(row.operation_epoch)
+        return decode(row)
+
+    with fenced_operation_context(engine, session_id) as current:
+        assert current.fence.operation_epoch == stale.fence.operation_epoch + 1
+        assert (current.fence.operation_id == stale.fence.operation_id) is same_operation
+        # An identical call ID has successful evidence under the new fence.
+        with monkeypatch.context() as controlled:
+            controlled.setattr(composer_effect_receipts, "_decode_receipt", record_epoch)
+            await seed_create_effect_receipts(service, current, {"reused-call": True})
+        assert decoded_epochs == [current.fence.operation_epoch]
+    receipts = composer_tool_effect_receipts_table
+    with engine.connect() as conn:
+        assert conn.execute(select(receipts.c.operation_epoch, receipts.c.settlement_kind).order_by(receipts.c.operation_epoch)).all() == [
+            (stale.fence.operation_epoch, None),
+            (current.fence.operation_epoch, "invocation"),
+        ]
+    (unsettled,) = await service.unsettled_effect_receipts(session_id)
+    assert (unsettled.operation_epoch, unsettled.outcome, unsettled.evidence_id) == (stale.fence.operation_epoch, "missing_evidence", None)
+
+
+@pytest.mark.asyncio
+async def test_readiness_reports_incomplete_planner_and_partial_invocation(operation_store) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(service, context, {"invocation-success": True, "invocation-partial": False})
+        await seed_planner_effect_receipts(
+            service,
+            context,
+            {
+                "planner-accepted": PrivateCandidateStatus.ACCEPTED,
+                "planner-incomplete": PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,
+            },
+        )
+    assert {row.tool_call_id: row.outcome for row in await service.read_composer_effect_receipts(session_id)} == {
+        "invocation-success": "settled",
+        "invocation-partial": "audited_partial",
+        "planner-accepted": "settled",
+        "planner-incomplete": "missing_evidence",
+    }
+    receipts = composer_tool_effect_receipts_table
+    with engine.connect() as conn:
+        assert dict(conn.execute(select(receipts.c.tool_call_id, receipts.c.settlement_kind)).tuples().all()) == {
+            "invocation-success": "invocation",
+            "invocation-partial": None,
+            "planner-accepted": "planner_candidate",
+            "planner-incomplete": None,
+        }
+    assert {row.tool_call_id: row.outcome for row in await service.unsettled_effect_receipts(session_id)} == {
+        "invocation-partial": "audited_partial",
+        "planner-incomplete": "missing_evidence",
+    }
+
+
 def _ready_snapshot(blob: BlobRecord) -> EffectResultSnapshot:
     assert blob.status == "ready" and blob.content_hash is not None
     return EffectResultSnapshot(str(blob.id), blob.content_hash, blob.size_bytes, "ready")
@@ -499,12 +1234,12 @@ async def approval_files(tmp_path: Path):
                 session_operation_context=context,
             )
 
-        yield engine, service, session_id, publish, prompt, unrelated
+        yield engine, service, session_id, publish, prompt, unrelated, context, binding
 
 
 @pytest_asyncio.fixture
 async def realised_approval_receipt(approval_files):
-    engine, service, session_id, publish, prompt, _unrelated = approval_files
+    engine, service, session_id, publish, prompt, _unrelated, _context, _binding = approval_files
     proposal = await publish(prompt)
     # Only the new prompt has a creation receipt. The ready source was reused.
     with engine.connect() as conn:
@@ -515,7 +1250,7 @@ async def realised_approval_receipt(approval_files):
 @pytest.mark.asyncio
 async def test_approval_publication_refuses_unreferenced_blob(approval_files) -> None:
     """sessions/service.py:3451 must reject B before publishing A."""
-    engine, _service, _sid, publish, prompt, unrelated = approval_files
+    engine, _service, _sid, publish, prompt, unrelated, _context, _binding = approval_files
     assert unrelated.id != prompt.id
     with pytest.raises(AuditIntegrityError, match="Approval custody receipt names a blob outside the proposed pipeline"):
         await publish(unrelated)
@@ -526,15 +1261,59 @@ async def test_approval_publication_refuses_unreferenced_blob(approval_files) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("corruption", ["digest", "envelope_call", "payload_call", "mixed", "locator"])
+async def test_approval_publication_refuses_corrupt_evidence_for_its_call(approval_files, corruption) -> None:
+    engine, service, sid, publish, prompt, _unrelated, context, binding = approval_files
+    audit = begin_dispatch(binding.tool_call_id, "set_pipeline", {}, version_before=0, actor="composer-web:user:alice")
+    draft = private_tool_invocation_draft(
+        finish_success(audit, result_payload={"success": True}, version_after=1),
+        session_id=str(sid),
+        session_operation_context=context,
+    )
+    await service.add_messages_atomic(sid, (draft,), writer_principal="compose_loop", session_operation_context=context)
+    messages = chat_messages_table
+    with engine.begin() as conn:
+        row = conn.execute(select(messages.c.id, messages.c.tool_calls).where(messages.c.role == "audit")).one()
+        (envelope,) = row.tool_calls
+        stored = [envelope]
+        if corruption == "mixed":
+            stored.append({"_kind": "unexpected companion"})
+            message = "requires dedicated private evidence"
+        elif corruption == "locator":
+            stored = [_create_blob_evidence(context, "different-call").to_envelope()]
+            message = "settlement evidence differs from its stored call key"
+        else:
+            message = "Private evidence correlation or integrity binding mismatch"
+            if corruption == "digest":
+                envelope["evidence_sha256"] = "0" * 64
+            elif corruption == "envelope_call":
+                envelope["tool_call_id"] = "different-call"
+            else:
+                envelope["evidence"]["tool_call_id"] = "different-call"
+        assert conn.execute(update(messages).where(messages.c.id == row.id).values(tool_calls=stored)).rowcount == 1
+    with pytest.raises(AuditIntegrityError, match=message):
+        await publish(prompt)
+    receipts = composer_tool_effect_receipts_table.c
+    with engine.connect() as conn:
+        assert conn.execute(select(composition_proposals_table)).first() is None
+        assert conn.execute(select(proposal_events_table)).first() is None
+        assert conn.execute(
+            select(receipts.settled_at, receipts.settlement_kind, receipts.settlement_evidence_id, receipts.settlement_message_id)
+        ).one() == (None, None, None, None)
+
+
+@pytest.mark.asyncio
 async def test_approval_read_refuses_unreferenced_blob(realised_approval_receipt, approval_files) -> None:
-    """sessions/composer_effect_receipts.py:315 must recheck membership on read."""
+    """Post-settlement receipt corruption is a ruled readiness residual. Full export rechecks membership."""
     engine, service, sid, event_id = realised_approval_receipt
     (positive,) = await service.read_composer_effect_receipts(sid)
     assert positive.outcome == "proposal_backed" and positive.evidence_id == str(event_id)
-    _engine, _service, _sid, _publish, prompt, unrelated = approval_files
+    _engine, _service, _sid, _publish, prompt, unrelated, context, _binding = approval_files
+    service.session_operation_authority.release(context)
     snapshot = _ready_snapshot(unrelated).to_dict()
     table = composer_tool_effect_receipts_table
     with engine.begin() as conn:
+        assert conn.execute(select(table.c.settlement_kind)).scalar_one() == "proposal"
         assert (
             conn.execute(
                 update(table)
@@ -543,16 +1322,77 @@ async def test_approval_read_refuses_unreferenced_blob(realised_approval_receipt
             ).rowcount
             == 1
         )
+    assert await service.unsettled_effect_receipts(sid) == ()
     with pytest.raises(AuditIntegrityError, match="Approval custody receipt names a blob outside the proposed pipeline"):
-        await service.read_composer_effect_receipts(sid)
+        await service.export_session_audit(sid)
 
 
 @pytest.mark.asyncio
 async def test_approval_receipt_exact_creation_binding_is_proposal_backed(realised_approval_receipt) -> None:
-    _engine, service, session_id, event_id = realised_approval_receipt
+    engine, service, session_id, event_id = realised_approval_receipt
     (finding,) = await service.read_composer_effect_receipts(session_id)
     assert finding.outcome == "proposal_backed"
     assert finding.evidence_id == str(event_id)
+    columns = composer_tool_effect_receipts_table.c
+    with engine.connect() as conn:
+        assert conn.execute(select(columns.settlement_kind, columns.settlement_evidence_id, columns.settlement_message_id)).one() == (
+            "proposal",
+            str(event_id),
+            None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_receipt_readiness_decoding_does_not_grow_with_mixed_settled_history(approval_files, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine, service, session_id, publish, prompt, _unrelated, context, binding = approval_files
+    await publish(prompt)
+    await seed_create_effect_receipts(service, context, {"missing": None, "partial": False}, bound_origin=ComposerToolCall(binding))
+    service.session_operation_authority.release(context)
+
+    decoded_receipts: list[str] = []
+    decoded_evidence: list[str] = []
+    decode_receipt = composer_effect_receipts._decode_receipt
+    decode_evidence = composer_effect_receipts.ComposerDiagnosticEvidence.from_envelope
+
+    def record_receipt(row):
+        receipt = decode_receipt(row)
+        decoded_receipts.append(receipt.tool_call_id)
+        return receipt
+
+    def record_evidence(envelope, **kwargs):
+        evidence = decode_evidence(envelope, **kwargs)
+        decoded_evidence.append(evidence.tool_call_id)
+        return evidence
+
+    measurements = []
+    for settled_count in (1, 8):
+        if settled_count == 8:
+            with fenced_operation_context(engine, session_id) as context:
+                await seed_create_effect_receipts(service, context, {f"invocation-{index}": True for index in range(5)})
+                await seed_planner_effect_receipts(
+                    service,
+                    context,
+                    {f"planner-{index}": PrivateCandidateStatus.ACCEPTED for index in range(2)},
+                )
+        history = await service.read_composer_effect_receipts(session_id)
+        assert sum(finding.outcome in {"settled", "proposal_backed"} for finding in history) == settled_count
+        assert sum(finding.outcome == "proposal_backed" for finding in history) == 1
+        if settled_count == 8:
+            assert sum(finding.outcome == "settled" and finding.receipt.candidate_evidence_id is not None for finding in history) == 2
+
+        decoded_receipts.clear()
+        decoded_evidence.clear()
+        with monkeypatch.context() as recording:
+            recording.setattr(composer_effect_receipts, "_decode_receipt", record_receipt)
+            recording.setattr(composer_effect_receipts.ComposerDiagnosticEvidence, "from_envelope", staticmethod(record_evidence))
+            findings = await service.unsettled_effect_receipts(session_id)
+        assert {finding.tool_call_id: finding.outcome for finding in findings} == {
+            "missing": "missing_evidence",
+            "partial": "audited_partial",
+        }
+        measurements.append((settled_count, sorted(decoded_receipts), sorted(decoded_evidence)))
+
+    assert measurements == [(1, ["missing", "partial"], ["partial"]), (8, ["missing", "partial"], ["partial"])]
 
 
 @pytest.mark.asyncio

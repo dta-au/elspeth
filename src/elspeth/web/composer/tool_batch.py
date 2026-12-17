@@ -2145,6 +2145,8 @@ async def run_tool_batch(
                                     state,
                                     safe_candidate_context,
                                 )
+                                if candidate.prepared_inline_blob is not None or candidate.prepared_prompt_blobs:
+                                    raise AuditIntegrityError("Custody-safe proposal retains prepared inline files")
                                 finalized_candidate_result = finalize_tool_result(
                                     candidate.result,
                                     tool_name=tool_name,

@@ -27,11 +27,8 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from elspeth.contracts.blobs import BlobAtomicDeletionObligation, BlobCreationObligation, BlobDeletionPlan, blob_record_snapshot_hash
 from elspeth.contracts.composer_effect_receipts import (
-    ComposerToolCall,
     EffectArgumentsDigest,
-    EffectKind,
     EffectOrigin,
-    EffectResultSnapshot,
     ForkCopy,
     SnapshotImport,
     UserRequest,
@@ -315,8 +312,7 @@ def _active_run_pipeline_dict(active_run: Any) -> LoweredPipelineDocument:
 def inline_custody_storage_path(data_dir: Path, *, session_id: str, blob_id: str, filename: str) -> Path:
     """Derive the storage path an inline-custody blob settles to.
 
-    ONE formula shared by :func:`persist_inline_custody_blob_on_connection`
-    (which writes the file at settlement) and the planner's deferred
+    ONE formula shared by the inline custody writer and the planner's deferred
     ``PendingCustodyBlobView`` (which must predict the identical path at
     custody-safe revalidation time, elspeth-282f392fae). Deriving it twice
     is how the sealed candidate state and the settled blob row drift apart.
@@ -2040,95 +2036,6 @@ def prepare_inline_custody_blob(
     )
     write_guard()
     return StagedInlineCustody(record=record, publication=publication)
-
-
-def persist_inline_custody_blob_on_connection(
-    conn: Connection,
-    *,
-    staged: StagedInlineCustody,
-    max_storage_per_session: int,
-    session_operation_context: SessionOperationContext,
-    origin: ComposerToolCall,
-    effect_arguments: EffectArgumentsDigest,
-    quota_exceeded_recorder: Callable[[QuotaExceeded], None] = refuse_unrecorded_quota_exceeded,
-) -> tuple[Row[Any], InlineCustodyPublication]:
-    """Insert pre-staged metadata into the originating message/proposal cohort.
-
-    The caller retains BLOB_CUSTODY from preparation until publication. This
-    function performs only SQL; the lineage FK becomes satisfiable after the
-    message insert in this transaction. The existing exact operation and
-    session-operation proof is repeated by the cohort and this boundary.
-    """
-    from elspeth.web.sessions.composer_effect_receipts import insert_composer_effect_receipt, validate_effect_origin
-
-    if type(staged) is not StagedInlineCustody:
-        raise TypeError("staged must be an exact StagedInlineCustody")
-    if type(max_storage_per_session) is not int or max_storage_per_session <= 0:
-        raise ValueError("max_storage_per_session must be a positive exact integer")
-    record = staged.record
-    blob_id = str(record.id)
-    session_id = str(record.session_id)
-    if type(origin) is not ComposerToolCall or origin.binding.fence.session_id != session_id:
-        raise AuditIntegrityError("Pre-staged inline custody requires its Composer origin")
-    validate_effect_origin(conn, session_operation_context, origin)
-    storage = Path(record.storage_path)
-    if record.content_hash is None:
-        raise AuditIntegrityError("pre-staged inline custody lacks its content hash")
-    expected: _ExpectedBlobFields = {
-        "session_id": session_id,
-        "filename": record.filename,
-        "mime_type": record.mime_type,
-        "size_bytes": record.size_bytes,
-        "content_hash": record.content_hash,
-        "created_by": record.created_by,
-        "source_description": record.source_description,
-        "creation_modality": record.creation_modality,
-        "created_from_message_id": record.created_from_message_id,
-        "creating_model_identifier": record.creating_model_identifier,
-        "creating_model_version": record.creating_model_version,
-        "creating_provider": record.creating_provider,
-        "creating_composer_skill_hash": record.creating_composer_skill_hash,
-        "creating_arguments_hash": record.creating_arguments_hash,
-    }
-    _acquire_blob_phase_lock(conn, session_id)
-    _lock_session_for_blob_quota(conn, session_id)
-    row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).first()
-    if row is None:
-        _enforce_session_blob_quota(
-            conn,
-            session_id,
-            additional_bytes=expected["size_bytes"],
-            max_storage_per_session=max_storage_per_session,
-        )
-        admit_storage_bytes_on_connection(
-            conn,
-            session_id=session_id,
-            additional_bytes=expected["size_bytes"],
-            operation="inline_custody",
-            record=quota_exceeded_recorder,
-        )
-        _insert_pending_blob_row(conn, blob_id=blob_id, storage=storage, expected=expected)
-        row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).one()
-    _validate_reusable_blob_row(row, expected=expected, blob_id=blob_id, storage_path=storage)
-    if row.status == "pending":
-        updated = conn.execute(
-            blobs_table.update()
-            .where(blobs_table.c.id == blob_id, blobs_table.c.session_id == session_id, blobs_table.c.status == "pending")
-            .values(status="ready", custody_operation_id=None, custody_operation_epoch=None, custody_operation_kind=None)
-        )
-        if updated.rowcount != 1:
-            raise AuditIntegrityError("Pre-staged inline custody lost its pending blob")
-        insert_composer_effect_receipt(
-            conn,
-            context=session_operation_context,
-            origin=origin,
-            effect_kind=EffectKind.APPROVAL_CUSTODY if origin.binding.proposal_locator is not None else EffectKind.CUSTODY,
-            arguments=effect_arguments,
-            snapshot=EffectResultSnapshot(blob_id, record.content_hash, record.size_bytes, "ready"),
-        )
-    final_row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).one()
-    _guard_blob_row_literals(final_row)
-    return final_row, staged.publication
 
 
 def _option_value_references_blob(value: Any, blob_id: str, storage_path: str) -> bool:

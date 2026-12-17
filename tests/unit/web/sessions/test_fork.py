@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -14,10 +15,11 @@ from unittest.mock import patch
 import pytest
 import structlog
 from fastapi import FastAPI
-from sqlalchemy import func, null, select, text, update
+from sqlalchemy import LargeBinary, cast, func, null, select, text, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import StorageAccountingUnavailableError
+from elspeth.contracts.composer_audit import PrivateToolAuthoring, ToolArgumentErrorCategory
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
@@ -26,7 +28,15 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.protocol import BlobForkWriteFence, fork_blob_id
 from elspeth.web.blobs.routes import create_blobs_router
 from elspeth.web.blobs.service import BlobServiceImpl
+from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessage, _AdmittedToolCall, _AdmittedToolFunction, _ToolOutcome
+from elspeth.web.composer.audit import begin_dispatch_or_arg_error, finish_arg_error
+from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
+from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
+from elspeth.web.composer.turn_audit import persist_turn_audit
+from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND
 from elspeth.web.config import WebSettings
+from elspeth.web.coordination.repository import _ForkChildSessionMutations
+from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.composer_operations import ComposerOperationRunning
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
@@ -55,8 +65,9 @@ from elspeth.web.sessions.schemas import ForkSessionResponse
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
-from tests.helpers.session_fences import create_blob_under_fence, read_blob_content_under_fence
+from tests.helpers.session_fences import acquire_compose_context, create_blob_under_fence, read_blob_content_under_fence
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 from tests.unit.web.sessions.test_service import _admit_durable_ingress
@@ -224,16 +235,36 @@ class TestForkSession:
             ]
 
     @pytest.mark.asyncio
-    async def test_fork_does_not_copy_private_composer_evidence(self, service) -> None:
+    async def test_fork_does_not_copy_private_composer_evidence(self, service, engine) -> None:
         session = await service.create_session("alice", "Private evidence", "local")
         await service.add_message(session.id, "user", "First", writer_principal="route_user_message")
-        private = await service.add_message(
-            session.id,
-            "audit",
-            "Private evidence recorded.",
-            tool_calls=({"_kind": "composer_diagnostic_evidence", "evidence": {"private": "source-only"}},),
-            writer_principal="compose_loop",
-        )
+        async with acquire_compose_context(service, session.id) as context:
+            envelope = build_private_tool_evidence(
+                session_id=str(session.id),
+                operation_id=context.fence.operation_id,
+                operation_epoch=context.fence.operation_epoch,
+                tool_call_id="source-only",
+                tool_name="patch_node_options",
+                status="success",
+                arguments_canonical="{}",
+                result_canonical='{"success":true}',
+            ).to_envelope()
+            await service.add_messages_atomic(
+                session.id,
+                (AuditMessageDraft(role="audit", content="Private evidence recorded.", tool_calls=(envelope,)),),
+                writer_principal="compose_loop",
+                session_operation_context=context,
+            )
+        private = (await service.get_messages(session.id, limit=None))[-1]
+        assert private.tool_calls[0]["evidence_id"] == envelope["evidence_id"]
+        envelope["evidence_sha256"] = "0" * 64
+        with engine.begin() as conn:
+            assert (
+                conn.execute(
+                    update(chat_messages_table).where(chat_messages_table.c.id == str(private.id)).values(tool_calls=[envelope])
+                ).rowcount
+                == 1
+            )
         await service.add_message(session.id, "audit", "Ordinary audit marker", writer_principal="compose_loop")
         fork_message = await service.add_message(session.id, "user", "Next", writer_principal="route_user_message")
 
@@ -252,8 +283,124 @@ class TestForkSession:
         child_rows = await service.get_messages(child.id, limit=None)
         assert all(message.content != private.content for message in child_rows)
         assert any(message.content == "Ordinary audit marker" for message in child_rows)
+        columns = chat_messages_table.c
+        with engine.connect() as conn:
+            validate_transcript_private_custody(conn, str(child.id))
+            keys = conn.execute(
+                select(columns.private_call_operation_id, columns.private_call_operation_epoch, columns.private_call_tool_call_id).where(
+                    columns.session_id == str(child.id)
+                )
+            ).all()
+        assert keys == [(None, None, None)] * len(child_rows)
         source_rows = await service.get_messages(session.id, limit=None)
-        assert any(message.id == private.id for message in source_rows)
+        (source_private,) = (message for message in source_rows if message.id == private.id)
+        assert source_private.tool_calls[0]["evidence_sha256"] == "0" * 64
+
+    @pytest.mark.asyncio
+    async def test_fork_copies_visible_tool_envelopes_byte_for_byte(self, service, engine) -> None:
+        session = await service.create_session("alice", "Visible tool evidence", "local")
+        await service.add_message(session.id, "user", "Inspect the pipeline", writer_principal="route_user_message")
+        call_id, tool_name = "visible-call", "get_pipeline_state"
+        arguments = {"limit": 2**60}
+        call = _AdmittedToolCall(call_id, _AdmittedToolFunction(tool_name, json.dumps(arguments)))
+        category = ToolArgumentErrorCategory.SCHEMA_BOUND
+        dispatch, _ = begin_dispatch_or_arg_error(call_id, tool_name, arguments, version_before=0, actor="test")
+        invocation = finish_arg_error(
+            dispatch,
+            error_class="ToolArgumentError",
+            error_category=category,
+            error_message="invalid number",
+            error_payload={"error": "invalid number"},
+        )
+        async with acquire_compose_context(service, session.id) as context:
+            await persist_turn_audit(
+                sessions_service=service,
+                redaction_telemetry=NoopRedactionTelemetry(),
+                tool_outcomes=(_ToolOutcome(call, None, "ToolArgumentError", category, "invalid number", 0, 0),),
+                decoded_args_by_call_id={call_id: arguments},
+                private_authorings=(PrivateToolAuthoring(call_id, tool_name, dispatch.arguments_canonical, None, call.function.arguments),),
+                private_invocations=(invocation,),
+                assistant_message=_AdmittedAssistantMessage("I will check the pipeline."),
+                raw_assistant_content=None,
+                assistant_tool_calls=(call,),
+                crash_pending=False,
+                session_id=str(session.id),
+                session_operation_context=context,
+                current_state_id=None,
+                persisted_tool_call_turn=False,
+                persisted_assistant_message_id=None,
+                persisted_assistant_content=None,
+                assistant_row_uses_current_dispatch=True,
+            )
+        fork_message = await service.add_message(session.id, "user", "Try again", writer_principal="route_user_message")
+        child, _, _ = await _fork_session(
+            service,
+            source_session_id=session.id,
+            fork_message_id=fork_message.id,
+            new_message_content="Try again with the default limit",
+            user_id="alice",
+            auth_provider_type="local",
+        )
+
+        columns = chat_messages_table.c
+        visible_rows = (
+            select(
+                columns.role,
+                cast(columns.tool_calls, LargeBinary),
+                columns.private_call_operation_id,
+                columns.private_call_operation_epoch,
+                columns.private_call_tool_call_id,
+            )
+            .where(columns.role.in_(("assistant", "tool")))
+            .order_by(columns.sequence_no)
+        )
+        with engine.connect() as conn:
+            source_rows = conn.execute(visible_rows.where(columns.session_id == str(session.id))).all()
+            child_rows = conn.execute(visible_rows.where(columns.session_id == str(child.id))).all()
+        (assistant_role, request_bytes, *assistant_keys), (tool_role, result_bytes, *tool_keys) = source_rows
+        assert (assistant_role, tool_role) == ("assistant", "tool")
+        (request,) = json.loads(request_bytes)
+        (result,) = json.loads(result_bytes)
+        assert (request["id"], request["function"]["name"]) == (call_id, tool_name)
+        assert (result["_kind"], result["tool_call_id"], result["tool_name"]) == (VISIBLE_TOOL_EVENT_KIND, call_id, tool_name)
+        assert assistant_keys == tool_keys == [None, None, None]
+        assert child_rows == source_rows
+
+    @pytest.mark.asyncio
+    async def test_fork_bulk_copy_refuses_private_evidence_after_preparation(self, service, engine, monkeypatch) -> None:
+        session = await service.create_session("alice", "Fork source", "local")
+        await service.add_message(session.id, "user", "First", writer_principal="route_user_message")
+        fork_message = await service.add_message(session.id, "user", "Next", writer_principal="route_user_message")
+        async with acquire_compose_context(service, session.id) as context:
+            evidence = build_private_tool_evidence(
+                session_id=str(session.id),
+                operation_id=context.fence.operation_id,
+                operation_epoch=context.fence.operation_epoch,
+                tool_call_id="source-only",
+                tool_name="patch_node_options",
+                status="success",
+                arguments_canonical="{}",
+                result_canonical='{"success":true}',
+            )
+        append = _ForkChildSessionMutations.append_child_messages
+
+        def inject_private(writer, messages):
+            first, *rest = messages
+            assert first.content == "First"
+            append(writer, (replace(first, tool_calls=(evidence.to_envelope(),)), *rest))
+
+        monkeypatch.setattr(_ForkChildSessionMutations, "append_child_messages", inject_private)
+        with pytest.raises(AuditIntegrityError, match="requires the typed chat writer"):
+            await _fork_session(
+                service,
+                source_session_id=session.id,
+                fork_message_id=fork_message.id,
+                new_message_content="Clarified next step",
+                user_id="alice",
+                auth_provider_type="local",
+            )
+        with engine.connect() as conn:
+            assert conn.execute(select(chat_messages_table.c.id).where(chat_messages_table.c.session_id != str(session.id))).all() == []
 
     @pytest.mark.asyncio
     async def test_fork_creates_new_session_with_provenance(self, service) -> None:

@@ -1,4 +1,4 @@
-"""The receipt foundation admits one connection-bound insert authority."""
+"""The receipt foundation admits one connection-bound insert authority and one settling-update authority."""
 
 from pathlib import Path
 
@@ -18,12 +18,12 @@ def test_receipt_insert_is_bound_to_the_reviewed_authority() -> None:
     live = scan_production_writers([root / _SOURCE], anchor=root)
     reviewed = [site for site in _REVIEWED_WRITERS if site.table == _RECEIPT_TABLE]
 
-    (writer,) = live
-    assert writer.table == _RECEIPT_TABLE
-    assert writer.symbol == "insert_composer_effect_receipt"
-    assert writer.operation == "insert"
-    assert writer.authority == "SessionBlobMutationAuthority"
-    assert writer.connection_escape is False
+    assert len(live) == 2, live
+    assert {(writer.table, writer.operation, writer.symbol, writer.authority) for writer in live} == {
+        (_RECEIPT_TABLE, "insert", "insert_composer_effect_receipt", "SessionBlobMutationAuthority"),
+        (_RECEIPT_TABLE, "update", "_settle_receipt", "SessionComposerMutationAuthority"),
+    }
+    assert all(writer.connection_escape is False for writer in live)
     assert inventory_drift(live, reviewed) == ([], [])
 
 
