@@ -2658,9 +2658,9 @@ class TestExplainValidationError:
         )
         assert result.success is True
         assert "upstream" in result.data["explanation"].lower()
-        assert "preview_pipeline" in result.data["suggested_fix"]
-        assert "patch_source_options" in result.data["suggested_fix"]
-        assert "patch_node_options" in result.data["suggested_fix"]
+        assert "preview the pipeline" in result.data["suggested_fix"]
+        assert "source options" in result.data["suggested_fix"]
+        assert "node options" in result.data["suggested_fix"]
 
     def test_explains_sink_schema_contract_violation(self) -> None:
         state = _empty_state()
@@ -2680,10 +2680,10 @@ class TestExplainValidationError:
         )
         assert result.success is True
         assert "sink" in result.data["explanation"].lower()
-        assert "preview_pipeline" in result.data["suggested_fix"]
-        assert "patch_output_options" in result.data["suggested_fix"]
-        assert "patch_source_options" in result.data["suggested_fix"]
-        assert "patch_node_options" in result.data["suggested_fix"]
+        assert "preview the pipeline" in result.data["suggested_fix"]
+        assert "sink options" in result.data["suggested_fix"]
+        assert "source options" in result.data["suggested_fix"]
+        assert "node options" in result.data["suggested_fix"]
 
     # ---------------------------------------------------------------------
     # "Expected ..." hint surfacing — observation elspeth-obs-eb4509376c.

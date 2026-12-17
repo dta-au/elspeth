@@ -217,9 +217,12 @@ describe("AuditReadinessPanel", () => {
     // collapsed, so pointing at a missing id would be incorrect.
     const summary = screen.getByRole("button", { name: /Audit ready/i });
     expect(summary).toHaveAttribute("aria-expanded", "false");
-    expect(
-      summary.querySelector(".audit-readiness-summary-status"),
-    ).toHaveTextContent("✓Audit ready");
+    expect(summary).toHaveAccessibleName("Audit ready. Show details.");
+    const status = summary.querySelector(".audit-readiness-summary-status");
+    expect(status).toHaveTextContent("Audit ready");
+    const icon = status?.querySelector('[data-icon="status-ready"]');
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+    expect(status?.firstChild).toBe(icon);
   });
 
   it("expands to all rows when the summary is clicked", async () => {
@@ -1374,6 +1377,7 @@ describe("AuditReadinessPanel", () => {
       "audit-readiness-row-llm-interpretations",
     );
     expect(row.textContent).toMatch(/all 2 resolved/i);
+    expect(row.querySelector('[data-icon="status-ready"]')).toHaveAttribute("aria-hidden", "true");
   });
 
   it("renders '{P} pending review ({R} resolved)' when status=warning (Phase 5b.18b.7 §3)", async () => {
@@ -1420,6 +1424,7 @@ describe("AuditReadinessPanel", () => {
       "audit-readiness-row-llm-interpretations",
     );
     expect(row.textContent).toMatch(/1 pending review \(1 resolved\)/i);
+    expect(row.querySelector('[data-icon="status-warning"]')).toHaveAttribute("aria-hidden", "true");
   });
 
   it("renders 'opted out for this session ({N} drafted, not reviewed)' when opt-out flag is set (Phase 5b.18b.7 §4)", async () => {
@@ -1468,6 +1473,7 @@ describe("AuditReadinessPanel", () => {
     expect(row.textContent).toMatch(
       /opted out for this session \(2 drafted, not reviewed\)/i,
     );
+    expect(row.querySelector('[data-icon="status-opted-out"]')).toHaveAttribute("aria-hidden", "true");
   });
 
   it("renders 'not yet surfaced' when an LLM transform exists but no events yet (Phase 5b.18b.7 §5)", async () => {

@@ -62,8 +62,10 @@ with one of them, tell the lead integrator.
    Lanes send red on base (bug fixes and behaviour changes only) and their
    scoped tests.
 4. **Reviews scaled to risk.** Review what could plausibly hold an error,
-   scoped to that risk. Mechanical changes (pin moves, renames, dead code,
-   docs) get the author's diff check only.
+   scoped to that risk. Product code always gets the other vendor's final
+   review, kept light for a mechanical diff. Mechanical changes outside
+   product code (pin moves, renames, dead code, docs) get the author's diff
+   check only.
 5. **Justify and concur.** Routine destructive work on something you do not
    own or cannot cheaply undo needs a stated case and an independent
    concurrence, in full, never shortened (section 8).
@@ -1716,8 +1718,10 @@ Every brief names:
 
 - Brief a reviewer with the code, not with your conclusion. Review is
   independent only when the context is.
-- Review scaled to risk. Mechanical changes (pin moves, renames, dead code,
-  docs) get the author's diff check only, with no review file. A risk review
+- Review scaled to risk. Product code always gets the other vendor's final
+  review, kept light for a mechanical diff. Mechanical changes outside
+  product code (pin moves, renames, dead code, docs) get the author's diff
+  check only, with no review file. A risk review
   is written to a file. The reviewer must not edit; when the reviewer can
   write, hash the diff before and after (`git diff HEAD | sha256sum`), and a
   changed hash voids the review.
@@ -1939,7 +1943,8 @@ and there are no tutorial-special paths. Read them there.
       codes from files.
 - [ ] Risk-reviewed change: review done, findings settled as closed or
       open (section 9), and the diff hash unchanged if the reviewer could
-      write. Mechanical change: your own diff check.
+      write. Mechanical change outside product code: your own diff check.
+      Product code, mechanical or not: the other vendor's final review.
 - [ ] Commit messages checked against section 10.
 - [ ] `HANDOFF.md` complete (section 5): the six items.
 - [ ] Basetemps pruned on green; no stray processes.

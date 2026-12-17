@@ -54,6 +54,8 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.unit.web.composer.test_tools import _mock_catalog as _mock_graph_catalog
+from tests.unit.web.composer.test_tools import execute_tool as execute_graph_tool
 
 
 @pytest.fixture
@@ -902,6 +904,48 @@ class TestSetSourceFromBlobDerivedGuarantees:
         )
         schema = self._schema(bind_result)
         assert "guaranteed_fields" not in schema
+
+    def test_explicit_jsonl_fields_supply_both_sink_and_node_contracts(self, tmp_path: Path) -> None:
+        bound = self._bind_blob(
+            filename="data.jsonl",
+            content='{"a": "first"}\n',
+            mime_type="application/x-jsonlines",
+            tmp_path=tmp_path,
+            options={"schema": {"mode": "flexible", "fields": ["a: str"]}},
+        )
+        assert bound.success, bound.validation.errors
+        catalog = _mock_graph_catalog()
+        sink = execute_graph_tool(
+            "set_output",
+            {
+                "sink_name": "out",
+                "plugin": "csv",
+                "options": {"path": "outputs/checked.csv", "schema": {"mode": "observed", "required_fields": ["a"]}},
+                "on_write_failure": "discard",
+            },
+            bound.updated_state,
+            catalog,
+        )
+        node = execute_graph_tool(
+            "upsert_node",
+            {
+                "id": "check_fields",
+                "node_type": "transform",
+                "plugin": "passthrough",
+                "input": "out",
+                "on_success": "results",
+                "on_error": "discard",
+                "options": {"schema": {"mode": "observed"}, "required_input_fields": ["a"]},
+            },
+            bound.updated_state,
+            catalog,
+        )
+        for consumer, result in (("output:out", sink), ("check_fields", node)):
+            assert result.success, result.validation.errors
+            [edge] = [edge for edge in result.validation.edge_contracts if edge.from_id == "source" and edge.to_id == consumer]
+            assert edge.satisfied
+            assert edge.consumer_requires == ("a",)
+            assert "a" in edge.producer_guarantees
 
     def test_columns_configured_csv_still_binds_green_and_unstamped(self, tmp_path: Path) -> None:
         """Bind-regression pin: ``columns`` replaces the observed header as the

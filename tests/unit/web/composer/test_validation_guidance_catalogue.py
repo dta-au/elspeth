@@ -7,13 +7,21 @@ import re
 from collections import Counter
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from elspeth.plugins.transforms.batch_duplicate_annotator import BatchDuplicateAnnotator
+from elspeth.plugins.transforms.batch_rank import BatchRank
+from elspeth.plugins.transforms.batch_replicate import BatchReplicate
+from elspeth.plugins.transforms.report_assemble import ReportAssemble
 from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import generation
+from elspeth.web.composer.tools._common import ToolResult
+from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginUnavailableReason
-from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog, execute_tool
+from tests.unit.web.composer.test_state_collectors import _line_collector, _unscoped_expansion_args
+from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog, _valid_pipeline_args, execute_tool
 
 
 def test_runtime_union_collision_reason_has_guidance_without_build_code() -> None:
@@ -392,31 +400,77 @@ def test_direct_exact_lookup_precedes_any_legacy_prose_pattern(monkeypatch: pyte
     assert result.data["suggested_fix"] == record.suggested_fix
 
 
-def test_the_shared_batch_placement_code_teaches_every_arm_that_emits_it() -> None:
-    """``batch_transform_misplaced`` has three emitting arms; its guidance must fit each (review-R4 F1).
+def _batch_repair(refused: ToolResult) -> str:
+    assert not refused.success
+    entry = refused.validation.errors[0]
+    assert entry.error_code == "batch_transform_misplaced"
+    result = execute_tool("explain_validation_error", {"error_text": entry.error_code}, refused.updated_state, _mock_catalog())
+    assert result.success
+    assert result.data["error_code"] == entry.error_code
+    explanation = result.data["explanation"]
+    fix = result.data["suggested_fix"]
+    assert isinstance(fix, str)
+    assert "trigger" in explanation and "collector" in explanation
+    assert "Three placements" not in explanation
+    assert "report_assemble" not in explanation + fix
+    assert "batch_replicate" not in explanation + fix
+    assert "complete set_pipeline proposal" in fix and "the refused plugin" in fix
+    assert "list_transforms" in fix and "get_plugin_schema" in fix
+    return fix
 
-    The code was reused for report_assemble-as-collector so that no wire code
-    moved; the guidance still taught only the row-transform arm, and its fix
-    (convert to an aggregation, or pick a row-level plugin) is wrong for a
-    collector: a row plugin cannot close a scope, and converting the closer
-    leaves the scope without one.
-    """
-    from elspeth.web.composer.state import _batch_aware_placement_error
 
-    arms = {
-        "transform": _batch_aware_placement_error("n", "transform", "batch_stats", None, None),
-        "collector": _batch_aware_placement_error("n", "collector", "report_assemble", None, None),
-        "replicate": _batch_aware_placement_error("n", "aggregation", "batch_replicate", "passthrough", None),
-    }
-    assert all(message is not None for message in arms.values()), arms
-    explanation, fix = generation.explain_validation_code("batch_transform_misplaced") or ("", "")
+@pytest.mark.parametrize("plugin", [ReportAssemble, BatchDuplicateAnnotator])
+def test_collector_repair_keeps_scope_and_omits_aggregation_fields(
+    tmp_path: Path, plugin: type[ReportAssemble] | type[BatchDuplicateAnnotator]
+) -> None:
+    args = _unscoped_expansion_args(tmp_path)
+    _, expand, _ = args["nodes"]
+    collector = _line_collector("main")
+    catalog = create_catalog_service()
 
-    assert "node_type='transform'" in explanation
-    assert "report_assemble" in explanation and "collector" in explanation
-    assert "batch_replicate" in explanation and "one row per buffered row" in explanation
-    assert "output_mode: 'transform'" in fix
-    assert "leaves the scope without a closer" in fix
-    assert "downstream of the collector" in fix
-    # The collector arm's own message gives the same remedy, never "make the collector an aggregation".
-    assert "downstream of the collector" in (arms["collector"] or "")
-    assert "Configure this node as node_type='aggregation'" not in (arms["collector"] or "")
+    def submit(**changes: Any) -> ToolResult:
+        nodes = [expand | {"input": "rows"}, collector | changes]
+        return execute_tool("set_pipeline", args | {"nodes": nodes}, _empty_state(), catalog, data_dir=str(tmp_path))
+
+    refused = submit(plugin=plugin.name, options=plugin.probe_config())
+    fix = _batch_repair(refused)
+    assert "collector" in fix and "flush window" in fix
+    assert "omit trigger" in fix and "output_mode" in fix
+    assert "downstream" in fix and "outside" in fix
+    assert "downstream" in refused.validation.errors[0].message
+    assert "node_type='aggregation'" not in refused.validation.errors[0].message
+    assert any(e.error_code == "collector_has_trigger_invalid" for e in submit(trigger={}).validation.errors)
+    assert any(e.error_code == "collector_config_invalid" for e in submit(output_mode="transform").validation.errors)
+    repaired = submit()
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors
+
+
+def test_capped_aggregation_repair_accepts_the_declared_limit() -> None:
+    args = _valid_pipeline_args()
+    node = args["nodes"][0] | {"node_type": "aggregation", "plugin": BatchRank.name, "options": BatchRank.probe_config()}
+    catalog = create_catalog_service()
+
+    def submit(count: int) -> ToolResult:
+        candidate = args | {"nodes": [node | {"trigger": {"count": count}}]}
+        return execute_tool("set_pipeline", candidate, _empty_state(), catalog)
+
+    cap = BatchRank.max_batch_rows
+    assert cap is not None
+    fix = _batch_repair(submit(cap + 1))
+    assert "count" in fix and "composer_hints" in fix
+    repaired = submit(cap)
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors
+
+
+def test_passthrough_repair_uses_the_plugins_advertised_modes() -> None:
+    args = _valid_pipeline_args()
+    node = args["nodes"][0] | {"node_type": "aggregation", "plugin": BatchReplicate.name, "options": BatchReplicate.probe_config()}
+    catalog = create_catalog_service()
+    refused = execute_tool("set_pipeline", args | {"nodes": [node | {"output_mode": "passthrough"}]}, _empty_state(), catalog)
+    fix = _batch_repair(refused)
+    assert "one row per buffered row" in fix and "aggregation_output_modes" in fix
+    repaired = execute_tool("set_pipeline", args | {"nodes": [node | {"output_mode": "transform"}]}, _empty_state(), catalog)
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors

@@ -68,6 +68,9 @@ def _profile_distributions(extras: tuple[str, ...]) -> set[str]:
 
 
 _STARTUP = """
+startup_modules = dict(sys.modules)
+# The interpreter loaded these modules before the program under test ran.
+# Bind the environment's startup modules by identity so later controls still apply.
 import importlib.abc
 import json
 import os
@@ -84,7 +87,7 @@ import re
 
 (
     allowed, controls, target, settings, early_exit, unattributed_module, preloaded_module, stdlib_symlink,
-    fileless_child, fileless_loader,
+    fileless_child, fileless_loader, startup_replacement,
 ) = json.load(sys.stdin)
 allowed = frozenset(allowed)
 paths = sysconfig.get_paths()
@@ -246,6 +249,8 @@ class ProfileImportFinder(importlib.abc.MetaPathFinder):
                 yield from discover(context=context)
 
 def require_loaded_profile(name, module):
+    if module is not None and module is startup_modules.get(name):
+        return
     try:
         spec = module.__spec__
     except AttributeError:
@@ -273,6 +278,20 @@ if preloaded_module is not None:
     module.__file__ = str(path)
     module.__spec__ = None
     sys.modules[module.__name__] = module
+if startup_replacement is not None:
+    name = next(
+        candidate for candidate, original in startup_modules.items()
+        if candidate not in {"sys", "builtins", "__main__"}
+        and isinstance(original, ModuleType)
+        and vars(original).get("__file__") is not None
+        and sys.modules.get(candidate) is original
+    )
+    assert name in startup_modules and sys.modules[name] is startup_modules[name]
+    assert startup_replacement not in file_profiles and not allows_unattributed(startup_replacement)
+    module = ModuleType(name)
+    module.__file__ = startup_replacement
+    sys.modules[name] = module
+    print(json.dumps({"replaced_startup_module": name}), flush=True)
 if fileless_child is not None:
     module = ModuleType(fileless_child)
     if fileless_loader == "fileless-definition":
@@ -298,6 +317,7 @@ if fileless_child is not None:
 check_loaded_modules()
 original_finders = tuple(sys.meta_path)
 sys.meta_path[:] = [ProfileImportFinder()]
+print(json.dumps({"finder_armed": True}), flush=True)
 if stdlib_symlink is not None:
     control = Path(stdlib_symlink)
     sys.path.insert(0, str(control.parent))
@@ -395,6 +415,7 @@ def _run_startup(
     stdlib_symlink: Path | None = None,
     fileless_child: str | None = None,
     fileless_loader: Literal["fileless-definition", "builtin-mismatch", "builtin-unknown"] | None = None,
+    startup_replacement: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if target in {"catalog", "app"}:
         distributions = _profile_distributions(_lean_extras())
@@ -443,12 +464,23 @@ def _run_startup(
                 stdlib_symlink and str(stdlib_symlink),
                 fileless_child,
                 fileless_loader,
+                startup_replacement and str(startup_replacement),
             ]
         ),
         text=True,
         capture_output=True,
         check=False,
     )
+
+
+def _startup_records(stdout: str) -> Iterator[dict[str, object]]:
+    for line in stdout.splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            yield record
 
 
 def _assert_completed(result: subprocess.CompletedProcess[str], target: str) -> None:
@@ -502,6 +534,18 @@ def test_lean_startup_refuses_preloaded_external_module_without_spec() -> None:
         assert result.returncode != 0
         assert f"outside dependency profile: {module.stem}" in result.stderr
         assert "lean_startup_completed" not in result.stdout
+
+
+def test_lean_startup_refuses_a_new_object_under_a_startup_module_name(tmp_path: Path) -> None:
+    module = tmp_path / "lean_profile_replacement_control.py"
+    module.write_text("imported = True\n", encoding="utf-8")
+    result = _run_startup(tmp_path, "cli-list", startup_replacement=module)
+    assert result.returncode != 0
+    assert "lean_startup_completed" not in result.stdout
+    records = list(_startup_records(result.stdout))
+    assert {"finder_armed": True} not in records
+    name = next(record["replaced_startup_module"] for record in records if "replaced_startup_module" in record)
+    assert f"outside dependency profile: {name}\n" in result.stderr
 
 
 @pytest.mark.parametrize("name", ["json.fake", "cython_runtime"])

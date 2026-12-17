@@ -16,7 +16,8 @@ retain local findings for review instead of publishing untriaged issues.
 Use source inspection, `rg`, language navigation, and Git history to find code
 and verify callers. No project-local code-index service is required.
 
-The landing scheduler and the branch-drift check live in
+The integration helpers (the landing scheduler, the branch-drift check, the
+check-in tool, the register row editor and the records helper) live in
 [`.agents/integration/`](../../.agents/integration/README.md), with their tests.
 
 ## Standing authorization: skills, subagents, and workflows

@@ -267,6 +267,7 @@ let inflightMessagesReadTicket = 0;
 let inflightMessagesAppliedTicket = 0;
 let sessionPublicationGeneration = 0;
 let composerFailureHistoryRead = 0;
+let composerFailureFirstPagePublished = false;
 const composerReadControllers = new Set<AbortController>();
 const COMPOSER_REFRESH_DEADLINE_MS = 15000;
 
@@ -290,7 +291,14 @@ async function boundedComposerRead<T>(read: (signal: AbortSignal) => Promise<T>)
 function advanceSessionPublicationGeneration(): number {
   for (const controller of composerReadControllers) controller.abort();
   composerFailureHistoryRead += 1;
-  useSessionStore.setState({ composerFailureOutcomes: [], composerFailureNextCursor: null, composerFailureHistoryLoading: false, composerFailureHistoryError: null });
+  composerFailureFirstPagePublished = false;
+  useSessionStore.setState({
+    composerFailureOutcomes: [],
+    composerFailureNextCursor: null,
+    composerFailureHistoryLoading: false,
+    composerFailureHistoryRefreshing: false,
+    composerFailureHistoryError: null,
+  });
   sessionPublicationGeneration += 1;
   proposalSnapshotSequence += 1;
   return sessionPublicationGeneration;
@@ -733,8 +741,9 @@ interface SessionState {
   composerFailureOutcomes: ComposerOperationFailureNotice[];
   composerFailureNextCursor: string | null;
   composerFailureHistoryLoading: boolean;
+  composerFailureHistoryRefreshing: boolean;
   composerFailureHistoryError: string | null;
-  loadComposerFailureOutcomes: (earlier?: boolean) => Promise<void>;
+  loadComposerFailureOutcomes: (earlier?: boolean, options?: { quiet?: boolean }) => Promise<void>;
   compositionState: CompositionState | null;
   /** Known scalar head when graph hydration failed; enables fenced recovery chat. */
   unavailableCompositionHead: UnavailableCompositionHead | null;
@@ -909,6 +918,7 @@ const initialState = {
   composerFailureOutcomes: [] as ComposerOperationFailureNotice[],
   composerFailureNextCursor: null as string | null,
   composerFailureHistoryLoading: false,
+  composerFailureHistoryRefreshing: false,
   composerFailureHistoryError: null as string | null,
   compositionState: null as CompositionState | null,
   lastComposeChangedPipeline: null as boolean | null,
@@ -936,7 +946,7 @@ const initialState = {
 export const useSessionStore = create<SessionState>((set, get) => ({
   ...initialState,
 
-  async loadComposerFailureOutcomes(earlier = false) {
+  async loadComposerFailureOutcomes(earlier = false, { quiet = false } = {}) {
     const sessionId = get().activeSessionId;
     if (sessionId === null) return;
     const cursor = earlier ? get().composerFailureNextCursor : null;
@@ -945,13 +955,27 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const authGeneration = currentAuthGeneration();
     const ticket = ++composerFailureHistoryRead;
     const current = () => ticket === composerFailureHistoryRead && isCurrentAuthGeneration(authGeneration) && sessionPublicationIsCurrent(sessionId, generation);
-    set({ composerFailureHistoryLoading: true, composerFailureHistoryError: null });
+    set({
+      ...(quiet ? {} : { composerFailureHistoryLoading: true }),
+      composerFailureHistoryRefreshing: true,
+      composerFailureHistoryError: null,
+    });
     try {
       const page = await boundedComposerRead((signal) => api.fetchComposerOperationFailures(sessionId, { ...(cursor === null ? {} : { cursor }), signal }));
       if (!current()) return;
-      set((state) => ({ composerFailureOutcomes: mergeComposerFailureOutcomes(state.composerFailureOutcomes, page.items), composerFailureNextCursor: page.next_cursor, composerFailureHistoryLoading: false }));
+      if (cursor === null) composerFailureFirstPagePublished = true;
+      set((state) => ({
+        composerFailureOutcomes: mergeComposerFailureOutcomes(state.composerFailureOutcomes, page.items),
+        composerFailureNextCursor: page.next_cursor,
+        composerFailureHistoryLoading: false,
+        composerFailureHistoryRefreshing: false,
+      }));
     } catch {
-      if (current()) set({ composerFailureHistoryLoading: false, composerFailureHistoryError: "Could not load saved operation outcomes." });
+      if (current()) set({
+        composerFailureHistoryLoading: false,
+        composerFailureHistoryRefreshing: false,
+        composerFailureHistoryError: "Could not load saved operation outcomes.",
+      });
     }
   },
 
@@ -1336,7 +1360,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const [user, config] = await Promise.all([api.fetchCurrentUser({ logoutOnUnauthorized: false }), api.fetchAuthConfig()]);
       if (!isCurrentAuthGeneration(authGeneration) || !sessionPublicationIsCurrent(sessionId, generation) || !samePrincipal(scope, { principalId: user.user_id, authProvider: config.provider })) return;
     } catch { return; }
-    void get().loadComposerFailureOutcomes();
+    // Always fetch fresh outcomes; once a first page has published, do not show the strip again.
+    void get().loadComposerFailureOutcomes(false, { quiet: composerFailureFirstPagePublished });
     const record = findComposerOperationCustody(scope, sessionId);
     if (record.foreground !== null) {
       set({ isComposing: true });

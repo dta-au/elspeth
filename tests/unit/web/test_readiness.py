@@ -94,7 +94,7 @@ class TestReadinessProbeRunner:
             for index, label in enumerate(labels):
                 tasks.append(asyncio.create_task(runner.run(label, (f"{label}_db",), blocked, index, f"{label}_db")))
             for event in entered:
-                assert await asyncio.to_thread(event.wait, 1.0)
+                assert await asyncio.to_thread(event.wait, _WORKER_ENTRY_SECONDS)
             assert len(runner._futures) == 5
 
             tasks[-1].cancel()

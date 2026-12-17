@@ -17,6 +17,7 @@ from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.unit.web.composer.test_fork_relay_real_config import _gate
 from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _named_multi_source_queue_args, _trained_context
 from tests.unit.web.composer.test_transform_rejection_contracts import _assert_refusal, _saved_state
 
@@ -61,6 +62,85 @@ def dispatch(tool: str, args: dict[str, Any], state: CompositionState, context: 
         validate_arguments=True,
         **kwargs,
     )
+
+
+def _queue_name_collision_args(tmp_path: Path) -> dict[str, Any]:
+    args = _named_multi_source_queue_args(tmp_path)
+    args["sources"]["inbound"] = args["sources"].pop("orders")
+    return args
+
+
+def test_queue_rename_requires_its_own_input_and_the_producer_routes(tmp_path: Path) -> None:
+    args = _queue_name_collision_args(tmp_path)
+    edge = {"id": "to_queue", "from_node": "inbound", "to_node": "inbound", "edge_type": "on_success"}
+    args["edges"] = [edge]
+    context = _trained_context(data_dir=tmp_path)
+    original = dispatch("set_pipeline", args, _empty_state(), context)
+    assert original.success, original.validation.errors
+    assert any(entry.error_code == "queue_name_collision" for entry in original.validation.errors)
+
+    queue, consumer = args["nodes"]
+    renamed_queue = queue | {"id": "combined"}
+    renamed_consumer = consumer | {"input": "combined"}
+    stale_input = dispatch("set_pipeline", args | {"nodes": [renamed_queue, renamed_consumer]}, original.updated_state, context)
+    assert not stale_input.success
+    assert stale_input.updated_state is original.updated_state
+    assert any(entry.error_code == "queue_config_invalid" for entry in stale_input.validation.errors)
+
+    fixed_nodes = [renamed_queue | {"input": "combined"}, renamed_consumer]
+    stale_producers = dispatch("set_pipeline", args | {"nodes": fixed_nodes}, original.updated_state, context)
+    assert stale_producers.success
+    assert any(
+        entry.error_code == "node_input_not_reachable" and entry.component == "node:combined" for entry in stale_producers.validation.errors
+    )
+
+    fixed_sources = {name: source | {"on_success": "combined"} for name, source in args["sources"].items()}
+    renamed = args | {"nodes": fixed_nodes, "sources": fixed_sources}
+    stale_edge = dispatch("set_pipeline", renamed, original.updated_state, context)
+    assert any(entry.error_code == "edge_unknown_node" for entry in stale_edge.validation.errors)
+
+    repaired = dispatch("set_pipeline", renamed | {"edges": [edge | {"to_node": "combined"}]}, original.updated_state, context)
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors
+
+
+def test_queue_rename_updates_the_mapped_row_union_branch_and_first_input(tmp_path: Path) -> None:
+    args = _queue_name_collision_args(tmp_path)
+    context = _trained_context(data_dir=tmp_path)
+    args["sources"] = {"inbound": args["sources"]["inbound"] | {"on_success": "rows"}}
+    queue, consumer = args["nodes"]
+
+    def candidate(name: str, branch: str, first_input: str) -> dict[str, Any]:
+        return args | {
+            "nodes": [
+                _gate("split_rows", "rows", ["left_arm", "right_arm"]),
+                consumer | {"input": "left_arm", "on_success": name},
+                queue | {"id": name, "input": name},
+                {
+                    "id": "merge",
+                    "node_type": "row_union",
+                    "input": first_input,
+                    "branches": {"left_arm": branch, "right_arm": "right_arm"},
+                    "on_success": "merged",
+                },
+                consumer | {"id": "after_merge", "input": "merged"},
+            ]
+        }
+
+    original = dispatch("set_pipeline", candidate("inbound", "inbound", "inbound"), _empty_state(), context)
+    assert original.success
+    assert any(entry.error_code == "queue_name_collision" for entry in original.validation.errors)
+    state = original.updated_state
+    sink = dispatch("set_pipeline", candidate("main", "main", "main"), state, context)
+    assert any(entry.error_code == "connection_sink_name_overlap" for entry in sink.validation.errors)
+    stale_branch = dispatch("set_pipeline", candidate("combined", "inbound", "inbound"), state, context)
+    assert any(entry.error_code == "queue_no_consumer" for entry in stale_branch.validation.errors)
+    stale_input = dispatch("set_pipeline", candidate("combined", "combined", "inbound"), state, context)
+    assert any(entry.error_code == "row_union_input_mismatch" for entry in stale_input.validation.errors)
+
+    repaired = dispatch("set_pipeline", candidate("combined", "combined", "combined"), state, context)
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors
 
 
 def complete_queue(tmp_path: Path, *, session_id: str = "test-session") -> tuple[dict[str, Any], CompositionState, ToolContext]:

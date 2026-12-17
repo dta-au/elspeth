@@ -13,6 +13,7 @@ import threading
 import pytest
 
 from elspeth.web import async_workers
+from tests.helpers.async_rendezvous import drain_after_failure
 from tests.unit.web import test_execute_lease_cleanup_core as core
 
 _owned_core_lifecycle = core._owned_core_lifecycle
@@ -153,9 +154,6 @@ async def test_shutdown_false_wait_retains_caller_cancellations(tmp_path, monkey
             raise AssertionError("actual shared worker release timed out")
         return "real held worker"
 
-    future = shared.submit(actual_worker)
-    assert entered.wait(timeout=3)
-    threads = tuple(shared._threads)
     actual_join = core._join_known_core_task
     actual_shield = asyncio.shield
     wait_original = RuntimeError("exact core shutdown wait original")
@@ -207,28 +205,44 @@ async def test_shutdown_false_wait_retains_caller_cancellations(tmp_path, monkey
     async def fail_shutdown_wait(fs, *args, **kwargs):
         if len(fs) == 1 and not hits:
             task = next(iter(fs))
-            if task.get_name() == "core-shared-worker-shutdown":
+            if isinstance(task, asyncio.Task) and task.get_name() == "core-shared-worker-shutdown":
                 assert not task.done() and selected.get("task") is None
                 selected["task"] = task
                 hits.append(task)
                 raise wait_original
         return await actual_wait(fs, *args, **kwargs)
 
-    monkeypatch.setattr(asyncio, "wait", fail_shutdown_wait)
-    monkeypatch.setattr(asyncio, "shield", shield_with_caller_cancellation)
-    monkeypatch.setattr(core, "_join_known_core_task", observe_fallback)
-    SCENARIOS["shutdown"] = (
-        fixture.app,
-        shared,
-        threads,
-        future,
-        entered,
-        release,
-        selected,
-        hits,
-        joined_entries,
-        injected,
-        completion_boundary,
-        cancellation_labels,
-        wait_original,
-    )
+    # On success only the teardown shield may release this worker, after the
+    # caller cancellations. Until then the test owns the physical Future.
+    future = shared.submit(actual_worker)
+    try:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 30
+        while not entered.is_set() and not future.done() and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        if future.done():
+            future.result()
+            pytest.fail("shared worker finished before the shutdown probe was armed")
+        assert entered.is_set(), "shared worker did not enter within 30 seconds"
+        threads = tuple(shared._threads)
+        monkeypatch.setattr(asyncio, "wait", fail_shutdown_wait)
+        monkeypatch.setattr(asyncio, "shield", shield_with_caller_cancellation)
+        monkeypatch.setattr(core, "_join_known_core_task", observe_fallback)
+        SCENARIOS["shutdown"] = (
+            fixture.app,
+            shared,
+            threads,
+            future,
+            entered,
+            release,
+            selected,
+            hits,
+            joined_entries,
+            injected,
+            completion_boundary,
+            cancellation_labels,
+            wait_original,
+        )
+    except BaseException as failure:
+        release.set()
+        await drain_after_failure(future, failure, label="the shared worker")

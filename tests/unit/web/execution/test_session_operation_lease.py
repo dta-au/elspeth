@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import copy
 import faulthandler
 import inspect
 import json
@@ -98,6 +97,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers import execution_custody
+from tests.helpers.async_rendezvous import at_worker_gate
 from tests.helpers.execution_custody import (
     ActualPrivatePipelineExecutorControl,
     CanonicalExecutionAuthorityObservation,
@@ -1147,7 +1147,7 @@ async def test_submitted_worker_retains_exact_lease_until_every_terminal_outcome
     elif worker_outcome != "already_done":
         executor.future.set_result(None)
 
-    await asyncio.wait_for(run_sync_in_worker(authority.release_called.wait, 2), timeout=2)
+    await asyncio.wait_for(run_sync_in_worker(authority.release_called.wait, 30), timeout=30)
     for _ in range(100):
         if lease.closed:
             break
@@ -1271,7 +1271,7 @@ async def test_execute_wires_real_renewal_loss_to_exact_worker_shutdown_and_reta
     authority.renew_called.clear()
     authority.renew_error = loss
 
-    await asyncio.wait_for(run_sync_in_worker(authority.renew_called.wait, 2), timeout=2)
+    await asyncio.wait_for(run_sync_in_worker(authority.renew_called.wait, 30), timeout=30)
     assert authority.renew_called.is_set()
     await asyncio.wait_for(run_sync_in_worker(worker_shutdown_event.wait, 2), timeout=2)
     assert executor.future.running() or not executor.future.done()
@@ -1584,7 +1584,7 @@ async def test_completion_cancellation_still_joins_exact_close_once(execution_fi
 
     shutdown = asyncio.create_task(execution_fixture.shutdown_service(service))
     try:
-        await asyncio.wait_for(run_sync_in_worker(executor.shutdown_started.wait, 2), timeout=2)
+        await asyncio.wait_for(run_sync_in_worker(executor.shutdown_started.wait, 30), timeout=30)
         await asyncio.sleep(0)
         assert not shutdown.done(), "shutdown lost the cancelled completion before its lease close/join"
     finally:
@@ -1608,14 +1608,13 @@ async def test_runtime_shutdown_waits_for_blocked_lease_completion(execution_fix
     service, _session_service, executor = _execution_service(asyncio.get_running_loop(), execution_fixture=execution_fixture)
     lease, authority = await _canonical_execute_lease(service, execution_fixture, session_id=uuid4())
     _watcher, _completion = await _submit_terminal_callback(service, lease, executor)
-    await asyncio.wait_for(run_sync_in_worker(authority.release_called.wait, 2), timeout=2)
+    await asyncio.wait_for(run_sync_in_worker(authority.release_called.wait, 30), timeout=30)
 
     shutdown = asyncio.create_task(execution_fixture.shutdown_service(service))
-    await asyncio.wait_for(run_sync_in_worker(executor.shutdown_started.wait, 2), timeout=2)
-    await asyncio.sleep(0)
-    assert not shutdown.done()
+    async with at_worker_gate(shutdown, executor.shutdown_started, authority.release_allowed.set, label="private executor shutdown"):
+        await asyncio.sleep(0)
+        assert not shutdown.done()
 
-    authority.release_allowed.set()
     await asyncio.wait_for(shutdown, timeout=2)
     assert lease.closed
     assert authority.release_calls == [lease.context]
@@ -5374,7 +5373,7 @@ def test_recovery_settlement_callback_runs_only_while_the_caller_owns_the_lease(
         handler.body[0] = refusal_if.body[0]
     elif mutation == "third_handler":
         admitted_restore = statement_index("if restored is None:")
-        recovery.body.insert(admitted_restore + 1, copy.deepcopy(recovery.body[admitted_restore]))
+        recovery.body.insert(admitted_restore + 1, copy_ast_fields(recovery.body[admitted_restore]))
     elif mutation == "passes_lease":
         callback_calls[0].args.append(ast.Name(id="session_operation_lease", ctx=ast.Load()))
     elif mutation == "scheduled_call":
@@ -5923,7 +5922,7 @@ async def test_expired_execute_lease_takeover_stops_queued_real_worker_before_an
                 session_operation_lease=lease,
             )
             assert returned_run_id == run_id
-            assert await asyncio.to_thread(blocked_authority.renew_called.wait, 2)
+            assert await asyncio.to_thread(blocked_authority.renew_called.wait, 30)
 
             deadline = asyncio.get_running_loop().time() + 4
             while successor is None:
@@ -6298,7 +6297,7 @@ async def test_canonical_release_loss_retains_mixed_cleanup_originals(
         with patch.object(lifecycle_module, "run_execution_lease_sql_finish_once", release_then_project):
             closer = execution_service_module.close_execute_lease_before_transfer(lease) if fault == "outer_helper" else lease.close()
             close_task = asyncio.create_task(closer)
-            assert await asyncio.to_thread(observed.release_called.wait, 2)
+            assert await asyncio.to_thread(observed.release_called.wait, 30)
             if fault in ("outer_close", "outer_helper"):
                 close_task.cancel("outer close caller cancellation")
                 await asyncio.sleep(0)

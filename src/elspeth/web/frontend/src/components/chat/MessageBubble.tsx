@@ -6,7 +6,7 @@ import type {
   CompositionState,
   InlineSourceSummary,
 } from "@/types/api";
-import { Button } from "@/components/ui";
+import { Button, Icon } from "@/components/ui";
 import { isComposePermanentRefusal, isComposeRefreshOnlyFailureCode } from "@/config/composer";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { ToolCallCard } from "./ToolCallCard";
@@ -168,26 +168,8 @@ export function MessageBubble({
         )}
         {/* Copy button — visible on hover via CSS, always accessible on touch.
 
-            The confirmation is a GLYPH, not the word "Copied!"
-            (elspeth-091695b241). This button is `position: absolute; right: 0`
-            over the message prose with a `min-width` of
-            --size-control-compact (chat.css .bubble-action-overlay), so a
-            label wider than that floor can only grow LEFTWARD, over the
-            prose. The word rendered ~50-56px
-            including padding, so it covered the first line of the text the
-            user had just copied — at full opacity (the inline `opacity: 1`
-            below) for the whole 2000ms confirmation window, which is long
-            enough to read as a rendering glitch rather than a confirmation.
-
-            A single glyph stays well inside that floor, so the control's
-            footprint is identical in both states. Nothing is lost for
-            assistive tech: the button's aria-label already flips to "Copied to
-            clipboard", and an aria-label overrides the element's text content,
-            so the word was never the accessible-name channel. U+2713 is the
-            product's success mark — the vocabulary audit.css documents and
-            AuditReadinessPanel / PipelineValidationSummary render. Dropping
-            the word also retires the "Copied!" vs "Copied" voice mismatch
-            against MarkdownRenderer's code-block copy affordance. */}
+            Keep both icons the same size so the confirmation cannot grow
+            over the message prose. The accessible name announces the change. */}
         {!isSystem && (
           <Button
             variant="bare"
@@ -198,7 +180,7 @@ export function MessageBubble({
               opacity: copied ? 1 : undefined,
             }}
           >
-            {copied ? "\u2713" : "\u2398"}
+            <Icon name={copied ? "check" : "copy"} width="1em" height="1em" />
           </Button>
         )}
 
@@ -280,7 +262,7 @@ export function MessageBubble({
             aria-label="Edit and fork from this message"
             className="bubble-edit-btn bubble-action-overlay bubble-action-overlay--edit"
           >
-            &#9998;
+            <Icon name="edit" width="1em" height="1em" />
           </Button>
         )}
 
@@ -324,8 +306,8 @@ export function MessageBubble({
               aria-label={`Tool calls (${message.tool_calls.length})`}
               className="message-tools-toggle"
             >
-              {showToolCalls ? "\u25BC" : "\u25B6"} Tool calls (
-              {message.tool_calls.length})
+              <Icon name={showToolCalls ? "chevron-down" : "chevron-right"} width="1em" height="1em" />
+              Tool calls ({message.tool_calls.length})
             </Button>
             {showToolCalls && (
               <div className="message-tools-list">

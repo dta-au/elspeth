@@ -2850,18 +2850,20 @@ def _runtime_connection_targets(
     return targets
 
 
+# Node kinds that declare their inbound wiring through ``branches`` rather than
+# the scalar ``input``. The frontend's FAN_IN_NODE_TYPES mirrors this tuple, and
+# test_graph_topology_parity imports it to check the two agree.
+_FAN_IN_NODE_TYPES: Final[tuple[str, ...]] = ("coalesce", "row_union")
+
+
+def _runtime_node_input_connections(node: NodeSpec) -> tuple[str, ...]:
+    """Return a node's input connections, including identity branches for barriers."""
+    return _coalesce_branch_connections(node.branches) if node.node_type in _FAN_IN_NODE_TYPES else (node.input,)
+
+
 def _runtime_consumer_connections(nodes: tuple[NodeSpec, ...]) -> set[str]:
     """Return connection names runtime can resolve to processing nodes."""
-    consumers = {node.input for node in nodes if node.node_type not in ("coalesce", "row_union")}
-    for node in nodes:
-        if node.node_type == "coalesce" and node.branches is not None:
-            consumers.update(_coalesce_branch_connections(node.branches))
-        elif node.node_type == "row_union" and node.branches is not None:
-            # NodeSpec.input is only the serialized adapter placeholder for a
-            # row_union. Every declared branch value is a real consuming
-            # binding, including identity branches.
-            consumers.update(_coalesce_branch_connections(node.branches))
-    return consumers
+    return {connection for node in nodes for connection in _runtime_node_input_connections(node)}
 
 
 def _runtime_connection_is_downstream(
@@ -2913,7 +2915,7 @@ def _runtime_connection_lineage(
         producer_node = resolver.get_node(producer.producer_id)
         if producer_node is None:
             return False, frozenset()
-        if producer_node.node_type in ("coalesce", "row_union"):
+        if producer_node.node_type in _FAN_IN_NODE_TYPES:
             dependencies = _coalesce_branch_connections(producer_node.branches)
             if not dependencies:
                 return False, frozenset()
@@ -3001,7 +3003,7 @@ def _runtime_nodes_downstream_of_connection(
         for node in nodes:
             if node.id in reachable_node_ids or node.node_type == "queue":
                 continue
-            inputs = _coalesce_branch_connections(node.branches) if node.node_type in ("coalesce", "row_union") else (node.input,)
+            inputs = _runtime_node_input_connections(node)
             if reachable_connections.isdisjoint(inputs):
                 continue
             reachable_node_ids.add(node.id)
@@ -3066,7 +3068,7 @@ def _closer_backward_reach_connections(nodes: tuple[NodeSpec, ...], closer_node:
                 continue
             seen_node_ids.add(node.id)
             changed = True
-            inputs = _coalesce_branch_connections(node.branches) if node.node_type in ("coalesce", "row_union") else (node.input,)
+            inputs = _coalesce_branch_connections(node.branches) if node.node_type in _FAN_IN_NODE_TYPES else (node.input,)
             target_connections.update(inputs)
     return target_connections
 
@@ -3118,7 +3120,7 @@ def _fork_branch_reaches_sink_before_closer(
         for node in nodes:
             if node.id in visited_node_ids:
                 continue
-            inputs = _coalesce_branch_connections(node.branches) if node.node_type in ("coalesce", "row_union") else (node.input,)
+            inputs = _coalesce_branch_connections(node.branches) if node.node_type in _FAN_IN_NODE_TYPES else (node.input,)
             if reachable_connections.isdisjoint(inputs):
                 continue
             visited_node_ids.add(node.id)
@@ -3219,7 +3221,7 @@ def _node_topology_cycle(nodes: tuple[NodeSpec, ...]) -> tuple[str, ...] | None:
         # a queue carve-out in the same commit.
         if node.node_type == "queue":
             continue
-        inputs = _coalesce_branch_connections(node.branches) if node.node_type in ("coalesce", "row_union") else (node.input,)
+        inputs = _coalesce_branch_connections(node.branches) if node.node_type in _FAN_IN_NODE_TYPES else (node.input,)
         for connection in inputs:
             if connection is not None:
                 consumers_by_connection.setdefault(connection, []).append(node.id)
@@ -3414,12 +3416,12 @@ def route_destination_facts(state: CompositionState) -> dict[str, RouteDestinati
     ``source:<name>`` / ``node:<id>``) — to the facts a repair needs:
     the dangling value itself, ``declared_sinks`` (the candidate's
     ``outputs[].sink_name`` set), and for on_success failures
-    ``consumable_connections`` (the connections downstream nodes read as their
-    input). ``on_error`` may only target a sink or — from inside a bound
-    region — that region's closer (spec §7 rule 9; a closer-shaped
-    ``on_error`` is accepted, never dangling, so it never reaches this
-    dict). Coalesce ``on_success`` may only target sinks. Neither carries
-    ``consumable_connections``.
+    ``consumable_connections`` (connections read by nodes). For a node,
+    ``consumable_connections`` excludes its own inputs. ``on_error`` may only
+    target a sink or — from inside a bound region — that region's closer
+    (spec §7 rule 9; a closer-shaped ``on_error`` is accepted, never dangling,
+    so it never reaches this dict). Coalesce ``on_success`` may only target sinks.
+    Neither carries ``consumable_connections``.
 
     AWS acceptance runs 2026-07-30 (ticket elspeth-5904b1683a): the canonical
     CSV-to-JSON prompt intermittently exhausted its repair budget on
@@ -3470,7 +3472,7 @@ def route_destination_facts(state: CompositionState) -> dict[str, RouteDestinati
                     {
                         "dangling_on_success": node.on_success,
                         "declared_sinks": declared_sinks,
-                        "consumable_connections": consumable,
+                        "consumable_connections": sorted(consumer_connections.difference(_runtime_node_input_connections(node))),
                     },
                 )
             node_on_error = node.on_error
@@ -8440,7 +8442,7 @@ def _check_schema_contracts(
         return resolution
 
     def _node_input_connections(node: NodeSpec) -> tuple[str, ...]:
-        return _coalesce_branch_connections(node.branches) if node.node_type in ("coalesce", "row_union") else (node.input,)
+        return _coalesce_branch_connections(node.branches) if node.node_type in _FAN_IN_NODE_TYPES else (node.input,)
 
     def _publishes_live(entry: ProducerEntry, connection: str) -> bool:
         """Whether the producer delivers ROWS on ``connection`` — success, a route or a fork, never ``on_error``.
@@ -9989,12 +9991,18 @@ class CompositionState:
         for branch_alias, claimants in barrier_claimants.items():
             if len(claimants) < 2:
                 continue
+            # Name two claimants and count the rest: the message must not grow with the graph.
+            named = f"'{claimants[0]}' and '{claimants[1]}'"
+            if len(claimants) > 2:
+                named = f"'{claimants[0]}', '{claimants[1]}' and {len(claimants) - 2} more"
             errors.append(
                 _err(
                     f"node:{claimants[1]}",
-                    f"Fork branch '{branch_alias}' is claimed by more than one barrier: {claimants}. "
-                    "Each fork branch may join at exactly one coalesce or row_union. "
-                    "Drop the branch from every barrier but one, or fork a distinct branch name per barrier.",
+                    f"Fork branch '{branch_alias}' is claimed by more than one barrier: {named}. "
+                    "Resubmit the complete set_pipeline proposal with each barrier closing one bound fork's complete roster "
+                    "of at least two branches. Remove or replace each stray claim. Set row_union.input to the first branch connection. "
+                    "For separate barriers sharing a fork, use an unbound fan-out outside all bound regions. Give each arm its own fork gate "
+                    "with globally unique branch names and preserve its processing.",
                     "high",
                     "fork_branch_multiple_barriers",
                 )
@@ -10340,9 +10348,10 @@ class CompositionState:
                                 _err(
                                     f"node:{node.id}",
                                     f"Fork gate '{nested_fork.id}' is nested inside fork branch '{branch_alias}' that "
-                                    f"feeds row_union '{node.id}'. A nested fork replaces the enclosing branch identity, "
-                                    "so the union group can never be satisfied. Move the nested fork before the fork "
-                                    f"that produces '{branch_alias}', or terminate that branch at a sink.",
+                                    f"feeds row_union '{node.id}', replacing the enclosing branch identity. Resubmit the complete "
+                                    "set_pipeline proposal with fan-out outside all bound regions, before the row_union fork. "
+                                    f"Keep every branch of that fork wired to '{node.id}'. Repeat bypassed processing that supplies "
+                                    "readers' required fields.",
                                     "high",
                                     "row_union_nested_fork_invalid",
                                 )

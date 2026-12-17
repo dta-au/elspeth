@@ -3176,6 +3176,18 @@ def test_pending_interpretation_repair_message_requires_one_call_per_site() -> N
     assert "status is 'pending'" not in message
 
 
+def test_pending_vague_term_repair_message_requires_structured_wiring() -> None:
+    message = _pending_interpretation_review_repair_message(
+        (("rate_node", "cool", InterpretationKind.VAGUE_TERM),),
+        next_turn=1,
+    )
+
+    assert "vague_term:rate_node:cool" in message
+    assert "prompt_template_parts" in message
+    assert '"kind": "interpretation_ref"' in message
+    assert "{{interpretation:" not in message
+
+
 @pytest.mark.asyncio
 async def test_unreviewed_raw_html_cleanup_forces_pipeline_decision_staging_retry(
     tmp_path: Path,

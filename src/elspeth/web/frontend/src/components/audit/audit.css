@@ -216,6 +216,11 @@
   text-align: center;
 }
 
+/* Match the inline icon alignment in chat.css. */
+.audit-readiness-glyph svg {
+  vertical-align: -0.125em;
+}
+
 .audit-readiness-row-label {
   font-weight: 600;
 }

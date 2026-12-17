@@ -7,7 +7,7 @@
  */
 
 import { Component, type ErrorInfo, type ReactNode } from "react";
-import { Button } from "@/components/ui";
+import { Button, Icon } from "@/components/ui";
 
 interface ErrorBoundaryProps {
   /** Label shown in the fallback UI (e.g. "Graph view", "Chat panel") */
@@ -49,9 +49,7 @@ export class ErrorBoundary extends Component<
     if (this.state.hasError) {
       return (
         <div className="error-boundary-fallback" role="alert">
-          <div className="error-boundary-icon" aria-hidden="true">
-            &#x26A0;
-          </div>
+          <Icon className="error-boundary-icon" name="status-error" width="1em" height="1em" />
           <p className="error-boundary-title">
             {this.props.label} encountered an error
           </p>

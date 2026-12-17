@@ -16,7 +16,7 @@ import { UNKNOWN_COMPONENT_PHRASE } from "@/components/chat/pipelineGloss";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RunOutputsPanel } from "@/components/inspector/RunOutputsPanel";
 import { DIAGNOSTIC_CAUSE_PHRASES, DIAGNOSTIC_REASON_PHRASES } from "./diagnosticPhrases";
-import { Button, StatusBadge } from "@/components/ui";
+import { Button, Icon, StatusBadge } from "@/components/ui";
 import { isTerminalRunStatus } from "@/types/index";
 import type { Run, RunDiagnostics, RunDiagnosticsWorkingView } from "@/types/index";
 
@@ -394,9 +394,6 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                     )}
                   </span>
                   <span className="runs-history-item-actions">
-                  {/* ui/StatusBadge carries the a11y glyph map (⚠ / ∅) so
-                      completed_with_failures and empty are not colour-only
-                      distinctions (elspeth-e1c5ad0b53). */}
                   <StatusBadge status={run.status}>
                     {run.status.replace(/_/g, " ")}
                   </StatusBadge>
@@ -414,7 +411,7 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                       role="alert"
                       title={run.accounting_corruption.violations.join("\n")}
                     >
-                      ⚠ audit accounting corrupt
+                      <Icon name="status-error" width="1em" height="1em" /> audit accounting corrupt
                     </span>
                   ) : null}
                   {/* REST-backed Cancel for live runs (elspeth-90db33baac):
