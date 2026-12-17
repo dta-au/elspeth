@@ -33,28 +33,31 @@ from sqlalchemy.engine.interfaces import DBAPIConnection
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.database import LandscapeDB
-from tests.fixtures.sqlite_sync import sqlite_starts_at_normal_sync as sqlite_starts_at_normal_sync
+from tests.fixtures.sqlite_sync import PlantedSQLiteConnections, assert_planted
+from tests.fixtures.sqlite_sync import plant_sqlite_normal_sync as plant_sqlite_normal_sync
 
 
-@pytest.mark.usefixtures("sqlite_starts_at_normal_sync")
 class TestPragmaProbePositive:
     """Under normal construction, all four invariants are honoured."""
 
     @pytest.mark.parametrize("open_db", [LandscapeDB.from_url, LandscapeDB], ids=["from-url", "constructor"])
-    def test_file_backed_reports_canonical_pragmas(self, tmp_path: Path, open_db: Callable[[str], LandscapeDB]) -> None:
+    def test_file_backed_reports_canonical_pragmas(
+        self, tmp_path: Path, open_db: Callable[[str], LandscapeDB], sqlite_starts_at_normal_sync: PlantedSQLiteConnections
+    ) -> None:
         """A freshly opened file-backed Landscape DB has WAL + FULL + FK + busy_timeout."""
         db_path = tmp_path / "pragma_probe.db"
         db = open_db(f"sqlite:///{db_path}")
         try:
             with db.connection() as conn:
                 assert conn.execute(text("PRAGMA journal_mode")).scalar_one() == "wal"
+                assert_planted(sqlite_starts_at_normal_sync, conn.connection.driver_connection)
                 assert conn.execute(text("PRAGMA synchronous")).scalar_one() == 2
                 assert conn.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
                 assert conn.execute(text("PRAGMA busy_timeout")).scalar_one() == 5000
         finally:
             db.close()
 
-    def test_memory_backed_reports_canonical_pragmas(self) -> None:
+    def test_memory_backed_reports_canonical_pragmas(self, sqlite_starts_at_normal_sync: PlantedSQLiteConnections) -> None:
         """Memory-backed DBs report journal_mode=memory but otherwise match the file contract."""
         db = LandscapeDB.in_memory()
         try:
@@ -63,6 +66,7 @@ class TestPragmaProbePositive:
                 # downgrades to 'memory'.  The probe accepts that, which
                 # this test pins.
                 assert conn.execute(text("PRAGMA journal_mode")).scalar_one() == "memory"
+                assert_planted(sqlite_starts_at_normal_sync, conn.connection.driver_connection)
                 assert conn.execute(text("PRAGMA synchronous")).scalar_one() == 2
                 assert conn.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
                 assert conn.execute(text("PRAGMA busy_timeout")).scalar_one() == 5000

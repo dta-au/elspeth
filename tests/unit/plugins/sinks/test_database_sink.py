@@ -16,7 +16,8 @@ from elspeth.plugins.sinks import database_sink
 from elspeth.plugins.sinks.database_sink import DatabaseSink, DatabaseSinkConfig
 from tests.fixtures.base_classes import inject_write_failure
 from tests.fixtures.factories import make_operation_context
-from tests.fixtures.sqlite_sync import sqlite_starts_at_normal_sync as sqlite_starts_at_normal_sync
+from tests.fixtures.sqlite_sync import PlantedSQLiteConnections, assert_planted
+from tests.fixtures.sqlite_sync import plant_sqlite_normal_sync as plant_sqlite_normal_sync
 
 # Strict schema config for tests - DataPluginConfig now requires schema
 # DatabaseSink requires fixed-column structure, so we use strict mode
@@ -112,8 +113,7 @@ class TestDatabaseSink:
         """Create a SQLite database URL."""
         return f"sqlite:///{tmp_path / 'test.db'}"
 
-    @pytest.mark.usefixtures("sqlite_starts_at_normal_sync")
-    def test_sqlite_connection_has_full_sync(self, db_url: str) -> None:
+    def test_sqlite_connection_has_full_sync(self, db_url: str, sqlite_starts_at_normal_sync: PlantedSQLiteConnections) -> None:
         def assert_full_sync(connection: sqlite3.Connection) -> None:
             assert connection.execute("PRAGMA synchronous").fetchone() == (2,)
 
@@ -124,6 +124,7 @@ class TestDatabaseSink:
             with sink._engine.connect() as connection:
                 raw = connection.connection.driver_connection
                 assert isinstance(raw, sqlite3.Connection)
+                assert_planted(sqlite_starts_at_normal_sync, raw)
                 assert_full_sync(raw)
                 raw.execute("PRAGMA synchronous=NORMAL")
                 with pytest.raises(AssertionError):

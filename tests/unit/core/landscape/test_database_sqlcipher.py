@@ -13,7 +13,7 @@ from sqlalchemy import Engine, event
 from sqlalchemy.engine.interfaces import DBAPIConnection
 
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.sqlite_sync import set_normal_sync
+from tests.fixtures.sqlite_sync import assert_planted, set_normal_sync
 
 sqlcipher3 = pytest.importorskip("sqlcipher3", reason="sqlcipher3 not installed (install with: uv pip install 'elspeth[security]')")
 
@@ -146,10 +146,12 @@ class TestSQLCipherPragmaOrdering:
         from elspeth.core.landscape.database import LandscapeDB
 
         configure_sqlite = LandscapeDB._configure_sqlite
+        planted: list[DBAPIConnection] = []
 
         def start_at_normal(connection: DBAPIConnection, _record: object) -> None:
             with closing(connection.cursor()) as cursor:
                 set_normal_sync(cursor)
+            planted.append(connection)
 
         def configure_with_normal_sync(engine: Engine, *, read_only: bool = False) -> None:
             # The creator sets the key before these listeners run.
@@ -172,6 +174,7 @@ class TestSQLCipherPragmaOrdering:
                 result = conn.execute(text("PRAGMA journal_mode")).fetchone()
                 assert result is not None
                 assert result[0] == "wal"
+                assert_planted(planted, conn.connection.driver_connection)
                 assert conn.execute(text("PRAGMA synchronous")).scalar_one() == 2
         finally:
             db.close()

@@ -45,7 +45,8 @@ from elspeth.web.sessions.schema import (
     SessionSchemaError,
     initialize_session_schema,
 )
-from tests.fixtures.sqlite_sync import sqlite_starts_at_normal_sync as sqlite_starts_at_normal_sync
+from tests.fixtures.sqlite_sync import PlantedSQLiteConnections, assert_planted
+from tests.fixtures.sqlite_sync import plant_sqlite_normal_sync as plant_sqlite_normal_sync
 
 
 @pytest.fixture
@@ -87,9 +88,9 @@ def test_create_session_engine_enables_foreign_keys(file_db_url: str) -> None:
     assert foreign_keys == 1
 
 
-@pytest.mark.usefixtures("sqlite_starts_at_normal_sync")
 def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
     file_db_url: str,
+    sqlite_starts_at_normal_sync: PlantedSQLiteConnections,
 ) -> None:
     """PRAGMA discipline MUST be per DBAPI connection, not one-shot setup.
 
@@ -99,6 +100,7 @@ def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
     """
     engine = create_session_engine(file_db_url)
     with engine.connect() as conn:
+        assert_planted(sqlite_starts_at_normal_sync, conn.connection.driver_connection)
         first = {
             "foreign_keys": conn.execute(text("PRAGMA foreign_keys")).scalar_one(),
             "journal_mode": conn.execute(text("PRAGMA journal_mode")).scalar_one(),
@@ -109,6 +111,7 @@ def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
     engine.dispose()
 
     with engine.connect() as conn:
+        assert_planted(sqlite_starts_at_normal_sync, conn.connection.driver_connection)
         second = {
             "foreign_keys": conn.execute(text("PRAGMA foreign_keys")).scalar_one(),
             "journal_mode": conn.execute(text("PRAGMA journal_mode")).scalar_one(),
@@ -125,11 +128,11 @@ def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
     assert second == first
 
 
-@pytest.mark.usefixtures("sqlite_starts_at_normal_sync")
-def test_create_session_engine_sets_full_sync_on_memory_db() -> None:
+def test_create_session_engine_sets_full_sync_on_memory_db(sqlite_starts_at_normal_sync: PlantedSQLiteConnections) -> None:
     engine = create_session_engine("sqlite:///:memory:")
     try:
         with engine.connect() as conn:
+            assert_planted(sqlite_starts_at_normal_sync, conn.connection.driver_connection)
             assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
     finally:
         engine.dispose()
