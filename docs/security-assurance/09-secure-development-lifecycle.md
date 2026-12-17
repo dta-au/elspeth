@@ -133,7 +133,8 @@ corresponding governance and repository-setting risks are handled through the
 - **Pinned tool downloads.** actionlint, Terraform and Bicep are downloaded by
   fixed version and checked against a SHA-256 before use. Python dependencies
   install with `uv sync --frozen` (the lockfile), frontend dependencies with
-  `npm ci`. Every `setup-uv` step selects exact version `0.10.2`; the Python
+  `npm ci`. Every `setup-uv` step selects exact version `0.13.8` and pins the
+  uv binary's SHA-256 checksum; the Python
   job containers use tag-plus-digest references; the audit executables are
   exact locked dependency-group members; and mutation jobs use the frozen root
   lock rather than an unlocked editable install [EV-604] [EV-707] [EV-724].

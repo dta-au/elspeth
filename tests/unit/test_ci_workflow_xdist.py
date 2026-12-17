@@ -677,7 +677,11 @@ def _assert_long_run_workflow_contract(workflow: dict[str, Any]) -> None:
     assert set(workflow.get("on", workflow.get(True))) == {"workflow_call"}
     assert "concurrency" not in workflow and "defaults" not in workflow
     assert workflow["permissions"] == {"contents": "read"}
-    assert workflow["env"] == {"UV_VERSION": "0.10.2", "CI_CHECKOUT_SHA": CHECKOUT_REF}
+    assert workflow["env"] == {
+        "UV_VERSION": "0.13.8",
+        "UV_SHA256": "5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91",
+        "CI_CHECKOUT_SHA": CHECKOUT_REF,
+    }
     assert set(workflow["jobs"]) == {"proof"}
     job = workflow["jobs"]["proof"]
     assert "uses" not in job and "defaults" not in job

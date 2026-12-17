@@ -533,7 +533,7 @@ def test_lean_install_runs_the_shared_script_without_a_matrix_or_uv_cache() -> N
     assert "strategy" not in job
     assert job["timeout-minutes"] > 0
     setup_uv = _step(job, "Install uv")["with"]
-    assert setup_uv == {"version": "${{ env.UV_VERSION }}", "enable-cache": False}
+    assert setup_uv == {"version": "${{ env.UV_VERSION }}", "checksum": "${{ env.UV_SHA256 }}", "enable-cache": False}
     check = _step(job, "Check isolated lean profile install")
     assert check["run"] == 'bash scripts/cicd/check_lean_install.sh "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH-venv"'
     assert "if" not in check and "continue-on-error" not in check

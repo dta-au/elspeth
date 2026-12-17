@@ -165,7 +165,6 @@ def test_cli_reports_a_missing_judge_key_as_an_operator_error_not_a_traceback(tm
     exit_code = _run_check(
         argparse.Namespace(
             rules="demo.keyless",
-            rule_set="static",
             format="text",
             root=tmp_path,
             repo_root=None,
@@ -341,7 +340,6 @@ def test_cli_refuses_explicit_files_outside_rule_path_filter(tmp_path: Path, cap
     exit_code = _run_check(
         argparse.Namespace(
             rules="demo.scoped",
-            rule_set="static",
             format="text",
             root=tmp_path,
             repo_root=None,
@@ -445,7 +443,6 @@ def test_cli_fail_on_inert_rejects_incremental_rule_matching_only_lint_fixtures(
     unarmed_exit_code = _run_check(
         argparse.Namespace(
             rules="demo.inert,demo.live,demo.tests-fixture",
-            rule_set="static",
             format="text",
             root=tmp_path,
             repo_root=None,
@@ -462,7 +459,6 @@ def test_cli_fail_on_inert_rejects_incremental_rule_matching_only_lint_fixtures(
     exit_code = _run_check(
         argparse.Namespace(
             rules="demo.inert,demo.live,demo.tests-fixture",
-            rule_set="static",
             format="text",
             root=tmp_path,
             repo_root=None,
@@ -522,7 +518,6 @@ def test_cli_fail_on_inert_accepts_incremental_rule_with_a_production_match(
     exit_code = _run_check(
         argparse.Namespace(
             rules="demo.live",
-            rule_set="static",
             format="text",
             root=tmp_path,
             repo_root=None,
@@ -580,7 +575,6 @@ def test_cli_fail_on_inert_does_not_reclassify_whole_repo_rule_with_zero_diagnos
     exit_code = _run_check(
         argparse.Namespace(
             rules="demo.whole",
-            rule_set="static",
             format="text",
             root=tmp_path,
             repo_root=None,
@@ -635,7 +629,6 @@ def test_cli_surfaces_parse_and_read_errors_for_whole_repo_rules(tmp_path: Path,
     exit_code = _run_check(
         argparse.Namespace(
             rules="demo.whole",
-            rule_set="static",
             format="json",
             root=tmp_path,
             repo_root=None,
@@ -706,7 +699,6 @@ def test_cli_whole_repo_parse_diagnostics_respect_rule_path_filter(
     exit_code = _run_check(
         argparse.Namespace(
             rules="demo.scoped-whole",
-            rule_set="static",
             format="json",
             root=tmp_path,
             allowlist_dir=None,
@@ -777,7 +769,6 @@ def test_cli_root_scan_excludes_nested_agent_worktrees_when_rule_path_filter_mat
     exit_code = _run_check(
         argparse.Namespace(
             rules="demo.web",
-            rule_set="static",
             format="json",
             root=tmp_path,
             allowlist_dir=None,

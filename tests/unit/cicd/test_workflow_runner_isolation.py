@@ -430,7 +430,7 @@ def test_ci_uv_interpreter_matches_the_job_lane() -> None:
 
 
 def test_ci_uv_jobs_use_their_own_interpreter_never_a_managed_download() -> None:
-    # uv 0.10.2's managed CPython 3.13.12 and 3.14.3 builds lack os.pidfd_open,
+    # Some uv-managed CPython builds (3.13.12 and 3.14.3 among them) lack os.pidfd_open,
     # which the web process watchdog calls at startup, and uv prefers a cached
     # managed build over the job's own interpreter unless told otherwise.
     workflow = _workflows()["ci.yaml"]

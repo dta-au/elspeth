@@ -64,7 +64,8 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
-          version: "0.10.2"
+          version: "0.13.8"
+          checksum: "5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"
           enable-cache: false
           prune-cache: true
       - name: Assert protected default-branch baseline
@@ -180,7 +181,8 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
-          version: "0.10.2"
+          version: "0.13.8"
+          checksum: "5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"
           enable-cache: false
           prune-cache: true
       - name: Assert protected default-branch baseline
@@ -275,7 +277,7 @@ jobs:
         with: {python-version: "3.14"}
       - name: Set up uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
-        with: {version: "0.10.2", enable-cache: false, prune-cache: true}
+        with: {version: "0.13.8", checksum: "5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91", enable-cache: false, prune-cache: true}
       - name: Assert protected default-branch baseline
         run: |
           set -euo pipefail
@@ -359,7 +361,7 @@ jobs:
         with: {python-version: "3.14"}
       - name: Set up uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
-        with: {version: "0.10.2", enable-cache: false, prune-cache: true}
+        with: {version: "0.13.8", checksum: "5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91", enable-cache: false, prune-cache: true}
       - name: Assert protected default-branch baseline
         run: |
           set -euo pipefail

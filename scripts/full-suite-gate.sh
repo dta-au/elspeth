@@ -47,6 +47,11 @@
 #     resolve inside this tree. Both `-o pythonpath=` (in-process; the ini setting
 #     beats PYTHONPATH) AND an exported PYTHONPATH (for spawned interpreters) are
 #     set, because each alone leaves a class of test importing the MAIN checkout
+#   - refuses unless the uv that built the venv (the "uv =" line of its
+#     pyvenv.cfg) is the version every setup-uv step under .github/workflows
+#     resolves to: a venv built by another uv certified a tree that CI then
+#     failed. An unreadable pyvenv.cfg, a venv not built by uv, or no setup-uv
+#     step refuses too
 #   - counts sibling pytest processes on this box from /proc (never a pgrep
 #     pattern) and caps workers at 8 unless --workers is given
 #   - opt-in box sharing, all off by default: --lock PATH runs every stage under
@@ -92,6 +97,8 @@
 #   --stages LIST        see above (default: ruff,pytest)
 #   --workers N          xdist workers for the pytest stage (default 12; 8 if siblings)
 #   --root DIR           tree to gate (default: the git toplevel of the cwd)
+#                        --root is resolved physically (symlinks resolved,
+#                        like realpath)
 #   --log-dir DIR        parent directory for run directories
 #   --lints-strict       make a non-zero elspeth-lints exit fatal
 #   --pytest-args "..."  extra arguments appended to the pytest stage
@@ -111,7 +118,7 @@ usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 ORIG_ARGS=("$@")
 # Absolute path to this script: --detach re-executes it AFTER `cd "$ROOT"`, and a
 # relative $0 then points at a file the target tree may not have (it did not).
-SELF="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+SELF="$(CDPATH= cd -P -- "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 while [ $# -gt 0 ]; do
     case "$1" in
         --execute) EXECUTE=1 ;;
@@ -131,13 +138,35 @@ while [ $# -gt 0 ]; do
 done
 
 # --- resolve the tree --------------------------------------------------------
-if [ -z "$ROOT" ]; then ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "not in a git tree; pass --root" >&2; exit 2; }; fi
-ROOT="$(cd "$ROOT" && pwd -P)"
+say() { printf '%s\n' "$*"; }
+# Pytest expands variables in JUnit paths, and provenance uses newline-delimited paths.
+refuse_unsafe_path() {
+    if [[ "$1" == *'$'* || "$1" == *$'\n'* ]]; then
+        say "REFUSED     : the $2 path contains a '\$' or a newline, which the stage commands can't carry safely. Use a $2 path without them."
+        exit 2
+    fi
+}
+
+# Keep path newlines through command substitution and remove only the output delimiter.
+if [ -z "$ROOT" ]; then
+    ROOT="$(git rev-parse --show-toplevel 2>/dev/null && printf x)" || { echo "not in a git tree; pass --root" >&2; exit 2; }
+    ROOT="${ROOT%x}"
+    ROOT="${ROOT%$'\n'}"
+fi
+requested_root="$ROOT"
+ROOT="$(CDPATH= cd -P -- "$ROOT" >/dev/null && pwd -P && printf x)" || { printf 'cannot enter --root %s\n' "$requested_root" >&2; exit 2; }
+ROOT="${ROOT%x}"
+ROOT="${ROOT%$'\n'}"
+refuse_unsafe_path "$ROOT" checkout
+
+LOG_DIR="${LOG_DIR:-${ELSPETH_GATE_LOG_DIR:-$HOME/.pt/gates}}"
+refuse_unsafe_path "$LOG_DIR" "log directory"
+refuse_unsafe_path "$RUN_DIR" "run directory"
+
 cd "$ROOT"
 [ -f pyproject.toml ] && [ -d src/elspeth ] || { echo "$ROOT is not an ELSPETH tree" >&2; exit 2; }
 PY="$ROOT/.venv/bin/python"
 TREE_NAME="$(basename "$ROOT")"
-LOG_DIR="${LOG_DIR:-${ELSPETH_GATE_LOG_DIR:-$HOME/.pt/gates}}"
 
 IFS=',' read -r -a STAGE_LIST <<<"$STAGES"
 for s in "${STAGE_LIST[@]}"; do
@@ -147,7 +176,6 @@ has_stage() { local s; for s in "${STAGE_LIST[@]}"; do [ "$s" = "$1" ] && return
 
 # --- preflight ---------------------------------------------------------------
 REFUSE=0
-say() { printf '%s\n' "$*"; }
 PRE=""
 pre() { PRE+="$*"$'\n'; say "$*"; }
 
@@ -172,6 +200,65 @@ else
         pre "              elspeth_lints -> $L_FILE"
     else
         pre "REFUSED     : imports resolve outside this tree: $(tr '\n' ' ' <<<"$PROV")"
+        REFUSE=1
+    fi
+fi
+
+# uv toolchain: the venv must be built by the uv that CI installs (see the header).
+# The workflows are parsed as YAML; ${{ env.NAME }} resolves against the job's and
+# the workflow's env, as the supply-chain test resolves it.
+if [ -x "$PY" ]; then
+    UVRC=0
+    UVCHK="$("$PY" -I - "$ROOT" 2>&1 <<'PYUV'
+import os
+import re
+import sys
+
+import yaml
+
+root = sys.argv[1]
+venv = os.path.realpath(os.path.join(root, ".venv"))
+try:
+    with open(os.path.join(venv, "pyvenv.cfg"), encoding="utf-8") as f:
+        cfg = f.read()
+except OSError as exc:
+    sys.exit(f"cannot read {venv}/pyvenv.cfg: {exc}")
+built_by = re.search(r"^uv = (\S+)$", cfg, re.M)
+if built_by is None:
+    sys.exit(f"{venv}/pyvenv.cfg records no uv version: the venv was not built by uv")
+pins = []
+workflows = os.path.join(root, ".github", "workflows")
+# os.listdir, not glob: a checkout path with [ or ] would be read as a glob pattern and match nothing.
+names = sorted(n for n in os.listdir(workflows) if n.endswith((".yml", ".yaml"))) if os.path.isdir(workflows) else []
+for path in (os.path.join(workflows, n) for n in names):
+    with open(path, encoding="utf-8") as f:
+        workflow = yaml.safe_load(f) or {}
+    workflow_env = workflow.get("env") or {}
+    for name, job in (workflow.get("jobs") or {}).items():
+        env = {**workflow_env, **(job.get("env") or {})}
+        for step in job.get("steps") or []:
+            if not str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
+                continue
+            requested = str((step.get("with") or {}).get("version", ""))
+            ref = re.fullmatch(r"\$\{\{\s*env\.([A-Za-z0-9_]+)\s*\}\}", requested)
+            pins.append((os.path.basename(path), name, str(env.get(ref[1], "")) if ref else requested))
+if not pins:
+    sys.exit("no setup-uv step under .github/workflows")
+mismatched = [p for p in pins if p[2] != built_by[1]]
+if mismatched:
+    shown = "; ".join(f"{f}:{j}={v or 'unset'}" for f, j, v in mismatched[:5])
+    ci = sorted({v for _, _, v in pins if v})
+    sys.exit(
+        f"the venv was built by uv {built_by[1]}, but {len(mismatched)} of {len(pins)} setup-uv steps resolve otherwise: {shown}. "
+        f"Rebuild the venv with the uv CI installs ({', '.join(ci) or 'none pinned'}), or align the workflow pins"
+    )
+print(f"venv built by uv {built_by[1]} = all {len(pins)} setup-uv steps")
+PYUV
+)" || UVRC=$?
+    if [ "$UVRC" = 0 ]; then
+        pre "uv toolchain: $UVCHK"
+    else
+        pre "REFUSED     : uv toolchain: $(tr '\n' ' ' <<<"$UVCHK")"
         REFUSE=1
     fi
 fi
@@ -275,18 +362,23 @@ fi
 
 # --- the commands ------------------------------------------------------------
 RUFF_PATHS=(src/ tests/ scripts/ examples/ elspeth-lints/src/)
+qROOT=$(printf %q "$ROOT")
+qPY=$(printf %q "$PY")
+# Keep one -o argument for Bash, with separately quoted paths for pytest's shlex.split.
+pytest_root=${ROOT//\'/\'\\\'\'}
+qPythonpath=$(printf %q "pythonpath='$pytest_root/src' '$pytest_root/elspeth-lints/src'")
 declare -A CMD_OF=()
-CMD_OF[ruff]="$ROOT/.venv/bin/ruff check ${RUFF_PATHS[*]} && $ROOT/.venv/bin/ruff format --check ${RUFF_PATHS[*]}"
-CMD_OF[mypy]="$ROOT/.venv/bin/mypy src/ elspeth-lints/src/"
+CMD_OF[ruff]="$qROOT/.venv/bin/ruff check ${RUFF_PATHS[*]} && $qROOT/.venv/bin/ruff format --check ${RUFF_PATHS[*]}"
+CMD_OF[mypy]="$qROOT/.venv/bin/mypy src/ elspeth-lints/src/"
 CMD_OF[contracts]="if ! census_base=\$(git merge-base HEAD refs/remotes/origin/main 2>/dev/null) || [ -z \"\$census_base\" ]; then "\
 "echo 'Cannot resolve census base with git merge-base HEAD refs/remotes/origin/main' >&2; exit 1; fi; "\
-"$PY scripts/check_contracts.py --census-base \"\$census_base\" && $PY scripts/cicd/generate_skill_inventory.py --check"
-CMD_OF[lints]="ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing $PY -m elspeth_lints.core.cli check --rules all --root src/elspeth"
-# CI's timing-job expression, verbatim (tests/unit/cicd/test_full_suite_timing_stage.py pins it to ci.yaml).
+"$qPY scripts/check_contracts.py --census-base \"\$census_base\" && $qPY scripts/cicd/generate_skill_inventory.py --check"
+CMD_OF[lints]="ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing $qPY -m elspeth_lints.core.cli check --rules all --root src/elspeth"
+# CI's timing-job expression, verbatim (tests/unit/scripts/test_full_suite_gate_execute.py pins it to ci.yaml).
 TIMING_MARKERS="not slow and not stress and not performance and not testcontainer and not live_provider and timing_sensitive"
-CMD_OF[pytest]="$PY -m pytest tests/ -n $WORKERS -o 'pythonpath=$ROOT/src $ROOT/elspeth-lints/src' -q -rfE --basetemp=<run-dir>/bt-pytest --junitxml=<run-dir>/pytest-junit.xml $PYTEST_ARGS"
-CMD_OF[timing]="$PY -m pytest tests/ -m '$TIMING_MARKERS' -n 0 -o 'pythonpath=$ROOT/src $ROOT/elspeth-lints/src' -q -rfE --basetemp=<run-dir>/bt-timing --junitxml=<run-dir>/timing-junit.xml"
-CMD_OF[testcontainer]="$PY -m pytest tests/ -m testcontainer -n 0 -o 'pythonpath=$ROOT/src $ROOT/elspeth-lints/src' -q -rfE --basetemp=<run-dir>/bt-testcontainer --junitxml=<run-dir>/testcontainer-junit.xml"
+CMD_OF[pytest]="$qPY -m pytest tests/ -n $WORKERS -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-pytest --junitxml=<run-dir>/pytest-junit.xml $PYTEST_ARGS"
+CMD_OF[timing]="$qPY -m pytest tests/ -m '$TIMING_MARKERS' -n 0 -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-timing --junitxml=<run-dir>/timing-junit.xml"
+CMD_OF[testcontainer]="$qPY -m pytest tests/ -m testcontainer -n 0 -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-testcontainer --junitxml=<run-dir>/testcontainer-junit.xml"
 
 say
 say "commands (PYTHONPATH=$ROOT/src:$ROOT/elspeth-lints/src and TMPDIR=<run-dir>/tmp exported for every stage):"
@@ -316,7 +408,7 @@ if [ "$DETACH" = 1 ]; then
     for a in "${ORIG_ARGS[@]}"; do [ "$a" = "--detach" ] || CHILD_ARGS+=("$a"); done
     # A harness teardown kills the caller's process group; setsid puts the run in
     # its own so it survives. nohup + redirected stdio so nothing holds the tty.
-    setsid nohup "$SELF" "${CHILD_ARGS[@]}" --run-dir "$RUN_DIR" --workers "$WORKERS" \
+    setsid nohup "$SELF" "${CHILD_ARGS[@]}" --root "$ROOT" --run-dir "$RUN_DIR" --workers "$WORKERS" \
         >"$RUN_DIR/driver.log" 2>&1 </dev/null &
     CHILD=$!
     echo "$CHILD" >"$RUN_DIR/pid"
@@ -499,9 +591,10 @@ run_stage() { # run_stage <name> <fatal 0|1> <command string>
     OBSERVED_STAGE_RC="UNKNOWN"
 }
 
+qRunDir=$(printf %q "$RUN_DIR")
 for s in "${STAGE_LIST[@]}"; do
     fatal=1; [ "$s" = lints ] && [ "$LINTS_STRICT" = 0 ] && fatal=0
-    cmd="${CMD_OF[$s]//<run-dir>/$RUN_DIR}"
+    cmd="${CMD_OF[$s]//<run-dir>/"$qRunDir"}"
     run_stage "$s" "$fatal" "$cmd"
 done
 

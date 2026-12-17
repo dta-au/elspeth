@@ -45,6 +45,7 @@ from elspeth_lints.core.allowlist import (
     verify_entry_binding_against_finding,
 )
 from elspeth_lints.core.allowlist import PerFileRule as PerFileRule
+from elspeth_lints.core.allowlist_governance import repo_relative_governance_paths
 from elspeth_lints.core.ast_walker import iter_own_scope, iter_python_files
 from elspeth_lints.core.boundary_aliases import (
     argument_names,
@@ -3479,20 +3480,13 @@ def _diagnostic_finding(allowlist_path: Path, source_file: str, *, message: str,
     path = allowlist_path / source_file if source_file and allowlist_path.is_dir() else allowlist_path
     return LintFinding(
         rule_id=RULE_ID,
-        file_path=_repo_display_path(path),
+        file_path=path.as_posix(),
         line=1,
         column=0,
         message=message,
         fingerprint=hashlib.sha256(fingerprint_payload.encode("utf-8")).hexdigest()[:16],
         severity=Severity.ERROR,
     )
-
-
-def _repo_display_path(path: Path) -> str:
-    try:
-        return path.resolve().relative_to(Path.cwd().resolve()).as_posix()
-    except ValueError:
-        return path.as_posix()
 
 
 def _display_rule_file_path(file_path: Path, root: Path) -> str:
@@ -3538,7 +3532,12 @@ class TierModelRule:
         result = collect_check_result(context.root, allowlist_path=context.allowlist_dir_override)
         return [
             _legacy_finding_to_lint(finding) for finding in [*result.violations, *result.suppressed_boundary_findings]
-        ] + _allowlist_diagnostics_to_lints(result)
+        ] + repo_relative_governance_paths(
+            _allowlist_diagnostics_to_lints(result),
+            root=context.root,
+            allowlist_dir=result.allowlist_path,
+            repo_root=context.repo_root,
+        )
 
 
 # =============================================================================

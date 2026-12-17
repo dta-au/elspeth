@@ -77,7 +77,6 @@ The public CLI surface for the foundation tranche is:
 ```bash
 elspeth-lints check \
   --rules R1,R2 \
-  --rule-set static \
   --format text \
   --root . \
   --allowlist-dir config/cicd/example \

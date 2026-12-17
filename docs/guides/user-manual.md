@@ -23,7 +23,7 @@ building and running auditable pipelines.
 
 ### Installation
 
-Install Python 3.14 or newer and `uv`, then synchronize the locked source
+Install Python 3.14 and `uv`, then synchronize the locked source
 checkout:
 
 ```bash
