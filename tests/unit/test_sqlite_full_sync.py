@@ -45,7 +45,12 @@ def test_unplanted_sqlite_connection_retains_default_sync(sqlite_starts_at_norma
         assert_planted(sqlite_starts_at_normal_sync, planted)
         with pytest.raises(AssertionError, match="connection did not start at NORMAL"):
             assert_planted(sqlite_starts_at_normal_sync, unplanted)
-        assert unplanted.execute("PRAGMA synchronous").fetchone() == (2,)
+        compile_options: list[tuple[str]] = unplanted.execute("PRAGMA compile_options").fetchall()
+        prefix = "DEFAULT_SYNCHRONOUS="
+        # SQLite defaults to FULL (2) if the build does not specify a value.
+        expected_default = next((int(option.removeprefix(prefix)) for (option,) in compile_options if option.startswith(prefix)), 2)
+        assert unplanted.execute("PRAGMA synchronous").fetchone() == (expected_default,)
+        assert expected_default != 1, "SQLite defaults to NORMAL, so the sync plant cannot demonstrate a change from the build default"
 
 
 def test_persistent_rate_limiter_connection_has_full_sync(tmp_path: Path, sqlite_starts_at_normal_sync: PlantedSQLiteConnections) -> None:

@@ -108,13 +108,15 @@ def _read_only_uri(uri: str, *, engine_url: bool) -> bool:
     return path.startswith("file:")
 
 
-def _single_assignment(scope: ast.FunctionDef | ast.AsyncFunctionDef | ast.Try, name: str, before: int) -> ast.expr | None:
-    """Find one binding written in the scope's body before use."""
+def _single_assignment(
+    owner: ast.FunctionDef | ast.AsyncFunctionDef, name: str, before: int, *, body: list[ast.stmt] | None = None
+) -> ast.expr | None:
+    """Find an assignment before use with no other writes in the owner."""
     writes = [
-        node for node in ast.walk(scope) if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del))
+        node for node in ast.walk(owner) if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del))
     ]
     if len(writes) == 1:
-        for statement in scope.body:
+        for statement in owner.body if body is None else body:
             if isinstance(statement, ast.Assign) and statement.targets == writes and statement.lineno < before:
                 return statement.value
     return None
@@ -148,10 +150,17 @@ def _capture_local_auth_uri(database: ast.expr, owner: ast.FunctionDef | ast.Asy
 
 def _local_auth_read_only_uri(database: ast.expr, owner: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     """Check the URI path is constructed from the open descriptor."""
-    descriptor_scope = next((statement for statement in owner.body if isinstance(statement, ast.Try)), None)
+    descriptor_scope = next(
+        (
+            statement
+            for statement in owner.body
+            if isinstance(statement, ast.Try) and any(database in ast.walk(child) for child in statement.body)
+        ),
+        None,
+    )
     if descriptor_scope is None:
         return False
-    path = _single_assignment(descriptor_scope, "connection_path", database.lineno)
+    path = _single_assignment(owner, "connection_path", database.lineno, body=descriptor_scope.body)
     return (
         path is not None
         and ast.unparse(path) == "str(descriptor_root / str(descriptor))"
@@ -435,6 +444,72 @@ def test_capture_read_only_pin_requires_one_read_only_uri_assignment() -> None:
     for writable in variants:
         with pytest.raises(AssertionError, match="pinned READ-ONLY, scanner proved read-only=False"):
             _assert_census(scan_connections(path, ast.parse(writable)), pins)
+
+
+def test_local_auth_read_only_pin_requires_descriptor_path() -> None:
+    descriptor_path = "str(descriptor_root / str(descriptor))"
+    connect = 'return sqlite3.connect(f"file:{connection_path}?mode=ro", uri=True)'
+    source = (
+        "import sqlite3\n"
+        "def _connect_owner_only_database(path, descriptor_root, descriptor):\n"
+        "    try:\n"
+        f"        connection_path = {descriptor_path}\n"
+        f"        {connect}\n"
+        "    finally:\n"
+        "        pass\n"
+    )
+    path = _LOCAL_AUTH_READ_ONLY[0]
+    pins = {_LOCAL_AUTH_READ_ONLY: _PINNED[_LOCAL_AUTH_READ_ONLY]}
+    _assert_census(scan_connections(path, ast.parse(source)), pins)
+    earlier_try = source.replace("    try:", "    try:\n        pass\n    finally:\n        pass\n    try:")
+    _assert_census(scan_connections(path, ast.parse(earlier_try)), pins)
+
+    variants = (
+        source.replace(descriptor_path, "str(path)"),
+        source.replace("{connection_path}", "{path}"),
+        source.replace("?mode=ro", "#fragment?mode=ro"),
+        source.replace("?mode=ro", "?mode=ro&tag=a?b"),
+        source.replace("    try:", "    connection_path = str(path)\n    try:"),
+        source.replace(f"        {connect}\n", "") + f"    connection_path = str(path)\n    {connect}\n",
+    )
+    for variant in variants:
+        with pytest.raises(AssertionError, match="pinned READ-ONLY, scanner proved read-only=False"):
+            _assert_census(scan_connections(path, ast.parse(variant)), pins)
+
+
+def test_landscape_read_only_pin_requires_quoted_path_in_both_returns() -> None:
+    quoted_path = "quote(str(db_path), safe='/:')"
+    source = (
+        "from sqlalchemy import create_engine\n"
+        "from sqlalchemy.engine import make_url\n"
+        "from urllib.parse import quote\n"
+        "class LandscapeDB:\n"
+        "    def _sqlite_read_only_url(url, db_path, immutable):\n"
+        "        parsed = make_url(url)\n"
+        '        if not parsed.drivername.startswith("sqlite"):\n'
+        "            return url\n"
+        f"        uri_path = {quoted_path}\n"
+        "        if immutable:\n"
+        '            return f"{parsed.drivername}:///file:{uri_path}?mode=ro&immutable=1&uri=true"\n'
+        '        return f"{parsed.drivername}:///file:{uri_path}?mode=ro&uri=true"\n'
+        "    def admit_existing_sqlite_store(cls, url):\n"
+        "        return create_engine(cls._sqlite_read_only_url(url))\n"
+    )
+    path = _LANDSCAPE_ADMISSION[0]
+    pins = {_LANDSCAPE_ADMISSION: _PINNED[_LANDSCAPE_ADMISSION]}
+    _assert_census(scan_connections(path, ast.parse(source)), pins)
+
+    variants = (
+        source.replace(quoted_path, "str(db_path)"),
+        source.replace("make_url(url)", "make_url('sqlite:///alternate.db')"),
+        source.replace("{uri_path}?mode=ro&immutable", "{db_path}?mode=ro&immutable"),
+        source.replace("{uri_path}?mode=ro&uri=true", "{db_path}?mode=ro&uri=true"),
+        source.replace("?mode=ro&immutable", "#fragment?mode=ro&immutable"),
+        source.replace("?mode=ro&uri=true", "?mode=ro&uri=true&tag=a?b"),
+    )
+    for variant in variants:
+        with pytest.raises(AssertionError, match="pinned READ-ONLY, scanner proved read-only=False"):
+            _assert_census(scan_connections(path, ast.parse(variant)), pins)
 
 
 def test_unrelated_connect_is_not_a_connection_site() -> None:
