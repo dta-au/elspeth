@@ -63,13 +63,18 @@ def commit(repo, message):
     return git(repo, "rev-parse", "HEAD")
 
 
-def fixture_repo(d):
+def init_repo(d):
     repo = d / "repo"
     repo.mkdir()
     git(repo, "init", "-q")
     git(repo, "config", "--local", "user.name", "Booking Fixture")
     git(repo, "config", "--local", "user.email", "fixture@example.invalid")
     git(repo, "config", "--local", "commit.gpgsign", "false")
+    return repo
+
+
+def fixture_repo(d):
+    repo = init_repo(d)
     files = {
         ALPHA: "def f():\n    return 1\n",
         CORE_INIT: "from .alpha import f as public_f\nfrom elspeth.other import thing\n",
@@ -131,7 +136,7 @@ def fixture_repo(d):
     return repo, base, tip
 
 
-def run(tool, repo, base, tip, selected=(INTEGRATION,), *, collect=False, env=None, legs=(), runner=None):
+def run(tool, repo, base, tip, selected=(INTEGRATION,), *, collect=False, env=None, legs=(), runner=None, timeout=None):
     command = [sys.executable, tool, "--repo", repo, "--base", base, "--tip", tip]
     if selected is not None:
         selection = repo.parent / "selection.txt"
@@ -143,7 +148,7 @@ def run(tool, repo, base, tip, selected=(INTEGRATION,), *, collect=False, env=No
         command.extend(("--runner", runner))
     if collect:
         command.append("--collect")
-    return subprocess.run(command, capture_output=True, text=True, env=env)
+    return subprocess.run(command, capture_output=True, text=True, env=env, timeout=timeout)
 
 
 def section(out, heading):
@@ -156,6 +161,15 @@ def section(out, heading):
 
 def outcome(result, ok):
     return ok, f"exit {result.returncode}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def legacy_summary(out):
+    # Existing assertions still check the original fields and any trailing backlog count.
+    return re.sub(
+        r", src-route missing [0-9]+ \(hops=1 [0-9]+, deeper [0-9]+\)(?=(?:, backlog shapes [0-9]+)?$)",
+        "",
+        out.rstrip(),
+    )
 
 
 def backlog_matches(result, *expected):
@@ -244,7 +258,7 @@ def c_missing_patcher(tool, d):
         not any(line.startswith("  MISSING ") for line in section(result.stdout, "DIRECT"))
         and f"  MISSING {PATCHER}:3 patches '{MODULE}.f' -> {MODULE}" in section(result.stdout, "PATCH-TARGET")
         and f"  {PATCHER}: 3" in section(result.stdout, "AST TEST COUNTS")
-        and result.stdout.strip().endswith(
+        and legacy_summary(result.stdout).endswith(
             ", patch-target missing 1, package-exec missing 2, package-exec blocking missing 0, legs over cap 0"
         )
     )
@@ -275,7 +289,7 @@ def c_direct_also_patches(tool, d):
         and f"    {DIRECT}:9 also patches '{MODULE}.f' -> {MODULE}" in direct
         and f"    {DIRECT}:11 also patches '{MODULE}.g' -> {MODULE}" in direct
         and not any(DIRECT in line for line in section(result.stdout, "PATCH-TARGET"))
-        and result.stdout.strip().endswith(
+        and legacy_summary(result.stdout).endswith(
             ", patch-target missing 0, package-exec missing 2, package-exec blocking missing 0, legs over cap 0"
         )
     )
@@ -313,7 +327,7 @@ def c_unparseable(tool, d):
     tip = commit(repo, "add invalid Python")
     result = run(tool, repo, base, tip)
     ok = f"UNPARSEABLE {bad}:" in result.stdout and "invalid syntax" in result.stdout
-    summary = result.stdout.strip().endswith(
+    summary = legacy_summary(result.stdout).endswith(
         "unparseable 1, patch-target missing 2, package-exec missing 2, package-exec blocking missing 0, legs over cap 0"
     )
     return outcome(result, result.returncode == 3 and ok and summary)
@@ -765,7 +779,7 @@ def c_package_exec_information(tool, d):
         and not any(PATCHER in line for line in package_exec)
         and "  AREA tests/unit: 2 total, 1 missing" in package_exec
         and section(result.stdout, "AST TEST COUNTS") == ["AST TEST COUNTS: 0"]
-        and result.stdout.rstrip().endswith(", package-exec missing 1, package-exec blocking missing 0, legs over cap 0")
+        and legacy_summary(result.stdout).endswith(", package-exec missing 1, package-exec blocking missing 0, legs over cap 0")
     )
     return outcome(result, result.returncode == 0 and ok)
 
@@ -794,7 +808,7 @@ def c_star_initializer(tool, d):
         and section(result.stdout, "DIRECT") == ["DIRECT: 0"]
         and f"  BLOCKING (undecidable example) MISSING {test} -> {initializer} -> example.alpha" in entries
         and f"  BLOCKING (undecidable example) (undecidable idle) MISSING {upstream} -> src/gateway/__init__.py -> example.alpha" in entries
-        and result.stdout.rstrip().endswith(", package-exec blocking missing 2, legs over cap 0")
+        and legacy_summary(result.stdout).endswith(", package-exec blocking missing 2, legs over cap 0")
     )
     return outcome(result, result.returncode == 1 and ok)
 
@@ -820,7 +834,7 @@ def c_undecidable_without_touch_route(tool, d):
         and section(missing.stdout, "DIRECT") == ["DIRECT: 0"]
         and f"  BLOCKING (undecidable api) MISSING {test} -> {initializer}" in section(missing.stdout, "PACKAGE-EXEC")
         and f"  BLOCKING (undecidable api) {test} -> {initializer}" in section(booked.stdout, "PACKAGE-EXEC")
-        and missing.stdout.rstrip().endswith(", package-exec blocking missing 1, legs over cap 0")
+        and legacy_summary(missing.stdout).endswith(", package-exec blocking missing 1, legs over cap 0")
     )
     return ok, "\n".join(outcome(result, ok)[1] for result in (missing, booked))
 
@@ -957,7 +971,7 @@ def c_lazy_exports(tool, d):
         and no_change.returncode == 4
         and section(unbound.stdout, "DIRECT") == ["DIRECT: 0"]
         and f"  BLOCKING (lazy name p.calculate unbound) MISSING {test} -> {initializer}" in section(unbound.stdout, "PACKAGE-EXEC")
-        and unbound.stdout.rstrip().endswith(", package-exec blocking missing 1, legs over cap 0")
+        and legacy_summary(unbound.stdout).endswith(", package-exec blocking missing 1, legs over cap 0")
         and f"  MISSING {test} -> p.impl" in direct
         and "    via re-export p.calculate -> p.impl" in direct
         and "lazy name" not in bound.stdout
@@ -1169,7 +1183,7 @@ def side_effect_outcome(result, expected, *, booked=False):
         result.returncode == blocking_missing
         and effects == reported
         and f"  {status}{BETA_ROUTE}" in section(result.stdout, "PACKAGE-EXEC")
-        and result.stdout.rstrip().endswith(f", package-exec blocking missing {blocking_missing}, legs over cap 0"),
+        and legacy_summary(result.stdout).endswith(f", package-exec blocking missing {blocking_missing}, legs over cap 0"),
     )
 
 
@@ -1449,7 +1463,7 @@ def cap_control(tool, d, *, count, cap, origin="run.conf", config="MAXPATHS=60\n
         result.returncode == over_cap
         and f"RUNNER CAP: {cap} (from {origin})" in lines
         and flags == expected
-        and result.stdout.rstrip().endswith(f", legs over cap {over_cap}"),
+        and legacy_summary(result.stdout).endswith(f", legs over cap {over_cap}"),
     )
 
 
@@ -1502,7 +1516,7 @@ def c_leg_per_call(tool, d):
             result,
             result.returncode == len(expected)
             and flags == expected
-            and result.stdout.rstrip().endswith(f", legs over cap {len(expected)}"),
+            and legacy_summary(result.stdout).endswith(f", legs over cap {len(expected)}"),
         )
         details.append(detail)
         if not ok:
@@ -1520,7 +1534,7 @@ def c_leg_over_cap_no_source_change(tool, d):
         result.returncode == 1
         and f"LEG-OVER-CAP {leg}: 61 paths > cap 60" in result.stdout.splitlines()
         and "no src modules touched" in result.stdout
-        and result.stdout.rstrip().endswith(", legs over cap 1"),
+        and legacy_summary(result.stdout).endswith(", legs over cap 1"),
     )
 
 
@@ -1612,6 +1626,253 @@ def c_leg_without_runner(tool, d):
     leg = write_leg(d, "leg.txt", BOOKED)
     result = run(tool, *repo, None, legs=(leg,))
     return outcome(result, result.returncode == 2 and "--leg requires --runner" in result.stderr)
+
+
+def src_route_repo(d, files, *, delete_leaf=False):
+    repo = init_repo(d)
+    leaf = "src/alpha/leaf.py"
+    write(repo, "src/alpha/__init__.py", "")
+    write(repo, leaf, "value = 1\n")
+    write(repo, "src/alpha/mid.py", "from . import leaf\n")
+    write(repo, INTEGRATION, "def test_integration(): pass\n")
+    for path, content in files.items():
+        write(repo, path, content)
+    base = commit(repo, "add alpha routes")
+    if delete_leaf:
+        git(repo, "rm", "--", leaf)
+    else:
+        write(repo, leaf, "value = 2\n")
+    return repo, base, commit(repo, "change alpha leaf")
+
+
+def c_src_route_one_hop(tool, d):
+    test = "tests/unit/test_mid.py"
+    repo = src_route_repo(d, {test: "import alpha.mid\n"})
+    missing = run(tool, *repo)
+    booked = run(tool, *repo, (test,))
+    entry = f"{test} hops=1 carrier=alpha.mid route={test} -> alpha.mid -> alpha.leaf"
+    ok = section(missing.stdout, "SRC-ROUTE") == [
+        "SRC-ROUTE: 1 (hops=1 1, deeper 0)",
+        "  CARRIER alpha.mid: 1 tests, 1 missing",
+        f"  MISSING {entry}",
+        "  AREA tests/unit: 1 total, 1 missing",
+    ] and section(booked.stdout, "SRC-ROUTE") == [
+        "SRC-ROUTE: 1 (hops=1 1, deeper 0)",
+        "  CARRIER alpha.mid: 1 tests, 0 missing",
+        f"  {entry}",
+        "  AREA tests/unit: 1 total, 0 missing",
+    ]
+    return ok, "\n".join(outcome(result, ok)[1] for result in (missing, booked))
+
+
+def c_src_route_second_root(tool, d):
+    test = "tests/unit/test_beta_mid.py"
+    files = {
+        test: "import beta.mid\n",
+        "elspeth-lints/src/beta/__init__.py": "",
+        "elspeth-lints/src/beta/mid.py": "import alpha.leaf\n",
+    }
+    result = run(tool, *src_route_repo(d, files))
+    entry = f"  MISSING {test} hops=1 carrier=beta.mid route={test} -> beta.mid -> alpha.leaf"
+    return outcome(result, result.returncode == 0 and entry in section(result.stdout, "SRC-ROUTE"))
+
+
+def c_src_route_deeper(tool, d):
+    test = "tests/unit/test_a.py"
+    files = {
+        test: "import alpha.a\n",
+        "src/alpha/a.py": "from . import c, b\n",
+        "src/alpha/b.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from . import leaf\n",
+        "src/alpha/c.py": "def load():\n    from . import leaf\n",
+    }
+    result = run(tool, *src_route_repo(d, files, delete_leaf=True))
+    return outcome(
+        result,
+        "  DELETED src/alpha/leaf.py" in result.stdout.splitlines()
+        and section(result.stdout, "SRC-ROUTE")
+        == [
+            "SRC-ROUTE: 1 (hops=1 0, deeper 1)",
+            "  CARRIER alpha.a: 1 tests, 1 missing",
+            f"  MISSING {test} hops=2 carrier=alpha.a route={test} -> alpha.a -> alpha.b -> alpha.leaf",
+            "  AREA tests/unit: 1 total, 1 missing",
+        ],
+    )
+
+
+def c_src_route_sibling(tool, d):
+    positive = "tests/unit/test_mid.py"
+    negative = "tests/unit/test_gamma.py"
+    files = {
+        positive: "import alpha.mid\n",
+        negative: "import alpha.gamma\n",
+        "src/alpha/gamma.py": "value = 1\n",
+    }
+    result = run(tool, *src_route_repo(d, files))
+    entries = section(result.stdout, "SRC-ROUTE")
+    return outcome(result, any(positive in line for line in entries) and all(negative not in line for line in entries))
+
+
+def c_src_route_cycle(tool, d):
+    mid_test = "tests/unit/test_mid.py"
+    other_test = "tests/unit/test_other.py"
+    files = {
+        mid_test: "import alpha.mid\n",
+        other_test: "import alpha.other\n",
+        "src/alpha/mid.py": "from . import other, leaf\n",
+        "src/alpha/other.py": "from . import mid\n",
+    }
+    repo = src_route_repo(d, files)
+    try:
+        result = run(tool, *repo, timeout=30)
+    except subprocess.TimeoutExpired:
+        return False, "booking_check did not finish scanning the source cycle"
+    return outcome(
+        result,
+        result.returncode == 0
+        and section(result.stdout, "SRC-ROUTE")
+        == [
+            "SRC-ROUTE: 2 (hops=1 1, deeper 1)",
+            "  CARRIER alpha.mid: 1 tests, 1 missing",
+            "  CARRIER alpha.other: 1 tests, 1 missing",
+            f"  MISSING {mid_test} hops=1 carrier=alpha.mid route={mid_test} -> alpha.mid -> alpha.leaf",
+            f"  MISSING {other_test} hops=2 carrier=alpha.other route={other_test} -> alpha.other -> alpha.mid -> alpha.leaf",
+            "  AREA tests/unit: 2 total, 2 missing",
+        ],
+    )
+
+
+def c_src_route_test_helper(tool, d):
+    test = "tests/unit/test_mid.py"
+    implicit = "tests/beta/test_mid.py"
+    files = {
+        test: "import tests.unit.helper\n",
+        "tests/unit/helper.py": "import alpha.mid\n",
+        implicit: "def test_mid(): pass\n",
+        "tests/beta/__init__.py": "import alpha.mid\n",
+    }
+    result = run(tool, *src_route_repo(d, files))
+    entries = section(result.stdout, "SRC-ROUTE")
+    explicit_entry = f"  MISSING {test} hops=2 carrier=alpha.mid route={test} -> tests.unit.helper -> alpha.mid -> alpha.leaf"
+    implicit_entry = f"  MISSING {implicit} hops=2 carrier=alpha.mid route={implicit} -> tests.beta -> alpha.mid -> alpha.leaf"
+    return outcome(result, explicit_entry in entries and implicit_entry in entries)
+
+
+def c_src_route_conftest(tool, d):
+    conftest = "tests/unit/conftest.py"
+    test = "tests/unit/test_beta.py"
+    repo = src_route_repo(
+        d,
+        {
+            conftest: "import alpha.mid\n",
+            test: "def test_beta(): pass\n",
+            "tests/unit/test_gamma.py": "def test_gamma(): pass\n",
+        },
+    )
+    missing = run(tool, *repo)
+    booked = run(tool, *repo, (test,))
+    entry = f"CONFTEST {conftest} hops=1 carrier=alpha.mid route={conftest} -> alpha.mid -> alpha.leaf"
+    ok = section(missing.stdout, "SRC-ROUTE") == [
+        "SRC-ROUTE: 1 (hops=1 1, deeper 0)",
+        "  CARRIER alpha.mid: 0 tests, 0 missing",
+        f"  MISSING {entry}",
+        "  AREA tests/unit: 1 total, 1 missing",
+    ] and section(booked.stdout, "SRC-ROUTE") == [
+        "SRC-ROUTE: 1 (hops=1 1, deeper 0)",
+        "  CARRIER alpha.mid: 0 tests, 0 missing",
+        f"  {entry}",
+        "  AREA tests/unit: 1 total, 0 missing",
+    ]
+    return ok, "\n".join(outcome(result, ok)[1] for result in (missing, booked))
+
+
+def c_src_route_conftest_precedence(tool, d):
+    conftest = "tests/unit/conftest.py"
+    test = "tests/unit/test_mid.py"
+    files = {
+        conftest: 'from unittest.mock import patch\nimport alpha.mid\npatch("alpha.leaf.value")\n',
+        test: "import alpha.mid\n",
+    }
+    result = run(tool, *src_route_repo(d, files))
+    entries = section(result.stdout, "SRC-ROUTE")
+    return outcome(
+        result,
+        result.returncode == 0
+        and f"  MISSING {conftest} -> alpha.leaf (governs tests/unit/)" in section(result.stdout, "CONFTEST")
+        and all(conftest not in line for line in entries)
+        and f"  MISSING {test} hops=1 carrier=alpha.mid route={test} -> alpha.mid -> alpha.leaf" in entries,
+    )
+
+
+def c_src_route_precedence(tool, d):
+    direct = "tests/unit/test_direct_beta.py"
+    package = "tests/unit/test_package_beta.py"
+    patch = "tests/unit/test_mid_patch.py"
+    one_hop = "tests/unit/test_mid_helper.py"
+    files = {
+        "src/beta/__init__.py": "from alpha.leaf import value as public\n",
+        direct: "from beta import public\n",
+        package: "import beta\n",
+        patch: 'import alpha.mid\npatch("alpha.leaf.value")\n',
+        one_hop: "import alpha.mid\nimport tests.unit.helper\n",
+        "tests/unit/helper.py": "import alpha.leaf\n",
+    }
+    result = run(tool, *src_route_repo(d, files))
+    return outcome(
+        result,
+        f"  MISSING {direct} -> alpha.leaf" in section(result.stdout, "DIRECT")
+        and f"  MISSING {package} -> src/beta/__init__.py -> alpha.leaf" in section(result.stdout, "PACKAGE-EXEC")
+        and f"  MISSING {patch}:2 patches 'alpha.leaf.value' -> alpha.leaf" in section(result.stdout, "PATCH-TARGET")
+        and f"  MISSING {one_hop} -> tests/unit/helper.py -> alpha.leaf" in section(result.stdout, "ONE-HOP")
+        and section(result.stdout, "SRC-ROUTE") == ["SRC-ROUTE: 0 (hops=1 0, deeper 0)"],
+    )
+
+
+def c_src_route_size(tool, d):
+    paths = [f"tests/unit/test_mid_{index:03d}.py" for index in range(201)]
+    result = run(tool, *src_route_repo(d, dict.fromkeys(paths, "import alpha.mid\n")))
+    entries = section(result.stdout, "SRC-ROUTE")
+    routes = [line for line in entries if line.startswith("  MISSING tests/")]
+    return outcome(
+        result,
+        f"SRC-ROUTE SIZE WARNING: {len(paths)} files; carriers: alpha.mid {len(paths)}" in result.stdout.splitlines()
+        and f"  CARRIER alpha.mid: {len(paths)} tests, {len(paths)} missing" in entries
+        and len(routes) == len(paths)
+        and routes == [f"  MISSING {path} hops=1 carrier=alpha.mid route={path} -> alpha.mid -> alpha.leaf" for path in paths],
+    )
+
+
+def c_src_route_summary(tool, d):
+    booked = "tests/unit/test_booked.py"
+    files = {
+        "tests/unit/test_mid.py": "import alpha.mid\n",
+        "tests/unit/test_other.py": "import alpha.other\n",
+        booked: "import alpha.mid\n",
+        "src/alpha/other.py": "from . import mid\n",
+    }
+    repo, base, tip = src_route_repo(d, files)
+    routed = run(tool, repo, base, tip, (booked,))
+    untouched = run(tool, repo, tip, tip)
+    ok = (
+        routed.returncode == 0
+        and untouched.returncode == 4
+        and not section(untouched.stdout, "SRC-ROUTE")
+        and routed.stdout.rstrip().endswith(", src-route missing 2 (hops=1 1, deeper 1)")
+        and untouched.stdout.rstrip().endswith(", src-route missing 0 (hops=1 0, deeper 0)")
+        and all(SUMMARY.fullmatch(legacy_summary(result.stdout.splitlines()[-1])) for result in (routed, untouched))
+    )
+    return ok, "\n".join(outcome(result, ok)[1] for result in (routed, untouched))
+
+
+def c_src_route_report_only(tool, d):
+    test = "tests/unit/test_mid.py"
+    result = run(tool, *src_route_repo(d, {test: "import alpha.mid\n"}))
+    entry = f"  MISSING {test} hops=1 carrier=alpha.mid route={test} -> alpha.mid -> alpha.leaf"
+    return outcome(
+        result,
+        result.returncode == 0
+        and entry in section(result.stdout, "SRC-ROUTE")
+        and section(result.stdout, "AST TEST COUNTS") == ["AST TEST COUNTS: 0"],
+    )
 
 
 CONTROLS = {
@@ -1712,6 +1973,18 @@ CONTROLS = {
         c_leg_repeated_raw_default,
         c_leg_runner_defaults,
         c_leg_without_runner,
+        c_src_route_one_hop,
+        c_src_route_second_root,
+        c_src_route_deeper,
+        c_src_route_sibling,
+        c_src_route_cycle,
+        c_src_route_test_helper,
+        c_src_route_conftest,
+        c_src_route_conftest_precedence,
+        c_src_route_precedence,
+        c_src_route_size,
+        c_src_route_summary,
+        c_src_route_report_only,
     )
 }
 CONTROLS.update(
@@ -2150,6 +2423,88 @@ MUTANTS = [
         "        if (inside_block or node in tree.body) and isinstance(node, (ast.Assign, ast.AnnAssign)):",
         "c_assignment_reexport",
     ),
+    (
+        "drop all source graph edges",
+        "            source_imports[package] = imported_modules(statements)",
+        "            source_imports[package] = set()",
+        "c_src_route_one_hop",
+    ),
+    (
+        "drop non-initializer source edges",
+        "            source_imports[package] = imported_modules(statements)",
+        "            source_imports[package] = imported_modules(statements) if is_initializer else set()",
+        "c_src_route_one_hop",
+    ),
+    (
+        "drop source graph edges from the second root",
+        "        if source_imports is not None and modules[package][0] == path:",
+        "        if source_imports is not None and path.startswith(SOURCE_ROOTS[0]) and modules[package][0] == path:",
+        "c_src_route_second_root",
+    ),
+    (
+        "count the terminal module as a hop",
+        "        hops = distances[module] - 1",
+        "        hops = distances[module]",
+        "c_src_route_deeper",
+    ),
+    (
+        "pick the last source carrier",
+        "for name in route[:-1] if name in source_imports",
+        "for name in reversed(route[:-1]) if name in source_imports",
+        "c_src_route_deeper",
+    ),
+    (
+        "expand routed conftests to directory tests",
+        "            entries[path] = hops, carrier, route",
+        "            entries[path] = hops, carrier, route\n"
+        '            if path.endswith("/conftest.py"):\n'
+        '                directory = path.rsplit("/", 1)[0] + "/"\n'
+        "                for test in test_imports:\n"
+        "                    if test.startswith(directory) and is_test_file(test):\n"
+        "                        entries[test] = hops, carrier, route",
+        "c_src_route_conftest",
+    ),
+    (
+        "suppress the source route size warning",
+        "    if len(entries) > SRC_ROUTE_WARN:",
+        "    if False:",
+        "c_src_route_size",
+    ),
+    (
+        "ignore source route precedence",
+        "if path in excluded or module not in parents:",
+        "if module not in parents:",
+        "c_src_route_precedence",
+    ),
+    (
+        "ignore conftest precedence for source routes",
+        "    excluded = direct.keys() | one_hop.keys() | conftests.keys() | patch_targets.keys() | package_exec.keys()",
+        "    excluded = direct.keys() | one_hop.keys() | patch_targets.keys() | package_exec.keys()",
+        "c_src_route_conftest_precedence",
+    ),
+    (
+        "drop the source route summary field",
+        "{src_route_suffix}{suffix}",
+        "{suffix}",
+        "c_src_route_summary",
+    ),
+    (
+        "treat source siblings as interchangeable",
+        "        for dependency in dependencies:\n            importers[dependency].add(module)",
+        '        packages = {name.rpartition(".")[0] for name in dependencies & source_imports.keys()}\n'
+        "        dependencies.update(\n"
+        '            name for name in source_imports.keys() - touched if name.rpartition(".")[0] in packages\n'
+        "        )\n"
+        "        for dependency in dependencies:\n"
+        "            importers[dependency].add(module)",
+        "c_src_route_sibling",
+    ),
+    (
+        "source route misses change the exit code",
+        "    return int(bool(missing_direct or missing_patch_targets or missing_blocking or legs_over_cap))",
+        "    return int(bool(missing_direct or missing_patch_targets or missing_blocking or legs_over_cap or any(src_route_missing)))",
+        "c_src_route_report_only",
+    ),
 ]
 
 
@@ -2172,14 +2527,16 @@ def test_mutant_is_caught(label, old, new, control, tmp_path):
     leg = write_leg(sanity, "full.txt", (*BOOKED, VIA_HELPER, INTEGRATION, DECOY, UNTOUCHED_NAME, PATCH_DECOY))
     baseline = run(TOOL, *repo, None, legs=(leg,), runner=runner)
     baseline_lines = baseline.stdout.splitlines()
-    assert baseline.returncode == 0 and baseline_lines and SUMMARY.fullmatch(baseline_lines[-1]), outcome(baseline, False)[1]
+    assert baseline.returncode == 0 and baseline_lines and SUMMARY.fullmatch(legacy_summary(baseline_lines[-1])), outcome(baseline, False)[
+        1
+    ]
 
     result = run(mutant, *repo, None, legs=(leg,), runner=runner)
     lines = result.stdout.splitlines()
     clean = (
         result.returncode == baseline.returncode
         and lines
-        and SUMMARY.fullmatch(lines[-1])
+        and SUMMARY.fullmatch(legacy_summary(lines[-1]))
         and not any(error in result.stderr for error in ("Traceback", "SyntaxError"))
     )
     ok, detail = outcome(result, clean)

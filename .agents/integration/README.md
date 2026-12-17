@@ -321,9 +321,21 @@ import of that test package and can serve as a helper.
   PATCH-TARGET files. A missing blocking entry gives exit 1 and contributes
   to `package-exec blocking missing` in the summary. Other PACKAGE-EXEC
   entries are informational.
+- **SRC-ROUTE** lists tests and conftests whose shortest import route to a
+  changed module passes through another source module. It covers files outside
+  DIRECT, ONE-HOP, CONFTEST, PATCH-TARGET and PACKAGE-EXEC. The report shows
+  test counts per carrier first. Each entry shows the hop count, the carrier
+  and the route. Hops count the modules between the test and the changed module.
+  The carrier is the first source module on the route. Each conftest appears
+  once. The report shows only the shortest route for each entry and lists
+  every entry. Above 200 entries, a size warning names the largest carriers.
+  This tier is informational and has no effect on the exit code. Imports under
+  `TYPE_CHECKING`, function-local imports and `from pkg import name` imports
+  can over-report routes. String or dynamic imports, plugin discovery,
+  `sys.path` changes and data read at run time are outside the scan.
 
-DIRECT, ONE-HOP, PATCH-TARGET and PACKAGE-EXEC show booked and unbooked
-entries and counts by area. `MISSING` marks the unbooked entries.
+DIRECT, ONE-HOP, PATCH-TARGET, PACKAGE-EXEC and SRC-ROUTE show booked and
+unbooked entries and counts by area. `MISSING` marks the unbooked entries.
 
 SIDE-EFFECT compares the top-level statements at the merge-base and TIP as
 multisets. Each identity combines an AST dump without locations and the
@@ -454,8 +466,10 @@ every booking until the shape is resolved or removed.
   is a source module or package at TIP.
 
 Each hit appears as `BACKLOG-SHAPE <id>: <path>:<line> <description>` and adds
-to `backlog shapes N` at the end of the summary. Any hit gives exit 3. Usage
-errors still give exit 2.
+to `backlog shapes N`. Any hit gives exit 3. Usage errors still give exit 2.
+
+Every summary shows `src-route missing x (hops=1 y, deeper z)` after
+`legs over cap N`. The optional `backlog shapes N` comes last.
 
 ### Imports, patches, and exit codes
 
@@ -483,7 +497,8 @@ counts without invoking pytest.
 - **0** means the diff touched source Python, every blocking file is booked,
   and all legs fit within the runner cap.
 - **1** means a DIRECT, PATCH-TARGET or blocking PACKAGE-EXEC file is missing,
-  or a leg exceeded the runner cap. ONE-HOP and CONFTEST are informational.
+  or a leg exceeded the runner cap. ONE-HOP, CONFTEST and SRC-ROUTE are
+  informational.
 - **2** means invalid arguments, a bad ref, a bad selection or leg file, or
   the wrong worktree for `--collect`.
 - **3** means a backlog shape, a symlink under `tests/` or a source root,
