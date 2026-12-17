@@ -333,6 +333,8 @@ export function ChatPanelContent({
   } = composer;
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const previousScrollSessionIdRef = useRef(activeSessionId);
+  const instantFollowPendingRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   // The docked chrome's scroll container (.chat-panel-dock) — named so the
   // proposal-arrival reveal can scroll IT, and only it. Mutable (| null)
@@ -422,24 +424,24 @@ export function ChatPanelContent({
       : [];
   }, [chatTurns, isComposing]);
 
-  const scrollTranscriptToEnd = useCallback(() => {
+  const scrollTranscriptToEnd = useCallback((behavior: ScrollBehavior) => {
     const container = scrollContainerRef.current;
     if (container === null) return;
     container.scrollTo({
       top: container.scrollHeight,
-      behavior: preferredScrollBehavior(),
+      behavior,
     });
   }, []);
 
   function scrollToBottom() {
-    scrollTranscriptToEnd();
+    scrollTranscriptToEnd(preferredScrollBehavior());
     setShowScrollButton(false);
   }
 
   // Track whether the user has scrolled up from the bottom
   function handleScroll() {
     const container = scrollContainerRef.current;
-    if (!container) return;
+    if (!container || messages.length === 0) return;
     const threshold = 40; // pixels from bottom
     const atBottom =
       container.scrollHeight - container.scrollTop - container.clientHeight <
@@ -531,15 +533,35 @@ export function ChatPanelContent({
     return rejection;
   }, [activeSessionId, composerProgress, messages, terminalComposerProgressRetired]);
 
-  // Auto-scroll to bottom when new messages arrive (unless user scrolled up).
-  // Empty sessions render template cards above the sentinel; scrolling to the
-  // bottom on first paint clips the top row of cards under the header.
+  // Reset the reused scroll container before following the new transcript.
+  useEffect(() => {
+    if (previousScrollSessionIdRef.current !== activeSessionId) {
+      previousScrollSessionIdRef.current = activeSessionId;
+      instantFollowPendingRef.current = true;
+    }
+    const container = scrollContainerRef.current;
+    if (container) container.scrollTop = 0;
+    setShowScrollButton(false);
+  }, [activeSessionId]);
+
+  // A refresh can clear the transcript without changing the active session.
+  useEffect(() => {
+    if (messages.length === 0) setShowScrollButton(false);
+  }, [messages.length]);
+
+  // Follow messages unless the user scrolled up. Empty sessions render
+  // template cards above the sentinel; scrolling to the bottom on first paint
+  // clips the top row of cards under the header, so an idle empty transcript
+  // stays at the top. A turn in progress is still followed.
   useEffect(() => {
     if (messages.length === 0 && !isComposing) return;
-    if (!showScrollButton) {
-      scrollTranscriptToEnd();
-    }
-  }, [messages, isComposing, showScrollButton, scrollTranscriptToEnd]);
+    if (showScrollButton) return;
+    // Jump on the first follow so scroll events never see an in-between offset.
+    // A switch to a session with a turn in progress publishes an empty transcript
+    // before its messages load, so only a follow with messages ends the jump.
+    scrollTranscriptToEnd(instantFollowPendingRef.current ? "auto" : preferredScrollBehavior());
+    if (messages.length > 0) instantFollowPendingRef.current = false;
+  }, [activeSessionId, messages, isComposing, showScrollButton, scrollTranscriptToEnd]);
 
   // Return focus to input when composing ends only if focus stayed in the
   // composer. Do not steal focus from proposal buttons, recovery actions, or
@@ -554,11 +576,6 @@ export function ChatPanelContent({
       inputRef.current?.focus();
     }
   }, [isComposing]);
-
-  // Reset scroll state when switching sessions
-  useEffect(() => {
-    setShowScrollButton(false);
-  }, [activeSessionId]);
 
 
 
@@ -933,7 +950,7 @@ export function ChatPanelContent({
       // Explicit send means user has returned to live conversation —
       // force-scroll to bottom and resume auto-scroll.
       setShowScrollButton(false);
-      scrollTranscriptToEnd();
+      scrollTranscriptToEnd(preferredScrollBehavior());
     },
     [sendMessage, scrollTranscriptToEnd],
   );
