@@ -97,6 +97,8 @@
 #   --stages LIST        see above (default: ruff,pytest)
 #   --workers N          xdist workers for the pytest stage (default 12; 8 if siblings)
 #   --root DIR           tree to gate (default: the git toplevel of the cwd)
+#                        --root is resolved physically (symlinks resolved,
+#                        like realpath)
 #   --log-dir DIR        parent directory for run directories
 #   --lints-strict       make a non-zero elspeth-lints exit fatal
 #   --pytest-args "..."  extra arguments appended to the pytest stage
@@ -116,7 +118,7 @@ usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 ORIG_ARGS=("$@")
 # Absolute path to this script: --detach re-executes it AFTER `cd "$ROOT"`, and a
 # relative $0 then points at a file the target tree may not have (it did not).
-SELF="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+SELF="$(CDPATH= cd -P -- "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 while [ $# -gt 0 ]; do
     case "$1" in
         --execute) EXECUTE=1 ;;
@@ -136,13 +138,35 @@ while [ $# -gt 0 ]; do
 done
 
 # --- resolve the tree --------------------------------------------------------
-if [ -z "$ROOT" ]; then ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "not in a git tree; pass --root" >&2; exit 2; }; fi
-ROOT="$(cd "$ROOT" && pwd -P)"
+say() { printf '%s\n' "$*"; }
+# Pytest expands variables in JUnit paths, and provenance uses newline-delimited paths.
+refuse_unsafe_path() {
+    if [[ "$1" == *'$'* || "$1" == *$'\n'* ]]; then
+        say "REFUSED     : the $2 path contains a '\$' or a newline, which the stage commands can't carry safely. Use a $2 path without them."
+        exit 2
+    fi
+}
+
+# Keep path newlines through command substitution and remove only the output delimiter.
+if [ -z "$ROOT" ]; then
+    ROOT="$(git rev-parse --show-toplevel 2>/dev/null && printf x)" || { echo "not in a git tree; pass --root" >&2; exit 2; }
+    ROOT="${ROOT%x}"
+    ROOT="${ROOT%$'\n'}"
+fi
+requested_root="$ROOT"
+ROOT="$(CDPATH= cd -P -- "$ROOT" >/dev/null && pwd -P && printf x)" || { printf 'cannot enter --root %s\n' "$requested_root" >&2; exit 2; }
+ROOT="${ROOT%x}"
+ROOT="${ROOT%$'\n'}"
+refuse_unsafe_path "$ROOT" checkout
+
+LOG_DIR="${LOG_DIR:-${ELSPETH_GATE_LOG_DIR:-$HOME/.pt/gates}}"
+refuse_unsafe_path "$LOG_DIR" "log directory"
+refuse_unsafe_path "$RUN_DIR" "run directory"
+
 cd "$ROOT"
 [ -f pyproject.toml ] && [ -d src/elspeth ] || { echo "$ROOT is not an ELSPETH tree" >&2; exit 2; }
 PY="$ROOT/.venv/bin/python"
 TREE_NAME="$(basename "$ROOT")"
-LOG_DIR="${LOG_DIR:-${ELSPETH_GATE_LOG_DIR:-$HOME/.pt/gates}}"
 
 IFS=',' read -r -a STAGE_LIST <<<"$STAGES"
 for s in "${STAGE_LIST[@]}"; do
@@ -152,7 +176,6 @@ has_stage() { local s; for s in "${STAGE_LIST[@]}"; do [ "$s" = "$1" ] && return
 
 # --- preflight ---------------------------------------------------------------
 REFUSE=0
-say() { printf '%s\n' "$*"; }
 PRE=""
 pre() { PRE+="$*"$'\n'; say "$*"; }
 
@@ -351,7 +374,7 @@ CMD_OF[contracts]="if ! census_base=\$(git merge-base HEAD refs/remotes/origin/m
 "echo 'Cannot resolve census base with git merge-base HEAD refs/remotes/origin/main' >&2; exit 1; fi; "\
 "$qPY scripts/check_contracts.py --census-base \"\$census_base\" && $qPY scripts/cicd/generate_skill_inventory.py --check"
 CMD_OF[lints]="ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing $qPY -m elspeth_lints.core.cli check --rules all --root src/elspeth"
-# CI's timing-job expression, verbatim (tests/unit/cicd/test_full_suite_timing_stage.py pins it to ci.yaml).
+# CI's timing-job expression, verbatim (tests/unit/scripts/test_full_suite_gate_execute.py pins it to ci.yaml).
 TIMING_MARKERS="not slow and not stress and not performance and not testcontainer and not live_provider and timing_sensitive"
 CMD_OF[pytest]="$qPY -m pytest tests/ -n $WORKERS -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-pytest --junitxml=<run-dir>/pytest-junit.xml $PYTEST_ARGS"
 CMD_OF[timing]="$qPY -m pytest tests/ -m '$TIMING_MARKERS' -n 0 -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-timing --junitxml=<run-dir>/timing-junit.xml"
@@ -385,7 +408,7 @@ if [ "$DETACH" = 1 ]; then
     for a in "${ORIG_ARGS[@]}"; do [ "$a" = "--detach" ] || CHILD_ARGS+=("$a"); done
     # A harness teardown kills the caller's process group; setsid puts the run in
     # its own so it survives. nohup + redirected stdio so nothing holds the tty.
-    setsid nohup "$SELF" "${CHILD_ARGS[@]}" --run-dir "$RUN_DIR" --workers "$WORKERS" \
+    setsid nohup "$SELF" "${CHILD_ARGS[@]}" --root "$ROOT" --run-dir "$RUN_DIR" --workers "$WORKERS" \
         >"$RUN_DIR/driver.log" 2>&1 </dev/null &
     CHILD=$!
     echo "$CHILD" >"$RUN_DIR/pid"

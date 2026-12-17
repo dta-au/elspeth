@@ -283,7 +283,7 @@ def test_gateway_image_scans_take_no_exceptions() -> None:
 def _assert_container_is_digest_pinned(job_name: str, job: dict[str, Any]) -> None:
     container = job["container"]
     image = container if isinstance(container, str) else container["image"]
-    matrix_match = re.fullmatch(r"\$\{\{ matrix\.([a-zA-Z0-9_-]+) }}", image)
+    matrix_match = re.fullmatch(r"\$\{\{\s*matrix\.([a-zA-Z0-9_-]+)\s*\}\}", image)
     if matrix_match is None:
         assert _DIGEST_IMAGE_RE.fullmatch(image), f"{job_name} container is mutable: {image}"
         return
@@ -338,7 +338,7 @@ def _resolved_setup_uv_inputs(workflow: dict[str, Any], name: str) -> list[str]:
             if not str(step.get("uses", "")).startswith(_SETUP_UV_PREFIX):
                 continue
             requested = str(step.get("with", {}).get(name, ""))
-            env_match = re.fullmatch(r"\$\{\{ env\.([a-zA-Z0-9_]+) }}", requested)
+            env_match = re.fullmatch(r"\$\{\{\s*env\.([a-zA-Z0-9_]+)\s*\}\}", requested)
             values.append(str(job_env.get(env_match.group(1), "")) if env_match is not None else requested)
     return values
 
@@ -373,6 +373,38 @@ def test_setup_uv_version_resolver_controls_direct_and_environment_versions() ->
 
     workflow["env"]["UV_VERSION"] = "0.5"
     assert not all(_EXACT_VERSION_RE.fullmatch(version) for version in _resolved_setup_uv_versions(workflow))
+
+
+_EXPRESSION_SPACINGS = pytest.mark.parametrize("pad", ["", " ", "  "], ids=["compact", "spaced", "double-spaced"])
+
+
+def _expression(pad: str, reference: str) -> str:
+    """A workflow expression with ``pad`` inside its braces, as GitHub accepts it with any spacing."""
+    return "${{" + pad + reference + pad + "}}"
+
+
+@_EXPRESSION_SPACINGS
+def test_setup_uv_version_resolver_reads_the_named_env_var_at_any_spacing(pad: str) -> None:
+    def resolved(reference: str) -> list[str]:
+        step = {"uses": _SETUP_UV_PREFIX + "a" * 40, "with": {"version": _expression(pad, reference)}}
+        return _resolved_setup_uv_versions({"env": {"UV_VERSION": "0.5.31", "OTHER": "0.0.1"}, "jobs": {"j": {"steps": [step]}}})
+
+    assert resolved("env.UV_VERSION") == ["0.5.31"]
+    assert resolved("env.OTHER") == ["0.0.1"], "the resolver must read the env var the expression names"
+
+
+@_EXPRESSION_SPACINGS
+def test_container_pin_validator_resolves_a_matrix_reference_at_any_spacing(pad: str) -> None:
+    def job(mapped_image: str) -> dict[str, Any]:
+        return {
+            "container": {"image": _expression(pad, "matrix.ci-container-image")},
+            "strategy": {"matrix": {"include": [{"ci-container-image": mapped_image}]}},
+        }
+
+    # A digest-pinned mapping passes only when the reference is resolved through the matrix.
+    _assert_container_is_digest_pinned("matrix", job("python:3.14-bookworm@sha256:" + "a" * 64))
+    with pytest.raises(AssertionError, match="matrix container is mutable"):
+        _assert_container_is_digest_pinned("matrix", job("python:3.14-bookworm"))
 
 
 def test_every_setup_uv_step_pins_the_binary_checksum() -> None:
