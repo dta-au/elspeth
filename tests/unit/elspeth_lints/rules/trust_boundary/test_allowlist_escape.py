@@ -321,3 +321,37 @@ def handler(payload):
     findings = tier_rule.scan_root(root, allowlist_dir_override=allowlist_dir)
     governance = sorted((finding.rule_id, finding.file_path) for finding in findings if finding.rule_id.startswith("allowlist."))
     assert governance == [("allowlist.expired_entry", "allowlist/honesty.yaml"), ("allowlist.stale_entry", "allowlist/honesty.yaml")]
+
+
+def test_tests_rule_reports_governance_paths_relative_to_explicit_repository_root(tmp_path: Path, monkeypatch) -> None:
+    repo_root = tmp_path
+    component = repo_root / "component"
+    root = component / "src" / "elspeth"
+    source = _write_source(
+        root,
+        "boundary.py",
+        """
+@trust_boundary(
+    tier=3,
+    source="external payload",
+    source_param="payload",
+    suppresses=("R1",),
+    invariant="raises ValueError on malformed payload",
+)
+def handler(payload):
+    return payload["x"]
+""",
+    )
+    raw = tests_rule.scan_root(root, repo_root=repo_root)
+    assert [finding.rule_id for finding in raw] == ["TBE1"]
+
+    # The scan and allowlist share component/ as their common directory.
+    allowlist_dir = component / "allowlist"
+    _write_signed_allowlist(allowlist_dir, finding=raw[0], source_file=source, expires=date(2000, 1, 1))
+    monkeypatch.setenv("ELSPETH_JUDGE_METADATA_HMAC_KEY", _TEST_HMAC_KEY)
+    findings = tests_rule.scan_root(root, repo_root=repo_root, allowlist_dir_override=allowlist_dir)
+    governance = sorted((finding.rule_id, finding.file_path) for finding in findings if finding.rule_id.startswith("allowlist."))
+    assert governance == [
+        ("allowlist.expired_entry", "component/allowlist/honesty.yaml"),
+        ("allowlist.stale_entry", "component/allowlist/honesty.yaml"),
+    ]

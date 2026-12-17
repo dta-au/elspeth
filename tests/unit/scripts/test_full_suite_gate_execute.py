@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -37,10 +38,12 @@ def _venv_uv() -> str:
     return next(line.split("=", 1)[1].strip() for line in cfg.splitlines() if line.startswith("uv ="))
 
 
-def _write_workflow(root: Path, uv_version: str) -> None:
+def _write_workflow(root: Path, uv_version: str, *, env: dict[str, str] | None = None) -> None:
     workflows = root / ".github" / "workflows"
     workflows.mkdir(parents=True, exist_ok=True)
+    env_header = f"env: {json.dumps(env)}\n" if env is not None else ""
     (workflows / "ci.yaml").write_text(
+        f"{env_header}"
         "jobs:\n"
         "  test:\n"
         "    runs-on: ubuntu-latest\n"
@@ -52,9 +55,9 @@ def _write_workflow(root: Path, uv_version: str) -> None:
     )
 
 
-def _tree(tmp_path: Path, test_body: str) -> Path:
+def _tree(tmp_path: Path, test_body: str, *, name: str = "tree") -> Path:
     """A committed tree the gate accepts: pyproject, both packages, a venv python and one test."""
-    root = tmp_path / "tree"
+    root = tmp_path / name
     for source, package in (("src", "elspeth"), ("elspeth-lints/src", "elspeth_lints")):
         (root / source / package).mkdir(parents=True)
         (root / source / package / "__init__.py").write_text("", encoding="utf-8")
@@ -83,10 +86,10 @@ def _tree(tmp_path: Path, test_body: str) -> Path:
     return root
 
 
-def _invoke_gate(root: Path, log_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _invoke_gate(root: Path, log_dir: Path, *args: str, script: Path = SCRIPT) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if k not in ("ELSPETH_JUDGE_METADATA_HMAC_KEY", "PYTHONPATH")}
     return subprocess.run(
-        [str(SCRIPT), "--workers", "0", "--root", str(root), "--log-dir", str(log_dir), *args],
+        [str(script), "--workers", "0", "--root", str(root), "--log-dir", str(log_dir), *args],
         capture_output=True,
         text=True,
         check=False,
@@ -95,8 +98,10 @@ def _invoke_gate(root: Path, log_dir: Path, *args: str) -> subprocess.CompletedP
     )
 
 
-def _gate(root: Path, log_dir: Path, *extra: str, stages: str = "pytest") -> tuple[subprocess.CompletedProcess[str], Path]:
-    result = _invoke_gate(root, log_dir, "--execute", "--stages", stages, *extra)
+def _gate(
+    root: Path, log_dir: Path, *extra: str, stages: str = "pytest", script: Path = SCRIPT
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    result = _invoke_gate(root, log_dir, "--execute", "--stages", stages, *extra, script=script)
     runs = sorted(log_dir.iterdir())
     assert len(runs) == 1, result.stdout + result.stderr
     return result, runs[0]
@@ -179,6 +184,52 @@ def test_passing_run_cleans_its_temp_and_writes_a_quiet_log(tmp_path: Path) -> N
     log = (run / "pytest.log").read_text(encoding="utf-8")
     assert "PASSED" not in log  # -v would print one PASSED line per test
     assert (run / "pytest-junit.xml").is_file()
+
+
+@pytest.mark.parametrize(
+    ("name", "unquote_interpreter"),
+    [
+        pytest.param("tree with space", False, id="space"),
+        pytest.param("tree[1]", False, id="brackets"),
+        pytest.param("tree[1]", True, id="unquoted-interpreter-mutant"),
+    ],
+)
+def test_pytest_stage_uses_the_preflighted_interpreter(tmp_path: Path, name: str, unquote_interpreter: bool) -> None:
+    record = tmp_path / "stage-interpreter"
+    root = _tree(
+        tmp_path,
+        f"""\
+import sys
+from pathlib import Path
+
+def test_paths(pytestconfig):
+    Path({str(record)!r}).write_text(sys.executable, encoding="utf-8")
+    assert pytestconfig.getini("pythonpath") == [Path.cwd() / "src", Path.cwd() / "elspeth-lints" / "src"]
+""",
+        name=name,
+    ).resolve()
+    # The unquoted bracket path expands to this executable. Let it exit zero so
+    # only the interpreter record distinguishes that run from the preflighted one.
+    sibling_python = root.with_name("tree1") / ".venv" / "bin" / "python"
+    sibling_python.parent.mkdir(parents=True)
+    sibling_python.write_text(f'#!/bin/bash\nprintf "%s" "$0" > {shlex.quote(str(record))}\n', encoding="utf-8")
+    sibling_python.chmod(0o700)
+
+    script = SCRIPT
+    if unquote_interpreter:
+        source = SCRIPT.read_text(encoding="utf-8")
+        quoted = 'CMD_OF[pytest]="$qPY -m pytest '
+        assert source.count(quoted) == 1
+        script = tmp_path / SCRIPT.name
+        script.write_text(source.replace(quoted, 'CMD_OF[pytest]="$PY -m pytest ', 1), encoding="utf-8")
+        script.chmod(0o700)
+
+    result, run = _gate(root, tmp_path / "logs", script=script)
+    assert result.returncode == 0, result.stdout + result.stderr + (run / "pytest.log").read_text(encoding="utf-8")
+    assert f"provenance  : elspeth -> {root / 'src/elspeth/__init__.py'}" in result.stdout
+    preflighted_python = root / ".venv" / "bin" / "python"
+    expected_python = sibling_python if unquote_interpreter else preflighted_python
+    assert record.read_text(encoding="utf-8") == str(expected_python)
 
 
 def test_failing_run_keeps_its_basetemp(tmp_path: Path) -> None:
@@ -377,10 +428,37 @@ def test_a_venv_built_by_another_uv_than_ci_is_refused(tmp_path: Path) -> None:
     assert result.returncode == 2, result.stdout + result.stderr
     refusal = next(line for line in result.stdout.splitlines() if line.startswith("REFUSED     : uv toolchain:"))
     assert f"built by uv {_venv_uv()}" in refusal and "ci.yaml:test=0.0.1" in refusal
+    assert "Rebuild the venv with the uv CI installs (0.0.1), or align the workflow pins" in refusal
 
 
-def test_the_uv_toolchain_line_records_the_match(tmp_path: Path) -> None:
+@pytest.mark.parametrize("requested", ["${{env.UV_VERSION}}", "${{ env.UV_VERSION }}", "${{  env.UV_VERSION  }}"])
+def test_uv_toolchain_resolves_env_expressions(tmp_path: Path, requested: str) -> None:
     root = _tree(tmp_path, PASSING)
+    uv_version = _venv_uv()
+    _write_workflow(root, requested, env={"UV_VERSION": uv_version})
+    _git(root, "commit", "--quiet", "-am", "pin uv through workflow env")
+    result = _invoke_gate(root, tmp_path / "logs", "--stages", "pytest")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"uv toolchain: venv built by uv {uv_version} = all 1 setup-uv steps" in result.stdout
+
+
+@pytest.mark.parametrize("other_version", ["0.0.1", None], ids=["different", "unset"])
+def test_uv_toolchain_checks_the_named_env_var(tmp_path: Path, other_version: str | None) -> None:
+    root = _tree(tmp_path, PASSING)
+    env = {"UV_VERSION": _venv_uv()}
+    if other_version is not None:
+        env["OTHER"] = other_version
+    _write_workflow(root, "${{env.OTHER}}", env=env)
+    _git(root, "commit", "--quiet", "-am", "pin uv through another env name")
+    result = _invoke_gate(root, tmp_path / "logs", "--stages", "pytest")
+    assert result.returncode == 2, result.stdout + result.stderr
+    refusal = next(line for line in result.stdout.splitlines() if line.startswith("REFUSED     : uv toolchain:"))
+    assert f"ci.yaml:test={other_version or 'unset'}." in refusal
+
+
+@pytest.mark.parametrize("name", ["tree", "tree[1]"], ids=["plain", "brackets"])
+def test_the_uv_toolchain_line_records_the_match(tmp_path: Path, name: str) -> None:
+    root = _tree(tmp_path, PASSING, name=name)
     result = _invoke_gate(root, tmp_path / "logs", "--stages", "pytest")
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"uv toolchain: venv built by uv {_venv_uv()} = all 1 setup-uv steps" in result.stdout

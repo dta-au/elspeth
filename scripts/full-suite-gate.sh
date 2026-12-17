@@ -217,7 +217,7 @@ for path in (os.path.join(workflows, n) for n in names):
             if not str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
                 continue
             requested = str((step.get("with") or {}).get("version", ""))
-            ref = re.fullmatch(r"\$\{\{ env\.([A-Za-z0-9_]+) }}", requested)
+            ref = re.fullmatch(r"\$\{\{\s*env\.([A-Za-z0-9_]+)\s*\}\}", requested)
             pins.append((os.path.basename(path), name, str(env.get(ref[1], "")) if ref else requested))
 if not pins:
     sys.exit("no setup-uv step under .github/workflows")
@@ -339,18 +339,23 @@ fi
 
 # --- the commands ------------------------------------------------------------
 RUFF_PATHS=(src/ tests/ scripts/ examples/ elspeth-lints/src/)
+qROOT=$(printf %q "$ROOT")
+qPY=$(printf %q "$PY")
+# Keep one -o argument for Bash, with separately quoted paths for pytest's shlex.split.
+pytest_root=${ROOT//\'/\'\\\'\'}
+qPythonpath=$(printf %q "pythonpath='$pytest_root/src' '$pytest_root/elspeth-lints/src'")
 declare -A CMD_OF=()
-CMD_OF[ruff]="$ROOT/.venv/bin/ruff check ${RUFF_PATHS[*]} && $ROOT/.venv/bin/ruff format --check ${RUFF_PATHS[*]}"
-CMD_OF[mypy]="$ROOT/.venv/bin/mypy src/ elspeth-lints/src/"
+CMD_OF[ruff]="$qROOT/.venv/bin/ruff check ${RUFF_PATHS[*]} && $qROOT/.venv/bin/ruff format --check ${RUFF_PATHS[*]}"
+CMD_OF[mypy]="$qROOT/.venv/bin/mypy src/ elspeth-lints/src/"
 CMD_OF[contracts]="if ! census_base=\$(git merge-base HEAD refs/remotes/origin/main 2>/dev/null) || [ -z \"\$census_base\" ]; then "\
 "echo 'Cannot resolve census base with git merge-base HEAD refs/remotes/origin/main' >&2; exit 1; fi; "\
-"$PY scripts/check_contracts.py --census-base \"\$census_base\" && $PY scripts/cicd/generate_skill_inventory.py --check"
-CMD_OF[lints]="ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing $PY -m elspeth_lints.core.cli check --rules all --root src/elspeth"
+"$qPY scripts/check_contracts.py --census-base \"\$census_base\" && $qPY scripts/cicd/generate_skill_inventory.py --check"
+CMD_OF[lints]="ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing $qPY -m elspeth_lints.core.cli check --rules all --root src/elspeth"
 # CI's timing-job expression, verbatim (tests/unit/cicd/test_full_suite_timing_stage.py pins it to ci.yaml).
 TIMING_MARKERS="not slow and not stress and not performance and not testcontainer and not live_provider and timing_sensitive"
-CMD_OF[pytest]="$PY -m pytest tests/ -n $WORKERS -o 'pythonpath=$ROOT/src $ROOT/elspeth-lints/src' -q -rfE --basetemp=<run-dir>/bt-pytest --junitxml=<run-dir>/pytest-junit.xml $PYTEST_ARGS"
-CMD_OF[timing]="$PY -m pytest tests/ -m '$TIMING_MARKERS' -n 0 -o 'pythonpath=$ROOT/src $ROOT/elspeth-lints/src' -q -rfE --basetemp=<run-dir>/bt-timing --junitxml=<run-dir>/timing-junit.xml"
-CMD_OF[testcontainer]="$PY -m pytest tests/ -m testcontainer -n 0 -o 'pythonpath=$ROOT/src $ROOT/elspeth-lints/src' -q -rfE --basetemp=<run-dir>/bt-testcontainer --junitxml=<run-dir>/testcontainer-junit.xml"
+CMD_OF[pytest]="$qPY -m pytest tests/ -n $WORKERS -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-pytest --junitxml=<run-dir>/pytest-junit.xml $PYTEST_ARGS"
+CMD_OF[timing]="$qPY -m pytest tests/ -m '$TIMING_MARKERS' -n 0 -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-timing --junitxml=<run-dir>/timing-junit.xml"
+CMD_OF[testcontainer]="$qPY -m pytest tests/ -m testcontainer -n 0 -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-testcontainer --junitxml=<run-dir>/testcontainer-junit.xml"
 
 say
 say "commands (PYTHONPATH=$ROOT/src:$ROOT/elspeth-lints/src and TMPDIR=<run-dir>/tmp exported for every stage):"
@@ -563,9 +568,10 @@ run_stage() { # run_stage <name> <fatal 0|1> <command string>
     OBSERVED_STAGE_RC="UNKNOWN"
 }
 
+qRunDir=$(printf %q "$RUN_DIR")
 for s in "${STAGE_LIST[@]}"; do
     fatal=1; [ "$s" = lints ] && [ "$LINTS_STRICT" = 0 ] && fatal=0
-    cmd="${CMD_OF[$s]//<run-dir>/$RUN_DIR}"
+    cmd="${CMD_OF[$s]//<run-dir>/"$qRunDir"}"
     run_stage "$s" "$fatal" "$cmd"
 done
 
