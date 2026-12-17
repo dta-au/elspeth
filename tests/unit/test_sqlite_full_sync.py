@@ -14,6 +14,9 @@ from elspeth.core.rate_limit.limiter import RateLimiter
 from elspeth.web import azure_container_apps_acceptance, doctor, readiness
 from elspeth.web.auth import local, local_schema
 from elspeth.web.schema_probe import SchemaState
+from tests.fixtures.sqlite_sync import sqlite_starts_at_normal_sync as sqlite_starts_at_normal_sync
+
+pytestmark = pytest.mark.usefixtures("sqlite_starts_at_normal_sync")
 
 
 def _assert_full_sync(connection: sqlite3.Connection) -> None:
@@ -28,6 +31,11 @@ def _check_full_sync_and_negative_control(connection: sqlite3.Connection) -> Non
             _assert_full_sync(connection)
     finally:
         connection.execute("PRAGMA synchronous=FULL")
+
+
+def test_plain_sqlite_connection_starts_at_normal_sync() -> None:
+    with closing(sqlite3.connect(":memory:")) as connection:
+        assert connection.execute("PRAGMA synchronous").fetchone() == (1,)
 
 
 def test_persistent_rate_limiter_connection_has_full_sync(tmp_path: Path) -> None:

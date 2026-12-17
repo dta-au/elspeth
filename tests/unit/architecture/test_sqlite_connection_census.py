@@ -1,4 +1,10 @@
-"""Census of SQLite connection opens, engine construction and FULL listeners."""
+"""Census of SQLite connection opens, engine construction and FULL listeners.
+
+Recognises direct calls, import aliases, simple assignments (including annotated
+aliases), the injected factory fallback, explicit creators and connect listeners.
+Indirect calls through partial, getattr or re-exports are outside this syntactic
+scan. Behavioural readbacks verify connection state.
+"""
 
 from __future__ import annotations
 
@@ -20,6 +26,8 @@ SiteKey = tuple[str, str, str, int]
 _NATIVE = {
     "sqlite3.connect": "sqlite3.connect",
     "sqlite3.dbapi2.connect": "sqlite3.connect",
+    "sqlite3.Connection": "sqlite3.Connection",
+    "sqlite3.dbapi2.Connection": "sqlite3.Connection",
     "_sqlite3.connect": "sqlite3.connect",
     "sqlcipher3.connect": "sqlcipher3.connect",
     "sqlcipher3.dbapi2.connect": "sqlcipher3.connect",
@@ -37,6 +45,7 @@ _FACTORIES = {
 }
 _LISTENER_APIS = {"sqlalchemy.event.listen", "sqlalchemy.event.listens_for"}
 _CAPTURE_LOCAL_AUTH = ("web/_aws_ecs_acceptance/capture.py", "verify_local_auth", "sqlite3.connect", 1)
+_LOCAL_AUTH_READ_ONLY = ("web/auth/local.py", "_connect_owner_only_database", "sqlite3.connect", 1)
 _LANDSCAPE_ADMISSION = ("core/landscape/database.py", "LandscapeDB.admit_existing_sqlite_store", "create_engine", 1)
 
 
@@ -99,20 +108,55 @@ def _read_only_uri(uri: str, *, engine_url: bool) -> bool:
     return path.startswith("file:")
 
 
-def _capture_local_auth_uri(database: ast.expr, owner: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.expr:
-    """Resolve verify_local_auth's URI only from its single preceding assignment."""
-    if not isinstance(database, ast.Name) or database.id != "uri":
-        return database
+def _single_assignment(scope: ast.FunctionDef | ast.AsyncFunctionDef | ast.Try, name: str, before: int) -> ast.expr | None:
+    """Find one binding written in the scope's body before use."""
     writes = [
-        node
-        for node in ast.walk(owner)
-        if isinstance(node, ast.Name) and node.id == database.id and isinstance(node.ctx, (ast.Store, ast.Del))
+        node for node in ast.walk(scope) if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del))
     ]
     if len(writes) == 1:
-        for statement in owner.body:
-            if isinstance(statement, ast.Assign) and statement.targets == writes and statement.lineno < database.lineno:
+        for statement in scope.body:
+            if isinstance(statement, ast.Assign) and statement.targets == writes and statement.lineno < before:
                 return statement.value
-    return database
+    return None
+
+
+def _pinned_read_only_uri(node: ast.expr | None, *expressions: str, engine_url: bool = False) -> bool:
+    if not isinstance(node, ast.JoinedStr):
+        return False
+    formatted = [part for part in node.values if isinstance(part, ast.FormattedValue)]
+    if any(part.conversion != -1 or part.format_spec is not None for part in formatted):
+        return False
+    if tuple(ast.unparse(part.value) for part in formatted) != expressions:
+        return False
+    template = _literal_uri(node)
+    if "#" in template or template.count("?") != 1:
+        return False
+    if engine_url:
+        if not template.startswith("{}:///file:"):
+            return False
+        template = "sqlite" + template.removeprefix("{}")
+    return _read_only_uri(template, engine_url=engine_url)
+
+
+def _capture_local_auth_uri(database: ast.expr, owner: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Check verify_local_auth's single preceding URI assignment."""
+    if not isinstance(database, ast.Name) or database.id != "uri":
+        return False
+    template = _single_assignment(owner, "uri", database.lineno)
+    return _pinned_read_only_uri(template, "quote(str(auth_db.resolve()), safe='/')")
+
+
+def _local_auth_read_only_uri(database: ast.expr, owner: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Check the URI path is constructed from the open descriptor."""
+    descriptor_scope = next((statement for statement in owner.body if isinstance(statement, ast.Try)), None)
+    if descriptor_scope is None:
+        return False
+    path = _single_assignment(descriptor_scope, "connection_path", database.lineno)
+    return (
+        path is not None
+        and ast.unparse(path) == "str(descriptor_root / str(descriptor))"
+        and _pinned_read_only_uri(database, "connection_path")
+    )
 
 
 def _landscape_read_only_url(database: ast.expr, helper: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -130,12 +174,17 @@ def _landscape_read_only_url(database: ast.expr, helper: ast.FunctionDef | ast.A
         and statement.body[0].value.id == "url"
     }
     sqlite_returns = [node for node in ast.walk(helper) if isinstance(node, ast.Return) and node not in non_sqlite_returns]
-    return bool(sqlite_returns) and all(
-        isinstance(node.value, ast.JoinedStr)
-        and isinstance(node.value.values[0], ast.FormattedValue)
-        and _dotted(node.value.values[0].value) == "parsed.drivername"
-        and _read_only_uri("sqlite" + _literal_uri(node.value).removeprefix("{}"), engine_url=True)
-        for node in sqlite_returns
+    if not sqlite_returns:
+        return False
+    first_return = min(node.lineno for node in sqlite_returns)
+    parsed = _single_assignment(helper, "parsed", first_return)
+    path = _single_assignment(helper, "uri_path", first_return)
+    return (
+        parsed is not None
+        and ast.unparse(parsed) == "make_url(url)"
+        and path is not None
+        and ast.unparse(path) == "quote(str(db_path), safe='/:')"
+        and all(_pinned_read_only_uri(node.value, "parsed.drivername", "uri_path", engine_url=True) for node in sqlite_returns)
     )
 
 
@@ -149,7 +198,9 @@ def _is_read_only(call: ast.Call, key: SiteKey, functions: dict[str, ast.Functio
         if database is None or not isinstance(uri, ast.Constant) or uri.value is not True:
             return False
         if key == _CAPTURE_LOCAL_AUTH:
-            database = _capture_local_auth_uri(database, functions[key[1]])
+            return _capture_local_auth_uri(database, functions[key[1]])
+        if key == _LOCAL_AUTH_READ_ONLY:
+            return _local_auth_read_only_uri(database, functions[key[1]])
         return _read_only_uri(_literal_uri(database), engine_url=False)
     if factory in {"create_engine", "create_async_engine"}:
         database = call.args[0] if call.args else _keyword(call, "url")
@@ -157,8 +208,7 @@ def _is_read_only(call: ast.Call, key: SiteKey, functions: dict[str, ast.Functio
             return False
         if key == _LANDSCAPE_ADMISSION:
             helper = functions.get("LandscapeDB._sqlite_read_only_url")
-            if helper is not None and _landscape_read_only_url(database, helper):
-                return True
+            return helper is not None and _landscape_read_only_url(database, helper)
         return _read_only_uri(_literal_uri(database), engine_url=True)
     return False
 
@@ -195,15 +245,22 @@ class _ConnectionSites(ast.NodeVisitor):
     visit_FunctionDef = _visit_scope
     visit_AsyncFunctionDef = _visit_scope
 
-    def visit_Assign(self, node: ast.Assign) -> None:
+    def _record_factory_aliases(self, targets: list[ast.expr], value: ast.expr) -> None:
         # Track direct aliases and the injected factory with a constructor fallback.
-        value = node.value
         choices = value.values if isinstance(value, ast.BoolOp) else (value,)
         factories = {_resolve(_dotted(choice), self.bindings) for choice in choices} & _FACTORIES.keys()
         if len(factories) == 1:
-            for target in node.targets:
+            for target in targets:
                 if isinstance(target, ast.Name):
                     self.bindings[target.id] = next(iter(factories))
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self._record_factory_aliases(node.targets, node.value)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None:
+            self._record_factory_aliases([node.target], node.value)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -266,7 +323,7 @@ _PINNED: dict[SiteKey, tuple[Access, str]] = {
     ("core/landscape/database.py", "LandscapeDB._create_sqlcipher_engine._creator", "sqlcipher3.connect", 1): _LANDSCAPE_FULL,
     ("core/landscape/database.py", "LandscapeDB._create_sqlcipher_engine", "create_engine(creator)", 1): _LANDSCAPE_FULL,
     ("core/landscape/database.py", "LandscapeDB.in_memory", "create_engine", 1): _LANDSCAPE_FULL,
-    _LANDSCAPE_ADMISSION: ("READ-ONLY", "LandscapeDB._sqlite_read_only_url sets mode=ro and uri=true for SQLite"),
+    _LANDSCAPE_ADMISSION: ("READ-ONLY", "LandscapeDB._sqlite_read_only_url quotes the path and sets mode=ro and uri=true"),
     ("core/landscape/database.py", "LandscapeDB.from_url", "create_engine", 1): _LANDSCAPE_FULL,
     ("core/rate_limit/limiter.py", "RateLimiter.__init__", "sqlite3.connect", 1): (
         "WRITABLE-FULL",
@@ -274,8 +331,8 @@ _PINNED: dict[SiteKey, tuple[Access, str]] = {
     ),
     ("core/sqlite.py", "install_sqlite_full_sync", "FULL connect listener", 1): _BARE_FULL,
     ("plugins/sinks/database_sink.py", "DatabaseSink._ensure_engine_and_metadata_initialized", "create_engine", 1): _BARE_FULL,
-    _CAPTURE_LOCAL_AUTH: ("READ-ONLY", "verify_local_auth assigns a mode=ro URI and passes uri=True"),
-    ("web/auth/local.py", "_connect_owner_only_database", "sqlite3.connect", 1): ("READ-ONLY", "Literal mode=ro and uri=True"),
+    _CAPTURE_LOCAL_AUTH: ("READ-ONLY", "verify_local_auth quotes the resolved path, sets mode=ro and passes uri=True"),
+    _LOCAL_AUTH_READ_ONLY: ("READ-ONLY", "Descriptor-derived path with mode=ro and uri=True"),
     ("web/auth/local.py", "_connect_owner_only_database", "sqlite3.connect", 2): (
         "WRITABLE-FULL",
         "_connect_owner_only_database applies a direct PRAGMA on its writable arm",
@@ -319,7 +376,15 @@ def test_sqlite_connection_sites_are_classified() -> None:
     [
         pytest.param("import sqlite3\nsqlite3.connect('plain.db')", "sqlite3.connect", id="sqlite"),
         pytest.param("from sqlite3 import dbapi2 as db\ndb.connect('plain.db')", "sqlite3.connect", id="sqlite-dbapi2"),
+        pytest.param("import sqlite3\nsqlite3.Connection('plain.db')", "sqlite3.Connection", id="sqlite-connection"),
+        pytest.param("import sqlite3\nsqlite3.dbapi2.Connection('plain.db')", "sqlite3.Connection", id="sqlite-dbapi2-connection"),
         pytest.param("from sqlalchemy.engine import create_engine as build\nbuild('sqlite://')", "create_engine", id="aliased-engine"),
+        pytest.param(
+            "from collections.abc import Callable\nfrom sqlalchemy import Engine, create_engine\n"
+            "build: Callable[..., Engine] = create_engine\nbuild('sqlite://')",
+            "create_engine",
+            id="annotated-engine-alias",
+        ),
         pytest.param("build('sqlite://', creator=open_db)", "build(creator)", id="creator"),
     ],
 )
@@ -349,7 +414,13 @@ def test_writable_uri_fails_read_only_pin() -> None:
 
 
 def test_capture_read_only_pin_requires_one_read_only_uri_assignment() -> None:
-    source = 'import sqlite3\ndef verify_local_auth():\n    uri = f"file:{path}?mode=ro"\n    sqlite3.connect(uri, uri=True)'
+    quoted_path = "quote(str(auth_db.resolve()), safe='/')"
+    source = (
+        "import sqlite3\nfrom urllib.parse import quote\n"
+        "def verify_local_auth(auth_db):\n"
+        f'    uri = f"file:{{{quoted_path}}}?mode=ro"\n'
+        "    sqlite3.connect(uri, uri=True)"
+    )
     path = _CAPTURE_LOCAL_AUTH[0]
     pins = {_CAPTURE_LOCAL_AUTH: _PINNED[_CAPTURE_LOCAL_AUTH]}
     _assert_census(scan_connections(path, ast.parse(source)), pins)
@@ -357,6 +428,9 @@ def test_capture_read_only_pin_requires_one_read_only_uri_assignment() -> None:
         source.replace("mode=ro", "mode=rw"),
         source.replace("    sqlite3.connect", '    uri = "file:other.db"\n    sqlite3.connect'),
         source.replace("uri=True", "uri=False"),
+        source.replace(quoted_path, "auth_db.resolve()"),
+        source.replace("?mode=ro", "#fragment?mode=ro"),
+        source.replace("?mode=ro", "?mode=ro&tag=a?b"),
     )
     for writable in variants:
         with pytest.raises(AssertionError, match="pinned READ-ONLY, scanner proved read-only=False"):

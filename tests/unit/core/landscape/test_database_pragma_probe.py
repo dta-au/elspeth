@@ -33,8 +33,10 @@ from sqlalchemy.engine.interfaces import DBAPIConnection
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.database import LandscapeDB
+from tests.fixtures.sqlite_sync import sqlite_starts_at_normal_sync as sqlite_starts_at_normal_sync
 
 
+@pytest.mark.usefixtures("sqlite_starts_at_normal_sync")
 class TestPragmaProbePositive:
     """Under normal construction, all four invariants are honoured."""
 

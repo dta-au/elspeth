@@ -45,6 +45,7 @@ from elspeth.web.sessions.schema import (
     SessionSchemaError,
     initialize_session_schema,
 )
+from tests.fixtures.sqlite_sync import sqlite_starts_at_normal_sync as sqlite_starts_at_normal_sync
 
 
 @pytest.fixture
@@ -86,6 +87,7 @@ def test_create_session_engine_enables_foreign_keys(file_db_url: str) -> None:
     assert foreign_keys == 1
 
 
+@pytest.mark.usefixtures("sqlite_starts_at_normal_sync")
 def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
     file_db_url: str,
 ) -> None:
@@ -123,6 +125,7 @@ def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
     assert second == first
 
 
+@pytest.mark.usefixtures("sqlite_starts_at_normal_sync")
 def test_create_session_engine_sets_full_sync_on_memory_db() -> None:
     engine = create_session_engine("sqlite:///:memory:")
     try:

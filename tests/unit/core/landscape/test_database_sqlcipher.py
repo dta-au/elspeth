@@ -4,12 +4,16 @@
 All tests skip if sqlcipher3 is not installed (optional 'security' extra).
 """
 
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy import Engine, event
+from sqlalchemy.engine.interfaces import DBAPIConnection
 
 from tests.fixtures.audit_hashing import fake_sha256
+from tests.fixtures.sqlite_sync import set_normal_sync
 
 sqlcipher3 = pytest.importorskip("sqlcipher3", reason="sqlcipher3 not installed (install with: uv pip install 'elspeth[security]')")
 
@@ -136,11 +140,24 @@ class TestSQLCipherPragmaOrdering:
     """PRAGMA key must execute before the other connection PRAGMAs."""
 
     @pytest.mark.parametrize("use_constructor", [False, True], ids=["from-url", "constructor"])
-    def test_sqlcipher_pragma_key_first(self, tmp_path: Path, use_constructor: bool) -> None:
+    def test_sqlcipher_pragma_key_first(self, tmp_path: Path, use_constructor: bool, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify that PRAGMA key runs before other PRAGMAs by checking
         that WAL mode is active (which requires a valid connection)."""
         from elspeth.core.landscape.database import LandscapeDB
 
+        configure_sqlite = LandscapeDB._configure_sqlite
+
+        def start_at_normal(connection: DBAPIConnection, _record: object) -> None:
+            with closing(connection.cursor()) as cursor:
+                set_normal_sync(cursor)
+
+        def configure_with_normal_sync(engine: Engine, *, read_only: bool = False) -> None:
+            # The creator sets the key before these listeners run.
+            if not read_only:
+                event.listen(engine, "connect", start_at_normal)
+            configure_sqlite(engine, read_only=read_only)
+
+        monkeypatch.setattr(LandscapeDB, "_configure_sqlite", staticmethod(configure_with_normal_sync))
         db_path = tmp_path / "pragma_order.db"
         passphrase = "pragma-test"
 
