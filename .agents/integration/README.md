@@ -255,27 +255,32 @@ booking covers the union of the files from all inputs. Node IDs book the
 whole file. Every `::` part of a node ID needs a name. The checker does not
 verify that the node exists inside the file. A selected file absent at TIP is
 reported as `NOT-AT-TIP` without changing the exit code. A trial merge may
-contain the file.
+contain the file. Any character below U+0020 or equal to U+007F anywhere in an
+entry, including in its node suffix, gives exit 2.
 
-`--runner PATH` is required with `--leg`. The checker finds the runner's
-`${MAXPATHS:-N}` default in the script text. If there are several defaults,
-they must agree. The last exact `MAXPATHS=<digits>` line in `run.conf` beside
-the runner overrides the default. A missing or unreadable `run.conf`, a
-missing or conflicting default, or a `MAXPATHS` assignment in another form
-makes the check incomplete (exit 3). The checker reads `run.conf` as text and
-never sources it. `RUNNER CAP` reports the cap and where it came from.
-Each leg entry counts as one runner argument, including repeated paths and
-multiple node IDs in one test file. `LEG-OVER-CAP` reports each leg that
-exceeds the cap, and the summary gives the number of over-cap legs.
+`--runner PATH` is required with `--leg`. The checker reads the default from
+active runner lines that compare `$#` with `${MAXPATHS:-N}` using `test`,
+`[ ]`, `[[ ]]` or `(( ))`. It requires at least one such comparison, and all
+defaults must agree. The last exact
+`MAXPATHS=<digits>` line in `run.conf` beside the runner overrides the default.
+Every non-comment line containing `MAXPATHS` in `run.conf` must use that exact
+form. A missing or conflicting default, a malformed override, or a missing,
+unreadable or non-UTF-8 runner or `run.conf` gives exit 3. The checker reads the
+files as text. `RUNNER CAP` reports the cap and where it came from. Each leg
+entry counts as one argument against that leg's cap, including repeated paths
+and multiple node IDs in one test file. `LEG-OVER-CAP` reports each leg that
+exceeds the cap. The summary counts over-cap legs, and they give exit 1 even
+when the diff contains no source Python changes.
 
 The checker reports changes to Python modules under `src/` and
 `elspeth-lints/src/` from the merge-base of BASE and TIP to TIP. Deleted source
 files, including the old sides of renames, appear as `DELETED` and their
 modules still match imports and patches. The checker reads Python files under
-`tests/`, source package initializers, and modules needed for star re-exports
-from TIP's git objects. It also reads touched modules from both the merge-base
-and TIP to check for import-time effects. It reports Python symlinks under
-`tests/` as `SYMLINK` and skips their contents and pytest collection.
+`tests/` and source package initializers from TIP's Git objects. It reads touched
+modules from the merge-base and TIP to check for import-time effects. Any Git
+entry with mode `120000` under `tests/` or either source root in those two trees
+gives `SYMLINK path` and exit 3 before Python parsing or pytest collection.
+This includes symlinks to directories and names without a Python extension.
 
 Test file basenames match pytest's default patterns, `test_*.py` and
 `*_test.py`. Python files under `tests/` outside those patterns are helpers,
@@ -304,18 +309,21 @@ import of that test package and can serve as a helper.
   imports a touched module, possibly through other source initializers. It
   excludes DIRECT and PATCH-TARGET files. Each route shows the initializer
   and the touched modules it reaches. A route that reaches any module with a
-  SIDE-EFFECT change makes the entry `BLOCKING`. A missing blocking entry
-  gives exit 1 and contributes to `package-exec blocking missing` in the
-  summary. Other PACKAGE-EXEC entries are informational.
+  SIDE-EFFECT change makes the entry `BLOCKING`. A route through an
+  UNDECIDABLE package also blocks, labelled `BLOCKING (undecidable P)` even
+  when the touched module has no side effects. A missing blocking entry gives
+  exit 1 and contributes to `package-exec blocking missing` in the summary.
+  Other PACKAGE-EXEC entries are informational.
 
 DIRECT, ONE-HOP, PATCH-TARGET and PACKAGE-EXEC show booked and unbooked
 entries and counts by area. `MISSING` marks the unbooked entries.
 
 SIDE-EFFECT compares the top-level statements at the merge-base and TIP as
-multisets of AST dumps without line numbers. An absent file contributes no
-statements. Moving a statement preserves its match, while an edit removes the
-old statement and adds the new one. `SIDE-EFFECT` reports each changed
-statement classified as a side effect with its kind and line on TIP for
+multisets. Each identity combines an AST dump without locations and the
+tuple of decorator origins resolved in that ref's file. An absent file
+contributes no statements. Moving a statement preserves its match. Changing
+its AST or a decorator's origin removes the old statement and adds the new
+one. `SIDE-EFFECT` reports each changed side effect with its kind and line on TIP for
 additions or the merge-base for removals. `SIDE-EFFECT MODULES` counts touched
 modules with at least one such statement.
 
@@ -331,8 +339,11 @@ definitions.
 - A `def` or `async def` is a definition if every decorator is pure. A
   `class` also needs a body containing only definitions and no
   `metaclass=` keyword.
-- An `if`, `try` (including handlers, `else` and `finally`), `for` or `while`
-  is a definition when every body contains only definitions, recursively.
+- An `if`, `try` (including handlers, `else` and `finally`), `for`, `async for`
+  or `while` is a definition when every body contains only definitions,
+  recursively. A `for` or `async for` target must be a name or a tuple or list
+  of names. A decorated function or class at any depth in a loop body makes
+  that loop a side effect.
 
 Every other statement is a side effect, including bare calls, other
 expression statements, `with`, `assert`, `raise` and `match`.
@@ -356,8 +367,11 @@ For example, `from dataclasses import dataclass as dc` gives `@dc` the origin
 `functools.wraps`. A module name bound more than once or bound by something
 other than an import has no import origin. A star import leaves module
 origins uncertain. A bare builtin is available when the name is unbound
-throughout the module and the enclosing class body. Unresolved decorators
-and decorators from other origins make the decorated statement a side effect.
+throughout the module and the enclosing class body. An assignment, augmented
+assignment, `del` or `for` target that modifies an attribute of an import-bound
+name anywhere in the file makes every decorator resolved through that name
+unresolvable. Unresolved decorators and decorators from other origins make
+the decorated statement a side effect.
 
 A method's `@x.setter`, `@x.getter` or `@x.deleter` is pure when an earlier
 method in the same class bound `x` using pure `property`, with no intervening
@@ -369,15 +383,27 @@ register an object, write a file or set an environment variable. The checker
 cannot see those effects statically. The same limit applies to registration
 through a base class's `__init_subclass__`.
 
-Re-export bindings include explicit from-imports and aliased module imports
-anywhere in an initializer. Relative imports resolve from the source package.
-For a star import, the checker uses a literal list or tuple of strings assigned
-to `__all__` if present. Otherwise it uses public top-level definitions, classes,
-and simple assignment targets. The checker follows up to 20 bindings on each
-path. `REEXPORT-CYCLE P.n` indicates that a path for `P.n` cycles or exceeds the
-step limit. The report is informational, and paths that reach a final module
-still contribute origins. The checker ignores module-level `__getattr__` lazy
-exports and attribute access such as `import P` followed by `P.n`.
+The stop rule resolves the import forms found in repository source and fails
+closed on the unsupported forms described here. Re-export bindings include
+explicit from-imports and module imports anywhere in an initializer. Relative
+imports resolve from the source package. Both `import X` and `import X.Y` bind
+`X` to module `X`. An aliased module import binds the alias to the full module.
+
+The checker reports `UNDECIDABLE P: <construct> at line N` for these cases.
+
+- A star import in `P`'s initializer creates no tracked re-export bindings.
+- `from X import a` in `P`'s initializer is undecidable when `X.a` is a module
+  and `X`'s initializer also imports a binding for `a` from elsewhere.
+- A chain that cycles or would require more than 20 binding steps makes its
+  starting package undecidable. The origins visited up to that point still
+  count for re-export matches.
+
+The checker ignores module-level `__getattr__` lazy exports and attribute
+access such as `import P` followed by `P.n`. The controls exercise the stop
+rule. Mutants cover rules where a one-change regression exists. Each mutant
+must match the real tool's exit on one fully booked, within-cap runner leg,
+finish with a valid summary, and emit no traceback or syntax error on that
+sanity call before its named control checks for the regression.
 
 The import lists count import statements, including relative imports and
 imports inside functions or conditional blocks. Dynamic imports such as
@@ -406,8 +432,8 @@ counts without invoking pytest.
   or a leg exceeded the runner cap. ONE-HOP and CONFTEST are informational.
 - **2** means invalid arguments, a bad ref, a bad selection or leg file, or
   the wrong worktree for `--collect`.
-- **3** means a Python symlink under `tests/`, no test files under `tests/` at
-  TIP, unparseable Python in a scanned test or source file, a Git failure,
-  failed collection, or an undetermined runner cap.
+- **3** means a symlink under `tests/` or a source root, no test files under
+  `tests/` at TIP, unparseable Python in a scanned test or source file, a Git
+  failure, failed collection, or an undetermined runner cap.
 - **4** means the diff touched no source Python files and the import and patch
   scan did not run. An over-cap leg still gives exit 1 if the check completed.

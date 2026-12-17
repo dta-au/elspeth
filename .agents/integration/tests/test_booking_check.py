@@ -1,12 +1,13 @@
-"""booking_check.py: its controls, and mutants that each control must catch.
+"""Controls for booking_check.py and mutants for one-change regressions.
 
 Every control builds a repository under tmp_path, runs the tool as a
 subprocess and returns (ok, detail). Each mutant must fail its named control
-and still run cleanly on the fully booked fixture.
+after matching the real tool's exit on the fully booked runner leg.
 """
 
 import ast
 import os
+import re
 import subprocess
 import sys
 from functools import partial
@@ -15,6 +16,11 @@ from pathlib import Path
 import pytest
 
 TOOL = Path(__file__).resolve().parents[1] / "booking_check.py"
+SUMMARY = re.compile(
+    r"booking_check: direct missing [0-9]+, one-hop missing [0-9]+, conftest [0-9]+, "
+    r"unparseable [0-9]+, patch-target missing [0-9]+, package-exec missing [0-9]+, "
+    r"package-exec blocking missing [0-9]+, legs over cap [0-9]+"
+)
 ALPHA = "src/elspeth/core/alpha.py"
 BETA = "src/elspeth/core/beta.py"
 OTHER = "src/elspeth/other.py"
@@ -97,6 +103,7 @@ def fixture_repo(d):
             '    monkeypatch.setattr("elspeth.core.alpha.g", 1)\n\n'
             "def test_renamed_fixture(mp):\n"
             '    mp.setattr("elspeth.core.alpha.h", 1)\n'
+            '    mp.delattr("elspeth.core.alpha.i")\n'
         ),
         PATCH_OBJECT: ('from unittest.mock import patch\n\ndef test_patch_object():\n    patch.object("elspeth.core.alpha", "f")\n'),
         PATCH_DECOY: (
@@ -202,6 +209,7 @@ def c_patch_target(tool, d):
         and f"  {PATCHER}:3 patches '{MODULE}.f' -> {MODULE}" in patches
         and f"  {PATCHER}:8 patches '{MODULE}.g' -> {MODULE}" in patches
         and f"  {PATCHER}:11 patches '{MODULE}.h' -> {MODULE}" in patches
+        and f"  {PATCHER}:12 patches '{MODULE}.i' -> {MODULE}" in patches
         and f"  {PATCH_OBJECT}:4 patches '{MODULE}' -> {MODULE}" in patches
         and not any(line.startswith("  MISSING ") for line in patches)
         and not any(PATCHER in line for line in section(result.stdout, "DIRECT"))
@@ -527,6 +535,23 @@ def c_malformed_node_ids(tool, d):
     return True, "\n".join(details)
 
 
+def c_control_characters(tool, d):
+    repo = fixture_repo(d)
+    runner = fixture_runner(d)
+    details = []
+    for character in ("\0", "\t", "\r", "\v", "\x1c", "\x7f"):
+        entries = (*BOOKED, f"{DIRECT}::test_direct[{character}]")
+        leg = write_leg(d, "leg.txt", entries)
+        selected = run(tool, *repo, entries)
+        legged = run(tool, *repo, None, legs=(leg,), runner=runner)
+        for result in (selected, legged):
+            ok, detail = outcome(result, result.returncode == 2 and "expected tests/...py or a pytest node id" in result.stderr)
+            details.append(detail)
+            if not ok:
+                return False, "\n".join(details)
+    return True, "\n".join(details)
+
+
 def c_not_at_tip(tool, d):
     repo, base, tip = fixture_repo(d)
     trial_only = "tests/unit/test_trial_only.py"
@@ -540,6 +565,25 @@ def c_symlink(tool, d):
     symlink = "tests/unit/test_link.py"
     (repo / symlink).symlink_to("test_direct.py")
     tip = commit(repo, "add a symlinked test")
+    result = run(tool, repo, base, tip, BOOKED)
+    return outcome(result, result.returncode == 3 and f"SYMLINK {symlink}" in result.stdout.splitlines())
+
+
+def c_source_initializer_symlink(tool, d):
+    repo, base, _ = fixture_repo(d)
+    (repo / CORE_INIT).unlink()
+    (repo / CORE_INIT).symlink_to("alpha.py")
+    tip = commit(repo, "replace a source initializer with a symlink")
+    result = run(tool, repo, base, tip, BOOKED)
+    return outcome(result, result.returncode == 3 and f"SYMLINK {CORE_INIT}" in result.stdout.splitlines())
+
+
+def c_test_directory_symlink(tool, d):
+    repo, base, _ = fixture_repo(d)
+    git(repo, "checkout", "-q", "--detach", base)
+    symlink = "tests/linked"
+    (repo / symlink).symlink_to("unit", target_is_directory=True)
+    tip = commit(repo, "add a directory symlink without a source change")
     result = run(tool, repo, base, tip, BOOKED)
     return outcome(result, result.returncode == 3 and f"SYMLINK {symlink}" in result.stdout.splitlines())
 
@@ -703,79 +747,175 @@ def c_package_exec_information(tool, d):
     return outcome(result, result.returncode == 0 and ok)
 
 
-def c_star_reexport(tool, d):
+def c_star_initializer(tool, d):
     repo, _, _ = fixture_repo(d)
     initializer = "elspeth-lints/src/example/__init__.py"
     alpha = "elspeth-lints/src/example/alpha.py"
-    test = "tests/unit/test_star_reexport.py"
-    unexported = "tests/unit/test_unexported.py"
+    test = "tests/unit/test_star_initializer.py"
+    upstream = "tests/unit/test_star_upstream.py"
     write(repo, initializer, "from .alpha import *\n")
     write(repo, alpha, '__all__ = ["f"]\nf = 1\ng = 1\n')
     write(repo, test, "from example import f\n")
-    write(repo, unexported, "from example import g\n")
+    write(repo, "src/gateway/__init__.py", "import example\nimport idle\n")
+    write(repo, "src/idle/__init__.py", "from .static import *\n")
+    write(repo, "src/idle/static.py", "value = 1\n")
+    write(repo, upstream, "import gateway\n")
     base = commit(repo, "add a package with a literal star export list")
     write(repo, alpha, '__all__ = ["f"]\nf = 2\ng = 1\n')
     tip = commit(repo, "change the star export origin")
     result = run(tool, repo, base, tip, BOOKED)
-    direct = section(result.stdout, "DIRECT")
-    ok = direct == [
-        "DIRECT: 1",
-        f"  MISSING {test} -> example.alpha",
-        "    via re-export example.f -> example.alpha",
-        "  AREA tests/unit: 1 total, 1 missing",
-    ] and f"  MISSING {unexported} -> {initializer} -> example.alpha" in section(result.stdout, "PACKAGE-EXEC")
+    entries = section(result.stdout, "PACKAGE-EXEC")
+    ok = (
+        "UNDECIDABLE example: star import at line 1" in result.stdout.splitlines()
+        and "SIDE-EFFECT MODULES: 0" in result.stdout.splitlines()
+        and section(result.stdout, "DIRECT") == ["DIRECT: 0"]
+        and f"  BLOCKING (undecidable example) MISSING {test} -> {initializer} -> example.alpha" in entries
+        and f"  BLOCKING (undecidable example) MISSING {upstream} -> src/gateway/__init__.py -> example.alpha" in entries
+        and result.stdout.rstrip().endswith(", package-exec blocking missing 2, legs over cap 0")
+    )
     return outcome(result, result.returncode == 1 and ok)
 
 
-def c_module_and_fallback_reexports(tool, d):
+def c_module_reexports(tool, d):
     repo, _, _ = fixture_repo(d)
     write(
         repo,
         "src/broker/__init__.py",
-        "import elspeth.core.alpha as named\nfrom elspeth.core import alpha as sub\nfrom elspeth.core.alpha import *\n",
+        "import elspeth.core.alpha as named\nfrom elspeth.core import alpha as sub\n",
     )
     test = "tests/unit/test_broker.py"
-    write(repo, test, "from broker import named, sub, f, C, value, _private\n")
-    base = commit(repo, "add module aliases and a star re-export without all")
-    write(repo, ALPHA, "def f():\n    return 3\n\nclass C:\n    pass\n\nvalue = _private = 3\n")
-    tip = commit(repo, "change the exported function and add fallback names")
+    write(repo, test, "from broker import named, sub\n")
+    base = commit(repo, "add module aliases")
+    write(repo, ALPHA, "def f():\n    return 3\n")
+    tip = commit(repo, "change the re-exported module")
     git(repo, "checkout", "-q", "--detach", base)
     result = run(tool, repo, base, tip, BOOKED)
     direct = section(result.stdout, "DIRECT")
     ok = f"  MISSING {test} -> {MODULE}" in direct and all(
-        f"    via re-export broker.{name} -> {MODULE}" in direct for name in ("named", "sub", "f", "C", "value")
+        f"    via re-export broker.{name} -> {MODULE}" in direct for name in ("named", "sub")
     )
-    return outcome(result, result.returncode == 1 and ok and not any("broker._private" in line for line in direct))
+    return outcome(result, result.returncode == 1 and ok)
+
+
+def c_unaliased_module_reexports(tool, d):
+    repo, _, _ = fixture_repo(d)
+    test = "tests/unit/test_api.py"
+    write(repo, "src/api/__init__.py", "import backend\nimport engine.impl\n")
+    write(repo, "src/backend.py", "value = 1\n")
+    write(repo, "src/engine/__init__.py", "value = 1\n")
+    write(repo, "src/engine/impl.py", "value = 1\n")
+    write(repo, test, "from api import backend, engine\n")
+    base = commit(repo, "add plain and dotted module imports")
+    write(repo, "src/backend.py", "value = 2\n")
+    write(repo, "src/engine/__init__.py", "value = 2\n")
+    tip = commit(repo, "change both bound modules")
+    result = run(tool, repo, base, tip, BOOKED)
+    direct = section(result.stdout, "DIRECT")
+    return outcome(
+        result,
+        result.returncode == 1
+        and f"  MISSING {test} -> backend, engine" in direct
+        and "    via re-export api.backend -> backend" in direct
+        and "    via re-export api.engine -> engine" in direct,
+    )
+
+
+def c_shadowing_submodule(tool, d):
+    repo, _, _ = fixture_repo(d)
+    test = "tests/unit/test_shadow.py"
+    write(repo, "src/api/__init__.py", "from backend import plugin\n")
+    write(repo, "src/backend/__init__.py", "from registry import handler as plugin\n")
+    write(repo, "src/backend/plugin.py", "handler = 0\n")
+    write(repo, "src/registry.py", "handler = 1\n")
+    write(repo, test, "from api import plugin\n")
+    base = commit(repo, "add a submodule and a competing import binding")
+    write(repo, "src/backend/plugin.py", "handler = 2\n")
+    write(repo, "src/registry.py", "handler = 2\n")
+    tip = commit(repo, "change both possible origins")
+    result = run(tool, repo, base, tip, BOOKED)
+    return outcome(
+        result,
+        result.returncode == 1
+        and "UNDECIDABLE api: shadowing submodule backend.plugin at line 1" in result.stdout.splitlines()
+        and "SIDE-EFFECT MODULES: 0" in result.stdout.splitlines()
+        and section(result.stdout, "DIRECT") == ["DIRECT: 0"]
+        and f"  BLOCKING (undecidable api) MISSING {test} -> src/api/__init__.py -> backend.plugin, registry"
+        in section(result.stdout, "PACKAGE-EXEC"),
+    )
 
 
 def c_reexport_cycle(tool, d):
     repo, _, _ = fixture_repo(d)
-    write(repo, "src/loop/__init__.py", "from .inner import inner_name as public_name\n")
-    write(repo, "src/loop/inner/__init__.py", "from .. import public_name as inner_name\n")
-    test = "tests/unit/test_reexport_cycle.py"
-    write(repo, test, "from loop import public_name\n")
-    fallback = "tests/unit/test_reexport_cycle_fallback.py"
+    write(repo, "src/left/__init__.py", "from right import inner as public\n")
+    right = "src/right/__init__.py"
+    right_import = "from left import public as inner\n"
+    write(repo, right, right_import)
+    direct = "tests/unit/test_cycle_name.py"
+    execution = "tests/unit/test_cycle_package.py"
+    fallback = "tests/unit/test_cycle_fallback.py"
+    write(repo, direct, "from left import public\n")
+    write(repo, execution, "import left\n")
+    write(repo, fallback, "from fallback import public\n")
     write(
         repo,
-        "src/cycle_fallback/__init__.py",
-        "try:\n    from loop import public_name\nexcept ImportError:\n    from elspeth.core.alpha import f as public_name\n",
+        "src/fallback/__init__.py",
+        "try:\n    from left import public\nexcept ImportError:\n    from values import f as public\n",
     )
-    write(repo, fallback, "from cycle_fallback import public_name\n")
-    base = commit(repo, "add cyclic and terminating re-export paths")
-    write(repo, ALPHA, "def f():\n    return 3\n")
-    tip = commit(repo, "change alpha away from the cycle")
-    result = run(tool, repo, base, tip, (*BOOKED, fallback))
+    write(repo, "src/values.py", "f = 1\n")
+    base = commit(repo, "add a two-package cycle")
+    write(repo, right, right_import + "# Change the visited package.\n")
+    write(repo, "src/values.py", "f = 2\n")
+    tip = commit(repo, "touch a cycle origin and the terminating fallback")
+    result = run(tool, repo, base, tip, (*BOOKED, direct, fallback))
     lines = result.stdout.splitlines()
-    direct = section(result.stdout, "DIRECT")
-    ok = (
-        "REEXPORT-CYCLE loop.public_name" in lines
-        and "REEXPORT-CYCLE loop.inner.inner_name" in lines
-        and "REEXPORT-CYCLE cycle_fallback.public_name" in lines
-        and f"  {fallback} -> {MODULE}" in direct
-        and f"    via re-export cycle_fallback.public_name -> {MODULE}" in direct
-        and test not in result.stdout
+    direct_entries = section(result.stdout, "DIRECT")
+    return outcome(
+        result,
+        result.returncode == 1
+        and "UNDECIDABLE left: re-export public hits cycle at line 1" in lines
+        and "UNDECIDABLE right: re-export inner hits cycle at line 1" in lines
+        and "UNDECIDABLE fallback: re-export public hits cycle at line 2" in lines
+        and "SIDE-EFFECT MODULES: 0" in lines
+        and f"  {direct} -> right" in direct_entries
+        and "    via re-export left.public -> right" in direct_entries
+        and f"  {fallback} -> right, values" in direct_entries
+        and "    via re-export fallback.public -> values" in direct_entries
+        and f"  BLOCKING (undecidable left) (undecidable right) MISSING {execution} -> src/left/__init__.py -> right"
+        in section(result.stdout, "PACKAGE-EXEC"),
     )
-    return outcome(result, result.returncode == 0 and ok)
+
+
+def c_reexport_step_limit(tool, d):
+    repo, _, _ = fixture_repo(d)
+    for step in range(21):
+        origin = f"chain{step + 1}" if step < 20 else "backend"
+        write(repo, f"src/chain{step}/__init__.py", f"from {origin} import f\n")
+    write(repo, "src/backend.py", "f = 1\n")
+    direct = "tests/unit/test_long_chain_name.py"
+    at_limit = "tests/unit/test_at_limit.py"
+    execution = "tests/unit/test_long_chain_package.py"
+    write(repo, direct, "from chain0 import f\n")
+    write(repo, at_limit, "from chain1 import f\n")
+    write(repo, execution, "import chain0\n")
+    base = commit(repo, "add a 21-step acyclic re-export chain")
+    write(repo, "src/chain1/__init__.py", "from chain2 import f\n# Touch a visited package.\n")
+    write(repo, "src/backend.py", "f = 2\n")
+    tip = commit(repo, "change a visited package and the terminal module")
+    result = run(tool, repo, base, tip, (*BOOKED, direct, at_limit))
+    lines = result.stdout.splitlines()
+    direct_entries = section(result.stdout, "DIRECT")
+    return outcome(
+        result,
+        result.returncode == 1
+        and [line for line in lines if line.startswith("UNDECIDABLE ")] == ["UNDECIDABLE chain0: re-export f hits step limit at line 1"]
+        and "SIDE-EFFECT MODULES: 0" in lines
+        and f"  {direct} -> chain1" in direct_entries
+        and "    via re-export chain0.f -> chain1" in direct_entries
+        and f"  {at_limit} -> backend, chain1" in direct_entries
+        and "    via re-export chain1.f -> backend" in direct_entries
+        and f"  BLOCKING (undecidable chain0) MISSING {execution} -> src/chain0/__init__.py -> backend, chain1"
+        in section(result.stdout, "PACKAGE-EXEC"),
+    )
 
 
 BETA_DEF = "def f():\n    pass\n"
@@ -897,6 +1037,11 @@ BETA_ADDITIONS = {
             "Try at line 8",
         ],
     ),
+    "c_side_effect_for_target": ("for registry.current in values: pass\n", ["For at line 3"]),
+    "c_side_effect_decorated_loop": (
+        "from typing import final\nwhile waiting:\n    if ready:\n        @final\n        def g(): ...\n",
+        ["While at line 4"],
+    ),
     "c_side_effect_constant": ("LIMIT = 5\n", []),
     "c_side_effect_call_assignment": ("R = make()\n", []),
     "c_side_effect_annotated_constructor": ('T: Final = MappingProxyType({"a": 1})\n', []),
@@ -932,6 +1077,20 @@ def c_side_effect_decorator_ref(tool, d):
     after = BETA_DEF + "from typing import final as mark\n\n@mark\nclass New: pass\n"
     result = run(tool, *side_effect_repo(d, before, after), BETA_BOOKED)
     return side_effect_outcome(result, ["ClassDef (decorated) at line 5"])
+
+
+def c_side_effect_decorator_origin(tool, d):
+    before = BETA_DEF + "from typing import final\n@final\nclass Item: pass\n"
+    after = before.replace("from typing import final", "from registry import final")
+    result = run(tool, *side_effect_repo(d, before, after), BETA_BOOKED)
+    return side_effect_outcome(result, ["ClassDef (decorated) at line 5"])
+
+
+def c_side_effect_written_receiver(tool, d):
+    before = BETA_DEF + "import typing\ntyping.final = register\n"
+    after = before + "@typing.final\nclass Item: pass\n"
+    result = run(tool, *side_effect_repo(d, before, after), BETA_BOOKED)
+    return side_effect_outcome(result, ["ClassDef (decorated) at line 6"])
 
 
 def c_side_effect_removed(tool, d):
@@ -1024,7 +1183,7 @@ def c_leg_at_cap(tool, d):
 
 
 def c_leg_runner_default(tool, d):
-    config = '# MAXPATHS=60\nLABEL="unused MAXPATHS=60"\nLABEL=example # MAXPATHS=60\n'
+    config = "# MAXPATHS=60\n  # MAXPATHS=60\nLABEL=example\n"
     return cap_control(tool, d, count=41, cap=40, origin="runner default", config=config)
 
 
@@ -1046,6 +1205,42 @@ def c_leg_selection_union(tool, d):
     return outcome(result, result.returncode == 0 and "RUNNER CAP: 60 (from run.conf)" in result.stdout.splitlines())
 
 
+def c_leg_per_call(tool, d):
+    repo = fixture_repo(d)
+    runner = fixture_runner(d)
+    details = []
+    for first_count, second_count in ((40, 40), (30, 61)):
+        first = write_leg(d, "first.txt", [*BOOKED, *([INTEGRATION] * (first_count - len(BOOKED)))])
+        second = write_leg(d, "second.txt", [INTEGRATION] * second_count)
+        result = run(tool, *repo, None, legs=(first, second), runner=runner)
+        flags = [line for line in result.stdout.splitlines() if line.startswith("LEG-OVER-CAP ")]
+        expected = [f"LEG-OVER-CAP {second}: 61 paths > cap 60"] if second_count > 60 else []
+        ok, detail = outcome(
+            result,
+            result.returncode == len(expected)
+            and flags == expected
+            and result.stdout.rstrip().endswith(f", legs over cap {len(expected)}"),
+        )
+        details.append(detail)
+        if not ok:
+            return False, "\n".join(details)
+    return True, "\n".join(details)
+
+
+def c_leg_over_cap_no_source_change(tool, d):
+    repo, base, _ = fixture_repo(d)
+    runner = fixture_runner(d)
+    leg = write_leg(d, "leg.txt", [INTEGRATION] * 61)
+    result = run(tool, repo, base, base, None, legs=(leg,), runner=runner)
+    return outcome(
+        result,
+        result.returncode == 1
+        and f"LEG-OVER-CAP {leg}: 61 paths > cap 60" in result.stdout.splitlines()
+        and "no src modules touched" in result.stdout
+        and result.stdout.rstrip().endswith(", legs over cap 1"),
+    )
+
+
 def c_leg_invalid_override(tool, d):
     repo = fixture_repo(d)
     leg = write_leg(d, "leg.txt", BOOKED)
@@ -1054,6 +1249,9 @@ def c_leg_invalid_override(tool, d):
         "MAXPATHS=$X",
         "export MAXPATHS=60",
         'export "MAXPATHS=60"',
+        'export "MAXPATHS"=10',
+        'LABEL="unused MAXPATHS=60"',
+        "LABEL=example # MAXPATHS=60",
         " MAXPATHS=60",
         "MAXPATHS+=60",
         "MAXPATHS==60",
@@ -1076,12 +1274,50 @@ def c_leg_missing_config(tool, d):
     return outcome(result, result.returncode == 3 and "cannot determine runner cap" in result.stderr and "run.conf" in result.stderr)
 
 
+def c_leg_missing_runner(tool, d):
+    repo = fixture_repo(d)
+    runner = fixture_runner(d)
+    runner.unlink()
+    leg = write_leg(d, "leg.txt", BOOKED)
+    result = run(tool, *repo, None, legs=(leg,), runner=runner)
+    return outcome(result, result.returncode == 3 and "cannot determine runner cap" in result.stderr and runner.name in result.stderr)
+
+
+def c_leg_non_utf8(tool, d):
+    repo = fixture_repo(d)
+    leg = write_leg(d, "leg.txt", BOOKED)
+    details = []
+    for filename, content in (("run.sh", RUNNER_TEXT), ("run.conf", "MAXPATHS=60\n")):
+        runner = fixture_runner(d)
+        runner.with_name(filename).write_bytes(content.encode("utf-8") + b"# \xff\n")
+        result = run(tool, *repo, None, legs=(leg,), runner=runner)
+        ok, detail = outcome(result, result.returncode == 3 and "cannot determine runner cap" in result.stderr)
+        details.append(detail)
+        if not ok:
+            return False, "\n".join(details)
+    return True, "\n".join(details)
+
+
+def c_leg_no_active_default(tool, d):
+    repo = fixture_repo(d)
+    leg = write_leg(d, "leg.txt", BOOKED)
+    runner = fixture_runner(d, script=f"  # {RUNNER_TEXT}")
+    commented = run(tool, *repo, None, legs=(leg,), runner=runner)
+    runner = fixture_runner(d, script='echo "$# ${MAXPATHS:-40}"\nprintf \'\n[ $# -le "${MAXPATHS:-40}" ]\n\'\n')
+    unrelated = run(tool, *repo, None, legs=(leg,), runner=runner)
+    ok = all(result.returncode == 3 and "missing ${MAXPATHS:-N} default" in result.stderr for result in (commented, unrelated))
+    return ok, "\n".join(outcome(result, ok)[1] for result in (commented, unrelated))
+
+
 def c_leg_runner_defaults(tool, d):
     repo = fixture_repo(d)
     leg = write_leg(d, "leg.txt", BOOKED)
-    runner = fixture_runner(d, script=RUNNER_TEXT * 2)
+    runner = fixture_runner(
+        d,
+        script=('test "${MAXPATHS:-40}" -ge "$#"\nif (( $# <= ${MAXPATHS:-40} )); then :; fi\n' + " # " + RUNNER_TEXT.replace("40", "41")),
+    )
     repeated = run(tool, *repo, None, legs=(leg,), runner=runner)
-    runner = fixture_runner(d, script=RUNNER_TEXT + RUNNER_TEXT.replace("40", "41"))
+    runner = fixture_runner(d, script=RUNNER_TEXT + 'if [[ "$#" -gt "${MAXPATHS:-41}" ]]; then refuse; fi\n')
     conflicting = run(tool, *repo, None, legs=(leg,), runner=runner)
     runner = fixture_runner(d, script='[ $# -le "$MAXPATHS" ] || refuse "too many paths"\n')
     absent = run(tool, *repo, None, legs=(leg,), runner=runner)
@@ -1135,8 +1371,11 @@ CONTROLS = {
         c_relative_same_package,
         c_empty_selection,
         c_malformed_node_ids,
+        c_control_characters,
         c_not_at_tip,
         c_symlink,
+        c_source_initializer_symlink,
+        c_test_directory_symlink,
         c_no_test_files,
         c_nested_test_classes,
         c_collect,
@@ -1147,13 +1386,18 @@ CONTROLS = {
         c_reexport_multiple_bindings,
         c_untouched_name,
         c_package_exec_information,
-        c_star_reexport,
-        c_module_and_fallback_reexports,
+        c_star_initializer,
+        c_module_reexports,
+        c_unaliased_module_reexports,
+        c_shadowing_submodule,
         c_reexport_cycle,
+        c_reexport_step_limit,
         c_package_exec_side_effect,
         c_package_exec_promotion_scope,
         c_side_effect_type_alias,
         c_side_effect_decorator_ref,
+        c_side_effect_decorator_origin,
+        c_side_effect_written_receiver,
         c_side_effect_removed,
         c_side_effect_moved,
         c_side_effect_deleted_module,
@@ -1165,8 +1409,13 @@ CONTROLS = {
         c_leg_last_override,
         c_leg_node_ids,
         c_leg_selection_union,
+        c_leg_per_call,
+        c_leg_over_cap_no_source_change,
         c_leg_invalid_override,
         c_leg_missing_config,
+        c_leg_missing_runner,
+        c_leg_non_utf8,
+        c_leg_no_active_default,
         c_leg_runner_defaults,
         c_leg_without_runner,
     )
@@ -1235,8 +1484,8 @@ MUTANTS = [
     ),
     (
         "deleted modules do not match",
-        "return sources, sources.keys() - present, present",
-        "return {path: sources[path] for path in sources.keys() & present}, sources.keys() - present, present",
+        "return sources, sources.keys() - present",
+        "return {path: sources[path] for path in sources.keys() & present}, set()",
         "c_deleted_module",
     ),
     ("recognize renames in the diff", '"--no-renames"', '"--find-renames"', "c_renamed_module"),
@@ -1295,8 +1544,21 @@ MUTANTS = [
         'or (node_parts and not "::".join(node_parts))',
         "c_malformed_node_ids",
     ),
+    (
+        "check control characters only in the test path",
+        "or any(ord(character) < 32 or ord(character) == 127 for character in line)",
+        "or any(ord(character) < 32 or ord(character) == 127 for character in file)",
+        "c_control_characters",
+    ),
     ("hide selections absent at tip", '        print(f"NOT-AT-TIP {path}")', "        pass", "c_not_at_tip"),
     ("scan symlinks like ordinary files", 'mode == b"120000"', 'mode == b"100000"', "c_symlink"),
+    (
+        "refuse symlinks only under tests",
+        'mode == b"120000"',
+        'mode == b"120000" and path.startswith("tests/")',
+        "c_source_initializer_symlink",
+    ),
+    ("refuse only Python symlinks", 'mode == b"120000"', 'mode == b"120000" and path.endswith(".py")', "c_test_directory_symlink"),
     ("count helpers as test files", "if not any(is_test_file(path) for path in paths):", "if not paths:", "c_no_test_files"),
     (
         "count only top-level test classes",
@@ -1314,24 +1576,25 @@ MUTANTS = [
     ("drop re-exports", "reexports[path] = reexport_hits", "pass", "c_reexport"),
     (
         "stop after the first re-export link",
-        "                follow(start, (module, symbol), seen)",
-        "                origins[start].add(module)",
+        "            follow(start, next_module, next_symbol, seen | {key}, line)",
+        "            pass",
         "c_reexport_chain",
     ),
     (
         "keep only the last re-export binding",
-        "        names = defaultdict(set)",
+        "        names = defaultdict(set)\n        for module, aliases, line in statements:",
         "        class LastBinding(set):\n"
         "            def add(self, binding):\n"
         "                self.clear()\n"
         "                super().add(binding)\n\n"
-        "        names = defaultdict(LastBinding)",
+        "        names = defaultdict(LastBinding)\n"
+        "        for module, aliases, line in statements:",
         "c_reexport_multiple_bindings",
     ),
     (
         "count only the final re-export module",
-        "                origins[start].update(package for package, _ in seen)",
-        "",
+        "        origins[start].add(module)\n        if symbol is None or symbol not in bindings.get(module, {}):\n            return",
+        "        if symbol is None or symbol not in bindings.get(module, {}):\n            origins[start].add(module)\n            return",
         "c_reexport_intermediate_package",
     ),
     (
@@ -1347,21 +1610,52 @@ MUTANTS = [
         "c_package_exec_information",
     ),
     (
-        "ignore star re-exports",
-        'star_export_names(read_tree(module)) if alias.name == "*" else (alias.name,)',
-        '() if alias.name == "*" else (alias.name,)',
-        "c_star_reexport",
+        "bind aliased module imports only",
+        "                    names[name].add((alias.name if alias.asname else name, None, line))",
+        "                    if alias.asname:\n                        names[name].add((alias.name, None, line))",
+        "c_unaliased_module_reexports",
+    ),
+    (
+        "ignore star imports in package initializers",
+        '                undecidable[package].add((node.lineno, "star import"))',
+        "                pass",
+        "c_star_initializer",
+    ),
+    (
+        "resolve shadowing submodules as ordinary imports",
+        '                        undecidable[package].add((line, f"shadowing submodule {submodule}"))\n                        continue',
+        "                        pass",
+        "c_shadowing_submodule",
+    ),
+    (
+        "keep cycle origins without marking the package undecidable",
+        '            undecidable[package].add((line, f"re-export {name} hits {reason}"))',
+        '            if reason != "cycle":\n                undecidable[package].add((line, f"re-export {name} hits {reason}"))',
+        "c_reexport_cycle",
+    ),
+    ("follow 21 re-export steps", "len(seen) >= 20", "len(seen) >= 21", "c_reexport_step_limit"),
+    (
+        "ignore undecidable packages beyond the first initializer",
+        "            pending.extend((importer, cause) for importer in importers[package])",
+        "            pass",
+        "c_star_initializer",
+    ),
+    (
+        "promote only routes to side effects",
+        "        if causes or any(executing[package] & side_effects for package in route_packages):",
+        "        if any(executing[package] & side_effects for package in route_packages):",
+        "c_star_initializer",
     ),
     (
         "disable package-exec promotion",
-        "            blocking.add(path)",
+        '            blocking[path] = "BLOCKING" + "".join(f" (undecidable {cause})" for cause in sorted(causes)) + " "',
         "            pass",
         "c_package_exec_side_effect",
     ),
     (
         "treat every change as a definition",
-        "        if not classifier.is_definition(stmt, docstring=stmt is classifier.first_statement)",
-        "        if False",
+        "nodes[len(other.get(identity, ())) :] if not is_definition\n",
+        "nodes[len(other.get(identity, ())) :] if False\n",
         "c_package_exec_side_effect",
     ),
     (
@@ -1393,23 +1687,47 @@ MUTANTS = [
     ),
     (
         "skip class bodies",
-        '                return all(keyword.arg != "metaclass" for keyword in stmt.keywords) and self.body_is_definitions(\n'
-        "                    stmt.body, names, {}, docstring=True\n"
-        "                )",
-        '                return all(keyword.arg != "metaclass" for keyword in stmt.keywords)',
+        '                return pure and body_is_pure and all(keyword.arg != "metaclass" for keyword in stmt.keywords)',
+        '                return pure and all(keyword.arg != "metaclass" for keyword in stmt.keywords)',
         "c_side_effect_class_body",
     ),
     (
         "accept property accessors on any name",
-        "                if class_bindings.get(receiver) is PROPERTY_MEMBER:",
-        "                if True:",
+        '            if decorator.attr in {"setter", "getter", "deleter"} and class_bindings.get(receiver) is PROPERTY_MEMBER:',
+        '            if decorator.attr in {"setter", "getter", "deleter"}:',
         "c_side_effect_fake_setter",
     ),
     (
         "compare statement locations",
-        "statements[ast.dump(stmt)].append(stmt)",
-        "statements[ast.dump(stmt, include_attributes=True)].append(stmt)",
+        "statements[ast.dump(stmt), origins].append((stmt, is_definition))",
+        "statements[ast.dump(stmt, include_attributes=True), origins].append((stmt, is_definition))",
         "c_side_effect_moved",
+    ),
+    (
+        "compare decorated statements without their origins",
+        "statements[ast.dump(stmt), origins].append((stmt, is_definition))",
+        "statements[ast.dump(stmt)].append((stmt, is_definition))",
+        "c_side_effect_decorator_origin",
+    ),
+    (
+        "trust imported decorator receivers after attribute writes",
+        "return None if name in self.written_receivers else self.module_bindings[name]",
+        "return self.module_bindings[name]",
+        "c_side_effect_written_receiver",
+    ),
+    (
+        "allow attribute for-targets",
+        "        if isinstance(stmt, FOR_STATEMENTS) and not is_name_target(stmt.target):",
+        "        if False:",
+        "c_side_effect_for_target",
+    ),
+    (
+        "allow decorated definitions in a loop body",
+        "        if isinstance(stmt, LOOP_STATEMENTS) and any(\n"
+        "            isinstance(node, DECORATED_STATEMENTS) and node.decorator_list for member in stmt.body for node in ast.walk(member)\n"
+        "        ):",
+        "        if False:",
+        "c_side_effect_decorated_loop",
     ),
     (
         "hard-code the runner cap",
@@ -1429,6 +1747,43 @@ MUTANTS = [
         "        count = len(set(entries))",
         "c_leg_node_ids",
     ),
+    ("sum all legs for the runner cap", "count = len(entries)", "count = sum(len(items) for _, items in legs)", "c_leg_per_call"),
+    ("ignore the cap when there are no source changes", "return 1 if legs_over_cap else 4", "return 4", "c_leg_over_cap_no_source_change"),
+    (
+        "refuse only malformed bare cap overrides",
+        'elif "MAXPATHS" in line and not line.lstrip().startswith("#"):',
+        'elif line.startswith("MAXPATHS="):',
+        "c_leg_invalid_override",
+    ),
+    (
+        "accept a runner default mentioned anywhere",
+        "        defaults = {\n"
+        "            int(value)\n"
+        "            for token in RUNNER_COMPARISONS.finditer(script)\n"
+        '            if token["comparison"] is not None\n'
+        '            for value in RUNNER_DEFAULT.findall(token["comparison"])\n'
+        "        }",
+        "        defaults = {int(value) for value in RUNNER_DEFAULT.findall(script)}",
+        "c_leg_no_active_default",
+    ),
+    (
+        "assume a cap when a runner input is missing",
+        "    except (OSError, ValueError, RunnerCapError) as exc:",
+        '    except FileNotFoundError:\n        return 40, "runner default"\n    except (OSError, ValueError, RunnerCapError) as exc:',
+        "c_leg_missing_runner",
+    ),
+    (
+        "replace undecodable bytes in the runner",
+        'runner.read_text(encoding="utf-8")',
+        'runner.read_text(encoding="utf-8", errors="replace")',
+        "c_leg_non_utf8",
+    ),
+    (
+        "replace undecodable bytes in run.conf",
+        'with config.open(encoding="utf-8", newline="\\n") as lines:',
+        'with config.open(encoding="utf-8", errors="replace", newline="\\n") as lines:',
+        "c_leg_non_utf8",
+    ),
 ]
 
 
@@ -1446,13 +1801,26 @@ def test_mutant_is_caught(label, old, new, control, tmp_path):
     mutant.write_text(source.replace(old, new), encoding="utf-8")
     sanity = tmp_path / "sanity"
     sanity.mkdir()
-    result = run(mutant, *fixture_repo(sanity), (*BOOKED, VIA_HELPER, INTEGRATION, DECOY, UNTOUCHED_NAME))
-    clean = result.returncode in {0, 1, 4} and not any(error in result.stderr for error in ("Traceback", "SyntaxError"))
+    repo = fixture_repo(sanity)
+    runner = fixture_runner(sanity)
+    leg = write_leg(sanity, "full.txt", (*BOOKED, VIA_HELPER, INTEGRATION, DECOY, UNTOUCHED_NAME, PATCH_DECOY))
+    baseline = run(TOOL, *repo, None, legs=(leg,), runner=runner)
+    baseline_lines = baseline.stdout.splitlines()
+    assert baseline.returncode == 0 and baseline_lines and SUMMARY.fullmatch(baseline_lines[-1]), outcome(baseline, False)[1]
+
+    result = run(mutant, *repo, None, legs=(leg,), runner=runner)
+    lines = result.stdout.splitlines()
+    clean = (
+        result.returncode == baseline.returncode
+        and lines
+        and SUMMARY.fullmatch(lines[-1])
+        and not any(error in result.stderr for error in ("Traceback", "SyntaxError"))
+    )
     ok, detail = outcome(result, clean)
     assert ok, f"mutant {label!r} failed its sanity call: {detail}"
 
     work = tmp_path / "work"
     work.mkdir()
     ok, detail = CONTROLS[control](mutant, work)
-    assert "Traceback (most recent call last):" not in detail, detail
+    assert not any(error in detail for error in ("Traceback", "SyntaxError")), detail
     assert not ok, f"mutant {label!r} survived {control}: {detail}"
