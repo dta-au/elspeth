@@ -24,11 +24,11 @@ only when their imports load an undecidable package. Other PACKAGE-EXEC entries
 are informational. AST counts include nested Test* classes.
 
 SIDE-EFFECT compares top-level statements at the merge-base and TIP as
-multisets of AST dumps without locations, paired with decorator identities in
-each ref's own file. An unresolved decorator uses the AST dumps of every
-top-level statement that binds its root name, in source order. The checker
-reports added and removed side effects and treats statements that only bind
-names under these rules as definitions.
+multisets of AST dumps without locations, paired with resolved decorator
+origins in each ref's own file. The checker reports added and removed side
+effects and treats statements that only bind names under these rules as
+definitions. An unresolvable decorator anywhere in either version of a
+changed module is also a side effect, including in a deleted module.
 
 - Imports, type aliases, docstrings, pass and a bare ellipsis are definitions.
 - Assignments, including annotated and augmented assignments, are definitions
@@ -96,12 +96,15 @@ not verify that the node exists inside it. NOT-AT-TIP is informational because
 a booking can run on a trial merge. The selection and legs book their union.
 With --leg, --runner is required. Each leg entry counts as one runner path
 against that leg's cap. The default comes from active runner lines comparing
-$# with ${MAXPATHS:-N} using test, [ ], [[ ]] or (( )). Here-document bodies
-are ignored, and an unterminated here-document gives exit 3. At least one
-active comparison is required and the defaults must agree. The last exact
-MAXPATHS=<digits> line in the adjacent run.conf overrides the default. Every
-non-comment line containing MAXPATHS in run.conf must use that exact form.
-Both files must exist and be UTF-8. The checker reads them as text.
+$# with ${MAXPATHS:-N} using test, [ ], [[ ]] or (( )). Here-strings open no
+body. A here-document with a single- or double-quoted delimiter skips lines
+through the first line exactly equal to the delimiter, without folding body
+lines. Unsupported forms, multiple openers on one line and unterminated
+here-documents give exit 3 with an undetermined cap.
+At least one active comparison is required and the defaults must agree. The
+last exact MAXPATHS=<digits> line in the adjacent run.conf overrides the
+default. Every non-comment line containing MAXPATHS in run.conf must use that
+exact form. Both files must exist and be UTF-8. The checker reads them as text.
 
 Without --collect the checker writes nothing. --collect requires HEAD to
 match TIP and runs pytest collection on missing DIRECT, ONE-HOP and
@@ -150,12 +153,14 @@ RUNNER_COMPARISONS = re.compile(
     rf"|{RUNNER_SHELL_TEXT}",
     re.MULTILINE,
 )
-RUNNER_HEREDOC_TOKENS = re.compile(
-    r"(?P<operator>(?<!<)<<(?!<)-?)"
-    r"""(?:[ \t]*(?P<word>'[^'\n]+'|"[^"\\\n]+"|(?!#)[^ \t\n;&|<>()'"\\]+)(?=[ \t\n;&|<>()]|$))?"""
-    rf"|{RUNNER_SHELL_TEXT}|\(\([^\n]*?\)\)|(?P<newline>\n)",
+# Recognize operators split by continuations so unsupported here-documents still give an error.
+RUNNER_REDIRECTIONS = re.compile(
+    r"(?P<here_string><(?:\\\n)*<(?:\\\n)*<)|"
+    r"(?P<here_document><(?:\\\n)*<)|"
+    rf"{RUNNER_SHELL_TEXT}|(?P<newline>\n)",
     re.MULTILINE,
 )
+RUNNER_QUOTED_DELIMITER = re.compile(r"""[ \t]*(?:'([^'\\\n]+)'|"([^"\\\n]+)")(?=[ \t\n;&|<>()]|$)""")
 CAP_OVERRIDE = re.compile(r"MAXPATHS=([0-9]+)")
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 DECORATED_STATEMENTS = (*FUNCTIONS, ast.ClassDef)
@@ -240,32 +245,27 @@ def read_selection(path, label="selection"):
     return selected
 
 
-def skip_runner_heredocs(script):
+def runner_without_heredoc_bodies(script):
     active = []
-    pending = []
-    start = cursor = 0
-    while token := RUNNER_HEREDOC_TOKENS.search(script, cursor):
-        cursor = token.end()
-        if token["operator"] is not None:
-            word = token["word"]
-            if word is None:
-                raise RunnerCapError("cannot read here-document delimiter")
-            if word[0] in {"'", '"'}:
-                word = word[1:-1]
-            pending.append((word, token["operator"].endswith("-")))
-        elif token["newline"] is not None and pending:
-            # Several redirects on one command consume their bodies in order.
-            active.append(script[start:cursor])
-            for word, strip_tabs in pending:
-                indent = r"\t*(?!\t)" if strip_tabs else ""
-                closing = re.compile(rf"^{indent}{re.escape(word)}(?:\n|$)", re.MULTILINE).search(script, cursor)
-                if closing is None:
-                    raise RunnerCapError(f"unterminated here-document for {word!r}")
-                cursor = closing.end()
-            start = cursor
-            pending.clear()
-    if pending:
-        raise RunnerCapError(f"unterminated here-document for {pending[0][0]!r}")
+    start = position = 0
+    delimiter = None
+    while token := RUNNER_REDIRECTIONS.search(script, position):
+        position = token.end()
+        if token["here_document"] is not None:
+            word = RUNNER_QUOTED_DELIMITER.match(script, position)
+            if delimiter is not None or token[0] != "<<" or word is None:
+                raise RunnerCapError("runner contains an unsupported here-document form; cap undetermined")
+            delimiter = word[1] or word[2]
+            position = word.end()
+        elif token["newline"] is not None and delimiter is not None:
+            closing_line = re.compile(rf"^{re.escape(delimiter)}(?:\n|$)", re.MULTILINE).search(script, position)
+            if closing_line is None:
+                break
+            active.append(script[start:position])
+            start = position = closing_line.end()
+            delimiter = None
+    if delimiter is not None:
+        raise RunnerCapError("runner contains an unterminated here-document; cap undetermined")
     active.append(script[start:])
     return "".join(active)
 
@@ -274,7 +274,7 @@ def runner_cap(runner):
     config = runner.parent / "run.conf"
     try:
         script = runner.read_text(encoding="utf-8")
-        script = skip_runner_heredocs(script)
+        script = runner_without_heredoc_bodies(script)
         defaults = {
             int(value)
             for token in RUNNER_COMPARISONS.finditer(script)
@@ -440,7 +440,7 @@ class DefinitionClassifier:
         self.package = package
         self.first_statement = next(iter(tree.body), None)
         self.module_bindings = {}
-        self.binding_statements = defaultdict(list)
+        self.function_names = set()
         self.decorator_origins = {}
         self.written_receivers = {
             node.value.id
@@ -448,18 +448,14 @@ class DefinitionClassifier:
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.value, ast.Name)
         }
         for stmt in tree.body:
-            bound_names = set()
             for name, origin in scope_bindings(stmt, package):
                 self.module_bindings[name] = None if name in self.module_bindings else origin
-                bound_names.add(name)
-            for name in bound_names:
-                self.binding_statements[name].append(stmt)
 
     def resolve_name(self, name, class_bindings, class_names):
         if name in class_bindings:
             origin = class_bindings[name]
             return None if isinstance(origin, str) and name in self.written_receivers else origin
-        if "*" in class_bindings or "*" in self.module_bindings:
+        if name in self.function_names or "*" in self.function_names or "*" in class_bindings or "*" in self.module_bindings:
             return None
         if name in self.module_bindings:
             return None if name in self.written_receivers else self.module_bindings[name]
@@ -480,14 +476,6 @@ class DefinitionClassifier:
             if isinstance(origin, str):
                 return f"{origin}.{decorator.attr}"
         return None
-
-    def unresolved_decorator_identity(self, decorator):
-        root = decorator
-        while isinstance(root, (ast.Call, ast.Attribute, ast.Subscript)):
-            root = root.func if isinstance(root, ast.Call) else root.value
-        if not isinstance(root, ast.Name):
-            return ()
-        return tuple(ast.dump(stmt) for stmt in self.binding_statements.get(root.id, ()))
 
     def body_is_definitions(self, body, class_names, class_bindings, *, docstring=False):
         if class_bindings is not None:
@@ -523,6 +511,18 @@ class DefinitionClassifier:
                 names = {name for member in stmt.body for name, _ in scope_bindings(member)}
                 body_is_pure = self.body_is_definitions(stmt.body, names, {}, docstring=True)
                 return pure and body_is_pure and all(keyword.arg != "metaclass" for keyword in stmt.keywords)
+            # Visit function bodies for the decorator scan. Local names can shadow module origins.
+            outer_names = self.function_names
+            self.function_names = (
+                outer_names
+                | {arg.arg for arg in ast.iter_child_nodes(stmt.args) if isinstance(arg, ast.arg)}
+                | {name for member in stmt.body for name, _ in scope_bindings(member)}
+                | {param.name for param in getattr(stmt, "type_params", ())}
+            )
+            try:
+                self.body_is_definitions(stmt.body, (), None)
+            finally:
+                self.function_names = outer_names
             return pure
         if isinstance(stmt, (ast.If, *LOOP_STATEMENTS, *TRY_STATEMENTS)):
             return self.compound_is_definition(stmt, class_names, class_bindings)
@@ -574,16 +574,18 @@ def top_level_statements(tree, package):
     statements = defaultdict(list)
     for stmt in tree.body:
         is_definition = classifier.is_definition(stmt, docstring=stmt is classifier.first_statement)
-        origins = tuple(
-            tuple(
-                origin if origin is not None else classifier.unresolved_decorator_identity(decorator)
-                for decorator, origin in zip(node.decorator_list, classifier.decorator_origins[node], strict=True)
-            )
-            for node in ast.walk(stmt)
-            if classifier.decorator_origins.get(node)
-        )
+        origins = tuple(classifier.decorator_origins[node] for node in ast.walk(stmt) if classifier.decorator_origins.get(node))
         statements[ast.dump(stmt), origins].append((stmt, is_definition))
-    return statements
+    unresolved = set()
+    for node in ast.walk(tree):
+        if isinstance(node, DECORATED_STATEMENTS) and node.decorator_list:
+            origins = classifier.decorator_origins.get(node, (None,) * len(node.decorator_list))
+            unresolved.update(
+                (decorator.lineno, ast.unparse(decorator))
+                for decorator, origin in zip(node.decorator_list, origins, strict=True)
+                if origin is None
+            )
+    return statements, unresolved
 
 
 def changed_side_effects(statements, other):
@@ -607,7 +609,8 @@ def find_side_effects(repo, merge_base, sources, base_paths, tip_paths, read_tip
         relative = next(path[len(root) :] for root in SOURCE_ROOTS if path.startswith(root))
         package = relative.split("/")[:-1]
         try:
-            before, after = top_level_statements(base, package), top_level_statements(tip, package)
+            before, unresolved_before = top_level_statements(base, package)
+            after, unresolved_after = top_level_statements(tip, package)
             added = changed_side_effects(after, before)
             removed = changed_side_effects(before, after)
         except RecursionError as exc:
@@ -618,6 +621,8 @@ def find_side_effects(repo, merge_base, sources, base_paths, tip_paths, read_tip
             if getattr(stmt, "decorator_list", ()):
                 kind += " (decorated)"
             effects[module].append((kind, stmt.lineno))
+        for line, expression in sorted(unresolved_before | unresolved_after):
+            effects[module].append((f"unresolvable decorator {expression}", line))
     return effects
 
 

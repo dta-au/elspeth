@@ -260,10 +260,16 @@ entry, including in its node suffix, gives exit 2.
 
 `--runner PATH` is required with `--leg`. The checker reads the default from
 active runner lines that compare `$#` with `${MAXPATHS:-N}` using `test`,
-`[ ]`, `[[ ]]` or `(( ))`. Comparisons in here-document bodies are ignored.
-The body opened by `<<WORD`, `<<'WORD'`, `<<"WORD"` or `<<-WORD` ends at the
-first later line that equals `WORD`, after stripping leading tabs for `<<-`.
-An unterminated here-document gives exit 3. The checker requires at least one
+`[ ]`, `[[ ]]` or `(( ))`. Here-strings (`<<<`) open no body. For a
+here-document with a single- or double-quoted delimiter (`<<'WORD'` or
+`<<"WORD"`), the checker skips the body through the first line exactly equal
+to `WORD`, with no added leading or trailing whitespace. Spaces or tabs
+between `<<` and the quote are allowed. The delimiter must be one nonempty
+quoted word without backslashes. The checker reads body lines literally,
+without expansion or backslash-newline folding. Unsupported forms
+such as `<<WORD`, `<<-END` and `<<\WORD`, or multiple openers on one line,
+give exit 3 with `runner contains an unsupported here-document form; cap undetermined`.
+An unterminated quoted body also gives exit 3. The checker requires at least one
 active comparison, and all defaults must agree. The last exact
 `MAXPATHS=<digits>` line in `run.conf` beside the runner overrides the default.
 Every non-comment line containing `MAXPATHS` in `run.conf` must use that exact
@@ -325,14 +331,19 @@ entries and counts by area. `MISSING` marks the unbooked entries.
 
 SIDE-EFFECT compares the top-level statements at the merge-base and TIP as
 multisets. Each identity combines an AST dump without locations and the
-identities of its decorators in that ref's file. Each decorator uses its
-resolved origin when known. An unresolved decorator uses the AST dumps of all
-top-level statements that bind its root name, in source order. An absent file
+resolved origins of its decorators in that ref's file. An absent file
 contributes no statements. Moving a statement preserves its match when its
 identity stays the same. Changing the identity removes the old statement and
 adds the new one. `SIDE-EFFECT` reports each changed side effect with its kind
 and line on TIP for additions or the merge-base for removals.
-`SIDE-EFFECT MODULES` counts touched modules with at least one such statement.
+
+For every changed module, an unresolvable decorator on a function or class at
+any depth in either version of the file is also a side effect. This applies
+to the merge-base version of a deleted module and to decorators on statements
+that match across both versions. The checker reports
+`SIDE-EFFECT M: unresolvable decorator <expr> at line N` with the decorator
+expression and its line. `SIDE-EFFECT MODULES` counts touched modules with
+at least one side effect under either rule.
 
 The checker treats statements that only bind names under these rules as
 definitions.
@@ -381,7 +392,8 @@ when the name is unbound throughout the module and the enclosing class body.
 An assignment, augmented assignment, `del` or `for` target that modifies an
 attribute of an import-bound name anywhere in the file makes every decorator
 resolved through that name unresolvable. Unresolved decorators and decorators
-from other origins make the decorated statement a side effect.
+from other origins make the decorated statement a side effect. Inside a
+function, parameters and other local bindings can shadow module origins.
 
 A method's `@x.setter`, `@x.getter` or `@x.deleter` is pure when an earlier
 method in the same class bound `x` using pure `property`, with no intervening

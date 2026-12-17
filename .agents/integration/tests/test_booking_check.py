@@ -1021,11 +1021,11 @@ BETA_ADDITIONS = {
     "c_side_effect_environment": ('import os\nos.environ["X"] = "1"\n', ["Assign at line 4"]),
     "c_side_effect_local_final": (
         "def final(f):\n    REGISTRY.append(f)\n    return f\n@final\ndef g(): ...\n",
-        ["FunctionDef (decorated) at line 7"],
+        ["FunctionDef (decorated) at line 7", "unresolvable decorator final at line 6"],
     ),
     "c_side_effect_rebound_import": (
         "from dataclasses import dataclass\ndataclass = register\n@dataclass\nclass K: ...\n",
-        ["ClassDef (decorated) at line 6"],
+        ["ClassDef (decorated) at line 6", "unresolvable decorator dataclass at line 5"],
     ),
     "c_side_effect_router_decorator": (
         'from routes import router\n@router.post("/x")\ndef g(): ...\n',
@@ -1033,24 +1033,24 @@ BETA_ADDITIONS = {
     ),
     "c_side_effect_shadowed_property": (
         "def property(f): ...\nclass K:\n    @property\n    def x(self): ...\n",
-        ["ClassDef at line 4"],
+        ["ClassDef at line 4", "unresolvable decorator property at line 5"],
     ),
     "c_side_effect_class_body": ("class K:\n    register(f)\n", ["ClassDef at line 3"]),
     "c_side_effect_fake_setter": (
         "class K:\n    x = MyRegistry()\n    @x.setter\n    def x(self, value): ...\n",
-        ["ClassDef at line 3"],
+        ["ClassDef at line 3", "unresolvable decorator x.setter at line 5"],
     ),
     "c_side_effect_rebound_property": (
         "class K:\n    @property\n    def x(self): ...\n    x = MyRegistry()\n    @x.setter\n    def x(self, value): ...\n",
-        ["ClassDef at line 3"],
+        ["ClassDef at line 3", "unresolvable decorator x.setter at line 7"],
     ),
     "c_side_effect_class_shadowing": (
         "class K:\n    @property\n    def x(self): ...\n    property = register\n",
-        ["ClassDef at line 3"],
+        ["ClassDef at line 3", "unresolvable decorator property at line 4"],
     ),
     "c_side_effect_duplicate_import": (
         "from typing import final\nfrom typing_extensions import final\n@final\nclass K: pass\n",
-        ["ClassDef (decorated) at line 6"],
+        ["ClassDef (decorated) at line 6", "unresolvable decorator final at line 5"],
     ),
     "c_side_effect_other_statements": (
         'module.attr: int = 1\nmodule.attr += 1\ndel module.attr\n"Not a docstring."\n'
@@ -1129,18 +1129,36 @@ def c_side_effect_relative_decorator_origin(tool, d):
     return ok, "\n".join(details)
 
 
-def c_side_effect_unresolved_decorator_binding(tool, d):
-    before = BETA_DEF + "register = make_a()\nregister = make_default()\n@register\nclass Item: pass\n"
-    after = before.replace("make_a", "make_b")
+def c_side_effect_unresolvable_star_import(tool, d):
+    before = BETA_DEF + "from .first import *\n@register\nclass Item: pass\n"
+    result = run(tool, *side_effect_repo(d, before, before.replace(".first", ".second")), BETA_BOOKED)
+    return side_effect_outcome(result, ["unresolvable decorator register at line 4"])
+
+
+def c_side_effect_unresolvable_alias_assignment(tool, d):
+    before = BETA_DEF + "from .first import register as implementation\nregister = implementation\n@register\nclass Item: pass\n"
+    result = run(tool, *side_effect_repo(d, before, before.replace(".first", ".second")), BETA_BOOKED)
+    return side_effect_outcome(result, ["unresolvable decorator register at line 5"])
+
+
+def c_side_effect_unresolvable_merge_base(tool, d):
+    before = BETA_DEF + "from typing import final\nasync def factory(final):\n    @final('item')\n    class Item: pass\n"
+    after = before.replace("    @final('item')\n", "")
     result = run(tool, *side_effect_repo(d, before, after), BETA_BOOKED)
-    return side_effect_outcome(result, ["ClassDef (decorated) at line 6"] * 2)
+    return side_effect_outcome(result, ["unresolvable decorator final('item') at line 5"])
+
+
+def c_side_effect_pure_decorators_on_both_sides(tool, d):
+    before = BETA_DEF + "from typing import final\ndef factory():\n    @final\n    class Item: pass\n"
+    result = run(tool, *side_effect_repo(d, before, before + "# Touch the module.\n"), BETA_BOOKED)
+    return side_effect_outcome(result, [])
 
 
 def c_side_effect_written_receiver(tool, d):
     before = BETA_DEF + "import typing\ntyping.final = register\n"
     after = before + "@typing.final\nclass Item: pass\n"
     result = run(tool, *side_effect_repo(d, before, after), BETA_BOOKED)
-    return side_effect_outcome(result, ["ClassDef (decorated) at line 6"])
+    return side_effect_outcome(result, ["ClassDef (decorated) at line 6", "unresolvable decorator typing.final at line 5"])
 
 
 def c_side_effect_removed(tool, d):
@@ -1154,8 +1172,9 @@ def c_side_effect_moved(tool, d):
 
 
 def c_side_effect_deleted_module(tool, d):
-    result = run(tool, *side_effect_repo(d, BETA_DEF + BETA_CALL, None), BETA_BOOKED)
-    return side_effect_outcome(result, ["Expr at line 3"])
+    before = BETA_DEF + BETA_CALL + "def factory():\n    @register\n    def item(): pass\n"
+    result = run(tool, *side_effect_repo(d, before, None), BETA_BOOKED)
+    return side_effect_outcome(result, ["Expr at line 3", "unresolvable decorator register at line 5"])
 
 
 def c_side_effect_multiset(tool, d):
@@ -1200,9 +1219,9 @@ def write_leg(d, filename, entries):
     return leg
 
 
-def cap_control(tool, d, *, count, cap, origin="run.conf", config="MAXPATHS=60\n", node_ids=False):
+def cap_control(tool, d, *, count, cap, origin="run.conf", config="MAXPATHS=60\n", node_ids=False, script=RUNNER_TEXT):
     repo = fixture_repo(d)
-    runner = fixture_runner(d, config)
+    runner = fixture_runner(d, config, script)
     if node_ids:
         entries = [f"{DIRECT}::test_direct[{index}]" for index in range(count)]
         selection = tuple(path for path in BOOKED if path != DIRECT)
@@ -1359,33 +1378,71 @@ def c_leg_no_active_default(tool, d):
     return ok, "\n".join(outcome(result, ok)[1] for result in (commented, unrelated))
 
 
-def c_leg_heredoc_default(tool, d):
+def c_leg_real_runner(tool, d):
+    script = (
+        '"$VENV_PY" -I - "${ARGS[@]}" <<\'PY\' || echo "WARNING: result.json not written for $target" >&2\n'
+        # The apostrophes leave the decoy visible to the shell comparison scan if the body leaks through.
+        "example = '''Here is the runner's guard:\n"
+        '[ $# -le "${MAXPATHS:-99}" ]\n'
+        "That's the end of the guard.'''\n"
+        "PY\n"
+        "tr '\\n' ' ' <<< \"$GUARDREC\"\n"
+        "tr '\\n' ' ' <<< \"$RESULT\"\n" + RUNNER_TEXT
+    )
+    default_dir = d / "default"
+    override_dir = d / "override"
+    default_dir.mkdir()
+    override_dir.mkdir()
+    default_ok, default_detail = cap_control(
+        tool, default_dir, count=41, cap=40, origin="runner default", config="# no override\n", script=script
+    )
+    override_ok, override_detail = cap_control(tool, override_dir, count=41, cap=60, script=script)
+    return default_ok and override_ok, "\n".join((default_detail, override_detail))
+
+
+def c_leg_quoted_heredoc_terminator(tool, d):
+    script = 'cat << "END"\n END\nEND \n[ $# -le "${MAXPATHS:-99}" ]\ncontinued \\\nEND\n' + RUNNER_TEXT
+    return cap_control(tool, d, count=40, cap=40, origin="runner default", config="", script=script)
+
+
+def c_leg_refuses_unsupported_heredoc(tool, d):
     repo = fixture_repo(d)
     leg = write_leg(d, "leg.txt", BOOKED)
-    active_check = '[ $# -le "$MAXPATHS" ] || refuse "too many paths"\n'
-    body = '[ $# -le "${MAXPATHS:-60}" ]\n'
+    scripts = (
+        # The first physical END line is part of the continued body line.
+        "cat <<END\ncontinued \\\nEND\n" + RUNNER_TEXT + "END\n",
+        "cat <<-END\n\tbody\n\tEND\n" + RUNNER_TEXT,
+        "cat <<\\END\nbody\nEND\n" + RUNNER_TEXT,
+        "cat <\\\n<END\nbody\nEND\n" + RUNNER_TEXT,
+        "cat <<'FIRST' <<\"SECOND\"\nbody\nFIRST\nbody\nSECOND\n" + RUNNER_TEXT,
+    )
     details = []
-    for opener, closer in (("<<'END'", "END"), ('<<"END"', "END"), ("<<END", "END"), ("<<-END", "\tEND")):
-        runner = fixture_runner(d, script=f"cat {opener}\n{body}{closer}\n{active_check}")
+    for script in scripts:
+        runner = fixture_runner(d, script=script)
         result = run(tool, *repo, None, legs=(leg,), runner=runner)
-        ok, detail = outcome(result, result.returncode == 3 and "missing ${MAXPATHS:-N} default" in result.stderr)
+        ok, detail = outcome(
+            result,
+            result.returncode == 3
+            and "runner contains an unsupported here-document form; cap undetermined" in result.stderr
+            and "RUNNER CAP:" not in result.stdout,
+        )
         details.append(detail)
         if not ok:
             return False, "\n".join(details)
-    script = f'printf "%s\\n" "<<IGNORED" # <<COMMENT\ncat <<FIRST <<- \'SECOND\'\nFIRST\n\t{body}\tSECOND\n{RUNNER_TEXT}'
-    runner = fixture_runner(d, config="# Use the runner default\n", script=script)
-    result = run(tool, *repo, None, legs=(leg,), runner=runner)
-    ok, detail = outcome(result, result.returncode == 0 and "RUNNER CAP: 40 (from runner default)" in result.stdout.splitlines())
-    details.append(detail)
-    return ok, "\n".join(details)
+    return True, "\n".join(details)
 
 
 def c_leg_unterminated_heredoc(tool, d):
     repo = fixture_repo(d)
     leg = write_leg(d, "leg.txt", BOOKED)
-    runner = fixture_runner(d, script=RUNNER_TEXT + "cat <<-END\n END\n\tEND \n")
+    runner = fixture_runner(d, script=RUNNER_TEXT + "cat <<'PY'\nbody\n")
     result = run(tool, *repo, None, legs=(leg,), runner=runner)
-    return outcome(result, result.returncode == 3 and "unterminated here-document" in result.stderr)
+    return outcome(
+        result,
+        result.returncode == 3
+        and "runner contains an unterminated here-document; cap undetermined" in result.stderr
+        and "RUNNER CAP:" not in result.stdout,
+    )
 
 
 def c_leg_runner_defaults(tool, d):
@@ -1478,7 +1535,10 @@ CONTROLS = {
         c_side_effect_decorator_ref,
         c_side_effect_decorator_origin,
         c_side_effect_relative_decorator_origin,
-        c_side_effect_unresolved_decorator_binding,
+        c_side_effect_unresolvable_star_import,
+        c_side_effect_unresolvable_alias_assignment,
+        c_side_effect_unresolvable_merge_base,
+        c_side_effect_pure_decorators_on_both_sides,
         c_side_effect_written_receiver,
         c_side_effect_removed,
         c_side_effect_moved,
@@ -1498,7 +1558,9 @@ CONTROLS = {
         c_leg_missing_runner,
         c_leg_non_utf8,
         c_leg_no_active_default,
-        c_leg_heredoc_default,
+        c_leg_real_runner,
+        c_leg_quoted_heredoc_terminator,
+        c_leg_refuses_unsupported_heredoc,
         c_leg_unterminated_heredoc,
         c_leg_runner_defaults,
         c_leg_without_runner,
@@ -1816,10 +1878,10 @@ MUTANTS = [
         "c_side_effect_relative_decorator_origin",
     ),
     (
-        "compare unresolved decorators without their bindings",
-        "                origin if origin is not None else classifier.unresolved_decorator_identity(decorator)",
-        "                origin",
-        "c_side_effect_unresolved_decorator_binding",
+        "report unresolvable decorators at TIP only",
+        "        for line, expression in sorted(unresolved_before | unresolved_after):",
+        "        for line, expression in sorted(unresolved_after):",
+        "c_side_effect_unresolvable_merge_base",
     ),
     (
         "trust imported decorator receivers after attribute writes",
@@ -1879,16 +1941,16 @@ MUTANTS = [
         "c_leg_no_active_default",
     ),
     (
-        "scan runner here-document bodies for defaults",
-        "        script = skip_runner_heredocs(script)",
-        "        pass",
-        "c_leg_heredoc_default",
+        "scan comparisons inside a quoted here-document body",
+        "        script = runner_without_heredoc_bodies(script)\n",
+        "        runner_without_heredoc_bodies(script)\n",
+        "c_leg_real_runner",
     ),
     (
-        "accept an unterminated runner here-document",
-        '                    raise RunnerCapError(f"unterminated here-document for {word!r}")',
-        '                    return "".join(active)',
-        "c_leg_unterminated_heredoc",
+        "treat here-strings as here-documents",
+        '        if token["here_document"] is not None:',
+        '        if token["here_document"] is not None or token["here_string"] is not None:',
+        "c_leg_real_runner",
     ),
     (
         "assume a cap when a runner input is missing",
