@@ -3,7 +3,7 @@ name = "elspeth"
 version = "0.8.21"
 description = "Auditable Sense/Decide/Act pipelines for high-reliability systems"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.14,<3.15"
 license = { text = "MIT" }
 authors = [{ name = "John" }]
 keywords = ["elspeth", "audit", "pipeline", "sda", "traceability", "data-processing"]
