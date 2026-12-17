@@ -348,6 +348,7 @@ async def test_unexpected_recovery_parser_error_escapes_planner(tmp_path: Path, 
         facts = json.loads(receipt.result_canonical)
         assert facts["physical_call_id"] == call.call_id
         assert facts["disposition"] == "admitted_receipt"
+        assert evidence.current_call_id("planner") == call.call_id
         events = json.loads(evidence.transcript.snapshot().provider_json)["events"]
         (reply,) = (event for event in events if event.get("provider_call_id") == call.call_id)
         assert reply["admission"] == "admitted"
