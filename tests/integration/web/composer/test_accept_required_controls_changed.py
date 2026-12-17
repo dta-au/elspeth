@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -44,8 +45,8 @@ from elspeth.web.sessions.converters import state_from_record
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _clean_advisor_checkpoint,
-    _ScriptedLLM,
-    _tool_turn,
+    _raw_tool_turn,
+    _ScriptedProvider,
 )
 from tests.integration.web.composer.test_freeform_required_controls import (
     _incremental_textract_state,
@@ -242,6 +243,7 @@ async def _propose(
     from tests.unit.web.composer.conftest import _make_settings
     from tests.unit.web.composer.test_planner_authoring_aids import _empty_state
     from tests.unit.web.sessions.test_routes import _make_app
+    from tests.unit.web.sessions.test_run_composer_turn import _running_job
 
     assert whole_graph or not empty_session
     app, sessions = _make_app(tmp_path)
@@ -295,9 +297,15 @@ async def _propose(
 
     planner_calls: list[dict[str, Any]] = []
 
-    async def planner_completion(**kwargs: Any) -> _Response:
-        # An empty session is composed by the pipeline planner, whose provider
-        # call is its own seam: script its terminal proposal, never a provider.
+    edits = _ScriptedProvider(
+        _raw_tool_turn("call_set_pipeline", "set_pipeline", pipeline)
+        if whole_graph
+        else _raw_tool_turn("call_set_output", "set_output", output)
+    )
+
+    async def completion(**kwargs: Any) -> Any:
+        if not any(tool["function"]["name"] == "emit_pipeline_proposal" for tool in kwargs["tools"]):
+            return await edits.complete(**kwargs)
         planner_calls.append(kwargs)
         call = _ToolCall(
             id="call_emit_pipeline", function=_Function(name="emit_pipeline_proposal", arguments=json.dumps({"pipeline": pipeline}))
@@ -307,29 +315,29 @@ async def _propose(
             usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
         )
 
-    with (
-        patch("litellm.acompletion", new=planner_completion),
-        patch.object(composer._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(
-            composer._provider_gateway,
-            "_call_llm",
-            new=_ScriptedLLM(
-                _tool_turn("call_set_pipeline", "set_pipeline", pipeline)
-                if whole_graph
-                else _tool_turn("call_set_output", "set_output", output)
-            ),
-        ),
-        patch.object(composer._advisor_checkpoint, "_run_advisor_checkpoint", new=_clean_advisor_checkpoint),
-    ):
-        result = await composer.compose(
-            "Add the final JSON output.",
-            [],
-            persisted_initial,
-            session_id=str(session.id),
-            current_state_id=str(initial_record.id) if initial_record is not None else None,
-            user_id="alice",
-            user_message_id=str(user_message.id),
-        )
+    # Replacing the saved graph takes custody of the inline source. Bind that
+    # proposal to a running retry of the original message and saved revision.
+    job_scope = (
+        _running_job(app, sessions, session.id, kind="compose_recompose", expected_user_message_id=user_message.id)
+        if whole_graph and initial_record is not None
+        else nullcontext()
+    )
+    async with job_scope as job:
+        with (
+            patch("litellm.acompletion", new=completion),
+            patch.object(composer._policy_context, "build", return_value=(snapshot, view)),
+            patch.object(composer._advisor_checkpoint, "_run_advisor_checkpoint", new=_clean_advisor_checkpoint),
+        ):
+            result = await composer.compose(
+                user_message.content,
+                [],
+                persisted_initial,
+                session_id=str(session.id),
+                current_state_id=str(initial_record.id) if initial_record is not None else None,
+                user_id="alice",
+                user_message_id=str(user_message.id),
+                session_operation_context=job.running.session_operation_context if job is not None else None,
+            )
     # The planner seam is reached exactly when the session is empty.
     assert bool(planner_calls) is empty_session
     proposals = await sessions.list_composition_proposals(session.id)

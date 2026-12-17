@@ -15,7 +15,9 @@ import structlog
 from sqlalchemy import Connection, delete, literal_column, select, update
 from sqlalchemy.exc import IntegrityError
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
+from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.interpretation_state import prompt_review_draft_from_options
 from elspeth.web.sessions import prompt_file_approval as approval_module
@@ -48,15 +50,13 @@ blob_env = blob_tools.blob_env
 async def _pending_file_review(
     env: dict[str, Any],
     *,
+    user_upload: bool = False,
     file_only: bool = False,
     pending_vague_term: bool = False,
     structured_system_file: bool = False,
     sibling_file: bool = False,
     query_files: int = 0,
 ) -> tuple[SessionServiceImpl, UUID, UUID, UUID]:
-    blob = blob_tools._create_blob(env, content="  First line\nSecond line  \n")
-    assert blob.success
-    blob_id = UUID(blob.data["blob_id"])
     session_id = UUID(env["session_id"])
 
     def read_blob(_context: Any, requested: UUID) -> tuple[Any, bytes]:
@@ -76,6 +76,19 @@ async def _pending_file_review(
         return func(*args, **kwargs)
 
     service._run_sync = same_thread
+    content = "  First line\nSecond line  \n"
+    if user_upload:
+        # Physical session deletion requires a session without provider history.
+        blobs = BlobServiceImpl(env["engine"], Path(env["data_dir"]), session_operation_authority=env["authority"])
+        blobs._run_sync = same_thread
+        upload = await blobs.create_blob(
+            session_id, "prompt.txt", content.encode(), "text/plain", session_operation_context=env["operation"], origin=UserRequest()
+        )
+        blob_id = upload.id
+    else:
+        blob = blob_tools._create_blob(env, content=content)
+        assert blob.success
+        blob_id = UUID(blob.data["blob_id"])
     base = blob_tools._inline_ref_state().to_dict()
     node = base["nodes"][0]
     record, _bytes = read_blob(env["operation"], blob_id)
@@ -254,7 +267,7 @@ async def test_prompt_file_approval_update_refused(blob_env: dict[str, Any]) -> 
 
 @pytest.mark.asyncio
 async def test_prompt_review_snapshot_update_refused_and_session_delete_cascades(blob_env: dict[str, Any]) -> None:
-    _service, session_id, event_id, _blob_id = await _pending_file_review(blob_env)
+    _service, session_id, event_id, _blob_id = await _pending_file_review(blob_env, user_upload=True)
     with pytest.raises(IntegrityError, match="prompt_review_snapshots is append-only"), blob_env["engine"].begin() as conn:
         conn.execute(
             update(prompt_review_snapshots_table).where(prompt_review_snapshots_table.c.event_id == str(event_id)).values(anchor="b" * 64)

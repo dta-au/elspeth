@@ -36,6 +36,7 @@ from sqlalchemy import Engine
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ProposalAcceptance
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.composer_state import CompositionEdgePayload, CompositionJsonObject, CompositionMetadataPayload, NodeType
@@ -3952,11 +3953,9 @@ class ToolContext:
         reviewed_source_authority: Private session-bound reviewed source
             authority. Generic/manual callers leave this unset and therefore
             remain subject to the normal fail-closed custody checks.
-        executing_proposal_id: The pending proposal this dispatch is
-            executing (proposal-accept replay). The blob retention guard
-            excludes exactly this proposal so an update_blob proposal can
-            be accepted without being blocked by its own retention edge;
-            every OTHER pending proposal still blocks.
+        effect_origin: The exact Composer call or accepting proposal allowed
+            to make a new durable effect. Read-only tools and previews may
+            omit it.
         _interpretation_requirements_are_internal: Private server-owned
             allowance for revalidating a proposal that already crossed the
             public compact-shell admission boundary. Public tool arguments
@@ -3990,7 +3989,7 @@ class ToolContext:
     composer_skill_hash: str | None = None
     tool_arguments_hash: str | None = None
     reviewed_source_authority: ReviewedSourceAuthority | None = None
-    executing_proposal_id: str | None = None
+    effect_origin: ComposerToolCall | ProposalAcceptance | None = None
     _interpretation_requirements_are_internal: bool = False
 
     def __post_init__(self) -> None:
@@ -4001,8 +4000,20 @@ class ToolContext:
             or self.session_operation_context is not None
             or self.session_operation_authority is not None
             or self.reviewed_source_authority is not None
+            or self.effect_origin is not None
         ):
             raise ValueError("MCP root authority cannot carry Web session custody")
+
+    @property
+    def executing_proposal_id(self) -> str | None:
+        origin = self.effect_origin
+        return str(origin.proposal_id) if type(origin) is ProposalAcceptance else None
+
+    def require_effect_origin(self) -> ComposerToolCall | ProposalAcceptance:
+        origin = self.effect_origin
+        if type(origin) is ComposerToolCall or type(origin) is ProposalAcceptance:
+            return origin
+        raise AuditIntegrityError("Composer blob mutation requires an exact effect origin")
 
 
 ToolHandler = Callable[

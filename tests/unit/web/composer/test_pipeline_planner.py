@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,10 +33,11 @@ from litellm import ModelResponse, Usage
 from litellm.exceptions import APIError as LiteLLMAPIError
 from litellm.exceptions import BadGatewayError, RateLimitError, RateLimitType, ServiceUnavailableError
 from litellm.exceptions import Timeout as LiteLLMTimeout
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ToolContractDialect
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptLedTo,
@@ -68,6 +69,7 @@ from elspeth.web.composer.audit_storage import private_diagnostic_drafts
 from elspeth.web.composer.capability_skill import load_pipeline_capability_core
 from elspeth.web.composer.context_budget import ContextBudgetPolicy
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
+from elspeth.web.composer.diagnostic_evidence import diagnostic_evidence_identity
 from elspeth.web.composer.discovery_response import admit_discovery_result
 from elspeth.web.composer.pipeline_planner import (
     PLANNER_DISCOVERY_TOOL_NAMES,
@@ -151,6 +153,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.validation import _redact_sensitive_content
+from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.litellm_dispatch import Failure, Route, provider_failure
@@ -161,9 +164,11 @@ from tests.helpers.prompt_guard_audit import (
 )
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 _TEST_SESSION_ID = "11111111-1111-4111-8111-111111111111"
+operation_store = composer_operation_store.operation_store
 
 # Cost RATCHET on the planner's fixed scaffolding — the system message, fixed
 # payload, and tool palette re-sent uncached on EVERY planner turn. This is a
@@ -999,6 +1004,7 @@ async def _plan(
     turn_evidence_initial_state: CompositionState | None = None,
     context_policy: ContextBudgetPolicy | None = None,
     context_budget_history: ContextBudgetHistory | None = None,
+    install_durable_tool_call_reader: bool = True,
 ) -> Any:
     # Candidate validation needs the real plugin contracts.  ``tool_context``
     # remains in the test signature so the standard composer fixture proves
@@ -1067,6 +1073,10 @@ async def _plan(
                 session_operation_context=operation_context,
                 session_operation_authority=authority,
             )
+            if install_durable_tool_call_reader:
+                custody = replace(
+                    custody, read_durable_tool_call_ids=lambda: provider_service.durable_composer_tool_call_ids(UUID(origin.session_id))
+                )
             coordinator = RequiredWorkCoordinator(
                 RequiredWorkAuthority(RequiredAuthorityKind.SYNCHRONOUS_COMPOSE, operation_context, invocation_id=str(uuid4()))
             )
@@ -1192,6 +1202,61 @@ def test_planner_has_no_request_selected_terminal_contract() -> None:
     assert "terminal_contract" not in inspect.signature(plan_pipeline).parameters
     assert "terminal_contract" not in inspect.signature(planner_tool_definitions).parameters
     assert "terminal_contract" not in inspect.signature(pipeline_planner.planner_terminal_tool_definition).parameters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_form", ["raw", "projected"])
+async def test_planner_terminal_refuses_reused_durable_tool_call_id(
+    tmp_path: Path, tool_context: ToolContext, operation_store, stored_form: str
+) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    raw_call_id = "call_" + "x" * 512
+    stored_id = raw_call_id if stored_form == "raw" else diagnostic_evidence_identity("planner-candidate", raw_call_id)
+    now = datetime.now(UTC)
+    with engine.begin() as connection:
+        connection.execute(
+            insert(composition_proposals_table).values(
+                id=str(uuid4()),
+                session_id=str(session_id),
+                tool_call_id=stored_id,
+                tool_name="set_metadata",
+                status="pending",
+                summary="Retained edit",
+                rationale="Retained edit",
+                affects=["metadata"],
+                arguments_json={"patch": {"name": "Retained edit"}},
+                arguments_redacted_json={"patch": {"name": "Retained edit"}},
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    assert await service.durable_composer_tool_call_ids(session_id) == frozenset({stored_id})
+    origin = replace(_origin(), session_id=str(session_id), user_id="alice")
+    pipeline = _pipeline(tmp_path, session_id=str(session_id))
+    completion = _ScriptedCompletion(_response_with_call_id(raw_call_id, "emit_pipeline_proposal", {"pipeline": pipeline}))
+
+    with pytest.raises(AuditIntegrityError, match="Planner terminal call reuses a provider tool-call ID"):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            originating_message=origin,
+            custody_config=replace(_custody(tmp_path), session_engine=engine),
+        )
+    assert len(completion.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_planner_terminal_requires_durable_tool_call_reader(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
+    with pytest.raises(AuditIntegrityError, match="Session planner terminal admission requires a scoped durable tool-call reader"):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            install_durable_tool_call_reader=False,
+        )
+    assert len(completion.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -1568,12 +1633,13 @@ async def test_unguarded_candidate_error_becomes_typed_planner_failure(
     import elspeth.web.composer.pipeline_planner as planner_module
 
     def _raise_unguarded(*_args: Any, **_kwargs: Any) -> Any:
+        entered()
         raise KeyError("status")
 
     monkeypatch.setattr(planner_module, "build_set_pipeline_candidate", _raise_unguarded)
     completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
 
-    with pytest.raises(PipelinePlannerError) as caught:
+    with require_stage_entry() as entered, pytest.raises(PipelinePlannerError) as caught:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
 
     assert caught.value.code == "CANDIDATE_CONSTRUCTION_ERROR"
@@ -2177,7 +2243,12 @@ async def test_alias_metadata_success_resolves_the_canonical_fact_in_the_next_pl
     try:
         with fenced_operation_context(engine, origin.session_id) as context:
             blob = await BlobServiceImpl(engine, tmp_path).create_blob(
-                UUID(origin.session_id), "identity.csv", b"name,score\nada,42\n", "text/csv", session_operation_context=context
+                UUID(origin.session_id),
+                "identity.csv",
+                b"name,score\nada,42\n",
+                "text/csv",
+                session_operation_context=context,
+                origin=UserRequest(),
             )
             pipeline = _inline_pipeline(tmp_path)
             del pipeline["source"]["inline_blob"]
@@ -4903,13 +4974,14 @@ async def test_discovery_crash_is_audited_from_preopened_envelope(
     raw_canary = "RAW_DISCOVERY_CRASH_CANARY"
 
     def crash(*_args: Any, **_kwargs: Any) -> Any:
+        entered()
         raise RuntimeError(raw_canary)
 
     monkeypatch.setattr("elspeth.web.composer.pipeline_planner.execute_discovery_tool_with_context", crash)
     recorder = BufferingRecorder()
     completion = _ScriptedCompletion(_response(("list_sources", {})))
 
-    with pytest.raises(RuntimeError, match=raw_canary):
+    with require_stage_entry() as entered, pytest.raises(RuntimeError, match=raw_canary):
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
     assert len(recorder.invocations) == 1
@@ -4931,6 +5003,7 @@ async def test_selected_response_corruption_is_audited_before_success(
     original = pipeline_planner.execute_discovery_tool_with_context
 
     def corrupt(*args: Any, **kwargs: Any) -> ToolResult:
+        entered()
         return replace(original(*args, **kwargs), data=data)
 
     monkeypatch.setattr(pipeline_planner, "execute_discovery_tool_with_context", corrupt)
@@ -4939,7 +5012,7 @@ async def test_selected_response_corruption_is_audited_before_success(
         _response(("get_expression_grammar", {})),
         _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
     )
-    with pytest.raises(FrameworkBugError):
+    with require_stage_entry() as entered, pytest.raises(FrameworkBugError):
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
     assert len(completion.requests) == 1
     assert len(recorder.invocations) == 1
@@ -4976,6 +5049,7 @@ async def test_discovery_state_change_is_classified_inside_audit_envelope(
     original = planner_module.execute_discovery_tool_with_context
 
     def return_changed_state(*args: Any, **kwargs: Any) -> Any:
+        entered()
         result = original(*args, **kwargs)
         return replace(result, updated_state=replace(result.updated_state, version=result.updated_state.version + 1))
 
@@ -4983,7 +5057,10 @@ async def test_discovery_state_change_is_classified_inside_audit_envelope(
     recorder = BufferingRecorder()
     completion = _ScriptedCompletion(_response(("list_sources", {})))
 
-    with pytest.raises(AuditIntegrityError, match="read-only planner discovery changed composition state"):
+    with (
+        require_stage_entry() as entered,
+        pytest.raises(AuditIntegrityError, match="read-only planner discovery changed composition state"),
+    ):
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
     assert len(recorder.invocations) == 1
@@ -5578,12 +5655,13 @@ async def test_pre_dispatch_failure_does_not_invent_provider_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def fail_request_construction(**_kwargs: Any) -> Any:
+        entered()
         raise ValueError("pre-dispatch")
 
     monkeypatch.setattr("elspeth.web.composer.pipeline_planner.build_planner_request_kwargs", fail_request_construction)
     completion = _ScriptedCompletion()
     recorder = BufferingRecorder()
-    with pytest.raises(ValueError, match="pre-dispatch"):
+    with require_stage_entry() as entered, pytest.raises(ValueError, match="pre-dispatch"):
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
     assert completion.requests == []
@@ -6213,12 +6291,13 @@ async def test_custody_fence_loss_leaves_a_turn_without_the_hatch_as_itself(
     lost = SessionOperationFenceLost(FenceLossReason.STALE_EPOCH)
 
     async def fence_losing_finalize(*_args: Any, **_kwargs: Any) -> object:
+        entered()
         raise lost
 
     monkeypatch.setattr("elspeth.web.composer.pipeline_planner.finalize_pipeline_custody", fence_losing_finalize)
     completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": _inline_pipeline(tmp_path)})))
 
-    with pytest.raises(SessionOperationFenceLost) as caught:
+    with require_stage_entry() as entered, pytest.raises(SessionOperationFenceLost) as caught:
         await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,
@@ -7135,7 +7214,12 @@ async def test_planner_blob_pages_require_owned_admitted_delivery(tmp_path: Path
     try:
         with fenced_operation_context(engine, origin.session_id) as context:
             blob = await BlobServiceImpl(engine, tmp_path).create_blob(
-                UUID(origin.session_id), "coverage.csv", content.encode(), "text/csv", session_operation_context=context
+                UUID(origin.session_id),
+                "coverage.csv",
+                content.encode(),
+                "text/csv",
+                session_operation_context=context,
+                origin=UserRequest(),
             )
             state = _empty_state()
             evidence = TurnEvidence(
@@ -7241,7 +7325,7 @@ async def test_planner_inspect_source_metadata_reaches_actual_end_only_after_del
     try:
         with fenced_operation_context(engine, origin.session_id) as context:
             blob = await BlobServiceImpl(engine, tmp_path).create_blob(
-                UUID(origin.session_id), "inspection.csv", body, "text/csv", session_operation_context=context
+                UUID(origin.session_id), "inspection.csv", body, "text/csv", session_operation_context=context, origin=UserRequest()
             )
             state = _empty_state()
             evidence = TurnEvidence(
@@ -7397,13 +7481,8 @@ async def test_blob_content_discovery_buffers_admitted_result_and_redacts_persis
     )
     blob_id = proposal.proposal.to_dict()["pipeline"]["source"]["blob_id"]
     second = _ScriptedCompletion(
-        _response(("get_blob_content", {"blob_id": blob_id})),
-        _response(
-            (
-                "emit_pipeline_proposal",
-                {"pipeline": proposal.proposal.to_dict()["pipeline"]},
-            )
-        ),
+        _response_with_call_id("read-content", "get_blob_content", {"blob_id": blob_id}),
+        _response_with_call_id("reuse-source", "emit_pipeline_proposal", {"pipeline": proposal.proposal.to_dict()["pipeline"]}),
     )
     recorder = BufferingRecorder()
     await _plan(

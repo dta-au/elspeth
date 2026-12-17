@@ -40,6 +40,8 @@ import pytest
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer import protocol, redaction
@@ -193,6 +195,21 @@ def _add_session(engine: Any) -> str:
 
 def _session_report_rows(engine: Any, session_id: str, description: str) -> list[Any]:
     return [row for row in _blob_rows(engine) if row.session_id == session_id and row.source_description == description]
+
+
+@pytest.mark.parametrize("tool_name", ["create_blob", "report_composer_bug"])
+def test_new_file_requires_effect_origin_before_persistence(tmp_path: Path, tool_name: str) -> None:
+    """tools/blobs.py:2256 and tools/reports.py:202 require the binder before persistence."""
+    args = (
+        _arguments()
+        if tool_name == "report_composer_bug"
+        else {"filename": "example.txt", "content": "generated", "mime_type": "text/plain"}
+    )
+    with _report_session(tmp_path) as (engine, kwargs):
+        with pytest.raises(AuditIntegrityError, match="Composer blob mutation requires an exact effect origin"):
+            execute_tool(tool_name, args, _empty_state(), _mock_catalog(), effect_origin=None, **kwargs)
+        assert _blob_rows(engine) == []
+        assert not any(path.is_file() for path in tmp_path.rglob("*"))
 
 
 def test_report_persists_one_bounded_session_file_and_leaves_the_pipeline_unchanged(tmp_path: Path) -> None:
@@ -401,6 +418,7 @@ def test_user_uploaded_lookalike_file_does_not_use_up_the_limit(tmp_path: Path) 
                     created_by="user",
                     source_description=description,
                     session_operation_context=create_context,
+                    origin=UserRequest(),
                 )
             )
         assert record.created_by == "user"

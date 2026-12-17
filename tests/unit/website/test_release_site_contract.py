@@ -51,6 +51,20 @@ def test_changelog_describes_release_boundaries_precisely() -> None:
 
 def test_changelog_preserves_historical_epochs_and_documents_current_compatibility() -> None:
     changelog = _text(ROOT / "CHANGELOG.md")
+    candidate = changelog.split(f"\n## {CURRENT_VERSION} - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
+    upgrade = " ".join(candidate.split("### Upgrade notes", maxsplit=1)[1].split("\n### ", maxsplit=1)[0].split())
+    assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in upgrade
+    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} adds the Composer tool effect receipt table" in upgrade
+    assert "refuses Sessions stores from earlier releases on open" in upgrade
+    assert (
+        f"Preserve the old store with the application that recorded it and provision a new epoch-{SESSION_SCHEMA_EPOCH} Sessions store"
+        in upgrade
+    )
+    assert f"There is no migration. Landscape remains at epoch {SQLITE_SCHEMA_EPOCH}" in upgrade
+    assert "checks individual session records only after the Sessions store passes the startup checks" in upgrade
+    assert "In an admitted Sessions store, a conversation with tool calls in an earlier format" in upgrade
+    assert "For a web run in an admitted Sessions store, resume is refused with `POLICY_CHANGED`" in upgrade
+    assert "If a pipeline in an admitted Sessions store contains a review of a control" in upgrade
     current_heading = f"\n## {CURRENT_VERSION} - "
     assert changelog.count(current_heading) == 1
     current_release = changelog.split(current_heading, maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
@@ -75,8 +89,6 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     current_text = " ".join(current_release.split())
     release_date = current_release.splitlines()[0].strip()
     assert date.fromisoformat(release_date).isoformat() == release_date
-    assert f"The session epoch stays at {SESSION_SCHEMA_EPOCH} and the Landscape epoch at {SQLITE_SCHEMA_EPOCH}" in current_text
-    assert "0.8.20 session stores open unchanged" in current_text
     assert "A 0.8.20 Landscape store is refused on open until the index statements" in current_text
     assert "**Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade notes first.**" in current_text
     assert "Resuming a run across a release is not supported; finish or abandon interrupted runs before upgrading" in current_text
@@ -314,6 +326,10 @@ def test_get_started_has_runnable_cli_and_complete_composer_paths() -> None:
     assert len(current) == 1
     current_text = current[0].get_text(" ", strip=True)
     assert f"From 0.8.0 to {CURRENT_VERSION}" in current_text
+    assert "Before upgrading to 0.8.21, use the earlier application to finish interrupted runs and export what you need" in current_text
+    assert "refuses Sessions stores from earlier releases on open" in current_text
+    assert "Preserve the old store" in current_text
+    assert "There is no migration" in current_text
     assert f"Sessions epoch {SESSION_SCHEMA_EPOCH}" in current_text
     assert f"Landscape epoch {SQLITE_SCHEMA_EPOCH}" in current_text
     assert "Qualification uses explicitly new compatible stores" in current_text

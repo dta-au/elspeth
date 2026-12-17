@@ -153,7 +153,7 @@ def _no_surfaces_row(
     *,
     row_id: str,
     session_id: str,
-    tool_call_id: str | None = None,
+    tool_call_id: str | None = "call_rate_capped",
     user_term: str | None = None,
     kind: str | None = "vague_term",
     model_identifier: str | None = "anthropic/claude-opus-4-7",
@@ -248,7 +248,7 @@ def test_current_session_schema_epoch() -> None:
     # 69: freeform message ingress receipts bind retry UUIDs to accepted user rows.
     # 71: ordinary fork/revert receipts move to a mode-neutral durable ledger.
     # Epoch 76 makes atomic terminal graph-review facts part of read semantics.
-    assert SESSION_SCHEMA_EPOCH == 79
+    assert SESSION_SCHEMA_EPOCH == 80
 
 
 def test_composition_proposal_composer_provenance_is_all_or_none(engine) -> None:
@@ -774,6 +774,39 @@ class TestSourceNullability:
         with engine.begin() as conn:
             _insert_session(conn, session_id)
             conn.execute(insert(interpretation_events_table).values(_no_surfaces_row(row_id=str(uuid.uuid4()), session_id=session_id)))
+
+    def test_no_surfaces_retains_the_rate_capped_call_id(self, engine) -> None:
+        session_id = str(uuid.uuid4())
+        row_id = str(uuid.uuid4())
+        call_id = "call_rate_capped"
+        with engine.begin() as conn:
+            _insert_session(conn, session_id)
+            conn.execute(
+                insert(interpretation_events_table).values(_no_surfaces_row(row_id=row_id, session_id=session_id, tool_call_id=call_id))
+            )
+            assert (
+                conn.execute(
+                    select(interpretation_events_table.c.tool_call_id).where(interpretation_events_table.c.id == row_id)
+                ).scalar_one()
+                == call_id
+            )
+
+    def test_no_surfaces_with_null_tool_call_id_raises(self, engine) -> None:
+        session_id = str(uuid.uuid4())
+        with engine.begin() as conn:
+            _insert_session(conn, session_id)
+            row = _no_surfaces_row(row_id=str(uuid.uuid4()), session_id=session_id, tool_call_id=None)
+            with pytest.raises(IntegrityError, match="ck_interpretation_events_no_surfaces_shape"):
+                conn.execute(insert(interpretation_events_table).values(row))
+
+    @pytest.mark.parametrize("tool_call_id", ["", "   ", "\t\r\n", "\u00a0\u2003"])
+    def test_no_surfaces_with_blank_tool_call_id_raises(self, engine, tool_call_id: str) -> None:
+        session_id = str(uuid.uuid4())
+        with engine.begin() as conn:
+            _insert_session(conn, session_id)
+            row = _no_surfaces_row(row_id=str(uuid.uuid4()), session_id=session_id, tool_call_id=tool_call_id)
+            with pytest.raises(IntegrityError, match="ck_interpretation_events_rate_cap_call_nonblank"):
+                conn.execute(insert(interpretation_events_table).values(row))
 
     def test_no_surfaces_with_null_model_identifier_raises(self, engine) -> None:
         session_id = str(uuid.uuid4())

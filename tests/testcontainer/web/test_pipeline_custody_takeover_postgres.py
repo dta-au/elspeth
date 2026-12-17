@@ -17,10 +17,12 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import Engine, update
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import composer_origin
 from tests.integration.web.composer.test_pipeline_custody import _arguments, _assert_custody_fence_loss, _prepared
 from tests.testcontainer.web import test_blob_custody_lock_isolation_postgres as custody_fixtures
 
 from elspeth.contracts.blobs import BlobRecord, InlineCustodyRequest
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -119,7 +121,7 @@ async def test_pipeline_custody_verification(
                 service = BlobServiceImpl(
                     successor_engine, shared, max_storage_per_session=_CEILING, session_operation_authority=successor_authority
                 )
-                await service.delete_blob(record.id, session_operation_context=successor_lease.context)
+                await service.delete_blob(record.id, session_operation_context=successor_lease.context, origin=UserRequest())
                 assert not storage.exists()
         if storage_change == "unlink":
             storage.unlink()
@@ -142,9 +144,9 @@ async def test_pipeline_custody_verification(
         real_reserve = BlobServiceImpl.reserve_inline_custody
 
         async def reserve_then_check(
-            self: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext
+            self: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext, **effect: Any
         ) -> BlobRecord:
-            record = await real_reserve(self, request, session_operation_context=session_operation_context)
+            record = await real_reserve(self, request, session_operation_context=session_operation_context, **effect)
             await after_reservation(record)
             return record
 
@@ -155,7 +157,9 @@ async def test_pipeline_custody_verification(
             return await asyncio.to_thread(
                 pipeline_custody.finalize_pipeline_custody_sync,
                 custody,
+                effect_arguments=custody.arguments_digest,
                 engine=blob_engine,
+                origin=composer_origin(blob_engine, context, "set_pipeline", custody.request.created_from_message_id),
                 data_dir=shared,
                 max_storage_per_session=_CEILING,
                 session_operation_context=context,
@@ -163,6 +167,8 @@ async def test_pipeline_custody_verification(
             )
         return await pipeline_custody.finalize_pipeline_custody(
             custody,
+            origin=composer_origin(blob_engine, context, "set_pipeline", custody.request.created_from_message_id),
+            effect_arguments=custody.arguments_digest,
             engine=blob_engine,
             data_dir=shared,
             max_storage_per_session=_CEILING,
@@ -285,9 +291,9 @@ async def test_pipeline_custody_takeover_during_the_read(
         real_reserve = BlobServiceImpl.reserve_inline_custody
 
         async def reserve_then_arm(
-            self: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext
+            self: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext, **effect: Any
         ) -> BlobRecord:
-            record = await real_reserve(self, request, session_operation_context=session_operation_context)
+            record = await real_reserve(self, request, session_operation_context=session_operation_context, **effect)
             armed.append(Path(record.storage_path))
             return record
 
@@ -300,7 +306,9 @@ async def test_pipeline_custody_takeover_during_the_read(
                 await asyncio.to_thread(
                     pipeline_custody.finalize_pipeline_custody_sync,
                     custody,
+                    effect_arguments=custody.arguments_digest,
                     engine=blob_engine,
+                    origin=composer_origin(blob_engine, context, "set_pipeline", custody.request.created_from_message_id),
                     data_dir=shared,
                     max_storage_per_session=_CEILING,
                     session_operation_context=context,
@@ -309,6 +317,8 @@ async def test_pipeline_custody_takeover_during_the_read(
             else:
                 await pipeline_custody.finalize_pipeline_custody(
                     custody,
+                    origin=composer_origin(blob_engine, context, "set_pipeline", custody.request.created_from_message_id),
+                    effect_arguments=custody.arguments_digest,
                     engine=blob_engine,
                     data_dir=shared,
                     max_storage_per_session=_CEILING,

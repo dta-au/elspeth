@@ -1158,6 +1158,7 @@ class PlanningApplication:
             session_engine=self._session_engine,
             session_operation_context=session_operation_context,
             session_operation_authority=self._sessions_service.session_operation_authority,
+            read_durable_tool_call_ids=functools.partial(self._sessions_service.durable_composer_tool_call_ids, session_uuid),
             max_storage_per_session=self._settings.max_blob_storage_per_session_bytes,
             secret_service=self._secret_service,
             secret_wiring_policy=self._secret_wiring_policy,

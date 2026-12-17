@@ -17,6 +17,7 @@ from uuid import UUID
 
 import pytest
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import ToolResult
@@ -42,6 +43,7 @@ def _upload_csv(blob_env: dict[str, Any], filename: str, content: str) -> str:
                 created_by="user",
                 source_description="uploaded",
                 session_operation_context=blob_env["operation"],
+                origin=UserRequest(),
             )
         assert record.status == "ready"
         return str(record.id)

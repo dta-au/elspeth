@@ -42,6 +42,7 @@ from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer.test_tools import _empty_state, _insert_user_message, _trained_tool_context
 
 from elspeth.contracts.blobs import BlobActiveRunError, BlobNotFoundError, BlobRecord
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination.repository import SessionOperationConflictError
@@ -142,7 +143,9 @@ async def _seed_session_with_blob(
         ensure_test_identity(conn, identity_id=owner_id)
     session = await service.create_session(owner_id, "Lock domain", "local")
     async with _operation(service, session.id, SessionOperationKind.CREATE) as create:
-        blob = await blob_service.create_blob(session.id, "tickets.csv", _BLOB_CONTENT, "text/csv", session_operation_context=create)
+        blob = await blob_service.create_blob(
+            session.id, "tickets.csv", _BLOB_CONTENT, "text/csv", session_operation_context=create, origin=UserRequest()
+        )
     sources = {
         "tickets": {
             "plugin": "csv",
@@ -172,7 +175,7 @@ def _admit_run(service: SessionServiceImpl, session_id: uuid.UUID, state_id: uui
 async def _delete_blob(service: SessionServiceImpl, blob_service: BlobServiceImpl, session_id: uuid.UUID, blob_id: uuid.UUID) -> None:
     """Delete one blob the way the route does: under a real COMPOSE context."""
     async with _operation(service, session_id, SessionOperationKind.COMPOSE) as compose:
-        await blob_service.delete_blob(blob_id, session_operation_context=compose)
+        await blob_service.delete_blob(blob_id, session_operation_context=compose, origin=UserRequest())
 
 
 async def _get_blob(service: SessionServiceImpl, blob_service: BlobServiceImpl, session_id: uuid.UUID, blob_id: uuid.UUID) -> BlobRecord:

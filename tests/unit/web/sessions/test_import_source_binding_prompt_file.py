@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.blobs_inline import _discover_blob_content_refs
@@ -91,7 +92,9 @@ class _Env:
 
     async def upload(self, session_id: uuid.UUID, name: str, content: bytes, mime_type: str) -> Any:
         with fenced_operation_context(self.service._engine, str(session_id), operation_kind=SessionOperationKind.CREATE) as context:
-            return await self.blobs.create_blob(session_id, name, content, mime_type, session_operation_context=context)
+            return await self.blobs.create_blob(
+                session_id, name, content, mime_type, session_operation_context=context, origin=UserRequest()
+            )
 
     def import_yaml(self, session_id: uuid.UUID, body: dict[str, Any]) -> Any:
         try:

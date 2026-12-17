@@ -267,6 +267,32 @@ def test_mutation_options_wrong_type_is_corruption(tool: str, value: object) -> 
 
 
 class TestLegacySetPipelineShapes:
+    @pytest.mark.parametrize(
+        "options",
+        [
+            pytest.param({"prompt_template": {"blob_ref": BLOB_UUID, "mode": "inline_content", "sha256": _sha()}}, id="prompt_template"),
+            pytest.param({"system_prompt": {"blob_ref": BLOB_UUID, "mode": "inline_content", "sha256": _sha()}}, id="system_prompt"),
+            pytest.param(
+                {"queries": [{"name": "extract", "template": {"blob_ref": BLOB_UUID, "mode": "inline_content", "sha256": _sha()}}]},
+                id="query_list",
+            ),
+            pytest.param(
+                {"queries": {"extract": {"template": {"blob_ref": BLOB_UUID, "mode": "inline_content", "sha256": _sha()}}}},
+                id="query_mapping",
+            ),
+        ],
+    )
+    def test_prompt_file_retained_without_source_blob(self, options: dict) -> None:
+        arguments = {
+            "source": {"plugin": "csv", "options": {"path": "/data/rows.csv"}},
+            "nodes": [{"id": "enrich", "node_type": "transform", "plugin": "llm", "options": options}],
+        }
+        assert proposal_blob_reference_ids("set_pipeline", arguments) == (BLOB_UUID,)
+
+    def test_output_file_retained_when_source_is_absent(self) -> None:
+        arguments = {"outputs": [{"name": "result", "plugin": "json", "options": {"file": f"blob:{BLOB_UUID}"}}]}
+        assert proposal_blob_reference_ids("set_pipeline", arguments) == (BLOB_UUID,)
+
     def test_source_blob_id_is_extracted(self) -> None:
         blob_id = str(uuid4())
         arguments = {"source": {"plugin": "csv", "blob_id": blob_id, "options": {"schema": {"mode": "observed"}}}}
@@ -386,6 +412,18 @@ class TestOwnedAuthorityShapes:
             "outputs": outputs if outputs is not None else [],
             "metadata": {"name": "owned", "description": ""},
         }
+
+    def test_ordinary_and_owned_pipeline_retain_the_same_files(self) -> None:
+        source_id, prompt_id, output_id = str(uuid4()), str(uuid4()), str(uuid4())
+        source = {"plugin": "csv", "options": {"path": f"blob:{source_id}"}}
+        prompt = {"blob_ref": prompt_id, "mode": "inline_content", "sha256": _sha()}
+        nodes = [{"id": "enrich", "node_type": "transform", "plugin": "llm", "options": {"prompt_template": prompt}}]
+        outputs = [{"name": "result", "plugin": "json", "options": {"template": {"blob_ref": output_id}}}]
+        ordinary = {"source": source, "nodes": nodes, "outputs": outputs}
+        owned = self._owned(sources={"source": source}, nodes=nodes, outputs=outputs)
+        expected = {source_id, prompt_id, output_id}
+        assert set(proposal_blob_reference_ids("set_pipeline", ordinary)) == expected
+        assert set(proposal_blob_reference_ids("set_pipeline", owned)) == expected
 
     def test_owned_blob_rows_entries_are_extracted(self) -> None:
         """An owned set_pipeline proposal persisting a blob_rows source must

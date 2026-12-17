@@ -547,6 +547,28 @@ reasons:
       Read-only scan of one non-options field value of the typed CompositionStatePayload, whose TypedDict items
       yield object; it passes the value to collect_option_secret_references and records each reference found as an
       owned SecretSiteRefusal.
+  - file: src/elspeth/web/sessions/composer_effect_receipts.py
+    context: normalize_untyped_chat_tool_calls
+    position: param:tool_calls
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Before this change, the fork copy passed deep_thaw(message.tool_calls) and run diagnostics passed
+      deep_thaw(row.tool_calls), both Any. The session service's _insert_chat_message still takes tool_calls: Any.
+      All three writers now pass their untyped values to the shared normalizer, which thaws the value and refuses
+      private diagnostic-evidence envelopes outside the typed writer.
+  - file: src/elspeth/web/sessions/composer_effect_receipts.py
+    context: normalize_untyped_chat_tool_calls
+    position: return
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Returns the thawed value unchanged after the shared custody check. Before this change, the fork copy and
+      run-diagnostics insert used deep_thaw results typed as Any. The session insert's tool_calls parameter is
+      still Any. The shared return preserves the existing value domain of the three chat JSON writers. Giving
+      the JSON column an owned type is a separate change.
   - file: src/elspeth/web/sessions/converters.py
     context: _state_collection
     position: param:value

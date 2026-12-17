@@ -25,6 +25,7 @@ from elspeth.contracts.blobs import (
     BlobRecord,
     InlineCustodyRequest,
 )
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
@@ -39,7 +40,7 @@ from elspeth.web.blobs.service import (
     inline_custody_storage_path,
     sanitize_filename,
 )
-from elspeth.web.composer.authority_hashing import composer_authority_hash
+from elspeth.web.composer.authority_hashing import canonical_json_and_hash, composer_authority_hash, project_composer_authority_payload
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 
 if TYPE_CHECKING:
@@ -138,6 +139,8 @@ class PipelineCustodyPreparation:
     """
 
     arguments: Mapping[str, Any]
+    authority_arguments_canonical: str
+    arguments_digest: EffectArgumentsDigest
     request: InlineCustodyRequest
     blob_id: UUID
     max_storage_per_session: int
@@ -321,18 +324,20 @@ def prepare_pipeline_custody(
         prompt_markers.append(marker)
     if _contains_inline_blob(safe_arguments):
         raise AuditIntegrityError("Pipeline custody rewrite left an inline_blob member in proposal arguments")
-    identity_hash = prompt_arguments_hash or composer_authority_hash(safe_arguments)
-    source_count = 1 if prepared is not None else 0
-    for index, marker in enumerate(prompt_markers):
-        request = replace(requests[source_count + index], identity_arguments_hash=identity_hash)
-        requests[source_count + index] = request
-        marker["blob_ref"] = str(inline_custody_blob_id(request))
-    safe_arguments_hash = composer_authority_hash(safe_arguments)
+    if prompt_markers:
+        identity_hash = prompt_arguments_hash or composer_authority_hash(safe_arguments)
+        source_count = 1 if prepared is not None else 0
+        for index, marker in enumerate(prompt_markers, start=source_count):
+            request = replace(requests[index], identity_arguments_hash=identity_hash)
+            requests[index] = request
+            marker["blob_ref"] = str(inline_custody_blob_id(request))
+    authority_canonical, authority_hash = canonical_json_and_hash(project_composer_authority_payload(safe_arguments))
+    arguments_digest = EffectArgumentsDigest.set_pipeline(authority_hash=authority_hash)
     rebound: list[InlineCustodyRequest] = []
     for request in requests:
         blob_id = inline_custody_blob_id(request)
         final_arguments_hash = (
-            (prompt_arguments_hash or safe_arguments_hash) if request.creation_modality is not CreationModality.VERBATIM else None
+            (prompt_arguments_hash or arguments_digest.value) if request.creation_modality is not CreationModality.VERBATIM else None
         )
         final_request = replace(request, creating_arguments_hash=final_arguments_hash)
         if inline_custody_blob_id(final_request) != blob_id:
@@ -340,6 +345,8 @@ def prepare_pipeline_custody(
         rebound.append(final_request)
     return PipelineCustodyPreparation(
         arguments=safe_arguments,
+        authority_arguments_canonical=authority_canonical,
+        arguments_digest=arguments_digest,
         request=rebound[0],
         blob_id=inline_custody_blob_id(rebound[0]),
         max_storage_per_session=max_storage_per_session,
@@ -353,6 +360,8 @@ async def finalize_pipeline_custody(
     engine: Engine,
     data_dir: str | Path,
     max_storage_per_session: int,
+    origin: EffectOrigin,
+    effect_arguments: EffectArgumentsDigest,
     session_operation_context: SessionOperationContext | None = None,
     session_operation_authority: SessionOperationAuthority | None = None,
 ) -> BlobRecord:
@@ -373,7 +382,12 @@ async def finalize_pipeline_custody(
     )
     records: list[BlobRecord] = []
     for request in (preparation.request, *preparation.additional_requests):
-        record = await service.reserve_inline_custody(request, session_operation_context=session_operation_context)
+        record = await service.reserve_inline_custody(
+            request,
+            session_operation_context=session_operation_context,
+            origin=origin,
+            effect_arguments=effect_arguments,
+        )
         blob_id = inline_custody_blob_id(request)
         if record.id != blob_id:
             raise AuditIntegrityError("Inline custody returned a blob id different from the prepared proposal")
@@ -397,6 +411,8 @@ def finalize_pipeline_custody_sync(
     engine: Engine,
     data_dir: str | Path,
     max_storage_per_session: int,
+    origin: EffectOrigin,
+    effect_arguments: EffectArgumentsDigest,
     session_operation_context: SessionOperationContext | None,
     session_operation_authority: SessionOperationAuthority | None,
 ) -> BlobRecord:
@@ -430,6 +446,8 @@ def finalize_pipeline_custody_sync(
             creating_composer_skill_hash=fields["creating_composer_skill_hash"],
             creating_arguments_hash=fields["creating_arguments_hash"],
             idempotent=True,
+            origin=origin,
+            effect_arguments=effect_arguments,
             session_operation_context=session_operation_context,
             session_operation_authority=session_operation_authority,
         )

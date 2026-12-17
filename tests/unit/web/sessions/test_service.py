@@ -10,6 +10,7 @@ import threading
 import time
 import traceback
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -18,7 +19,7 @@ from sqlalchemy import delete, event, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
-from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -53,6 +54,7 @@ from elspeth.web.sessions.models import (
     run_events_table,
     runs_table,
     sessions_table,
+    token_usage_ledger_table,
 )
 from elspeth.web.sessions.protocol import (
     LANDSCAPE_RECONCILIATION_ABSENT_SUFFIX,
@@ -70,13 +72,15 @@ from elspeth.web.sessions.protocol import (
     RunRecord,
     SessionRecord,
 )
+from elspeth.web.sessions.routes._helpers import _persist_run_diagnostics_llm_calls
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.schemas import SendMessageRequest
 from elspeth.web.sessions.service import QuarantineCleanupError
 from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
-from tests.fixtures.identities import ensure_test_identity
-from tests.helpers.session_fences import seed_session_operation_fence
+from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
+from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
+from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 
@@ -109,20 +113,22 @@ def service(engine):
     )
 
 
+def _llm_call_record(*, started_at: datetime = datetime(2026, 9, 13, tzinfo=UTC)) -> ComposerLLMCall:
+    return build_llm_call_record(
+        model_requested="test/model",
+        messages=[{"role": "user", "content": "prompt"}],
+        tools=None,
+        status=ComposerLLMCallStatus.SUCCESS,
+        started_at=started_at,
+        started_ns=time.monotonic_ns(),
+        temperature=None,
+        seed=None,
+    )
+
+
 def _llm_call_envelope() -> dict[str, object]:
     """A real ``llm_call_audit`` envelope: the Task I1 ledger adapter reads every call field the writer emits."""
-    return llm_call_audit_envelope(
-        build_llm_call_record(
-            model_requested="test/model",
-            messages=[{"role": "user", "content": "prompt"}],
-            tools=None,
-            status=ComposerLLMCallStatus.SUCCESS,
-            started_at=datetime(2026, 9, 13, tzinfo=UTC),
-            started_ns=time.monotonic_ns(),
-            temperature=None,
-            seed=None,
-        )
-    )
+    return llm_call_audit_envelope(_llm_call_record())
 
 
 class TestSessionCRUD:
@@ -1637,6 +1643,75 @@ class TestRunDiagnosticsAuditMessage:
         state = await service.save_composition_state(session.id, CompositionStateData(is_valid=True), provenance="session_seed")
         run = await service.create_run(session.id, state.id)
         return session, state, run
+
+    @pytest.mark.asyncio
+    async def test_run_diagnostics_insert_has_no_private_call_custody(self, service, engine, monkeypatch) -> None:
+        from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
+
+        session, state, run = await self._session_state_run(service)
+        authority = RunDiagnosticsAuditAuthority(run_id=run.id, session_id=session.id, state_id=state.id)
+        usage = [(7, 3), (12, 8)]
+        with engine.begin() as conn:
+            grant_test_pipeline_user(conn, identity_id=session.user_id)
+        async with acquire_compose_context(service, session.id) as context:
+            attempts = [await service.begin_provider_attempt(session_operation_context=context, source="composer") for _ in usage]
+            evidence = build_private_tool_evidence(
+                session_id=str(session.id),
+                operation_id=context.fence.operation_id,
+                operation_epoch=context.fence.operation_epoch,
+                tool_call_id="private-diagnostics",
+                tool_name="create_blob",
+                status="success",
+                arguments_canonical="{}",
+                result_canonical='{"success":true}',
+            )
+        calls = tuple(
+            replace(
+                _llm_call_record(started_at=attempt.started_at),
+                call_id=attempt.attempt_id,
+                prompt_tokens=prompt,
+                completion_tokens=completion,
+                total_tokens=prompt + completion,
+            )
+            for attempt, (prompt, completion) in zip(attempts, usage, strict=True)
+        )
+        await _persist_run_diagnostics_llm_calls(service, authority, calls, plugin_crash_pending=False)
+        with engine.connect() as conn:
+            validate_transcript_private_custody(conn, str(session.id))
+        # Once the attempts are checkpointed, replay keeps the same audit and ledger rows.
+        await _persist_run_diagnostics_llm_calls(service, authority, calls, plugin_crash_pending=False)
+
+        append = service.add_run_diagnostics_audit_messages_atomic
+
+        async def add_private_envelope(run_authority, drafts):
+            (draft,) = drafts
+            assert draft.tool_calls is not None
+            return await append(run_authority, (replace(draft, tool_calls=(*draft.tool_calls, evidence.to_envelope())),))
+
+        monkeypatch.setattr(service, "add_run_diagnostics_audit_messages_atomic", add_private_envelope)
+        with pytest.raises(AuditIntegrityError, match="requires the typed chat writer"):
+            await _persist_run_diagnostics_llm_calls(service, authority, (_llm_call_record(),), plugin_crash_pending=False)
+
+        columns = chat_messages_table.c
+        ledger = token_usage_ledger_table.c
+        with engine.connect() as conn:
+            rows = conn.execute(
+                select(
+                    columns.tool_calls,
+                    columns.private_call_operation_id,
+                    columns.private_call_operation_epoch,
+                    columns.private_call_tool_call_id,
+                )
+                .where(columns.session_id == str(session.id), columns.writer_principal == "run_diagnostics")
+                .order_by(columns.sequence_no)
+            ).all()
+            charged = conn.execute(
+                select(ledger.prompt_tokens, ledger.completion_tokens)
+                .where(ledger.session_id == str(session.id), ledger.source == "composer")
+                .order_by(ledger.prompt_tokens)
+            ).all()
+        assert rows == [([{**llm_call_audit_envelope(call), "run_id": str(run.id)}], None, None, None) for call in calls]
+        assert charged == usage
 
     @pytest.mark.asyncio
     async def test_audit_row_is_stamped_under_the_lock_not_at_call_entry(self, service, monkeypatch) -> None:

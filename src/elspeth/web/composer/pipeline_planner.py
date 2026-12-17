@@ -31,6 +31,12 @@ from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine
 
 from elspeth.contracts.composer_audit import CanonicalValidationDiagnostic, PrivateReceivedDiagnostic, ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import (
+    PLANNER_TOOL_CALL_ID_MAX_LENGTH,
+    ComposerToolCall,
+    EffectArgumentsDigest,
+    ToolEffectBinding,
+)
 from elspeth.contracts.composer_llm_audit import (
     ComposerContextBudgetRecord,
     ComposerLLMCall,
@@ -1156,6 +1162,23 @@ class PlannerOriginatingMessage:
 type PipelineCandidateFinalizer = Callable[[CompositionState, CompositionState], RequiredControlRefusal | None]
 
 
+def _project_candidate_tool_call_id(tool_call_id: str) -> str:
+    if len(tool_call_id) <= PLANNER_TOOL_CALL_ID_MAX_LENGTH:
+        return tool_call_id
+    return diagnostic_evidence_identity("planner-candidate", tool_call_id)
+
+
+def is_durable_tool_call_id(tool_call_id: str, durable_ids: frozenset[str]) -> bool:
+    projected = _project_candidate_tool_call_id(tool_call_id)
+    if projected in durable_ids:
+        return True
+    # Earlier proposals can retain raw long IDs. Only a planner projection
+    # can match one of them, so ordinary IDs need no session-wide scan.
+    return projected.startswith("planner-candidate:") and any(
+        _project_candidate_tool_call_id(stored) == projected for stored in durable_ids if len(stored) > PLANNER_TOOL_CALL_ID_MAX_LENGTH
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class PlannerCustodyConfig:
     data_dir: str
@@ -1172,6 +1195,7 @@ class PlannerCustodyConfig:
     structural_preflight: RuntimePreflight | None = None
     session_operation_context: SessionOperationContext | None = None
     session_operation_authority: SessionOperationAuthority | None = None
+    read_durable_tool_call_ids: Callable[[], Awaitable[frozenset[str]]] | None = None
 
     def __post_init__(self) -> None:
         if type(self.data_dir) is not str or not self.data_dir.strip():
@@ -2917,6 +2941,7 @@ async def _build_valid_pipeline_plan(
     skill_hash: str,
     tool_call_id: str,
     terminal_context: ToolContext,
+    terminal_origin: ComposerToolCall | None,
     custody_config: PlannerCustodyConfig,
     originating_message: PlannerOriginatingMessage,
     run_sync: Callable[..., Awaitable[Any]],
@@ -2988,6 +3013,8 @@ async def _build_valid_pipeline_plan(
     if candidate.prepared_inline_blob is not None or candidate.prepared_prompt_blobs:
         if custody_config.session_engine is None:
             raise AuditIntegrityError("inline pipeline custody requires session_engine")
+        if terminal_origin is None:
+            raise AuditIntegrityError("Inline pipeline custody requires the exact planner terminal origin")
         preparation = prepare_pipeline_custody(
             pipeline,
             candidate.prepared_inline_blob,
@@ -2995,12 +3022,17 @@ async def _build_valid_pipeline_plan(
             max_storage_per_session=custody_config.max_storage_per_session,
             prompt_blobs=candidate.prepared_prompt_blobs,
         )
+        custody_effect_arguments = EffectArgumentsDigest.emit_pipeline_proposal(
+            envelope_hash=stable_hash({"pipeline": project_composer_authority_payload(preparation.arguments)})
+        )
         await _await_custody_settlement(
             finalize_pipeline_custody(
                 preparation,
                 engine=custody_config.session_engine,
                 data_dir=custody_config.data_dir,
                 max_storage_per_session=custody_config.max_storage_per_session,
+                origin=terminal_origin,
+                effect_arguments=custody_effect_arguments,
                 session_operation_context=custody_config.session_operation_context,
                 session_operation_authority=custody_config.session_operation_authority,
             )
@@ -3008,7 +3040,7 @@ async def _build_valid_pipeline_plan(
         safe_pipeline = cast(dict[str, Any], deep_thaw(preparation.arguments))
         safe_context = replace(
             terminal_context,
-            tool_arguments_hash=stable_hash({"pipeline": project_composer_authority_payload(safe_pipeline)}),
+            tool_arguments_hash=custody_effect_arguments.value,
             _interpretation_requirements_are_internal=True,
         )
         safe_candidate = await run_sync(
@@ -3029,7 +3061,7 @@ async def _build_valid_pipeline_plan(
             repair_count=repair_count,
             skill_hash=skill_hash,
         ),
-        tool_call_id=tool_call_id,
+        tool_call_id=_project_candidate_tool_call_id(tool_call_id),
         custody_result=custody_result,
         model_identifier=model_identifier,
         model_version=model_version,
@@ -3932,11 +3964,7 @@ async def _plan_pipeline_inner(
                             evidence_id=diagnostic_evidence_identity(
                                 "planner-candidate", f"{private_response_namespace}:{planner_call_ordinal}:{parsed_call.call_id}"
                             ),
-                            tool_call_id=(
-                                parsed_call.call_id
-                                if len(parsed_call.call_id) <= 512
-                                else diagnostic_evidence_identity("planner-candidate", parsed_call.call_id)
-                            ),
+                            tool_call_id=_project_candidate_tool_call_id(parsed_call.call_id),
                             tool_name=parsed_call.name,
                             arguments_canonical=canonical_json(private_arguments),
                             authority_arguments_canonical=canonical_json(private_authority),
@@ -4974,6 +5002,30 @@ async def _plan_pipeline_inner(
                 composer_provider=effective_provider,
             )
             try:
+                read_durable_ids = custody_config.read_durable_tool_call_ids
+                if read_durable_ids is not None:
+                    durable_ids = await read_durable_ids()
+                    if is_durable_tool_call_id(call.call_id, durable_ids):
+                        raise AuditIntegrityError("Planner terminal call reuses a provider tool-call ID already persisted in this session")
+                elif custody_config.session_operation_context is not None:
+                    raise AuditIntegrityError("Session planner terminal admission requires a scoped durable tool-call reader")
+                terminal_origin = None
+                operation_context = custody_config.session_operation_context
+                if operation_context is not None and originating_message.message_id is not None:
+                    if operation_context.fence.session_id != originating_message.session_id:
+                        raise AuditIntegrityError("Planner terminal origin belongs to a different session")
+                    if audited_call.call_id is None:
+                        raise AuditIntegrityError("Planner terminal origin requires its physical provider attempt")
+                    terminal_origin = ComposerToolCall(
+                        ToolEffectBinding(
+                            fence=operation_context.fence,
+                            provider_attempt_id=audited_call.call_id,
+                            user_message_id=originating_message.message_id,
+                            tool_call_id=_project_candidate_tool_call_id(call.call_id),
+                            tool_name=call.name,
+                            candidate_evidence_id=candidate_evidence_id,
+                        )
+                    )
                 accepted_plan = await _build_valid_pipeline_plan(
                     pipeline=pipeline,
                     candidate_finalizer=candidate_finalizer,
@@ -4983,6 +5035,7 @@ async def _plan_pipeline_inner(
                     skill_hash=skill_hash,
                     tool_call_id=call.call_id,
                     terminal_context=terminal_context,
+                    terminal_origin=terminal_origin,
                     custody_config=custody_config,
                     originating_message=originating_message,
                     run_sync=run_planner_sync,

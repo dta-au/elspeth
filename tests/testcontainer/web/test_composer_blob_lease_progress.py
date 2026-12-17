@@ -13,6 +13,7 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.testcontainer.web import test_blob_custody_lock_isolation_postgres as custody_fixtures
 
 from elspeth.contracts.advisory_locks import ELSPETH_BLOB_CUSTODY_LOCK_CLASSID, ELSPETH_SESSIONS_LOCK_CLASSID
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs import replacement as replacement_module
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
@@ -39,7 +40,7 @@ async def test_composer_storage_pause_does_not_hold_sessions_lock(deployment, mo
         lease_seconds=60,
     )
     service = BlobServiceImpl(blob_engine, shared, session_operation_authority=authority)
-    old = await service.create_blob(session.id, "source.txt", b"old", "text/plain", session_operation_context=context)
+    old = await service.create_blob(session.id, "source.txt", b"old", "text/plain", session_operation_context=context, origin=UserRequest())
     entered = threading.Event()
     resume = threading.Event()
     holder_pids: set[int] = set()
@@ -94,7 +95,8 @@ async def test_composer_storage_pause_does_not_hold_sessions_lock(deployment, mo
                     content=b"new",
                     context=context,
                     max_storage_per_session=1000,
-                    accepting_proposal_id=None,
+                    origin=UserRequest(),
+                    effect_arguments=EffectArgumentsDigest.empty(),
                 )
                 == updated
             )

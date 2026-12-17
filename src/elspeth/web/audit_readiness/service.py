@@ -10,6 +10,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_args
 from uuid import UUID
 
+from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFinding
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
@@ -19,11 +20,12 @@ from elspeth.contracts.enums import Determinism
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.secrets import SecretInventoryItem
-from elspeth.contracts.session_operation import SessionOperationContext
+from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.sink_effect_diagnostics import load_sink_effect_recovery_history
 from elspeth.web.audit_readiness.models import (
     AuditReadinessSnapshot,
+    ComposerEffectReadiness,
     PluginPolicyReadinessRow,
     PluginPolicyReadinessSnapshot,
     ReadinessRow,
@@ -471,6 +473,8 @@ class _SessionServiceLike(Protocol):
     # session_id is UUID to match SessionServiceImpl.get_current_state (web/sessions/service.py:1884).
     async def get_current_state(self, session_id: UUID) -> Any: ...
 
+    async def unsettled_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]: ...
+
     # Mirror of SessionServiceProtocol.list_interpretation_events
     # (web/sessions/protocol.py:757). Used by the llm_interpretations
     # row to count pending/resolved events and to detect a session-wide
@@ -635,6 +639,15 @@ class ReadinessService:
         # ``session_id`` is rendered as ``str`` in the JSON envelope; the
         # model's pydantic ``Field(min_length=1)`` accepts the canonical
         # 36-char UUID representation.
+        effect_readiness = None
+        # The owner endpoint holds BLOB_READ. Share publication computes its
+        # own snapshot under COMPOSE and omits owner-scoped audit facts.
+        if session_operation_context.operation_kind is SessionOperationKind.BLOB_READ:
+            effects = await self._session_service.unsettled_effect_receipts(session_id)
+            effect_readiness = ComposerEffectReadiness(
+                missing_evidence=sum(effect.outcome == "missing_evidence" for effect in effects),
+                audited_partial=sum(effect.outcome == "audited_partial" for effect in effects),
+            )
         return AuditReadinessSnapshot(
             session_id=str(session_id),
             composition_version=state.version,
@@ -642,6 +655,7 @@ class ReadinessService:
             rows=rows,
             validation_result=validation,
             plugin_policy_readiness=policy_readiness,
+            composer_effect_receipts=effect_readiness,
         )
 
 

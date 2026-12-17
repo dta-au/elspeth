@@ -46,6 +46,7 @@ from elspeth.contracts.blobs_inline import (
     is_widened_blob_ref,
 )
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.enums import CreationModality, is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
@@ -2125,6 +2126,8 @@ def _persist_prepared_blob_create(
     *,
     session_engine: Engine,
     session_id: str,
+    origin: EffectOrigin,
+    effect_arguments: EffectArgumentsDigest,
     max_blob_storage_per_session_bytes: int | None = None,
     session_operation_context: SessionOperationContext | None = None,
     session_operation_authority: SessionOperationAuthority | None = None,
@@ -2158,6 +2161,8 @@ def _persist_prepared_blob_create(
             creating_composer_skill_hash=prepared.creating_composer_skill_hash,
             creating_arguments_hash=prepared.creating_arguments_hash,
             idempotent=False,
+            origin=origin,
+            effect_arguments=effect_arguments,
             session_operation_context=session_operation_context,
             session_operation_authority=session_operation_authority,
         )
@@ -2248,6 +2253,13 @@ def _execute_create_blob(
         prepared,
         session_engine=session_engine,
         session_id=session_id,
+        origin=context.require_effect_origin(),
+        effect_arguments=EffectArgumentsDigest.create_blob(
+            filename=validated.filename,
+            mime_type=validated.mime_type,
+            content=validated.content,
+            description=validated.description,
+        ),
         max_blob_storage_per_session_bytes=context.max_blob_storage_per_session_bytes,
         session_operation_context=context.session_operation_context,
         session_operation_authority=context.session_operation_authority,
@@ -2461,6 +2473,7 @@ def _execute_update_blob(
     if blob_id is None:
         return _failure_result(state, _BLOB_ID_UUID_ERROR)
     content_bytes = _blob_update_bytes(validated)
+    origin = context.require_effect_origin()
     authority, operation = _require_blob_tool_authority(context)
     provenance = _blob_creation_provenance(validated.content, context)
     driver = BlobReplacementCoordinator(
@@ -2488,7 +2501,8 @@ def _execute_update_blob(
             content=content_bytes,
             context=operation,
             max_storage_per_session=_resolve_blob_quota_bytes(context.max_blob_storage_per_session_bytes),
-            accepting_proposal_id=UUID(context.executing_proposal_id) if context.executing_proposal_id is not None else None,
+            origin=origin,
+            effect_arguments=EffectArgumentsDigest.update_blob(blob_id=blob_id, content=validated.content),
         )
     except SessionDerivedCustodyError:
         return _failure_result(state, f"Blob '{blob_id}' not found.")
@@ -2553,6 +2567,7 @@ def _execute_delete_blob(
     blob_id = canonical_resource_uuid(validated.blob_id)
     if blob_id is None:
         return _failure_result(state, _BLOB_ID_UUID_ERROR)
+    origin = context.require_effect_origin()
     authority, operation = _require_blob_tool_authority(context)
     service = BlobServiceImpl(
         context.session_engine,
@@ -2580,7 +2595,7 @@ def _execute_delete_blob(
             service._delete_blob_with_ledger(
                 blob_id=UUID(blob_id),
                 context=operation,
-                accepting_proposal_id=UUID(context.executing_proposal_id) if context.executing_proposal_id is not None else None,
+                origin=origin,
             )
         except (BlobNotFoundError, BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError) as exc:
             return _failure_result(state, str(exc))

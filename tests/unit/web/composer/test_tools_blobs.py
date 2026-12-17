@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import event, select
 
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest
 from elspeth.contracts.credential_material import CredentialTraversalPolicy
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -22,6 +23,8 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.sessions.models import blobs_table
 from elspeth.web.sessions.state_envelope import envelope_state_column
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import composer_origin
+from tests.helpers.stage_entry import require_mock_calls, require_stage_entry
 from tests.unit.web.composer.test_tools import (
     _STUB_SHA256,
     _attached_notes,
@@ -634,7 +637,8 @@ class TestBlobTools:
                 patch(
                     "elspeth.web.blobs.service.os.replace",
                     side_effect=_replace_then_fail,
-                ),
+                ) as publish,
+                require_mock_calls(publish),
                 pytest.raises(RuntimeError, match="simulated interruption after file publication"),
             ):
                 execute_tool(
@@ -703,7 +707,8 @@ class TestBlobTools:
                     self.engine,
                     "begin",
                     side_effect=RuntimeError("simulated DB failure"),
-                ),
+                ) as begin,
+                require_mock_calls(begin),
                 pytest.raises(RuntimeError, match="simulated DB failure"),
             ):
                 execute_tool(
@@ -1566,15 +1571,18 @@ class TestUpdateBlobQuota:
                 content=competing_content,
                 context=kwargs["context"],
                 max_storage_per_session=70,
-                accepting_proposal_id=None,
+                origin=composer_origin(self.engine, kwargs["context"], "update_blob", kwargs["origin"].binding.user_message_id),
+                effect_arguments=EffectArgumentsDigest.update_blob(blob_id=str(expected.id), content=competing_content.decode()),
             )
             competing_writes += 1
+            entered()
             return original_replace(driver, **kwargs)
 
         provenance = _verbatim_blob_context(self.engine, self.session_id, "x" * 60)
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             with (
                 patch.object(BlobReplacementCoordinator, "replace_blob", replace_after_competitor),
+                require_stage_entry() as entered,
                 pytest.raises(AuditIntegrityError, match="metadata changed before durable replacement"),
             ):
                 execute_tool(
@@ -1697,7 +1705,8 @@ class TestUpdateBlobRollbackPreservesPrimaryException:
                 patch(
                     "elspeth.web.coordination.repository._RepositoryBlobMutations.prepare_blob_replacement",
                     side_effect=RuntimeError("primary-db-fault"),
-                ),
+                ) as prepare,
+                require_mock_calls(prepare),
                 patch.object(BlobReplacementCoordinator, "_remove", side_effect=OSError("cleanup-fault")) as cleanup,
                 pytest.raises(RuntimeError, match="primary-db-fault") as error,
             ):
@@ -1732,8 +1741,9 @@ class TestUpdateBlobRollbackPreservesPrimaryException:
                 patch(
                     "elspeth.web.coordination.repository._RepositoryBlobMutations.commit_blob_replacement",
                     side_effect=RuntimeError("primary-commit-fault"),
-                ),
-                patch.object(BlobReplacementCoordinator, "_remove", side_effect=OSError("cleanup-fault")),
+                ) as commit,
+                patch.object(BlobReplacementCoordinator, "_remove", side_effect=OSError("cleanup-fault")) as cleanup,
+                require_mock_calls(commit, cleanup),
                 pytest.raises(RuntimeError, match="primary-commit-fault") as error,
             ):
                 self._update(authority, context, provenance)
@@ -1755,7 +1765,8 @@ class TestUpdateBlobRollbackPreservesPrimaryException:
         provenance = _verbatim_blob_context(self.engine, self.session_id, "new")
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             with (
-                patch.object(BlobReplacementCoordinator, "_remove", side_effect=OSError("cleanup-fault")),
+                patch.object(BlobReplacementCoordinator, "_remove", side_effect=OSError("cleanup-fault")) as cleanup,
+                require_mock_calls(cleanup),
                 pytest.raises(OSError, match="cleanup-fault"),
             ):
                 self._update(authority, context, provenance)
@@ -4149,7 +4160,8 @@ class TestUpdateBlobAtomicWrite:
                 self.engine,
                 "begin",
                 side_effect=RuntimeError("simulated DB failure"),
-            ),
+            ) as begin,
+            require_mock_calls(begin),
             pytest.raises(RuntimeError, match="simulated DB failure"),
         ):
             execute_tool(

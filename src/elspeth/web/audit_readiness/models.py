@@ -77,6 +77,11 @@ class PluginPolicyReadinessSnapshot(_StrictResponse):
         return self
 
 
+class ComposerEffectReadiness(_StrictResponse):
+    missing_evidence: int = Field(default=0, ge=0)
+    audited_partial: int = Field(default=0, ge=0)
+
+
 class AuditReadinessSnapshot(_StrictResponse):
     """Aggregated payload for the audit-readiness panel."""
 
@@ -89,6 +94,7 @@ class AuditReadinessSnapshot(_StrictResponse):
     # reconstructing a lossy ValidationResult from the validation row.
     validation_result: ValidationResult
     plugin_policy_readiness: PluginPolicyReadinessSnapshot | None = None
+    composer_effect_receipts: ComposerEffectReadiness | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _check_row_completeness(self) -> Self:

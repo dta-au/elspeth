@@ -82,6 +82,7 @@ from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import wire_test_pipeline_user_authority
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.prompt_review import reviewed_anchor_for
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
 from tests.unit.web.coordination.test_composer_operation_authority import admit
@@ -112,6 +113,7 @@ def _wire_file(env: dict[str, Any], state: CompositionState, *, user_message_id:
         data_dir=env["data_dir"],
         session_engine=env["engine"],
         session_id=env["session_id"],
+        effect_origin=effect_binder(env["engine"], env["operation"], "create_blob", user_message_id),
         session_operation_context=env["operation"],
         session_operation_authority=env["authority"],
         user_message_id=user_message_id,
@@ -1080,6 +1082,7 @@ async def _seed_fork_parent(app: Any, sid: UUID) -> tuple[CompositionStateRecord
             data_dir=env["data_dir"],
             session_engine=engine,
             session_id=str(sid),
+            effect_origin=effect_binder(engine, context, "create_blob", str(message.id)),
             session_operation_context=context,
             session_operation_authority=env["authority"],
             user_message_id=str(message.id),

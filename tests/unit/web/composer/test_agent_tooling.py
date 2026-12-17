@@ -50,6 +50,7 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import blobs_table, chat_messages_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer.test_output_rejection_contracts import _context, _saved_state
 from tests.unit.web.composer.test_tools_discovery import _assert_discovery_refusal, _invoke_discovery
@@ -171,6 +172,10 @@ def execute_tool(
             user_message_content = f"Use this exact content:\n{content}"
             kwargs["user_message_id"] = _insert_user_message(session_engine, session_id, user_message_content)
             kwargs["user_message_content"] = user_message_content
+    if "effect_origin" not in kwargs:
+        kwargs["effect_origin"] = effect_binder(
+            session_engine, kwargs.get("session_operation_context"), tool_name, kwargs.get("user_message_id")
+        )
     return _execute_tool(
         tool_name,
         arguments,

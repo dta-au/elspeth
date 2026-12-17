@@ -22,6 +22,7 @@ import pytest
 from sqlalchemy import func, insert, select, update
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
@@ -379,7 +380,9 @@ def test_bound_source_refusal_keeps_the_actual_request_policy_reason(tmp_path: P
     service = BlobServiceImpl(engine, tmp_path)
     with fenced_operation_context(engine, session_id, operation_kind=SessionOperationKind.CREATE) as operation_context:
         blob = asyncio.run(
-            service.create_blob(UUID(session_id), "input.csv", b"name\nAda\n", "text/csv", session_operation_context=operation_context)
+            service.create_blob(
+                UUID(session_id), "input.csv", b"name\nAda\n", "text/csv", session_operation_context=operation_context, origin=UserRequest()
+            )
         )
     context = replace(_blocked_context(PluginId("source", "csv"), data_dir=tmp_path), session_engine=engine, session_id=session_id)
     args = _linear_args(tmp_path)
@@ -399,7 +402,9 @@ def test_blob_resolver_policy_unavailability_does_not_probe_schema(tmp_path: Pat
     service = BlobServiceImpl(engine, tmp_path)
     with fenced_operation_context(engine, session_id, operation_kind=SessionOperationKind.CREATE) as operation_context:
         blob = asyncio.run(
-            service.create_blob(UUID(session_id), "input.csv", b"name\nAda\n", "text/csv", session_operation_context=operation_context)
+            service.create_blob(
+                UUID(session_id), "input.csv", b"name\nAda\n", "text/csv", session_operation_context=operation_context, origin=UserRequest()
+            )
         )
     context = _blocked_context(PluginId("source", "csv"), data_dir=tmp_path)
     snapshot = replace(
@@ -447,7 +452,9 @@ def test_admitted_blob_source_schema_failure_propagates_without_effects(
     service = BlobServiceImpl(engine, tmp_path)
     with fenced_operation_context(engine, session_id, operation_kind=SessionOperationKind.CREATE) as operation_context:
         blob = asyncio.run(
-            service.create_blob(UUID(session_id), "input.csv", b"name\nAda\n", "text/csv", session_operation_context=operation_context)
+            service.create_blob(
+                UUID(session_id), "input.csv", b"name\nAda\n", "text/csv", session_operation_context=operation_context, origin=UserRequest()
+            )
         )
     context = _trained_context(data_dir=tmp_path, session_engine=engine, session_id=session_id)
     state = _empty_state()
@@ -888,6 +895,7 @@ def _reviewed_source_harness(tmp_path: Path) -> tuple[Any, str, str, Any]:
                 _FIRST_REVIEWED_BLOB_CONTENT,
                 "text/csv",
                 session_operation_context=first_context,
+                origin=UserRequest(),
             )
         )
     with fenced_operation_context(engine, second_session, operation_kind=SessionOperationKind.CREATE) as second_context:
@@ -898,6 +906,7 @@ def _reviewed_source_harness(tmp_path: Path) -> tuple[Any, str, str, Any]:
                 b"name,score\nGrace,99\n",
                 "text/csv",
                 session_operation_context=second_context,
+                origin=UserRequest(),
             )
         )
     return engine, first_session, second_session, (first_blob, second_blob)

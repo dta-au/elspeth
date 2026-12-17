@@ -19,7 +19,7 @@ import multiprocessing
 import os
 import threading
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,8 +33,10 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_effect_receipts import ComposerToolCall, EffectArgumentsDigest, UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
+from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs import service as blob_service_module
@@ -57,6 +59,7 @@ from elspeth.web.blobs.protocol import (
 from elspeth.web.blobs.service import (
     BlobServiceImpl,
     content_hash,
+    inline_custody_blob_id,
     sanitize_filename,
 )
 from elspeth.web.coordination.database_clock import database_now
@@ -72,7 +75,9 @@ from elspeth.web.sessions.protocol import CompositionValidationError
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.telemetry import _FakeCounter, build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
-from tests.helpers.session_fences import seed_live_compose_context, seed_live_operation_context
+from tests.helpers.composer_effect_origins import composer_origin
+from tests.helpers.session_fences import fenced_operation_context, seed_live_compose_context, seed_live_operation_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # ---------------------------------------------------------------------------
@@ -80,9 +85,13 @@ from tests.unit.web.sessions.session_test_authority import FencedSessionServiceH
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture()
-def db_engine():
-    """In-memory SQLite engine with all session tables created."""
+@pytest.fixture(params=[pytest.param("memory", id=pytest.HIDDEN_PARAM)])
+def db_engine(request, tmp_path):
+    """Concurrent readers need separate SQLite connections for independent BEGINs."""
+    if request.param == "file":
+        engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+        initialize_session_schema(engine)
+        return engine
     engine = create_session_engine(
         "sqlite:///:memory:",
         poolclass=StaticPool,
@@ -372,16 +381,18 @@ class TestCreateAndRead:
     """Blob creation writes to filesystem and DB; read returns identical bytes."""
 
     @pytest.mark.asyncio
-    async def test_create_blob_and_read(self, blob_service, session_id, tmp_path, compose_context) -> None:
+    async def test_create_blob_and_read(self, blob_service, session_id, tmp_path, db_engine) -> None:
         content = b"col1,col2\na,b\nc,d"
-        record = await blob_service.create_blob(
-            session_id=session_id,
-            filename="data.csv",
-            content=content,
-            mime_type="text/csv",
-            created_by="user",
-            session_operation_context=compose_context,
-        )
+        with fenced_operation_context(db_engine, session_id, operation_kind=SessionOperationKind.CREATE) as create:
+            record = await blob_service.create_blob(
+                session_id=session_id,
+                filename="data.csv",
+                content=content,
+                mime_type="text/csv",
+                created_by="user",
+                session_operation_context=create,
+                origin=UserRequest(),
+            )
 
         # Record fields
         assert isinstance(record.id, UUID)
@@ -393,7 +404,8 @@ class TestCreateAndRead:
         assert record.created_by == "user"
 
         # Read back content
-        read_back = await blob_service.read_blob_content(record.id, session_operation_context=compose_context)
+        with fenced_operation_context(db_engine, session_id, operation_kind=SessionOperationKind.BLOB_READ) as read:
+            read_back = await blob_service.read_blob_content(record.id, session_operation_context=read)
         assert read_back == content
 
         # File exists on disk
@@ -419,6 +431,7 @@ class TestCreateAndRead:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         storage_path = Path(record.storage_path)
@@ -437,6 +450,7 @@ class TestCreateAndRead:
             mime_type="text/plain",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         assert record.content_hash == content_hash(content)
 
@@ -462,6 +476,7 @@ class TestCreateAndRead:
             mime_type="text/plain",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         assert record.content_hash == original(b"hash me in a worker")
@@ -509,6 +524,7 @@ class TestListBlobs:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=seed_live_compose_context(db_engine, s1_id),
+            origin=UserRequest(),
         )
         await blob_service.create_blob(
             session_id=s2_id,
@@ -517,6 +533,7 @@ class TestListBlobs:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=seed_live_compose_context(db_engine, s2_id),
+            origin=UserRequest(),
         )
 
         s1_blobs = await blob_service.list_blobs(s1_id)
@@ -537,26 +554,32 @@ class TestDeleteBlob:
     """Deletion removes file and record; active-run guard prevents evidence destruction."""
 
     @pytest.mark.asyncio
-    async def test_delete_blob_removes_file_and_record(self, blob_service, session_id, compose_context) -> None:
+    async def test_delete_blob_removes_file_and_record(self, blob_service, session_id, db_engine) -> None:
         from pathlib import Path
 
-        record = await blob_service.create_blob(
-            session_id=session_id,
-            filename="delete-me.csv",
-            content=b"temporary",
-            mime_type="text/csv",
-            created_by="user",
-            session_operation_context=compose_context,
-        )
+        with fenced_operation_context(db_engine, session_id, operation_kind=SessionOperationKind.CREATE) as create:
+            record = await blob_service.create_blob(
+                session_id=session_id,
+                filename="delete-me.csv",
+                content=b"temporary",
+                mime_type="text/csv",
+                created_by="user",
+                session_operation_context=create,
+                origin=UserRequest(),
+            )
 
         storage = Path(record.storage_path)
         assert storage.exists()
 
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        with fenced_operation_context(db_engine, session_id, operation_kind=SessionOperationKind.ARCHIVE) as archive:
+            await blob_service.delete_blob(record.id, session_operation_context=archive, origin=UserRequest())
 
         assert not storage.exists()
-        with pytest.raises(BlobNotFoundError):
-            await blob_service.get_blob(record.id, session_operation_context=compose_context)
+        with (
+            fenced_operation_context(db_engine, session_id, operation_kind=SessionOperationKind.BLOB_READ) as read,
+            pytest.raises(BlobNotFoundError),
+        ):
+            await blob_service.get_blob(record.id, session_operation_context=read)
 
     @pytest.mark.asyncio
     async def test_delete_blob_commit_failure_restores_file_and_row_after_restart(
@@ -577,6 +600,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
         original_do_commit = db_engine.dialect.do_commit
@@ -602,7 +626,7 @@ class TestDeleteBlob:
         event.listen(db_engine, "before_cursor_execute", arm_delete_commit)
         try:
             with pytest.raises(RuntimeError, match="injected blob delete commit failure"):
-                await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+                await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
         finally:
             event.remove(db_engine, "before_cursor_execute", arm_delete_commit)
         assert failure_injected
@@ -632,6 +656,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
 
@@ -642,7 +667,7 @@ class TestDeleteBlob:
         event.listen(db_engine, "before_cursor_execute", fail_blob_delete)
         try:
             with pytest.raises(RuntimeError, match="injected blob DELETE failure"):
-                await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+                await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
         finally:
             event.remove(db_engine, "before_cursor_execute", fail_blob_delete)
 
@@ -670,6 +695,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
         fsync_calls = 0
@@ -678,12 +704,13 @@ class TestDeleteBlob:
             nonlocal fsync_calls
             fsync_calls += 1
             if fsync_calls == 1:
+                entered()
                 raise OSError("injected staging directory fsync failure")
 
         monkeypatch.setattr(blob_service_module, "_fsync_parent_directory", fail_staging_fsync)
 
-        with pytest.raises(OSError, match="injected staging directory fsync failure"):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        with require_stage_entry() as entered, pytest.raises(OSError, match="injected staging directory fsync failure"):
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         restarted = BlobServiceImpl(db_engine, tmp_path)
         assert (await restarted.get_blob(record.id, session_operation_context=compose_context)).id == record.id
@@ -710,6 +737,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
         original_unlink = Path.unlink
@@ -719,13 +747,14 @@ class TestDeleteBlob:
             nonlocal fail_tombstone_unlink
             if fail_tombstone_unlink and ".delete-" in path.name:
                 fail_tombstone_unlink = False
+                entered()
                 raise OSError("injected tombstone unlink failure")
             original_unlink(path, missing_ok=missing_ok)
 
         monkeypatch.setattr(Path, "unlink", fail_first_tombstone_unlink)
 
-        with pytest.raises(OSError, match="injected tombstone unlink failure"):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        with require_stage_entry() as entered, pytest.raises(OSError, match="injected tombstone unlink failure"):
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         with pytest.raises(BlobNotFoundError):
             await blob_service.get_blob(record.id, session_operation_context=compose_context)
@@ -734,7 +763,7 @@ class TestDeleteBlob:
         assert tombstones[0].read_bytes() == content
 
         restarted = BlobServiceImpl(db_engine, tmp_path)
-        await restarted.delete_blob(record.id, session_operation_context=compose_context)
+        await restarted.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         assert list(storage.parent.glob(f".{record.id}.delete-*")) == []
 
@@ -756,6 +785,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
         fsync_calls = 0
@@ -769,7 +799,7 @@ class TestDeleteBlob:
         monkeypatch.setattr(blob_service_module, "_fsync_parent_directory", fail_first_purge_fsync)
 
         with pytest.raises(OSError, match="injected post-unlink directory fsync failure"):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         with pytest.raises(BlobNotFoundError):
             await blob_service.get_blob(record.id, session_operation_context=compose_context)
@@ -777,7 +807,7 @@ class TestDeleteBlob:
         assert list(storage.parent.glob(f".{record.id}.delete-*")) == []
 
         restarted = BlobServiceImpl(db_engine, tmp_path)
-        await restarted.delete_blob(record.id, session_operation_context=compose_context)
+        await restarted.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         assert fsync_calls == 3
 
@@ -792,6 +822,16 @@ class TestDeleteBlob:
             ("patch_node_options", lambda blob_id: {"node_id": "enrich", "patch": {"prompt": {"blob_ref": blob_id}}}),
             ("patch_source_options", lambda blob_id: {"patch": {"prompt": {"blob_ref": blob_id}}}),
             ("patch_output_options", lambda blob_id: {"sink_name": "result", "patch": {"template": {"blob_ref": blob_id}}}),
+            pytest.param(
+                "set_pipeline",
+                lambda blob_id: {"nodes": [{"plugin": "llm", "options": {"prompt_template": {"blob_ref": blob_id}}}]},
+                id="set-pipeline-node-prompt",
+            ),
+            pytest.param(
+                "set_pipeline",
+                lambda blob_id: {"outputs": [{"plugin": "json", "options": {"template": {"blob_ref": blob_id}}}]},
+                id="set-pipeline-output-file",
+            ),
             ("upsert_node", lambda blob_id: {"node_id": "enrich", "options": {"prompt": {"blob_ref": blob_id}}}),
             ("set_source", lambda blob_id: {"options": {"prompt": {"blob_ref": blob_id}}}),
             ("set_output", lambda blob_id: {"sink_name": "result", "options": {"template": {"blob_ref": blob_id}}}),
@@ -815,6 +855,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="assistant",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         now = datetime.now(UTC)
         with db_engine.begin() as conn:
@@ -839,7 +880,7 @@ class TestDeleteBlob:
             )
 
         with pytest.raises(pending_error):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         assert Path(record.storage_path).exists()
         assert await blob_service.get_blob(record.id, session_operation_context=compose_context) == record
@@ -855,6 +896,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="assistant",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         now = datetime.now(UTC)
         with db_engine.begin() as conn:
@@ -878,7 +920,7 @@ class TestDeleteBlob:
                 )
             )
 
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         with pytest.raises(BlobNotFoundError):
             await blob_service.get_blob(record.id, session_operation_context=compose_context)
@@ -901,6 +943,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="assistant",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         now = datetime.now(UTC)
         with db_engine.begin() as conn:
@@ -925,7 +968,7 @@ class TestDeleteBlob:
             )
 
         with pytest.raises(BlobPendingProposalError):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
         assert (await blob_service.get_blob(record.id, session_operation_context=compose_context)).id == record.id
 
     @pytest.mark.asyncio
@@ -939,6 +982,10 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="assistant",
             session_operation_context=compose_context,
+            origin=UserRequest(),
+        )
+        retained = await blob_service.create_blob(
+            session_id, "bound.csv", b"bound", "text/csv", session_operation_context=compose_context, origin=UserRequest()
         )
         now = datetime.now(UTC)
         with db_engine.begin() as conn:
@@ -954,7 +1001,8 @@ class TestDeleteBlob:
                     affects=["node"],
                     arguments_json={
                         "source": {"plugin": "csv", "options": {}},
-                        "nodes": [{"options": {"blob_id": str(record.id)}}],
+                        "nodes": [{"options": {"blob_id": str(retained.id)}}],
+                        "metadata": {"blob_id": str(record.id)},
                     },
                     arguments_redacted_json={"source": {"plugin": "csv", "options": {}}},
                     base_state_id=None,
@@ -965,7 +1013,9 @@ class TestDeleteBlob:
                 )
             )
 
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        with pytest.raises(BlobPendingProposalError):
+            await blob_service.delete_blob(retained.id, session_operation_context=compose_context, origin=UserRequest())
+        await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
         with pytest.raises(BlobNotFoundError):
             await blob_service.get_blob(record.id, session_operation_context=compose_context)
 
@@ -1022,6 +1072,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         # Insert a composition state (runs FK to composition_states)
@@ -1065,7 +1116,7 @@ class TestDeleteBlob:
             )
 
         with pytest.raises(BlobActiveRunError):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
     @pytest.mark.asyncio
     async def test_delete_blob_allows_when_completed_run_linked(self, blob_service, session_id, db_engine, compose_context) -> None:
@@ -1083,6 +1134,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         state_id = str(uuid4())
@@ -1125,7 +1177,7 @@ class TestDeleteBlob:
             )
 
         # Should succeed — completed run does not block deletion
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         with pytest.raises(BlobNotFoundError):
             await blob_service.get_blob(record.id, session_operation_context=compose_context)
@@ -1149,6 +1201,7 @@ class TestDeleteBlob:
             mime_type="text/plain",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         state_id = str(uuid4())
@@ -1199,7 +1252,7 @@ class TestDeleteBlob:
                 )
             )
 
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         with db_engine.connect() as conn:
             rows = conn.execute(select(blob_inline_resolutions_table)).fetchall()
@@ -1230,6 +1283,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         # Source references this blob via blob_ref — the run is about to link
@@ -1250,7 +1304,7 @@ class TestDeleteBlob:
         )
 
         with pytest.raises(BlobActiveRunError):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         # Composite fork cleanup owns a separate locked deletion path. Exercise
         # its actual SQL join as well as the ordinary repository-backed delete.
@@ -1279,6 +1333,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         upper = str(record.id).upper()
         assert upper != str(record.id)
@@ -1314,7 +1369,7 @@ class TestDeleteBlob:
         )
 
         with pytest.raises(BlobActiveRunError):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
         assert Path(record.storage_path).exists()
 
     @pytest.mark.asyncio
@@ -1335,6 +1390,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         # Source uses a file path, NOT blob_ref — the run is unrelated to the
@@ -1352,7 +1408,7 @@ class TestDeleteBlob:
         )
 
         # Should succeed — active run does not reference this blob
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         with pytest.raises(BlobNotFoundError):
             await blob_service.get_blob(record.id, session_operation_context=compose_context)
@@ -1370,6 +1426,7 @@ class TestDeleteBlob:
             mime_type="text/plain",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         await _seed_active_run(
@@ -1402,7 +1459,7 @@ class TestDeleteBlob:
         )
 
         with pytest.raises(BlobActiveRunError):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
     @pytest.mark.asyncio
     async def test_delete_blob_rejects_when_active_run_path_matches_storage(
@@ -1421,6 +1478,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         # Source references this blob via path, NOT blob_ref.
@@ -1437,7 +1495,7 @@ class TestDeleteBlob:
         )
 
         with pytest.raises(BlobActiveRunError):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
     @pytest.mark.asyncio
     async def test_delete_blob_allows_when_completed_run_exists_without_link(
@@ -1456,6 +1514,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         state_id = str(uuid4())
@@ -1491,7 +1550,7 @@ class TestDeleteBlob:
             )
 
         # Should succeed — completed run does not block deletion
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         with pytest.raises(BlobNotFoundError):
             await blob_service.get_blob(record.id, session_operation_context=compose_context)
@@ -1543,6 +1602,7 @@ class TestDeleteBlob:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         sessions = SessionServiceImpl(
@@ -1601,7 +1661,7 @@ class TestDeleteBlob:
             # guard, not the explicit-link guard that would short-circuit it.
 
         with pytest.raises(BlobActiveRunError):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         # The fail-open half, stated as an outcome rather than inferred from the
         # raise: a refused delete must leave the blob readable.
@@ -1652,6 +1712,7 @@ class TestBlobQuota:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         assert quota_sums > 0, "the ordering oracle must observe a real quota SUM"
@@ -1672,6 +1733,7 @@ class TestBlobQuota:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         # Second blob: 60 bytes — total would be 120 > 100
@@ -1683,6 +1745,7 @@ class TestBlobQuota:
                 mime_type="text/csv",
                 created_by="user",
                 session_operation_context=compose_context,
+                origin=UserRequest(),
             )
 
     @pytest.mark.asyncio
@@ -1697,6 +1760,7 @@ class TestBlobQuota:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         record = await service.create_blob(
             session_id=session_id,
@@ -1705,6 +1769,7 @@ class TestBlobQuota:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         assert record.status == "ready"
 
@@ -1761,6 +1826,21 @@ def _custody_request(db_engine, session_id: UUID, *, content: bytes = b"value\n4
     )
 
 
+def _assert_live_custody_publication(db_engine, staged: blob_service_module.StagedInlineCustody, content: bytes) -> None:
+    record = staged.record
+    with db_engine.begin() as conn:
+        conn.execute(
+            insert(blobs_table).values(asdict(record) | {"id": str(record.id), "session_id": str(record.session_id), "status": "ready"})
+        )
+    publication = staged.publication
+    assert not publication.storage.exists()
+    assert publication.staging.read_bytes() == content
+    blob_service_module.publish_inline_custody_publication(db_engine, publication)
+    assert publication.storage.is_file()
+    assert publication.storage.read_bytes() == content
+    assert not publication.staging.exists()
+
+
 def _custody_process(
     database_url: str,
     data_dir: str,
@@ -1768,6 +1848,7 @@ def _custody_process(
     start_event: object,
     result_queue: object,
     operation_context: SessionOperationContext,
+    origin: ComposerToolCall,
 ) -> None:
     """Spawn-safe worker proving PostgreSQL exclusion crosses processes."""
     from tests.helpers.child_executor_lifecycle import child_executor_lifecycle
@@ -1785,7 +1866,10 @@ def _custody_process(
                     raise RuntimeError("PostgreSQL custody process start barrier timed out")
                 record = asyncio.run(
                     BlobServiceImpl(engine, Path(data_dir), max_storage_per_session=100).reserve_inline_custody(
-                        request, session_operation_context=operation_context
+                        request,
+                        origin=origin,
+                        effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+                        session_operation_context=operation_context,
                     )
                 )
             finally:
@@ -1837,12 +1921,13 @@ class TestInlineCustodyStartupReconciliation:
                 swapped = True
                 session_dir.rename(parked_session)
                 session_dir.symlink_to(outside_session, target_is_directory=True)
+                entered()
             with original_lock(engine, locked_session_id) as connection:
                 yield connection
 
         monkeypatch.setattr(blob_service_module, "_blob_custody_session_lock", _swap_before_lock)
 
-        with pytest.raises(AuditIntegrityError, match="session directory is not stable"):
+        with require_stage_entry() as entered, pytest.raises(AuditIntegrityError, match="session directory is not stable"):
             blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
 
         assert outside_temp.read_bytes() == b"external-inline-content\n"
@@ -1863,6 +1948,7 @@ class TestInlineCustodyStartupReconciliation:
             content=content,
             mime_type="text/csv",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
         staging = blob_service_module.inline_custody_staging_path(storage)
@@ -1895,6 +1981,7 @@ class TestInlineCustodyStartupReconciliation:
             content=content,
             mime_type="text/csv",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
         storage.unlink()
@@ -1934,6 +2021,7 @@ class TestInlineCustodyStartupReconciliation:
             content=content,
             mime_type="text/csv",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
         storage.unlink()
@@ -1978,6 +2066,7 @@ class TestInlineCustodyStartupReconciliation:
             content=content,
             mime_type="text/csv",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
         staging = blob_service_module.inline_custody_staging_path(storage)
@@ -2006,6 +2095,7 @@ class TestInlineCustodyStartupReconciliation:
             content=content,
             mime_type="text/csv",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
         staging = blob_service_module.inline_custody_staging_path(storage)
@@ -2037,6 +2127,7 @@ class TestInlineCustodyStartupReconciliation:
             content=b"committed-inline-content\n",
             mime_type="text/csv",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
         staging = blob_service_module.inline_custody_staging_path(storage)
@@ -2087,6 +2178,7 @@ class TestInlineCustodyStartupReconciliation:
             content=content,
             mime_type="text/csv",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
         staging = blob_service_module.inline_custody_staging_path(storage)
@@ -2146,11 +2238,12 @@ class TestInlineCustodyStartupReconciliation:
             if not replaced:
                 replaced = True
                 os.replace(replacement, candidate)
+                entered()
             return chunk
 
         monkeypatch.setattr(blob_service_module.os, "read", _replace_after_first_read)
 
-        with pytest.raises(AuditIntegrityError, match="changed while hashing"):
+        with require_stage_entry() as entered, pytest.raises(AuditIntegrityError, match="changed while hashing"):
             blob_service_module._content_hash_from_file(candidate)
 
 
@@ -2181,6 +2274,7 @@ class TestInlineCustody:
             content=b"value\n42\n",
             mime_type="text/csv",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         with pytest.raises(AuditIntegrityError, match="Unexpected duplicate blob id"):
@@ -2190,6 +2284,7 @@ class TestInlineCustody:
                 content=b"value\n42\n",
                 mime_type="text/csv",
                 session_operation_context=compose_context,
+                origin=UserRequest(),
             )
 
         assert Path(winner.storage_path).read_bytes() == b"value\n42\n"
@@ -2220,6 +2315,7 @@ class TestInlineCustody:
                 content=b"new bytes",
                 mime_type="text/csv",
                 session_operation_context=compose_context,
+                origin=UserRequest(),
             )
 
         assert storage.read_bytes() == b"preexisting integrity evidence"
@@ -2330,8 +2426,18 @@ class TestInlineCustody:
         service = BlobServiceImpl(db_engine, tmp_path, max_storage_per_session=100)
         request = _custody_request(db_engine, session_id)
 
-        first = await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
-        retried = await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+        first = await service.reserve_inline_custody(
+            request,
+            origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+            session_operation_context=self._operation_context,
+        )
+        retried = await service.reserve_inline_custody(
+            request,
+            origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+            session_operation_context=self._operation_context,
+        )
 
         assert first == retried
         assert first.id.version == 5
@@ -2346,15 +2452,25 @@ class TestInlineCustody:
         assert charged == len(request.content)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("db_engine", [pytest.param("file", id=pytest.HIDDEN_PARAM)], indirect=True)
     async def test_concurrent_retries_converge_on_one_ready_blob(self, db_engine, session_id: UUID, tmp_path: Path) -> None:
         service = BlobServiceImpl(db_engine, tmp_path, max_storage_per_session=100)
         request = _custody_request(db_engine, session_id)
 
         records = await asyncio.gather(
-            *(service.reserve_inline_custody(request, session_operation_context=self._operation_context) for _ in range(8))
+            *(
+                service.reserve_inline_custody(
+                    request,
+                    origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+                    effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+                    session_operation_context=self._operation_context,
+                )
+                for _ in range(8)
+            )
         )
 
         assert {record.id for record in records} == {records[0].id}
+        assert all(record.status == "ready" for record in records)
         with db_engine.connect() as conn:
             assert conn.execute(select(func.count()).select_from(blobs_table)).scalar_one() == 1
 
@@ -2391,7 +2507,12 @@ class TestInlineCustody:
                 )
             )
 
-        record = await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+        record = await service.reserve_inline_custody(
+            request,
+            origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+            session_operation_context=self._operation_context,
+        )
 
         assert record.status == "ready"
         assert record.id == blob_id
@@ -2414,7 +2535,12 @@ class TestInlineCustody:
         deterministic_temp.write_bytes(b"partial")
         legacy_temp.write_bytes(b"partial")
 
-        record = await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+        record = await service.reserve_inline_custody(
+            request,
+            origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+            session_operation_context=self._operation_context,
+        )
 
         assert record.status == "ready"
         assert storage.read_bytes() == request.content
@@ -2430,12 +2556,13 @@ class TestInlineCustody:
             content=b"value\n42\n",
             mime_type="text/csv",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         storage = Path(record.storage_path)
         deterministic_temp = storage.with_name(f".{storage.name}.custody.tmp")
         deterministic_temp.write_bytes(b"partial")
 
-        await service.delete_blob(record.id, session_operation_context=compose_context)
+        await service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         assert not storage.exists()
         assert not deterministic_temp.exists()
@@ -2476,7 +2603,12 @@ class TestInlineCustody:
             )
 
         with pytest.raises(BlobIntegrityError):
-            await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+            await service.reserve_inline_custody(
+                request,
+                origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+                session_operation_context=self._operation_context,
+            )
 
         assert storage.read_bytes() == b"tampered"
 
@@ -2496,12 +2628,18 @@ class TestInlineCustody:
         original_write = blob_service_module._atomic_write_blob
 
         def _write_then_interrupt(path: Path, content: bytes, *, write_guard: Callable[[], None]) -> None:
+            entered()
             original_write(path, content, write_guard=write_guard)
             raise RuntimeError("simulated interruption after file write")
 
         monkeypatch.setattr(blob_service_module, "_atomic_write_blob", _write_then_interrupt)
-        with pytest.raises(RuntimeError, match="simulated interruption"):
-            await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+        with require_stage_entry() as entered, pytest.raises(RuntimeError, match="simulated interruption"):
+            await service.reserve_inline_custody(
+                request,
+                origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+                session_operation_context=self._operation_context,
+            )
 
         assert storage.read_bytes() == request.content
         with db_engine.connect() as conn:
@@ -2509,7 +2647,12 @@ class TestInlineCustody:
         assert row.status == "pending"
 
         monkeypatch.setattr(blob_service_module, "_atomic_write_blob", original_write)
-        recovered = await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+        recovered = await service.reserve_inline_custody(
+            request,
+            origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+            session_operation_context=self._operation_context,
+        )
         assert recovered.id == blob_id
         assert recovered.status == "ready"
         with db_engine.connect() as conn:
@@ -2528,11 +2671,17 @@ class TestInlineCustody:
         original_write = blob_service_module._atomic_write_blob
 
         def _interrupt_before_write(_path: Path, _content: bytes, *, write_guard: Callable[[], None]) -> None:
+            entered()
             raise RuntimeError("simulated interruption before file write")
 
         monkeypatch.setattr(blob_service_module, "_atomic_write_blob", _interrupt_before_write)
-        with pytest.raises(RuntimeError, match="before file write"):
-            await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+        with require_stage_entry() as entered, pytest.raises(RuntimeError, match="before file write"):
+            await service.reserve_inline_custody(
+                request,
+                origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+                session_operation_context=self._operation_context,
+            )
 
         with db_engine.connect() as conn:
             row = conn.execute(select(blobs_table)).one()
@@ -2540,7 +2689,12 @@ class TestInlineCustody:
         assert not Path(row.storage_path).exists()
 
         monkeypatch.setattr(blob_service_module, "_atomic_write_blob", original_write)
-        recovered = await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+        recovered = await service.reserve_inline_custody(
+            request,
+            origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+            session_operation_context=self._operation_context,
+        )
         assert recovered.status == "ready"
         assert Path(recovered.storage_path).read_bytes() == request.content
         with db_engine.connect() as conn:
@@ -2550,7 +2704,7 @@ class TestInlineCustody:
         assert charged == len(request.content)
 
     @pytest.mark.asyncio
-    async def test_caller_transaction_rollback_removes_stage_created_for_existing_pending_row(
+    async def test_live_publication_discards_uncommitted_stage_for_existing_pending_row(
         self,
         db_engine,
         session_id: UUID,
@@ -2562,24 +2716,21 @@ class TestInlineCustody:
         original_write = blob_service_module._atomic_write_blob
 
         def _interrupt_before_write(_path: Path, _content: bytes, *, write_guard: Callable[[], None]) -> None:
+            entered()
             raise RuntimeError("simulated interruption before file write")
 
         monkeypatch.setattr(blob_service_module, "_atomic_write_blob", _interrupt_before_write)
-        with pytest.raises(RuntimeError, match="before file write"):
-            await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+        with require_stage_entry() as entered, pytest.raises(RuntimeError, match="before file write"):
+            await service.reserve_inline_custody(
+                request,
+                origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+                session_operation_context=self._operation_context,
+            )
         monkeypatch.setattr(blob_service_module, "_atomic_write_blob", original_write)
 
-        publication = None
         staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
-        with pytest.raises(RuntimeError, match="rollback caller-owned transaction"), db_engine.begin() as conn:
-            _, publication = blob_service_module.persist_inline_custody_blob_on_connection(
-                conn,
-                staged=staged,
-                max_storage_per_session=100,
-            )
-            raise RuntimeError("rollback caller-owned transaction")
-
-        assert publication is not None
+        publication = staged.publication
         assert publication.staging.exists()
         blob_service_module.publish_inline_custody_publication(db_engine, publication)
 
@@ -2589,7 +2740,7 @@ class TestInlineCustody:
         assert row.status == "pending"
 
     @pytest.mark.asyncio
-    async def test_startup_discards_stage_left_by_rollback_to_existing_pending_row(
+    async def test_startup_discards_uncommitted_stage_for_existing_pending_row(
         self,
         db_engine,
         session_id: UUID,
@@ -2601,24 +2752,21 @@ class TestInlineCustody:
         original_write = blob_service_module._atomic_write_blob
 
         def _interrupt_before_write(_path: Path, _content: bytes, *, write_guard: Callable[[], None]) -> None:
+            entered()
             raise RuntimeError("simulated interruption before file write")
 
         monkeypatch.setattr(blob_service_module, "_atomic_write_blob", _interrupt_before_write)
-        with pytest.raises(RuntimeError, match="before file write"):
-            await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+        with require_stage_entry() as entered, pytest.raises(RuntimeError, match="before file write"):
+            await service.reserve_inline_custody(
+                request,
+                origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+                session_operation_context=self._operation_context,
+            )
         monkeypatch.setattr(blob_service_module, "_atomic_write_blob", original_write)
 
-        publication = None
         staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
-        with pytest.raises(RuntimeError, match="simulate process death"), db_engine.begin() as conn:
-            _, publication = blob_service_module.persist_inline_custody_blob_on_connection(
-                conn,
-                staged=staged,
-                max_storage_per_session=100,
-            )
-            raise RuntimeError("simulate process death")
-
-        assert publication is not None
+        publication = staged.publication
         assert publication.staging.exists()
         blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
 
@@ -2643,20 +2791,26 @@ class TestInlineCustody:
 
         assert tuple(outside_root.rglob("*")) == ()
 
-    def test_live_publication_rejects_swapped_symbolic_link_custody_root(
+    @pytest.mark.asyncio
+    async def test_live_publication_rejects_swapped_symbolic_link_custody_root(
         self,
         db_engine,
         session_id: UUID,
         tmp_path: Path,
     ) -> None:
         request = _custody_request(db_engine, session_id)
+        service = BlobServiceImpl(db_engine, tmp_path, max_storage_per_session=100)
+        ready = await service.reserve_inline_custody(
+            request,
+            origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+            session_operation_context=self._operation_context,
+        )
         staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
-        with db_engine.begin() as conn:
-            _, publication = blob_service_module.persist_inline_custody_blob_on_connection(
-                conn,
-                staged=staged,
-                max_storage_per_session=100,
-            )
+        assert ready.id == staged.record.id and ready.status == "ready"
+        publication = staged.publication
+        # Reconstruct the point after metadata commit and before stage promotion.
+        publication.storage.rename(publication.staging)
         custody_root = tmp_path / "blobs"
         parked_root = tmp_path / "parked-blobs"
         custody_root.rename(parked_root)
@@ -2707,19 +2861,12 @@ class TestInlineCustody:
         monkeypatch.setattr(blob_service_module.os, "mkdir", _tracked_mkdir)
         monkeypatch.setattr(blob_service_module.os, "fsync", _tracked_fsync)
         staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
-        with db_engine.begin() as conn:
-            _, publication = blob_service_module.persist_inline_custody_blob_on_connection(
-                conn,
-                staged=staged,
-                max_storage_per_session=100,
-            )
 
         assert events.index("mkdir-root") < events.index("fsync-data-dir")
         assert events.index("fsync-data-dir") < events.index("mkdir-session")
         assert events.index("mkdir-session") < events.index("fsync-custody-root")
         assert events.index("fsync-custody-root") < events.index("fsync-stage-file")
-
-        blob_service_module.publish_inline_custody_publication(db_engine, publication)
+        _assert_live_custody_publication(db_engine, staged, request.content)
 
     @pytest.mark.parametrize("failure_target", ["data-dir", "custody-root"])
     def test_live_stage_retries_unproven_parent_directory_fsync(
@@ -2752,15 +2899,9 @@ class TestInlineCustody:
             blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
 
         staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
-        with db_engine.begin() as conn:
-            _, publication = blob_service_module.persist_inline_custody_blob_on_connection(
-                conn,
-                staged=staged,
-                max_storage_per_session=100,
-            )
 
         assert target_events[:2] == ["failed", "succeeded"]
-        blob_service_module.publish_inline_custody_publication(db_engine, publication)
+        _assert_live_custody_publication(db_engine, staged, request.content)
 
     @pytest.mark.asyncio
     async def test_failed_ready_transition_leaves_pending_row_and_file_for_retry(
@@ -2777,11 +2918,17 @@ class TestInlineCustody:
         original_update = _RepositoryBlobMutations.mark_blob_ready
 
         def _interrupt_before_ready_update(*args, **kwargs):
+            entered()
             raise RuntimeError("simulated interruption before ready finalization")
 
         monkeypatch.setattr(_RepositoryBlobMutations, "mark_blob_ready", _interrupt_before_ready_update)
-        with pytest.raises(RuntimeError, match="before ready finalization"):
-            await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+        with require_stage_entry() as entered, pytest.raises(RuntimeError, match="before ready finalization"):
+            await service.reserve_inline_custody(
+                request,
+                origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+                session_operation_context=self._operation_context,
+            )
 
         with db_engine.connect() as conn:
             row = conn.execute(select(blobs_table)).one()
@@ -2789,7 +2936,12 @@ class TestInlineCustody:
         assert Path(row.storage_path).read_bytes() == request.content
 
         monkeypatch.setattr(_RepositoryBlobMutations, "mark_blob_ready", original_update)
-        recovered = await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+        recovered = await service.reserve_inline_custody(
+            request,
+            origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+            session_operation_context=self._operation_context,
+        )
         assert recovered.status == "ready"
         with db_engine.connect() as conn:
             assert conn.execute(select(func.count()).select_from(blobs_table)).scalar_one() == 1
@@ -2833,7 +2985,12 @@ class TestInlineCustody:
             )
 
         with pytest.raises(AuditIntegrityError, match="mismatched source_description"):
-            await service.reserve_inline_custody(request, session_operation_context=self._operation_context)
+            await service.reserve_inline_custody(
+                request,
+                origin=composer_origin(db_engine, self._operation_context, "set_pipeline", request.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+                session_operation_context=self._operation_context,
+            )
 
         assert storage.read_bytes() == request.content
 
@@ -2865,8 +3022,18 @@ class TestInlineCustody:
 
         try:
             first, second = await asyncio.gather(
-                first_service.reserve_inline_custody(request, session_operation_context=shared_context),
-                second_service.reserve_inline_custody(request, session_operation_context=shared_context),
+                first_service.reserve_inline_custody(
+                    request,
+                    origin=composer_origin(first_engine, shared_context, "set_pipeline", request.created_from_message_id),
+                    effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+                    session_operation_context=shared_context,
+                ),
+                second_service.reserve_inline_custody(
+                    request,
+                    origin=composer_origin(first_engine, shared_context, "set_pipeline", request.created_from_message_id),
+                    effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(request))}})),
+                    session_operation_context=shared_context,
+                ),
             )
             assert first == second
             with second_engine.connect() as conn:
@@ -2914,10 +3081,11 @@ class TestInlineCustody:
             start_event = context.Event()
             result_queue = context.Queue()
             shared_context = seed_live_compose_context(engine, shared_session_id)
+            origin = composer_origin(engine, shared_context, "set_pipeline", request.created_from_message_id)
             processes = [
                 context.Process(
                     target=_custody_process,
-                    args=(database_url, str(tmp_path / "data"), request_fields, start_event, result_queue, shared_context),
+                    args=(database_url, str(tmp_path / "data"), request_fields, start_event, result_queue, shared_context, origin),
                 )
                 for _ in range(2)
             ]
@@ -2966,13 +3134,31 @@ class TestInlineCustody:
             creating_arguments_hash="b" * 64,
         )
         service = BlobServiceImpl(db_engine, tmp_path, max_storage_per_session=100)
-        winner = await service.reserve_inline_custody(first_request, session_operation_context=self._operation_context)
+        winner = await service.reserve_inline_custody(
+            first_request,
+            origin=composer_origin(db_engine, self._operation_context, "set_pipeline", first_request.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(first_request))}})),
+            session_operation_context=self._operation_context,
+        )
         retry = replace(first_request, creating_arguments_hash="c" * 64) if mismatch else first_request
         if mismatch:
             with pytest.raises(AuditIntegrityError, match="mismatched creating_arguments_hash"):
-                await service.reserve_inline_custody(retry, session_operation_context=self._operation_context)
+                await service.reserve_inline_custody(
+                    retry,
+                    origin=composer_origin(db_engine, self._operation_context, "set_pipeline", retry.created_from_message_id),
+                    effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(retry))}})),
+                    session_operation_context=self._operation_context,
+                )
         else:
-            assert await service.reserve_inline_custody(retry, session_operation_context=self._operation_context) == winner
+            assert (
+                await service.reserve_inline_custody(
+                    retry,
+                    origin=composer_origin(db_engine, self._operation_context, "set_pipeline", retry.created_from_message_id),
+                    effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(retry))}})),
+                    session_operation_context=self._operation_context,
+                )
+                == winner
+            )
         assert Path(winner.storage_path).read_bytes() == first_request.content
         with db_engine.connect() as conn:
             assert conn.execute(select(func.count()).select_from(blobs_table)).scalar_one() == 1
@@ -3018,10 +3204,11 @@ class TestInlineCustody:
             start_event = context.Event()
             result_queue = context.Queue()
             shared_context = seed_live_compose_context(first_engine, shared_session_id)
+            origin = composer_origin(first_engine, shared_context, "set_pipeline", request.created_from_message_id)
             processes = [
                 context.Process(
                     target=_custody_process,
-                    args=(database_url, str(tmp_path / "data"), request_fields, start_event, result_queue, shared_context),
+                    args=(database_url, str(tmp_path / "data"), request_fields, start_event, result_queue, shared_context, origin),
                 )
                 for _ in range(2)
             ]
@@ -3078,9 +3265,19 @@ class TestInlineCustody:
         service = BlobServiceImpl(db_engine, tmp_path, max_storage_per_session=100)
 
         assert derive_blob_id(first_request) == derive_blob_id(changed_hash)
-        await service.reserve_inline_custody(first_request, session_operation_context=self._operation_context)
+        await service.reserve_inline_custody(
+            first_request,
+            origin=composer_origin(db_engine, self._operation_context, "set_pipeline", first_request.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(first_request))}})),
+            session_operation_context=self._operation_context,
+        )
         with pytest.raises(AuditIntegrityError, match="mismatched creating_arguments_hash"):
-            await service.reserve_inline_custody(changed_hash, session_operation_context=self._operation_context)
+            await service.reserve_inline_custody(
+                changed_hash,
+                origin=composer_origin(db_engine, self._operation_context, "set_pipeline", changed_hash.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"blob_id": str(inline_custody_blob_id(changed_hash))}})),
+                session_operation_context=self._operation_context,
+            )
 
         with db_engine.connect() as conn:
             assert conn.execute(select(func.count()).select_from(blobs_table)).scalar_one() == 1
@@ -3359,7 +3556,9 @@ class TestCopyBlobsForFork:
         compose_context,
     ) -> None:
         unrelated_target = self._insert_session(db_engine)
-        source = await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        source = await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         plan = (
             BlobForkPlanEntry(
                 source_blob_id=source.id,
@@ -3398,7 +3597,9 @@ class TestCopyBlobsForFork:
         session_id: UUID,
         compose_context,
     ) -> None:
-        await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
 
         with pytest.raises(AuditIntegrityError, match=r"target session .* does not exist"):
             await self._copy(blob_service, session_id, uuid4())
@@ -3423,7 +3624,9 @@ class TestCopyBlobsForFork:
             auth_provider_type=auth_provider_type,
             forked_from_session_id=session_id,
         )
-        await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
 
         with pytest.raises(AuditIntegrityError, match="principal does not match"):
             await self._copy(blob_service, session_id, target)
@@ -3445,6 +3648,7 @@ class TestCopyBlobsForFork:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         second = await blob_service.create_blob(
             session_id=session_id,
@@ -3453,6 +3657,7 @@ class TestCopyBlobsForFork:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         first_result = await self._copy(blob_service, session_id, target_session_id)
@@ -3474,17 +3679,20 @@ class TestCopyBlobsForFork:
         monkeypatch: pytest.MonkeyPatch,
         compose_context,
     ) -> None:
-        source = await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        source = await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         plan = await self._plan(blob_service, session_id, target_session_id)
 
         def _unexpected_custody(*_args, **_kwargs):
             pytest.fail("expired fence must stop before plan/quota reads")
 
         async def _lost_fence() -> None:
+            entered()
             raise RuntimeError("fence lost")
 
         monkeypatch.setattr(blob_service_module, "_verify_fork_child_custody", _unexpected_custody)
-        with pytest.raises(RuntimeError, match="fence lost"):
+        with require_stage_entry() as entered, pytest.raises(RuntimeError, match="fence lost"):
             await blob_service.copy_blobs_for_fork(
                 session_id,
                 target_session_id,
@@ -3504,7 +3712,9 @@ class TestCopyBlobsForFork:
         compose_context,
     ) -> None:
         """Slow source reads renew instead of consuming the whole fork lease."""
-        source = await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        source = await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         plan = await self._plan(blob_service, session_id, target_session_id)
         fence = await self._authorize_copy(blob_service, session_id, target_session_id, plan)
         source_path = Path(source.storage_path)
@@ -3556,7 +3766,9 @@ class TestCopyBlobsForFork:
         compose_context,
     ) -> None:
         """A lease loss during blocked fsync leaves no stale canonical bytes."""
-        source = await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        source = await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         plan = await self._plan(blob_service, session_id, target_session_id)
         stale_fence = await self._authorize_copy(blob_service, session_id, target_session_id, plan)
         takeover_token = "takeover-lease"
@@ -3672,7 +3884,10 @@ class TestCopyBlobsForFork:
         from elspeth.web.shareable_reviews.service import _check_shareable_blob
 
         request_type, _ = _inline_custody_contract()
-        upload = await blob_service.create_blob(session_id, "upload.txt", b"typed", "text/plain", session_operation_context=compose_context)
+        upload = await blob_service.create_blob(
+            session_id, "upload.txt", b"typed", "text/plain", session_operation_context=compose_context, origin=UserRequest()
+        )
+        message_id = _seed_custody_message(db_engine, session_id)
         written = await blob_service.reserve_inline_custody(
             request_type(
                 session_id=session_id,
@@ -3681,13 +3896,15 @@ class TestCopyBlobsForFork:
                 mime_type="text/plain",
                 source_description="planner",
                 creation_modality=CreationModality.LLM_GENERATED,
-                created_from_message_id=_seed_custody_message(db_engine, session_id),
+                created_from_message_id=message_id,
                 creating_model_identifier="model-a",
                 creating_model_version="version-a",
                 creating_provider="provider-a",
                 creating_composer_skill_hash="a" * 64,
                 creating_arguments_hash="b" * 64,
             ),
+            origin=composer_origin(db_engine, compose_context, "set_pipeline", message_id),
+            effect_arguments=EffectArgumentsDigest(stable_hash({"filename": "prompt.txt"})),
             session_operation_context=compose_context,
         )
 
@@ -3744,9 +3961,13 @@ class TestCopyBlobsForFork:
         target_session_id: UUID,
         compose_context,
     ) -> None:
-        frozen = await blob_service.create_blob(session_id, "frozen.csv", b"frozen", "text/csv", session_operation_context=compose_context)
+        frozen = await blob_service.create_blob(
+            session_id, "frozen.csv", b"frozen", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         plan = await self._plan(blob_service, session_id, target_session_id)
-        late = await blob_service.create_blob(session_id, "late.csv", b"late", "text/csv", session_operation_context=compose_context)
+        late = await blob_service.create_blob(
+            session_id, "late.csv", b"late", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
 
         copied = await blob_service.copy_blobs_for_fork(
             session_id,
@@ -3771,7 +3992,9 @@ class TestCopyBlobsForFork:
         """A source blob deleted mid-copy keeps the blob lifecycle error contract."""
         from elspeth.web.blobs.protocol import BlobContentMissingError
 
-        source = await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        source = await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         plan = await self._plan(blob_service, session_id, target_session_id)
         write_fence = await self._authorize_copy(blob_service, session_id, target_session_id, plan)
 
@@ -3811,7 +4034,9 @@ class TestCopyBlobsForFork:
         compose_context,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        source = await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        source = await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         now = datetime.now(UTC)
         operation_id = str(uuid4())
         values: dict[str, object] = {
@@ -3858,11 +4083,11 @@ class TestCopyBlobsForFork:
 
         if fork_status == "in_progress":
             with pytest.raises(BlobInProgressForkError, match=operation_id):
-                await blob_service.delete_blob(source.id, session_operation_context=compose_context)
+                await blob_service.delete_blob(source.id, session_operation_context=compose_context, origin=UserRequest())
 
             assert await blob_service.read_blob_content(source.id, session_operation_context=compose_context) == b"source"
         else:
-            await blob_service.delete_blob(source.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(source.id, session_operation_context=compose_context, origin=UserRequest())
             with pytest.raises(BlobNotFoundError):
                 await blob_service.read_blob_content(source.id, session_operation_context=compose_context)
 
@@ -3912,9 +4137,13 @@ class TestCopyBlobsForFork:
         target_session_id: UUID,
         compose_context,
     ) -> None:
-        first = await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
+        first = await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         first_pass = await self._copy(blob_service, session_id, target_session_id)
-        second = await blob_service.create_blob(session_id, "second.csv", b"second", "text/csv", session_operation_context=compose_context)
+        second = await blob_service.create_blob(
+            session_id, "second.csv", b"second", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
 
         resumed = await self._copy(blob_service, session_id, target_session_id)
 
@@ -3932,10 +4161,14 @@ class TestCopyBlobsForFork:
         tmp_path: Path,
         compose_context,
     ) -> None:
-        first = await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
+        first = await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         quota_service = BlobServiceImpl(db_engine, tmp_path, max_storage_per_session=11)
         first_pass = await self._copy(quota_service, session_id, target_session_id)
-        second = await blob_service.create_blob(session_id, "second.csv", b"second", "text/csv", session_operation_context=compose_context)
+        second = await blob_service.create_blob(
+            session_id, "second.csv", b"second", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
 
         resumed = await self._copy(quota_service, session_id, target_session_id)
 
@@ -3953,7 +4186,9 @@ class TestCopyBlobsForFork:
         compose_context,
     ) -> None:
         high_quota = BlobServiceImpl(db_engine, tmp_path, max_storage_per_session=100)
-        source = await high_quota.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        source = await high_quota.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         first = await self._copy(high_quota, session_id, target_session_id)
         low_quota = BlobServiceImpl(db_engine, tmp_path, max_storage_per_session=1)
 
@@ -3972,7 +4207,12 @@ class TestCopyBlobsForFork:
     ) -> None:
         for index in range(51):
             await blob_service.create_blob(
-                session_id, f"item-{index}.csv", str(index).encode(), "text/csv", session_operation_context=compose_context
+                session_id,
+                f"item-{index}.csv",
+                str(index).encode(),
+                "text/csv",
+                session_operation_context=compose_context,
+                origin=UserRequest(),
             )
 
         result = await self._copy(blob_service, session_id, target_session_id)
@@ -3989,7 +4229,9 @@ class TestCopyBlobsForFork:
         compose_context,
         db_engine,
     ) -> None:
-        ready = await blob_service.create_blob(session_id, "ready.csv", b"ready", "text/csv", session_operation_context=compose_context)
+        ready = await blob_service.create_blob(
+            session_id, "ready.csv", b"ready", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         _seed_pending_blob(db_engine, blob_service, session_id, "pending.csv")
 
         result = await self._copy(blob_service, session_id, target_session_id)
@@ -4004,7 +4246,9 @@ class TestCopyBlobsForFork:
         target_session_id: UUID,
         compose_context,
     ) -> None:
-        source = await blob_service.create_blob(session_id, "ready.csv", b"ready", "text/csv", session_operation_context=compose_context)
+        source = await blob_service.create_blob(
+            session_id, "ready.csv", b"ready", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         Path(source.storage_path).write_bytes(b"tampered")
 
         with pytest.raises(BlobIntegrityError):
@@ -4041,6 +4285,7 @@ class TestCopyBlobsForFork:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         small_quota = BlobServiceImpl(db_engine, tmp_path, max_storage_per_session=10)
@@ -4059,7 +4304,9 @@ class TestCopyBlobsForFork:
         target_session_id: UUID,
         compose_context,
     ) -> None:
-        source = await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
+        source = await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         copied = await self._copy(blob_service, session_id, target_session_id)
         operation_id = self._fail_fork(blob_service, session_id, target_session_id)
 
@@ -4083,7 +4330,9 @@ class TestCopyBlobsForFork:
         target_session_id: UUID,
         compose_context,
     ) -> None:
-        source = await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
+        source = await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         plan = await self._plan(blob_service, session_id, target_session_id)
         write_fence = await self._authorize_copy(blob_service, session_id, target_session_id, plan)
         copied = await blob_service.copy_blobs_for_fork(
@@ -4114,7 +4363,9 @@ class TestCopyBlobsForFork:
         target_session_id: UUID,
         compose_context,
     ) -> None:
-        await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         plan = await self._plan(blob_service, session_id, target_session_id)
         write_fence = await self._authorize_copy(blob_service, session_id, target_session_id, plan)
         await blob_service.copy_blobs_for_fork(
@@ -4158,7 +4409,12 @@ class TestCopyBlobsForFork:
     ) -> None:
         sources = [
             await blob_service.create_blob(
-                session_id, f"source-{index}.csv", f"value-{index}".encode(), "text/csv", session_operation_context=compose_context
+                session_id,
+                f"source-{index}.csv",
+                f"value-{index}".encode(),
+                "text/csv",
+                session_operation_context=compose_context,
+                origin=UserRequest(),
             )
             for index in range(2)
         ]
@@ -4250,7 +4506,9 @@ class TestCopyBlobsForFork:
         integrity_failure: BlobIntegrityError | BlobContentMissingError,
         compose_context,
     ) -> None:
-        await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         await self._copy(blob_service, session_id, target_session_id)
         operation_id = self._fail_fork(blob_service, session_id, target_session_id)
 
@@ -4275,7 +4533,9 @@ class TestCopyBlobsForFork:
         monkeypatch: pytest.MonkeyPatch,
         compose_context,
     ) -> None:
-        source = await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
+        source = await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         copied = await self._copy(blob_service, session_id, target_session_id)
         target = copied[source.id]
         storage = Path(target.storage_path)
@@ -4318,7 +4578,9 @@ class TestCopyBlobsForFork:
         compose_context,
     ) -> None:
         wrong_parent = self._insert_session(db_engine)
-        source = await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        source = await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         copied = await self._copy(blob_service, session_id, target_session_id)
         operation_id = self._fail_fork(blob_service, session_id, target_session_id)
 
@@ -4336,7 +4598,9 @@ class TestCopyBlobsForFork:
         target_session_id: UUID,
         compose_context,
     ) -> None:
-        await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         await self._copy(blob_service, session_id, target_session_id)
         operation_id = self._fail_fork(blob_service, session_id, target_session_id)
         before = await blob_service.list_blobs(target_session_id, limit=None)
@@ -4357,7 +4621,9 @@ class TestCopyBlobsForFork:
         compose_context,
     ) -> None:
         """A non-JSON role="audit" row by session_fork is a corrupt trail, not a skipped row."""
-        await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         await self._copy(blob_service, session_id, target_session_id)
         operation_id = self._fail_fork(blob_service, session_id, target_session_id)
         before = await blob_service.list_blobs(target_session_id, limit=None)
@@ -4390,7 +4656,9 @@ class TestCopyBlobsForFork:
         compose_context,
     ) -> None:
         """Decodable session_fork audit rows that are not THIS plan are skipped, keys present or absent."""
-        await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         await self._copy(blob_service, session_id, target_session_id)
         operation_id = self._fail_fork(blob_service, session_id, target_session_id)
         session_service = FencedSessionServiceHarness(
@@ -4432,7 +4700,9 @@ class TestCopyBlobsForFork:
         compose_context,
         db_engine,
     ) -> None:
-        await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         await self._copy(blob_service, session_id, target_session_id)
         stale_snapshot = await blob_service.list_blobs(target_session_id, limit=None)
         # A staged fork child stays archived until adoption, so no session
@@ -4459,8 +4729,12 @@ class TestCopyBlobsForFork:
         monkeypatch: pytest.MonkeyPatch,
         compose_context,
     ) -> None:
-        await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
-        await blob_service.create_blob(session_id, "second.csv", b"second", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
+        await blob_service.create_blob(
+            session_id, "second.csv", b"second", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         await self._copy(blob_service, session_id, target_session_id)
         operation_id = self._fail_fork(blob_service, session_id, target_session_id)
         target = await blob_service.list_blobs(target_session_id, limit=None)
@@ -4500,7 +4774,9 @@ class TestCopyBlobsForFork:
     async def test_cleanup_propagates_integrity_failure_from_exception_text(
         self, blob_service, session_id, target_session_id, monkeypatch, compose_context, error_class
     ) -> None:
-        await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         await self._copy(blob_service, session_id, target_session_id)
         operation_id = self._fail_fork(blob_service, session_id, target_session_id)
         integrity_failure = error_class("cleanup error formatting failed")
@@ -4523,7 +4799,9 @@ class TestCopyBlobsForFork:
     ) -> None:
         from sqlalchemy.exc import OperationalError
 
-        await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         await self._copy(blob_service, session_id, target_session_id)
         operation_id = self._fail_fork(blob_service, session_id, target_session_id)
         target = (await blob_service.list_blobs(target_session_id, limit=None))[0]
@@ -4573,7 +4851,9 @@ class TestCopyBlobsForFork:
         compose_context,
     ) -> None:
         """A failed residual-row check after an item failure is an explicit RecoveryFailed error entry."""
-        await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         await self._copy(blob_service, session_id, target_session_id)
         operation_id = self._fail_fork(blob_service, session_id, target_session_id)
         failing_id = (await blob_service.list_blobs(target_session_id, limit=None))[0].id
@@ -4623,8 +4903,12 @@ class TestCopyBlobsForFork:
         monkeypatch: pytest.MonkeyPatch,
         compose_context,
     ) -> None:
-        await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
-        await blob_service.create_blob(session_id, "second.csv", b"second", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
+        await blob_service.create_blob(
+            session_id, "second.csv", b"second", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         original_persist = blob_service_module._persist_blob_content
         target_copy_calls = 0
 
@@ -4633,12 +4917,13 @@ class TestCopyBlobsForFork:
             if str(kwargs["session_id"]) == str(target_session_id) and kwargs["idempotent"] is True:
                 target_copy_calls += 1
                 if target_copy_calls == 2:
+                    entered()
                     raise RuntimeError("mid-copy failure")
             return original_persist(**kwargs)
 
         monkeypatch.setattr(blob_service_module, "_persist_blob_content", _fail_second_target_copy)
 
-        with pytest.raises(RuntimeError, match="mid-copy failure"):
+        with require_stage_entry() as entered, pytest.raises(RuntimeError, match="mid-copy failure"):
             await self._copy(blob_service, session_id, target_session_id)
 
         assert len(await blob_service.list_blobs(target_session_id, limit=None)) == 1
@@ -4654,8 +4939,12 @@ class TestCopyBlobsForFork:
         monkeypatch: pytest.MonkeyPatch,
         compose_context,
     ) -> None:
-        await blob_service.create_blob(session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context)
-        await blob_service.create_blob(session_id, "second.csv", b"second", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "first.csv", b"first", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
+        await blob_service.create_blob(
+            session_id, "second.csv", b"second", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         original_persist = blob_service_module._persist_blob_content
         target_copy_calls = 0
 
@@ -4664,6 +4953,7 @@ class TestCopyBlobsForFork:
             if str(kwargs["session_id"]) == str(target_session_id) and kwargs["idempotent"] is True:
                 target_copy_calls += 1
                 if target_copy_calls == 2:
+                    entered()
                     raise RuntimeError("primary copy failure")
             return original_persist(**kwargs)
 
@@ -4673,7 +4963,7 @@ class TestCopyBlobsForFork:
         monkeypatch.setattr(blob_service_module, "_persist_blob_content", _fail_second_target_copy)
         monkeypatch.setattr(blob_service, "cleanup_blobs_for_fork", _unexpected_cleanup)
 
-        with pytest.raises(RuntimeError, match="primary copy failure") as exc_info:
+        with require_stage_entry() as entered, pytest.raises(RuntimeError, match="primary copy failure") as exc_info:
             await self._copy(blob_service, session_id, target_session_id)
 
         assert type(exc_info.value) is RuntimeError
@@ -4689,7 +4979,9 @@ class TestCopyBlobsForFork:
         monkeypatch: pytest.MonkeyPatch,
         compose_context,
     ) -> None:
-        await blob_service.create_blob(session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context)
+        await blob_service.create_blob(
+            session_id, "source.csv", b"source", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+        )
         reached_persist = threading.Event()
         release_persist = threading.Event()
         original_persist = blob_service_module._persist_blob_content
@@ -5405,6 +5697,7 @@ class TestReadBlobContentLifecycleGuard:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         assert record.status == "ready"
         assert record.content_hash is not None
@@ -5429,6 +5722,7 @@ class TestReadBlobContentLifecycleGuard:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         _Path(record.storage_path).unlink()
 
@@ -5457,6 +5751,7 @@ class TestReadBlobContentLifecycleGuard:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         target = Path(record.storage_path)
         real_open = Path.open
@@ -5501,6 +5796,7 @@ class TestReadBlobContentLifecycleGuard:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         result = await blob_service.read_blob_content(record.id, session_operation_context=compose_context)
@@ -5558,6 +5854,7 @@ class TestReadBlobContentPrefixVerifiedStreaming:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         spies: list[_ReadSizeSpyFile] = []
@@ -5611,6 +5908,7 @@ class TestReadBlobContentPrefixVerifiedStreaming:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         Path(record.storage_path).unlink()
 
@@ -5634,6 +5932,7 @@ class TestReadBlobContentPrefixVerifiedStreaming:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         target = Path(record.storage_path)
         real_open = Path.open
@@ -5662,6 +5961,7 @@ class TestReadBlobContentPrefixVerifiedStreaming:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         Path(record.storage_path).write_bytes(b"tampered-content")
 
@@ -5681,6 +5981,7 @@ class TestReadBlobContentPrefixVerifiedStreaming:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         prefix, verified_hash, total_size = await blob_service.read_blob_content_prefix_verified(
@@ -5707,6 +6008,7 @@ class TestReadBlobPreviewLifecycleGuard:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         Path(record.storage_path).unlink()
 
@@ -5730,6 +6032,7 @@ class TestReadBlobPreviewLifecycleGuard:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
         target = Path(record.storage_path)
         real_open = Path.open
@@ -5756,6 +6059,7 @@ class TestReadBlobPreviewLifecycleGuard:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         data, truncated = await blob_service.read_blob_preview(record.id, limit_bytes=4, session_operation_context=compose_context)
@@ -5935,6 +6239,7 @@ class TestBlobsReadyHashDBConstraint:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         with pytest.raises(IntegrityError), db_engine.begin() as conn:
@@ -5978,6 +6283,7 @@ class TestBlobsReadyHashDBConstraint:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         with pytest.raises(IntegrityError), db_engine.begin() as conn:
@@ -6046,6 +6352,7 @@ class TestLinkBlobToRunDirectionGuard:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         with pytest.raises(RuntimeError, match="Invalid link direction"):
@@ -6067,6 +6374,7 @@ class TestLinkBlobToRunDirectionGuard:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         await blob_service.link_blob_to_run(blob.id, run_id, "input", session_operation_context=_execute_context(db_engine, session_id))
@@ -6087,6 +6395,7 @@ class TestLinkBlobToRunDirectionGuard:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         await blob_service.link_blob_to_run(blob.id, run_id, "input", session_operation_context=_execute_context(db_engine, session_id))
@@ -6125,6 +6434,7 @@ class TestLinkBlobToRunSessionGuard:
             mime_type="text/csv",
             created_by="user",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
 
         # Internal callers must never link an owned blob to another session's run.

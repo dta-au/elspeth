@@ -19,6 +19,7 @@ from sqlalchemy import Engine, select, update
 from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.blobs import BlobRecord, InlineCustodyRequest
+from elspeth.contracts.composer_effect_receipts import SnapshotImport, UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
@@ -44,6 +45,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import composer_origin
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 
@@ -142,10 +144,10 @@ async def test_finalize_reports_fence_loss_after_sqlite_lease_recovery(tmp_path:
         recovered = False
 
         async def reserve_then_recover(
-            self: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext
+            self: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext, **effect: Any
         ) -> BlobRecord:
             nonlocal recovered
-            record = await real_reserve(self, request, session_operation_context=session_operation_context)
+            record = await real_reserve(self, request, session_operation_context=session_operation_context, **effect)
             assert record.status == "ready"
             assert Path(record.storage_path).read_bytes() == request.content
             with engine.begin() as conn:
@@ -169,6 +171,8 @@ async def test_finalize_reports_fence_loss_after_sqlite_lease_recovery(tmp_path:
         with pytest.raises(SessionOperationFenceLost) as raised:
             await finalize_pipeline_custody(
                 custody,
+                origin=composer_origin(engine, context, "set_pipeline", custody.request.created_from_message_id),
+                effect_arguments=custody.arguments_digest,
                 engine=engine,
                 data_dir=tmp_path,
                 max_storage_per_session=ceiling,
@@ -209,6 +213,39 @@ async def _sqlite_custody(
     return prepare_pipeline_custody(_arguments(), prepared, session_id=str(session_id), max_storage_per_session=_SQLITE_CEILING)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_finalizer", [False, True])
+async def test_finalizer_refuses_snapshot_on_compose(tmp_path: Path, sync_finalizer: bool) -> None:
+    """composer/pipeline_custody.py:382,442 forward the origin to blobs/service.py:2796."""
+    with ExitStack() as cleanup:
+        engine, sessions, session_id = await _sqlite_custody_session(tmp_path, cleanup)
+        authority = sessions.session_operation_authority
+        context = authority.acquire(
+            session_id=session_id,
+            operation_kind=SessionOperationKind.COMPOSE,
+            owner_instance_id=sessions.session_operation_owner_instance_id,
+            lease_seconds=120,
+        )
+        cleanup.callback(authority.release, context)
+        custody = await _sqlite_custody(tmp_path, sessions, session_id, context)
+        options = {
+            "engine": engine,
+            "data_dir": tmp_path,
+            "max_storage_per_session": _SQLITE_CEILING,
+            "session_operation_context": context,
+            "session_operation_authority": authority,
+            "origin": SnapshotImport(),
+        }
+        with pytest.raises(AuditIntegrityError, match="Blob effect origin does not have the required operation custody"):
+            if sync_finalizer:
+                await asyncio.to_thread(finalize_pipeline_custody_sync, custody, effect_arguments=custody.arguments_digest, **options)
+            else:
+                await finalize_pipeline_custody(custody, effect_arguments=custody.arguments_digest, **options)
+        with engine.connect() as conn:
+            assert conn.execute(select(blobs_table)).all() == []
+        assert not any(path.is_file() for path in (tmp_path / "blobs").rglob("*"))
+
+
 def _after_verify_read(monkeypatch: pytest.MonkeyPatch, *, sync_finalizer: bool, action: Callable[[Path], None]) -> list[Path]:
     """Run ``action`` once, right after the first read of the settled file.
 
@@ -242,9 +279,9 @@ def _after_verify_read(monkeypatch: pytest.MonkeyPatch, *, sync_finalizer: bool,
         real_reserve = BlobServiceImpl.reserve_inline_custody
 
         async def reserve_then_arm(
-            self: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext
+            self: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext, **effect: Any
         ) -> BlobRecord:
-            record = await real_reserve(self, request, session_operation_context=session_operation_context)
+            record = await real_reserve(self, request, session_operation_context=session_operation_context, **effect)
             armed.append(Path(record.storage_path))
             return record
 
@@ -298,7 +335,9 @@ async def test_finalize_reports_fence_loss_for_a_takeover_during_the_read(
                 await asyncio.to_thread(
                     finalize_pipeline_custody_sync,
                     custody,
+                    effect_arguments=custody.arguments_digest,
                     engine=engine,
+                    origin=composer_origin(engine, context, "set_pipeline", custody.request.created_from_message_id),
                     data_dir=tmp_path,
                     max_storage_per_session=_SQLITE_CEILING,
                     session_operation_context=context,
@@ -307,6 +346,8 @@ async def test_finalize_reports_fence_loss_for_a_takeover_during_the_read(
             else:
                 await finalize_pipeline_custody(
                     custody,
+                    origin=composer_origin(engine, context, "set_pipeline", custody.request.created_from_message_id),
+                    effect_arguments=custody.arguments_digest,
                     engine=engine,
                     data_dir=tmp_path,
                     max_storage_per_session=_SQLITE_CEILING,
@@ -363,6 +404,8 @@ async def test_finalize_settles_after_a_slow_read_while_the_lease_renews(
             _after_verify_read(monkeypatch, sync_finalizer=False, action=stall)
             record = await finalize_pipeline_custody(
                 custody,
+                origin=composer_origin(engine, lease.context, "set_pipeline", custody.request.created_from_message_id),
+                effect_arguments=custody.arguments_digest,
                 engine=engine,
                 data_dir=tmp_path,
                 max_storage_per_session=_SQLITE_CEILING,
@@ -445,6 +488,8 @@ def test_finalize_refuses_ceiling_divergent_from_plan_time(tmp_path: Path) -> No
         asyncio.run(
             finalize_pipeline_custody(
                 custody,
+                origin=UserRequest(),
+                effect_arguments=custody.arguments_digest,
                 engine=create_session_engine("sqlite:///:memory:"),
                 data_dir=tmp_path,
                 max_storage_per_session=1024,
@@ -517,6 +562,8 @@ async def test_cancelled_planner_leaves_blocked_custody_to_settle_exactly_once(t
     async def finalize() -> BlobRecord:
         return await finalize_pipeline_custody(
             custody,
+            origin=composer_origin(engine, operation_context, "set_pipeline", custody.request.created_from_message_id),
+            effect_arguments=custody.arguments_digest,
             engine=engine,
             data_dir=tmp_path,
             max_storage_per_session=500 * 1024 * 1024,

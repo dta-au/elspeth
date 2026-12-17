@@ -3,10 +3,11 @@
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tools import get_tool_definitions
 from elspeth.web.composer.tools._registry import _MUTATION_TOOL_NAMES
@@ -94,18 +95,18 @@ def test_proposal_replay_rechecks_hash_matches_and_stored_artifact() -> None:
     text = state.nodes[0].options["prompt_template"]
     args = _edit(text, "Classify", "Assess")
     args["expected_sha256"] = "0" * 64
-    stale = execute_tool("change_substring", args, state, _mock_catalog(), executing_proposal_id="proposal-1")
+    stale = execute_tool("change_substring", args, state, _mock_catalog(), effect_origin=ProposalAcceptance(uuid4()))
     assert not stale.success and stale.updated_state is state
     assert stale.validation.errors[0].error_code == "target_changed"
 
     args = _edit(text, "absent", "Assess")
-    unmatched = execute_tool("change_substring", args, state, _mock_catalog(), executing_proposal_id="proposal-1")
+    unmatched = execute_tool("change_substring", args, state, _mock_catalog(), effect_origin=ProposalAcceptance(uuid4()))
     assert not unmatched.success and unmatched.updated_state is state
     assert unmatched.validation.errors[0].error_code == "substring_not_found"
 
     args = _edit(text, "Classify", "Assess")
     corrupt = state.with_node(replace(state.nodes[0], options={**state.nodes[0].options, "approved_prompt_artifact_hash": "a" * 64}))
-    guarded = execute_tool("change_substring", args, corrupt, _mock_catalog(), executing_proposal_id="proposal-1")
+    guarded = execute_tool("change_substring", args, corrupt, _mock_catalog(), effect_origin=ProposalAcceptance(uuid4()))
     assert not guarded.success and guarded.updated_state is corrupt
     assert guarded.validation.errors[0].error_code == "review_reconciliation_failed"
 

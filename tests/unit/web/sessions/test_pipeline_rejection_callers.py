@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
@@ -46,6 +47,7 @@ from elspeth.web.sessions.routes._helpers import _initial_composition_state
 from elspeth.web.sessions.routes.composer import pipeline_settlement
 from tests.fixtures import composer_operation_store
 from tests.fixtures.composer_fakes import install_restricted_plugin_policy, interpretation_surfacing_stub
+from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.sessions.test_pipeline_rejection_required import prepared_rejection
 
 operation_store = composer_operation_store.operation_store
@@ -224,7 +226,10 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
         category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
     )
 
+    refusals = []
+
     def refuse_argument(*args, **kwargs):
+        refusals.append(argument_site)
         raise argument_error
 
     monkeypatch.setattr(commit, "execute_tool", refuse_argument if argument_site == "executor" else forbid_execution)
@@ -235,6 +240,7 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         url = f"/api/sessions/{sid}/proposals/{row.id}/accept"
         response = await client.post(url, json={"draft_hash": plan.proposal.draft_hash})
+        assert refusals == ([argument_site] if argument_site else [])
         assert response.status_code == 422, response.text
         assert response.json()["detail"]["error_type"] == ("proposal_argument_invalid" if argument_site else "proposal_no_change")
         diagnosis = (
@@ -871,6 +877,10 @@ async def test_actual_planner_resource_race_retains_receipts_and_original_cancel
     from tests.unit.web.composer.test_audit_cohort_settlement import _chat_rows, _discovery_invocation, _invocation_occurrences
 
     engine, repository, _authority, service, sid = operation_store
+    with fenced_operation_context(engine, sid, operation_kind=SessionOperationKind.CREATE) as upload:
+        blob = await BlobServiceImpl(engine, tmp_path).create_blob(
+            sid, "input.csv", b"value\n1\n", "text/csv", session_operation_context=upload, origin=UserRequest()
+        )
     expected, running = await prepared_rejection(operation_store)
     planner = _harness(tmp_path / "planner").service._planning_application
     planner._sessions_service_optional = service
@@ -889,9 +899,6 @@ async def test_actual_planner_resource_race_retains_receipts_and_original_cancel
         )
     prior_occurrences = _invocation_occurrences(_chat_rows(service, str(sid)))
     assert prior_occurrences == {expected.authority.row.tool_call_id: 1}
-    blob = await BlobServiceImpl(engine, tmp_path).create_blob(
-        sid, "input.csv", b"value\n1\n", "text/csv", session_operation_context=running.session_operation_context
-    )
     pipeline = _valid_pipeline_args(tmp_path)
     pipeline["source"]["blob_id"] = str(blob.id)
     proposal = PipelineProposal.create(pipeline=pipeline, base=expected.authority.proposal.base, repair_count=0, skill_hash="a" * 64)

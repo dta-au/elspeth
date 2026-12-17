@@ -77,6 +77,7 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
 
 
@@ -362,6 +363,10 @@ def execute_tool(
             raise AssertionError("a snapshot requires its matching policy catalog")
         snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
         policy_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    if "effect_origin" not in kwargs:
+        kwargs["effect_origin"] = effect_binder(
+            kwargs.get("session_engine"), kwargs.get("session_operation_context"), tool_name, kwargs.get("user_message_id")
+        )
     return _execute_tool(
         tool_name,
         arguments,

@@ -17,6 +17,7 @@ import structlog
 from sqlalchemy import insert
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.protocol import ToolArgumentError
@@ -98,6 +99,7 @@ def _create_ready_blob(harness, *, content: bytes, filename: str, mime_type: str
                 created_by="user",
                 source_description="uploaded",
                 session_operation_context=create_context,
+                origin=UserRequest(),
             )
         )
     return str(record.id)
@@ -200,6 +202,7 @@ class TestSetSourceFromBlobs:
                     mime_type="image/png",  # type: ignore[arg-type]
                     created_by="user",
                     session_operation_context=foreign_context,
+                    origin=UserRequest(),
                 )
             )
 

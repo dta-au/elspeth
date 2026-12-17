@@ -12,6 +12,7 @@ from uuid import UUID
 import pytest
 from pydantic import SecretBytes
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
@@ -243,6 +244,7 @@ async def _incremental_textract_state(
             b"doc_key\ninbox/document.pdf\n",
             "text/csv",
             session_operation_context=create_context,
+            origin=UserRequest(),
         )
     args["source"] = {
         "plugin": "csv",
@@ -607,6 +609,7 @@ async def test_incremental_required_control_must_precede_llm(tmp_path: Path, mis
             inline["content"].encode(),
             inline["mime_type"],
             session_operation_context=operation,
+            origin=UserRequest(),
         )
     sink = bare["outputs"][0]
     before = CompositionState(

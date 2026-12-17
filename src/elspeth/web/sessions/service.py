@@ -39,6 +39,7 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionRefused,
     ChargeableOperation,
 )
+from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFinding, EffectKind, SessionAuditExport
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
@@ -226,6 +227,7 @@ from elspeth.web.sessions.models import (
     blobs_table,
     chat_messages_table,
     composer_async_operations_table,
+    composer_tool_effect_receipts_table,
     composition_graph_parks_table,
     composition_proposals_table,
     composition_rejection_events_table,
@@ -336,6 +338,7 @@ from elspeth.web.sessions.proposal_authority import (
     _validated_pipeline_rejection_reason,
     _verify_pipeline_lifecycle_authority,
 )
+from elspeth.web.sessions.proposal_blob_refs import approval_custody_blob_ids
 from elspeth.web.sessions.protocol import (
     AUDIT_GRADE_VIEW_QUERY_ARG_ALLOWLIST,
     COMPOSER_TRUST_MODE_VALUES,
@@ -1629,7 +1632,7 @@ class SessionServiceImpl:
         role: str,
         content: str,
         raw_content: str | None,
-        tool_calls: Any,
+        tool_calls: Any = None,
         sequence_no: int,
         writer_principal: ChatMessageWriterPrincipal,
         composition_state_id: str | None,
@@ -1639,6 +1642,7 @@ class SessionServiceImpl:
         session_operation_context: SessionOperationContext,
         message_id: str | None = None,
         audit_only: bool = False,
+        private_evidence: ComposerDiagnosticEvidence | None = None,
     ) -> str:
         """Single-row insert into ``chat_messages`` with the supplied fields.
 
@@ -1686,7 +1690,30 @@ class SessionServiceImpl:
         Returns the newly-allocated UUID-shaped message id (so the
         caller can persist downstream references — e.g.
         ``tool_call_id`` parents — without a follow-up SELECT).
+
+        Private diagnostic rows use ``private_evidence`` so the receipt verdict
+        and the evidence commit on the same connection.
         """
+        from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
+        from elspeth.web.sessions.composer_effect_receipts import (
+            normalize_untyped_chat_tool_calls,
+            settle_composer_effect_receipts_for_evidence,
+        )
+
+        tool_calls = normalize_untyped_chat_tool_calls(tool_calls)
+        if private_evidence is not None:
+            fence = session_operation_context.fence
+            if (
+                type(private_evidence) is not ComposerDiagnosticEvidence
+                or role != "audit"
+                or writer_principal != "compose_loop"
+                or tool_calls is not None
+                or private_evidence.session_id != session_id
+                or private_evidence.operation_id != fence.operation_id
+                or private_evidence.operation_epoch != fence.operation_epoch
+            ):
+                raise AuditIntegrityError("Private diagnostic evidence does not have dedicated chat custody")
+            tool_calls = [private_evidence.to_envelope()]
         self._assert_session_write_lock_held(
             conn,
             session_id,
@@ -1712,22 +1739,29 @@ class SessionServiceImpl:
                 caller="_insert_chat_message",
             )
         msg_id = message_id or str(uuid.uuid4())
-        conn.execute(
-            insert(chat_messages_table).values(
-                id=msg_id,
-                session_id=session_id,
-                role=role,
-                content=content,
-                raw_content=raw_content,
-                tool_calls=tool_calls,
-                sequence_no=sequence_no,
-                writer_principal=writer_principal,
-                composition_state_id=composition_state_id,
-                tool_call_id=tool_call_id,
-                parent_assistant_id=parent_assistant_id,
-                created_at=created_at,
-            )
+        statement = insert(chat_messages_table).values(
+            id=msg_id,
+            session_id=session_id,
+            role=role,
+            content=content,
+            raw_content=raw_content,
+            tool_calls=tool_calls,
+            sequence_no=sequence_no,
+            writer_principal=writer_principal,
+            composition_state_id=composition_state_id,
+            tool_call_id=tool_call_id,
+            parent_assistant_id=parent_assistant_id,
+            created_at=created_at,
         )
+        if private_evidence is not None:
+            statement = statement.values(
+                private_call_operation_id=private_evidence.operation_id,
+                private_call_operation_epoch=private_evidence.operation_epoch,
+                private_call_tool_call_id=private_evidence.tool_call_id,
+            )
+        conn.execute(statement)
+        if private_evidence is not None:
+            settle_composer_effect_receipts_for_evidence(conn, private_evidence, message_id=msg_id)
         return msg_id
 
     def _insert_message_ingress_receipt(
@@ -2263,7 +2297,7 @@ class SessionServiceImpl:
                             role="audit",
                             content="Private credential-filtered tool evidence",
                             raw_content=None,
-                            tool_calls=[evidence_by_id[tool_row.tool_call_id].to_envelope()],
+                            private_evidence=evidence_by_id[tool_row.tool_call_id],
                             sequence_no=base_seq + 2 * offset,
                             writer_principal=writer_principal,
                             composition_state_id=current_state_id,
@@ -2302,7 +2336,7 @@ class SessionServiceImpl:
                             role="audit",
                             content="Private credential-filtered failure facts",
                             raw_content=None,
-                            tool_calls=[failure.to_envelope()],
+                            private_evidence=failure,
                             sequence_no=base_seq + 2 * len(redacted_tool_rows) + offset,
                             writer_principal=writer_principal,
                             composition_state_id=current_state_id,
@@ -3245,6 +3279,7 @@ class SessionServiceImpl:
         user_message_id: UUID | None = None,
         session_operation_context: SessionOperationContext,
         required_work: RequiredWorkTicket | None = None,
+        preallocated_proposal_id: UUID | None = None,
     ) -> CompositionProposalRecord:
         with _required_sql_preflight(required_work):
             redacted_pipeline_arguments = RedactedPipelineArguments(arguments_redacted_json)
@@ -3262,6 +3297,7 @@ class SessionServiceImpl:
             user_message_id=user_message_id,
             session_operation_context=session_operation_context,
             required_work=required_work,
+            preallocated_proposal_id=preallocated_proposal_id,
         )
         if type(result) is not CompositionProposalRecord:
             raise AuditIntegrityError("legacy creation returned a required handoff")
@@ -3324,6 +3360,7 @@ class SessionServiceImpl:
         required_work: RequiredWorkTicket | None = None,
         finish_once: bool = False,
         running: ComposerOperationRunning | None = None,
+        preallocated_proposal_id: UUID | None = None,
     ) -> CompositionProposalRecord | PipelineCreationFinishOnce:
         """Atomically create one canonical pipeline row + bound event."""
         try:
@@ -3342,6 +3379,8 @@ class SessionServiceImpl:
                         raise AuditIntegrityError("creation handoff supplied foreign running claim")
                 if type(plan) is not PipelinePlanResult:
                     raise TypeError("plan must be an exact PipelinePlanResult")
+                if preallocated_proposal_id is not None and type(preallocated_proposal_id) is not UUID:
+                    raise AuditIntegrityError("Pipeline proposal locator must be an exact UUID")
                 if type(arguments_redacted_json) is not RedactedPipelineArguments:
                     raise TypeError("arguments_redacted_json must be exact RedactedPipelineArguments")
                 private_pipeline_arguments = deep_thaw(plan.proposal.pipeline)
@@ -3385,7 +3424,7 @@ class SessionServiceImpl:
             required_work.observe_finish_once_handoff(refused)
             return PipelineCreationRaised(refused)
         sid = str(session_id)
-        proposal_id = str(uuid.uuid4())
+        proposal_id = str(preallocated_proposal_id if preallocated_proposal_id is not None else uuid.uuid4())
         event_id = str(uuid.uuid4())
 
         def _sync() -> CompositionProposalRecord:
@@ -3406,6 +3445,42 @@ class SessionServiceImpl:
                     actor=actor,
                     running=running,
                 )
+                receipts = composer_tool_effect_receipts_table.c
+                receipt_owner = and_(receipts.session_id == sid, receipts.tool_call_id == plan.tool_call_id)
+                related_receipts = receipt_owner
+                if preallocated_proposal_id is not None:
+                    related_receipts = or_(receipt_owner, receipts.proposal_locator == proposal_id)
+                approval_receipts = conn.execute(
+                    select(
+                        receipts.session_id,
+                        receipts.tool_call_id,
+                        receipts.blob_id,
+                        receipts.proposal_locator,
+                        receipts.operation_id,
+                        receipts.operation_epoch,
+                        receipts.user_message_id,
+                        receipts.arguments_hash,
+                    ).where(related_receipts, receipts.effect_kind == EffectKind.APPROVAL_CUSTODY.value)
+                ).all()
+                # Every receipt must name a proposed file. Reused files need no new receipt.
+                referenced_ids = approval_custody_blob_ids(proposal) if approval_receipts else frozenset()
+                fence = session_operation_context.fence
+                for receipt in approval_receipts:
+                    if (
+                        preallocated_proposal_id is None
+                        or binding is None
+                        or plan.custody_result != "ready"
+                        or receipt.session_id != sid
+                        or receipt.tool_call_id != plan.tool_call_id
+                        or receipt.proposal_locator != proposal_id
+                        or receipt.operation_id != fence.operation_id
+                        or receipt.operation_epoch != fence.operation_epoch
+                        or receipt.user_message_id != str(user_message_id)
+                        or receipt.arguments_hash != normalized["tool_arguments_hash"]
+                    ):
+                        raise AuditIntegrityError("Pipeline proposal locator does not match its committed custody")
+                    if receipt.blob_id not in referenced_ids:
+                        raise AuditIntegrityError("Approval custody receipt names a blob outside the proposed pipeline")
                 if required_work is not None:
                     scope = required_work.key.authority
                     if binding is None:
@@ -3423,7 +3498,9 @@ class SessionServiceImpl:
                     if binding is not None
                     else None
                 )
-                return transaction.composer.create_pipeline_composition_proposal(
+                from elspeth.web.sessions.composer_effect_receipts import settle_composer_effect_receipts_for_proposal
+
+                record = transaction.composer.create_pipeline_composition_proposal(
                     proposal_id=proposal_id,
                     event_id=event_id,
                     plan=plan,
@@ -3436,6 +3513,8 @@ class SessionServiceImpl:
                     payload=payload,
                     user_message_id=user_message_id,
                 )
+                settle_composer_effect_receipts_for_proposal(conn, session_id=sid, tool_call_id=plan.tool_call_id, proposal_id=proposal_id)
+                return record
 
         if finish_once:
             if required_work is None:
@@ -6111,6 +6190,7 @@ class SessionServiceImpl:
         session_id: UUID,
         actor: str,
         kind: InterpretationKind,
+        tool_call_id: str,
         model_identifier: str,
         model_version: str,
         provider: str,
@@ -6128,10 +6208,11 @@ class SessionServiceImpl:
         surface was produced (interpretation surface fields NULL).
 
         Validates against ``ck_interpretation_events_no_surfaces_shape``:
-        the five interpretation-surface fields (composition_state_id,
-        affected_node_id, tool_call_id, user_term, llm_draft) MUST be
-        NULL; kind and the four LLM provenance fields (model_identifier,
-        model_version, provider, composer_skill_hash) MUST be NOT NULL.
+        the interpretation-surface fields (composition_state_id,
+        affected_node_id, user_term, llm_draft) MUST be NULL. The call ID
+        identifies the rate-capped invocation. Kind and the four LLM
+        provenance fields (model_identifier, model_version, provider,
+        composer_skill_hash) MUST be NOT NULL.
 
         ``choice`` is set to ``OPTED_OUT`` because the resolve semantics
         are "no further user action required" — the rate cap is the
@@ -6163,6 +6244,7 @@ class SessionServiceImpl:
                     event_id=event_id,
                     actor=actor,
                     kind=kind,
+                    tool_call_id=tool_call_id,
                     model_identifier=model_identifier,
                     model_version=model_version,
                     provider=provider,
@@ -6508,6 +6590,37 @@ class SessionServiceImpl:
             parent_assistant_id=UUID(row.parent_assistant_id) if row.parent_assistant_id else None,
             operation_id=UUID(operation_id) if operation_id is not None else None,
         )
+
+    async def _read_composer_effect_receipts(self, session_id: UUID, *, unsettled_only: bool) -> tuple[ComposerEffectReceiptFinding, ...]:
+        from elspeth.web.sessions.composer_effect_receipts import read_composer_effect_receipts
+
+        def read() -> tuple[ComposerEffectReceiptFinding, ...]:
+            with self._engine.connect() as conn:
+                # Receipt, fence, and evidence reads must describe one snapshot.
+                if conn.dialect.name == "postgresql":
+                    conn.execution_options(isolation_level="REPEATABLE READ")
+                with conn.begin():
+                    return read_composer_effect_receipts(conn, session_id, unsettled_only=unsettled_only)
+
+        return cast(tuple[ComposerEffectReceiptFinding, ...], await self._run_sync(read))
+
+    async def read_composer_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]:
+        return await self._read_composer_effect_receipts(session_id, unsettled_only=False)
+
+    async def unsettled_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]:
+        return await self._read_composer_effect_receipts(session_id, unsettled_only=True)
+
+    async def export_session_audit(self, session_id: UUID) -> SessionAuditExport:
+        return SessionAuditExport(composer_effect_receipts=await self.read_composer_effect_receipts(session_id))
+
+    async def durable_composer_tool_call_ids(self, session_id: UUID) -> frozenset[str]:
+        from elspeth.web.sessions.composer_effect_receipts import durable_composer_tool_call_ids
+
+        def read() -> frozenset[str]:
+            with self._engine.connect() as conn:
+                return durable_composer_tool_call_ids(conn, session_id)
+
+        return cast(frozenset[str], await self._run_sync(read))
 
     async def get_messages(
         self,
@@ -10310,6 +10423,7 @@ class SessionServiceImpl:
         effective_state_ids = tuple(d.effective_composition_state_id(csid) for d in drafts)
         if not drafts:
             return ()
+        from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, is_diagnostic_evidence_envelope
         from elspeth.web.composer.visible_tool_event import validate_visible_audit_row
 
         for draft in drafts:
@@ -10353,6 +10467,8 @@ class SessionServiceImpl:
                 envelopes = uncheckpointed_envelopes(conn, session_id=sid, envelopes=draft.tool_calls)
                 if not envelopes and draft.role == "audit":
                     continue
+                if envelopes and is_diagnostic_evidence_envelope(envelopes[0]) and len(envelopes) != 1:
+                    raise AuditIntegrityError("Private diagnostic evidence requires exactly one audit envelope")
                 draft = replace(draft, tool_calls=envelopes)
             active_drafts.append(draft)
             active_ids.append(message_ids[draft_index] if message_ids is not None else None)
@@ -10360,16 +10476,22 @@ class SessionServiceImpl:
             return ()
         base_seq = self._reserve_sequence_range(conn, sid, count=len(active_drafts))
         for offset, draft in enumerate(active_drafts):
+            private_evidence = None
+            if draft.tool_calls and is_diagnostic_evidence_envelope(draft.tool_calls[0]):
+                private_evidence = ComposerDiagnosticEvidence.from_envelope(
+                    draft.tool_calls[0], expected_session_id=sid, expected_operation_id=session_operation_context.fence.operation_id
+                )
+                tool_calls = None
+            else:
+                tool_calls = deep_thaw(draft.tool_calls) if draft.tool_calls else None
             self._insert_chat_message(
                 conn,
                 session_id=sid,
                 role=draft.role,
                 content=draft.content,
                 raw_content=None,
-                # Same deep_thaw rationale as add_message: the
-                # envelopes may carry MappingProxyType / tuple
-                # shapes from frozen-dataclass round-trips.
-                tool_calls=deep_thaw(draft.tool_calls) if draft.tool_calls else None,
+                tool_calls=tool_calls,
+                private_evidence=private_evidence,
                 sequence_no=base_seq + offset,
                 writer_principal=writer_principal,
                 composition_state_id=draft.effective_composition_state_id(csid),

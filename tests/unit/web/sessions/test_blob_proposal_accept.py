@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretBytes
 from sqlalchemy import select, update
 
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance, UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -146,6 +147,7 @@ async def _create_test_blob(
             mime_type="text/plain",
             created_by="user",
             session_operation_context=context,
+            origin=UserRequest(),
         )
     finally:
         await service._run_sync(service.session_operation_authority.release, context)
@@ -559,8 +561,11 @@ def test_retry_after_blob_effect_before_proposal_settlement_does_not_reexecute(
 
     monkeypatch.setattr(service, "accept_composition_proposal", fail_first_settlement)
 
-    with pytest.raises(RuntimeError, match="injected failure after blob effect"):
-        client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
+    try:
+        with pytest.raises(RuntimeError, match="injected failure after blob effect"):
+            client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
+    finally:
+        assert settlement_calls == 1
 
     proposals_after_fault = asyncio.run(service.list_composition_proposals(session_id))
     assert [item.status for item in proposals_after_fault] == ["pending"]
@@ -717,9 +722,9 @@ async def test_accept_update_blob_proposal_serializes_against_reject(
 
     def wrapper_factory(original):
         def gated_execute_tool(*args, **kwargs):
-            observed_tool_authority.update(
-                accepting_proposal_id=kwargs.get("executing_proposal_id"),
-            )
+            origin = kwargs["effect_origin"]
+            assert type(origin) is ProposalAcceptance
+            observed_tool_authority.update(accepting_proposal_id=str(origin.proposal_id))
             entered_tool.set()
             if not release_tool.wait(timeout=5):
                 raise TimeoutError("test timed out waiting to release execute_tool")

@@ -172,6 +172,7 @@ async def test_no_recorder_owned_provider_failure_private_checkpoint_is_atomic(t
     original_failure = APIConnectionError(
         message="ordinary endpoint temporarily unavailable", request=httpx.Request("POST", "https://provider.invalid")
     )
+    injected = AuditIntegrityError("injected physical private insert failure")
 
     async def completion(**kwargs):
         if mode == "success_in_except":
@@ -183,8 +184,8 @@ async def test_no_recorder_owned_provider_failure_private_checkpoint_is_atomic(t
         raise original_failure
 
     def insert(conn, **kwargs):
-        if mode == "rollback" and kwargs["tool_calls"][0].get("_kind") == "composer_diagnostic_evidence":
-            raise AuditIntegrityError("injected physical private insert failure")
+        if mode == "rollback" and kwargs.get("private_evidence") is not None:
+            raise injected
         return original_insert(conn, **kwargs)
 
     monkeypatch.setattr(litellm, "acompletion", completion)
@@ -207,10 +208,11 @@ async def test_no_recorder_owned_provider_failure_private_checkpoint_is_atomic(t
             except ValueError:
                 await invoke()
         elif mode == "rollback":
-            with pytest.raises(ExceptionGroup) as caught:
+            with pytest.RaisesGroup(
+                APIConnectionError, pytest.RaisesExc(AuditIntegrityError, match="injected physical private insert failure")
+            ) as caught:
                 await invoke()
-            assert caught.value.exceptions[0] is original_failure
-            assert isinstance(caught.value.exceptions[1], AuditIntegrityError)
+            assert caught.value.exceptions == (original_failure, injected)
         else:
             with pytest.raises(APIConnectionError) as caught:
                 await invoke()

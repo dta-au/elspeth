@@ -13,6 +13,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
@@ -36,6 +37,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.sessions.models import blobs_table, sessions_table
+from tests.helpers.composer_effect_origins import composer_origin
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.blobs.test_service import _seed_pending_blob
@@ -608,6 +610,13 @@ def test_plural_all_authored_modalities_require_review_from_real_persisted_prove
         assert (
             _persist_prepared_blob_create(
                 prepared,
+                origin=composer_origin(engine, operation, "create_blob", prepared.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest.create_blob(
+                    filename=prepared.filename,
+                    mime_type=prepared.mime_type,
+                    content=prepared.content_bytes.decode(),
+                    description=prepared.description,
+                ),
                 session_engine=engine,
                 session_id=session_id,
                 session_operation_context=operation,
@@ -729,7 +738,12 @@ async def test_source_outer_fault_keeps_distinct_integrity_and_completed_outcome
         service_blobs = BlobServiceImpl(engine, tmp_path)
         with fenced_operation_context(engine, session_id) as operation:
             record = await service_blobs.create_blob(
-                session_id=UUID(session_id), filename="input.png", content=_PNG, mime_type="image/png", session_operation_context=operation
+                session_id=UUID(session_id),
+                filename="input.png",
+                content=_PNG,
+                mime_type="image/png",
+                session_operation_context=operation,
+                origin=UserRequest(),
             )
         with engine.begin() as conn:
             if fault == "ready-null":

@@ -104,6 +104,7 @@ from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.prompt_review import reviewed_anchor_for, reviewed_anchor_kwargs
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # --------------------------------------------------------------------------- #
@@ -803,10 +804,11 @@ async def test_writer_refuses_prompt_card_it_cannot_snapshot_even_if_planner_adm
     real_plan = _SessionPendingInterpretationPlanner.plan
 
     def _plan_against_anchor(command: Any, snapshot: Any, validator: Any, *, policy: Any) -> Any:
+        entered()
         return real_plan(command, replace(snapshot, live_state=snapshot.anchor_state), validator, policy=policy)
 
     monkeypatch.setattr(_SessionPendingInterpretationPlanner, "plan", staticmethod(_plan_against_anchor))
-    with pytest.raises(AuditIntegrityError, match="no live node to snapshot"):
+    with require_stage_entry() as entered, pytest.raises(AuditIntegrityError, match="no live node to snapshot"):
         await _create_prompt_card_after_node_removed(service)
     assert _prompt_review_rows(service) == ([], [])
 
@@ -3597,6 +3599,7 @@ async def test_record_auto_interpreted_no_surfaces_carries_kind(service) -> None
 
     async with _compose_operation(service, session_id) as context:
         event = await service.record_auto_interpreted_no_surfaces_event(
+            tool_call_id="call_rate_capped",
             session_id=session_id,
             actor="composer-llm",
             kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
@@ -3610,8 +3613,31 @@ async def test_record_auto_interpreted_no_surfaces_carries_kind(service) -> None
     assert event.choice is InterpretationChoice.OPTED_OUT
     assert event.interpretation_source is InterpretationSource.AUTO_INTERPRETED_NO_SURFACES
     assert event.kind is InterpretationKind.LLM_PROMPT_TEMPLATE
+    assert event.tool_call_id == "call_rate_capped"
     assert event.arguments_hash is None
     assert event.hash_domain_version is None
+
+
+@pytest.mark.asyncio
+async def test_rate_cap_refuses_blank_call_id_before_insert(service) -> None:
+    """coordination/repository.py:1671 checks the rate-capped call before emitting its event."""
+    session_id = uuid4()
+    with service._engine.begin() as conn:
+        _insert_session(conn, str(session_id))
+    async with _compose_operation(service, session_id) as context:
+        with pytest.raises(AuditIntegrityError, match="Rate-cap event requires its tool call identity"):
+            await service.record_auto_interpreted_no_surfaces_event(
+                tool_call_id="  ",
+                session_id=session_id,
+                actor="composer-llm",
+                kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+                model_identifier="model",
+                model_version="v1",
+                provider="test",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+    assert await service.list_interpretation_events(session_id, status="all") == []
 
 
 @pytest.mark.asyncio
@@ -3624,6 +3650,7 @@ async def test_record_auto_interpreted_no_surfaces_requires_explicit_kind(servic
     async with _compose_operation(service, session_id) as context:
         with pytest.raises(TypeError, match="kind"):
             await service.record_auto_interpreted_no_surfaces_event(
+                tool_call_id="call_rate_capped",
                 session_id=session_id,
                 actor="composer-llm",
                 model_identifier="anthropic/claude-opus-4-7",
@@ -3714,6 +3741,7 @@ async def test_no_surfaces_rejects_released_and_taken_over_contexts(service) -> 
     await service._run_sync(service.session_operation_authority.release, context)
     with pytest.raises(SessionOperationFenceLost):
         await service.record_auto_interpreted_no_surfaces_event(
+            tool_call_id="call_rate_capped",
             **kwargs,
             session_operation_context=context,
         )
@@ -3743,6 +3771,7 @@ async def test_no_surfaces_rejects_released_and_taken_over_contexts(service) -> 
     try:
         with pytest.raises(SessionOperationFenceLost):
             await service.record_auto_interpreted_no_surfaces_event(
+                tool_call_id="call_rate_capped",
                 **kwargs,
                 session_operation_context=current,
             )

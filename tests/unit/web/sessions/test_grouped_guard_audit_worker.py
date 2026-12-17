@@ -11,8 +11,10 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy import select
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.audit import llm_call_audit_envelope
 from elspeth.web.composer.availability import ComposerAvailability
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused
@@ -22,7 +24,6 @@ from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.prompt_guard_config import PromptGuardSettings
 from elspeth.web.sessions.models import (
-    blobs_table,
     chat_messages_table,
     composition_states_table,
     quota_provider_attempts_table,
@@ -30,7 +31,7 @@ from elspeth.web.sessions.models import (
     token_usage_ledger_table,
 )
 from tests.helpers.composer_operations import message_body, submit_and_settle
-from tests.unit.web.composer.test_service import _create_session_blob_for_test
+from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.sessions.test_routes import _make_app
 from tests.unit.web.sessions.test_run_composer_turn import _seed_output_only_draft, _TestSnapshotFactory
 
@@ -113,17 +114,18 @@ async def test_actual_worker_preserves_primary_audit_after_advisor_guard_refusal
     session = await sessions.create_session("alice", "Existing authored session", "local")
     baseline = await _seed_output_only_draft(app, sessions, session.id)
     engine = app.state.session_engine
-    blob_id = _create_session_blob_for_test(
-        engine=engine, session_id=str(session.id), data_dir=tmp_path, filename="input.csv", content="name,score\nada,42\n"
-    )
-    with engine.connect() as connection:
-        source_path = connection.execute(select(blobs_table.c.storage_path).where(blobs_table.c.id == blob_id)).scalar_one()
+    # Only the worker's physical calls belong in the attempt and ledger counts.
+    blobs = BlobServiceImpl(engine, tmp_path, session_operation_authority=sessions.session_operation_authority)
+    async with acquire_compose_context(sessions, session.id) as context:
+        uploaded = await blobs.create_blob(
+            session.id, "input.csv", b"name,score\nada,42\n", "text/csv", session_operation_context=context, origin=UserRequest()
+        )
     pipeline = {
         "source": {
             "plugin": "csv",
             "on_success": "rows",
             "on_validation_failure": "discard",
-            "options": {"path": source_path, "schema": {"mode": "observed"}},
+            "options": {"path": uploaded.storage_path, "schema": {"mode": "observed"}},
         },
         "nodes": [],
         "edges": [],

@@ -35,12 +35,13 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.models import blobs_table
 from elspeth.web.sessions.prompt_file_review import resolve_prompt_review_snapshot
+from tests.helpers.composer_effect_origins import composer_origin
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer import _helpers as composer_helpers
 from tests.unit.web.composer._helpers import _make_settings
 from tests.unit.web.composer.conftest import _fake_llm_response, _FakeComposeLLM
-from tests.unit.web.composer.test_pipeline_planner import _plan, _response, _ScriptedCompletion, _session_context
+from tests.unit.web.composer.test_pipeline_planner import _plan, _response, _response_with_call_id, _ScriptedCompletion, _session_context
 from tests.unit.web.composer.test_set_pipeline_candidate import (
     _empty_state,
     _linear_args,
@@ -626,6 +627,8 @@ def test_multiple_prompt_members_settle_and_bind(tmp_path: Path) -> None:
         with fenced_operation_context(engine, session_id) as operation:
             await finalize_pipeline_custody(
                 preparation,
+                origin=composer_origin(engine, operation, "set_pipeline", preparation.request.created_from_message_id),
+                effect_arguments=preparation.arguments_digest,
                 engine=engine,
                 data_dir=tmp_path,
                 max_storage_per_session=1_000_000,
@@ -768,11 +771,11 @@ async def test_planner_changed_call_resends_same_prompt_file_with_new_identity(t
         "inline_blob": {"filename": "planner-prompt.txt", "mime_type": "text/plain", "content": "generated prompt " * 60}
     }
     ids = []
-    for current in (args, {**args, "metadata": {"name": "renamed"}}, args):
+    for index, current in enumerate((args, {**args, "metadata": {"name": "renamed"}}, args)):
         proposal = await _plan(
             tmp_path=tmp_path,
             tool_context=_trained_context(data_dir=tmp_path),
-            completion=_ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": current}))),
+            completion=_ScriptedCompletion(_response_with_call_id(f"prompt-{index}", "emit_pipeline_proposal", {"pipeline": current})),
             originating_message=origin,
             custody_config=PlannerCustodyConfig(
                 data_dir=str(tmp_path),

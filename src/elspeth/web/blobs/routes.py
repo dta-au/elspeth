@@ -21,6 +21,7 @@ from elspeth.contracts.binary_documents import (
     binary_document_signature_matches,
     detect_binary_document_signature,
 )
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.web.auth.middleware import require_pipeline_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.protocol import (
@@ -255,6 +256,7 @@ def create_blobs_router() -> APIRouter:
                     created_by="user",
                     source_description="uploaded",
                     session_operation_context=lease.context,
+                    origin=UserRequest(),
                 )
             except IdentityStorageQuotaExceededError as exc:
                 raise HTTPException(
@@ -342,6 +344,7 @@ def create_blobs_router() -> APIRouter:
                     created_by="user",
                     source_description="created inline",
                     session_operation_context=lease.context,
+                    origin=UserRequest(),
                 )
             except IdentityStorageQuotaExceededError as exc:
                 raise HTTPException(
@@ -573,6 +576,7 @@ def create_blobs_router() -> APIRouter:
             await blob_service.delete_blob(
                 blob_id,
                 session_operation_context=lease.context,
+                origin=UserRequest(),
             )
         except BlobNotFoundError:
             return

@@ -40,6 +40,7 @@ from elspeth.web.composer.tool_batch import _replace_llm_tool_call_arguments
 from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _PROPOSAL_SESSION_ID,
+    _approval_job,
     _harness,
     _incremental_base_state,
     _inline_pipeline_args,
@@ -422,6 +423,7 @@ async def test_explicit_finalization_and_custody_replay_keeps_coalesce_order(tmp
     caller_lines = _record_replay_callers(monkeypatch)
 
     with (
+        _approval_job(harness) as context,
         patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
         patch("litellm.acompletion", new=llm.complete),
     ):
@@ -432,6 +434,7 @@ async def test_explicit_finalization_and_custody_replay_keeps_coalesce_order(tmp
             session_id=harness.session_id,
             user_id="proposal-prevalidation-user",
             user_message_id=harness.user_message_id,
+            session_operation_context=context,
         )
 
     assert len(caller_lines) == 3, caller_lines
@@ -469,7 +472,7 @@ async def test_inline_custody_replay_keeps_coalesce_order(tmp_path: Path, monkey
     llm = _ScriptedProvider(_raw_tool_turn("call_inline", "set_pipeline", args))
     caller_lines = _record_replay_callers(monkeypatch)
 
-    with patch("litellm.acompletion", new=llm.complete):
+    with _approval_job(harness) as context, patch("litellm.acompletion", new=llm.complete):
         result = await harness.service.compose(
             "Prepare this pipeline for review.",
             [],
@@ -477,6 +480,7 @@ async def test_inline_custody_replay_keeps_coalesce_order(tmp_path: Path, monkey
             session_id=harness.session_id,
             user_id="proposal-prevalidation-user",
             user_message_id=harness.user_message_id,
+            session_operation_context=context,
         )
 
     # Success-path rewrite, canonical review finalization, then inline custody.

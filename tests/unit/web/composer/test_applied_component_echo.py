@@ -34,6 +34,7 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
 
 
@@ -314,6 +315,7 @@ def test_inline_ref_on_a_named_source_echoes_the_source_not_a_same_named_node(
             session_id=blob_env["session_id"],
             user_message_id="user-message-1",
             user_message_content=f"Use this exact content:\n{content}",
+            effect_origin=effect_binder(blob_env["engine"], context, "create_blob", "user-message-1"),
             session_operation_context=context,
             session_operation_authority=SQLiteLocalSessionOperationAuthority(blob_env["engine"]),
         )

@@ -2,9 +2,11 @@
 
 import json
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -1251,7 +1253,7 @@ def test_accepting_a_proposed_replace_call_replays_it() -> None:
     args = _replace_call("patch_node_options", state)
 
     direct = execute_tool("patch_node_options", args, state, _mock_catalog())
-    replayed = execute_tool("patch_node_options", args, state, _mock_catalog(), executing_proposal_id="proposal-1")
+    replayed = execute_tool("patch_node_options", args, state, _mock_catalog(), effect_origin=ProposalAcceptance(uuid4()))
 
     _assert_prompt_replaced(replayed, superseded=["category"])
     assert replayed.updated_state.nodes[0].options == direct.updated_state.nodes[0].options

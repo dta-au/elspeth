@@ -25,6 +25,7 @@ from uuid import uuid4
 from sqlalchemy import Engine, func, select
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest
 from elspeth.web.composer.protocol import (
     COMPOSER_BUG_REPORT_MAX_BYTES,
     COMPOSER_BUG_REPORT_TOO_LARGE_ACTUAL_TYPE,
@@ -199,6 +200,14 @@ def _execute_report_composer_bug(
         prepared,
         session_engine=session_engine,
         session_id=session_id,
+        origin=context.require_effect_origin(),
+        effect_arguments=EffectArgumentsDigest.report_composer_bug(
+            summary=report.summary,
+            expected_behavior=report.expected_behavior,
+            observed_behavior=report.observed_behavior,
+            guidance_reference=report.guidance_reference,
+            related_tool=report.related_tool,
+        ),
         max_blob_storage_per_session_bytes=context.max_blob_storage_per_session_bytes,
         session_operation_context=context.session_operation_context,
         session_operation_authority=context.session_operation_authority,

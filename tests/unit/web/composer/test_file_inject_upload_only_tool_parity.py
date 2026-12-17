@@ -28,6 +28,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from elspeth.contracts.blobs import BlobCreator, BlobRecord
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -69,6 +70,7 @@ async def _stored_blob_async(blob_env: dict[str, Any], *, created_by: BlobCreato
             created_by=created_by,
             source_description=source_description,
             session_operation_context=blob_env["operation"],
+            origin=UserRequest(),
         )
     assert record.status == "ready"
     assert (record.created_by, record.creation_modality) == (created_by, CreationModality.VERBATIM)
@@ -82,6 +84,12 @@ def _stored_blob(blob_env: dict[str, Any], *, created_by: BlobCreator, content: 
 def _upload(blob_env: dict[str, Any], *, content: str = "Check the totals.\n") -> dict[str, str]:
     """A file the user uploaded: ``created_by="user"``, as ``create_blob_upload`` writes it."""
     return _stored_blob(blob_env, created_by="user", content=content, source_description="uploaded")
+
+
+@pytest.fixture(autouse=True)
+def _seed_earlier_upload(blob_env: dict[str, Any]) -> None:
+    # A human upload must precede the first Composer attempt on this fence.
+    blob_env["earlier_upload"] = _upload(blob_env, content="Earlier upload.\n")
 
 
 def _composer_blob(blob_env: dict[str, Any], modality: CreationModality, *, content: str = "Check the totals.\n") -> dict[str, str]:
@@ -263,7 +271,7 @@ def _run(tool: str, options: dict[str, Any], blob_env: dict[str, Any]) -> tuple[
         }
     elif tool == "patch_node_options":
         node_id = "inject"
-        state = _state(_node(node_id, _options(_blob(blob_env, CreationModality.VERBATIM, content="Earlier upload.\n"))))
+        state = _state(_node(node_id, _options(blob_env["earlier_upload"])))
         arguments = {"node_id": node_id, "patch": {key: value for key, value in options.items() if key != "schema"}}
     elif tool == "splice_transform":
         state = splice_fixtures._state()
@@ -408,7 +416,7 @@ def test_verbatim_blob_the_user_did_not_upload_refused_for_file_inject_content(b
 
 @pytest.mark.parametrize("kind", _NOT_UPLOADED_VERBATIM_KINDS)
 def test_wire_blob_inline_ref_refuses_verbatim_blob_the_user_did_not_upload(blob_env: dict[str, Any], kind: str) -> None:
-    state = _state(_node("inject", _options(_upload(blob_env, content="Earlier upload.\n"))))
+    state = _state(_node("inject", _options(blob_env["earlier_upload"])))
     marker = _not_uploaded_verbatim_blob(blob_env, kind)
 
     result = _execute(
@@ -431,7 +439,7 @@ def test_session_fork_copy_of_a_user_upload_is_still_accepted(blob_env: dict[str
     )
 
     if tool == "wire_blob_inline_ref":
-        state = _state(_node("inject", _options(_upload(blob_env, content="Earlier upload.\n"))))
+        state = _state(_node("inject", _options(blob_env["earlier_upload"])))
         result = _execute(tool, {"field_path": "node:inject.options.files.invoice.content", "blob_id": marker["blob_ref"]}, state, blob_env)
         node_id = "inject"
     else:
@@ -470,7 +478,7 @@ def test_user_upload_the_composer_rewrote_with_its_own_words_is_refused(blob_env
     rewritten_marker = {"blob_ref": marker["blob_ref"], "mode": "inline_content", "sha256": updated.data["content_hash"]}
 
     if tool == "wire_blob_inline_ref":
-        state = _state(_node("inject", _options(_upload(blob_env, content="Earlier upload.\n"))))
+        state = _state(_node("inject", _options(blob_env["earlier_upload"])))
         result = _execute(
             tool, {"field_path": "node:inject.options.files.invoice.content", "blob_id": rewritten_marker["blob_ref"]}, state, blob_env
         )
@@ -582,7 +590,7 @@ def test_addressable_entry_names_agree_with_the_inline_reference_grammar(blob_en
 
 @pytest.mark.parametrize("entry_name", ["v1.2", "Type A", "2024"])
 def test_wire_blob_inline_ref_cannot_address_the_names_the_guard_refuses(blob_env: dict[str, Any], entry_name: str) -> None:
-    state = _state(_node("inject", _options(_upload(blob_env, content="Earlier upload.\n"))))
+    state = _state(_node("inject", _options(blob_env["earlier_upload"])))
     uploaded = _upload(blob_env)
 
     result = _execute(

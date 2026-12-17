@@ -19,6 +19,7 @@ from tests.unit.web.auth.test_audit import _durable_recorder, _durable_rows, _me
 from tests.unit.web.blobs.test_mutation_admission import _context, _empty_state, _resources
 
 from elspeth.contracts.blobs import blob_record_snapshot_hash
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
@@ -51,7 +52,11 @@ def _setup(fenced, tmp_path):
         lease_seconds=120,
     )
     service = BlobServiceImpl(fenced.engine, tmp_path, session_operation_authority=repository)
-    record = asyncio.run(service.create_blob(UUID(fenced.session_id), "admit.csv", b"old", "text/csv", session_operation_context=operation))
+    record = asyncio.run(
+        service.create_blob(
+            UUID(fenced.session_id), "admit.csv", b"old", "text/csv", session_operation_context=operation, origin=UserRequest()
+        )
+    )
     message_id = str(uuid4())
     with fenced.engine.begin() as connection:
         connection.execute(
@@ -125,7 +130,7 @@ def test_postgres_admission_waiter_observes_real_writer_debt_without_allocating(
                 staging_path=str(storage.with_name(f".{record.id}.replace-{token}-{replacement_id}.stage")),
                 backup_path=str(storage.with_name(f".{record.id}.replace-{token}-{replacement_id}.backup")),
                 max_storage_per_session=1000,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
             )
         else:
             plan = transaction.blobs.prepare_blob_deletion(
@@ -135,7 +140,7 @@ def test_postgres_admission_waiter_observes_real_writer_debt_without_allocating(
                 expected_file_present=True,
                 expected_file_size=record.size_bytes,
                 expected_file_hash=record.content_hash,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
             )
         writer_entered.set()
         assert release_writer.wait(10)
@@ -178,7 +183,7 @@ def test_postgres_admission_waiter_observes_real_writer_debt_without_allocating(
                 context=operation
             )
         else:
-            asyncio.run(service.delete_blob(record.id, session_operation_context=operation))
+            asyncio.run(service.delete_blob(record.id, session_operation_context=operation, origin=UserRequest()))
     finally:
         release_writer.set()
         event.remove(contender_engine, "before_cursor_execute", observe_waiter)
@@ -342,7 +347,8 @@ def test_postgres_real_writer_waits_for_read_only_admission_custody(pg_fenced, t
             )
             assert entered.wait(5)
             writer = workers.submit(
-                asyncio.run, writer_service.delete_blob(record.id, session_operation_context=context.session_operation_context)
+                asyncio.run,
+                writer_service.delete_blob(record.id, session_operation_context=context.session_operation_context, origin=UserRequest()),
             )
             try:
                 assert writer_started.wait(5)

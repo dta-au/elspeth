@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import ClassVar, Literal, Protocol, get_args
 from uuid import UUID, uuid5
 
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin, SnapshotImport, UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
@@ -524,6 +525,7 @@ class BlobServiceProtocol(Protocol):
         source_description: str | None = None,
         *,
         session_operation_context: SessionOperationContext,
+        origin: UserRequest | SnapshotImport,
     ) -> BlobRecord:
         """Create a blob from content bytes.
 
@@ -538,6 +540,10 @@ class BlobServiceProtocol(Protocol):
     async def reserve_inline_custody(
         self,
         request: InlineCustodyRequest,
+        *,
+        session_operation_context: SessionOperationContext,
+        origin: EffectOrigin,
+        effect_arguments: EffectArgumentsDigest,
     ) -> BlobRecord:
         """Idempotently materialize one deterministic inline-source blob."""
         ...
@@ -589,6 +595,7 @@ class BlobServiceProtocol(Protocol):
         blob_id: UUID,
         *,
         session_operation_context: SessionOperationContext,
+        origin: EffectOrigin,
     ) -> None:
         """Delete blob metadata and backing file under an ARCHIVE/COMPOSE fence.
 

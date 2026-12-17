@@ -16,11 +16,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
@@ -196,8 +198,8 @@ def test_flat_explicit_null_raises_a_description_argument_error() -> None:
     assert [violation.loc for violation in exc_info.value.schema_violations] == [("patch", "description")]
 
 
-@pytest.mark.parametrize("proposal_id", [None, "stored-metadata-proposal"], ids=["returning-schema", "stored-replay"])
-def test_explicit_null_description_refuses_without_mutation(proposal_id: str | None) -> None:
+@pytest.mark.parametrize("proposal_id", [None, uuid4()], ids=["returning-schema", "stored-replay"])
+def test_explicit_null_description_refuses_without_mutation(proposal_id: UUID | None) -> None:
     state = _state()
     result = execute_tool(
         "set_metadata",
@@ -205,7 +207,7 @@ def test_explicit_null_description_refuses_without_mutation(proposal_id: str | N
         state,
         _mock_catalog(),
         validate_arguments=True,
-        executing_proposal_id=proposal_id,
+        effect_origin=ProposalAcceptance(proposal_id) if proposal_id is not None else None,
     )
     assert result.success is False
     assert result.updated_state is state

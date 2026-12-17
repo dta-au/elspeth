@@ -61,9 +61,11 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
 
     assert f"In {version} the Web Composer no longer adds a required prompt-shield or content-safety control for you" in text
     assert "payload purge is not available in this release" in text
-    assert f"Session epoch {SESSION_SCHEMA_EPOCH} and Landscape epoch {SQLITE_SCHEMA_EPOCH} are unchanged from 0.8.20" in text
-    assert "this release adds no schema-epoch cutover" in text
-    assert "existing 0.8.20 session stores open unchanged" in text
+    assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in text
+    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} adds the Composer tool effect receipt table" in text
+    assert "refuses Sessions stores from earlier releases on open" in text
+    assert f"Preserve the old store and provision a new epoch-{SESSION_SCHEMA_EPOCH} Sessions store" in text
+    assert f"There is no migration. Landscape remains at epoch {SQLITE_SCHEMA_EPOCH}" in text
     assert "A 0.8.20 Landscape store is refused on open until the index statements its refusal names have been run" in text
     assert "a store created or upgraded by 0.8.21 is refused by earlier releases" in text
     assert "Resuming a run across a release is not supported; finish or abandon interrupted runs before upgrading" in text

@@ -5,6 +5,7 @@ from typing import Annotated
 from uuid import uuid4
 
 from elspeth.contracts import errors as contract_errors
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.contracts.trust_boundary import observation_boundary
@@ -596,7 +597,7 @@ async def accept_composition_proposal(
                         composer_provider=proposal.composer_provider,
                         composer_skill_hash=proposal.composer_skill_hash,
                         tool_arguments_hash=proposal.tool_arguments_hash,
-                        executing_proposal_id=str(proposal.id),
+                        effect_origin=ProposalAcceptance(proposal.id),
                         validate_arguments=True,
                         require_data_dir_for_paths=True,
                     ),

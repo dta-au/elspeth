@@ -93,16 +93,20 @@ describe what is exported and how to configure it.
 
 In 0.8.21 the Web Composer no longer adds a required prompt-shield or
 content-safety control for you: an edit that would leave an LLM step without
-a control the deployment requires is refused and changes nothing. Composer
-conversations with tool calls recorded by an earlier release cannot show their
-transcript or continue; the pipeline, its YAML export and its runs stay
-readable. Composer reads saved graphs only in the current snapshot format, and
-payload purge is not available in this release. See the
-[release notes](CHANGELOG.md) for the specific behaviour and upgrade actions.
+a control the deployment requires is refused and changes nothing. In an
+admitted Sessions store, Composer conversations with tool calls recorded by an
+earlier release cannot show their transcript or continue; the pipeline, its
+YAML export and its runs stay readable. Composer reads saved graphs only in the
+current snapshot format, and payload purge is not available in this release.
+See the [release notes](CHANGELOG.md) for the specific behaviour and upgrade
+actions.
 
-Session epoch 79 and Landscape epoch 51 are unchanged from 0.8.20; this release
-adds no schema-epoch cutover, and existing 0.8.20 session stores open
-unchanged. A 0.8.20 Landscape store is refused on open until the index
+Before upgrading, use the earlier application to finish interrupted runs and
+export what you need, including pipeline YAML. Sessions epoch 80 adds the
+Composer tool effect receipt table. ELSPETH refuses Sessions stores from
+earlier releases on open. Preserve the old store and provision a new epoch-80
+Sessions store. There is no migration. Landscape remains at epoch 51. A 0.8.20
+Landscape store is refused on open until the index
 statements its refusal names have been run (the release notes list them), and
 a store created or upgraded by 0.8.21 is refused by earlier releases. Resuming
 a run across a release is not supported; finish or abandon interrupted runs

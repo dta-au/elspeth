@@ -40,6 +40,7 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionPolicy,
     ChargeableOperation,
 )
+from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFinding, EffectArgumentsDigest, EffectOrigin, SessionAuditExport
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
@@ -2157,6 +2158,7 @@ class SessionOperationInterpretationMutations(Protocol):
         event_id: UUID,
         actor: str,
         kind: InterpretationKind,
+        tool_call_id: str,
         model_identifier: str,
         model_version: str,
         provider: str,
@@ -2316,7 +2318,7 @@ class SessionOperationBlobMutations(Protocol):
         staging_path: str,
         backup_path: str,
         max_storage_per_session: int,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
     ) -> BlobReplacementPlan: ...
 
     def read_blob_replacement(self, *, blob_id: UUID) -> BlobReplacementPlan | None: ...
@@ -2330,7 +2332,8 @@ class SessionOperationBlobMutations(Protocol):
         *,
         plan: BlobReplacementPlan,
         max_storage_per_session: int,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
+        effect_arguments: EffectArgumentsDigest,
         on_metadata_commit: Callable[[Connection], None] | None,
     ) -> BlobReplacementPlan: ...
 
@@ -2356,12 +2359,15 @@ class SessionOperationBlobMutations(Protocol):
         record: BlobRecord,
         max_storage_per_session: int,
         idempotent: bool,
+        origin: EffectOrigin,
     ) -> bool: ...
 
     def mark_blob_ready(
         self,
         *,
         blob_id: UUID,
+        origin: EffectOrigin,
+        effect_arguments: EffectArgumentsDigest,
     ) -> BlobRecord: ...
 
     def discard_pending_blob(
@@ -2383,7 +2389,7 @@ class SessionOperationBlobMutations(Protocol):
         expected_file_present: bool,
         expected_file_size: int | None,
         expected_file_hash: str | None,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
     ) -> BlobDeletionPlan: ...
 
     def mark_blob_deletion_staged(self, *, plan: BlobDeletionPlan) -> BlobDeletionPlan: ...
@@ -2392,7 +2398,7 @@ class SessionOperationBlobMutations(Protocol):
         self,
         *,
         plan: BlobDeletionPlan,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
     ) -> BlobDeletionPlan: ...
 
     def read_blob_deletion(self, *, blob_id: UUID) -> BlobDeletionPlan | None: ...
@@ -2832,6 +2838,7 @@ class SessionServiceProtocol(Protocol):
         user_message_id: UUID | None = None,
         session_operation_context: SessionOperationContext,
         required_work: RequiredWorkTicket | None = None,
+        preallocated_proposal_id: UUID | None = None,
     ) -> CompositionProposalRecord: ...
 
     async def create_pipeline_composition_proposal_finish_once(
@@ -3140,6 +3147,7 @@ class SessionServiceProtocol(Protocol):
         session_id: UUID,
         actor: str,
         kind: InterpretationKind,
+        tool_call_id: str,
         model_identifier: str,
         model_version: str,
         provider: str,
@@ -3160,9 +3168,10 @@ class SessionServiceProtocol(Protocol):
         * ``interpretation_source = 'auto_interpreted_no_surfaces'``
         * ``choice = 'opted_out'`` (semantics: resolved-at-write — there
           is no pending surface to acknowledge)
-        * Interpretation-surface fields are NULL: ``composition_state_id``,
-          ``affected_node_id``, ``tool_call_id``, ``user_term``,
-          ``llm_draft`` (the rejected request never produced a surface).
+        * The writer requires and stores ``tool_call_id`` to identify the
+          request that hit the rate cap.
+        * ``composition_state_id``, ``affected_node_id``, ``user_term`` and
+          ``llm_draft`` are NULL because the request never produced a surface.
         * ``kind`` and LLM provenance fields MUST be populated — the composer LLM
           that triggered the rate cap is fully identifiable from the
           compose-loop snapshot.
@@ -3302,6 +3311,14 @@ class SessionServiceProtocol(Protocol):
         ``drafts`` sequence is a no-op.
         """
         ...
+
+    async def read_composer_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]: ...
+
+    async def unsettled_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]: ...
+
+    async def export_session_audit(self, session_id: UUID) -> SessionAuditExport: ...
+
+    async def durable_composer_tool_call_ids(self, session_id: UUID) -> frozenset[str]: ...
 
     async def get_messages(
         self,

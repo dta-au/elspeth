@@ -3578,6 +3578,7 @@ async def test_17_auto_interpreted_no_surfaces_writer(service: SessionServiceImp
     context = await _acquire_compose_context(service, session_id)
     try:
         event = await service.record_auto_interpreted_no_surfaces_event(
+            tool_call_id="call_rate_capped",
             session_id=session_id,
             actor="composer-llm",
             kind=InterpretationKind.VAGUE_TERM,
@@ -3591,7 +3592,7 @@ async def test_17_auto_interpreted_no_surfaces_writer(service: SessionServiceImp
     # Surface fields NULL.
     assert event.composition_state_id is None
     assert event.affected_node_id is None
-    assert event.tool_call_id is None
+    assert event.tool_call_id == "call_rate_capped"
     assert event.user_term is None
     assert event.llm_draft is None
     # Provenance fields populated.

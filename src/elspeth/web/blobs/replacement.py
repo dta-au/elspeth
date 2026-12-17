@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import Connection, Engine
 
 from elspeth.contracts.blobs import BlobRecord, BlobReplacementPlan
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.blobs.protocol import BlobIntegrityError
@@ -250,17 +251,17 @@ class BlobReplacementCoordinator:
         content: bytes,
         context: SessionOperationContext,
         max_storage_per_session: int,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
+        effect_arguments: EffectArgumentsDigest,
         on_metadata_commit: Callable[[Connection, bytes, SessionOperationMutationTransaction], None] | None = None,
     ) -> BlobRecord:
+        from elspeth.web.sessions.composer_effect_receipts import validate_effect_origin
+
         _require_blob_operation_context(context, allowed_kinds=_REPLACE_KINDS)
         if type(expected) is not BlobRecord or type(replacement) is not BlobRecord or type(content) is not bytes:
             raise TypeError("replacement requires exact blob records and bytes")
-        if context.operation_kind is SessionOperationKind.PROPOSAL:
-            if type(accepting_proposal_id) is not UUID:
-                raise AuditIntegrityError("proposal replacement requires an exact accepting proposal identity")
-        elif accepting_proposal_id is not None:
-            raise AuditIntegrityError("non-proposal replacement cannot exclude proposal retention")
+        with self._engine.connect() as connection:
+            validate_effect_origin(connection, context, origin)
         if (
             expected.id != replacement.id
             or expected.session_id != replacement.session_id
@@ -301,7 +302,7 @@ class BlobReplacementCoordinator:
                             staging_path=str(staging),
                             backup_path=str(backup),
                             max_storage_per_session=max_storage_per_session,
-                            accepting_proposal_id=accepting_proposal_id,
+                            origin=origin,
                         ),
                     )
                 except Exception as exc:
@@ -335,7 +336,8 @@ class BlobReplacementCoordinator:
                         return transaction.blobs.commit_blob_replacement(
                             plan=plan,
                             max_storage_per_session=max_storage_per_session,
-                            accepting_proposal_id=accepting_proposal_id,
+                            origin=origin,
+                            effect_arguments=effect_arguments,
                             on_metadata_commit=(
                                 (lambda conn: on_metadata_commit(conn, stored_bytes, transaction))
                                 if on_metadata_commit is not None

@@ -11,10 +11,10 @@ from uuid import UUID, uuid4
 from sqlalchemy import Engine, func, insert, select, update
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.coordination.quota_authority import llm_call_usage_entries, record_token_usage_on_connection
 from elspeth.web.sessions.audit_checkpoint import uncheckpointed_envelopes
+from elspeth.web.sessions.composer_effect_receipts import normalize_untyped_chat_tool_calls
 from elspeth.web.sessions.locking import locked_session_transaction
 from elspeth.web.sessions.models import chat_messages_table, runs_table, sessions_table
 from elspeth.web.sessions.protocol import (
@@ -165,6 +165,7 @@ class RepositoryRunDiagnosticsAuditAuthority:
                 ).scalar_one()
             )
             for offset, row in enumerate(rows):
+                # The run_diagnostics principal is outside Composer effect settlement custody.
                 conn.execute(
                     insert(chat_messages_table).values(
                         id=str(message_ids[offset]),
@@ -172,7 +173,7 @@ class RepositoryRunDiagnosticsAuditAuthority:
                         role="audit",
                         content=row.content,
                         raw_content=None,
-                        tool_calls=deep_thaw(row.tool_calls) if row.tool_calls else None,
+                        tool_calls=normalize_untyped_chat_tool_calls(row.tool_calls) if row.tool_calls else None,
                         sequence_no=base_sequence + offset,
                         writer_principal="run_diagnostics",
                         composition_state_id=stid,

@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobPendingProposalError
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
@@ -150,6 +151,7 @@ async def _create_test_blob(
             mime_type="text/csv",
             created_by="assistant",
             session_operation_context=context,
+            origin=UserRequest(),
         )
 
 
@@ -172,7 +174,7 @@ async def _delete_test_blob(
     blob_id: UUID,
 ) -> None:
     async with _session_operation_context(service, session_id, SessionOperationKind.COMPOSE) as context:
-        await blob_service.delete_blob(blob_id, session_operation_context=context)
+        await blob_service.delete_blob(blob_id, session_operation_context=context, origin=UserRequest())
 
 
 async def _get_test_blob(
@@ -1299,6 +1301,7 @@ async def test_proposal_blob_validation_and_delete_share_one_serial_order(tmp_pa
             mime_type="text/csv",
             created_by="assistant",
             session_operation_context=create_context,
+            origin=UserRequest(),
         )
 
     entered = threading.Event()
@@ -1339,7 +1342,7 @@ async def test_proposal_blob_validation_and_delete_share_one_serial_order(tmp_pa
             monkeypatch.setattr(mutation_capabilities, "validate_proposal_blob_references", blocked_validate)
             proposal_task = asyncio.create_task(create_proposal())
             assert await run_sync_in_worker(entered.wait, 5)
-            delete_task = asyncio.create_task(blob_service.delete_blob(blob.id, session_operation_context=context))
+            delete_task = asyncio.create_task(blob_service.delete_blob(blob.id, session_operation_context=context, origin=UserRequest()))
             await asyncio.sleep(0)
             release.set()
 
@@ -1361,7 +1364,7 @@ async def test_proposal_blob_validation_and_delete_share_one_serial_order(tmp_pa
             return original_pending(*args, **kwargs)
 
         monkeypatch.setattr(coordination_repository, "pending_proposal_reference_id", blocked_pending)
-        delete_task = asyncio.create_task(blob_service.delete_blob(blob.id, session_operation_context=context))
+        delete_task = asyncio.create_task(blob_service.delete_blob(blob.id, session_operation_context=context, origin=UserRequest()))
         assert await run_sync_in_worker(entered.wait, 5)
         proposal_task = asyncio.create_task(create_proposal())
         await asyncio.sleep(0)

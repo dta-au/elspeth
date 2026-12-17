@@ -14,6 +14,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer.test_planner_authoring_aids import _empty_state, _guardrail_profile_view
 from tests.unit.web.composer.test_queue_scope_admission import QUEUE, SCOPE, complete_queue, private_snapshot, scope_message
@@ -374,6 +375,7 @@ async def _seed_graph(
             session_id=str(session_id),
             session_operation_context=context,
             session_operation_authority=service.session_operation_authority,
+            effect_origin=effect_binder(service._engine, context, "set_pipeline", str(message.id)),
             user_message_id=str(message.id),
             user_message_content=message.content,
             validate_arguments=True,

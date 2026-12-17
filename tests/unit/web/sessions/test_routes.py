@@ -3630,11 +3630,10 @@ def test_malformed_canonical_creation_event_fails_closed_without_legacy_fallback
     assert asyncio.run(service.get_current_state(session_id)) is None
 
 
-def test_accept_proposal_threads_originating_message_id_to_inline_blob(tmp_path, monkeypatch) -> None:
+def test_accept_proposal_refuses_fresh_inline_source_without_writing_blob(tmp_path, monkeypatch) -> None:
     from sqlalchemy import select
 
     from elspeth.web.catalog.schemas import PluginSchemaInfo
-    from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
     from elspeth.web.sessions.models import blobs_table
 
     app, service = _make_app(tmp_path)
@@ -3703,29 +3702,14 @@ def test_accept_proposal_threads_originating_message_id_to_inline_blob(tmp_path,
         )
     )
 
-    response = client.post(f"/api/sessions/{session['id']}/proposals/{proposal.id}/accept")
+    with pytest.raises(AuditIntegrityError, match="Stored pipeline proposal contains inline file content"):
+        client.post(f"/api/sessions/{session['id']}/proposals/{proposal.id}/accept")
 
-    assert response.status_code == 200
+    assert asyncio.run(service.get_current_state(session_id)) is None
     with service._engine.begin() as conn:
-        row = conn.execute(select(blobs_table).where(blobs_table.c.session_id == session["id"])).one()
-    assert row.created_from_message_id == str(user_message.id)
-    assert row.creation_modality == CreationModality.LLM_GENERATED.value
-    assert row.creating_model_identifier == "openai/gpt-5-mini"
-    assert row.creating_model_version == "gpt-5-mini-2026-05-01"
-    assert row.creating_provider == "openai"
-    assert row.creating_composer_skill_hash == "a" * 64
-    assert row.creating_arguments_hash == arguments_hash
-
-    persisted = asyncio.run(service.get_current_state(session_id))
-    assert persisted is not None
-    assert "source" in persisted.sources
-    source_authoring = persisted.sources["source"]["options"][SOURCE_AUTHORING_KEY]
-    assert source_authoring == {
-        "modality": CreationModality.LLM_GENERATED.value,
-        "content_hash": row.content_hash,
-        "review_event_id": None,
-        "resolved_kind": None,
-    }
+        assert conn.execute(select(blobs_table.c.id).where(blobs_table.c.session_id == session["id"])).first() is None
+    session_dir = tmp_path / "blobs" / session["id"]
+    assert not session_dir.exists() or not any(session_dir.iterdir())
 
 
 def test_accept_inline_blob_proposal_without_composer_provenance_fails_closed(tmp_path, monkeypatch) -> None:

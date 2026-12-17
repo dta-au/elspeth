@@ -186,6 +186,12 @@ _TABLE_POLICIES: tuple[TablePolicy, ...] = (
     TablePolicy("prompt_file_approvals", "session", "SessionInterpretationAuthority"),
     TablePolicy("proposal_events", "session", "SessionComposerMutationAuthority"),
     TablePolicy(
+        "composer_tool_effect_receipts",
+        "session",
+        "SessionBlobMutationAuthority",
+        (("SessionComposerMutationAuthority", frozenset({"update"})),),
+    ),
+    TablePolicy(
         "proposal_blob_effect_receipts",
         "session",
         "SessionComposerMutationAuthority",
@@ -271,6 +277,16 @@ _PROTECTED_LOGICAL_TABLES = {
 }
 
 _NAMED_AUTHORITY_SYMBOLS: tuple[AuthoritySymbol, ...] = (
+    AuthoritySymbol(
+        "src/elspeth/web/sessions/composer_effect_receipts.py",
+        "insert_composer_effect_receipt",
+        "SessionBlobMutationAuthority",
+    ),
+    AuthoritySymbol(
+        "src/elspeth/web/sessions/composer_effect_receipts.py",
+        "_settle_receipt",
+        "SessionComposerMutationAuthority",
+    ),
     AuthoritySymbol(
         "src/elspeth/web/coordination/repository.py",
         "_RepositoryBlobMutations._set_run_output_storage",
@@ -884,11 +900,6 @@ _NAMED_AUTHORITY_SYMBOLS: tuple[AuthoritySymbol, ...] = (
     AuthoritySymbol(
         "src/elspeth/web/blobs/service.py",
         "reconcile_inline_custody_publications",
-        "SessionBlobMutationAuthority",
-    ),
-    AuthoritySymbol(
-        "src/elspeth/web/blobs/service.py",
-        "persist_inline_custody_blob_on_connection",
         "SessionBlobMutationAuthority",
     ),
     AuthoritySymbol(
@@ -1889,16 +1900,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         fingerprint="58557289c6621c6c",
-        ordinal=1,
-        authority="SessionBlobMutationAuthority",
-        connection_escape=False,
-    ),
-    WriterIdentity(
-        path="src/elspeth/web/blobs/service.py",
-        symbol="persist_inline_custody_blob_on_connection",
-        table="blobs",
-        operation="update",
-        fingerprint="8269e201d89d7e63",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
         connection_escape=False,
@@ -3234,6 +3235,26 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         connection_escape=False,
     ),
     WriterIdentity(
+        path="src/elspeth/web/sessions/composer_effect_receipts.py",
+        symbol="insert_composer_effect_receipt",
+        table="composer_tool_effect_receipts",
+        operation="insert",
+        fingerprint="988bf3863482211f",
+        ordinal=1,
+        authority="SessionBlobMutationAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/sessions/composer_effect_receipts.py",
+        symbol="_settle_receipt",
+        table="composer_tool_effect_receipts",
+        operation="update",
+        fingerprint="347079896678dc5d",
+        ordinal=1,
+        authority="SessionComposerMutationAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
         path="src/elspeth/web/coordination/repository.py",
         symbol="_RepositoryBlobMutations.abort_blob_deletion",
         table="blob_deletion_cleanups",
@@ -3351,7 +3372,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_RepositoryBlobMutations.mark_blob_ready",
         table="blobs",
         operation="update",
-        fingerprint="3fd8ace829dbb08b",
+        fingerprint="1461043426c5e503",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
         connection_escape=False,
@@ -3551,7 +3572,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_RepositoryInterpretationMutations.record_auto_interpreted_no_surfaces_event",
         table="interpretation_events",
         operation="insert",
-        fingerprint="9cb6f5b7f0c9310b",
+        fingerprint="0578878244e5cbff",
         ordinal=1,
         authority="SessionInterpretationAuthority",
         connection_escape=False,
@@ -4041,7 +4062,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRunDiagnosticsAuditAuthority.append_audit_messages",
         table="chat_messages",
         operation="insert",
-        fingerprint="92ca8bf5ed23f242",
+        fingerprint="f7b1a0f711a9c5ab",
         ordinal=1,
         authority="RunDiagnosticsAuditMutationAuthority",
         connection_escape=False,
@@ -4051,7 +4072,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRunDiagnosticsAuditAuthority.append_audit_messages",
         table="sessions",
         operation="update",
-        fingerprint="92ca8bf5ed23f242",
+        fingerprint="f7b1a0f711a9c5ab",
         ordinal=1,
         authority="RunDiagnosticsAuditMutationAuthority",
         connection_escape=False,
@@ -4521,7 +4542,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._insert_chat_message",
         table="chat_messages",
         operation="insert",
-        fingerprint="53042278a36c4c3d",
+        fingerprint="b9253386aa899adb",
         ordinal=1,
         authority="SessionMutationAuthority",
         connection_escape=False,
@@ -4724,6 +4745,26 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
 # drift reopens review, and any DML added beside them is independently caught.
 _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
     WriterIdentity(
+        path="src/elspeth/web/sessions/service.py",
+        symbol="SessionServiceImpl._read_composer_effect_receipts.read",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="1ebcc810b8b0b882",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/sessions/service.py",
+        symbol="SessionServiceImpl.durable_composer_tool_call_ids.read",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="022e8eb355b54d5e",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
         path="src/elspeth/web/sessions/schema.py",
         symbol="assert_empty_session_target",
         table="<sessions-write-connection>",
@@ -4812,6 +4853,36 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         connection_escape=False,
     ),
     WriterIdentity(
+        path="src/elspeth/web/blobs/replacement.py",
+        symbol="BlobReplacementCoordinator.replace_blob",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="3d5e2ce35d79cf1b",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/blobs/service.py",
+        symbol="BlobServiceImpl._delete_blob_with_ledger",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="ba6842ab392373ab",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/blobs/service.py",
+        symbol="BlobServiceImpl._persist_fenced_blob_record._sync",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="5212dd914b0469c4",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
         path="src/elspeth/web/blobs/service.py",
         symbol="BlobServiceImpl._stage_output_blob_error_and_remove_bytes",
         table="<sessions-write-connection>",
@@ -4837,6 +4908,16 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         fingerprint="86374a2a12d20ebf",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/blobs/service.py",
+        symbol="BlobServiceImpl.delete_blob._sync",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="d4c22b111b2aeed0",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6530,6 +6611,9 @@ _IDENTITY_LIFECYCLE_REGISTRY_SHA256 = "67f72b7de915319ba67966d764851268b122c9bde
 _COMPOSER_QUOTA_CALLER_SHA256 = "187562009fd7e5a485e138bc891999d14f981d75771761fc9ce57ebb5c635e9f"
 _COMPOSER_QUOTA_MODULE_SHA256 = "1589d3e46b329b32619a87ccb9b984e5bf57b3d782d3602d2097b7fb6647c9db"
 _STORAGE_READ_HOP_FINGERPRINT = "2a7323eaf645d96a"
+# Creation delegates to a public validator in the same module. Bind both
+# bodies and still require the ordinary strict proof for every connection use.
+_BLOB_CREATION_READ_FINGERPRINT = "69bd1bc6543d0992"
 # Session settings a probe may set on its own connection (P4-D6 family K):
 # ``SET LOCAL <name> = <literal>`` for a CLOSED set of names, and nothing
 # else. The value is scoped to the current transaction, changes no row and
@@ -10263,6 +10347,16 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         if self._is_reviewed_storage_read_hop(call, argument):
             return True
         callee = self._resolvable_private_callee(call)
+        if strict and self.path == "src/elspeth/web/sessions/composer_effect_receipts.py":
+            caller = self._enclosing_function(call)
+            if (
+                caller is not None
+                and caller.name == "validate_blob_creation_origin"
+                and isinstance(call.func, ast.Name)
+                and call.func.id == "validate_effect_origin"
+                and self._connection_reach_fingerprint(caller) == _BLOB_CREATION_READ_FINGERPRINT
+            ):
+                callee = self._local_callable_definition(call)
         if callee is None:
             imported = self._resolvable_imported_callee(call)
             if imported is None:
@@ -12960,7 +13054,6 @@ def test_blob_service_writers_are_exactly_bound_to_the_blob_mutation_authority()
         "_finalize_reserved_blob",
         "_discard_nonidempotent_reservation",
         "reconcile_inline_custody_publications",
-        "persist_inline_custody_blob_on_connection",
         "BlobServiceImpl._delete_fork_blob_row_locked",
         "BlobServiceImpl._finalize_registered_fork_blob_deletion",
         "BlobServiceImpl._cleanup_blobs_for_fork_sync",
@@ -13011,12 +13104,11 @@ def test_blob_service_writers_are_exactly_bound_to_the_blob_mutation_authority()
     }
     writes = [site for site in scanned if site.table in blob_tables]
     reviewed_writes = [site for site in _REVIEWED_WRITERS if site.path in {service_path, composer_path} and site.table in blob_tables]
-    assert len(writes) == len(reviewed_writes) == 7
+    assert len(writes) == len(reviewed_writes) == 6
     assert {(site.path, site.symbol, site.table, site.operation) for site in writes} == {
         (service_path, "_insert_pending_blob_row", "blobs", "insert"),
         (service_path, "_finalize_reserved_blob", "blobs", "update"),
         (service_path, "_discard_nonidempotent_reservation", "blobs", "delete"),
-        (service_path, "persist_inline_custody_blob_on_connection", "blobs", "update"),
         (
             service_path,
             "BlobServiceImpl._delete_fork_blob_row_locked",
@@ -13134,6 +13226,7 @@ def test_blob_custody_read_connection_admissions_are_exact_and_not_mutation_auth
     root = _repo_root()
     path = "src/elspeth/web/blobs/service.py"
     symbols = {
+        "BlobServiceImpl._delete_blob_with_ledger",
         "BlobServiceImpl._locked_blob_row_for_read",
         "BlobServiceImpl._persist_fenced_blob_record._sync",
         "BlobServiceImpl.delete_blob._sync",
@@ -13142,10 +13235,13 @@ def test_blob_custody_read_connection_admissions_are_exact_and_not_mutation_auth
     }
     live = [site for site in scan_production_writers([root / path], anchor=root) if site.symbol in symbols]
     reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == path and site.symbol in symbols]
-    # Four custody-only caller sites moved with their wrapper to locking.py;
-    # the error-staging SELECT remains the sole local read acquisition.
-    assert len(live) == len(reviewed) == 1
-    assert {site.symbol for site in live} == {"BlobServiceImpl._stage_output_blob_error_and_remove_bytes"}
+    assert len(live) == len(reviewed) == 4
+    assert {site.symbol for site in live} == {
+        "BlobServiceImpl._delete_blob_with_ledger",
+        "BlobServiceImpl._persist_fenced_blob_record._sync",
+        "BlobServiceImpl.delete_blob._sync",
+        "BlobServiceImpl._stage_output_blob_error_and_remove_bytes",
+    }
     assert subtract_reviewed_read_identities(live, reviewed) == ([], [])
     assert reviewed_read_connection_policy_violations(reviewed) == []
     for site in reviewed:
@@ -13174,7 +13270,17 @@ def test_blob_custody_read_admissions_reject_injected_production_mutations_and_e
     original = (_repo_root() / relative).read_text()
     source = tmp_path / relative
     source.parent.mkdir(parents=True)
+    peer = "src/elspeth/web/sessions/composer_effect_receipts.py"
+    (tmp_path / peer).parent.mkdir(parents=True)
+    peer_source = (_repo_root() / peer).read_text()
+    (tmp_path / peer).write_text(peer_source)
+    source.write_text(original)
+    clean = scan_production_writers([source], anchor=tmp_path)
     cases = (
+        (
+            "BlobServiceImpl._delete_blob_with_ledger",
+            "            validate_effect_origin(connection, context, origin)\n",
+        ),
         (
             "BlobServiceImpl._persist_fenced_blob_record._sync",
             "                self._reconcile_abandoned_creations_locked(session_operation_context)\n",
@@ -13199,8 +13305,16 @@ def test_blob_custody_read_admissions_reject_injected_production_mutations_and_e
     for symbol, marker in cases:
         assert original.count(marker) == 1
         reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == relative and site.symbol == symbol]
-        baseline = [site for site in scan_production_writers([_repo_root() / relative], anchor=_repo_root()) if site.symbol == symbol]
-        assert len(reviewed) == (1 if symbol == "BlobServiceImpl._stage_output_blob_error_and_remove_bytes" else 0)
+        baseline = [site for site in clean if site.symbol == symbol]
+        assert len(reviewed) == int(
+            symbol
+            in {
+                "BlobServiceImpl._delete_blob_with_ledger",
+                "BlobServiceImpl._persist_fenced_blob_record._sync",
+                "BlobServiceImpl.delete_blob._sync",
+                "BlobServiceImpl._stage_output_blob_error_and_remove_bytes",
+            }
+        )
         assert subtract_reviewed_read_identities(baseline, reviewed) == ([], [])
         indent = marker[: len(marker) - len(marker.lstrip())]
         for effect in (
@@ -13223,6 +13337,17 @@ def test_blob_custody_read_admissions_reject_injected_production_mutations_and_e
                 escapes = [site for site in remaining if site.operation == "write_connection" and site.connection_escape]
                 assert escapes
                 assert connection_authority_violations(escapes) == escapes
+
+    # Keep the acquisition unchanged and vary only the transitive read helper.
+    source.write_text(original)
+    marker = "    fence = context.fence\n"
+    assert peer_source.count(marker) == 1
+    (tmp_path / peer).write_text(peer_source.replace(marker, "    context.connection = conn\n" + marker))
+    symbol = "BlobServiceImpl._persist_fenced_blob_record._sync"
+    changed = [site for site in scan_production_writers([source], anchor=tmp_path) if site.symbol == symbol]
+    assert len(changed) == 1
+    assert changed[0].connection_escape
+    assert connection_authority_violations(changed) == changed
 
 
 @pytest.mark.parametrize(

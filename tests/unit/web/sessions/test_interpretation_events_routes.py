@@ -1441,7 +1441,7 @@ def _insert_auto_event(
                 session_id=str(session_id),
                 composition_state_id=None,
                 affected_node_id=None,
-                tool_call_id=None,
+                tool_call_id=f"call_capped_{uuid4()}" if source is InterpretationSource.AUTO_INTERPRETED_NO_SURFACES else None,
                 user_term=None,
                 llm_draft=None,
                 accepted_value=None,

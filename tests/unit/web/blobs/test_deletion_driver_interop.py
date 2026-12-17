@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import select, update
 
 from elspeth.contracts.blobs import BlobIntegrityError
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -15,6 +16,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.tools import execute_tool
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.models import blob_deletion_cleanups_table, blobs_table
+from tests.helpers.composer_effect_origins import composer_origin, effect_binder
 from tests.helpers.session_fences import seed_live_compose_context
 from tests.unit.web.blobs import test_service as service_fixtures
 from tests.unit.web.blobs.test_service_fencing import _insert_session
@@ -58,6 +60,7 @@ async def test_deletion_retry_crosses_authoring_surfaces(
         b"foreign custody",
         "text/csv",
         session_operation_context=foreign_context,
+        origin=UserRequest(),
     )
     neighbor = await blob_service.create_blob(
         session_id,
@@ -65,6 +68,7 @@ async def test_deletion_retry_crosses_authoring_surfaces(
         b"same-session neighbor",
         "text/csv",
         session_operation_context=compose_context,
+        origin=UserRequest(),
     )
     record = await blob_service.create_blob(
         session_id,
@@ -72,6 +76,7 @@ async def test_deletion_retry_crosses_authoring_surfaces(
         b"retained deletion bytes",
         "text/csv",
         session_operation_context=compose_context,
+        origin=UserRequest(),
     )
     original_unlink = Path.unlink
     injected = False
@@ -89,6 +94,7 @@ async def test_deletion_retry_crosses_authoring_surfaces(
             session_engine=db_engine,
             session_id=str(session_id),
             data_dir=str(tmp_path),
+            effect_origin=effect_binder(db_engine, compose_context, "delete_blob", None),
             session_operation_context=compose_context,
             session_operation_authority=blob_service._session_operation_authority,
         )
@@ -104,7 +110,7 @@ async def test_deletion_retry_crosses_authoring_surfaces(
         faults.setattr(Path, "unlink", fail_tombstone_unlink)
         with pytest.raises(OSError, match="postcommit purge"):
             if producer == "service":
-                await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+                await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
             else:
                 composer_delete()
     assert injected
@@ -138,7 +144,11 @@ async def test_deletion_retry_crosses_authoring_surfaces(
             if producer == "service":
                 composer_delete()
             else:
-                await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+                await blob_service.delete_blob(
+                    record.id,
+                    session_operation_context=compose_context,
+                    origin=composer_origin(db_engine, compose_context, "delete_blob", None),
+                )
         with db_engine.connect() as connection:
             assert connection.execute(select(blob_deletion_cleanups_table)).one() == corrupted
         assert Path(cleanup.tombstone_path).read_bytes() == expected_tombstone_bytes
@@ -148,7 +158,11 @@ async def test_deletion_retry_crosses_authoring_surfaces(
             assert result.success
             assert result.data == {"blob_id": str(record.id), "deleted": True}
         else:
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(
+                record.id,
+                session_operation_context=compose_context,
+                origin=composer_origin(db_engine, compose_context, "delete_blob", None),
+            )
 
         assert not Path(cleanup.tombstone_path).exists()
         assert list(Path(record.storage_path).parent.iterdir()) == [Path(neighbor.storage_path)]

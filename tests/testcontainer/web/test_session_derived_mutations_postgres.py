@@ -16,6 +16,7 @@ from tests.fixtures.identities import ensure_test_identity
 
 from elspeth.contracts.blobs import blob_record_snapshot_hash
 from elspeth.contracts.blobs_inline import ResolvedBlobContent
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, ProposalAcceptance, UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.coordination.audit_access_log_authority import RepositoryAuditAccessLogAuthority
@@ -214,7 +215,7 @@ def test_postgres_blob_effect_receipt_commits_atomically_with_replacement_metada
             staging_path=f"{expected.storage_path}.{replacement_id}.stage",
             backup_path=f"{expected.storage_path}.{replacement_id}.backup",
             max_storage_per_session=100,
-            accepting_proposal_id=proposal_id,
+            origin=ProposalAcceptance(proposal_id),
         ),
     )
     staged = repository.mutate(
@@ -244,7 +245,8 @@ def test_postgres_blob_effect_receipt_commits_atomically_with_replacement_metada
             lambda transaction: transaction.blobs.commit_blob_replacement(
                 plan=staged,
                 max_storage_per_session=100,
-                accepting_proposal_id=proposal_id,
+                origin=ProposalAcceptance(proposal_id),
+                effect_arguments=EffectArgumentsDigest.empty(),
                 on_metadata_commit=None,
             ),
         )
@@ -261,7 +263,8 @@ def test_postgres_blob_effect_receipt_commits_atomically_with_replacement_metada
         lambda transaction: transaction.blobs.commit_blob_replacement(
             plan=staged,
             max_storage_per_session=100,
-            accepting_proposal_id=proposal_id,
+            origin=ProposalAcceptance(proposal_id),
+            effect_arguments=EffectArgumentsDigest.empty(),
             on_metadata_commit=None,
         ),
     )
@@ -620,7 +623,7 @@ def test_postgres_replacement_and_deletion_race_admits_exactly_one_recoverable_l
                     staging_path=str(staging),
                     backup_path=str(backup),
                     max_storage_per_session=1024,
-                    accepting_proposal_id=None,
+                    origin=UserRequest(),
                 ),
             )
         except AuditIntegrityError:
@@ -639,7 +642,7 @@ def test_postgres_replacement_and_deletion_race_admits_exactly_one_recoverable_l
                     expected_file_present=True,
                     expected_file_size=expected.size_bytes,
                     expected_file_hash=expected.content_hash,
-                    accepting_proposal_id=None,
+                    origin=UserRequest(),
                 ),
             )
         except AuditIntegrityError:

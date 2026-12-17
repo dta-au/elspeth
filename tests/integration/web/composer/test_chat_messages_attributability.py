@@ -35,6 +35,7 @@ from sqlalchemy import insert, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest
 from elspeth.contracts.enums import CreationModality
 from elspeth.web.composer.tools import _persist_prepared_blob_create, _prepare_blob_create
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
@@ -42,6 +43,7 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import composer_origin
 from tests.helpers.session_fences import fenced_operation_context
 
 
@@ -103,6 +105,13 @@ def _session_with_user_message_and_blob(tmp_path: Path) -> tuple[Any, str, str]:
     with fenced_operation_context(engine, session_id) as context:
         quota_error = _persist_prepared_blob_create(
             prepared,
+            origin=composer_origin(engine, context, "create_blob", prepared.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest.create_blob(
+                filename=prepared.filename,
+                mime_type=prepared.mime_type,
+                content=prepared.content_bytes.decode(),
+                description=prepared.description,
+            ),
             session_engine=engine,
             session_id=session_id,
             session_operation_context=context,
