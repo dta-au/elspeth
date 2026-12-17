@@ -333,6 +333,8 @@ export function ChatPanelContent({
   } = composer;
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const previousScrollSessionIdRef = useRef(activeSessionId);
+  const instantFollowPendingRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   // The docked chrome's scroll container (.chat-panel-dock) — named so the
   // proposal-arrival reveal can scroll IT, and only it. Mutable (| null)
@@ -422,17 +424,17 @@ export function ChatPanelContent({
       : [];
   }, [chatTurns, isComposing]);
 
-  const scrollTranscriptToEnd = useCallback(() => {
+  const scrollTranscriptToEnd = useCallback((behavior: ScrollBehavior) => {
     const container = scrollContainerRef.current;
     if (container === null) return;
     container.scrollTo({
       top: container.scrollHeight,
-      behavior: preferredScrollBehavior(),
+      behavior,
     });
   }, []);
 
   function scrollToBottom() {
-    scrollTranscriptToEnd();
+    scrollTranscriptToEnd(preferredScrollBehavior());
     setShowScrollButton(false);
   }
 
@@ -533,6 +535,10 @@ export function ChatPanelContent({
 
   // Reset the reused scroll container before following the new transcript.
   useEffect(() => {
+    if (previousScrollSessionIdRef.current !== activeSessionId) {
+      previousScrollSessionIdRef.current = activeSessionId;
+      instantFollowPendingRef.current = true;
+    }
     const container = scrollContainerRef.current;
     if (container) container.scrollTop = 0;
     setShowScrollButton(false);
@@ -550,7 +556,9 @@ export function ChatPanelContent({
   useEffect(() => {
     if (messages.length === 0 && !isComposing) return;
     if (showScrollButton) return;
-    scrollTranscriptToEnd();
+    // Jump on the first follow so scroll events never see an in-between offset.
+    scrollTranscriptToEnd(instantFollowPendingRef.current ? "auto" : preferredScrollBehavior());
+    instantFollowPendingRef.current = false;
   }, [activeSessionId, messages, isComposing, showScrollButton, scrollTranscriptToEnd]);
 
   // Return focus to input when composing ends only if focus stayed in the
@@ -940,7 +948,7 @@ export function ChatPanelContent({
       // Explicit send means user has returned to live conversation —
       // force-scroll to bottom and resume auto-scroll.
       setShowScrollButton(false);
-      scrollTranscriptToEnd();
+      scrollTranscriptToEnd(preferredScrollBehavior());
     },
     [sendMessage, scrollTranscriptToEnd],
   );
@@ -1281,7 +1289,7 @@ export function ChatPanelContent({
 
         {/* Scroll-to-bottom button — sibling of the scrolling element, so it
             floats over the messages instead of scrolling away with them. */}
-        {messages.length > 0 && showScrollButton && (
+        {showScrollButton && (
           <Button
             onClick={scrollToBottom}
             aria-label="Scroll to bottom"

@@ -3709,6 +3709,75 @@ describe("ChatPanel jump-to-latest pill (elspeth-4ad68a3769)", () => {
     expect(scroll.scrollTop).toBe(300);
   });
 
+  it("follows instantly when switching from a scrolled-up transcript to a loaded one", () => {
+    const { scroll } = renderScrolledUpPanel();
+    expect(screen.getByRole("button", { name: "Scroll to bottom" })).toBeInTheDocument();
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
+
+    act(() => {
+      useSessionStore.setState({
+        activeSessionId: "session-2",
+        sessions: [session, { ...session, id: "session-2" }],
+        messages: [{ ...message("user-2", "user", "Check the pipeline"), session_id: "session-2" }],
+      });
+    });
+
+    expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "auto" });
+  });
+
+  it("follows instantly when messages load after switching to an empty transcript", () => {
+    const { scroll } = renderScrolledUpPanel();
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
+
+    act(() => {
+      useSessionStore.setState({
+        activeSessionId: "session-2",
+        sessions: [session, { ...session, id: "session-2" }],
+        messages: [],
+      });
+    });
+    expect(scrollTo).not.toHaveBeenCalled();
+
+    act(() => {
+      useSessionStore.setState({
+        messages: [{ ...message("user-2", "user", "Check the pipeline"), session_id: "session-2" }],
+      });
+    });
+
+    expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "auto" });
+  });
+
+  it("follows a later message smoothly while at the end of the same transcript", () => {
+    const { scroll } = renderScrolledUpPanel();
+    act(() => {
+      useSessionStore.setState({
+        activeSessionId: "session-2",
+        sessions: [session, { ...session, id: "session-2" }],
+        messages: [{ ...message("user-2", "user", "Check the pipeline"), session_id: "session-2" }],
+      });
+    });
+    expect(scroll.scrollTop).toBe(scroll.scrollHeight);
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
+    vi.spyOn(scroll, "scrollHeight", "get").mockReturnValue(1400);
+
+    act(() => {
+      useSessionStore.setState(({ messages }) => ({
+        messages: [...messages, { ...message("assistant-2", "assistant", "Done."), session_id: "session-2" }],
+      }));
+    });
+
+    expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "smooth" });
+  });
+
+  it("scrolls smoothly when the jump-to-latest button is clicked", () => {
+    const { scroll } = renderScrolledUpPanel();
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
+
+    fireEvent.click(screen.getByRole("button", { name: "Scroll to bottom" }));
+
+    expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "smooth" });
+  });
+
   it("scrolls the transcript BY NAME, never by walking ancestors", () => {
     // This assertion is the whole defect, so it is worth stating plainly:
     // scrollIntoView scrolls every scrollable ancestor of its target, and
