@@ -3922,6 +3922,14 @@ describe("ChatPanel jump-to-latest pill (elspeth-4ad68a3769)", () => {
     // The dock only settles the budget if the composer is OUTSIDE it: a
     // .chat-input that shrank with the dock would be squeezed away instead of
     // pushed away — the same operator-facing loss by a different route.
+    // A turn in progress mounts the composing indicator, so its placement is checked.
+    (useComposer as ReturnType<typeof vi.fn>).mockReturnValue({
+      sendMessage: vi.fn(),
+      retryMessage: vi.fn(),
+      isComposing: true,
+      compositionState: null,
+      error: null,
+    });
     const { container } = renderScrolledUpPanel();
 
     const panel = container.querySelector<HTMLElement>("#chat-main");
@@ -3949,7 +3957,8 @@ describe("ChatPanel jump-to-latest pill (elspeth-4ad68a3769)", () => {
     // one that grows without bound (its details default OPEN on a terminal
     // phase), so it is the load-bearing member of the group.
     const indicator = panel!.querySelector(".composing-indicator");
-    if (indicator !== null) expect(dock!.contains(indicator)).toBe(true);
+    expect(indicator).not.toBeNull();
+    expect(dock!.contains(indicator)).toBe(true);
   });
 });
 
