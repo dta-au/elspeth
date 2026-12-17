@@ -168,8 +168,8 @@ class _HintedTransform:
                 issue_code=None,
                 summary="A transform with discovery-time hints.",
                 composer_hints=(
-                    "First imperative.",
-                    "Second imperative.",
+                    ComposerHint("First imperative.", frozenset()),
+                    ComposerHint("Second imperative.", frozenset()),
                 ),
             )
         return None

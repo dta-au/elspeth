@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import Any, get_type_hints
+from typing import Any, cast, get_type_hints
 
 import pytest
 
@@ -52,7 +52,6 @@ class TestPluginAssistanceSecretHygiene:
         [
             ("summary", "Fetch https://example.test/private.csv before configuring the plugin.", "raw URL"),
             ("suggested_fixes", ("Set Authorization: Bearer sk-testsecret1234567890.",), "credential"),
-            ("composer_hints", ("Read /home/alice/private/input.csv and copy the headers.",), "file path"),
             ("summary", "Provider failed with BadRequestError: API key abc123 was rejected.", "exception string"),
         ],
     )
@@ -66,6 +65,10 @@ class TestPluginAssistanceSecretHygiene:
 
         with pytest.raises(ValueError, match=match):
             PluginAssistance(**kwargs)  # type: ignore[arg-type]
+
+    def test_composer_hint_text_rejects_a_file_path(self) -> None:
+        with pytest.raises(ValueError, match="file path"):
+            ComposerHint("Read /home/alice/private/input.csv and copy the headers.", frozenset())
 
     @pytest.mark.parametrize(
         ("kwargs", "match"),
@@ -93,7 +96,7 @@ class TestPluginAssistanceSecretHygiene:
             plugin_name="llm",
             issue_code=None,
             summary="Call an LLM provider on each row and write the response into a field.",
-            composer_hints=("Use api_key_secret to name a configured secret; never paste a raw key.",),
+            composer_hints=(ComposerHint("Use api_key_secret to name a configured secret; never paste a raw key.", frozenset()),),
             examples=(example,),
         )
 
@@ -146,7 +149,7 @@ class TestPluginAssistanceFreeze:
         suggested = ["fix-a", "fix-b"]
         examples = [PluginAssistanceExample(title="t")]
         annotated = ComposerHint("Read the source.", frozenset({"inspect_source"}))
-        hints = ["hint-a", annotated]
+        hints = [annotated]
         assistance = PluginAssistance(
             plugin_name="p",
             issue_code=None,
@@ -157,15 +160,25 @@ class TestPluginAssistanceFreeze:
         )
         assert isinstance(assistance.suggested_fixes, tuple)
         assert isinstance(assistance.examples, tuple)
-        assert assistance.composer_hints == (ComposerHint("hint-a"), annotated)
+        assert assistance.composer_hints == (annotated,)
         # Mutating the original list MUST NOT affect the frozen field.
         suggested.append("fix-c")
+        hints.clear()
         assert "fix-c" not in assistance.suggested_fixes
+        assert assistance.composer_hints == (annotated,)
+
+    def test_constructor_accepts_a_tuple_of_composer_hints(self) -> None:
+        hint = ComposerHint("Read the source.", frozenset({"inspect_source"}))
+        assert PluginAssistance("p", None, "Summary", composer_hints=(hint,)).composer_hints == (hint,)
+
+    def test_constructor_refuses_a_plain_string_hint(self) -> None:
+        with pytest.raises(TypeError, match="must contain only ComposerHint"):
+            PluginAssistance("p", None, "Summary", composer_hints=cast(Any, ("plain text",)))
 
     def test_stored_composer_hints_have_the_normalized_type(self) -> None:
         assert get_type_hints(PluginAssistance)["composer_hints"] == tuple[ComposerHint, ...]
 
     def test_constructor_refuses_an_invalid_composer_hint_entry(self) -> None:
         kwargs: dict[str, Any] = {"composer_hints": (False,)}
-        with pytest.raises(TypeError, match="composer hint must have text and requires_tools"):
+        with pytest.raises(TypeError, match="must contain only ComposerHint"):
             PluginAssistance("p", None, "Summary", **kwargs)

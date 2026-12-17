@@ -28,7 +28,8 @@ def test_csv_source_hints_declare_tool_requirements() -> None:
     assert assistance is not None
     assert type(assistance.composer_hints[2]) is not str
     assert assistance.composer_hints[2].requires_tools == frozenset({"inspect_source"})
-    assert assistance.composer_hints[6].requires_tools == frozenset()
+    assert assistance.composer_hints[6].requires_tools == frozenset({"inspect_source"})
+    assert assistance.composer_hints[7].requires_tools == frozenset()
 
 
 @pytest.mark.parametrize(
@@ -100,7 +101,7 @@ def test_catalog_keeps_full_hints_with_annotations() -> None:
     assert len(card.composer_hints) >= 21
     assert type(card.composer_hints[2]) is not str
     assert card.composer_hints[2].requires_tools == frozenset({"inspect_source"})
-    assert card.composer_hints[12].requires_tools == frozenset({"request_interpretation_review"})
+    assert card.composer_hints[13].requires_tools == frozenset({"request_interpretation_review"})
 
 
 def test_request_projection_drops_unoffered_hint_and_preserves_stored_bytes() -> None:
@@ -126,7 +127,7 @@ def test_request_projection_drops_unoffered_hint_and_preserves_stored_bytes() ->
     projected = module.project_request_messages(messages, frozenset({"inspect_source"}))
     hints = json.loads(projected[0]["content"])["data"]["composer_hints"]
     assert card.composer_hints[2].text in hints
-    omitted = card.composer_hints[12]
+    omitted = card.composer_hints[13]
     assert omitted.requires_tools == frozenset({"request_interpretation_review"})
     assert omitted.to_wire() in json.loads(stored_bytes)["data"]["composer_hints"]
     assert omitted.text not in hints
@@ -163,7 +164,8 @@ def test_recovery_reply_quotes_projected_copy_and_preserves_stored_event() -> No
     quoted_records = [record for message in reply for record in _reply_only_protocol_records(message["content"])]
     [quoted_tool] = [record for record in quoted_records if record["role"] == "tool"]
     hints = json.loads(quoted_tool["content"])["data"]["composer_hints"]
-    assert card.composer_hints[6].text in hints
+    assert card.composer_hints[7].text in hints
+    assert card.composer_hints[6].text not in hints
     assert card.composer_hints[2].text not in hints
     assert stored_event["content"] == event_bytes
 

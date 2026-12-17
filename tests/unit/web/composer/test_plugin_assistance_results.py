@@ -12,7 +12,7 @@ import pytest
 
 from elspeth.composer_mcp.server import _dispatch_tool
 from elspeth.contracts.errors import FrameworkBugError
-from elspeth.contracts.plugin_assistance import PluginAssistance, PluginAssistanceExample
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance, PluginAssistanceExample
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
@@ -56,7 +56,7 @@ def test_assistance_producer_output_keeps_order_and_open_examples(tmp_path: Path
             PluginAssistanceExample("Example é", before={"open/key": (None, True, {"nested": 2.5}), "another-option": 7}),
             PluginAssistanceExample("Empty versus absent", after={}),
         ),
-        composer_hints=("Consider the second example.",),
+        composer_hints=(ComposerHint("Consider the second example.", frozenset()),),
     )
     with (
         patch.object(plugin_class, "get_agent_assistance", autospec=True, return_value=original if published else None),

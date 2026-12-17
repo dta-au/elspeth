@@ -1708,9 +1708,18 @@ class OperatorProfileRegistry:
                 issue_code=full_assistance.issue_code,
                 summary="Read bounded CSV, JSON-array, or JSONL rows through an operator-approved S3 source profile.",
                 composer_hints=(
-                    "Select an available profile and provide a canonical relative object key.",
-                    "Choose the parser, schema, and validation-failure routing for the selected object.",
-                    "Use a different approved profile when the object belongs to a different operator-managed location.",
+                    ComposerHint(
+                        "Select an available profile and provide a canonical relative object key.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose the parser, schema, and validation-failure routing for the selected object.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use a different approved profile when the object belongs to a different operator-managed location.",
+                        frozenset(),
+                    ),
                 ),
             )
         if type(resolver) is _TextractProfileResolver:
@@ -1719,9 +1728,18 @@ class OperatorProfileRegistry:
                 issue_code=full_assistance.issue_code,
                 summary="Analyze S3-backed documents asynchronously through an operator-approved Textract document profile.",
                 composer_hints=(
-                    "Select an available profile; the server supplies the private document storage binding.",
-                    "Rows carry relative object keys in key_field; choose feature_types and map at least one output field.",
-                    "The bound document location is verified against the deployment before analysis starts.",
+                    ComposerHint(
+                        "Select an available profile; the server supplies the private document storage binding.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Rows carry relative object keys in key_field; choose feature_types and map at least one output field.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The bound document location is verified against the deployment before analysis starts.",
+                        frozenset(),
+                    ),
                 ),
             )
         if type(resolver) is _AzureSearchProfileResolver:
@@ -1730,9 +1748,18 @@ class OperatorProfileRegistry:
                 issue_code=full_assistance.issue_code,
                 summary="Azure RAG: retrieve ranked, cited chunks from an Azure AI Search index through an operator-approved profile.",
                 composer_hints=(
-                    "Select an available profile; the server supplies the private search service binding.",
-                    "Name an index the chosen profile admits; the profile description lists them.",
-                    "field_content and field_id name INDEX fields; pair the output with an llm transform that reads {output_prefix}__rag_context.",
+                    ComposerHint(
+                        "Select an available profile; the server supplies the private search service binding.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Name an index the chosen profile admits; the profile description lists them.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "field_content and field_id name INDEX fields; pair the output with an llm transform that reads {output_prefix}__rag_context.",
+                        frozenset(),
+                    ),
                 ),
             )
         return full_assistance
