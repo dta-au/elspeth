@@ -657,7 +657,7 @@ class FileInject(BaseTransform):
     name = "file_inject"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:253b0b852b323aca"
+    source_file_hash: str | None = "sha256:112ddf102ec918b8"
     config_model = FileInjectConfig
     passes_through_input = True
     usage_when_to_use: str = (
@@ -772,10 +772,14 @@ class FileInject(BaseTransform):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "In the composer an entry's content must be a file the user uploaded; anything else is refused. "
-                        "Do not use create_blob to supply file_inject content, and do not write literal text into "
-                        "content. If the user has not uploaded the text, tell them to save it as a file and upload it.",
+                        "Do not use create_blob to supply file_inject content.",
                         frozenset({"create_blob"}),
+                    ),
+                    ComposerHint(
+                        "In the composer an entry's content must be a file the user uploaded; anything else is refused, "
+                        "so do not write literal text into content. If the user has not uploaded the text, tell them "
+                        "to save it as a file and upload it.",
+                        frozenset(),
                     ),
                     ComposerHint(
                         "Then find the ready upload with list_blobs and get_blob_metadata.",

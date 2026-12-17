@@ -1275,7 +1275,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9ba8a997c3a801ea"
+    source_file_hash: str | None = "sha256:e200ca8dbfd9473b"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -2228,7 +2228,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                     ),
                     ComposerHint(
                         "The backend automatically stages and surfaces llm_prompt_template reviews; do not author or request that review. Keep the authored prompt exact for user review.",
-                        frozenset({"request_interpretation_review"}),
+                        frozenset(),
                     ),
                     ComposerHint(
                         "When you author LLM judgment semantics — a scoring scale, rubric, category meaning, threshold, signal weighting, cutoff, comparison set, or subjective criterion definition — stage a vague_term review on the LLM node before set_pipeline.",
@@ -2236,7 +2236,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                     ),
                     ComposerHint(
                         "Measurable adjectives are not exempt: if the user gives the metric/cutoff, use it; if you choose a cutoff such as 'over 6 ft' or a ranking rule such as 'top quartile', review that authored threshold semantics.",
-                        frozenset({"request_interpretation_review"}),
+                        frozenset(),
                     ),
                     ComposerHint(
                         "Prompt-template review is not enough for authored judgment semantics: put the vague_term requirement in interpretation_requirements before set_pipeline for the rubric, definition, threshold, or category semantics; the backend owns the raw-prompt review.",
@@ -2244,19 +2244,19 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                     ),
                     ComposerHint(
                         "Use a stable user_term preserving the user's criterion phrase, not the whole task phrase; for an adjective embedded in prose, use the adjective or noun phrase that names the criterion.",
-                        frozenset({"request_interpretation_review"}),
+                        frozenset(),
                     ),
                     ComposerHint(
                         "llm_draft must equal the semantics you wrote; only an llm_prompt_template review is incomplete.",
-                        frozenset({"request_interpretation_review"}),
+                        frozenset(),
                     ),
                     ComposerHint(
                         "When repairing or upserting an LLM node, repeat the review preflight; carry forward existing pending LLM interpretation requirements and add missing vague_term or prompt shield requirements before stopping.",
-                        frozenset({"upsert_node"}),
+                        frozenset(),
                     ),
                     ComposerHint(
                         "Do not stop by saying the rubric is part of the reviewed prompt. If you wrote the scale, label meanings, thresholds, cutoff, comparison rule, tie break, or signals, add the separate vague_term requirement and request its review.",
-                        frozenset({"request_interpretation_review"}),
+                        frozenset(),
                     ),
                     ComposerHint(
                         "If the prompt asks the model to return a score, rating, rank, class, or pass/fail result, that output shape is authored judgement semantics when you chose the scale, class meaning, threshold, or ranking rule.",
@@ -2264,11 +2264,11 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                     ),
                     ComposerHint(
                         "Objective extraction such as identifying primary colours used does not by itself need a vague_term review unless you add subjective scoring, ranking, thresholds, or category semantics.",
-                        frozenset({"request_interpretation_review"}),
+                        frozenset(),
                     ),
                     ComposerHint(
                         "For how <adjective> phrasing, use the adjective itself as user_term unless the user supplied a more specific criterion phrase; do not use the whole how-phrase.",
-                        frozenset({"request_interpretation_review"}),
+                        frozenset(),
                     ),
                     ComposerHint(
                         "Token-usage and model-ID fields are appended automatically as <response_field>_usage / _model — don't hand-add them.",

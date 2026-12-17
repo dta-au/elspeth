@@ -329,7 +329,7 @@ class FieldMapper(BaseTransform):
     determinism = Determinism.DETERMINISTIC
     preserves_input_values = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f06685eef6154e93"
+    source_file_hash: str | None = "sha256:48b6f5e09617bda3"
     config_model = FieldMapperConfig
     usage_when_to_use: str = (
         "Use to rename, select, or drop known row fields into a stable downstream shape, including "
@@ -1004,7 +1004,7 @@ class FieldMapper(BaseTransform):
                     ),
                     ComposerHint(
                         "For scraped-content cleanup review, use user_term 'drop_raw_html_fields' even when the configured raw body field is named content, html, raw_html, or another page-body field.",
-                        frozenset({"request_interpretation_review"}),
+                        frozenset(),
                     ),
                     ComposerHint(
                         "When field_mapper implements a cleanup, retention, drop, or output-shaping choice that the user did not spell out mechanically, stage a pipeline_decision interpretation requirement on that field_mapper node before set_pipeline.",
