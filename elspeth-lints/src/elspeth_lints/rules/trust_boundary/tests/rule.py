@@ -434,6 +434,7 @@ def scan_root(
         allowlist_dir=allowlist_dir,
         governance_emitted_dirs=governance_emitted_dirs,
         emit_allowlist_governance=emit_allowlist_governance,
+        root=root,
     )
 
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
+import os
 from pathlib import Path
 
 from elspeth_lints.core.allowlist import Allowlist, AllowlistBudgetViolation, AllowlistEntry, PerFileRule
@@ -69,7 +71,31 @@ def allowlist_governance_findings_for_root(
     """
     if not enabled or not _governance_applies_to_root(root, allowlist_dir, allowlist_dir_override=allowlist_dir_override):
         return []
-    return allowlist_governance_findings(allowlist, allowlist_dir, emitted_dirs=emitted_dirs)
+    return repo_relative_governance_paths(
+        allowlist_governance_findings(allowlist, allowlist_dir, emitted_dirs=emitted_dirs), root=root, allowlist_dir=allowlist_dir
+    )
+
+
+def repo_relative_governance_paths(findings: list[Finding], *, root: Path, allowlist_dir: Path) -> list[Finding]:
+    """Report governance findings' allowlist paths relative to the scanned repository.
+
+    Every other rule reports a relative path, so an absolute allowlist path carries the local checkout root into
+    reports and makes findings from two trees differ only by that root. The base is the deepest directory that
+    holds both the scan root and the allowlist directory (the repository for ``src/elspeth`` and
+    ``config/cicd/...``). A path outside that base, or a base that is the filesystem root, is left as it is.
+    """
+    base = Path(os.path.commonpath([root.resolve(), allowlist_dir.resolve()]))
+    if base == Path(base.anchor):
+        return findings
+    relative: list[Finding] = []
+    for finding in findings:
+        try:
+            path = Path(finding.file_path).resolve().relative_to(base).as_posix()
+        except ValueError:
+            relative.append(finding)
+            continue
+        relative.append(dataclasses.replace(finding, file_path=path))
+    return relative
 
 
 def _governance_applies_to_root(
