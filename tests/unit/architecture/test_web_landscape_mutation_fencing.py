@@ -14573,7 +14573,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # 6f8ac51139..e9c13618ff moves synchronous from NORMAL to FULL in the connect
     # listener and both invariant tuples. Locked EMPTY admission, occupancy and stamping are unchanged.
     # Landscape startup failure now closes resources around the existing schema checks.
-    "src/elspeth/core/landscape/database.py": "edbdbec476aed43466e981a58ba839bd963502bc83dee2bce3b958ad4ca6a175",
+    # The payload ledger tables add their schema and trigger validation; EMPTY admission and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "a96b44bea48f96648731d83d90e77bb269caf1e5c0567b1cb69f7929c494b2fe",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -16231,7 +16232,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # 6f8ac51139..e9c13618ff moves synchronous from NORMAL to FULL in the connect listener
     # and both invariant tuples. Deadline guard installation, journal attachment and clock issuance are unchanged.
     # Landscape startup closes engines, cursors and connections on failure.
-    "src/elspeth/core/landscape/database.py": "7173646f5b97dd33ba3087dc907477931c091b885aaa079e69e455b457190375",
+    # Ledger schema and trigger validation preserve empty-target stamping and deadline-guard order.
+    "src/elspeth/core/landscape/database.py": "75463b03d8bbe06738ea39350a49585ae79a3e989069172149a2928e2c907543",
 }
 
 

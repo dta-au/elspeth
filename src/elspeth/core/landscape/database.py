@@ -591,11 +591,25 @@ _REQUIRED_COLUMNS += (
     *(("run_prompt_inputs", column.name) for column in metadata.tables["run_prompt_inputs"].columns),
 )
 
+_PAYLOAD_LEDGER_TABLES = (
+    "payload_store_identity",
+    "payload_namespaces",
+    "payload_digests",
+    "payload_purge_intents",
+    "payload_audit_events",
+    "payload_quarantine",
+)
+_REQUIRED_COLUMNS += tuple((name, column.name) for name in _PAYLOAD_LEDGER_TABLES for column in metadata.tables[name].columns)
+
 # Required foreign keys for audit integrity (Tier 1 trust).
 # Format: (table_name, column_name, referenced_table)
 # Use this only for exact single-column contracts. Run-scoped contracts belong in
 # _REQUIRED_COMPOSITE_FOREIGN_KEYS so stale single-column FKs cannot satisfy them.
 _REQUIRED_FOREIGN_KEYS: tuple[tuple[str, str, str], ...] = (
+    ("payload_namespaces", "store_id", "payload_store_identity"),
+    ("payload_digests", "namespace", "payload_namespaces"),
+    ("payload_purge_intents", "namespace", "payload_namespaces"),
+    ("payload_audit_events", "namespace", "payload_namespaces"),
     ("run_web_plugin_policy", "run_id", "runs"),
     ("validation_errors", "row_id", "rows"),
     ("preflight_results", "run_id", "runs"),
@@ -616,6 +630,15 @@ _REQUIRED_FOREIGN_KEYS: tuple[tuple[str, str, str], ...] = (
 # Required composite foreign keys for run-scoped audit integrity.
 # Format: (table_name, constrained_columns, referenced_table, referenced_columns)
 _REQUIRED_COMPOSITE_FOREIGN_KEYS: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...]], ...] = (
+    *(
+        (
+            "payload_quarantine",
+            ("namespace", "sha256", f"{role}_kind", f"{role}_event_id"),
+            "payload_audit_events",
+            ("namespace", "sha256", "event_kind", "event_id"),
+        )
+        for role in ("original", "repair", "clearance")
+    ),
     # Epoch 24: a token's run is derived from, and must match, its row.
     _EPOCH_24_TOKEN_ROW_RUN_FK,
     ("token_parents", ("token_id", "run_id"), "tokens", ("token_id", "run_id")),
@@ -730,6 +753,18 @@ _FORBIDDEN_FOREIGN_KEYS: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...],
 # Required check constraints for audit integrity.
 # Format: (table_name, constraint_name)
 _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
+    ("payload_store_identity", "ck_payload_store_singleton"),
+    ("payload_namespaces", "ck_payload_namespace_state"),
+    ("payload_namespaces", "ck_payload_namespace_epoch"),
+    ("payload_digests", "ck_payload_digest_sha256"),
+    ("payload_digests", "ck_payload_digest_state"),
+    ("payload_digests", "ck_payload_digest_incarnation"),
+    ("payload_digests", "ck_payload_digest_hint"),
+    ("payload_digests", "ck_payload_deleted_receipt"),
+    ("payload_purge_intents", "ck_payload_intent_ticket"),
+    ("payload_purge_intents", "ck_payload_intent_cooldown"),
+    ("payload_audit_events", "ck_payload_event_kind"),
+    ("payload_quarantine", "ck_payload_quarantine_repair"),
     ("auth_events", "ck_auth_events_event_type"),
     ("auth_events", "ck_auth_events_outcome"),
     ("auth_events", "ck_auth_events_provider"),
@@ -822,6 +857,7 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
 # Required indexes (including partial unique indexes) for audit integrity.
 # Format: (table_name, index_name)
 _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
+    ("payload_quarantine", "ix_payload_quarantine_unresolved"),
     ("auth_events", "ix_auth_events_occurred_at"),
     ("auth_events", "ix_auth_events_type_outcome"),
     ("auth_events", "ix_auth_events_user"),
@@ -873,9 +909,15 @@ _REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyTy
         "trg_audit_export_chunk_immutable": ("audit_export_snapshot_chunks", "fn_audit_export_chunk_immutable", 19),
         "trg_audit_export_chunk_immutable_delete": ("audit_export_snapshot_chunks", "fn_audit_export_chunk_immutable", 11),
         "trg_run_prompt_inputs_no_update": ("run_prompt_inputs", "elspeth_run_prompt_inputs_no_update", 19),
+        **{
+            f"trg_{table}_{action}": (table, f"fn_{table}_guard", bits)
+            for table in _PAYLOAD_LEDGER_TABLES
+            for action, bits in (("update", 19), ("delete", 11))
+        },
     }
 )
 _REQUIRED_TRIGGERS: tuple[str, ...] = tuple(_REQUIRED_POSTGRES_TRIGGERS)
+_REQUIRED_SQLITE_TRIGGERS = (*_REQUIRED_TRIGGERS, *(f"trg_{table}_insert" for table in _PAYLOAD_LEDGER_TABLES))
 
 _POSTGRES_TRIGGER_CATALOG_SQL = (
     "SELECT trigger.tgname, relation.relname, function.proname, trigger.tgtype "
@@ -965,6 +1007,7 @@ def _collect_missing_triggers(connection: Connection) -> list[str]:
     """Check the required physical integrity objects outside table reflection."""
     if connection.dialect.name == "sqlite":
         trigger_names = set(connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'trigger'").scalars())
+        return sorted(set(_REQUIRED_SQLITE_TRIGGERS) - trigger_names)
     else:
         # Catalog inspection also binds triggers for SELECT-only nonowners to
         # their actual relation, function, event, and origin-enabled mode.
@@ -1123,6 +1166,15 @@ def probe_schema_shape(bind: Engine | Connection) -> LandscapeSchemaShape:
 
     if missing_tables or _missing_additive_indexes(inspector, present):
         return LandscapeSchemaShape.INCOMPLETE
+
+    if isinstance(bind, Engine):
+        with bind.connect() as connection:
+            missing_triggers = _collect_missing_triggers(connection)
+    else:
+        missing_triggers = _collect_missing_triggers(bind)
+    if missing_triggers:
+        return LandscapeSchemaShape.DIVERGENT
+
     return LandscapeSchemaShape.MATCHES
 
 
@@ -1874,17 +1926,7 @@ class LandscapeDB:
         if should_validate_triggers:
             with self.engine.connect() as connection:
                 dialect = connection.dialect
-                if dialect.name == "sqlite":
-                    trigger_names = set(connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'trigger'").scalars())
-                else:
-                    trigger_rows = connection.exec_driver_sql(_POSTGRES_TRIGGER_CATALOG_SQL)
-                    trigger_names = {
-                        row.tgname
-                        for row in trigger_rows
-                        if row.tgname in _REQUIRED_POSTGRES_TRIGGERS
-                        and (row.relname, row.proname, row.tgtype) == _REQUIRED_POSTGRES_TRIGGERS[row.tgname]
-                    }
-                missing_triggers = sorted(set(_REQUIRED_TRIGGERS) - trigger_names)
+                missing_triggers = _collect_missing_triggers(connection)
                 if shape_issues and not (has_named_schema_issues or missing_triggers):
                     # Reflect on the trigger-check connection already held here.
                     guidance_inspector = inspect(connection)
