@@ -350,7 +350,10 @@ _PINNED: dict[SiteKey, tuple[Access, str]] = {
         "WRITABLE-FULL",
         "Direct PRAGMA on the reference catalogue connection",
     ),
-    ("web/azure_container_apps_acceptance.py", "_engine", "create_engine", 1): _BARE_FULL,
+    ("web/azure_container_apps_acceptance.py", "_engine", "create_engine", 1): (
+        "NOT-SQLITE",
+        "the facade refuses non-PostgreSQL URLs before create_engine",
+    ),
     ("web/doctor.py", "_build_engine", "create_engine", 1): _BARE_FULL,
     ("web/external_state_startup.py", "validate_only_schema_or_raise", "create_engine", 1): (
         "NOT-SQLITE",

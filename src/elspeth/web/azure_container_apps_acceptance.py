@@ -29,8 +29,8 @@ from typing import TypedDict
 from uuid import UUID
 
 from sqlalchemy import Engine, create_engine, text
-
-from elspeth.core.sqlite import install_sqlite_full_sync
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError
 
 from ._acceptance_common.compatibility_gate import compatibility_record_gate
 from ._acceptance_common.compatibility_gate import main as _compatibility_gate_main
@@ -200,9 +200,21 @@ def _required_env(env: Mapping[str, str], name: str) -> str:
 
 
 def _engine(env: Mapping[str, str], name: str) -> Engine:
-    engine = create_engine(_required_env(env, name), pool_pre_ping=True)
-    install_sqlite_full_sync(engine)
-    return engine
+    """A PostgreSQL engine for one acceptance variable; any other URL is refused by name.
+
+    The Azure Container Apps target keeps its state in PostgreSQL only. The
+    refusal is raised after the parser's handler has exited, so neither the
+    error nor its context carries the URL, which may hold credentials.
+    """
+
+    url: URL | None
+    try:
+        url = make_url(_required_env(env, name))
+    except (ArgumentError, ValueError):
+        url = None
+    if url is None or url.get_backend_name() != "postgresql":
+        raise AcceptanceCheckError("env_validate", cause_fields=(name,))
+    return create_engine(url, pool_pre_ping=True)
 
 
 def _session_factory(engine: Engine) -> Callable[[], SqlSession]:

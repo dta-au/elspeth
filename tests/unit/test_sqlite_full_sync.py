@@ -12,7 +12,7 @@ from sqlalchemy import Engine, event
 from typer.testing import CliRunner
 
 from elspeth.core.rate_limit.limiter import RateLimiter
-from elspeth.web import azure_container_apps_acceptance, doctor, readiness
+from elspeth.web import doctor, readiness
 from elspeth.web.auth import local, local_schema
 from elspeth.web.schema_probe import SchemaState
 from tests.fixtures.sqlite_sync import PlantedSQLiteConnections, assert_planted
@@ -141,10 +141,3 @@ def _check_engine_connection(engine: Engine, planted: PlantedSQLiteConnections) 
 
 def test_doctor_landscape_sqlite_connection_has_full_sync(tmp_path: Path, sqlite_starts_at_normal_sync: PlantedSQLiteConnections) -> None:
     _check_engine_connection(doctor._build_engine("landscape_schema", f"sqlite:///{tmp_path / 'doctor.db'}"), sqlite_starts_at_normal_sync)
-
-
-def test_azure_acceptance_sqlite_connection_has_full_sync(tmp_path: Path, sqlite_starts_at_normal_sync: PlantedSQLiteConnections) -> None:
-    key = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
-    _check_engine_connection(
-        azure_container_apps_acceptance._engine({key: f"sqlite:///{tmp_path / 'acceptance.db'}"}, key), sqlite_starts_at_normal_sync
-    )
