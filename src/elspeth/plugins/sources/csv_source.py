@@ -163,7 +163,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b79401caa2fc1b4c"
+    source_file_hash: str | None = "sha256:91a9510d408a3173"
     # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -818,9 +818,9 @@ class CSVSource(BaseSource):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "Raw CSV config submitted through set_pipeline requires on_validation_failure "
+                        "Raw CSV config in a submitted pipeline requires on_validation_failure "
                         "(a quarantine sink name or 'discard' for audited drops).",
-                        frozenset({"set_pipeline"}),
+                        frozenset(),
                     ),
                     ComposerHint(
                         "With set_source_from_blob, provide on_validation_failure for a new source or omit it "

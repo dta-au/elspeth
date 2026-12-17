@@ -304,7 +304,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:755ceec6903fe6c5"
+    source_file_hash: str | None = "sha256:5d08dfe5cc1782a2"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -1172,7 +1172,11 @@ class DataverseSource(BaseSource):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "If you have been asked to generate source rows yourself, do not pick `dataverse` — this source queries a live Microsoft Dataverse environment. Switch to a local-blob source (`csv`, `json`, or `text`) via `create_blob` plus `set_source_from_blob`.",
+                        "If you have been asked to generate source rows yourself, do not pick `dataverse` — this source queries a live Microsoft Dataverse environment.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Switch to a local-blob source (`csv`, `json`, or `text`) via `create_blob` plus `set_source_from_blob`.",
                         frozenset({"create_blob", "set_source_from_blob"}),
                     ),
                     ComposerHint(

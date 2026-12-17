@@ -1275,7 +1275,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e200ca8dbfd9473b"
+    source_file_hash: str | None = "sha256:b834fa2d52408ff0"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -2231,16 +2231,16 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "When you author LLM judgment semantics — a scoring scale, rubric, category meaning, threshold, signal weighting, cutoff, comparison set, or subjective criterion definition — stage a vague_term review on the LLM node before set_pipeline.",
-                        frozenset({"set_pipeline"}),
+                        "When you author LLM judgment semantics — a scoring scale, rubric, category meaning, threshold, signal weighting, cutoff, comparison set, or subjective criterion definition — stage a vague_term review on the LLM node before you submit the pipeline.",
+                        frozenset(),
                     ),
                     ComposerHint(
                         "Measurable adjectives are not exempt: if the user gives the metric/cutoff, use it; if you choose a cutoff such as 'over 6 ft' or a ranking rule such as 'top quartile', review that authored threshold semantics.",
                         frozenset(),
                     ),
                     ComposerHint(
-                        "Prompt-template review is not enough for authored judgment semantics: put the vague_term requirement in interpretation_requirements before set_pipeline for the rubric, definition, threshold, or category semantics; the backend owns the raw-prompt review.",
-                        frozenset({"set_pipeline"}),
+                        "Prompt-template review is not enough for authored judgment semantics: put the vague_term requirement in interpretation_requirements before you submit the pipeline for the rubric, definition, threshold, or category semantics; the backend owns the raw-prompt review.",
+                        frozenset(),
                     ),
                     ComposerHint(
                         "Use a stable user_term preserving the user's criterion phrase, not the whole task phrase; for an adjective embedded in prose, use the adjective or noun phrase that names the criterion.",

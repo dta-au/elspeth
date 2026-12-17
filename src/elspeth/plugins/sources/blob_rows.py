@@ -133,7 +133,7 @@ class BlobRowsSource(BaseSource):
     name = "blob_rows"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:61d8b4517e1dbb6e"
+    source_file_hash: str | None = "sha256:b860260c0754c05a"
     config_model = BlobRowsSourceConfig
     # DESIGN DEVIATION (recorded for adjudication): the approved design lists
     # ``creates_tokens = True``, but that attribute exists only on the
@@ -181,8 +181,12 @@ class BlobRowsSource(BaseSource):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "Bind blobs with set_source_from_blobs — never author or edit the blobs list directly.",
+                        "Bind blobs with set_source_from_blobs.",
                         frozenset({"set_source_from_blobs"}),
+                    ),
+                    ComposerHint(
+                        "Never author or edit the blobs list directly.",
+                        frozenset(),
                     ),
                     ComposerHint(
                         "Multiple blobs preserve their binding order as the source-row order.",

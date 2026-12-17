@@ -3497,7 +3497,7 @@ class TestGetPluginAssistance:
         assert "over 6 ft" in hints
         assert "top quartile" in hints
         assert "Prompt-template review is not enough" in hints
-        assert "put the vague_term requirement in interpretation_requirements before set_pipeline" in hints
+        assert "put the vague_term requirement in interpretation_requirements before you submit the pipeline" in hints
         assert "When repairing or upserting an LLM node, repeat the review preflight" in hints
         assert (
             "carry forward existing pending LLM interpretation requirements and add missing vague_term or prompt shield requirements"

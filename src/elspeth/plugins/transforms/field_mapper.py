@@ -329,7 +329,7 @@ class FieldMapper(BaseTransform):
     determinism = Determinism.DETERMINISTIC
     preserves_input_values = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:48b6f5e09617bda3"
+    source_file_hash: str | None = "sha256:f5cdf485b6e06808"
     config_model = FieldMapperConfig
     usage_when_to_use: str = (
         "Use to rename, select, or drop known row fields into a stable downstream shape, including "
@@ -1007,8 +1007,8 @@ class FieldMapper(BaseTransform):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "When field_mapper implements a cleanup, retention, drop, or output-shaping choice that the user did not spell out mechanically, stage a pipeline_decision interpretation requirement on that field_mapper node before set_pipeline.",
-                        frozenset({"set_pipeline"}),
+                        "When field_mapper implements a cleanup, retention, drop, or output-shaping choice that the user did not spell out mechanically, stage a pipeline_decision interpretation requirement on that field_mapper node before you submit the pipeline.",
+                        frozenset(),
                     ),
                     ComposerHint(
                         "Request the staged pipeline_decision review after the mutation succeeds.",

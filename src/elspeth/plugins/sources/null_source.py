@@ -48,7 +48,7 @@ class NullSource(BaseSource):
 
     name = "null"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9b29b8387401154c"
+    source_file_hash: str | None = "sha256:75b441d9065e9935"
     config_model = None  # NullSource requires no config (resume-only)
     determinism = Determinism.DETERMINISTIC
     output_schema: type[PluginSchema] = NullSourceSchema
@@ -94,7 +94,11 @@ class NullSource(BaseSource):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "Choose `csv`, `json`, or `text` instead and bind a generated blob via `create_blob` plus `set_source_from_blob`.",
+                        "Choose `csv`, `json`, or `text` instead.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Bind a generated blob to it via `create_blob` plus `set_source_from_blob`.",
                         frozenset({"create_blob", "set_source_from_blob"}),
                     ),
                 ),

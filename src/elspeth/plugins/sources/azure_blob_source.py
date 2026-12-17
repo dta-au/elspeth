@@ -407,7 +407,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:56c3da863a6e1601"
+    source_file_hash: str | None = "sha256:44020ef717bdd544"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -458,7 +458,11 @@ class AzureBlobSource(BaseSource):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "If you have been asked to generate source rows yourself, do not pick `azure_blob` — this source reads pre-existing storage blobs, not LLM-authored content. Switch to a local-blob source (`csv`, `json`, or `text`) via `create_blob` plus `set_source_from_blob`.",
+                        "If you have been asked to generate source rows yourself, do not pick `azure_blob` — this source reads pre-existing storage blobs, not LLM-authored content.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Switch to a local-blob source (`csv`, `json`, or `text`) via `create_blob` plus `set_source_from_blob`.",
                         frozenset({"create_blob", "set_source_from_blob"}),
                     ),
                     ComposerHint(
