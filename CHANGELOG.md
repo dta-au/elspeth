@@ -86,6 +86,11 @@ or an image.
   Minting a token from a parent whose stored lineage has a gap stops with the same error.
 - A run interrupted after a nested group failed, which earlier releases refused to resume, now resumes and settles the
   enclosing member.
+- ELSPETH now requires Python 3.14: `requires-python` is `>=3.14,<3.15`, so an installer refuses Python 3.15 or later
+  instead of failing partway through on a missing wheel. A `.python-version` of 3.14 makes `uv` choose 3.14 for the
+  project on a host whose newest interpreter is newer.
+- `elspeth-lints check` no longer accepts `--rule-set`. The option was parsed but had no effect; remove it from any
+  command line that passes it (passing it is now a usage error, exit 2). Rule selection is unchanged: `--rules`.
 
 ### Changed
 
@@ -108,6 +113,17 @@ or an image.
   only registered indexes is refused with the statements to create them.
 - Web UI: message actions, header menus, disclosure toggles and status marks are now drawn as the app's own icons
   instead of text characters, so they look the same on every machine instead of depending on its installed fonts.
+- Scripts: the full-suite release gate refuses to run (exit 2) when the venv it tests with was built by a different
+  `uv` than the version CI installs. It names both versions and the fix. It also refuses (exit 2) a checkout, log or
+  run directory whose path contains `$` or a newline, and a `--root` that does not exist. `--root` is resolved to its
+  physical path, with symbolic links resolved, as `realpath` does.
+- CI installs `uv` 0.13.8, the version that builds the local test environment, and pins the `uv` binary's SHA-256
+  checksum on every `setup-uv` step.
+- CI checks that the root `uv.lock` matches `pyproject.toml` before the dependency audit. Only the gateway's lock was
+  checked before.
+- `elspeth-lints` allowlist governance findings (stale, unused, expired and over-budget entries, including the
+  tier-model rule's own) report the allowlist file's path relative to the repository, as every other finding does,
+  instead of its absolute path.
 
 ### Fixed
 
@@ -155,6 +171,9 @@ or an image.
   with the square of the group count.
 - Opening a session no longer leaves a stale "Jump to latest" control showing.
 - Composer: validation repair guidance now describes each fix as an edit to the pipeline proposal, names only tools the planner can use, and states the conditions a repair must meet, so following it no longer leads to a further refusal in the covered cases. A connection named like a pipeline output is now repaired by renaming both its producer and its readers, and a pipeline cycle has its own repair naming the routes that can close it. A step's suggested destinations no longer include its own input. The shared fork-branch message names two barriers and counts the rest.
+- Scripts: the full-suite release gate quotes the interpreter, checkout and run-directory paths in its stage commands,
+  so a checkout whose path holds spaces or shell pattern characters runs every stage with its own interpreter instead
+  of failing or matching another checkout's.
 
 ### Dependencies
 
