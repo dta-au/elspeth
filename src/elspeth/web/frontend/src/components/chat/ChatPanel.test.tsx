@@ -3653,7 +3653,10 @@ describe("ChatPanel jump-to-latest pill (elspeth-4ad68a3769)", () => {
       },
     });
 
-    rerender(<ChatPanel />);
+    // A fresh empty transcript re-runs auto-scroll with the geometry in place.
+    act(() => {
+      useSessionStore.setState({ messages: [] });
+    });
     expect(scroll!.scrollTop).toBe(0);
 
     (useComposer as ReturnType<typeof vi.fn>).mockReturnValue({
