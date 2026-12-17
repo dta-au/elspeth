@@ -15,9 +15,14 @@ that agents have run by mistake with wide damage:
 - ``git commit --amend`` when HEAD is published (on any remote-tracking ref)
   or when that cannot be established. Amending unpublished work is allowed.
 - git commands that disable hooks in any checkout: a ``core.hooksPath``
-  override or write, ``--no-verify`` on ``commit``, ``merge``, ``push``, ``am``,
-  ``rebase``, ``cherry-pick``, ``revert`` or ``pull``, or ``-n`` on ``commit``.
-  A permitted bypass is run by the maintainer.
+  override or write, a command-line config include or bypassing alias,
+  ``--no-verify`` (including abbreviations) on ``commit``, ``merge``, ``push``,
+  ``am``, ``rebase``, ``cherry-pick``, ``revert`` or ``pull``, or ``-n`` on
+  ``commit``. A permitted bypass is run by the maintainer. A bypass in a script
+  the agent writes and then runs is out of sight. Unreadable files named by
+  ``GIT_CONFIG_GLOBAL``, ``GIT_CONFIG_SYSTEM`` or ``GIT_CONFIG`` are unchecked.
+  The guard sees only the agent's Bash commands, so pytest fixtures that set
+  ``core.hooksPath`` through subprocess are unaffected.
 - in the MAIN checkout only, git commands that discard uncommitted work:
   ``checkout -- <path>`` (also ``checkout <ref> -- <path>``, ``checkout .``
   and ``checkout -f``), ``restore`` (except ``--staged`` alone), ``reset
@@ -51,6 +56,7 @@ import re
 import shlex
 import subprocess
 import sys
+from collections.abc import Iterator
 
 BOOK = 'docs/maintainer/integration-book.md, section 8, "How to kill a process"'
 
@@ -233,11 +239,11 @@ def _close_paren(text: str, i: int) -> int:
 
 
 def _substitutions(text: str) -> list[tuple[int, int, int, int]]:
-    """Top-level command substitutions: (start, end, body start, body end).
+    """Top-level shell substitutions: (start, end, body start, body end).
 
-    ``$(...)`` and backticks, unquoted or inside double quotes; not inside
-    single quotes or comments. Arithmetic ``$((...))`` has no command body
-    (body start == body end). An unclosed substitution runs to the end.
+    ``$(...)`` and backticks may also be inside double quotes. Process
+    substitutions ``<(...)`` and ``>(...)`` must be unquoted. Arithmetic
+    ``$((...))`` has no command body of its own.
     """
     spans: list[tuple[int, int, int, int]] = []
     i, n, quote = 0, len(text), ""
@@ -258,7 +264,7 @@ def _substitutions(text: str) -> list[tuple[int, int, int, int]]:
             close = text.find("\n", i)
             i = n if close < 0 else close
             continue
-        elif text.startswith("$(", i):
+        elif text.startswith("$(", i) or (not quote and text.startswith(("<(", ">("), i)):
             end = _close_paren(text, i + 2)
             body_end = end - 1 if end < n or text.endswith(")") else end
             if text.startswith("$((", i) and _close_paren(text, i + 3) == end - 1:
@@ -601,15 +607,61 @@ def _resolve_dir(word: str, base: str | None) -> str | None:
 
 # Shell keywords before a command; they run the words after them.
 _KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "time"})
-# Commands that run another command named somewhere in their arguments. Their
-# own options are not parsed: the command they run starts at the first word
-# whose basename is git.
-_RUNNERS = frozenset(
-    {
-        "sudo", "doas", "nohup", "exec", "command", "time", "setsid", "env", "nice", "ionice",
-        "stdbuf", "timeout", "flock", "taskset", "chrt", "xargs", "uv", "watch", "strace",
-    }
-)  # fmt: skip
+# Runner options that take a value, and the number of operands before the
+# command (for instance a duration, lock file, CPU list or priority).
+_RUNNERS = {
+    "sudo": ("ugCDhpRTUrt", {
+        "--user", "--group", "--close-from", "--chdir", "--host", "--prompt",
+        "--chroot", "--command-timeout", "--other-user", "--role", "--type",
+    }, 0),
+    "doas": ("Cu", set(), 0),
+    "nohup": ("", set(), 0),
+    "exec": ("a", set(), 0),
+    "command": ("", set(), 0),
+    "time": ("fo", {"--format", "--output"}, 0),
+    "setsid": ("", set(), 0),
+    "env": ("uCSaf", {"--unset", "--chdir", "--split-string", "--argv0", "--file"}, 0),
+    "nice": ("n", {"--adjustment"}, 0),
+    "ionice": ("cnpPu", {"--class", "--classdata", "--pid", "--pgid", "--uid"}, 0),
+    "stdbuf": ("ioe", {"--input", "--output", "--error"}, 0),
+    "timeout": ("ks", {"--kill-after", "--signal"}, 1),
+    "flock": ("Ew", {"--conflict-exit-code", "--timeout", "--wait"}, 1),
+    "taskset": ("", set(), 1),
+    "chrt": ("TDP", {"--sched-runtime", "--sched-deadline", "--sched-period"}, 1),
+    "xargs": ("aEdILnPs", {
+        "--arg-file", "--delimiter", "--max-lines", "--max-args", "--max-procs",
+        "--max-chars", "--process-slot-var",
+    }, 0),
+    "uv": ("pPwifC", {
+        "--python", "--with", "--with-editable", "--with-requirements", "--project",
+        "--directory", "--config-file", "--cache-dir", "--env-file", "--package",
+        "--index", "--default-index", "--index-url", "--extra-index-url", "--find-links",
+        "--extra", "--group", "--no-group", "--no-extra", "--only-group",
+        "--no-editable-package", "--python-platform", "--index-strategy", "--keyring-provider",
+        "--upgrade-package", "--upgrade-group", "--resolution", "--prerelease",
+        "--prerelease-package", "--fork-strategy", "--exclude-newer", "--exclude-newer-package",
+        "--no-sources-package", "--reinstall-package", "--link-mode", "--config-setting",
+        "--config-settings-package", "--no-build-isolation-package", "--no-build-package",
+        "--no-binary-package", "--refresh-package", "--color", "--allow-insecure-host",
+    }, 0),
+    "watch": ("n", {"--interval"}, 0),
+    "strace": ("abeEIoOpPsSuUX", {
+        "--columns", "--trace", "--signal", "--status", "--trace-fds", "--abbrev", "--verbose",
+        "--raw", "--read", "--write", "--kvm", "--namespace", "--output", "--attach", "--trace-path",
+        "--string-limit", "--user", "--syscall-limit", "--decode-pids", "--interruptible", "--env",
+        "--argv0", "--detach-on", "--stack-trace-frame-limit", "--const-print-style",
+        "--summary-syscall-overhead", "--summary-sort-by", "--summary-columns", "--inject", "--fault",
+    }, 0),
+}  # fmt: skip
+# In these modes the remaining operands do not name a command to execute.
+_RUNNER_QUERY_OPTIONS = {
+    "command": {"v", "V"},
+    "sudo": {"l", "v", "V", "--list", "--validate", "--version"},
+    "ionice": {"p", "P", "u", "--pid", "--pgid", "--uid"},
+    "taskset": {"p", "--pid"},
+    "chrt": {"p", "--pid"},
+    "uv": {"m", "s", "--module", "--script", "--gui-script"},
+}
 # GIT_* variables that do not change which repository or work tree git acts on.
 # Any other GIT_* assignment (GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_*, ...) makes the
 # target unknown.
@@ -621,18 +673,31 @@ _GIT_ENV_HARMLESS = frozenset(
     }
 )  # fmt: skip
 _ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=.*", re.S)
-_GIT_GLOBAL_WITH_VALUE = {"-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
+_GIT_GLOBAL_WITH_VALUE = {"-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 _HOOKS_PATH = "core.hookspath"
+# Git accepts both 'key=value' and 'key'='value' in GIT_CONFIG_PARAMETERS.
+# A quote or exclamation mark inside a quoted word can be escaped between quotes.
+_SQ_WORD = r"'[^']*'(?:\\['!]'[^']*')*"
+_CONFIG_PARAMETER = re.compile(rf"\s*({_SQ_WORD})(?:=({_SQ_WORD}))?(?=\s|$)")
 # A flag's value is not itself a flag, even when it begins with a dash.
 _HOOKS_SHORT_WITH_VALUE = {
-    "commit": "mFCct",
+    "commit": "mFCctU",
     "merge": "mFsX",
     "push": "o",
     "am": "Cp",
     "rebase": "CsXx",
     "cherry-pick": "mX",
     "revert": "mX",
-    "pull": "jsX",
+    "pull": "sXo",
+}
+_HOOKS_SHORT_WITH_OPTIONAL_VALUE = {
+    "commit": "Su",
+    "merge": "S",
+    "am": "S",
+    "rebase": "Sr",
+    "cherry-pick": "S",
+    "revert": "S",
+    "pull": "jrS",
 }
 _HOOKS_LONG_WITH_VALUE = {
     "commit": {
@@ -648,10 +713,12 @@ _HOOKS_LONG_WITH_VALUE = {
         "--squash",
         "--cleanup",
         "--pathspec-from-file",
+        "--unified",
+        "--inter-hunk-context",
     },
     "merge": {"--message", "--file", "--cleanup", "--strategy", "--strategy-option", "--into-name"},
-    "push": {"--receive-pack", "--exec", "--push-option", "--repo"},
-    "am": {"--patch-format", "--directory", "--exclude", "--include", "--whitespace", "--empty"},
+    "push": {"--receive-pack", "--exec", "--push-option", "--repo", "--recurse-submodules"},
+    "am": {"--patch-format", "--directory", "--exclude", "--include", "--whitespace", "--empty", "--quoted-cr", "--resolvemsg"},
     "rebase": {"--onto", "--exec", "--strategy", "--strategy-option", "--whitespace", "--empty"},
     "cherry-pick": {"--mainline", "--strategy", "--strategy-option", "--cleanup", "--empty"},
     "revert": {"--mainline", "--strategy", "--strategy-option", "--cleanup"},
@@ -666,25 +733,61 @@ _HOOKS_LONG_WITH_VALUE = {
         "--negotiation-tip",
         "--refmap",
         "--server-option",
-        "--jobs",
         "--cleanup",
     },
 }
+_CONFIG_LONG_WITH_VALUE = {"--file", "--blob", "--type", "--default", "--comment", "--value", "--url"}
 
 
 def _is_hooks_path(key: str) -> bool:
     return key.lower() == _HOOKS_PATH
 
 
+def _is_no_verify(option: str) -> bool:
+    return option.startswith("--no-v") and "--no-verify".startswith(option)
+
+
+def _hooks_parameter(value: str) -> bool:
+    """True when a quoted config entry names the hooks key."""
+    pos = 0
+    while match := _CONFIG_PARAMETER.match(value, pos):
+        quoted_key = match[1][1:-1]
+        if match[2] is not None:
+            if _is_hooks_path(quoted_key):
+                return True
+        else:
+            key, equals, _ = quoted_key.partition("=")
+            if equals and _is_hooks_path(key):
+                return True
+        pos = match.end()
+    return False
+
+
 def _hooks_env(prefix: list[str]) -> str | None:
-    """The spelling of a hook-disabling assignment on the git command, if any."""
+    """The spelling of a hook-disabling assignment, if any."""
     for word in prefix:
         name, _, value = word.partition("=")
-        if name == "GIT_CONFIG_PARAMETERS" and _HOOKS_PATH in value.lower():
+        if name == "GIT_CONFIG_PARAMETERS" and _hooks_parameter(value):
             return name
         if re.fullmatch(r"GIT_CONFIG_KEY_[0-9]+", name) and _is_hooks_path(value):
             return name
     return None
+
+
+def _hooks_export(name: str, args: list[str]) -> str | None:
+    """Check assignments made by export, declare -x or typeset -x."""
+    exported = name == "export"
+    i = 0
+    while i < len(args) and args[i].startswith(("-", "+")):
+        word = args[i]
+        i += 1
+        if word == "--":
+            break
+        if "f" in word or (name == "export" and "n" in word):
+            return None
+        if name != "export" and "x" in word:
+            exported = word.startswith("-")
+    return _hooks_env(args[i:]) if exported else None
 
 
 def _redirects_git(word: str) -> bool:
@@ -702,22 +805,92 @@ def _config_redirects(setting: str) -> bool:
     return key == "core.worktree" or key.startswith("include")
 
 
-def _command_words(words: list[str]) -> tuple[list[str], list[str]]:
-    """The words of the command a segment runs, and the prefix before it.
-
-    Leading assignments and shell keywords go in the prefix. When the command is a
-    runner (timeout, sudo, env, xargs, ...), what it runs starts at its first
-    git, shell or eval word, if it has one.
-    """
-    i = 0
-    while i < len(words) and (words[i] in _KEYWORDS or _ASSIGNMENT.fullmatch(words[i])):
+def _runner_options(words: list[str], i: int, name: str) -> tuple[int, set[str]]:
+    """Skip a runner's leading options and return their names and where they end."""
+    short_values, long_values, _ = _RUNNERS[name]
+    seen: set[str] = set()
+    while i < len(words):
+        word = words[i]
+        if word == "--" or (name == "env" and word == "-"):
+            return i + 1, seen
+        if word == "-" or not word.startswith("-"):
+            break
         i += 1
-    rest = words[i:]
-    if rest and os.path.basename(rest[0]) in _RUNNERS:
-        for j in range(1, len(rest)):
-            if os.path.basename(rest[j]) in _RUN_TARGETS:
-                return rest[j:], words[: i + j]
-    return rest, words[:i]
+        if word.startswith("--"):
+            option, equals, _ = word.partition("=")
+            seen.add(option)
+            if not equals and option in long_values:
+                i += 1
+            continue
+        for j, option in enumerate(word[1:], start=2):
+            seen.add(option)
+            if option in short_values:
+                if j == len(word):
+                    i += 1
+                break
+            if name == "xargs" and option in "eil":
+                break  # An optional value is attached.
+    return i, seen
+
+
+def _command_words(words: list[str]) -> tuple[list[str], list[str]]:
+    """Find the command, looking through runners for git and nested shells."""
+    i = 0
+    prefix = []
+    while i < len(words):
+        word = words[i]
+        if _ASSIGNMENT.fullmatch(word):
+            prefix.append(word)
+        elif word not in _KEYWORDS:
+            break
+        elif word == "time" and words[i + 1 : i + 2] == ["-p"]:
+            i += 1
+        i += 1
+    start = i
+    while i < len(words):
+        name = os.path.basename(words[i])
+        if name not in _RUNNERS:
+            break
+        command_at, options = _runner_options(words, i + 1, name)
+        if name == "uv":
+            if command_at >= len(words) or words[command_at] != "run":
+                break
+            command_at, run_options = _runner_options(words, command_at + 1, name)
+            options.update(run_options)
+        if options & {"--help", "--version"} or options.intersection(_RUNNER_QUERY_OPTIONS.get(name, ())):
+            break
+        command_at += _RUNNERS[name][2]
+        first_assignment = command_at
+        if name in ("env", "sudo", "doas"):
+            while command_at < len(words) and _ASSIGNMENT.fullmatch(words[command_at]):
+                command_at += 1
+        if command_at >= len(words):
+            break
+        prefix.extend(words[first_assignment:command_at])
+        i = command_at
+    if i != start and os.path.basename(words[i]) not in _RUN_TARGETS:
+        # A runner's child cannot change the calling shell's directory or variables.
+        i = start
+    return words[i:], prefix
+
+
+def _hooks_override(setting: str, from_config_env: bool) -> str | None:
+    """The key of a command-line config override that can bypass hooks."""
+    key, equals, value = setting.partition("=")
+    if not equals:
+        return None
+    if _is_hooks_path(key):
+        return key
+    if from_config_env:
+        return None
+    folded = key.lower()
+    if folded == "include.path" or re.fullmatch(r"includeif\..+\.path", folded):
+        return key
+    if folded.startswith("alias.") and (
+        _HOOKS_PATH in value.lower() or any(_is_no_verify(opt) for opt in re.findall(r"(?<![\w-])--[\w-]+", value))
+    ):
+        return key
+    return None
 
 
 def _git_target(argv: list[str], directory: str | None, redirected: bool) -> tuple[str | None, int, str | None]:
@@ -732,50 +905,68 @@ def _git_target(argv: list[str], directory: str | None, redirected: bool) -> tup
             i += 2
             continue
         option, equals, value = opt.partition("=")
-        if opt in _GIT_GLOBAL_WITH_VALUE and i + 1 < len(argv):
+        config_env = option.startswith("--config-e") and "--config-env".startswith(option)
+        if not equals and (option in _GIT_GLOBAL_WITH_VALUE or config_env) and i + 1 < len(argv):
             value = argv[i + 1]
-            # A redirected repository or work tree is not read: treat it as unknown.
-            if opt in ("--git-dir", "--work-tree", "--config-env") or (opt == "-c" and _config_redirects(value)):
-                target = None
             i += 1
-        elif opt.startswith(("--git-dir=", "--work-tree=", "--config-env=")):
+        # A redirected repository or work tree is not read: treat it as unknown.
+        if config_env or option in ("--git-dir", "--work-tree") or (option == "-c" and _config_redirects(value)):
             target = None
-        if hooks is None and (opt == "-c" or option == "--config-env"):
-            key, has_value, _ = value.partition("=")
-            if has_value and _is_hooks_path(key):
+        if hooks is None and (option == "-c" or config_env):
+            key = _hooks_override(value, config_env)
+            if key is not None:
                 hooks = f"{option}{equals or ' '}{key}"
         i += 1
     return target, i, hooks
 
 
-def _hooks_config(args: list[str]) -> str | None:
-    """The hooks key if ``git config`` sets it, or None for reads and unsets."""
-    operands = []
+def _git_arguments(args: list[str], short_values: str, long_values: set[str], short_optional: str = "") -> Iterator[tuple[str | None, str]]:
+    """Yield an option and its spelling, or (None, operand), skipping option values."""
     words = iter(args)
     for word in words:
         if word == "--":
-            operands.extend(words)
+            yield from ((None, rest) for rest in words)
             break
-        opt, equals, _ = word.partition("=")
-        if opt in (
-            "--get",
-            "--get-all",
-            "--get-regexp",
-            "--get-urlmatch",
-            "--list",
-            "-l",
-            "--unset",
-            "--unset-all",
-            "--remove-section",
-            "--rename-section",
-            "--get-color",
-            "--get-colorbool",
-        ):
-            return None
-        if not equals and opt in ("-f", "--file", "--blob", "--type", "--default"):
-            next(words, None)
+        if word.startswith("--"):
+            option, equals, _ = word.partition("=")
+            yield option, word
+            if not equals and (option in long_values or sum(opt.startswith(option) for opt in long_values) == 1):
+                next(words, None)
         elif word == "-" or not word.startswith("-"):
+            yield None, word
+        else:
+            for j, option in enumerate(word[1:], start=2):
+                yield option, word
+                if option in short_values:
+                    if j == len(word):
+                        next(words, None)
+                    break
+                if option in short_optional:
+                    break  # An optional value, if present, is attached.
+
+
+def _hooks_config(args: list[str]) -> str | None:
+    """The hooks key or section if ``git config`` writes it."""
+    operands = []
+    section_action = None
+    for opt, word in _git_arguments(args, "f", _CONFIG_LONG_WITH_VALUE):
+        if opt is None:
             operands.append(word)
+        elif opt.startswith("--get") or opt in ("--list", "l", "--unset", "--unset-all"):
+            return None
+        elif opt.startswith("--ren") and "--rename-section".startswith(opt):
+            section_action = "rename-section"
+        elif opt.startswith("--rem") and "--remove-section".startswith(opt):
+            section_action = "remove-section"
+    if operands and operands[0] in ("get", "list", "unset", "edit"):
+        return None
+    if operands and operands[0] in ("rename-section", "remove-section"):
+        section_action, *operands = operands
+    if section_action is not None:
+        count = 2 if section_action == "rename-section" else 1
+        if len(operands) >= count:
+            return next((section for section in operands[:count] if section.lower() == "core"), None)
+        return None
     if operands and operands[0] == "set":
         operands = operands[1:]
     if len(operands) > 1 and _is_hooks_path(operands[0]):
@@ -783,28 +974,13 @@ def _hooks_config(args: list[str]) -> str | None:
     return None
 
 
-def _hooks_option(sub: str, args: list[str]) -> str | None:
-    """A hook bypass flag before ``--``, skipping option values."""
-    short_values = _HOOKS_SHORT_WITH_VALUE.get(sub, "")
-    long_values = _HOOKS_LONG_WITH_VALUE.get(sub, ())
-    words = iter(args)
-    for word in words:
-        if word == "--":
-            break
-        if word == "--no-verify" and sub in _HOOKS_SHORT_WITH_VALUE:
+def _hooks_option(sub: str, options: list[tuple[str, str]]) -> str | None:
+    """The spelling of a hook bypass among the parsed options."""
+    for option, word in options:
+        if _is_no_verify(option):
             return word
-        if word in long_values:
-            next(words, None)
-        elif word.startswith("-") and not word.startswith("--"):
-            for j, option in enumerate(word[1:], start=2):
-                if sub == "commit" and option == "n":
-                    return word
-                if option in short_values:
-                    if j == len(word):
-                        next(words, None)
-                    break
-                if sub == "commit" and option in "Su":
-                    break  # An optional value, if present, is attached.
+        if sub == "commit" and option == "n":
+            return word
     return None
 
 
@@ -823,11 +999,19 @@ def _git_refusal(
     if i >= len(argv):
         return None
     sub, args = argv[i], argv[i + 1 :]
-    hooks = _hooks_config(args) if sub == "config" else _hooks_option(sub, args)
-    if hooks is not None:
-        return HOOKS_MESSAGE.format(spelling=hooks)
-    if sub == "commit" and any(a == "--amend" for a in args):
-        return None if not published_here and _head_is_unpublished(target) else AMEND_MESSAGE
+    if sub == "config":
+        hooks = _hooks_config(args)
+        return HOOKS_MESSAGE.format(spelling=hooks) if hooks is not None else None
+    if sub in _HOOKS_SHORT_WITH_VALUE:
+        parsed = _git_arguments(
+            args, _HOOKS_SHORT_WITH_VALUE[sub], _HOOKS_LONG_WITH_VALUE[sub], _HOOKS_SHORT_WITH_OPTIONAL_VALUE.get(sub, "")
+        )
+        options = [(opt, word) for opt, word in parsed if opt is not None]
+        hooks = _hooks_option(sub, options)
+        if hooks is not None:
+            return HOOKS_MESSAGE.format(spelling=hooks)
+        if sub == "commit" and ("--amend", "--amend") in options:
+            return None if not published_here and _head_is_unpublished(target) else AMEND_MESSAGE
     if not _discards(sub, args):
         return None
     return None if _is_linked_worktree(target) else DISCARD_MESSAGE
@@ -859,7 +1043,6 @@ _REDIRECTION = re.compile(r"\\.|(?:(?<!\S)[0-9]+)?(?:&>>?|<<<|<<-?|<>|<&|>>|>&|>
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
 # Long shell options whose value is the next word (short ones: each o or O in a group).
 _SHELL_LONG_OPTS_WITH_VALUE = frozenset({"--rcfile", "--init-file"})
-# Where a runner's own arguments end and the command it runs begins.
 _RUN_TARGETS = _SHELLS | {"git", "eval"}
 # After a segment followed by one of these, the next command does not run in
 # the shell that ran it (a pipeline stage, or the background).
@@ -965,7 +1148,7 @@ def _commands_refusal(
 
     ``bodies`` are the heredoc bodies of ``original`` in order; a shell fed one
     is judged in the directory its segment runs in. ``unmasked`` is ``original``
-    before command substitutions were masked (same length): heredoc openers are
+    before substitutions were masked (same length): heredoc openers are
     counted there.
     """
     # Comments are blanked where the shell sees them (a "#" starting a word), not
@@ -1026,11 +1209,18 @@ def _commands_refusal(
         argv, prefix = _command_words(words)
         redirected = env_redirected or any(_redirects_git(w) for w in prefix)
         if not argv:
-            env_redirected = env_redirected or redirected  # a segment of assignments only
+            # A segment of assignments only can affect later commands.
+            hooks = _hooks_env(prefix) if judge_git else None
+            if hooks is not None:
+                return HOOKS_MESSAGE.format(spelling=hooks)
+            env_redirected = redirected
             continue
         name = os.path.basename(argv[0])
-        if name in ("export", "declare", "typeset") and any(_redirects_git(w) for w in argv[1:]):
-            env_redirected = True
+        if name in ("export", "declare", "typeset"):
+            hooks = _hooks_export(name, argv[1:]) if judge_git else None
+            if hooks is not None:
+                return HOOKS_MESSAGE.format(spelling=hooks)
+            env_redirected = env_redirected or any(_redirects_git(w) for w in argv[1:])
             continue
         if name in ("cd", "pushd", "popd"):
             directory = _changed_directory(argv, directory, pushed, sep, after)
@@ -1073,8 +1263,8 @@ def refusal(command: str, depth: int = 0, cwd: str | None = None, judge_git: boo
     judged by the tokenized pass, which does.
     """
     unmasked, bodies = _split_heredocs(command)
-    # A command substitution runs as its own command: judge its body with the
-    # directory unknown, and read the outer command with it as one opaque word.
+    # A substitution runs its own command. Read the outer command with the
+    # substitution as one opaque word, which may be a redirection's target.
     spans = _substitutions(unmasked)
     for _, _, body_start, body_end in spans:
         if body_end > body_start:
