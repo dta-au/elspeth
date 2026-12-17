@@ -62,14 +62,18 @@ def test_process_naming_the_waited_path_does_not_satisfy_or_block_the_wait(tmp_p
     wait (file still absent) nor keep it waiting once the file is written.
     """
     exit_file = tmp_path / "run.log.exit"
-    decoy = subprocess.Popen(["bash", "-c", "sleep 60", "decoy", str(exit_file)])
+    # A compound command: given a single command, bash execs it in place of itself, and the path leaves the argv
+    # (bash 5.3 runs `bash -c "sleep 60" decoy PATH` as plain `sleep 60`). Here the list's last command is the
+    # builtin `true`, which bash runs itself, so bash stays the process and keeps the path in its argv.
+    decoy = subprocess.Popen(["bash", "-c", "sleep 60; true", "decoy", str(exit_file)])
     try:
-        # cmdline is empty until the child has exec'd; wait for it rather than race it.
         cmdline = Path(f"/proc/{decoy.pid}/cmdline")
+        # Until bash has exec'd, the child's cmdline is not bash's (it can read empty); from then on the path stays
+        # in it for good. So poll for the path itself, with a deadline: there is no window left to race.
         deadline = time.monotonic() + 10
         while str(exit_file) not in cmdline.read_bytes().decode().replace("\0", " ") and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert str(exit_file) in cmdline.read_bytes().decode().replace("\0", " ")
+        assert str(exit_file) in cmdline.read_bytes().decode().replace("\0", " "), "the decoy's argv must hold the path"
         absent = _run("--exit-file", str(exit_file), "--max-wait", "0.4")
         assert absent.returncode == wait_for.EXIT_MAX_WAIT, absent.stdout
         timer = _write_later(exit_file, "exit=0\n")
