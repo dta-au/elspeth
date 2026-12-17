@@ -224,17 +224,26 @@ async def test_terminal_batched_with_discovery_goes_to_hatch_when_budget_spent(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("parse_time_malformed", [False, True], ids=["terminal-with-discovery", "malformed-arguments"])
+@pytest.mark.parametrize(
+    "reply_kind", ["terminal-with-discovery", "malformed-json", "mixed-recovery", "malformed-recovery", "unreplayable-thinking"]
+)
 async def test_unusable_hatch_turn_reraises_the_original_exhaustion(
     tmp_path: Path,
     tool_context: ToolContext,
-    parse_time_malformed: bool,
+    reply_kind: str,
 ) -> None:
     """The advisor gets one shot at the puzzle, even when its reply is malformed."""
-    hatch_response = (
-        _cut_off_response(completion_tokens=640, finish_reason="tool_calls") if parse_time_malformed else _terminal_with_sibling(tmp_path)
-    )
+    hatch_response = {
+        "terminal-with-discovery": _terminal_with_sibling(tmp_path),
+        "malformed-json": _cut_off_response(completion_tokens=640, finish_reason="tool_calls"),
+        "mixed-recovery": _response(("list_sources", {}), ("handoff_to_user", {"action": "park", "message": "Please pause."})),
+        "malformed-recovery": _malformed_recovery_response(),
+        "unreplayable-thinking": _native_thinking_with_invalid_wire_arguments(),
+    }[reply_kind]
     completion = _ScriptedCompletion(_terminal_with_sibling(tmp_path), hatch_response)
+    model_overrides = dict(_HATCH_OVERRIDES)
+    if reply_kind == "unreplayable-thinking":
+        model_overrides["escape_hatch_tool_contract_dialect"] = ToolContractDialect.OPENAI_STRICT
 
     recorder = BufferingRecorder()
 
@@ -245,7 +254,7 @@ async def test_unusable_hatch_turn_reraises_the_original_exhaustion(
             completion=completion,
             recorder=recorder,
             repair_budget=0,
-            model_overrides=_HATCH_OVERRIDES,
+            model_overrides=model_overrides,
         )
 
     assert caught.value.code == "REPAIR_EXHAUSTED"
@@ -278,6 +287,92 @@ _MALFORMED_NOTICE = (
 
 def _malformed_response(*calls: _ToolCall) -> _Response:
     return _Response(choices=[_Choice(message=_Message(content=_UNADMITTED_MODEL_TEXT, tool_calls=list(calls)))], usage=_planner_usage())
+
+
+def _malformed_recovery_response() -> _Response:
+    return _malformed_response(
+        _ToolCall(
+            "discarded-recovery-call",
+            _Function("handoff_to_user", json.dumps({"action": _UNADMITTED_ARGUMENT_TEXT, "message": "Please pause."})),
+        ),
+    )
+
+
+def _native_thinking_with_invalid_wire_arguments() -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": _UNADMITTED_MODEL_TEXT,
+                    "thinking_blocks": [
+                        {"type": "thinking", "thinking": "Discarded native thinking", "signature": "DISCARDED_NATIVE_SIGNATURE"}
+                    ],
+                    "tool_calls": [
+                        {
+                            "id": "discarded-native-call",
+                            "type": "function",
+                            "function": {"name": "list_sources", "arguments": json.dumps({"unexpected": _UNADMITTED_ARGUMENT_TEXT})},
+                        }
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        usage=_planner_usage(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_unreplayable_native_thinking_is_discarded_and_rerequested(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(
+        _native_thinking_with_invalid_wire_arguments(),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    recorder = BufferingRecorder()
+
+    await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        recorder=recorder,
+        model_overrides={"tool_contract_dialect": ToolContractDialect.OPENAI_STRICT},
+    )
+
+    assert len(completion.requests) == 2
+    initial, retried = completion.requests
+    assert retried["messages"] == [*initial["messages"], {"role": "user", "content": _MALFORMED_NOTICE}]
+    first_call, second_call = recorder.llm_calls
+    assert first_call.status is ComposerLLMCallStatus.SUCCESS
+    assert first_call.call_id != second_call.call_id
+    assert first_call.planner_call_ordinal == 1
+    first_attempt, second_attempt = recorder.planner_attempts
+    assert first_attempt.planner_call_ordinal == first_call.planner_call_ordinal
+    assert first_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+    assert first_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+    assert second_attempt.outcome is ComposerPlannerAttemptOutcome.ACCEPTED
+    assert second_attempt.led_to is ComposerPlannerAttemptLedTo.DONE
+    assert all(invocation.tool_name != "list_sources" for invocation in recorder.invocations)
+
+
+@pytest.mark.asyncio
+async def test_malformed_recovery_arguments_are_rerequested_without_echo(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(
+        _malformed_recovery_response(),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    recorder = BufferingRecorder()
+
+    await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+
+    assert len(completion.requests) == 2
+    initial, retried = completion.requests
+    assert retried["messages"] == [*initial["messages"], {"role": "user", "content": _MALFORMED_NOTICE}]
+    first_attempt, second_attempt = recorder.planner_attempts
+    assert first_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+    assert first_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+    assert second_attempt.outcome is ComposerPlannerAttemptOutcome.ACCEPTED
+    assert second_attempt.led_to is ComposerPlannerAttemptLedTo.DONE
 
 
 @pytest.mark.asyncio
@@ -462,7 +557,7 @@ async def test_prose_and_malformed_responses_spend_one_rerequest_budget(tmp_path
     completion = _ScriptedCompletion(
         _text_response(""),
         malformed,
-        malformed,
+        _malformed_recovery_response(),
         _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
     )
     recorder = BufferingRecorder()

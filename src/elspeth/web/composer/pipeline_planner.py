@@ -806,7 +806,7 @@ class PipelinePlannerError(RuntimeError):
         self.code = code.value
         self.detail_codes = detail_codes
         self.provider_size_reason = provider_size_reason
-        self._response_parse_malformed = False
+        self._response_rerequest_notice: str | None = None
 
 
 def _planner_error(
@@ -1606,6 +1606,15 @@ class _ParsedToolCall:
 
 
 @dataclass(frozen=True, slots=True)
+class _PlannerModelReply:
+    message: Any
+    calls: tuple[_ParsedToolCall, ...]
+    audit: ComposerLLMCall
+    recovery_intent: GraphRecoveryIntent | None
+    protocol_error: PipelinePlannerError | CredentialMaterialRefused | None
+
+
+@dataclass(frozen=True, slots=True)
 class _AuditedDiscoveryResult:
     """Buffer the admitted envelope for strict manifest redaction at persistence."""
 
@@ -1973,7 +1982,7 @@ def _terminal_call_not_alone_feedback() -> dict[str, object]:
     }
 
 
-# Shared re-requests for unusable prose and parse-time malformed responses.
+# Shared re-requests for unusable prose and retryable malformed responses.
 # Candidate rejection and truncation use the separate repair budget.
 _RESPONSE_REREQUEST_BUDGET = 2
 
@@ -2028,6 +2037,35 @@ def _malformed_response_notice() -> str:
     )
 
 
+def _recovery_control_not_alone_notice(name: str) -> str:
+    return (
+        f"{name} must be the only tool call in its turn. No call in that turn was executed. "
+        f"Your previous response has been discarded. Finish discovery in earlier turns, then call {name} alone."
+    )
+
+
+def _unusable_response_error(message: str, notice: str) -> PipelinePlannerError:
+    error = _planner_error(message, code=ComposerPlannerCode.MALFORMED_RESPONSE)
+    error._response_rerequest_notice = notice
+    return error
+
+
+def _parse_planner_recovery_control(calls: tuple[_ParsedToolCall, ...]) -> GraphRecoveryIntent | None:
+    recovery_call = next((call for call in calls if call.name in PLANNER_RECOVERY_TOOL_NAMES), None)
+    if recovery_call is None:
+        return None
+    if len(calls) != 1:
+        raise _unusable_response_error(
+            "recovery control must be the only tool call", _recovery_control_not_alone_notice(recovery_call.name)
+        )
+    try:
+        recovery_intent = parse_recovery_tool_call(recovery_call.name, recovery_call.arguments, recovery_call.call_id)
+    except ValueError as exc:
+        raise _unusable_response_error("recovery control arguments are malformed", _malformed_response_notice()) from exc
+    assert recovery_intent is not None
+    return recovery_intent
+
+
 def _escape_hatch_notice() -> str:
     return (
         "You are a senior advisor model reviewing the retained transcript above as one freeform puzzle. "
@@ -2046,6 +2084,11 @@ def _escape_hatch_notice() -> str:
         'on in this deployment — an operator needs to enable an LLM profile." Put supporting detail '
         "after that sentence, not before it."
     )
+
+
+def _require_replayable_tool_calls(calls: tuple[_ParsedToolCall, ...], *, has_native_thinking: bool) -> None:
+    if has_native_thinking and any(call.wire_error is not None for call in calls):
+        raise _unusable_response_error("Native thinking cannot be replayed with rewritten tool arguments", _malformed_response_notice())
 
 
 def _assistant_tool_calls_message(message: Any, calls: tuple[_ParsedToolCall, ...], *, thinking_blocks: object = None) -> dict[str, Any]:
@@ -2078,10 +2121,7 @@ def _assistant_tool_calls_message(message: Any, calls: tuple[_ParsedToolCall, ..
         },
         thinking_blocks,
     )
-    if "thinking_blocks" in replay and any(call.wire_error is not None for call in calls):
-        raise _planner_error(
-            "Native thinking cannot be replayed with rewritten tool arguments", code=ComposerPlannerCode.MALFORMED_RESPONSE
-        )
+    _require_replayable_tool_calls(calls, has_native_thinking="thinking_blocks" in replay)
     return replay
 
 
@@ -3808,7 +3848,7 @@ async def _plan_pipeline_inner(
         attempt_phase_hint: ComposerPlannerAttemptPhase = ComposerPlannerAttemptPhase.RESPONSE,
         provider_custody: ProviderCallCustody | None = None,
         shed_all_history: bool = False,
-    ) -> tuple[Any, tuple[_ParsedToolCall, ...], ComposerLLMCall]:
+    ) -> _PlannerModelReply:
         nonlocal total_calls, total_cost, pending_delivery
         pending_delivery = None
         effective_model = model_override or model_config.model_identifier
@@ -4437,8 +4477,8 @@ async def _plan_pipeline_inner(
                 # at the requested cap retains the existing capacity repair.
                 truncated = call.completion_tokens >= budget_policy.max_completion_tokens
                 refusal_code = ComposerPlannerCode.RESPONSE_TRUNCATED.value if truncated else exc.code
-                # Only this parser's malformed errors qualify for a re-request.
-                exc._response_parse_malformed = not truncated and exc.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+                if not truncated and exc.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE:
+                    exc._response_rerequest_notice = _malformed_response_notice()
                 # Exclude malformed replies from the visible transcript so a
                 # subsequent valid call can reuse an ID from the discarded reply.
                 record_response_call(
@@ -4449,7 +4489,7 @@ async def _plan_pipeline_inner(
                         error_message=refusal_code,
                     ),
                     refusal_code,
-                    record_visible=None if exc._response_parse_malformed else record_visible_reply,
+                    record_visible=None if exc._response_rerequest_notice is not None else record_visible_reply,
                 )
                 begin_response_attempt(call)
                 if exc.code == ComposerPlannerCode.PROSE_REPLY.value:
@@ -4463,11 +4503,26 @@ async def _plan_pipeline_inner(
                         code=ComposerPlannerCode.RESPONSE_TRUNCATED,
                     ) from exc
                 raise
-            record_response_with_transcript(call, None)
             message, calls = parsed_response
-            begin_response_attempt(call, calls)
+            protocol_error: PipelinePlannerError | CredentialMaterialRefused | None = None
+            recovery_intent = None
+            try:
+                recovery_intent = _parse_planner_recovery_control(calls)
+                # Reject before transcript admission or dispatch so a discarded
+                # reply can never reach either the primary or hatch replay.
+                _require_replayable_tool_calls(
+                    calls, has_native_thinking=type(call.thinking_blocks) is tuple and bool(call.thinking_blocks)
+                )
+            except (PipelinePlannerError, CredentialMaterialRefused) as exc:
+                protocol_error = exc
+            finally:
+                if isinstance(protocol_error, PipelinePlannerError):
+                    record_response_call(call, protocol_error.code)
+                else:
+                    record_response_with_transcript(call, None)
+                begin_response_attempt(call, calls)
             pending_delivery = delivery
-            return message, calls, call
+            return _PlannerModelReply(message, calls, call, recovery_intent, protocol_error)
         raise AssertionError("provider attempt loop exited without return or exception")
 
     @quota_provider_calls
@@ -4478,7 +4533,7 @@ async def _plan_pipeline_inner(
         allow_text_reply: bool = False,
         reasoning_effort: str | None = None,
         attempt_phase_hint: ComposerPlannerAttemptPhase = ComposerPlannerAttemptPhase.RESPONSE,
-    ) -> tuple[Any, tuple[_ParsedToolCall, ...], ComposerLLMCall]:
+    ) -> _PlannerModelReply:
         return await call_model_body(
             model_override=model_override,
             tools_override=tools_override,
@@ -4494,7 +4549,7 @@ async def _plan_pipeline_inner(
         allow_text_reply: bool = False,
         reasoning_effort: str | None = None,
         attempt_phase_hint: ComposerPlannerAttemptPhase = ComposerPlannerAttemptPhase.RESPONSE,
-    ) -> tuple[Any, tuple[_ParsedToolCall, ...], ComposerLLMCall]:
+    ) -> _PlannerModelReply:
         if provider_owner is None:
             result = await call_model_legacy(
                 model_override=model_override,
@@ -4518,7 +4573,8 @@ async def _plan_pipeline_inner(
         # Body success is insufficient: owned settlement must have unwound.
         if turn_evidence is not None and pending_delivery is not None:
             turn_evidence.confirm_delivery(pending_delivery, recorder.llm_calls)
-        transcript_owner.admit_provider_reply(result[2].call_id)
+        if not isinstance(result.protocol_error, PipelinePlannerError):
+            transcript_owner.admit_provider_reply(result.audit.call_id)
         # The result must have reached a successful physical round. A schema
         # merely read or staged before a request/guard refusal is not loaded.
         if mark_schema_loaded is not None:
@@ -4616,7 +4672,7 @@ async def _plan_pipeline_inner(
             if is_hatch_turn:
                 assert model_config.escape_hatch_model is not None
                 assert hatch_error is not None
-                message, calls, audited_call = await call_model(
+                reply = await call_model(
                     model_override=model_config.escape_hatch_model,
                     tools_override=planner_tool_definitions(discovery_policy, dialect=model_config.escape_hatch_tool_contract_dialect),
                     allow_text_reply=True,
@@ -4624,7 +4680,7 @@ async def _plan_pipeline_inner(
                     attempt_phase_hint=ComposerPlannerAttemptPhase.HATCH,
                 )
             else:
-                message, calls, audited_call = await call_model(
+                reply = await call_model(
                     allow_text_reply=True,
                     reasoning_effort=(
                         # Retain higher reasoning effort after a rejected
@@ -4634,6 +4690,8 @@ async def _plan_pipeline_inner(
                         else model_config.discovery_reasoning_effort
                     ),
                 )
+            if isinstance(reply.protocol_error, PipelinePlannerError):
+                raise reply.protocol_error
         except PipelinePlannerError as exc:
             if exc.code == ComposerPlannerCode.TIMEOUT.value and _planner_deadline_time() >= deadline:
                 # A spent operation budget takes precedence over the hatch's
@@ -4642,7 +4700,8 @@ async def _plan_pipeline_inner(
                 trail.finalize_active_exception(exc)
                 raise
             is_prose_reply = exc.planner_code is ComposerPlannerCode.PROSE_REPLY
-            if is_prose_reply or exc._response_parse_malformed:
+            notice = _prose_reply_notice() if is_prose_reply else exc._response_rerequest_notice
+            if notice is not None:
                 phase = ComposerPlannerAttemptPhase.PROSE if is_prose_reply else ComposerPlannerAttemptPhase.RESPONSE
                 outcome = ComposerPlannerAttemptOutcome.PROSE_REPLY if is_prose_reply else ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
                 planner_code = None if is_prose_reply else ComposerPlannerCode.MALFORMED_RESPONSE
@@ -4665,7 +4724,6 @@ async def _plan_pipeline_inner(
                         planner_code=planner_code,
                         led_to=ComposerPlannerAttemptLedTo.CONTINUE,
                     )
-                    notice = _prose_reply_notice() if is_prose_reply else _malformed_response_notice()
                     messages.append({"role": "user", "content": notice})
                     continue
                 use_hatch = _hatch_available()
@@ -4737,25 +4795,17 @@ async def _plan_pipeline_inner(
                 assert hatch_error is not None
                 raise hatch_error from None
             raise
-        recovery_calls = tuple(call for call in calls if call.name in PLANNER_RECOVERY_TOOL_NAMES)
-        if recovery_calls:
-            # Reject mixed control/mutation batches before any discovery,
-            # candidate construction, capture, validation or dispatch.
-            if len(calls) != 1:
-                raise _planner_error("recovery control must be the only tool call", code=ComposerPlannerCode.MALFORMED_RESPONSE)
-            recovery_call = recovery_calls[0]
-            try:
-                recovery_intent = parse_recovery_tool_call(recovery_call.name, recovery_call.arguments, recovery_call.call_id)
-            except ValueError as exc:
-                raise _planner_error("recovery control arguments are malformed", code=ComposerPlannerCode.MALFORMED_RESPONSE) from exc
-            assert recovery_intent is not None
+        if isinstance(reply.protocol_error, CredentialMaterialRefused):
+            raise reply.protocol_error
+        message, calls, audited_call = reply.message, reply.calls, reply.audit
+        if reply.recovery_intent is not None:
             trail.finish_attempt(
                 ComposerPlannerAttemptPhase.PROSE,
                 ComposerPlannerAttemptOutcome.DECLINED,
                 planner_code=ComposerPlannerCode.DECLINED,
                 led_to=ComposerPlannerAttemptLedTo.TERMINAL,
             )
-            raise PlannerHandoff(recovery_intent)
+            raise PlannerHandoff(reply.recovery_intent)
         terminal_calls = tuple(call for call in calls if call.name == _TERMINAL_TOOL_NAME)
         # Phase of a terminal-tool turn: the first candidate is "candidate",
         # every post-rejection retry is "repair"; the advisor turn is "hatch";
