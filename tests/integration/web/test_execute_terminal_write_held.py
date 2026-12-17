@@ -715,9 +715,12 @@ async def test_cancelling_while_the_terminal_write_is_held_returns_and_the_run_s
         assert final["status"] == "completed", final.get("error")
         assert run.terminal_writes() == [("completed", "written")]
         assert run.stored_status() == "completed"
-        # The long wait was counted once, against this run and the call it waited on.
-        assert [(amount, attributes) for amount, attributes, _context in slow_calls.calls] == [
-            (1, {"run_id": run.run_id, "operation": "_run_with_a_held_write.<locals>.held_update_run_status"})
+        # The long wait was counted once, against this run and the call it waited on. With the
+        # threshold at zero, any other bridged call that outlasts one wait slice under load is
+        # counted too, so only the held call's records are checked.
+        held = "_run_with_a_held_write.<locals>.held_update_run_status"
+        assert [(amount, attributes) for amount, attributes, _context in slow_calls.calls if attributes["operation"] == held] == [
+            (1, {"run_id": run.run_id, "operation": held})
         ]
 
 
