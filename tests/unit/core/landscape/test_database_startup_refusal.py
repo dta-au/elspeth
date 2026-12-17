@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import Engine, event
+from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.exc import DatabaseError
 
@@ -124,5 +124,41 @@ def test_key_statement_failure_closes_creator_connection(tmp_path: Path, monkeyp
                 engine.connect()
             with pytest.raises(sqlite3.ProgrammingError, match=r"Cannot operate on a closed database"):
                 connection.execute("SELECT 1")
+        finally:
+            engine.dispose()
+
+
+def test_connect_listener_pragma_failure_closes_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    cursors: list[sqlite3.Cursor] = []
+    refused_cursors: list[sqlite3.Cursor] = []
+
+    class TrackingConnection(sqlite3.Connection):
+        pass
+
+    def authorize(action: int, pragma: str | None, _argument: str | None, _database: str | None, _source: str | None) -> int:
+        if action == sqlite3.SQLITE_PRAGMA and pragma == "foreign_keys":
+            refused_cursors.append(cursors[-1])
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with closing(sqlite3.connect(":memory:", factory=TrackingConnection)) as connection:
+        open_cursor = connection.cursor
+
+        def track_cursor() -> sqlite3.Cursor:
+            cursor = open_cursor()
+            cursors.append(cursor)
+            return cursor
+
+        monkeypatch.setattr(connection, "cursor", track_cursor)
+        connection.set_authorizer(authorize)
+        engine = create_engine("sqlite://", creator=lambda: connection)
+        try:
+            LandscapeDB._configure_sqlite(engine)
+            with pytest.raises(DatabaseError, match="not authorized"), engine.connect():
+                pass
+
+            (cursor,) = refused_cursors
+            with pytest.raises(sqlite3.ProgrammingError, match="Cannot operate on a closed cursor"):
+                cursor.execute("SELECT 1")
         finally:
             engine.dispose()

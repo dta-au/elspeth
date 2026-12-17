@@ -676,7 +676,7 @@ class LandscapeJournal:
         try:
             self._verify_owner_only_file(fd)
             return os.fdopen(fd, "a", encoding="utf-8")
-        except Exception:
+        except BaseException:
             os.close(fd)
             raise
 
@@ -686,7 +686,7 @@ class LandscapeJournal:
         try:
             self._verify_owner_only_file(fd)
             return os.fdopen(fd, "r", encoding="utf-8")
-        except Exception:
+        except BaseException:
             os.close(fd)
             raise
 
@@ -699,7 +699,7 @@ class LandscapeJournal:
         try:
             self._verify_owner_only_file(fd)
             return os.fdopen(fd, "r+b")
-        except Exception:
+        except BaseException:
             os.close(fd)
             raise
 
