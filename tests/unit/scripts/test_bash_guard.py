@@ -15,8 +15,8 @@ import pytest
 GUARD = Path(__file__).resolve().parents[3] / ".claude" / "hooks" / "bash_guard.py"
 
 
-def _load() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("bash_guard", GUARD)
+def _load(path: Path = GUARD) -> ModuleType:
+    spec = importlib.util.spec_from_file_location("bash_guard", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -132,6 +132,136 @@ def test_amend_with_an_unreadable_target_is_refused(repos: dict[str, Path]) -> N
 
 def test_ordinary_commit_is_allowed(repos: dict[str, Path]) -> None:
     assert _refused("git commit -m 'fix --amend docs'", repos["main"]) is None
+
+
+# --- hooks: refused in every checkout ------------------------------------------------------
+
+UPPERCASE_HOOKS_OVERRIDE = "git -c CORE.HOOKSPATH=/dev/null merge b"
+MERGE_NO_STAT = "git merge -n b"
+HOOKS_PATH_READ = "git config core.hooksPath"
+
+
+@pytest.mark.parametrize(
+    ("command", "spelling"),
+    [
+        ("git -c core.hooksPath=/dev/null commit -m x", "-c core.hooksPath"),
+        (UPPERCASE_HOOKS_OVERRIDE, "-c CORE.HOOKSPATH"),
+        ("git -c 'core.hooksPath=' status", "-c core.hooksPath"),
+        ("GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" git commit -m x", "GIT_CONFIG_PARAMETERS"),
+        (
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+            "GIT_CONFIG_KEY_0",
+        ),
+        ("git config core.hooksPath /dev/null", "core.hooksPath"),
+        ("git config --local core.hooksPath /dev/null", "core.hooksPath"),
+        ("git config core.hooksPath '-'", "core.hooksPath"),
+        ("git config core.hooksPath '>file'", "core.hooksPath"),
+        ("git config --file settings --add CORE.HOOKSPATH /dev/null", "CORE.HOOKSPATH"),
+        ("git config set --local core.hooksPath ''", "core.hooksPath"),
+        ("git commit --no-verify -m x", "--no-verify"),
+        ("git push --no-verify", "--no-verify"),
+        ("git merge -m x --no-verify b", "--no-verify"),
+        ("git am -m --no-verify p.patch", "--no-verify"),
+        ("git rebase --no-verify b", "--no-verify"),
+        ("git cherry-pick --no-verify b", "--no-verify"),
+        ("git revert --no-verify b", "--no-verify"),
+        ("git pull --no-verify", "--no-verify"),
+        ("git commit -n -m x", "-n"),
+        ("git commit -nm x", "-nm"),
+        ("git commit -an", "-an"),
+        ("git commit -anm x", "-anm"),
+        ("cd /some/dir && git -c core.hooksPath=/dev/null commit -m y", "-c core.hooksPath"),
+        ("bash -c 'git commit --no-verify -m x'", "--no-verify"),
+        ("git --config-env=core.hooksPath=HP commit -m x", "--config-env=core.hooksPath"),
+        ("timeout 9 sudo git commit --no-verify", "--no-verify"),
+        ("xargs git push --no-verify < /dev/null", "--no-verify"),
+        ("eval git commit --no-verify", "--no-verify"),
+        ("sh <<'EOF'\ngit commit --no-verify\nEOF\n", "--no-verify"),
+    ],
+)
+def test_hook_bypasses_are_refused(command: str, spelling: str) -> None:
+    assert _refused(command) == guard.HOOKS_MESSAGE.format(spelling=spelling)
+
+
+def test_hook_bypass_is_refused_in_a_worktree(repos: dict[str, Path]) -> None:
+    assert _refused("git commit --no-verify", repos["wt"]) == guard.HOOKS_MESSAGE.format(spelling="--no-verify")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'git commit -m "why --no-verify is banned"',
+        'git commit -m "--no-verify"',
+        'git commit -m x > "--no-verify"',
+        "git commit --message -n",
+        "git commit -mn",
+        "git commit -m x -- -n --no-verify",
+        "git log --grep=no-verify",
+        MERGE_NO_STAT,
+        "git merge -m --no-verify b",
+        "git push -n",
+        "git clean -n",
+        "git config --get core.hooksPath",
+        HOOKS_PATH_READ,
+        "git config core.hooksPath >/dev/null",
+        "git config core.hooksPath 2>|/dev/null",
+        "git config --get-all core.hooksPath",
+        "git config --list",
+        "git config --show-origin core.hooksPath",
+        "git config get core.hooksPath",
+        "git config --file settings core.hooksPath",
+        "git config --unset core.hooksPath",
+        "git config unset core.hooksPath",
+        "git -c user.name=x commit -m y",
+        "echo git commit --no-verify",
+        "cat <<'EOF'\ngit commit --no-verify\nEOF\n",
+    ],
+)
+def test_commands_that_do_not_bypass_hooks_are_allowed(command: str) -> None:
+    assert _refused(command) is None
+
+
+def _load_mutant(tmp_path: Path, old: str, new: str) -> ModuleType:
+    source = GUARD.read_text(encoding="utf-8")
+    assert source.count(old) == 1
+    path = tmp_path / GUARD.name
+    path.write_text(source.replace(old, new, 1), encoding="utf-8")
+    return _load(path)
+
+
+@pytest.mark.parametrize(
+    ("command", "spelling", "refused", "old", "new"),
+    [
+        pytest.param(
+            UPPERCASE_HOOKS_OVERRIDE,
+            "-c CORE.HOOKSPATH",
+            True,
+            "return key.lower() == _HOOKS_PATH",
+            "return key == _HOOKS_PATH",
+            id="case-sensitive-hooks-key",
+        ),
+        pytest.param(
+            MERGE_NO_STAT,
+            "-n",
+            False,
+            'if sub == "commit" and option == "n":',
+            'if option == "n":',
+            id="short-no-verify-on-other-subcommands",
+        ),
+        pytest.param(
+            HOOKS_PATH_READ,
+            "core.hooksPath",
+            False,
+            "if len(operands) > 1 and _is_hooks_path(operands[0]):",
+            "if operands and _is_hooks_path(operands[0]):",
+            id="bare-config-read-is-a-write",
+        ),
+    ],
+)
+def test_hook_bypass_controls_detect_mutants(tmp_path: Path, command: str, spelling: str, refused: bool, old: str, new: str) -> None:
+    reason = guard.HOOKS_MESSAGE.format(spelling=spelling)
+    assert _refused(command) == (reason if refused else None)
+    assert _load_mutant(tmp_path, old, new).refusal(command) == (None if refused else reason)
 
 
 # --- discard class: refused in the main checkout only --------------------------------------
