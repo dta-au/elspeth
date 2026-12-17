@@ -3770,24 +3770,28 @@ describe("ChatPanel jump-to-latest pill (elspeth-4ad68a3769)", () => {
   });
 
   it("follows instantly when a switched-to session with a turn in progress loads its messages", () => {
-    const { scroll } = renderScrolledUpPanel();
-    const scrollTo = vi.spyOn(scroll, "scrollTo");
-    (useComposer as ReturnType<typeof vi.fn>).mockReturnValue({
+    // Like the real hook, read the turn-in-progress flag from the store, so a store update reaches the panel.
+    (useComposer as ReturnType<typeof vi.fn>).mockImplementation(() => ({
       sendMessage: vi.fn(),
       retryMessage: vi.fn(),
-      isComposing: true,
+      isComposing: useSessionStore((s) => s.isComposing),
       compositionState: null,
       error: null,
-    });
+    }));
+    const { scroll } = renderScrolledUpPanel();
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
 
-    // The store publishes the switch with an empty transcript and the turn in progress, then the messages.
+    // The store publishes the switch, an empty transcript and the turn in progress in one update, then the messages.
     act(() => {
       useSessionStore.setState({
         activeSessionId: "session-2",
         sessions: [session, { ...session, id: "session-2" }],
         messages: [],
+        isComposing: true,
       });
     });
+    // The turn in progress is followed on the empty transcript.
+    expect(scrollTo).toHaveBeenCalled();
     scrollTo.mockClear();
     act(() => {
       useSessionStore.setState({
