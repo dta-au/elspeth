@@ -1316,6 +1316,7 @@ jobs:
       - name: Audit Python dependencies
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
+          uv lock --check
           uv export \
             --quiet \
             --frozen \

@@ -403,6 +403,22 @@ def test_setup_uv_checksum_resolver_controls_direct_environment_and_missing_chec
     assert not all(_SHA256_RE.fullmatch(value) for value in _resolved_setup_uv_checksums(workflow))
 
 
+def _checks_root_lock(run: str) -> bool:
+    """A run block checks the ROOT lock only with a bare `uv lock --check` line (a --project line checks another one)."""
+    return "uv lock --check" in [line.strip() for line in run.splitlines()]
+
+
+def test_required_ci_checks_the_root_lock_matches_pyproject() -> None:
+    audit = _one_step(_workflow(CI_WORKFLOW)["jobs"]["supply-chain-audit"], "Audit Python dependencies")["run"]
+    assert _checks_root_lock(audit), "the root uv.lock is installed --frozen, so CI must check it matches pyproject.toml"
+
+
+def test_root_lock_check_control_rejects_a_project_scoped_check() -> None:
+    assert _checks_root_lock("uv lock --check\nuv export --frozen")
+    assert not _checks_root_lock("uv lock --check --project gateway\nuv export --frozen")
+    assert not _checks_root_lock("uv export --frozen")
+
+
 @pytest.mark.parametrize("lock", LOCKS, ids=lambda path: str(path.relative_to(REPO_ROOT)))
 def test_audit_tools_are_locked_in_each_project(lock: Path) -> None:
     required = {"pip-audit", "pip-licenses"}
