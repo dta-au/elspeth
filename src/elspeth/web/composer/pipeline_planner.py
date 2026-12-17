@@ -2035,7 +2035,7 @@ def _prose_reply_notice() -> str:
 def _malformed_response_notice() -> str:
     return (
         "Your previous response was malformed and has been discarded. Send one message with the intended tool calls again. "
-        "Each call needs a unique ID, a declared tool name, and one strict JSON object as its arguments. "
+        "Each call needs a unique ID, a declared tool name, and one strict JSON object of arguments that matches that tool's declared parameters. "
         "If one of them is emit_pipeline_proposal, send it alone."
     )
 
@@ -4590,8 +4590,6 @@ async def _plan_pipeline_inner(
                         attempt_phase_hint=attempt_phase_hint,
                         provider_custody=provider_custody,
                     )
-        if result.preflight_error is not None:
-            return result
         # Body success is insufficient: owned settlement must have unwound.
         if turn_evidence is not None and result.delivery is not None:
             turn_evidence.confirm_delivery(result.delivery, recorder.llm_calls)
