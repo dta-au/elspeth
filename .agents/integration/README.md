@@ -276,12 +276,13 @@ when the diff contains no source Python changes.
 The checker reports changes to Python modules under `src/` and
 `elspeth-lints/src/` from the merge-base of BASE and TIP to TIP. Deleted source
 files, including the old sides of renames, appear as `DELETED` and their
-modules still match imports and patches. The checker reads Python files under
-`tests/` and source package initializers from TIP's Git objects. It reads touched
-modules from the merge-base and TIP to check for import-time effects. Any Git
-entry with mode `120000` under `tests/` or either source root in those two trees
-gives `SYMLINK path` and exit 3 before Python parsing or pytest collection.
-This includes symlinks to directories and names without a Python extension.
+modules still match imports and patches. The checker scans Python files under
+`tests/` and both source roots from TIP's Git objects. It reads touched modules
+from the merge-base and TIP to check for import-time effects. Any Git entry
+with mode `120000` under `tests/` or either source root in those two trees gives
+`SYMLINK path` and exit 3. This includes symlinks to directories and names without
+a Python extension. The backlog scan reads regular files at TIP even when a
+symlink causes refusal.
 
 Test file basenames match pytest's default patterns, `test_*.py` and
 `*_test.py`. Python files under `tests/` outside those patterns are helpers,
@@ -432,6 +433,32 @@ must match the real tool's exit on one fully booked, within-cap runner leg,
 finish with a valid summary, and emit no traceback or syntax error on that
 sanity call before its named control checks for the regression.
 
+### Backlog shapes
+
+The checker scans the committed TIP on every booking check, including when the
+diff touches no source Python. These shapes can hide an affected test and need
+resolution rules the checker does not yet have. It detects them and refuses
+every booking until the shape is resolved or removed.
+
+- **B1** finds an attribute write through a bare name in a source class body
+  followed in source order by a binding of that name in the same class body.
+- **B2** finds an assignment in a source package initializer inside a
+  module-scope `if`, `try`, `for`, `while`, or `with` suite. Its value is an
+  imported name or an attribute chain rooted at one. The existing re-export
+  rule handles top-level alias assignments.
+- **B3** finds a `from P import n` anywhere in a source package initializer
+  when `P`'s initializer defines a module-level `__getattr__`, no import in
+  that initializer binds `n` even in `TYPE_CHECKING` blocks, and `P.n` is
+  absent as a submodule or subpackage at TIP.
+- **B4** finds `from M import *` in any Python file under `tests/` when `M`
+  is a source module or package at TIP.
+
+Each hit appears as `BACKLOG-SHAPE <id>: <path>:<line> <description>` and adds
+to `backlog shapes N` at the end of the summary. Any hit gives exit 3. Usage
+errors still give exit 2.
+
+### Imports, patches, and exit codes
+
 The import lists count import statements, including relative imports and
 imports inside functions or conditional blocks. Dynamic imports such as
 `importlib.import_module()` are ignored. Patch detection scans every Python file
@@ -459,8 +486,8 @@ counts without invoking pytest.
   or a leg exceeded the runner cap. ONE-HOP and CONFTEST are informational.
 - **2** means invalid arguments, a bad ref, a bad selection or leg file, or
   the wrong worktree for `--collect`.
-- **3** means a symlink under `tests/` or a source root, no test files under
-  `tests/` at TIP, unparseable Python in a scanned test or source file, a Git
-  failure, failed collection, or an undetermined runner cap.
+- **3** means a backlog shape, a symlink under `tests/` or a source root,
+  no test files under `tests/` at TIP, unparseable Python in a scanned test or
+  source file, a Git failure, failed collection, or an undetermined runner cap.
 - **4** means the diff touched no source Python files and the import and patch
   scan did not run. An over-cap leg still gives exit 1 if the check completed.

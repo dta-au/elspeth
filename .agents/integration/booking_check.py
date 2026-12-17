@@ -10,6 +10,8 @@ and patches. The scan reads tests/ and source packages from TIP's git objects.
 The stop rule resolves import forms found in source and fails closed on the
 unsupported package and loop forms below. Any Git symlink under tests/ or a
 source root at TIP or the merge-base is reported as SYMLINK path and exits 3.
+Every booking check scans TIP for four backlog shapes and exits 3 if any
+are found. BACKLOG-SHAPE lines report the shape ID, path and line.
 Test basenames use pytest's default patterns, test_*.py and *_test.py. Other
 Python files are helpers, with conftest.py reported separately. Ancestor test-package
 __init__.py files count as implicit imports. ONE-HOP and CONFTEST can reach
@@ -113,9 +115,10 @@ those imports write.
 
 Exit 0 if all blocking files are booked and the legs fit, 1 for a missing
 blocking file or an over-cap leg, 2 for usage, a bad ref or a bad selection or
-leg file, 3 for a symlink under tests/ or a source root, no test files at TIP,
-unparseable Python, Git errors, failed collection or an unknown runner cap,
-and 4 when only the absence of source Python changes stops the scan.
+leg file, 3 for a backlog shape at TIP, a symlink under tests/ or a source root,
+no test files at TIP, unparseable Python, Git errors, failed collection or an
+unknown runner cap, and 4 when only the absence of source Python changes stops
+the coverage check.
 Mutants cover rules with a one-change regression.
 """
 
@@ -144,6 +147,7 @@ DECORATED_STATEMENTS = (*FUNCTIONS, ast.ClassDef)
 FOR_STATEMENTS = (ast.For, ast.AsyncFor)
 LOOP_STATEMENTS = (*FOR_STATEMENTS, ast.While)
 TRY_STATEMENTS = (ast.Try, getattr(ast, "TryStar", ast.Try))
+CONDITIONAL_BLOCKS = (ast.If, *LOOP_STATEMENTS, *TRY_STATEMENTS, ast.With, ast.AsyncWith)
 TYPE_ALIAS = getattr(ast, "TypeAlias", ())
 MATCH_STATEMENT = getattr(ast, "Match", ())
 MATCH_NAME_BINDINGS = tuple(getattr(ast, kind) for kind in ("MatchAs", "MatchStar") if hasattr(ast, kind))
@@ -347,8 +351,8 @@ def is_name_target(target):
     return isinstance(target, (ast.Tuple, ast.List)) and all(is_name_target(item) for item in target.elts)
 
 
-def scope_bindings(node, package=()):
-    """Yield names bound in this scope and their import origins, if known."""
+def node_bindings(node, package):
+    """Yield the names bound directly by a node and their import origins, if known."""
     if isinstance(node, ast.Import):
         for alias in node.names:
             name = alias.asname or alias.name.split(".", 1)[0]
@@ -370,6 +374,10 @@ def scope_bindings(node, package=()):
         yield node.rest, None
     if isinstance(node, TYPE_ALIAS):
         yield node.name.id, None
+
+
+def scope_children(node):
+    if isinstance(node, TYPE_ALIAS):
         return
     for field, value in ast.iter_fields(node):
         # These bodies own their bindings. Headers still run in this scope.
@@ -380,7 +388,21 @@ def scope_bindings(node, package=()):
         children = value if isinstance(value, list) else (value,)
         for child in children:
             if isinstance(child, ast.AST):
-                yield from scope_bindings(child, package)
+                yield child
+
+
+def scope_nodes(node):
+    pending = [node]
+    while pending:
+        member = pending.pop()
+        yield member
+        pending.extend(reversed(list(scope_children(member))))
+
+
+def scope_bindings(node, package=()):
+    """Yield names bound in this scope and their import origins, if known."""
+    for member in scope_nodes(node):
+        yield from node_bindings(member, package)
 
 
 def imported_attribute_writes(tree, package):
@@ -613,7 +635,7 @@ def find_side_effects(repo, merge_base, sources, base_paths, tip_paths, read_tip
     return effects
 
 
-def scan_source_packages(paths, deleted_modules, read_tip_tree):
+def source_module_index(paths):
     modules = {}
     # Within a source root, a package takes precedence over a same-named .py file.
     python_paths = sorted(
@@ -625,7 +647,104 @@ def scan_source_packages(paths, deleted_modules, read_tip_tree):
             if path.startswith(root):
                 relative = path[len(root) :]
                 modules.setdefault(module_name(relative), (path, relative))
+    return modules
 
+
+def source_import_names(paths, modules):
+    names = set(modules)
+    # Tracked directories can also be imported as namespace packages.
+    for root in SOURCE_ROOTS:
+        for path in paths:
+            if path.startswith(root):
+                parts = path[len(root) :].split("/")
+                names.update(".".join(parts[:depth]) for depth in range(1, len(parts)))
+    return names
+
+
+def class_rebinding_writes(tree):
+    for cls in ast.walk(tree):
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        outer_names = set()
+        last_binding = {}
+        writes = []
+        annotation_only = set()
+        for stmt in cls.body:
+            for node in scope_nodes(stmt):
+                if isinstance(node, (ast.Global, ast.Nonlocal)):
+                    outer_names.update(node.names)
+                if isinstance(node, ast.AnnAssign) and node.value is None:
+                    annotation_only.add(node.target)
+                if node in annotation_only or (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del)):
+                    continue
+                if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.value, ast.Name):
+                    writes.append(node)
+                for name, _ in node_bindings(node, ()):
+                    position = (node.lineno, node.col_offset)
+                    last_binding[name] = max(last_binding.get(name, position), position)
+        for write in writes:
+            receiver = write.value.id
+            if receiver not in outer_names and last_binding.get(receiver, (0, 0)) > (write.lineno, write.col_offset):
+                yield write.lineno, f"class-local binding of {receiver} after attribute write"
+
+
+def conditional_aliases(tree, imported_names):
+    pending = [(tree, False)]
+    while pending:
+        node, inside_block = pending.pop()
+        if isinstance(node, DECORATED_STATEMENTS):
+            continue
+        if inside_block and isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value = node.value
+            while isinstance(value, ast.Attribute):
+                value = value.value
+            if isinstance(value, ast.Name) and value.id in imported_names:
+                yield node.lineno, f"conditional alias of imported name {value.id}"
+        inside_block = inside_block or isinstance(node, CONDITIONAL_BLOCKS)
+        pending.extend((child, inside_block) for child in ast.iter_child_nodes(node))
+
+
+def import_binding_names(statements):
+    return {
+        alias.asname or (alias.name.split(".", 1)[0] if module is None else alias.name)
+        for module, aliases, _ in statements
+        for alias in aliases
+        if alias.name != "*"
+    }
+
+
+def scan_source_backlog(paths, modules, tip_import_names, read_tip_tree):
+    hits = []
+    lazy_bindings = {}
+    initializer_imports = {}
+    for path in sorted(paths):
+        relative = next(path[len(root) :] for root in SOURCE_ROOTS if path.startswith(root))
+        tree = read_tip_tree(path)
+        if tree is None:
+            continue
+        hits.extend(("B1", path, line, detail) for line, detail in class_rebinding_writes(tree))
+        if not relative.endswith("/__init__.py"):
+            continue
+        statements = list(import_statements(tree, relative))
+        initializer_imports[path] = statements
+        imported_names = import_binding_names(statements)
+        hits.extend(("B2", path, line, detail) for line, detail in conditional_aliases(tree, imported_names))
+        package = module_name(relative)
+        if modules[package][0] == path and any(isinstance(node, FUNCTIONS) and node.name == "__getattr__" for node in scope_nodes(tree)):
+            lazy_bindings[package] = imported_names
+
+    for path, statements in initializer_imports.items():
+        for module, aliases, line in statements:
+            if module not in lazy_bindings:
+                continue
+            for alias in aliases:
+                name = alias.name
+                if name != "*" and name not in lazy_bindings[module] and f"{module}.{name}" not in tip_import_names:
+                    hits.append(("B3", path, line, f"unbound lazy import {module}.{name}"))
+    return hits
+
+
+def scan_source_packages(modules, deleted_modules, read_tip_tree):
     packages, imports, raw_bindings = {}, {}, {}
     undecidable = defaultdict(set)
     lazy_packages = set()
@@ -785,7 +904,7 @@ def ast_test_count(tree):
     return count
 
 
-def scan_tests(repo, tip, paths, touched, origins, lazy_packages, tip_modules, unparseable):
+def scan_tests(repo, tip, paths, touched, origins, lazy_packages, tip_modules, unparseable, backlog_shapes, tip_import_names):
     imports, patches, counts, reexports = {}, {}, {}, {}
     unbound_lazy = defaultdict(set)
     for path in sorted(paths):
@@ -794,6 +913,11 @@ def scan_tests(repo, tip, paths, touched, origins, lazy_packages, tip_modules, u
         if tree is None:
             continue
         statements = list(import_statements(tree, path))
+        for module, aliases, line in statements:
+            if module in tip_import_names and any(alias.name == "*" for alias in aliases):
+                backlog_shapes.append(("B4", path, line, f"wildcard import from source module {module}"))
+        if not touched:
+            continue
         imports[path] = imported_modules(statements)
         if is_test_file(path):
             reexport_hits = set()
@@ -974,16 +1098,30 @@ def collect_tests(worktree, missing):
     return failed
 
 
-def print_summary(direct, one_hop, conftests, unparseable, patch_targets, package_exec, package_exec_blocking, legs_over_cap):
+def print_backlog_shapes(hits):
+    for shape, path, line, detail in sorted(hits):
+        print(f"BACKLOG-SHAPE {shape}: {path}:{line} {detail}")
+    return len(hits)
+
+
+def print_summary(
+    direct, one_hop, conftests, unparseable, patch_targets, package_exec, package_exec_blocking, legs_over_cap, backlog_count
+):
+    suffix = f", backlog shapes {backlog_count}" if backlog_count else ""
     print(
         f"booking_check: direct missing {direct}, one-hop missing {one_hop}, conftest {conftests}, "
         f"unparseable {unparseable}, patch-target missing {patch_targets}, package-exec missing {package_exec}, "
-        f"package-exec blocking missing {package_exec_blocking}, legs over cap {legs_over_cap}"
+        f"package-exec blocking missing {package_exec_blocking}, legs over cap {legs_over_cap}{suffix}"
     )
 
 
 def check_booking(args):
-    selection, legs_over_cap = read_booking(args)
+    runner_error = None
+    try:
+        selection, legs_over_cap = read_booking(args)
+    except RunnerCapError as exc:
+        runner_error = exc
+        selection, legs_over_cap = set(), 0
     repo = args.repo
     git(repo, "rev-parse", "--git-dir")
     base, tip = commit(repo, args.base), commit(repo, args.tip)
@@ -995,55 +1133,81 @@ def check_booking(args):
     merge_base = git(repo, "merge-base", base, tip).decode("ascii").strip()
     base_modes, tip_modes = tree_modes(repo, merge_base), tree_modes(repo, tip)
     symlinks = {path for modes in (base_modes, tip_modes) for path, mode in modes.items() if mode == b"120000"}
-    if symlinks:
-        for path in sorted(symlinks):
-            print(f"SYMLINK {path}")
-        return 3
     sources, deleted = touched_sources(repo, base, tip, tip_modes.keys())
-    tip_sources = {path for path in tip_modes if path.startswith(SOURCE_ROOTS)}
-    touched = set(sources.values())
-    print(f"base: {base}\ntip: {tip}\nmerge-base: {merge_base}")
-    print(f"touched modules: {len(touched)}")
-    for module in sorted(touched):
-        print(f"  {module}")
-    for path in sorted(deleted):
-        print(f"  DELETED {path}")
-
+    tip_files = {path for path, mode in tip_modes.items() if mode in {b"100644", b"100755"}}
+    tip_sources = {path for path in tip_files if path.startswith(SOURCE_ROOTS)}
+    source_python = {path for path in tip_sources if path.endswith(".py")}
+    modules = source_module_index(source_python)
+    tip_import_names = source_import_names(tip_modes, modules)
+    paths = {path for path in tip_files if path.startswith("tests/") and path.endswith(".py")}
     unparseable = {}
 
-    @cache
-    def read_tip_tree(path):
+    def parse_tip_tree(path):
         return parse_python(git(repo, "show", f"{tip}:{path}"), path, unparseable)
 
-    effects = find_side_effects(repo, merge_base, sources, base_modes, tip_sources, read_tip_tree, unparseable) if touched else {}
-    for module, statements in sorted(effects.items()):
-        for kind, line in statements:
-            print(f"SIDE-EFFECT {module}: {kind} at line {line}")
-    print(f"SIDE-EFFECT MODULES: {len(effects)}")
+    cached_tip_tree = cache(parse_tip_tree)
 
-    paths = {path for path in tip_modes if path.startswith("tests/") and path.endswith(".py")}
-    for path in sorted(selection - paths):
-        print(f"NOT-AT-TIP {path}")
+    def read_tip_tree(path):
+        if path in sources or path.endswith("/__init__.py"):
+            return cached_tip_tree(path)
+        return parse_tip_tree(path)
+
+    backlog_shapes = scan_source_backlog(source_python, modules, tip_import_names, read_tip_tree)
+    touched = set(sources.values())
+    has_tests = True
     if not any(is_test_file(path) for path in paths):
-        print("no test files under tests/ at TIP")
-        return 3
-    if not touched:
-        print("no src modules touched: nothing to check")
-        print_summary(0, 0, 0, 0, 0, 0, 0, legs_over_cap)
+        has_tests = False
+    blocked = bool(symlinks) or runner_error is not None
+    for path in sorted(symlinks):
+        print(f"SYMLINK {path}")
+    if not blocked:
+        print(f"base: {base}\ntip: {tip}\nmerge-base: {merge_base}")
+        print(f"touched modules: {len(touched)}")
+        for module in sorted(touched):
+            print(f"  {module}")
+        for path in sorted(deleted):
+            print(f"  DELETED {path}")
+
+        effects = find_side_effects(repo, merge_base, sources, base_modes, tip_sources, read_tip_tree, unparseable) if touched else {}
+        for module, statements in sorted(effects.items()):
+            for kind, line in statements:
+                print(f"SIDE-EFFECT {module}: {kind} at line {line}")
+        print(f"SIDE-EFFECT MODULES: {len(effects)}")
+    for path in sorted(selection - paths if not blocked else ()):
+        print(f"NOT-AT-TIP {path}")
+    if not blocked:
+        if not has_tests:
+            print("no test files under tests/ at TIP")
+        elif not touched:
+            print("no src modules touched: import and patch coverage check skipped")
+
+    coverage_touched = touched if has_tests and not blocked else set()
+    origins, lazy_packages, tip_modules = {}, set(), modules.keys()
+    if coverage_touched:
+        packages, package_imports, bindings, undecidable, lazy_packages, tip_modules = scan_source_packages(
+            modules, {sources[path] for path in deleted}, read_tip_tree
+        )
+        origins = resolve_reexports(bindings, undecidable)
+        for package, constructs in sorted(undecidable.items()):
+            for line, construct in sorted(constructs):
+                print(f"UNDECIDABLE {package}: {construct} at line {line}")
+    imports, patches, counts, reexports, unbound_lazy = scan_tests(
+        repo, tip, paths, coverage_touched, origins, lazy_packages, tip_modules, unparseable, backlog_shapes, tip_import_names
+    )
+    backlog_count = print_backlog_shapes(backlog_shapes)
+    backlog_incomplete = backlog_count > 0
+    if not blocked or backlog_count:
+        for path, error in sorted(unparseable.items()):
+            print(f"UNPARSEABLE {path}: {error}")
+    if not coverage_touched:
+        if (has_tests and not blocked) or backlog_count:
+            print_summary(0, 0, 0, len(unparseable), 0, 0, 0, legs_over_cap, backlog_count)
+        if runner_error is not None:
+            raise runner_error
+        if blocked or not has_tests or unparseable or backlog_incomplete:
+            return 3
         return 1 if legs_over_cap else 4
 
-    packages, package_imports, bindings, undecidable, lazy_packages, tip_modules = scan_source_packages(
-        tip_sources, {sources[path] for path in deleted}, read_tip_tree
-    )
-    origins = resolve_reexports(bindings, undecidable)
-    for package, constructs in sorted(undecidable.items()):
-        for line, construct in sorted(constructs):
-            print(f"UNDECIDABLE {package}: {construct} at line {line}")
-    imports, patches, counts, reexports, unbound_lazy = scan_tests(
-        repo, tip, paths, touched, origins, lazy_packages, tip_modules, unparseable
-    )
-    for path, error in sorted(unparseable.items()):
-        print(f"UNPARSEABLE {path}: {error}")
     direct, one_hop, conftests = find_importers(imports, patches, reexports, touched)
     direct_patches = {path: hits for path, hits in patches.items() if path in direct}
     patch_targets = {path: hits for path, hits in patches.items() if is_test_file(path) and path not in direct}
@@ -1075,8 +1239,9 @@ def check_booking(args):
         len(missing_package_exec),
         len(missing_blocking),
         legs_over_cap,
+        backlog_count,
     )
-    if unparseable or collection_failed:
+    if unparseable or collection_failed or backlog_incomplete:
         return 3
     return int(bool(missing_direct or missing_patch_targets or missing_blocking or legs_over_cap))
 

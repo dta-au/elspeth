@@ -158,6 +158,15 @@ def outcome(result, ok):
     return ok, f"exit {result.returncode}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
 
 
+def backlog_matches(result, *expected):
+    lines = result.stdout.splitlines()
+    hits = [line for line in lines if line.startswith("BACKLOG-SHAPE ")]
+    summaries = [line for line in lines if line.startswith("booking_check:") and ", backlog shapes " in line]
+    if expected:
+        return hits == list(expected) and len(summaries) == 1 and summaries[0].endswith(f", backlog shapes {len(expected)}")
+    return not hits and not summaries
+
+
 def c_direct(tool, d):
     result = run(tool, *fixture_repo(d))
     direct = section(result.stdout, "DIRECT")
@@ -168,7 +177,7 @@ def c_direct(tool, d):
         and f"  MISSING {ALPHA_TEST} -> {MODULE}" in direct
         and f"  {DIRECT}: 2" in ast_counts
     )
-    return outcome(result, result.returncode == 1 and ok)
+    return outcome(result, result.returncode == 1 and ok and backlog_matches(result))
 
 
 def c_from_package(tool, d):
@@ -433,10 +442,24 @@ def c_alias_and_star_imports(tool, d):
     write(repo, aliased, "import elspeth.core.alpha as a\n")
     write(repo, star, "from elspeth.core.alpha import *\n")
     tip = commit(repo, "add alias and star imports")
+    git(repo, "checkout", "-q", "--detach", base)
     result = run(tool, repo, base, tip, BOOKED)
+    booked = run(tool, repo, base, tip, (*BOOKED, aliased, star))
+    no_change = run(tool, repo, tip, tip, (*BOOKED, aliased, star))
+    runner = fixture_runner(d, "MAXPATHS=1\n")
+    leg = write_leg(d, "over-cap.txt", BOOKED)
+    over_cap = run(tool, repo, tip, tip, None, legs=(leg,), runner=runner)
+    invalid = run(tool, repo, tip, tip, ())
     direct = section(result.stdout, "DIRECT")
-    ok = all(f"  MISSING {path} -> {MODULE}" in direct for path in (aliased, star))
-    return outcome(result, result.returncode == 1 and ok)
+    hit = f"BACKLOG-SHAPE B4: {star}:1 wildcard import from source module {MODULE}"
+    ok = (
+        all(f"  MISSING {path} -> {MODULE}" in direct for path in (aliased, star))
+        and f"LEG-OVER-CAP {leg}: {len(BOOKED)} paths > cap 1" in over_cap.stdout.splitlines()
+        and invalid.returncode == 2
+        and backlog_matches(invalid)
+        and all(scan.returncode == 3 and backlog_matches(scan, hit) for scan in (result, booked, no_change, over_cap))
+    )
+    return ok, "\n".join(outcome(scan, ok)[1] for scan in (result, booked, no_change, over_cap, invalid))
 
 
 def c_nested_import(tool, d):
@@ -822,8 +845,68 @@ def c_assignment_reexport(tool, d):
         "UNDECIDABLE p: re-export by assignment at line 2" in result.stdout.splitlines()
         and "UNDECIDABLE p: re-export by assignment at line 4" in result.stdout.splitlines()
         and f"  BLOCKING (undecidable p) MISSING {test} -> {initializer} -> p.impl" in section(result.stdout, "PACKAGE-EXEC")
+        and backlog_matches(result)
     )
     return outcome(result, result.returncode == 1 and ok)
+
+
+def c_backlog_b1(tool, d):
+    repo, _, _ = fixture_repo(d)
+    path = "elspeth-lints/src/example.py"
+    write(repo, path, "import settings\nclass Config:\n    settings.enabled = True\n    import fallback as settings\n")
+    base = commit(repo, "add a class with a later local binding")
+    write(repo, ALPHA, "def f(): return 3\n")
+    tip = commit(repo, "change unrelated source")
+    result = run(tool, repo, base, tip, BOOKED)
+    hit = f"BACKLOG-SHAPE B1: {path}:3 class-local binding of settings after attribute write"
+    return outcome(result, result.returncode == 3 and backlog_matches(result, hit))
+
+
+def c_backlog_b2(tool, d):
+    repo, base, _ = fixture_repo(d)
+    path = "src/example/__init__.py"
+    write(repo, path, "import provider as p\nif enabled:\n    with context:\n        exported: object = p.api.value\n")
+    tip = commit(repo, "add an alias in a nested initializer suite")
+    result = run(tool, repo, base, tip, BOOKED)
+    hit = f"BACKLOG-SHAPE B2: {path}:4 conditional alias of imported name p"
+    return outcome(result, result.returncode == 3 and backlog_matches(result, hit))
+
+
+def c_backlog_b3(tool, d):
+    repo, base, _ = fixture_repo(d)
+    path = "src/example/__init__.py"
+    write(repo, path, "def factory():\n    from .provider import calculate as compute\n    return compute\n")
+    write(repo, "src/example/provider/__init__.py", "def __getattr__(name):\n    return lookup(name)\n")
+    tip = commit(repo, "add an initializer import of an unbound lazy name")
+    result = run(tool, repo, base, tip, BOOKED)
+    hit = f"BACKLOG-SHAPE B3: {path}:2 unbound lazy import example.provider.calculate"
+    return outcome(result, result.returncode == 3 and backlog_matches(result, hit))
+
+
+def c_backlog_b3_bound_or_submodule(tool, d):
+    repo, base, _ = fixture_repo(d)
+    write(repo, "src/example/__init__.py", "from .provider import calculate, impl, nested\n")
+    write(
+        repo,
+        "src/example/provider/__init__.py",
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n    from .impl import calculate\n"
+        "def __getattr__(name):\n    return lookup(name)\n",
+    )
+    write(repo, "src/example/provider/impl.py", "def calculate(): return 1\n")
+    write(repo, "src/example/provider/nested/__init__.py", "pass\n")
+    tip = commit(repo, "add imports of a mirrored lazy name and submodules")
+    result = run(tool, repo, base, tip, BOOKED)
+    return outcome(result, result.returncode == 0 and backlog_matches(result))
+
+
+def c_backlog_near_misses(tool, d):
+    repo, base, _ = fixture_repo(d)
+    write(repo, "src/example/__init__.py", "import settings\nclass Config:\n    settings.enabled = True\n")
+    write(repo, INTEGRATION, "from typing import *\n\ndef test_integration():\n    pass\n")
+    tip = commit(repo, "add a class write and a standard-library wildcard import")
+    result = run(tool, repo, base, tip, BOOKED)
+    return outcome(result, result.returncode == 0 and backlog_matches(result))
 
 
 def c_assignment_call_is_not_reexport(tool, d):
@@ -1583,6 +1666,11 @@ CONTROLS = {
         c_star_initializer,
         c_undecidable_without_touch_route,
         c_assignment_reexport,
+        c_backlog_b1,
+        c_backlog_b2,
+        c_backlog_b3,
+        c_backlog_b3_bound_or_submodule,
+        c_backlog_near_misses,
         c_assignment_call_is_not_reexport,
         c_lazy_exports,
         c_lazy_submodules,
@@ -2040,6 +2128,27 @@ MUTANTS = [
         'with config.open(encoding="utf-8", newline="\\n") as lines:',
         'with config.open(encoding="utf-8", errors="replace", newline="\\n") as lines:',
         "c_leg_non_utf8",
+    ),
+    (
+        "ignore backlog shapes in the booking exit code",
+        "    backlog_incomplete = backlog_count > 0",
+        "    backlog_incomplete = False",
+        "c_alias_and_star_imports",
+    ),
+    (
+        "count only top-level imports as lazy name bindings",
+        "            lazy_bindings[package] = imported_names",
+        "            top_level = ast.Module(\n"
+        "                body=[stmt for stmt in tree.body if isinstance(stmt, (ast.Import, ast.ImportFrom))], type_ignores=[]\n"
+        "            )\n"
+        "            lazy_bindings[package] = import_binding_names(import_statements(top_level, relative))",
+        "c_backlog_b3_bound_or_submodule",
+    ),
+    (
+        "flag top-level aliases as conditional re-exports",
+        "        if inside_block and isinstance(node, (ast.Assign, ast.AnnAssign)):",
+        "        if (inside_block or node in tree.body) and isinstance(node, (ast.Assign, ast.AnnAssign)):",
+        "c_assignment_reexport",
     ),
 ]
 
