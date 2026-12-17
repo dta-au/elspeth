@@ -13,6 +13,65 @@ from sqlalchemy.exc import DatabaseError
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.journal import LandscapeJournal
+
+
+def test_setup_engine_failure_keeps_original_error_and_closes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _EarlyFailure(Exception):
+        pass
+
+    def fail_setup(_db: LandscapeDB, **_engine_kwargs: object) -> None:
+        raise _EarlyFailure("engine setup stopped before creation")
+
+    close = LandscapeDB.close
+    close_steps: list[str] = []
+
+    def track_close(db: LandscapeDB) -> None:
+        close_steps.append("called")
+        close(db)
+        close_steps.append("returned")
+
+    monkeypatch.setattr(LandscapeDB, "_setup_engine", fail_setup)
+    monkeypatch.setattr(LandscapeDB, "close", track_close)
+
+    with pytest.raises(_EarlyFailure, match=r"\Aengine setup stopped before creation\Z") as excinfo:
+        LandscapeDB(f"sqlite:///{tmp_path / 'startup.db'}")
+
+    assert excinfo.type is _EarlyFailure
+    assert excinfo.value.__context__ is None
+    assert excinfo.value.__cause__ is None
+    assert close_steps == ["called", "returned"]
+
+
+def test_journal_recovery_failure_keeps_original_error_and_disposes_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _RecoveryFailure(Exception):
+        pass
+
+    recovery_engines: list[Engine] = []
+    disposed: list[Engine] = []
+
+    def fail_recovery(_journal: LandscapeJournal, engine: Engine) -> None:
+        recovery_engines.append(engine)
+        event.listen(engine, "engine_disposed", disposed.append)
+        raise _RecoveryFailure("journal recovery stopped after engine setup")
+
+    monkeypatch.setattr(LandscapeJournal, "recover_pending", fail_recovery)
+    try:
+        with pytest.raises(_RecoveryFailure, match=r"\Ajournal recovery stopped after engine setup\Z") as excinfo:
+            LandscapeDB(
+                f"sqlite:///{tmp_path / 'startup.db'}",
+                dump_to_jsonl=True,
+                dump_to_jsonl_path=str(tmp_path / "journal" / "startup.jsonl"),
+            )
+
+        assert excinfo.type is _RecoveryFailure
+        assert excinfo.value.__context__ is None
+        assert excinfo.value.__cause__ is None
+        assert len(recovery_engines) == 1
+        assert disposed == recovery_engines
+    finally:
+        for engine in recovery_engines:
+            engine.dispose()
 
 
 @pytest.mark.parametrize("in_memory", [False, True], ids=["constructor", "in-memory"])
