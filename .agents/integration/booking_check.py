@@ -6,7 +6,7 @@
 
 The diff starts at the merge-base. Deleted source files, including the old
 side of a rename, are listed separately and their modules still match imports
-and patches. The scan reads tests/ and source packages from TIP's git objects.
+and patches. The scan reads tests/ and source modules from TIP's git objects.
 The stop rule resolves import forms found in source and fails closed on the
 unsupported package and loop forms below. Any Git symlink under tests/ or a
 source root at TIP or the merge-base is reported as SYMLINK path and exits 3.
@@ -25,6 +25,15 @@ reach to a touched module. An explicit from-import of an unbound lazy name
 shows BLOCKING (lazy name P.n unbound) when P.n is also absent as a module
 at TIP. These two rules also apply to DIRECT and PATCH-TARGET files. Other
 PACKAGE-EXEC entries are informational.
+SRC-ROUTE reports tests and conftests whose shortest import route to a
+touched module passes through another source module. It shows the first
+source module on the route as the carrier and counts the intervening modules
+as hops. This tier is informational. Conftests are reported once per file.
+Only the shortest route is shown. The scan can over-report routes because it
+counts TYPE_CHECKING and function-local imports and treats `from pkg import name`
+as a dependency on `pkg.name` whenever that module exists, even if `pkg` binds a
+different object as `name`. String or dynamic imports (importlib, __import__),
+plugin discovery, sys.path changes and data read at run time are outside the scan.
 AST counts include nested Test* classes.
 
 SIDE-EFFECT compares top-level statements at the merge-base and TIP as
@@ -134,6 +143,7 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 
 SOURCE_ROOTS = ("src/", "elspeth-lints/src/")
+SRC_ROUTE_WARN = 200
 COLLECTION_MARKERS = (
     ("default", ()),
     ("timing_sensitive", ("-m", "timing_sensitive")),
@@ -713,7 +723,7 @@ def import_binding_names(statements):
     }
 
 
-def scan_source_backlog(paths, modules, tip_import_names, read_tip_tree):
+def scan_source_backlog(paths, modules, tip_import_names, read_tip_tree, source_imports):
     hits = []
     lazy_bindings = {}
     initializer_imports = {}
@@ -723,13 +733,18 @@ def scan_source_backlog(paths, modules, tip_import_names, read_tip_tree):
         if tree is None:
             continue
         hits.extend(("B1", path, line, detail) for line, detail in class_rebinding_writes(tree))
-        if not relative.endswith("/__init__.py"):
+        is_initializer = relative.endswith("/__init__.py")
+        if source_imports is None and not is_initializer:
             continue
         statements = list(import_statements(tree, relative))
+        package = module_name(relative)
+        if source_imports is not None and modules[package][0] == path:
+            source_imports[package] = imported_modules(statements)
+        if not is_initializer:
+            continue
         initializer_imports[path] = statements
         imported_names = import_binding_names(statements)
         hits.extend(("B2", path, line, detail) for line, detail in conditional_aliases(tree, imported_names))
-        package = module_name(relative)
         if modules[package][0] == path and any(isinstance(node, FUNCTIONS) and node.name == "__getattr__" for node in scope_nodes(tree)):
             lazy_bindings[package] = imported_names
 
@@ -1002,6 +1017,56 @@ def find_package_exec(imports, packages, executing, blocked_by, direct, patch_ta
     return entries, blocking
 
 
+def find_source_routes(source_imports, test_imports, test_paths, touched, excluded):
+    test_modules = {path: module_name(path) for path in test_paths}
+    # Deleted touched modules can still terminate a route.
+    nodes = source_imports.keys() | test_modules.values() | touched
+    importers = defaultdict(set)
+    for module, dependencies in source_imports.items():
+        for dependency in dependencies & nodes:
+            importers[dependency].add(module)
+    for path, module in test_modules.items():
+        dependencies = nodes.intersection(test_imports.get(path, ()))
+        for parent in PurePosixPath(path).parents:
+            initializer = str(parent / "__init__.py")
+            if initializer in test_modules:
+                dependencies.add(test_modules[initializer])
+        for dependency in dependencies:
+            importers[dependency].add(module)
+
+    distances = dict.fromkeys(touched, 0)
+    parents = {}
+    frontier = touched
+    while frontier:
+        following = set()
+        # Each importer is first visited from the smallest parent at this distance.
+        for module in sorted(frontier):
+            for importer in importers.get(module, ()):
+                if importer in distances:
+                    continue
+                distances[importer] = distances[module] + 1
+                parents[importer] = module
+                following.add(importer)
+        frontier = following
+
+    entries = {}
+    for path in test_imports:
+        module = test_modules[path]
+        if path in excluded or module not in parents:
+            continue
+        if not (is_test_file(path) or path.endswith("/conftest.py")):
+            continue
+        hops = distances[module] - 1
+        route = []
+        while module in parents:
+            module = parents[module]
+            route.append(module)
+        carrier = next((name for name in route[:-1] if name in source_imports), None)
+        if carrier is not None:
+            entries[path] = hops, carrier, route
+    return entries
+
+
 def print_areas(paths, missing):
     totals = Counter("/".join(path.split("/")[:2]) for path in paths)
     gaps = Counter("/".join(path.split("/")[:2]) for path in missing)
@@ -1052,6 +1117,38 @@ def print_conftests(conftests, selection):
             missing.add(path)
             print("    conftest governs no selected file")
     print_areas(conftests, missing)
+
+
+def print_source_routes(entries, selection):
+    carriers = Counter(carrier for _, carrier, _ in entries.values())
+    tests_by_carrier = Counter()
+    missing_tests_by_carrier = Counter()
+    missing = set()
+    for path, (_, carrier, _) in entries.items():
+        if path.endswith("/conftest.py"):
+            directory = path.rsplit("/", 1)[0] + "/"
+            if not any(booked.startswith(directory) for booked in selection):
+                missing.add(path)
+        else:
+            tests_by_carrier[carrier] += 1
+            if path not in selection:
+                missing.add(path)
+                missing_tests_by_carrier[carrier] += 1
+
+    one_hop = sum(hops == 1 for hops, _, _ in entries.values())
+    print(f"SRC-ROUTE: {len(entries)} (hops=1 {one_hop}, deeper {len(entries) - one_hop})")
+    for carrier in sorted(carriers, key=lambda name: (-tests_by_carrier[name], name)):
+        print(f"  CARRIER {carrier}: {tests_by_carrier[carrier]} tests, {missing_tests_by_carrier[carrier]} missing")
+    for path, (hops, carrier, route) in sorted(entries.items()):
+        status = "MISSING " if path in missing else ""
+        label = "CONFTEST " if path.endswith("/conftest.py") else ""
+        print(f"  {status}{label}{path} hops={hops} carrier={carrier} route={' -> '.join([path, *route])}")
+    print_areas(entries, missing)
+    if len(entries) > SRC_ROUTE_WARN:
+        top = sorted(carriers.items(), key=lambda item: (-item[1], item[0]))[:5]
+        print(f"SRC-ROUTE SIZE WARNING: {len(entries)} files; carriers: {', '.join(f'{name} {count}' for name, count in top)}")
+    missing_one_hop = sum(entries[path][0] == 1 for path in missing)
+    return missing_one_hop, len(missing) - missing_one_hop
 
 
 def collection_count(output, missing):
@@ -1105,13 +1202,24 @@ def print_backlog_shapes(hits):
 
 
 def print_summary(
-    direct, one_hop, conftests, unparseable, patch_targets, package_exec, package_exec_blocking, legs_over_cap, backlog_count
+    direct,
+    one_hop,
+    conftests,
+    unparseable,
+    patch_targets,
+    package_exec,
+    package_exec_blocking,
+    legs_over_cap,
+    backlog_count,
+    src_route_missing=(0, 0),
 ):
     suffix = f", backlog shapes {backlog_count}" if backlog_count else ""
+    src_one_hop, src_deeper = src_route_missing
+    src_route_suffix = f", src-route missing {src_one_hop + src_deeper} (hops=1 {src_one_hop}, deeper {src_deeper})"
     print(
         f"booking_check: direct missing {direct}, one-hop missing {one_hop}, conftest {conftests}, "
         f"unparseable {unparseable}, patch-target missing {patch_targets}, package-exec missing {package_exec}, "
-        f"package-exec blocking missing {package_exec_blocking}, legs over cap {legs_over_cap}{suffix}"
+        f"package-exec blocking missing {package_exec_blocking}, legs over cap {legs_over_cap}{src_route_suffix}{suffix}"
     )
 
 
@@ -1152,12 +1260,14 @@ def check_booking(args):
             return cached_tip_tree(path)
         return parse_tip_tree(path)
 
-    backlog_shapes = scan_source_backlog(source_python, modules, tip_import_names, read_tip_tree)
     touched = set(sources.values())
     has_tests = True
     if not any(is_test_file(path) for path in paths):
         has_tests = False
     blocked = bool(symlinks) or runner_error is not None
+    coverage_touched = touched if has_tests and not blocked else set()
+    source_imports = {module: set() for module in modules} if coverage_touched else None
+    backlog_shapes = scan_source_backlog(source_python, modules, tip_import_names, read_tip_tree, source_imports)
     for path in sorted(symlinks):
         print(f"SYMLINK {path}")
     if not blocked:
@@ -1181,7 +1291,6 @@ def check_booking(args):
         elif not touched:
             print("no src modules touched: import and patch coverage check skipped")
 
-    coverage_touched = touched if has_tests and not blocked else set()
     origins, lazy_packages, tip_modules = {}, set(), modules.keys()
     if coverage_touched:
         packages, package_imports, bindings, undecidable, lazy_packages, tip_modules = scan_source_packages(
@@ -1221,6 +1330,9 @@ def check_booking(args):
     missing_patch_targets = print_patch_targets(patch_targets, selection)
     missing_package_exec = print_importers("PACKAGE-EXEC", package_exec, selection, blocking=blocking)
     missing_blocking = missing_package_exec & blocking.keys()
+    excluded = direct.keys() | one_hop.keys() | conftests.keys() | patch_targets.keys() | package_exec.keys()
+    source_routes = find_source_routes(source_imports, imports, paths, coverage_touched, excluded)
+    src_route_missing = print_source_routes(source_routes, selection)
     missing = missing_direct | missing_one_hop | missing_patch_targets
     print(f"AST TEST COUNTS: {sum(counts[path] for path in missing)}")
     for path in sorted(missing):
@@ -1240,6 +1352,7 @@ def check_booking(args):
         len(missing_blocking),
         legs_over_cap,
         backlog_count,
+        src_route_missing,
     )
     if unparseable or collection_failed or backlog_incomplete:
         return 3
