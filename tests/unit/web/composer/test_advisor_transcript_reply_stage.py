@@ -609,7 +609,7 @@ async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: s
     catalog = create_catalog_service()
     csv_hints = catalog.get_schema("source", "csv").composer_hints
     inspect_text = one_hint(csv_hints, "Call inspect_source before declaring").text
-    review_text = next(hint.text for hint in csv_hints if hint.requires_tools == frozenset({"request_interpretation_review"}))
+    review_text = one_hint(csv_hints, "In observed mode, call request_interpretation_review").text
     settings = _make_settings(composer_max_composition_turns=1 if receiving_path == "last_chance" else 15)
     service, session_id = _composer_service_with_session(catalog, settings)
     real_definitions = service_module.composer_loop_tool_definitions

@@ -1904,7 +1904,7 @@ async def test_csv_discovery_hints_match_intercepted_planner_offer(
 
     csv_hints = create_catalog_service().get_schema("source", "csv").composer_hints
     inspect_text = one_hint(csv_hints, "Call inspect_source before declaring").text
-    review_text = next(hint.text for hint in csv_hints if hint.requires_tools == frozenset({"request_interpretation_review"}))
+    review_text = one_hint(csv_hints, "In observed mode, call request_interpretation_review").text
 
     responses = [_response(("get_plugin_schema", {"plugin_type": "source", "name": "csv"}))]
     overrides: dict[str, object] = {}
