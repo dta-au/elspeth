@@ -300,11 +300,37 @@ def test_engine_refuses_invalid_postgresql_query_port() -> None:
     assert error.__context__ is None
 
 
+def test_engine_refuses_unknown_engine_plugin() -> None:
+    name = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
+    marker = "unknown-engine-plugin-marker"
+
+    with pytest.raises(AcceptanceCheckError) as rejected:
+        facade._engine({name: f"postgresql+psycopg://user@host/db?plugin={marker}"}, name)
+
+    error = rejected.value
+    assert type(error) is AcceptanceCheckError
+    assert error.check == "env_validate"
+    assert error.missing is None
+    assert error.cause_fields == (name,)
+    envelope = facade.acceptance_error_envelope(error)
+    assert envelope["check"] == "env_validate"
+    assert marker not in str(error)
+    assert marker not in repr(error)
+    assert marker not in repr(envelope)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
 def test_engine_preserves_unknown_postgresql_driver_error() -> None:
     name = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
+    marker = "unknown-engine-plugin-marker"
 
     with pytest.raises(NoSuchModuleError):
         facade._engine({name: "postgresql+nosuchdriver://user@host/db"}, name)
+
+    with pytest.raises(NoSuchModuleError) as rejected:
+        facade._engine({name: f"postgresql+nosuchdriver://user@host/db?plugin={marker}"}, name)
+    assert marker not in str(rejected.value)
 
 
 @pytest.mark.parametrize("drivername", ["postgresql", "postgresql+psycopg"])

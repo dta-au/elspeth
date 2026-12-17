@@ -6467,26 +6467,22 @@ _TRANSACTION_CONTROL_SQL = frozenset(
 )
 _PRAGMA_ASSIGNMENT = re.compile(r"PRAGMA\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z0-9_]+", flags=re.IGNORECASE)
 
-# P1-d in 6f8ac51139..e9c13618ff. Bind each call to the reviewed owner's
-# complete module so changes to receiver provenance or SQL reopen review.
-_REVIEWED_SQLITE_CONNECTION_SETTINGS: dict[str, tuple[str, str, str]] = {
-    # Sync assignment on the rate limiter's own SQLite connection.
+# Each binding records the path, enclosing symbol, exact call, and AST scope
+# and digest. The scope covers the code that establishes the receiver.
+_REVIEWED_SQLITE_CONNECTION_SETTINGS: dict[str, tuple[str, str, Literal["function", "module"], str]] = {
+    # The initializer opens the rate limiter's connection and sets its sync mode.
     "src/elspeth/core/rate_limit/limiter.py": (
         "RateLimiter.__init__",
         "self._conn.execute('PRAGMA synchronous=FULL')",
-        "7b450afe209a8abed0891f760eeafa5578b76f8f5d9809442830bc15704bbe7c",
+        "function",
+        "3d0d75a6a65554b4f8ad57fe91079f4ab9be7772ddb9569eb9fccc37bd9eae69",
     ),
-    # Sync assignment in the SQLite-only connect listener, using its own cursor.
+    # The module binds the listener's cursor and the installer's SQLite dialect guard.
     "src/elspeth/core/sqlite.py": (
         "_set_full_sync",
         "cursor.execute('PRAGMA synchronous=FULL')",
+        "module",
         "8e96bb244ef03cac9297e2bb7c92d1afa91e5110ea80a2c55d3fcb6a8a23b4fb",
-    ),
-    # Scalar sync readback on the session engine's startup probe connection.
-    "src/elspeth/web/sessions/engine.py": (
-        "create_session_engine",
-        "conn.execute(text('PRAGMA synchronous'))",
-        "d84eda369b96239ab2a993a27ff6863db2485ff6a706371e264646ab40cab7e6",
     ),
 }
 # The two SQLite header sentinels the session schema stamps (P4-D6 family S):
@@ -6608,6 +6604,7 @@ _READ_ONLY_BARE_PRAGMAS = frozenset(
         "PAGE_SIZE",
         "QUERY_ONLY",
         "SCHEMA_VERSION",
+        "SYNCHRONOUS",
         "TABLE_LIST",
         "USER_VERSION",
     }
@@ -7444,12 +7441,11 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         reviewed = _REVIEWED_SQLITE_CONNECTION_SETTINGS.get(self.path)
         if reviewed is None:
             return False
-        symbol, call, digest = reviewed
-        return (
-            _symbol(execution) == symbol
-            and ast.unparse(execution) == call
-            and hashlib.sha256(stable_ast_dump(self.tree).encode()).hexdigest() == digest
-        )
+        symbol, call, scope, digest = reviewed
+        if _symbol(execution) != symbol or ast.unparse(execution) != call:
+            return False
+        owner: ast.AST | None = self._enclosing_function(execution) if scope == "function" else self.tree
+        return owner is not None and hashlib.sha256(stable_ast_dump(owner).encode()).hexdigest() == digest
 
     def _record_connection(self, acquisition: ast.Call, *, escapes: bool) -> None:
         # A transparent hop (a factory-return call, or a wrapper that acquires
@@ -14510,6 +14506,15 @@ def test_pragma_reads_use_a_closed_allowlist_and_unknown_or_mutating_forms_fail_
             def known_bare_read(conn):
                 conn.exec_driver_sql("PRAGMA foreign_keys")
 
+            def sync_read(conn):
+                conn.exec_driver_sql("PRAGMA synchronous")
+
+            def sync_assignment(conn):
+                conn.exec_driver_sql("PRAGMA synchronous=FULL")
+
+            def sync_argument(conn):
+                conn.exec_driver_sql("PRAGMA synchronous(FULL)")
+
             def known_argument_read(conn):
                 conn.exec_driver_sql("PRAGMA table_info('runs')")
 
@@ -14534,6 +14539,8 @@ def test_pragma_reads_use_a_closed_allowlist_and_unknown_or_mutating_forms_fail_
     sites = scan_production_writers([source], anchor=tmp_path)
     assert Counter((site.symbol, site.table, site.operation) for site in sites) == Counter(
         {
+            ("sync_assignment", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
+            ("sync_argument", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
             ("optimize", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
             ("vacuum", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
             ("checkpoint", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,

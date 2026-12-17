@@ -200,18 +200,27 @@ def _required_env(env: Mapping[str, str], name: str) -> str:
 
 
 def _engine(env: Mapping[str, str], name: str) -> Engine:
-    """Build a PostgreSQL engine and refuse invalid URL arguments by variable name."""
+    """Build a PostgreSQL engine, preserving unknown-driver errors.
+
+    Refuse invalid URLs, other backends, and invalid engine arguments or plugin
+    lookup failures by variable name.
+    """
 
     try:
+        resolving_dialect = False
         url = make_url(_required_env(env, name))
         if url.get_backend_name() == "postgresql":
+            resolving_dialect = True
+            url.get_dialect()
+            resolving_dialect = False
             return create_engine(url, pool_pre_ping=True)
     except NoSuchModuleError:
-        raise
+        if resolving_dialect:
+            raise
     except (ArgumentError, ValueError):
-        # Let the handler exit so the named refusal has no SQLAlchemy context.
         pass
 
+    # Let the handler exit so the named refusal has no SQLAlchemy context.
     raise AcceptanceCheckError("env_validate", cause_fields=(name,))
 
 
