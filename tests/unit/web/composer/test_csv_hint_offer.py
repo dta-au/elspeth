@@ -8,10 +8,9 @@ from elspeth.composer_mcp.server import _build_tool_defs
 from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.hint_projection import project_request_messages, project_wire_result
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.dependencies import create_catalog_service
-from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.test_tools import _empty_state, execute_tool
 
 
 def test_csv_header_mapping_hint_requires_inspect_source_in_the_receiving_offer() -> None:

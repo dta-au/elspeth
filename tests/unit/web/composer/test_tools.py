@@ -3306,7 +3306,9 @@ class TestGetPluginAssistance:
         assert "set url_field on the web_scrape node" in hints
         assert "If you authored CSV rows or chose source values" in hints
         assert "blob-backed source" in hints
-        assert "stage invented_source on source.options.interpretation_requirements" in hints
+        assert "keep the invented_source requirement the server stages" in hints
+        assert "never author that row yourself" in hints
+        assert "stage invented_source" not in hints
         assert "request_interpretation_review" in hints
         assert "affected_node_id='source'" in hints
         assert "let the server supply the draft" in hints

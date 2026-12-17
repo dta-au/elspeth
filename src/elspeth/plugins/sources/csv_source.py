@@ -163,7 +163,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:91a9510d408a3173"
+    source_file_hash: str | None = "sha256:3069aeda52d3bb55"
     # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -735,8 +735,12 @@ class CSVSource(BaseSource):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "Call inspect_source before declaring schema.mode: 'fixed' — fixed mode rejects rows that don't match, including unexpected columns; on_validation_failure routes them to quarantine or discards them with audit.",
+                        "Call inspect_source before declaring schema.mode: 'fixed'.",
                         frozenset({"inspect_source"}),
+                    ),
+                    ComposerHint(
+                        "Fixed mode rejects rows that don't match; on_validation_failure routes them to quarantine or discards them with audit.",
+                        frozenset(),
                     ),
                     ComposerHint(
                         "Decide whether the CSV is headered: without columns CSVSource treats the first non-skipped row as headers; for headerless data set columns=[...] so the first data row stays data. Do not copy a header row into inline source data unless it is real headered CSV.",
@@ -800,7 +804,7 @@ class CSVSource(BaseSource):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "If you authored CSV rows or chose source values for this CSV, bind the exact artifact as a blob-backed source, stage invented_source on source.options.interpretation_requirements.",
+                        "If you authored CSV rows or chose source values for this CSV, bind the exact artifact as a blob-backed source and keep the invented_source requirement the server stages on source.options.interpretation_requirements; never author that row yourself.",
                         frozenset(),
                     ),
                     ComposerHint(
@@ -850,10 +854,13 @@ class CSVSource(BaseSource):
         if "mode" in schema and schema["mode"] == "fixed":
             return (
                 ComposerHint(
-                    "You declared schema.mode: 'fixed'. Did you call inspect_source first? "
+                    "You declared schema.mode: 'fixed'. Did you call inspect_source first?",
+                    requires_tools=frozenset({"inspect_source"}),
+                ),
+                ComposerHint(
                     "Fixed mode rejects nonconforming rows, including unexpected columns; "
                     "on_validation_failure selects quarantine or audited discard. It does not project columns away.",
-                    requires_tools=frozenset({"inspect_source"}),
+                    requires_tools=frozenset(),
                 ),
             )
         return ()

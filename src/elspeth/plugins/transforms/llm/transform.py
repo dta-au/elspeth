@@ -1275,7 +1275,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b834fa2d52408ff0"
+    source_file_hash: str | None = "sha256:3e8d2ac417e54bd6"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -2255,8 +2255,12 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "Do not stop by saying the rubric is part of the reviewed prompt. If you wrote the scale, label meanings, thresholds, cutoff, comparison rule, tie break, or signals, add the separate vague_term requirement and request its review.",
+                        "Do not stop by saying the rubric is part of the reviewed prompt. If you wrote the scale, label meanings, thresholds, cutoff, comparison rule, tie break, or signals, add the separate vague_term requirement.",
                         frozenset(),
+                    ),
+                    ComposerHint(
+                        "Then request its review.",
+                        frozenset({"request_interpretation_review"}),
                     ),
                     ComposerHint(
                         "If the prompt asks the model to return a score, rating, rank, class, or pass/fail result, that output shape is authored judgement semantics when you chose the scale, class meaning, threshold, or ranking rule.",
@@ -2375,7 +2379,11 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "Recommend an available authorized prompt-injection shield before the LLM; use azure_prompt_shield only when discovery lists it.",
+                        "Recommend an available authorized prompt-injection shield before the LLM.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use azure_prompt_shield only when discovery lists it.",
                         frozenset({"list_transforms"}),
                     ),
                     ComposerHint(

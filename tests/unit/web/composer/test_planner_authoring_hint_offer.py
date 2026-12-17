@@ -16,9 +16,8 @@ from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, Too
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.hint_projection import project_request_messages
 from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result, planner_tool_definitions
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.dependencies import create_catalog_service
-from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.test_tools import _empty_state, execute_tool
 
 _TOOL = "get_plugin_schema"
 _STAGING_RULES = (
