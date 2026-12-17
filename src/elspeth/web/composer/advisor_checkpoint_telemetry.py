@@ -33,6 +33,10 @@ AdvisorCheckpointTelemetryVerdict = Literal["clean", "flagged", "unavailable", "
 # rate — the evidence needed to defend the fail-closed posture — was
 # unmeasurable.
 AdvisorCheckpointVerdictSource = Literal["prescan", "model"]
+AdvisorPublicationVerdict = Literal["ADMIT", "WITHHOLD"]
+
+# The advisor_checkpoint.py loop allows two ordinary attempts and one size resend per pass.
+ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS: Final = 3
 
 _ADVISOR_CHECKPOINT_PASSES_COUNTER = metrics.get_meter(__name__).create_counter(
     "composer.advisor_checkpoint.passes_used",
