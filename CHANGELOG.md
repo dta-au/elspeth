@@ -154,6 +154,7 @@ or an image.
   groups. Restore previously probed every lineage frame in the run for each completed node state, so resume time grew
   with the square of the group count.
 - Opening a session no longer leaves a stale "Jump to latest" control showing.
+- Composer: validation repair guidance now describes each fix as an edit to the pipeline proposal, names only tools the planner can use, and states the conditions a repair must meet, so following it no longer leads to a further refusal in the covered cases. A connection named like a pipeline output is now repaired by renaming both its producer and its readers, and a pipeline cycle has its own repair naming the routes that can close it. A step's suggested destinations no longer include its own input. The shared fork-branch message names two barriers and counts the rest.
 
 ### Dependencies
 
