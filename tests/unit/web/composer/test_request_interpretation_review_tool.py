@@ -3738,6 +3738,37 @@ async def test_omitted_draft_resolves_staged_structured_vague_term_draft(
 
 
 @pytest.mark.asyncio
+async def test_staged_vague_term_requirement_rejects_legacy_only_prompt_wiring() -> None:
+    node = _structured_llm_node()
+    options = dict(node.options)
+    del options[PROMPT_TEMPLATE_PARTS_KEY]
+    options["prompt_template"] = "Rate how {{interpretation:cool}} this row is."
+    state = _state_with(replace(node, options=options))
+
+    with pytest.raises(ToolArgumentError) as caught:
+        await _handle_request_interpretation_review(
+            {
+                "affected_node_id": node.id,
+                "kind": "vague_term",
+                "user_term": "cool",
+            },
+            state,
+            session_id=uuid4(),
+            composition_state_id=uuid4(),
+            tool_call_id="call_staged_vague_term_with_legacy_wiring",
+            now=_now(),
+            per_term_cap=3,
+            per_session_day_cap=10,
+            create_pending_interpretation_event=_fake_create_pending_interpretation_event,
+            list_interpretation_events=_empty_list_interpretation_events,
+            **_provenance_kwargs(),
+        )
+
+    assert caught.value.argument == "affected_node_id"
+    assert caught.value.actual_type.startswith("pending vague_term requirement with no resolvable prompt wiring")
+
+
+@pytest.mark.asyncio
 async def test_omitted_draft_resolves_current_model_for_llm_model_choice(
     service: SessionServiceImpl,
 ) -> None:

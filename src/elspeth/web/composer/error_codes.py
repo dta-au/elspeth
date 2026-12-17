@@ -428,7 +428,6 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "node_timeout_unsupported": "This node type does not accept timeout_seconds.",
         "output_name_invalid": "The output name does not meet Composer's output naming rules.",
         "pipeline_collection_cap_exceeded": "A pipeline collection or a gate route or branch list exceeds its runtime size limit.",
-        "pipeline_cycle": "Following the declared connections reaches a node already on the same route, making a cycle.",
         "transform_missing_plugin": "The transform does not name a plugin. A transform requires its intended plugin in the plugin field.",
         "transform_string_input_field_type_incompatible": "A transform needs a string input field, but the upstream contract declares it as neither str nor any.",
         "transform_unexpected_condition": "A transform declares condition, which is not a transform field.",

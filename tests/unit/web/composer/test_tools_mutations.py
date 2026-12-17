@@ -55,6 +55,158 @@ from tests.unit.web.composer.test_tools import (
 harness = plural_blob_tests.harness
 
 
+def _duplicate_node_args() -> dict[str, Any]:
+    args = _valid_pipeline_args()
+    (first,) = args["nodes"]
+    args["nodes"] = [first | {"on_success": "next_rows"}, first | {"input": "next_rows"}]
+    return args
+
+
+def _duplicate_output_args() -> dict[str, Any]:
+    args = _valid_pipeline_args()
+    (main,) = args["outputs"]
+    args["outputs"].append(main | {"options": {**main["options"], "path": "/data/second.csv"}})
+    return args
+
+
+def _duplicate_edge_args() -> dict[str, Any]:
+    args = _valid_pipeline_args()
+    args["edges"].insert(0, {"id": "e1", "from_node": "t1", "to_node": "main", "edge_type": "on_success"})
+    return args
+
+
+def test_new_node_id_leaves_duplicate_nodes_until_the_pipeline_is_restated() -> None:
+    catalog = _mock_catalog()
+    args = _duplicate_node_args()
+    original = execute_tool("set_pipeline", args, _empty_state(), catalog)
+    assert original.success
+    assert any(entry.error_code == "duplicate_node_id" for entry in original.validation.errors)
+
+    first, second = args["nodes"]
+    renamed = second | {"id": "t2"}
+    appended = execute_tool("upsert_node", renamed, original.updated_state, catalog)
+    assert appended.success
+    assert [node.id for node in appended.updated_state.nodes] == ["t1", "t1", "t2"]
+    assert any(entry.error_code == "duplicate_node_id" for entry in appended.validation.errors)
+
+    rebuilt = execute_tool("set_pipeline", args | {"nodes": [first, renamed]}, original.updated_state, catalog)
+    assert rebuilt.success
+    assert rebuilt.validation.is_valid, rebuilt.validation.errors
+
+    removed = execute_tool("remove_node", {"id": "t1"}, original.updated_state, catalog)
+    assert removed.success
+    assert removed.updated_state.nodes == ()
+    restored_first = execute_tool("upsert_node", first, removed.updated_state, catalog)
+    assert restored_first.success
+    restored_second = execute_tool("upsert_node", renamed, restored_first.updated_state, catalog)
+    assert restored_second.success
+    restored_edge = execute_tool("upsert_edge", args["edges"][0], restored_second.updated_state, catalog)
+    assert restored_edge.success
+    assert restored_edge.validation.is_valid, restored_edge.validation.errors
+
+
+def test_new_sink_name_leaves_duplicate_outputs_until_the_pipeline_is_restated() -> None:
+    catalog = _mock_catalog()
+    args = _duplicate_output_args()
+    original = execute_tool("set_pipeline", args, _empty_state(), catalog)
+    assert original.success
+    assert any(entry.error_code == "duplicate_output_name" for entry in original.validation.errors)
+
+    first, second = args["outputs"]
+    renamed = second | {"sink_name": "secondary"}
+    appended = execute_tool("set_output", renamed, original.updated_state, catalog)
+    assert appended.success
+    assert [output.name for output in appended.updated_state.outputs] == ["main", "main", "secondary"]
+    assert any(entry.error_code == "duplicate_output_name" for entry in appended.validation.errors)
+
+    rebuilt = execute_tool("set_pipeline", args | {"outputs": [first, renamed]}, original.updated_state, catalog)
+    assert rebuilt.success
+    assert rebuilt.validation.is_valid, rebuilt.validation.errors
+
+    removed = execute_tool("remove_output", {"sink_name": "main"}, original.updated_state, catalog)
+    assert removed.success
+    assert removed.updated_state.outputs == ()
+    restored_first = execute_tool("set_output", first, removed.updated_state, catalog)
+    assert restored_first.success
+    restored_second = execute_tool("set_output", renamed, restored_first.updated_state, catalog)
+    assert restored_second.success
+    assert restored_second.validation.is_valid, restored_second.validation.errors
+
+
+def test_removing_a_duplicate_edge_id_drops_both_edges_and_the_sink_route() -> None:
+    catalog = _mock_catalog()
+    args = _duplicate_edge_args()
+    original = execute_tool("set_pipeline", args, _empty_state(), catalog)
+    assert original.success
+    assert any(entry.error_code == "duplicate_edge_id" for entry in original.validation.errors)
+
+    removed = execute_tool("remove_edge", {"id": "e1"}, original.updated_state, catalog)
+    assert removed.success
+    assert removed.updated_state.edges == ()
+    assert removed.updated_state.nodes[0].on_success is None
+    assert any(entry.error_code == "transform_missing_on_success" for entry in removed.validation.errors)
+
+    sink_edge, source_edge = args["edges"]
+    fixed_edges = [sink_edge | {"id": "sink_edge"}, source_edge]
+    rebuilt = execute_tool("set_pipeline", args | {"edges": fixed_edges}, original.updated_state, catalog)
+    assert rebuilt.success
+    assert rebuilt.validation.is_valid, rebuilt.validation.errors
+    assert rebuilt.updated_state.nodes[0].on_success == "main"
+    assert {edge.id for edge in rebuilt.updated_state.edges} == {"sink_edge", "e1"}
+
+
+def _unreachable_input_args() -> dict[str, Any]:
+    args = _valid_pipeline_args()
+    upstream = args["nodes"][0]
+    args["nodes"].append(upstream | {"id": "t2", "input": "next_rows"})
+    return args
+
+
+def test_normal_processing_input_uses_on_success_instead_of_on_error() -> None:
+    catalog = _mock_catalog()
+    args = _unreachable_input_args()
+    original = execute_tool("set_pipeline", args, _empty_state(), catalog)
+    assert any(entry.error_code == "node_input_not_reachable" for entry in original.validation.errors)
+    upstream, downstream = args["nodes"]
+
+    error_route = execute_tool("upsert_node", upstream | {"on_error": "next_rows"}, original.updated_state, catalog)
+    assert any(entry.error_code == "transform_on_error_unknown_sink" for entry in error_route.validation.errors)
+
+    repaired = execute_tool("upsert_node", upstream | {"on_success": downstream["input"]}, original.updated_state, catalog)
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors
+
+
+def _duplicate_annotator_args() -> dict[str, Any]:
+    node = _valid_pipeline_args()["nodes"][0]
+    return node | {
+        "plugin": "batch_duplicate_annotator",
+        "options": {
+            "schema": {"mode": "observed"},
+            "rules": [{"name": "repeated_text", "cells": [{"field": "first"}, {"field": "second"}]}],
+        },
+    }
+
+
+@pytest.mark.parametrize("eof_options", [{}, {"trigger": {}}], ids=["omitted", "empty"])
+def test_batch_duplicate_annotator_as_aggregation_requires_eof_only_trigger(eof_options: dict[str, Any]) -> None:
+    catalog = create_catalog_service()
+    state = _empty_state()
+    arguments = _duplicate_annotator_args() | {"node_type": "aggregation"}
+
+    counted = execute_tool("upsert_node", arguments | {"trigger": {"count": 2}}, state, catalog)
+    assert not counted.success
+    assert counted.updated_state is state
+    refusal = next(entry for entry in counted.validation.errors if entry.error_code == "batch_transform_misplaced")
+    assert "EOF-only trigger" in refusal.message
+
+    eof = execute_tool("upsert_node", arguments | eof_options, state, catalog)
+    assert eof.success, eof.validation.errors
+    (admitted,) = eof.updated_state.nodes
+    assert (admitted.id, admitted.node_type, admitted.plugin) == (arguments["id"], "aggregation", "batch_duplicate_annotator")
+    assert all(entry.error_code != "batch_transform_misplaced" for entry in eof.validation.errors)
+
+
 class TestAwsS3EndpointUrlComposerPolicy:
     def test_aws_s3_set_source_rejects_endpoint_url_without_mutating_state(self) -> None:
         state = _empty_state()

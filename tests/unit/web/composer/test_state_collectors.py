@@ -7,10 +7,16 @@ small builders, never imported from test_state.py).
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts.enums import NodeType as RuntimeNodeType
+from elspeth.web.composer import yaml_generator
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
@@ -25,6 +31,84 @@ from elspeth.web.composer.yaml_importer import (
     RuntimeYamlImportError,
     composition_state_from_runtime_yaml,
 )
+from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.execution.schemas import ValidationResult
+from elspeth.web.execution.validation import validate_pipeline_for_trained_operator
+from tests.unit.web.composer.test_fork_relay_real_config import _gate
+from tests.unit.web.composer.test_set_pipeline_candidate import _linear_args
+from tests.unit.web.composer.test_tools import _empty_state, execute_tool
+
+
+def _unscoped_expansion_args(tmp_path: Path) -> dict[str, Any]:
+    args = _linear_args(tmp_path)
+    source_path = Path(args["source"]["options"]["path"])
+    source_path.parent.mkdir(parents=True)
+    source_path.write_text("content\nhello\n", encoding="utf-8")
+    args["source"]["options"]["schema"] = {"mode": "flexible", "fields": ["content: str"]}
+    args["edges"] = []
+    args["nodes"] = [
+        _gate("split_rows", "rows", ["expand_arm", "control_arm"]),
+        {
+            "id": "explode",
+            "node_type": "transform",
+            "plugin": "line_explode",
+            "input": "expand_arm",
+            "on_success": "lines",
+            "on_error": "discard",
+            "options": {"source_field": "content", "schema": {"mode": "observed"}},
+        },
+        {
+            "id": "merge_rows",
+            "node_type": "coalesce",
+            "input": "lines",
+            "branches": {"expand_arm": "lines", "control_arm": "control_arm"},
+            "policy": "require_all",
+            # Keep schema comparisons from masking the region check at preflight.
+            "merge": "nested",
+            "on_success": "main",
+        },
+    ]
+    return args
+
+
+def _scope_runtime_validation(state: CompositionState, tmp_path: Path) -> ValidationResult:
+    return validate_pipeline_for_trained_operator(state, SimpleNamespace(data_dir=tmp_path), yaml_generator, session_id="test-session")
+
+
+def _line_collector(on_success: str) -> dict[str, Any]:
+    return {
+        "id": "collect_lines",
+        "node_type": "collector",
+        "plugin": "batch_stats",
+        "input": "lines",
+        "on_success": on_success,
+        "scope_name": "lines_scope",
+        "scope_opener": "explode",
+        "scope_policy": "require_all",
+        "options": {"value_field": "line_index", "schema": {"mode": "observed"}},
+    }
+
+
+def test_scope_is_authored_on_a_collector_node_and_closes_inside_the_fork(tmp_path: Path) -> None:
+    args = _unscoped_expansion_args(tmp_path)
+    catalog = create_catalog_service()
+    state = _empty_state()
+    original = execute_tool("set_pipeline", args, state, catalog, data_dir=str(tmp_path))
+    assert original.success, original.validation.errors
+
+    scopes = {"lines_scope": {"opener": "explode", "closer": "collect_lines", "policy": "require_all"}}
+    with pytest.raises(ToolArgumentError):
+        execute_tool("set_pipeline", args | {"scopes": scopes}, original.updated_state, catalog, data_dir=str(tmp_path))
+
+    fork, explode, merge = args["nodes"]
+    collector = _line_collector("collected")
+    merge = merge | {"input": "collected", "branches": {"expand_arm": "collected", "control_arm": "control_arm"}}
+    repaired = execute_tool(
+        "set_pipeline", args | {"nodes": [fork, explode, collector, merge]}, original.updated_state, catalog, data_dir=str(tmp_path)
+    )
+    assert repaired.success, repaired.validation.errors
+    result = _scope_runtime_validation(repaired.updated_state, tmp_path)
+    assert result.is_valid, result.errors
 
 
 def _make_source(on_success: str) -> SourceSpec:
