@@ -806,6 +806,7 @@ class PipelinePlannerError(RuntimeError):
         self.code = code.value
         self.detail_codes = detail_codes
         self.provider_size_reason = provider_size_reason
+        self._response_parse_malformed = False
 
 
 def _planner_error(
@@ -1360,9 +1361,9 @@ class _PlannerAttemptTrail:
     logger: closed codes and kinds, identifiers, and counts; never raw
     provider text or row content.
 
-    - ``phase``: discovery | candidate | repair | hatch | prose
+    - ``phase``: response | discovery | candidate | repair | hatch | prose
     - ``outcome``: discovery_executed | candidate_rejected | arg_error |
-      truncated | prose_nudged | prose_reply |
+      truncated | prose_nudged | prose_reply | malformed_response |
       guard_fired | budget_exhausted | declined | accepted
     - ``led_to``: continue | repair | hatch | terminal | done
     - ``planner_code``: the closed loop-control code when a guard or budget
@@ -1889,7 +1890,7 @@ def _parse_response_tool_calls(
         # Empty, non-text, or oversized replies get a bounded retry. Ordinary
         # bounded text is a conversational exit when allow_text is enabled.
         # The loop converts it back to terminal MALFORMED_RESPONSE once the
-        # nudge budget is spent; the code never escapes the planner.
+        # shared response re-request budget is spent. The code never escapes the planner.
         raise _planner_error("planner response must call a declared tool", code=ComposerPlannerCode.PROSE_REPLY)
     if len(raw_calls) > max_tool_calls:
         # Checked before any argument is parsed, and classified as the
@@ -1972,9 +1973,9 @@ def _terminal_call_not_alone_feedback() -> dict[str, object]:
     }
 
 
-# Bounded retries for empty, non-text, or oversized responses, separate from
-# the repair budget for candidate rejections.
-_PROSE_NUDGE_BUDGET = 2
+# Shared re-requests for unusable prose and parse-time malformed responses.
+# Candidate rejection and truncation use the separate repair budget.
+_RESPONSE_REREQUEST_BUDGET = 2
 
 # Aggregate ceiling on every plugin contract this request hands the planner —
 # the ones it asked for through get_plugin_schema AND the ones a rejection
@@ -2016,6 +2017,14 @@ def _prose_reply_notice() -> str:
         "Respond with bounded nonempty text or a declared tool call — "
         "if your design is settled, call emit_pipeline_proposal with the complete proposal now; "
         "otherwise continue discovery or call handoff_to_user alone to stop and discuss the blocker."
+    )
+
+
+def _malformed_response_notice() -> str:
+    return (
+        "Your previous response was malformed and has been discarded. Send one message with the intended tool calls again. "
+        "Each call needs a unique ID, a declared tool name, and one strict JSON object as its arguments. "
+        "If one of them is emit_pipeline_proposal, send it alone."
     )
 
 
@@ -3744,7 +3753,7 @@ async def _plan_pipeline_inner(
     discovery_turns = 0
     composition_turns = 0
     repair_count = 0
-    prose_nudges = 0
+    response_rerequests = 0
     argument_retry = AntiAnchorTracker()
     argument_failure_repair_count = repair_count
     last_argument_failure: tuple[str, str] | None = None
@@ -4237,7 +4246,11 @@ async def _plan_pipeline_inner(
                 record: ComposerLLMCall,
                 refusal_code: str | None,
                 received: tuple[PrivateReceivedDiagnostic, ...] = received_diagnostics,
+                *,
+                record_visible: Callable[[], None] | None = None,
             ) -> None:
+                if record_visible is not None:
+                    record_visible()
                 recorder.record_llm_call(
                     replace(
                         record,
@@ -4324,16 +4337,18 @@ async def _plan_pipeline_inner(
             if call.call_id is None:
                 raise AuditIntegrityError("Visible planner response lacks its actual physical call identity")
             visible_reply, unavailable_fields = _visible_reply_evidence(response)
-            transcript_owner.record_provider_reply(
+            record_visible_reply = partial(
+                transcript_owner.record_provider_reply,
                 provider_call_id=call.call_id,
                 message=visible_reply,
                 admission="received_unadmitted",
                 unavailable_fields=unavailable_fields,
             )
+            record_response_with_transcript = partial(record_response_call, record_visible=record_visible_reply)
             # Diagnostic receipt filtering grants no admission authority.
             # Cost enforcement remains post-call and before semantic parsing.
             if call.provider_cost is None:
-                record_response_call(call, ComposerPlannerCode.COST_UNAVAILABLE.value)
+                record_response_with_transcript(call, ComposerPlannerCode.COST_UNAVAILABLE.value)
                 begin_response_attempt(call)
                 raise _planner_error("planner provider cost metadata is missing or malformed", code=ComposerPlannerCode.COST_UNAVAILABLE)
             if call.completion_tokens is None:
@@ -4341,7 +4356,7 @@ async def _plan_pipeline_inner(
                     "planner completion token metadata is missing or malformed",
                     code=ComposerPlannerCode.MALFORMED_RESPONSE,
                 )
-                record_response_call(
+                record_response_with_transcript(
                     replace(
                         call,
                         status=ComposerLLMCallStatus.MALFORMED_RESPONSE,
@@ -4353,7 +4368,7 @@ async def _plan_pipeline_inner(
                 begin_response_attempt(call)
                 raise malformed_usage
             if call.completion_tokens > budget_policy.max_completion_tokens:
-                record_response_call(call, ComposerPlannerCode.COMPLETION_TOKENS_EXCEEDED.value)
+                record_response_with_transcript(call, ComposerPlannerCode.COMPLETION_TOKENS_EXCEEDED.value)
                 begin_response_attempt(call)
                 raise _planner_error(
                     "planner provider reported a completion token limit overage",
@@ -4361,7 +4376,7 @@ async def _plan_pipeline_inner(
                 )
             total_cost += Decimal(str(call.provider_cost))
             if total_cost > budget_policy.max_cumulative_provider_cost:
-                record_response_call(call, ComposerPlannerCode.COST_CAP_EXCEEDED.value)
+                record_response_with_transcript(call, ComposerPlannerCode.COST_CAP_EXCEEDED.value)
                 begin_response_attempt(call)
                 raise _planner_error("planner provider cost continuation cap exceeded", code=ComposerPlannerCode.COST_CAP_EXCEEDED)
             if call.finish_reason == "length":
@@ -4372,7 +4387,7 @@ async def _plan_pipeline_inner(
                     "planner response was truncated at the completion token limit",
                     code=ComposerPlannerCode.RESPONSE_TRUNCATED,
                 )
-                record_response_call(
+                record_response_with_transcript(
                     replace(
                         call,
                         status=ComposerLLMCallStatus.MALFORMED_RESPONSE,
@@ -4405,7 +4420,7 @@ async def _plan_pipeline_inner(
                     error_class=type(exc).__name__,
                     error_message="credential_material_rejected",
                 )
-                record_response_call(refused_call, "credential_material_rejected")
+                record_response_with_transcript(refused_call, "credential_material_rejected")
                 begin_response_attempt(refused_call)
                 raise
             except PipelinePlannerError as exc:
@@ -4413,7 +4428,7 @@ async def _plan_pipeline_inner(
                     # The provider call completed and is audited like the
                     # other post-call budget refusals above; the semantic
                     # attempt settles as budget_exhausted when it propagates.
-                    record_response_call(call, exc.code)
+                    record_response_with_transcript(call, exc.code)
                     begin_response_attempt(call)
                     raise
                 if exc.code not in (ComposerPlannerCode.MALFORMED_RESPONSE.value, ComposerPlannerCode.PROSE_REPLY.value):
@@ -4422,6 +4437,10 @@ async def _plan_pipeline_inner(
                 # at the requested cap retains the existing capacity repair.
                 truncated = call.completion_tokens >= budget_policy.max_completion_tokens
                 refusal_code = ComposerPlannerCode.RESPONSE_TRUNCATED.value if truncated else exc.code
+                # Only this parser's malformed errors qualify for a re-request.
+                exc._response_parse_malformed = not truncated and exc.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+                # Exclude malformed replies from the visible transcript so a
+                # subsequent valid call can reuse an ID from the discarded reply.
                 record_response_call(
                     replace(
                         call,
@@ -4430,6 +4449,7 @@ async def _plan_pipeline_inner(
                         error_message=refusal_code,
                     ),
                     refusal_code,
+                    record_visible=None if exc._response_parse_malformed else record_visible_reply,
                 )
                 begin_response_attempt(call)
                 if exc.code == ComposerPlannerCode.PROSE_REPLY.value:
@@ -4443,7 +4463,7 @@ async def _plan_pipeline_inner(
                         code=ComposerPlannerCode.RESPONSE_TRUNCATED,
                     ) from exc
                 raise
-            record_response_call(call, None)
+            record_response_with_transcript(call, None)
             message, calls = parsed_response
             begin_response_attempt(call, calls)
             pending_delivery = delivery
@@ -4608,9 +4628,9 @@ async def _plan_pipeline_inner(
                     allow_text_reply=True,
                     reasoning_effort=(
                         # Retain higher reasoning effort after a rejected
-                        # candidate or an unusable no-tool reply.
+                        # candidate or an unusable provider reply.
                         model_config.candidate_reasoning_effort
-                        if repair_count > 0 or prose_nudges > 0
+                        if repair_count > 0 or response_rerequests > 0
                         else model_config.discovery_reasoning_effort
                     ),
                 )
@@ -4621,53 +4641,50 @@ async def _plan_pipeline_inner(
                 # operation budget keep the ordinary hatch fallback below.
                 trail.finalize_active_exception(exc)
                 raise
-            if exc.code == ComposerPlannerCode.PROSE_REPLY.value:
-                # An unusable no-tool reply gets its own bounded retry —
-                # separate from the repair budget, which answers candidate
-                # rejections. Past the budget the puzzle goes to the escape
-                # hatch like every other exhaustion; the terminal
-                # MALFORMED_RESPONSE disposition stands only when no hatch
-                # is available.
+            is_prose_reply = exc.planner_code is ComposerPlannerCode.PROSE_REPLY
+            if is_prose_reply or exc._response_parse_malformed:
+                phase = ComposerPlannerAttemptPhase.PROSE if is_prose_reply else ComposerPlannerAttemptPhase.RESPONSE
+                outcome = ComposerPlannerAttemptOutcome.PROSE_REPLY if is_prose_reply else ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+                planner_code = None if is_prose_reply else ComposerPlannerCode.MALFORMED_RESPONSE
                 if is_hatch_turn:
-                    # The advisor's one shot produced nothing usable: the
-                    # hatch is spent, the original exhaustion stands.
+                    # The advisor's one shot produced nothing usable. Keep
+                    # the original exhaustion as the turn disposition.
                     trail.finish_attempt(
                         ComposerPlannerAttemptPhase.HATCH,
-                        ComposerPlannerAttemptOutcome.PROSE_REPLY,
+                        outcome,
+                        planner_code=planner_code,
                         led_to=ComposerPlannerAttemptLedTo.TERMINAL,
                     )
                     assert hatch_error is not None
                     raise hatch_error from None
-                prose_nudges += 1
-                if prose_nudges > _PROSE_NUDGE_BUDGET:
-                    if _hatch_available():
-                        trail.finish_attempt(
-                            ComposerPlannerAttemptPhase.PROSE,
-                            ComposerPlannerAttemptOutcome.PROSE_REPLY,
-                            planner_code=ComposerPlannerCode.MALFORMED_RESPONSE,
-                            led_to=ComposerPlannerAttemptLedTo.HATCH,
-                        )
-                        _engage_escape_hatch(
-                            _planner_error("planner response must call a declared tool", code=ComposerPlannerCode.MALFORMED_RESPONSE)
-                        )
-                        continue
+                if response_rerequests < _RESPONSE_REREQUEST_BUDGET:
+                    response_rerequests += 1
                     trail.finish_attempt(
-                        ComposerPlannerAttemptPhase.PROSE,
-                        ComposerPlannerAttemptOutcome.PROSE_REPLY,
-                        planner_code=ComposerPlannerCode.MALFORMED_RESPONSE,
-                        led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+                        phase,
+                        ComposerPlannerAttemptOutcome.PROSE_NUDGED if is_prose_reply else outcome,
+                        planner_code=planner_code,
+                        led_to=ComposerPlannerAttemptLedTo.CONTINUE,
                     )
-                    raise _planner_error(
-                        "planner response must call a declared tool",
-                        code=ComposerPlannerCode.MALFORMED_RESPONSE,
-                    ) from exc
+                    notice = _prose_reply_notice() if is_prose_reply else _malformed_response_notice()
+                    messages.append({"role": "user", "content": notice})
+                    continue
+                use_hatch = _hatch_available()
                 trail.finish_attempt(
-                    ComposerPlannerAttemptPhase.PROSE,
-                    ComposerPlannerAttemptOutcome.PROSE_NUDGED,
-                    led_to=ComposerPlannerAttemptLedTo.CONTINUE,
+                    phase,
+                    outcome,
+                    planner_code=ComposerPlannerCode.MALFORMED_RESPONSE,
+                    led_to=ComposerPlannerAttemptLedTo.HATCH if use_hatch else ComposerPlannerAttemptLedTo.TERMINAL,
                 )
-                messages.append({"role": "user", "content": _prose_reply_notice()})
-                continue
+                if use_hatch:
+                    _engage_escape_hatch(
+                        _planner_error("planner response must call a declared tool", code=ComposerPlannerCode.MALFORMED_RESPONSE)
+                        if is_prose_reply
+                        else exc
+                    )
+                    continue
+                if not is_prose_reply:
+                    raise
+                raise _planner_error("planner response must call a declared tool", code=ComposerPlannerCode.MALFORMED_RESPONSE) from exc
             if exc.code != ComposerPlannerCode.RESPONSE_TRUNCATED.value:
                 # A context budget refusal names its own ceiling and component;
                 # it does not stand in for the exhaustion that engaged the hatch.

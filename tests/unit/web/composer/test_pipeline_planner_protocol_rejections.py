@@ -1,17 +1,20 @@
 """Planner response-protocol rejections that must stay classified and repairable.
 
-Covers three parser/loop classification seams in ``pipeline_planner``:
+Covers parser/loop classification seams in ``pipeline_planner``:
 
 * over-cap tool batches report ``TOOL_CALLS_EXHAUSTED`` (not a provider fault);
 * a terminal proposal batched with discovery calls is a repairable protocol
   rejection that closes the tool protocol and charges the repair budget;
 * a tool call cut off by the provider's own output limit below the configured
-  completion cap (``finish_reason='length'``) is repaired as a truncation.
+  completion cap (``finish_reason='length'``) is repaired as a truncation;
+* malformed responses are audited and re-requested within the budget shared
+  with unusable prose replies.
 """
 
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,12 +31,15 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptPhase,
     ComposerPlannerCode,
 )
+from elspeth.core.canonical import stable_hash
 from elspeth.web.composer import pipeline_planner
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError, _parse_response_tool_calls
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.sessions.routes._helpers import freeform_planner_progress_reason
 from tests.unit.web.composer.test_pipeline_planner import (
+    _budget,
+    _Choice,
     _Function,
     _lifecycle,
     _Message,
@@ -43,6 +49,7 @@ from tests.unit.web.composer.test_pipeline_planner import (
     _Response,
     _response,
     _ScriptedCompletion,
+    _text_response,
     _ToolCall,
 )
 
@@ -217,18 +224,18 @@ async def test_terminal_batched_with_discovery_goes_to_hatch_when_budget_spent(
 
 
 @pytest.mark.asyncio
-async def test_hatch_turn_batching_terminal_with_discovery_reraises_the_original_exhaustion(
+@pytest.mark.parametrize("parse_time_malformed", [False, True], ids=["terminal-with-discovery", "malformed-arguments"])
+async def test_unusable_hatch_turn_reraises_the_original_exhaustion(
     tmp_path: Path,
     tool_context: ToolContext,
+    parse_time_malformed: bool,
 ) -> None:
-    """The advisor gets one shot: a batched terminal call on the hatch turn is final, not a repair.
+    """The advisor gets one shot at the puzzle, even when its reply is malformed."""
+    hatch_response = (
+        _cut_off_response(completion_tokens=640, finish_reason="tool_calls") if parse_time_malformed else _terminal_with_sibling(tmp_path)
+    )
+    completion = _ScriptedCompletion(_terminal_with_sibling(tmp_path), hatch_response)
 
-    The raised code alone cannot tell the arms apart — an ordinary-turn
-    fall-through would also end REPAIR_EXHAUSTED once the hatch is spent — so
-    the hatch attempt's own classification and the absence of any rejection
-    replies to the advisor's calls carry the assertion.
-    """
-    completion = _ScriptedCompletion(_terminal_with_sibling(tmp_path), _terminal_with_sibling(tmp_path))
     recorder = BufferingRecorder()
 
     with pytest.raises(PipelinePlannerError) as caught:
@@ -255,21 +262,123 @@ async def test_hatch_turn_batching_terminal_with_discovery_reraises_the_original
     assert hatch_attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
 
 
+# --------------------------------------------------------------------------- #
+# Parse-time malformed replies                                                 #
+# --------------------------------------------------------------------------- #
+
+
+_UNADMITTED_MODEL_TEXT = "Unadmitted reply marker"
+_UNADMITTED_ARGUMENT_TEXT = "Unadmitted argument marker"
+_MALFORMED_NOTICE = (
+    "Your previous response was malformed and has been discarded. Send one message with the intended tool calls again. "
+    "Each call needs a unique ID, a declared tool name, and one strict JSON object as its arguments. "
+    "If one of them is emit_pipeline_proposal, send it alone."
+)
+
+
+def _malformed_response(*calls: _ToolCall) -> _Response:
+    return _Response(choices=[_Choice(message=_Message(content=_UNADMITTED_MODEL_TEXT, tool_calls=list(calls)))], usage=_planner_usage())
+
+
 @pytest.mark.asyncio
-async def test_two_terminal_calls_in_one_turn_stay_malformed(
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(_Response(choices=[], usage=_planner_usage()), id="no-choice"),
+        pytest.param(_Response(choices=_malformed_response().choices * 2, usage=_planner_usage()), id="multiple-choices"),
+        pytest.param(_Response(choices=[_Choice(message=cast(_Message, None))], usage=_planner_usage()), id="missing-message"),
+        pytest.param(_malformed_response(_ToolCall("call-1", None)), id="missing-function"),
+        pytest.param(_malformed_response(_ToolCall("call-1", _Function("", "{}"))), id="blank-tool-name"),
+        pytest.param(_malformed_response(_ToolCall("call-1", _Function("list_sources", 3))), id="non-string-arguments"),
+        pytest.param(
+            _malformed_response(_ToolCall("call-1", _Function("list_sources", f"{{{_UNADMITTED_ARGUMENT_TEXT}"))),
+            id="non-json-arguments",
+        ),
+        pytest.param(
+            _malformed_response(_ToolCall("call-1", _Function("list_sources", json.dumps([_UNADMITTED_ARGUMENT_TEXT])))),
+            id="arguments-not-object",
+        ),
+        pytest.param(
+            _malformed_response(
+                _ToolCall("duplicate", _Function("list_sources", "{}")),
+                _ToolCall("duplicate", _Function("list_sinks", "{}")),
+            ),
+            id="duplicate-call-ids",
+        ),
+        pytest.param(
+            _malformed_response(
+                _ToolCall("call-1", _Function("emit_pipeline_proposal", "{}")),
+                _ToolCall("call-2", _Function("emit_pipeline_proposal", "{}")),
+            ),
+            id="two-terminal-proposals",
+        ),
+    ],
+)
+async def test_parse_time_malformed_response_is_audited_and_rerequested_without_dispatch(
     tmp_path: Path,
     tool_context: ToolContext,
+    response: _Response,
 ) -> None:
+    completion = _ScriptedCompletion(response, _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
+    recorder = BufferingRecorder()
+
+    await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder, repair_budget=0)
+
+    assert len(completion.requests) == 2
+    first_request, second_request = completion.requests
+    assert second_request["messages"][-1] == {"role": "user", "content": _MALFORMED_NOTICE}
+    assert all(message["role"] not in {"assistant", "tool"} for message in second_request["messages"])
+    retry_payload = json.dumps(second_request["messages"])
+    assert _UNADMITTED_MODEL_TEXT not in retry_payload
+    assert _UNADMITTED_ARGUMENT_TEXT not in retry_payload
+    assert all(invocation.tool_name == "emit_pipeline_proposal" for invocation in recorder.invocations)
+    assert [candidate.status for candidate in recorder.private_candidates] == ["accepted"]
+
+    first_call, second_call = recorder.llm_calls
+    assert first_call.status is ComposerLLMCallStatus.MALFORMED_RESPONSE
+    assert first_call.messages_hash == stable_hash(first_request["messages"])
+    assert first_call.tools_spec_hash == stable_hash(first_request["tools"])
+    assert first_call.prompt_tokens == response.usage["prompt_tokens"]
+    assert first_call.completion_tokens == response.usage["completion_tokens"]
+    assert first_call.total_tokens == response.usage["total_tokens"]
+    assert first_call.provider_cost == response.usage["cost"]
+    assert first_call.max_completion_tokens_requested == 800
+    assert first_call.planner_policy_hash == _budget().audit_hash
+    assert first_call.planner_call_ordinal == 1
+    assert first_call.error_class == "PipelinePlannerError"
+    assert first_call.error_message == "MALFORMED_RESPONSE"
+    assert second_call.planner_call_ordinal == 2
+    assert second_call.status is ComposerLLMCallStatus.SUCCESS
+
+    first_attempt, second_attempt = recorder.planner_attempts
+    assert first_attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
+    assert first_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+    assert first_attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+    assert first_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+    assert second_attempt.outcome is ComposerPlannerAttemptOutcome.ACCEPTED
+    assert second_attempt.led_to is ComposerPlannerAttemptLedTo.DONE
+
+
+@pytest.mark.asyncio
+async def test_rerequest_can_reuse_a_discarded_tool_call_id(tmp_path: Path, tool_context: ToolContext) -> None:
+    malformed = _malformed_response(_ToolCall("call-1", _Function("list_sources", f"{{{_UNADMITTED_ARGUMENT_TEXT}")))
     completion = _ScriptedCompletion(
-        _response(("emit_pipeline_proposal", {"pipeline": {}}), ("emit_pipeline_proposal", {"pipeline": {}})),
+        malformed,
+        _response(("list_sources", {})),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
     )
     recorder = BufferingRecorder()
 
-    with pytest.raises(PipelinePlannerError) as caught:
-        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+    await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
-    assert caught.value.code == "MALFORMED_RESPONSE"
-    assert len(completion.requests) == 1
+    assert len(completion.requests) == 3
+    assert recorder.llm_calls[0].status is ComposerLLMCallStatus.MALFORMED_RESPONSE
+    assert recorder.planner_attempts[1].outcome is ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED
+    assert recorder.planner_attempts[2].led_to is ComposerPlannerAttemptLedTo.DONE
+    (tool_result,) = [message for message in completion.requests[2]["messages"] if message["role"] == "tool"]
+    assert tool_result["tool_call_id"] == "call-1"
+    assert _UNADMITTED_MODEL_TEXT not in json.dumps(completion.requests[2]["messages"])
+    assert _UNADMITTED_ARGUMENT_TEXT not in json.dumps(completion.requests[2]["messages"])
 
 
 # --------------------------------------------------------------------------- #
@@ -321,20 +430,89 @@ async def test_length_finish_below_cap_with_unparseable_arguments_is_repaired_as
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish_reason", [None, "tool_calls", "stop"])
-async def test_unparseable_arguments_below_cap_without_length_finish_stay_fatal(
+async def test_unparseable_arguments_below_cap_without_length_finish_are_rerequested_until_budget_expires(
     tmp_path: Path,
     tool_context: ToolContext,
     finish_reason: str | None,
 ) -> None:
-    completion = _ScriptedCompletion(_cut_off_response(completion_tokens=640, finish_reason=finish_reason))
+    malformed = _cut_off_response(completion_tokens=640, finish_reason=finish_reason)
+    completion = _ScriptedCompletion(malformed, malformed, malformed)
     recorder = BufferingRecorder()
 
     with pytest.raises(PipelinePlannerError) as caught:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
     assert caught.value.code == "MALFORMED_RESPONSE"
-    assert len(completion.requests) == 1
-    assert recorder.llm_calls[0].error_message == "MALFORMED_RESPONSE"
+    assert len(completion.requests) == 3
+    assert len(completion.requests) == pipeline_planner._RESPONSE_REREQUEST_BUDGET + 1
+    assert [call.error_message for call in recorder.llm_calls] == ["MALFORMED_RESPONSE"] * 3
+    assert [attempt.led_to for attempt in recorder.planner_attempts] == [
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.TERMINAL,
+    ]
+    for request in completion.requests[1:]:
+        assert request["messages"][-1] == {"role": "user", "content": _MALFORMED_NOTICE}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hatch", [False, True], ids=["terminal", "hatch"])
+async def test_prose_and_malformed_responses_spend_one_rerequest_budget(tmp_path: Path, tool_context: ToolContext, hatch: bool) -> None:
+    malformed = _malformed_response(_ToolCall("call-1", _Function("emit_pipeline_proposal", f"{{{_UNADMITTED_ARGUMENT_TEXT}")))
+    completion = _ScriptedCompletion(
+        _text_response(""),
+        malformed,
+        malformed,
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    recorder = BufferingRecorder()
+
+    with nullcontext() if hatch else pytest.raises(PipelinePlannerError) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            repair_budget=0,
+            model_overrides=_HATCH_OVERRIDES if hatch else None,
+        )
+
+    assert len(completion.requests) == (4 if hatch else 3)
+    assert len(completion.requests) - int(hatch) == pipeline_planner._RESPONSE_REREQUEST_BUDGET + 1
+    assert "contained no admissible text" in completion.requests[1]["messages"][-1]["content"]
+    assert completion.requests[2]["messages"][-1] == {"role": "user", "content": _MALFORMED_NOTICE}
+    assert [attempt.outcome for attempt in recorder.planner_attempts[:3]] == [
+        ComposerPlannerAttemptOutcome.PROSE_NUDGED,
+        ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE,
+        ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE,
+    ]
+    assert [attempt.led_to for attempt in recorder.planner_attempts[:3]] == [
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.HATCH if hatch else ComposerPlannerAttemptLedTo.TERMINAL,
+    ]
+    assert recorder.planner_attempts[2].planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+    if hatch:
+        assert completion.requests[3]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]
+        assert recorder.planner_attempts[3].led_to is ComposerPlannerAttemptLedTo.DONE
+        hatch_messages = json.dumps(completion.requests[3]["messages"])
+        assert _UNADMITTED_MODEL_TEXT not in hatch_messages
+        assert _UNADMITTED_ARGUMENT_TEXT not in hatch_messages
+    else:
+        assert caught is not None
+        assert caught.value.code == "MALFORMED_RESPONSE"
+
+
+@pytest.mark.asyncio
+async def test_malformed_response_exhaustion_retains_terminal_code(tmp_path: Path, tool_context: ToolContext) -> None:
+    """Keep the terminal code pinned on both the base and the rerequest path."""
+    malformed = _cut_off_response(completion_tokens=640, finish_reason="tool_calls")
+    completion = _ScriptedCompletion(malformed, malformed, malformed)
+
+    with pytest.raises(PipelinePlannerError) as caught:
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
+
+    assert caught.value.code == "MALFORMED_RESPONSE"
 
 
 def _length_stopped_tool_response(tmp_path: Path, *, discovery: bool = False) -> _Response:
