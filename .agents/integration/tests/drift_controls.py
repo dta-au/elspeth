@@ -344,7 +344,7 @@ def _(fx):
         f'if [[ "$3" == merge-base && "$4" == --is-ancestor && "$5" == {sha} ]]; then exit 128; fi\n'
         f'exec {shlex.quote(real_git)} "$@"\n',
     )
-    os.chmod(stand_in, 0o755)
+    os.chmod(stand_in, 0o700)
     rc = fx.run(env={"PATH": bin_dir + os.pathsep + ENV["PATH"]})
     expected = f"git could not check ancestry of {sha}"
     ok = rc == 3 and expected in fx.err and any(expected in p and "exit 128" in p for p in fx.sec("P"))

@@ -4,7 +4,7 @@ Tools that the integration lead, the register keeper and every agent run against
 lane folder. `scheduler.py` and `branch-drift.sh` are read-only: they measure; they
 never merge, push, fetch, write a ref or edit a register. `checkins.py set` writes
 the check-in file it is given, and `register_edit.py` writes the register file it
-is given. None is part of the
+is given, and `records.py` appends to the ledger or log file it is given. None is part of the
 product: `.dockerignore` keeps this folder out of the image, and the default
 `pytest tests/` selection does not reach it.
 
@@ -14,6 +14,7 @@ product: `.dockerignore` keeps this folder out of the image, and the default
 | `branch-drift.sh` | Compares `BRANCH-REGISTER.md` with local branches and worktrees and writes `BRANCH-DRIFT.md` beside the register. The scheduler runs it on a private copy of the register and folds its sections in as `DRIFT-*` alerts. |
 | `checkins.py` | Updates a named agent's check-in row or lists overdue check-ins. |
 | `register_edit.py` | Updates, inserts or repairs one row in a Markdown register. |
+| `records.py` | Appends a stamped line to a ledger or a verbatim entry to a log and prints the line numbers to cite; checks that a quote occurs byte for byte. |
 
 The inputs and the exit codes are described in each tool's own header.
 
@@ -222,3 +223,17 @@ test change under `tests/` does. This folder is outside them all:
   in `tests/unit/elspeth_lints/test_stable_ast_dump.py`);
 - `testpaths = ["tests"]` in `pyproject.toml`, and pytest does not recurse into
   dot-directories, so only an explicit path collects these tests.
+
+## records.py
+
+`ledger --file PATH --text TEXT` appends one line stamped from the local clock and
+prints `<file>:<line>`. `log --file PATH --head TEXT --quote LINE...` appends a
+stamped header and one `> LINE` per quote, copied byte for byte, and prints
+`<file>:<first>-<last>`. Cite those numbers, never ones worked out by hand. Both
+take an exclusive `PATH.lock`, never create the file, and refuse with no cite
+(exit 3) unless the old content is an exact prefix of the file after the append.
+A ruling line that carries an embedded `RECORD (` note is refused (exit 2).
+
+`quote --file PATH TEXT` exits 0 only when TEXT occurs exactly, whitespace
+included. When it matches only with whitespace collapsed, it prints the exact
+line to copy and still exits 1.
