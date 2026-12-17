@@ -291,9 +291,11 @@ def handler(payload):
         raise AssertionError("per-file trust-boundary allowlist rule was accepted")
 
 
-def test_tier_stale_signed_entry_reports_a_repository_relative_path(tmp_path: Path, monkeypatch) -> None:
-    """Production wiring: the tier rule gives the allowlist filter its scan root, so a stale entry's governance
-    finding names the allowlist file relative to the repository, not by its absolute path."""
+def test_tier_expired_signed_entry_reports_a_repository_relative_path(tmp_path: Path, monkeypatch) -> None:
+    """Production wiring: the tier rule gives the allowlist filter its scan root, so a governance finding names the
+    allowlist file relative to the repository, not by its absolute path. The entry is EXPIRED rather than stale: the
+    loader binds a signed entry to its source file's fingerprint, so changing the file to make the entry stale would
+    be refused at load before any governance finding is reported."""
     root = tmp_path / "src" / "elspeth"
     source = _write_source(
         root,
@@ -313,10 +315,8 @@ def handler(payload):
     raw = tier_rule.scan_root(root)
     assert [finding.rule_id for finding in raw] == ["TBT1"]
     allowlist_dir = tmp_path / "allowlist"
-    _write_signed_allowlist(allowlist_dir, finding=raw[0], source_file=source)
+    _write_signed_allowlist(allowlist_dir, finding=raw[0], source_file=source, expires=date(2000, 1, 1))
     monkeypatch.setenv("ELSPETH_JUDGE_METADATA_HMAC_KEY", _TEST_HMAC_KEY)
-    # The finding goes away, so its signed entry no longer matches anything and is stale.
-    source.write_text("from elspeth.contracts.trust_boundary import trust_boundary\n", encoding="utf-8")
     findings = tier_rule.scan_root(root, allowlist_dir_override=allowlist_dir)
-    stale = [finding.file_path for finding in findings if finding.rule_id == "allowlist.stale_entry"]
-    assert stale == ["allowlist/honesty.yaml"]
+    expired = [finding.file_path for finding in findings if finding.rule_id == "allowlist.expired_entry"]
+    assert expired == ["allowlist/honesty.yaml"]
