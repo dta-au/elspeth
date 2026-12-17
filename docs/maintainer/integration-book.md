@@ -604,7 +604,8 @@ suite, and `run.sh` takes only `tests/`.
   users have.
 - Any decision on security risk.
 - Raising CI runner count or CI parallelism.
-- Steering around a model provider's safety filter (section 9).
+- Any response to a model provider's safety filter other than the standing
+  rule in section 9.
 
 **How to ask him.** [M 2026-11-23] Ask him questions inline: the question tool
 hard-blocks the session and stops integration. Put each question in
@@ -1810,10 +1811,13 @@ rules stop the loop without capping rounds.
 - Codex review findings are claims: check them cheaply from the evidence.
   Spawn a stronger reviewer only when the evidence cannot settle one, and say
   why.
-- **Provider safety filter.** If a review trips the provider's safety filter,
-  stop and tell the integrator. Never reword a brief to get around it. Ask
-  the integrator which review route to use instead (for example, the repo's
-  `red-team` agent), and say which models ran.
+- **Provider safety filter.** [M 2026-12-18] If a Codex run trips the
+  provider's security filter, send the same brief, byte for byte, to a Claude
+  Opus agent and tell the integrator. Do not stop to ask. Never reword a brief
+  to get around a filter. A separate line above the brief that states a house
+  rule, such as a box limit, is not a rewording. The run loses its
+  second-vendor review: say so, and say which models ran. If the Opus run
+  is refused as well, stop and ask the maintainer.
 - Lane mechanics are in section 5, "How lanes run".
 
 ## 10. Public text and security
@@ -1927,15 +1931,22 @@ and there are no tutorial-special paths. Read them there.
 - [ ] Create a worktree under `.claude/worktrees/`, link `.venv`, and confirm
       `elspeth.__file__` resolves inside it, with both source roots on
       PYTHONPATH (section 6).
-- [ ] If the lane runs browser or frontend tests, link
-      `src/elspeth/web/frontend/node_modules` from the main checkout, only
-      when `package-lock.json` is byte-identical to the main checkout's.
-      This is a practice learned from a measured failure: a gate tree with no
-      `node_modules` produced ten browser-test reds that were environmental,
-      because a missing module shows up as failing tests, not as a setup
-      error. `scripts/worktree-cleanup.sh --execute --link-node-modules
-      --branch <branch>` does the linking and, as a safeguard, refuses on a
-      lock mismatch.
+- [ ] Link `src/elspeth/web/frontend/node_modules` from the main checkout in
+      every worktree made for a landing, a trial merge, a probe or a test
+      run, when you create it (`scripts/worktree-cleanup.sh --execute
+      --link-node-modules --path <worktree>`; it refuses when
+      `package-lock.json` differs from the main checkout's). In an existing
+      worktree, check for the link before the next run. This is a practice
+      learned from measured failures: a gate tree with no `node_modules`
+      produced ten browser-test reds that were environmental, and the same
+      class recurred in trees whose test selection reached browser tests the
+      lane did not plan to run. A missing module shows up as failing tests,
+      not as a setup error. A red that names the missing path is
+      environmental: link it, then re-run the named tests through the runner.
+      What matters is a working `node_modules` in every tree tests run in: a
+      deliberate real install (`npm ci`, its exit 0 before any test leg and
+      its log kept) also meets it, and a tree built to check that install
+      keeps it and refuses a link.
 - [ ] Set `TMPDIR` and basetemp under `~/.pt/<session>/<lane>` (temp only;
       project work stays in the worktree).
 - [ ] The custody holder adds the lane's worktree to the runner's config;
@@ -1977,6 +1988,8 @@ and there are no tutorial-special paths. Read them there.
 - [ ] Read the production diff in full; check red on base and decisive claims.
 - [ ] Confirm the scoped list was built on the current tip.
 - [ ] Check commit messages for public-text leaks.
+- [ ] Trial-merge and landing worktrees get both links at creation (see
+      "Starting or resuming a lane").
 - [ ] `scripts/branch-safety-check.sh --intent merge` in the landing worktree.
 - [ ] `git merge --no-ff <sha>`; run the landing gates on the merged tree.
 - [ ] Record the merge SHA and what was not run on that head.
