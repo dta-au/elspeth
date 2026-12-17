@@ -5,8 +5,8 @@ lane folder. `scheduler.py` and `branch-drift.sh` are read-only: they measure; t
 never merge, push, fetch, write a ref or edit a register. `checkins.py set` writes
 the check-in file it is given, `register_edit.py` writes the register file it
 is given, and `records.py` appends to the ledger or log file it is given.
-`booking_check.py` writes nothing. None is part of the product. `.dockerignore`
-keeps this folder out of the image, and the default
+`booking_check.py` writes nothing when run without `--collect`. None is part of
+the product. `.dockerignore` keeps this folder out of the image, and the default
 `pytest tests/` selection does not reach it.
 
 | Tool | What it does |
@@ -243,53 +243,171 @@ line to copy and still exits 1.
 ## booking_check.py
 
 ```bash
-booking_check.py [--repo PATH] --base REF --tip REF --selection FILE [--collect]
+booking_check.py [--repo PATH] --base REF --tip REF [--selection FILE]
+                 [--leg FILE ... --runner PATH] [--collect]
 ```
 
-`--repo` defaults to the current directory's repository. List one test file or
-pytest node ID per line in the selection file. Node IDs book the whole file.
-Blank lines and lines beginning with `#` are ignored.
+`--repo` defaults to the current directory's repository. Supply `--selection`,
+at least one `--leg`, or both. Each leg file represents one runner call. List
+one test file or pytest node ID per line in each file. Blank lines and lines
+beginning with `#` are ignored, and each file needs at least one entry. The
+booking covers the union of the files from all inputs. Node IDs book the
+whole file. Every `::` part of a node ID needs a name. The checker does not
+verify that the node exists inside the file. A selected file absent at TIP is
+reported as `NOT-AT-TIP` without changing the exit code. A trial merge may
+contain the file.
+
+`--runner PATH` is required with `--leg`. The checker finds the runner's
+`${MAXPATHS:-N}` default in the script text. If there are several defaults,
+they must agree. The last exact `MAXPATHS=<digits>` line in `run.conf` beside
+the runner overrides the default. A missing or unreadable `run.conf`, a
+missing or conflicting default, or a `MAXPATHS` assignment in another form
+makes the check incomplete (exit 3). The checker reads `run.conf` as text and
+never sources it. `RUNNER CAP` reports the cap and where it came from.
+Each leg entry counts as one runner argument, including repeated paths and
+multiple node IDs in one test file. `LEG-OVER-CAP` reports each leg that
+exceeds the cap, and the summary gives the number of over-cap legs.
 
 The checker reports changes to Python modules under `src/` and
-`elspeth-lints/src/` from the merge-base of BASE and TIP to TIP. It lists
-deleted source files separately, including in a deletion-only diff, and reads
-the Python files under `tests/` from TIP's git objects.
+`elspeth-lints/src/` from the merge-base of BASE and TIP to TIP. Deleted source
+files, including the old sides of renames, appear as `DELETED` and their
+modules still match imports and patches. The checker reads Python files under
+`tests/`, source package initializers, and modules needed for star re-exports
+from TIP's git objects. It also reads touched modules from both the merge-base
+and TIP to check for import-time effects. It reports Python symlinks under
+`tests/` as `SYMLINK` and skips their contents and pytest collection.
 
-Test file basenames match `test_*.py` or `*_test.py`. Helpers are the other
-Python files under `tests/`, with `conftest.py` handled separately.
+Test file basenames match pytest's default patterns, `test_*.py` and
+`*_test.py`. Python files under `tests/` outside those patterns are helpers,
+with `conftest.py` handled separately. Each ancestor `__init__.py` under
+`tests/`, including one in a file's own directory, counts as an implicit
+import of that test package and can serve as a helper.
 
-- **DIRECT** lists test files that import a changed module.
+- **DIRECT** lists test files that import a changed module, including through
+  a **RE-EXPORT**. An explicit `from P import n` or `from P import n as m` counts
+  when any module on a re-export chain for `P.n` is touched. The checker considers
+  every binding of `n` and every module on its chain, from `P/__init__.py` through
+  any intermediate packages to the final module. Each touched module `M` adds a
+  `via re-export P.n -> M` note, including when an ordinary import also makes the
+  test DIRECT. Missing DIRECT files give exit 1.
 - **ONE-HOP** lists test files that reach a changed module through one
-  helper under `tests/`, with the helper shown for each missing file.
-- **CONFTEST** lists `conftest.py` files that import a changed module or a
-  helper that does. Each entry shows its directory and the booked files in
-  that directory or below. An entry with no booked files is flagged.
+  helper under `tests/` that imports or patches it.
+- **CONFTEST** lists `conftest.py` files that import or patch a changed module,
+  or reach it through one helper. Each entry shows its directory and the
+  booked files in that directory or below. An entry with no booked files is
+  flagged.
 - **PATCH-TARGET** lists test files that patch a changed module by dotted
   path. Each hit shows the file and line, patched path, and touched module. A
   DIRECT file shows its hits under DIRECT as `also patches` notes. Missing
   PATCH-TARGET files affect the exit code just like missing DIRECT files.
+- **PACKAGE-EXEC** lists tests whose imports load a source `__init__.py` that
+  imports a touched module, possibly through other source initializers. It
+  excludes DIRECT and PATCH-TARGET files. Each route shows the initializer
+  and the touched modules it reaches. A route that reaches any module with a
+  SIDE-EFFECT change makes the entry `BLOCKING`. A missing blocking entry
+  gives exit 1 and contributes to `package-exec blocking missing` in the
+  summary. Other PACKAGE-EXEC entries are informational.
+
+DIRECT, ONE-HOP, PATCH-TARGET and PACKAGE-EXEC show booked and unbooked
+entries and counts by area. `MISSING` marks the unbooked entries.
+
+SIDE-EFFECT compares the top-level statements at the merge-base and TIP as
+multisets of AST dumps without line numbers. An absent file contributes no
+statements. Moving a statement preserves its match, while an edit removes the
+old statement and adds the new one. `SIDE-EFFECT` reports each changed
+statement classified as a side effect with its kind and line on TIP for
+additions or the merge-base for removals. `SIDE-EFFECT MODULES` counts touched
+modules with at least one such statement.
+
+The checker treats statements that only bind names under these rules as
+definitions.
+
+- Imports, `type` aliases, docstrings, `pass` and a bare `...` are definitions.
+- Assignments, including annotated and augmented assignments, are definitions
+  when every target is a name or a tuple or list of names. The value can be
+  any expression, including a call such as `R = make()`. Deleting plain
+  names is also a definition. Assigning to or deleting a subscript or
+  attribute is a side effect.
+- A `def` or `async def` is a definition if every decorator is pure. A
+  `class` also needs a body containing only definitions and no
+  `metaclass=` keyword.
+- An `if`, `try` (including handlers, `else` and `finally`), `for` or `while`
+  is a definition when every body contains only definitions, recursively.
+
+Every other statement is a side effect, including bare calls, other
+expression statements, `with`, `assert`, `raise` and `match`.
+
+A decorator is checked by its expression, or by its callee for a call such
+as `@dataclass(frozen=True)`. The checker resolves imports and aliases in
+the module's own file on the side of the diff where the statement occurs.
+Only these origins are pure.
+
+- `dataclasses.dataclass`
+- `typing.final`, `typing_extensions.final`, `typing.override` and
+  `typing_extensions.override`
+- `functools.wraps`, `functools.lru_cache`, `functools.cache` and
+  `functools.cached_property`
+- `contextlib.contextmanager` and `contextlib.asynccontextmanager`
+- `abc.abstractmethod`
+- The builtins `property`, `staticmethod` and `classmethod`
+
+For example, `from dataclasses import dataclass as dc` gives `@dc` the origin
+`dataclasses.dataclass`. `import functools as ft` gives `@ft.wraps` the origin
+`functools.wraps`. A module name bound more than once or bound by something
+other than an import has no import origin. A star import leaves module
+origins uncertain. A bare builtin is available when the name is unbound
+throughout the module and the enclosing class body. Unresolved decorators
+and decorators from other origins make the decorated statement a side effect.
+
+A method's `@x.setter`, `@x.getter` or `@x.deleter` is pure when an earlier
+method in the same class bound `x` using pure `property`, with no intervening
+rebinding. An earlier class-local import can supply a decorator origin.
+Bindings that might come from a preceding conditional suite are unresolved.
+
+A constructor or other function called while binding a name can itself
+register an object, write a file or set an environment variable. The checker
+cannot see those effects statically. The same limit applies to registration
+through a base class's `__init_subclass__`.
+
+Re-export bindings include explicit from-imports and aliased module imports
+anywhere in an initializer. Relative imports resolve from the source package.
+For a star import, the checker uses a literal list or tuple of strings assigned
+to `__all__` if present. Otherwise it uses public top-level definitions, classes,
+and simple assignment targets. The checker follows up to 20 bindings on each
+path. `REEXPORT-CYCLE P.n` indicates that a path for `P.n` cycles or exceeds the
+step limit. The report is informational, and paths that reach a final module
+still contribute origins. The checker ignores module-level `__getattr__` lazy
+exports and attribute access such as `import P` followed by `P.n`.
 
 The import lists count import statements, including relative imports and
-imports inside functions or conditional blocks. They ignore dynamic imports
-such as `importlib.import_module()`. PATCH-TARGET counts `patch(...)`,
-`X.patch(...)`, `patch.object(...)`, `X.patch.object(...)`, `X.setattr(...)`,
-and `X.delattr(...)` for any receiver `X`. The first positional argument
-must be a string constant equal to the touched module or starting with its
-name followed by a dot. Computed targets, including f-strings, are ignored.
-The report counts test functions and methods in the AST for missing DIRECT,
-ONE-HOP, and PATCH-TARGET files.
+imports inside functions or conditional blocks. Dynamic imports such as
+`importlib.import_module()` are ignored. Patch detection scans every Python file
+under `tests/`.
+It counts `patch(...)`, `patch.object(...)`, `patch.multiple(...)`, the
+equivalent `X.patch` forms, and `X.setattr(...)` and `X.delattr(...)` for any
+receiver `X`. Aliases from `from unittest.mock import patch as N` and
+`from mock import patch as N` also count for `N(...)`, `N.object(...)`, and
+`N.multiple(...)`. The first positional argument or `target=` must be a string
+constant equal to the touched module or starting with its name followed by a
+dot. Computed targets, including f-strings, are ignored. The AST count for
+missing DIRECT, ONE-HOP, and PATCH-TARGET files includes `test*` functions and
+methods inside nested `Test*` classes.
 
-`--collect` executes test imports and requires the working tree's HEAD to
-match TIP. It reports pytest collection counts for the missing DIRECT,
+Without `--collect`, the checker writes nothing. `--collect` executes test
+imports and can write whatever those imports write. It requires the working
+tree's HEAD to match TIP and reports pytest collection counts for missing DIRECT,
 ONE-HOP, and PATCH-TARGET files using the default markers, `-m timing_sensitive`,
 and `-m testcontainer`. An empty set of missing test files gives three zero
 counts without invoking pytest.
 
-- **0** means the diff touched source Python and every DIRECT and PATCH-TARGET
-  file is booked.
-- **1** means at least one DIRECT or PATCH-TARGET file is missing. ONE-HOP and
-  CONFTEST entries are informational.
-- **2** means invalid arguments, a bad ref, a bad selection file, or the
-  wrong worktree for `--collect`.
-- **3** means an unparseable test file, a git failure, or failed collection.
-- **4** means the diff touched no source Python files and the scan did not run.
+- **0** means the diff touched source Python, every blocking file is booked,
+  and all legs fit within the runner cap.
+- **1** means a DIRECT, PATCH-TARGET or blocking PACKAGE-EXEC file is missing,
+  or a leg exceeded the runner cap. ONE-HOP and CONFTEST are informational.
+- **2** means invalid arguments, a bad ref, a bad selection or leg file, or
+  the wrong worktree for `--collect`.
+- **3** means a Python symlink under `tests/`, no test files under `tests/` at
+  TIP, unparseable Python in a scanned test or source file, a Git failure,
+  failed collection, or an undetermined runner cap.
+- **4** means the diff touched no source Python files and the import and patch
+  scan did not run. An over-cap leg still gives exit 1 if the check completed.

@@ -1,22 +1,34 @@
 """booking_check.py: its controls, and mutants that each control must catch.
 
 Every control builds a repository under tmp_path, runs the tool as a
-subprocess and returns (ok, detail). Each mutant must fail its named control.
+subprocess and returns (ok, detail). Each mutant must fail its named control
+and still run cleanly on the fully booked fixture.
 """
 
+import ast
+import os
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
 
 TOOL = Path(__file__).resolve().parents[1] / "booking_check.py"
 ALPHA = "src/elspeth/core/alpha.py"
+BETA = "src/elspeth/core/beta.py"
 OTHER = "src/elspeth/other.py"
+CORE_INIT = "src/elspeth/core/__init__.py"
+ELSPETH_INIT = "src/elspeth/__init__.py"
 MODULE = "elspeth.core.alpha"
+BETA_MODULE = "elspeth.core.beta"
+CORE_OTHER = "tests/unit/test_core_other.py"
 DIRECT = "tests/unit/test_direct.py"
 ALPHA_TEST = "tests/unit/alpha_test.py"
 PKGFORM = "tests/unit/test_pkgform.py"
+REEXPORT = "tests/unit/test_reexport.py"
+REEXPORT_CHAIN = "tests/unit/test_reexport_chain.py"
+UNTOUCHED_NAME = "tests/unit/test_untouched_name.py"
 DECOY = "tests/unit/test_decoy.py"
 PATCHER = "tests/unit/test_patcher.py"
 PATCH_OBJECT = "tests/unit/test_patch_object.py"
@@ -25,7 +37,7 @@ HELPER = "tests/helpers/alpha_helper.py"
 VIA_HELPER = "tests/unit/test_via_helper.py"
 CONFTEST = "tests/integration/conftest.py"
 INTEGRATION = "tests/integration/test_int.py"
-DIRECT_BOOKED = (DIRECT, ALPHA_TEST, PKGFORM)
+DIRECT_BOOKED = (DIRECT, ALPHA_TEST, PKGFORM, REEXPORT, REEXPORT_CHAIN)
 BOOKED = (*DIRECT_BOOKED, PATCHER, PATCH_OBJECT)
 
 
@@ -54,9 +66,9 @@ def fixture_repo(d):
     git(repo, "config", "--local", "commit.gpgsign", "false")
     files = {
         ALPHA: "def f():\n    return 1\n",
-        "src/elspeth/core/__init__.py": "",
-        "src/elspeth/__init__.py": "",
-        OTHER: "value = 1\n",
+        CORE_INIT: "from .alpha import f as public_f\nfrom elspeth.other import thing\n",
+        ELSPETH_INIT: "from .core import public_f\n",
+        OTHER: "thing = 1\n",
         DIRECT: (
             "from elspeth.core.alpha import f\n\n"
             "def test_direct():\n    assert f()\n\n"
@@ -64,7 +76,18 @@ def fixture_repo(d):
             "class Other:\n    def test_ignored(self):\n        pass\n"
         ),
         ALPHA_TEST: "from elspeth.core.alpha import f\n",
-        PKGFORM: "from elspeth.core import alpha\n\ndef test_package():\n    assert alpha.f()\n",
+        PKGFORM: (
+            "import pytest\nfrom elspeth.core import alpha\n\n"
+            '@pytest.mark.parametrize("value", [\n'
+            '    pytest.param(1, id="param", marks=pytest.mark.timing_sensitive),\n'
+            '    pytest.param(2, id="container", marks=pytest.mark.testcontainer),\n'
+            '    pytest.param(3, id="plain"),\n'
+            '    pytest.param(4, id="second-container", marks=pytest.mark.testcontainer),\n'
+            "])\ndef test_package(value):\n    assert alpha.f() and value\n"
+        ),
+        REEXPORT: "from elspeth.core import public_f\n",
+        REEXPORT_CHAIN: "from elspeth import public_f\n",
+        UNTOUCHED_NAME: "from elspeth.core import thing\n",
         DECOY: 'from elspeth import other\n\nlabel = "alpha elspeth.core.alpha"\n# alpha elspeth.core.alpha\n',
         PATCHER: (
             "from unittest.mock import patch\n\n"
@@ -86,7 +109,6 @@ def fixture_repo(d):
             'patch("elspeth.core.alphabet.x")\n'
             'patch(f"elspeth.core.alpha.f")\n'
             'patch("elspeth.core.alpha." + "f")\n'
-            'patch(target="elspeth.core.alpha.f")\n'
             'setattr(obj, "elspeth.core.alpha", 1)\n'
         ),
         HELPER: "import elspeth.core.alpha\n\ndef h():\n    return elspeth.core.alpha.f()\n",
@@ -102,14 +124,19 @@ def fixture_repo(d):
     return repo, base, tip
 
 
-def run(tool, repo, base, tip, selected=()):
-    selection = repo.parent / "selection.txt"
-    selection.write_text("".join(f"{entry}\n" for entry in selected), encoding="utf-8")
-    return subprocess.run(
-        [sys.executable, tool, "--repo", repo, "--base", base, "--tip", tip, "--selection", selection],
-        capture_output=True,
-        text=True,
-    )
+def run(tool, repo, base, tip, selected=(INTEGRATION,), *, collect=False, env=None, legs=(), runner=None):
+    command = [sys.executable, tool, "--repo", repo, "--base", base, "--tip", tip]
+    if selected is not None:
+        selection = repo.parent / "selection.txt"
+        selection.write_text("".join(f"{entry}\n" for entry in selected), encoding="utf-8")
+        command.extend(("--selection", selection))
+    for leg in legs:
+        command.extend(("--leg", leg))
+    if runner is not None:
+        command.extend(("--runner", runner))
+    if collect:
+        command.append("--collect")
+    return subprocess.run(command, capture_output=True, text=True, env=env)
 
 
 def section(out, heading):
@@ -117,7 +144,7 @@ def section(out, heading):
     lines = out.splitlines()
     start = next((i for i, line in enumerate(lines) if line.startswith(f"{heading}:")), len(lines))
     end = next((i for i in range(start + 1, len(lines)) if not lines[i].startswith("  ")), len(lines))
-    return "\n".join(lines[start:end])
+    return lines[start:end]
 
 
 def outcome(result, ok):
@@ -128,31 +155,42 @@ def c_direct(tool, d):
     result = run(tool, *fixture_repo(d))
     direct = section(result.stdout, "DIRECT")
     ast_counts = section(result.stdout, "AST TEST COUNTS")
-    ok = f"MISSING {DIRECT} -> {MODULE}" in direct and f"MISSING {ALPHA_TEST} -> {MODULE}" in direct and f"  {DIRECT}: 2" in ast_counts
+    ok = (
+        "DIRECT: 5" in direct
+        and f"  MISSING {DIRECT} -> {MODULE}" in direct
+        and f"  MISSING {ALPHA_TEST} -> {MODULE}" in direct
+        and f"  {DIRECT}: 2" in ast_counts
+    )
     return outcome(result, result.returncode == 1 and ok)
 
 
 def c_from_package(tool, d):
     result = run(tool, *fixture_repo(d))
-    ok = f"MISSING {PKGFORM} -> {MODULE}" in section(result.stdout, "DIRECT")
+    ok = f"  MISSING {PKGFORM} -> {MODULE}" in section(result.stdout, "DIRECT")
     return outcome(result, result.returncode == 1 and ok)
 
 
 def c_decoy(tool, d):
     result = run(tool, *fixture_repo(d))
-    return outcome(result, result.returncode == 1 and DECOY not in result.stdout)
+    ok = all(
+        DECOY not in line
+        for heading in ("DIRECT", "ONE-HOP", "CONFTEST", "PATCH-TARGET", "AST TEST COUNTS")
+        for line in section(result.stdout, heading)
+    ) and f"  MISSING {DECOY} -> {ELSPETH_INIT} -> {MODULE}" in section(result.stdout, "PACKAGE-EXEC")
+    return outcome(result, result.returncode == 1 and ok)
 
 
 def c_all_direct_booked(tool, d):
     result = run(tool, *fixture_repo(d), BOOKED)
     direct = section(result.stdout, "DIRECT")
-    return outcome(result, result.returncode == 0 and "DIRECT: 3" in direct and "MISSING" not in direct)
+    ok = "DIRECT: 5" in direct and not any(line.startswith("  MISSING ") for line in direct)
+    return outcome(result, result.returncode == 0 and ok)
 
 
 def c_package_form_missing(tool, d):
-    result = run(tool, *fixture_repo(d), (DIRECT, ALPHA_TEST, PATCHER, PATCH_OBJECT))
+    result = run(tool, *fixture_repo(d), tuple(path for path in BOOKED if path != PKGFORM))
     direct = section(result.stdout, "DIRECT")
-    ok = f"MISSING {PKGFORM} -> {MODULE}" in direct and DIRECT not in direct
+    ok = f"  MISSING {PKGFORM} -> {MODULE}" in direct and f"  {DIRECT} -> {MODULE}" in direct
     return outcome(result, result.returncode == 1 and ok)
 
 
@@ -161,12 +199,12 @@ def c_patch_target(tool, d):
     patches = section(result.stdout, "PATCH-TARGET")
     ok = (
         "PATCH-TARGET: 2" in patches
-        and f"{PATCHER}:3 patches '{MODULE}.f' -> {MODULE}" in patches
-        and f"{PATCHER}:8 patches '{MODULE}.g' -> {MODULE}" in patches
-        and f"{PATCHER}:11 patches '{MODULE}.h' -> {MODULE}" in patches
-        and f"{PATCH_OBJECT}:4 patches '{MODULE}' -> {MODULE}" in patches
-        and "MISSING" not in patches
-        and PATCHER not in section(result.stdout, "DIRECT")
+        and f"  {PATCHER}:3 patches '{MODULE}.f' -> {MODULE}" in patches
+        and f"  {PATCHER}:8 patches '{MODULE}.g' -> {MODULE}" in patches
+        and f"  {PATCHER}:11 patches '{MODULE}.h' -> {MODULE}" in patches
+        and f"  {PATCH_OBJECT}:4 patches '{MODULE}' -> {MODULE}" in patches
+        and not any(line.startswith("  MISSING ") for line in patches)
+        and not any(PATCHER in line for line in section(result.stdout, "DIRECT"))
     )
     return outcome(result, result.returncode == 0 and ok)
 
@@ -179,17 +217,19 @@ def c_patch_decoy(tool, d):
 def c_patch_prefix(tool, d):
     result = run(tool, *fixture_repo(d), BOOKED)
     patches = section(result.stdout, "PATCH-TARGET")
-    ok = f"{PATCH_DECOY}:7 patches 'elspeth.core.alphabet.x' -> {MODULE}" not in patches
+    ok = f"  MISSING {PATCH_DECOY}:7 patches 'elspeth.core.alphabet.x' -> {MODULE}" not in patches
     return outcome(result, ok and result.returncode == 0)
 
 
 def c_missing_patcher(tool, d):
     result = run(tool, *fixture_repo(d), (*DIRECT_BOOKED, PATCH_OBJECT))
     ok = (
-        "MISSING" not in section(result.stdout, "DIRECT")
-        and f"MISSING {PATCHER}:" in section(result.stdout, "PATCH-TARGET")
+        not any(line.startswith("  MISSING ") for line in section(result.stdout, "DIRECT"))
+        and f"  MISSING {PATCHER}:3 patches '{MODULE}.f' -> {MODULE}" in section(result.stdout, "PATCH-TARGET")
         and f"  {PATCHER}: 3" in section(result.stdout, "AST TEST COUNTS")
-        and result.stdout.strip().endswith(", patch-target missing 1")
+        and result.stdout.strip().endswith(
+            ", patch-target missing 1, package-exec missing 2, package-exec blocking missing 0, legs over cap 0"
+        )
     )
     return outcome(result, result.returncode == 1 and ok)
 
@@ -199,31 +239,38 @@ def c_direct_also_patches(tool, d):
     write(
         repo,
         DIRECT,
-        "import unittest.mock\nfrom unittest import mock\nfrom elspeth.core.alpha import f\n\n"
+        "import unittest.mock\nfrom unittest import mock\nfrom elspeth.core.alpha import f\n"
+        "from elspeth.core import public_f as exported\n\n"
         "def test_direct(monkeypatch):\n"
         '    with mock.patch("elspeth.core.alpha"):\n        f()\n'
         '    with unittest.mock.patch("elspeth.core.alpha.f"):\n        f()\n'
         '    monkeypatch.delattr("elspeth.core.alpha.g")\n',
     )
     tip = commit(repo, "add patches to a direct importer")
-    result = run(tool, repo, base, tip, (ALPHA_TEST, PKGFORM, PATCHER, PATCH_OBJECT))
+    result = run(tool, repo, base, tip, tuple(path for path in BOOKED if path != DIRECT))
     direct = section(result.stdout, "DIRECT")
+    route = f"  MISSING {DIRECT} -> {MODULE}"
+    note = f"    via re-export elspeth.core.public_f -> {MODULE}"
     ok = (
-        f"MISSING {DIRECT} -> {MODULE}" in direct
-        and f"{DIRECT}:6 also patches '{MODULE}' -> {MODULE}" in direct
-        and f"{DIRECT}:8 also patches '{MODULE}.f' -> {MODULE}" in direct
-        and f"{DIRECT}:10 also patches '{MODULE}.g' -> {MODULE}" in direct
-        and DIRECT not in section(result.stdout, "PATCH-TARGET")
-        and result.stdout.strip().endswith(", patch-target missing 0")
+        route in direct
+        and direct[direct.index(route) + 1] == note
+        and f"    {DIRECT}:7 also patches '{MODULE}' -> {MODULE}" in direct
+        and f"    {DIRECT}:9 also patches '{MODULE}.f' -> {MODULE}" in direct
+        and f"    {DIRECT}:11 also patches '{MODULE}.g' -> {MODULE}" in direct
+        and not any(DIRECT in line for line in section(result.stdout, "PATCH-TARGET"))
+        and result.stdout.strip().endswith(
+            ", patch-target missing 0, package-exec missing 2, package-exec blocking missing 0, legs over cap 0"
+        )
     )
     return outcome(result, result.returncode == 1 and ok)
 
 
 def c_one_hop(tool, d):
     result = run(tool, *fixture_repo(d), BOOKED)
-    route = f"MISSING {VIA_HELPER} -> {HELPER} -> {MODULE}"
+    route = f"{VIA_HELPER} -> {HELPER} -> {MODULE}"
     one_hop = section(result.stdout, "ONE-HOP")
-    return outcome(result, result.returncode == 0 and route in one_hop and ALPHA_TEST not in one_hop)
+    ok = one_hop == ["ONE-HOP: 1", f"  MISSING {route}", "  AREA tests/unit: 1 total, 1 missing"]
+    return outcome(result, result.returncode == 0 and ok)
 
 
 def c_conftest(tool, d):
@@ -235,11 +282,9 @@ def c_conftest(tool, d):
     booked = section(covered.stdout, "CONFTEST")
     ok = (
         uncovered.returncode == covered.returncode == 0
-        and f"MISSING {route}" in missing
-        and "conftest governs no selected file" in missing
-        and route in booked
-        and f"SELECTED {INTEGRATION}" in booked
-        and "conftest governs no selected file" not in booked
+        and missing
+        == ["CONFTEST: 1", f"  MISSING {route}", "    conftest governs no selected file", "  AREA tests/integration: 1 total, 1 missing"]
+        and booked == ["CONFTEST: 1", f"  {route}", f"    SELECTED {INTEGRATION}", "  AREA tests/integration: 1 total, 0 missing"]
     )
     return ok, outcome(uncovered, ok)[1] + "\nWith a governed file booked:\n" + outcome(covered, ok)[1]
 
@@ -251,7 +296,9 @@ def c_unparseable(tool, d):
     tip = commit(repo, "add invalid Python")
     result = run(tool, repo, base, tip)
     ok = f"UNPARSEABLE {bad}:" in result.stdout and "invalid syntax" in result.stdout
-    summary = result.stdout.strip().endswith("unparseable 1, patch-target missing 2")
+    summary = result.stdout.strip().endswith(
+        "unparseable 1, patch-target missing 2, package-exec missing 2, package-exec blocking missing 0, legs over cap 0"
+    )
     return outcome(result, result.returncode == 3 and ok and summary)
 
 
@@ -274,7 +321,7 @@ def c_nothing_touched(tool, d):
 def c_merge_base(tool, d):
     repo, fork, tip = fixture_repo(d)
     git(repo, "checkout", "-q", "--detach", fork)
-    write(repo, OTHER, "value = 2\n")
+    write(repo, OTHER, "thing = 2\n")
     base = commit(repo, "change other on the base line")
     result = run(tool, repo, base, tip, BOOKED)
     ok = (
@@ -292,11 +339,14 @@ def c_node_ids(tool, d):
         f"{DIRECT}::TestAlpha::test_method",
         f"{PKGFORM}::test_package[param]",
         ALPHA_TEST,
+        REEXPORT,
+        REEXPORT_CHAIN,
         PATCHER,
         PATCH_OBJECT,
     )
     result = run(tool, *fixture_repo(d), selected)
-    return outcome(result, result.returncode == 0 and "MISSING" not in section(result.stdout, "DIRECT"))
+    direct = section(result.stdout, "DIRECT")
+    return outcome(result, result.returncode == 0 and all(f"  {path} -> {MODULE}" in direct for path in DIRECT_BOOKED))
 
 
 def c_reads_tip_objects(tool, d):
@@ -305,7 +355,7 @@ def c_reads_tip_objects(tool, d):
     tip = commit(repo, "add a tip-only import to the decoy file")
     git(repo, "checkout", "-q", "--detach", base)
     result = run(tool, repo, base, tip, BOOKED)
-    ok = f"MISSING {DECOY} -> {MODULE}" in section(result.stdout, "DIRECT")
+    ok = f"  MISSING {DECOY} -> {MODULE}" in section(result.stdout, "DIRECT")
     return outcome(result, result.returncode == 1 and ok)
 
 
@@ -315,8 +365,740 @@ def c_relative_import(tool, d):
     write(repo, relative, "from ..helpers.alpha_helper import h\n\ndef test_relative():\n    assert h()\n")
     tip = commit(repo, "add a relative import")
     result = run(tool, repo, base, tip, BOOKED)
-    route = f"MISSING {relative} -> {HELPER} -> {MODULE}"
+    route = f"  MISSING {relative} -> {HELPER} -> {MODULE}"
     return outcome(result, result.returncode == 0 and route in section(result.stdout, "ONE-HOP"))
+
+
+def c_deleted_module(tool, d):
+    repo, base, _ = fixture_repo(d)
+    (repo / ALPHA).unlink()
+    tip = commit(repo, "delete alpha")
+    result = run(tool, repo, base, tip)
+    ok = (
+        f"  DELETED {ALPHA}" in result.stdout.splitlines()
+        and f"  MISSING {DIRECT} -> {MODULE}" in section(result.stdout, "DIRECT")
+        and f"  MISSING {PATCHER}:3 patches '{MODULE}.f' -> {MODULE}" in section(result.stdout, "PATCH-TARGET")
+        and f"  MISSING {VIA_HELPER} -> {HELPER} -> {MODULE}" in section(result.stdout, "ONE-HOP")
+        and f"  {CONFTEST} -> {MODULE} (governs tests/integration/)" in section(result.stdout, "CONFTEST")
+    )
+    return outcome(result, result.returncode == 1 and ok)
+
+
+def c_renamed_module(tool, d):
+    repo, base, _ = fixture_repo(d)
+    git(repo, "checkout", "-q", "--detach", base)
+    git(repo, "mv", ALPHA, "src/elspeth/core/renamed.py")
+    tip = commit(repo, "rename alpha")
+    result = run(tool, repo, base, tip)
+    lines = result.stdout.splitlines()
+    ok = (
+        "  elspeth.core.renamed" in lines
+        and f"  DELETED {ALPHA}" in lines
+        and f"  MISSING {DIRECT} -> {MODULE}" in section(result.stdout, "DIRECT")
+    )
+    return outcome(result, result.returncode == 1 and ok)
+
+
+def c_lints_root(tool, d):
+    repo, base, _ = fixture_repo(d)
+    test = "tests/unit/test_lints.py"
+    write(repo, "elspeth-lints/src/elspeth_lints/x.py", "value = 1\n")
+    write(repo, test, "import elspeth_lints.x\n")
+    tip = commit(repo, "add a lints module and an importer")
+    result = run(tool, repo, base, tip, BOOKED)
+    return outcome(result, result.returncode == 1 and f"  MISSING {test} -> elspeth_lints.x" in section(result.stdout, "DIRECT"))
+
+
+def c_parent_packages(tool, d):
+    repo, base, _ = fixture_repo(d)
+    git(repo, "checkout", "-q", "--detach", base)
+    write(repo, CORE_INIT, '"""The core package."""\n' + (repo / CORE_INIT).read_text(encoding="utf-8"))
+    tip = commit(repo, "change the parent package only")
+    result = run(tool, repo, base, tip)
+    return outcome(result, result.returncode == 1 and f"  MISSING {DIRECT} -> elspeth.core" in section(result.stdout, "DIRECT"))
+
+
+def c_alias_and_star_imports(tool, d):
+    repo, base, _ = fixture_repo(d)
+    aliased = "tests/unit/test_alias.py"
+    star = "tests/unit/test_star.py"
+    write(repo, aliased, "import elspeth.core.alpha as a\n")
+    write(repo, star, "from elspeth.core.alpha import *\n")
+    tip = commit(repo, "add alias and star imports")
+    result = run(tool, repo, base, tip, BOOKED)
+    direct = section(result.stdout, "DIRECT")
+    ok = all(f"  MISSING {path} -> {MODULE}" in direct for path in (aliased, star))
+    return outcome(result, result.returncode == 1 and ok)
+
+
+def c_nested_import(tool, d):
+    repo, base, _ = fixture_repo(d)
+    test = "tests/unit/test_nested_import.py"
+    write(repo, test, "def test_nested():\n    import elspeth.core.alpha\n")
+    tip = commit(repo, "add a nested import")
+    result = run(tool, repo, base, tip, BOOKED)
+    return outcome(result, result.returncode == 1 and f"  MISSING {test} -> {MODULE}" in section(result.stdout, "DIRECT"))
+
+
+def c_wider_patch_forms(tool, d):
+    repo, base, _ = fixture_repo(d)
+    test = "tests/unit/test_patch_forms.py"
+    write(
+        repo,
+        test,
+        "from unittest import mock\n"
+        "from unittest.mock import patch, patch as replace\n"
+        "from mock import patch as substitute\n\n"
+        "def test_patches(mp):\n"
+        '    mock.patch.object("elspeth.core.alpha", "f")\n'
+        '    mp.delattr("elspeth.core.alpha.f")\n'
+        '    patch(target="elspeth.core.alpha.f")\n'
+        '    patch.multiple("elspeth.core.alpha", f=None)\n'
+        '    mock.patch.multiple("elspeth.core.alpha", f=None)\n'
+        '    replace("elspeth.core.alpha.f")\n'
+        '    substitute.object("elspeth.core.alpha", "f")\n'
+        '    substitute.multiple("elspeth.core.alpha", f=None)\n',
+    )
+    tip = commit(repo, "add wider patch forms")
+    result = run(tool, repo, base, tip, BOOKED)
+    patches = section(result.stdout, "PATCH-TARGET")
+    targets = (MODULE, f"{MODULE}.f", f"{MODULE}.f", MODULE, MODULE, f"{MODULE}.f", MODULE, MODULE)
+    ok = all(f"  MISSING {test}:{line} patches {target!r} -> {MODULE}" in patches for line, target in enumerate(targets, 6))
+    return outcome(result, result.returncode == 1 and ok)
+
+
+def c_helper_and_conftest_patches(tool, d):
+    repo, base, _ = fixture_repo(d)
+    write(repo, HELPER, 'from unittest.mock import patch\n\ndef h():\n    return patch("elspeth.core.alpha.f")\n')
+    write(repo, CONFTEST, 'from tests.helpers import alpha_helper\n\ndef configure(mp):\n    mp.delattr("elspeth.core.alpha.f")\n')
+    tip = commit(repo, "patch alpha in a helper and conftest")
+    result = run(tool, repo, base, tip, BOOKED)
+    conftest = f"  MISSING {CONFTEST} -> {MODULE} | {HELPER} -> {MODULE} (governs tests/integration/)"
+    ok = (
+        f"  MISSING {VIA_HELPER} -> {HELPER} -> {MODULE}" in section(result.stdout, "ONE-HOP")
+        and conftest in section(result.stdout, "CONFTEST")
+        and "PATCH-TARGET: 2" in section(result.stdout, "PATCH-TARGET")
+    )
+    return outcome(result, result.returncode == 0 and ok)
+
+
+def c_implicit_initializers(tool, d):
+    repo, base, _ = fixture_repo(d)
+    test = "tests/pkg/test_in_pkg.py"
+    write(repo, "tests/__init__.py", "import elspeth.core.alpha\n")
+    write(repo, "tests/pkg/__init__.py", "import elspeth.core.alpha\n")
+    write(repo, test, "def test_in_pkg():\n    pass\n")
+    tip = commit(repo, "add test package initializers")
+    result = run(tool, repo, base, tip, BOOKED)
+    route = f"  MISSING {test} -> tests/__init__.py -> {MODULE} | tests/pkg/__init__.py -> {MODULE}"
+    return outcome(result, result.returncode == 0 and route in section(result.stdout, "ONE-HOP"))
+
+
+def c_relative_same_package(tool, d):
+    repo, base, _ = fixture_repo(d)
+    helper = "tests/unit/local_helper.py"
+    from_package = "tests/unit/test_relative_package.py"
+    from_module = "tests/unit/test_relative_module.py"
+    write(repo, "tests/unit/__init__.py", "")
+    write(repo, helper, "from elspeth.core.alpha import f\n")
+    write(repo, from_package, "from . import local_helper\n")
+    write(repo, from_module, "from .local_helper import f\n")
+    tip = commit(repo, "add same-package relative imports")
+    result = run(tool, repo, base, tip, BOOKED)
+    one_hop = section(result.stdout, "ONE-HOP")
+    ok = all(f"  MISSING {path} -> {helper} -> {MODULE}" in one_hop for path in (from_package, from_module))
+    return outcome(result, result.returncode == 0 and ok)
+
+
+def c_empty_selection(tool, d):
+    result = run(tool, *fixture_repo(d), ("", "  ", "  # comment"))
+    return outcome(result, result.returncode == 2 and "selection has no entries" in result.stderr)
+
+
+def c_malformed_node_ids(tool, d):
+    repo, base, tip = fixture_repo(d)
+    details = []
+    for node in ("", "::test_method", "TestAlpha::", "TestAlpha::   ::test_method"):
+        result = run(tool, repo, base, tip, (*BOOKED, f"{DIRECT}::{node}"))
+        ok, detail = outcome(result, result.returncode == 2 and "expected tests/...py or a pytest node id" in result.stderr)
+        details.append(detail)
+        if not ok:
+            return False, "\n".join(details)
+    return True, "\n".join(details)
+
+
+def c_not_at_tip(tool, d):
+    repo, base, tip = fixture_repo(d)
+    trial_only = "tests/unit/test_trial_only.py"
+    write(repo, trial_only, "def test_trial_only():\n    pass\n")
+    result = run(tool, repo, base, tip, (*BOOKED, trial_only))
+    return outcome(result, result.returncode == 0 and f"NOT-AT-TIP {trial_only}" in result.stdout.splitlines())
+
+
+def c_symlink(tool, d):
+    repo, base, _ = fixture_repo(d)
+    symlink = "tests/unit/test_link.py"
+    (repo / symlink).symlink_to("test_direct.py")
+    tip = commit(repo, "add a symlinked test")
+    result = run(tool, repo, base, tip, BOOKED)
+    return outcome(result, result.returncode == 3 and f"SYMLINK {symlink}" in result.stdout.splitlines())
+
+
+def c_no_test_files(tool, d):
+    repo, base, _ = fixture_repo(d)
+    git(repo, "rm", "--", *BOOKED, DECOY, PATCH_DECOY, UNTOUCHED_NAME, VIA_HELPER, INTEGRATION)
+    tip = commit(repo, "leave only helpers and conftest under tests")
+    result = run(tool, repo, base, tip, BOOKED)
+    return outcome(result, result.returncode == 3 and "no test files under tests/ at TIP" in result.stdout.splitlines())
+
+
+def c_nested_test_classes(tool, d):
+    repo, base, _ = fixture_repo(d)
+    write(
+        repo,
+        DIRECT,
+        "import elspeth.core.alpha\n\n"
+        "def test_module():\n    pass\n\n"
+        "class TestOuter:\n"
+        "    def test_outer(self):\n        pass\n\n"
+        "    class TestInner:\n"
+        "        async def test_inner(self):\n            pass\n\n"
+        "        class TestDeep:\n"
+        "            def test_deep(self):\n                pass\n\n"
+        "        class Other:\n"
+        "            def test_ignored(self):\n                pass\n",
+    )
+    tip = commit(repo, "add nested test classes")
+    selected = tuple(path for path in (*BOOKED, VIA_HELPER) if path != DIRECT)
+    result = run(tool, repo, base, tip, selected)
+    counts = section(result.stdout, "AST TEST COUNTS")
+    return outcome(result, result.returncode == 1 and counts == ["AST TEST COUNTS: 4", f"  {DIRECT}: 4"])
+
+
+def c_collect(tool, d):
+    repo, base, _ = fixture_repo(d)
+    write(repo, "pytest.ini", "[pytest]\npythonpath = src\nmarkers =\n    timing_sensitive\n    testcontainer\n")
+    # The fixture only uses serial collection. Accept the tool's xdist option
+    # without loading plugins from the environment running this suite.
+    write(repo, "conftest.py", 'def pytest_addoption(parser):\n    parser.getgroup("xdist")._addoption("-n", default="0")\n')
+    tip = commit(repo, "configure fixture collection")
+    env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTEST_ADDOPTS="", PYTEST_PLUGINS="")
+    selected = tuple(path for path in (*BOOKED, VIA_HELPER) if path != PKGFORM)
+    result = run(tool, repo, base, tip, selected, collect=True, env=env)
+    lines = [line for line in result.stdout.splitlines() if line.startswith("COLLECTED ")]
+    expected = ["COLLECTED default: 4", "COLLECTED timing_sensitive: 1", "COLLECTED testcontainer: 2"]
+    return outcome(result, result.returncode == 1 and lines == expected)
+
+
+def c_booked_importers_printed(tool, d):
+    result = run(tool, *fixture_repo(d), (*BOOKED, VIA_HELPER))
+    direct = section(result.stdout, "DIRECT")
+    one_hop = section(result.stdout, "ONE-HOP")
+    ok = (
+        all(f"  {path} -> {MODULE}" in direct for path in DIRECT_BOOKED)
+        and f"  {VIA_HELPER} -> {HELPER} -> {MODULE}" in one_hop
+        and all(not line.startswith("  MISSING ") for line in direct + one_hop)
+    )
+    return outcome(result, result.returncode == 0 and ok)
+
+
+def c_reexport(tool, d):
+    selected = tuple(path for path in BOOKED if path != REEXPORT)
+    result = run(tool, *fixture_repo(d), selected)
+    direct = section(result.stdout, "DIRECT")
+    ok = (
+        f"  MISSING {REEXPORT} -> {MODULE}" in direct
+        and f"    via re-export elspeth.core.public_f -> {MODULE}" in direct
+        and [line for line in direct if line.startswith("  MISSING ")] == [f"  MISSING {REEXPORT} -> {MODULE}"]
+    )
+    return outcome(result, result.returncode == 1 and ok)
+
+
+def c_reexport_chain(tool, d):
+    selected = tuple(path for path in BOOKED if path != REEXPORT_CHAIN)
+    result = run(tool, *fixture_repo(d), selected)
+    direct = section(result.stdout, "DIRECT")
+    ok = f"  MISSING {REEXPORT_CHAIN} -> {MODULE}" in direct and f"    via re-export elspeth.public_f -> {MODULE}" in direct
+    return outcome(result, result.returncode == 1 and ok)
+
+
+def c_reexport_intermediate_package(tool, d):
+    repo, base, _ = fixture_repo(d)
+    git(repo, "checkout", "-q", "--detach", base)
+    write(repo, CORE_INIT, (repo / CORE_INIT).read_text(encoding="utf-8") + "# Change only the intermediate package.\n")
+    tip = commit(repo, "change the intermediate package only")
+    selected = tuple(path for path in BOOKED if path != REEXPORT_CHAIN)
+    result = run(tool, repo, base, tip, (*selected, UNTOUCHED_NAME))
+    direct = "\n".join(section(result.stdout, "DIRECT"))
+    ok = (
+        "touched modules: 1\n  elspeth.core\n" in result.stdout
+        and f"  MISSING {REEXPORT_CHAIN} -> elspeth.core\n    via re-export elspeth.public_f -> elspeth.core" in direct
+    )
+    return outcome(result, result.returncode == 1 and ok)
+
+
+def c_reexport_multiple_bindings(tool, d):
+    repo, _, _ = fixture_repo(d)
+    fast = "src/backend/fast.py"
+    slow = "src/backend/slow.py"
+    test = "tests/unit/test_backend.py"
+    write(repo, "src/backend/__init__.py", "try:\n    from .fast import f\nexcept ImportError:\n    from .slow import f\n")
+    write(repo, fast, "f = 1\n")
+    write(repo, slow, "f = 1\n")
+    write(repo, test, "from backend import f\n")
+    base = commit(repo, "add a re-export with a fallback binding")
+    write(repo, fast, "f = 2\n")
+    tip = commit(repo, "change the first binding's module")
+    result = run(tool, repo, base, tip, BOOKED)
+    direct = section(result.stdout, "DIRECT")
+    ok = direct == [
+        "DIRECT: 1",
+        f"  MISSING {test} -> backend.fast",
+        "    via re-export backend.f -> backend.fast",
+        "  AREA tests/unit: 1 total, 1 missing",
+    ]
+    if result.returncode != 1 or not ok:
+        return outcome(result, False)
+
+    write(repo, slow, "f = 2\n")
+    tip = commit(repo, "also change the fallback binding's module")
+    result = run(tool, repo, base, tip, BOOKED)
+    direct = section(result.stdout, "DIRECT")
+    ok = direct == [
+        "DIRECT: 1",
+        f"  MISSING {test} -> backend.fast, backend.slow",
+        "    via re-export backend.f -> backend.fast",
+        "    via re-export backend.f -> backend.slow",
+        "  AREA tests/unit: 1 total, 1 missing",
+    ]
+    return outcome(result, result.returncode == 1 and ok)
+
+
+def c_untouched_name(tool, d):
+    result = run(tool, *fixture_repo(d), BOOKED)
+    package_exec = section(result.stdout, "PACKAGE-EXEC")
+    ok = not any(UNTOUCHED_NAME in line for line in section(result.stdout, "DIRECT")) and package_exec == [
+        "PACKAGE-EXEC: 2",
+        f"  MISSING {DECOY} -> {ELSPETH_INIT} -> {MODULE}",
+        f"  MISSING {UNTOUCHED_NAME} -> {ELSPETH_INIT} -> {MODULE} | {CORE_INIT} -> {MODULE}",
+        "  AREA tests/unit: 2 total, 2 missing",
+    ]
+    return outcome(result, result.returncode == 0 and ok)
+
+
+def c_package_exec_information(tool, d):
+    repo, base, _ = fixture_repo(d)
+    write(repo, PATCHER, (repo / PATCHER).read_text(encoding="utf-8") + "\nfrom elspeth.core import thing\n")
+    tip = commit(repo, "give a patch target a package-execution route")
+    result = run(tool, repo, base, tip, (*BOOKED, DECOY, VIA_HELPER, INTEGRATION))
+    package_exec = section(result.stdout, "PACKAGE-EXEC")
+    ok = (
+        f"  {DECOY} -> {ELSPETH_INIT} -> {MODULE}" in package_exec
+        and f"  MISSING {UNTOUCHED_NAME} -> {ELSPETH_INIT} -> {MODULE} | {CORE_INIT} -> {MODULE}" in package_exec
+        and not any(PATCHER in line for line in package_exec)
+        and "  AREA tests/unit: 2 total, 1 missing" in package_exec
+        and section(result.stdout, "AST TEST COUNTS") == ["AST TEST COUNTS: 0"]
+        and result.stdout.rstrip().endswith(", package-exec missing 1, package-exec blocking missing 0, legs over cap 0")
+    )
+    return outcome(result, result.returncode == 0 and ok)
+
+
+def c_star_reexport(tool, d):
+    repo, _, _ = fixture_repo(d)
+    initializer = "elspeth-lints/src/example/__init__.py"
+    alpha = "elspeth-lints/src/example/alpha.py"
+    test = "tests/unit/test_star_reexport.py"
+    unexported = "tests/unit/test_unexported.py"
+    write(repo, initializer, "from .alpha import *\n")
+    write(repo, alpha, '__all__ = ["f"]\nf = 1\ng = 1\n')
+    write(repo, test, "from example import f\n")
+    write(repo, unexported, "from example import g\n")
+    base = commit(repo, "add a package with a literal star export list")
+    write(repo, alpha, '__all__ = ["f"]\nf = 2\ng = 1\n')
+    tip = commit(repo, "change the star export origin")
+    result = run(tool, repo, base, tip, BOOKED)
+    direct = section(result.stdout, "DIRECT")
+    ok = direct == [
+        "DIRECT: 1",
+        f"  MISSING {test} -> example.alpha",
+        "    via re-export example.f -> example.alpha",
+        "  AREA tests/unit: 1 total, 1 missing",
+    ] and f"  MISSING {unexported} -> {initializer} -> example.alpha" in section(result.stdout, "PACKAGE-EXEC")
+    return outcome(result, result.returncode == 1 and ok)
+
+
+def c_module_and_fallback_reexports(tool, d):
+    repo, _, _ = fixture_repo(d)
+    write(
+        repo,
+        "src/broker/__init__.py",
+        "import elspeth.core.alpha as named\nfrom elspeth.core import alpha as sub\nfrom elspeth.core.alpha import *\n",
+    )
+    test = "tests/unit/test_broker.py"
+    write(repo, test, "from broker import named, sub, f, C, value, _private\n")
+    base = commit(repo, "add module aliases and a star re-export without all")
+    write(repo, ALPHA, "def f():\n    return 3\n\nclass C:\n    pass\n\nvalue = _private = 3\n")
+    tip = commit(repo, "change the exported function and add fallback names")
+    git(repo, "checkout", "-q", "--detach", base)
+    result = run(tool, repo, base, tip, BOOKED)
+    direct = section(result.stdout, "DIRECT")
+    ok = f"  MISSING {test} -> {MODULE}" in direct and all(
+        f"    via re-export broker.{name} -> {MODULE}" in direct for name in ("named", "sub", "f", "C", "value")
+    )
+    return outcome(result, result.returncode == 1 and ok and not any("broker._private" in line for line in direct))
+
+
+def c_reexport_cycle(tool, d):
+    repo, _, _ = fixture_repo(d)
+    write(repo, "src/loop/__init__.py", "from .inner import inner_name as public_name\n")
+    write(repo, "src/loop/inner/__init__.py", "from .. import public_name as inner_name\n")
+    test = "tests/unit/test_reexport_cycle.py"
+    write(repo, test, "from loop import public_name\n")
+    fallback = "tests/unit/test_reexport_cycle_fallback.py"
+    write(
+        repo,
+        "src/cycle_fallback/__init__.py",
+        "try:\n    from loop import public_name\nexcept ImportError:\n    from elspeth.core.alpha import f as public_name\n",
+    )
+    write(repo, fallback, "from cycle_fallback import public_name\n")
+    base = commit(repo, "add cyclic and terminating re-export paths")
+    write(repo, ALPHA, "def f():\n    return 3\n")
+    tip = commit(repo, "change alpha away from the cycle")
+    result = run(tool, repo, base, tip, (*BOOKED, fallback))
+    lines = result.stdout.splitlines()
+    direct = section(result.stdout, "DIRECT")
+    ok = (
+        "REEXPORT-CYCLE loop.public_name" in lines
+        and "REEXPORT-CYCLE loop.inner.inner_name" in lines
+        and "REEXPORT-CYCLE cycle_fallback.public_name" in lines
+        and f"  {fallback} -> {MODULE}" in direct
+        and f"    via re-export cycle_fallback.public_name -> {MODULE}" in direct
+        and test not in result.stdout
+    )
+    return outcome(result, result.returncode == 0 and ok)
+
+
+BETA_DEF = "def f():\n    pass\n"
+BETA_CALL = "register(f)\n"
+BETA_BOOKED = (*BOOKED, DECOY, UNTOUCHED_NAME)
+BETA_ROUTE = f"{CORE_OTHER} -> {ELSPETH_INIT} -> {BETA_MODULE} | {CORE_INIT} -> {BETA_MODULE}"
+
+
+def side_effect_repo(d, before, after):
+    repo, _, _ = fixture_repo(d)
+    write(repo, CORE_INIT, (repo / CORE_INIT).read_text(encoding="utf-8") + "from . import beta\n")
+    write(repo, CORE_OTHER, "from elspeth.core import thing\n")
+    if before is not None:
+        write(repo, BETA, before)
+    base = commit(repo, "add the beta route")
+    if after is None:
+        git(repo, "rm", "--", BETA)
+    else:
+        write(repo, BETA, after)
+    tip = commit(repo, "change beta")
+    return repo, base, tip
+
+
+def side_effect_outcome(result, expected, *, booked=False):
+    lines = result.stdout.splitlines()
+    effects = [line for line in lines if line.startswith("SIDE-EFFECT ")]
+    reported = [f"SIDE-EFFECT {BETA_MODULE}: {stmt}" for stmt in expected]
+    reported.append(f"SIDE-EFFECT MODULES: {int(bool(expected))}")
+    blocking_missing = int(bool(expected) and not booked)
+    status = ("BLOCKING " if expected else "") + ("" if booked else "MISSING ")
+    return outcome(
+        result,
+        result.returncode == blocking_missing
+        and effects == reported
+        and f"  {status}{BETA_ROUTE}" in section(result.stdout, "PACKAGE-EXEC")
+        and result.stdout.rstrip().endswith(f", package-exec blocking missing {blocking_missing}, legs over cap 0"),
+    )
+
+
+def c_package_exec_side_effect(tool, d):
+    repo, base, tip = side_effect_repo(d, BETA_DEF, BETA_DEF + BETA_CALL)
+    expected = ["Expr at line 3"]
+    missing = run(tool, repo, base, tip, BETA_BOOKED)
+    booked = run(tool, repo, base, tip, (*BETA_BOOKED, CORE_OTHER))
+    missing_ok, missing_detail = side_effect_outcome(missing, expected)
+    booked_ok, booked_detail = side_effect_outcome(booked, expected, booked=True)
+    return missing_ok and booked_ok, f"{missing_detail}\nWith the promoted test booked:\n{booked_detail}"
+
+
+def c_package_exec_promotion_scope(tool, d):
+    repo, base, _ = side_effect_repo(d, BETA_DEF, BETA_DEF + BETA_CALL)
+    git(repo, "checkout", "-q", "--detach", base)
+    init = "src/extra/__init__.py"
+    module = "src/extra/values.py"
+    test = "tests/unit/test_extra.py"
+    write(repo, init, "from . import values\nthing = 0\n")
+    write(repo, module, "LIMIT = 4\n")
+    write(repo, test, "from extra import thing\n")
+    base = commit(repo, "add an independent package route")
+    write(repo, BETA, BETA_DEF + BETA_CALL)
+    write(repo, module, "LIMIT = 5\n")
+    tip = commit(repo, "change both routes")
+    result = run(tool, repo, base, tip, (*BETA_BOOKED, CORE_OTHER))
+    entries = section(result.stdout, "PACKAGE-EXEC")
+    ok = f"  BLOCKING {BETA_ROUTE}" in entries and f"  MISSING {test} -> {init} -> extra.values" in entries
+    return outcome(result, result.returncode == 0 and ok)
+
+
+def check_beta_addition(tool, d, *, change, expected):
+    result = run(tool, *side_effect_repo(d, BETA_DEF, BETA_DEF + change), BETA_BOOKED)
+    return side_effect_outcome(result, expected)
+
+
+BETA_ADDITIONS = {
+    "c_side_effect_subscript": ('REGISTRY["k"] = f\n', ["Assign at line 3"]),
+    "c_side_effect_environment": ('import os\nos.environ["X"] = "1"\n', ["Assign at line 4"]),
+    "c_side_effect_local_final": (
+        "def final(f):\n    REGISTRY.append(f)\n    return f\n@final\ndef g(): ...\n",
+        ["FunctionDef (decorated) at line 7"],
+    ),
+    "c_side_effect_rebound_import": (
+        "from dataclasses import dataclass\ndataclass = register\n@dataclass\nclass K: ...\n",
+        ["ClassDef (decorated) at line 6"],
+    ),
+    "c_side_effect_router_decorator": (
+        'from routes import router\n@router.post("/x")\ndef g(): ...\n',
+        ["FunctionDef (decorated) at line 5"],
+    ),
+    "c_side_effect_shadowed_property": (
+        "def property(f): ...\nclass K:\n    @property\n    def x(self): ...\n",
+        ["ClassDef at line 4"],
+    ),
+    "c_side_effect_class_body": ("class K:\n    register(f)\n", ["ClassDef at line 3"]),
+    "c_side_effect_fake_setter": (
+        "class K:\n    x = MyRegistry()\n    @x.setter\n    def x(self, value): ...\n",
+        ["ClassDef at line 3"],
+    ),
+    "c_side_effect_rebound_property": (
+        "class K:\n    @property\n    def x(self): ...\n    x = MyRegistry()\n    @x.setter\n    def x(self, value): ...\n",
+        ["ClassDef at line 3"],
+    ),
+    "c_side_effect_class_shadowing": (
+        "class K:\n    @property\n    def x(self): ...\n    property = register\n",
+        ["ClassDef at line 3"],
+    ),
+    "c_side_effect_duplicate_import": (
+        "from typing import final\nfrom typing_extensions import final\n@final\nclass K: pass\n",
+        ["ClassDef (decorated) at line 6"],
+    ),
+    "c_side_effect_other_statements": (
+        'module.attr: int = 1\nmodule.attr += 1\ndel module.attr\n"Not a docstring."\n'
+        "class K(metaclass=Meta): pass\ntry:\n    pass\nfinally:\n    register(f)\n",
+        [
+            "AnnAssign at line 3",
+            "AugAssign at line 4",
+            "Delete at line 5",
+            "Expr at line 6",
+            "ClassDef at line 7",
+            "Try at line 8",
+        ],
+    ),
+    "c_side_effect_constant": ("LIMIT = 5\n", []),
+    "c_side_effect_call_assignment": ("R = make()\n", []),
+    "c_side_effect_annotated_constructor": ('T: Final = MappingProxyType({"a": 1})\n', []),
+    "c_side_effect_plain_def": ("def g(): ...\n", []),
+    "c_side_effect_dataclass_call": (
+        "from dataclasses import dataclass\n@dataclass(frozen=True)\nclass K: x: int = 1\n",
+        [],
+    ),
+    "c_side_effect_dataclass_alias": ("import dataclasses as dc\n@dc.dataclass\nclass K: ...\n", []),
+    "c_side_effect_typing_final": ("from typing import final\n@final\nclass K: pass\n", []),
+    "c_side_effect_builtin_decorators": (
+        "class K:\n"
+        "    @staticmethod\n    def static(): ...\n"
+        "    @classmethod\n    def factory(cls): ...\n"
+        "    @property\n    def x(self): ...\n"
+        "    @x.setter\n    def x(self, value): ...\n",
+        [],
+    ),
+    "c_side_effect_contextmanager": ("from contextlib import contextmanager\n@contextmanager\ndef g(): yield\n", []),
+    "c_side_effect_import_fallback": ("try:\n    import fast\nexcept ImportError:\n    fast = None\n", []),
+    "c_side_effect_pass_and_ellipsis": ("class Empty: pass\nclass Stub: ...\n", []),
+}
+
+
+def c_side_effect_type_alias(tool, d):
+    if not hasattr(ast, "TypeAlias"):
+        pytest.skip("type statements require Python 3.12 or newer")
+    return check_beta_addition(tool, d, change="type A = int\n", expected=[])
+
+
+def c_side_effect_decorator_ref(tool, d):
+    before = BETA_DEF + "from other import final as mark\n@mark\nclass Old: pass\n"
+    after = BETA_DEF + "from typing import final as mark\n\n@mark\nclass New: pass\n"
+    result = run(tool, *side_effect_repo(d, before, after), BETA_BOOKED)
+    return side_effect_outcome(result, ["ClassDef (decorated) at line 5"])
+
+
+def c_side_effect_removed(tool, d):
+    result = run(tool, *side_effect_repo(d, BETA_DEF + BETA_CALL, BETA_DEF), BETA_BOOKED)
+    return side_effect_outcome(result, ["Expr at line 3"])
+
+
+def c_side_effect_moved(tool, d):
+    result = run(tool, *side_effect_repo(d, BETA_DEF + BETA_CALL, BETA_DEF + "\n# Move the call.\n" + BETA_CALL), BETA_BOOKED)
+    return side_effect_outcome(result, [])
+
+
+def c_side_effect_deleted_module(tool, d):
+    result = run(tool, *side_effect_repo(d, BETA_DEF + BETA_CALL, None), BETA_BOOKED)
+    return side_effect_outcome(result, ["Expr at line 3"])
+
+
+def c_side_effect_multiset(tool, d):
+    repo, base, tip = side_effect_repo(d, BETA_DEF + BETA_CALL * 2, BETA_DEF + "\n" + BETA_CALL + "register(g)\n")
+    write(repo, BETA, "# The worktree is not an input.\n")
+    result = run(tool, repo, base, tip, BETA_BOOKED)
+    return side_effect_outcome(result, ["Expr at line 5", "Expr at line 4"])
+
+
+def c_side_effect_definitions(tool, d):
+    definitions = (
+        '"""Beta fixtures."""\n'
+        "from typing import TYPE_CHECKING\nimport typing\n"
+        "if TYPE_CHECKING:\n    import decimal\nelse:\n    import math\n"
+        "if typing.TYPE_CHECKING:\n    from pathlib import Path\n"
+        "class Child(Parent): ...\nasync def helper(): ...\n"
+        "pending: Thing\nLIMIT: int = -settings.limits.default + 2\n"
+        "VALUES = {'tuple': (LIMIT,), 'list': [3], 'set': {4}}\n"
+        "__all__ = ['f']\n__all__ += ['helper']\n"
+        "a, [b, c] = make()\ndel a, b, c\npass\n...\n"
+        "for item in values:\n    if item:\n        result = make()\nelse:\n    result = None\n"
+        "while waiting:\n    waiting = ready()\nelse:\n    del waiting\n"
+    )
+    result = run(tool, *side_effect_repo(d, None, definitions + BETA_DEF), BETA_BOOKED)
+    return side_effect_outcome(result, [])
+
+
+RUNNER_TEXT = '[ $# -le "${MAXPATHS:-40}" ] || refuse "too many paths"\n'
+
+
+def fixture_runner(d, config="MAXPATHS=60\n", script=RUNNER_TEXT):
+    runner = d / "runner" / "run.sh"
+    write(d, runner, script)
+    if config is not None:
+        write(d, runner.with_name("run.conf"), config)
+    return runner
+
+
+def write_leg(d, filename, entries):
+    leg = d / filename
+    write(d, leg, "\n  # leg entries\n" + "".join(f"{entry}\n" for entry in entries))
+    return leg
+
+
+def cap_control(tool, d, *, count, cap, origin="run.conf", config="MAXPATHS=60\n", node_ids=False):
+    repo = fixture_repo(d)
+    runner = fixture_runner(d, config)
+    if node_ids:
+        entries = [f"{DIRECT}::test_direct[{index}]" for index in range(count)]
+        selection = tuple(path for path in BOOKED if path != DIRECT)
+    else:
+        entries = [*BOOKED, *([INTEGRATION] * (count - len(BOOKED)))]
+        selection = None
+    leg = write_leg(d, "leg.txt", entries)
+    result = run(tool, *repo, selection, legs=(leg,), runner=runner)
+    over_cap = int(count > cap)
+    lines = result.stdout.splitlines()
+    flags = [line for line in lines if line.startswith("LEG-OVER-CAP ")]
+    expected = [f"LEG-OVER-CAP {leg}: {count} paths > cap {cap}"] if over_cap else []
+    return outcome(
+        result,
+        result.returncode == over_cap
+        and f"RUNNER CAP: {cap} (from {origin})" in lines
+        and flags == expected
+        and result.stdout.rstrip().endswith(f", legs over cap {over_cap}"),
+    )
+
+
+def c_leg_over_cap(tool, d):
+    return cap_control(tool, d, count=61, cap=60)
+
+
+def c_leg_at_cap(tool, d):
+    return cap_control(tool, d, count=60, cap=60)
+
+
+def c_leg_runner_default(tool, d):
+    config = '# MAXPATHS=60\nLABEL="unused MAXPATHS=60"\nLABEL=example # MAXPATHS=60\n'
+    return cap_control(tool, d, count=41, cap=40, origin="runner default", config=config)
+
+
+def c_leg_last_override(tool, d):
+    return cap_control(tool, d, count=50, cap=60, config="MAXPATHS=30\nMAXPATHS=60\n")
+
+
+def c_leg_node_ids(tool, d):
+    return cap_control(tool, d, count=61, cap=60, node_ids=True)
+
+
+def c_leg_selection_union(tool, d):
+    repo = fixture_repo(d)
+    runner = fixture_runner(d)
+    write(d, "run.conf", "MAXPATHS=0\n")
+    first = write_leg(d, "first.txt", DIRECT_BOOKED)
+    second = write_leg(d, "second.txt", [PATCHER])
+    result = run(tool, *repo, [PATCH_OBJECT], legs=(first, second), runner=runner)
+    return outcome(result, result.returncode == 0 and "RUNNER CAP: 60 (from run.conf)" in result.stdout.splitlines())
+
+
+def c_leg_invalid_override(tool, d):
+    repo = fixture_repo(d)
+    leg = write_leg(d, "leg.txt", BOOKED)
+    details = []
+    for assignment in (
+        "MAXPATHS=$X",
+        "export MAXPATHS=60",
+        'export "MAXPATHS=60"',
+        " MAXPATHS=60",
+        "MAXPATHS+=60",
+        "MAXPATHS==60",
+        "MAXPATHS=60 # comment",
+    ):
+        runner = fixture_runner(d, f"MAXPATHS=50\n{assignment}\nMAXPATHS=60\n")
+        result = run(tool, *repo, None, legs=(leg,), runner=runner)
+        ok, detail = outcome(result, result.returncode == 3 and "run.conf:2: expected MAXPATHS=<digits>" in result.stderr)
+        details.append(detail)
+        if not ok:
+            return False, "\n".join(details)
+    return True, "\n".join(details)
+
+
+def c_leg_missing_config(tool, d):
+    repo = fixture_repo(d)
+    runner = fixture_runner(d, None)
+    leg = write_leg(d, "leg.txt", BOOKED)
+    result = run(tool, *repo, None, legs=(leg,), runner=runner)
+    return outcome(result, result.returncode == 3 and "cannot determine runner cap" in result.stderr and "run.conf" in result.stderr)
+
+
+def c_leg_runner_defaults(tool, d):
+    repo = fixture_repo(d)
+    leg = write_leg(d, "leg.txt", BOOKED)
+    runner = fixture_runner(d, script=RUNNER_TEXT * 2)
+    repeated = run(tool, *repo, None, legs=(leg,), runner=runner)
+    runner = fixture_runner(d, script=RUNNER_TEXT + RUNNER_TEXT.replace("40", "41"))
+    conflicting = run(tool, *repo, None, legs=(leg,), runner=runner)
+    runner = fixture_runner(d, script='[ $# -le "$MAXPATHS" ] || refuse "too many paths"\n')
+    absent = run(tool, *repo, None, legs=(leg,), runner=runner)
+    ok = (
+        repeated.returncode == 0
+        and conflicting.returncode == absent.returncode == 3
+        and "conflicting MAXPATHS defaults" in conflicting.stderr
+        and "missing ${MAXPATHS:-N} default" in absent.stderr
+    )
+    return ok, "\n".join(outcome(result, ok)[1] for result in (repeated, conflicting, absent))
+
+
+def c_leg_without_runner(tool, d):
+    repo = fixture_repo(d)
+    leg = write_leg(d, "leg.txt", BOOKED)
+    result = run(tool, *repo, None, legs=(leg,))
+    return outcome(result, result.returncode == 2 and "--leg requires --runner" in result.stderr)
 
 
 CONTROLS = {
@@ -341,13 +1123,62 @@ CONTROLS = {
         c_node_ids,
         c_reads_tip_objects,
         c_relative_import,
+        c_deleted_module,
+        c_renamed_module,
+        c_lints_root,
+        c_parent_packages,
+        c_alias_and_star_imports,
+        c_nested_import,
+        c_wider_patch_forms,
+        c_helper_and_conftest_patches,
+        c_implicit_initializers,
+        c_relative_same_package,
+        c_empty_selection,
+        c_malformed_node_ids,
+        c_not_at_tip,
+        c_symlink,
+        c_no_test_files,
+        c_nested_test_classes,
+        c_collect,
+        c_booked_importers_printed,
+        c_reexport,
+        c_reexport_chain,
+        c_reexport_intermediate_package,
+        c_reexport_multiple_bindings,
+        c_untouched_name,
+        c_package_exec_information,
+        c_star_reexport,
+        c_module_and_fallback_reexports,
+        c_reexport_cycle,
+        c_package_exec_side_effect,
+        c_package_exec_promotion_scope,
+        c_side_effect_type_alias,
+        c_side_effect_decorator_ref,
+        c_side_effect_removed,
+        c_side_effect_moved,
+        c_side_effect_deleted_module,
+        c_side_effect_multiset,
+        c_side_effect_definitions,
+        c_leg_over_cap,
+        c_leg_at_cap,
+        c_leg_runner_default,
+        c_leg_last_override,
+        c_leg_node_ids,
+        c_leg_selection_union,
+        c_leg_invalid_override,
+        c_leg_missing_config,
+        c_leg_runner_defaults,
+        c_leg_without_runner,
     )
 }
+CONTROLS.update(
+    {name: partial(check_beta_addition, change=change, expected=expected) for name, (change, expected) in BETA_ADDITIONS.items()}
+)
 
 MUTANTS = [
     (
         "drop from-package imports",
-        '            names.update(f"{module}.{alias.name}" for alias in node.names if alias.name != "*")',
+        '            names.update(f"{module}.{alias.name}" for alias in aliases if alias.name != "*")',
         "            pass",
         "c_from_package",
     ),
@@ -359,29 +1190,29 @@ MUTANTS = [
     ),
     (
         "one-hop changes the exit code",
-        "    return int(bool(missing_direct or missing_patch_targets))",
-        "    return int(bool(missing_direct or missing_patch_targets or missing_one_hop))",
+        "    return int(bool(missing_direct or missing_patch_targets or missing_blocking or legs_over_cap))",
+        "    return int(bool(missing_direct or missing_patch_targets or missing_blocking or legs_over_cap or missing_one_hop))",
         "c_one_hop",
     ),
     (
         "skip unparseable files silently",
-        "            unparseable[path] = str(exc)",
-        "            pass",
+        "        unparseable[path] = str(exc)",
+        "        pass",
         "c_unparseable",
     ),
     ("two-dot diff", "{base}...{tip}", "{base}..{tip}", "c_merge_base"),
-    ("nothing to check passes", "        return 4", "        return 0", "c_nothing_touched"),
+    ("nothing to check passes", "return 1 if legs_over_cap else 4", "return 1 if legs_over_cap else 0", "c_nothing_touched"),
     ("drop relative import resolution", "            if node.level:", "            if False:", "c_relative_import"),
     (
         "search patch targets as text",
-        "            hits = find_patch_hits(tree, touched)",
-        "            hits = [(1, module, module) for module in sorted(touched) if os.fsencode(module) in source]",
+        "        hits = find_patch_hits(tree, touched)",
+        "        hits = [(1, module, module) for module in sorted(touched) if os.fsencode(module) in source]",
         "c_patch_decoy",
     ),
     (
         "patch-target misses do not change the exit code",
-        "    return int(bool(missing_direct or missing_patch_targets))",
-        "    return int(bool(missing_direct))",
+        "    return int(bool(missing_direct or missing_patch_targets or missing_blocking or legs_over_cap))",
+        "    return int(bool(missing_direct or missing_blocking or legs_over_cap))",
         "c_missing_patcher",
     ),
     (
@@ -402,6 +1233,202 @@ MUTANTS = [
         'or (callee.attr in {"setattr", "delattr"} and isinstance(receiver, ast.Name) and receiver.id == "monkeypatch")',
         "c_patch_target",
     ),
+    (
+        "deleted modules do not match",
+        "return sources, sources.keys() - present, present",
+        "return {path: sources[path] for path in sources.keys() & present}, sources.keys() - present, present",
+        "c_deleted_module",
+    ),
+    ("recognize renames in the diff", '"--no-renames"', '"--find-renames"', "c_renamed_module"),
+    ("omit the lints root", '("src/", "elspeth-lints/src/")', '("src/",)', "c_lints_root"),
+    ("skip parent packages", 'name = name.rpartition(".")[0]', 'name = ""', "c_parent_packages"),
+    (
+        "use the local alias as the module name",
+        "names.update(alias.name for alias in aliases)",
+        "names.update(alias.asname or alias.name for alias in aliases)",
+        "c_alias_and_star_imports",
+    ),
+    (
+        "skip star imports",
+        "        else:\n            names.add(module)",
+        '        elif all(alias.name != "*" for alias in aliases):\n            names.add(module)',
+        "c_alias_and_star_imports",
+    ),
+    (
+        "scan module-level imports only",
+        "[node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]",
+        "[node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))]",
+        "c_nested_import",
+    ),
+    (
+        "patch.object and patch.multiple require a name receiver",
+        '                        or (isinstance(receiver, ast.Attribute) and receiver.attr == "patch")\n',
+        "",
+        "c_wider_patch_forms",
+    ),
+    ("skip delattr", 'or callee.attr in {"setattr", "delattr"}', 'or callee.attr == "setattr"', "c_wider_patch_forms"),
+    (
+        "ignore keyword targets",
+        'node.args[:1] + [keyword.value for keyword in node.keywords if keyword.arg == "target"]',
+        "node.args[:1]",
+        "c_wider_patch_forms",
+    ),
+    ("skip patch.multiple", 'callee.attr in {"object", "multiple"}', 'callee.attr == "object"', "c_wider_patch_forms"),
+    (
+        "ignore patch aliases",
+        '            patch_names.update(alias.asname for alias in node.names if alias.name == "patch" and alias.asname)',
+        "            pass",
+        "c_wider_patch_forms",
+    ),
+    (
+        "scan patches in test files only",
+        "hits = find_patch_hits(tree, touched)",
+        "hits = find_patch_hits(tree, touched) if is_test_file(path) else []",
+        "c_helper_and_conftest_patches",
+    ),
+    ("ignore implicit initializers", "via.add(initializer)", "pass", "c_implicit_initializers"),
+    ("skip relative imports with one dot", "            if node.level:", "            if node.level > 1:", "c_relative_same_package"),
+    ("allow empty selections", "    if not selected:\n", "    if False:\n", "c_empty_selection"),
+    (
+        "validate only the entire node suffix",
+        "or any(not part.strip() for part in node_parts)",
+        'or (node_parts and not "::".join(node_parts))',
+        "c_malformed_node_ids",
+    ),
+    ("hide selections absent at tip", '        print(f"NOT-AT-TIP {path}")', "        pass", "c_not_at_tip"),
+    ("scan symlinks like ordinary files", 'mode == b"120000"', 'mode == b"100000"', "c_symlink"),
+    ("count helpers as test files", "if not any(is_test_file(path) for path in paths):", "if not paths:", "c_no_test_files"),
+    (
+        "count only top-level test classes",
+        'elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):',
+        'elif isinstance(tree, ast.Module) and isinstance(node, ast.ClassDef) and node.name.startswith("Test"):',
+        "c_nested_test_classes",
+    ),
+    ("collect without marker filters", "[*command, *marker_args, *paths]", "[*command, *paths]", "c_collect"),
+    (
+        "hide booked importers",
+        "for path in sorted(entries):",
+        "for path in sorted(missing | also_patches.keys()):",
+        "c_booked_importers_printed",
+    ),
+    ("drop re-exports", "reexports[path] = reexport_hits", "pass", "c_reexport"),
+    (
+        "stop after the first re-export link",
+        "                follow(start, (module, symbol), seen)",
+        "                origins[start].add(module)",
+        "c_reexport_chain",
+    ),
+    (
+        "keep only the last re-export binding",
+        "        names = defaultdict(set)",
+        "        class LastBinding(set):\n"
+        "            def add(self, binding):\n"
+        "                self.clear()\n"
+        "                super().add(binding)\n\n"
+        "        names = defaultdict(LastBinding)",
+        "c_reexport_multiple_bindings",
+    ),
+    (
+        "count only the final re-export module",
+        "                origins[start].update(package for package, _ in seen)",
+        "",
+        "c_reexport_intermediate_package",
+    ),
+    (
+        "every re-export is touched",
+        "touched.intersection(origins.get((module, alias.name), ()))",
+        "origins.get((module, alias.name), ())",
+        "c_untouched_name",
+    ),
+    (
+        "package-exec changes the exit code",
+        "    return int(bool(missing_direct or missing_patch_targets or missing_blocking or legs_over_cap))",
+        "    return int(bool(missing_direct or missing_patch_targets or missing_package_exec or legs_over_cap))",
+        "c_package_exec_information",
+    ),
+    (
+        "ignore star re-exports",
+        'star_export_names(read_tree(module)) if alias.name == "*" else (alias.name,)',
+        '() if alias.name == "*" else (alias.name,)',
+        "c_star_reexport",
+    ),
+    (
+        "disable package-exec promotion",
+        "            blocking.add(path)",
+        "            pass",
+        "c_package_exec_side_effect",
+    ),
+    (
+        "treat every change as a definition",
+        "        if not classifier.is_definition(stmt, docstring=stmt is classifier.first_statement)",
+        "        if False",
+        "c_package_exec_side_effect",
+    ),
+    (
+        "match decorators by bare name",
+        "            return self.resolve_name(decorator.id, class_bindings, class_names)",
+        '            return next((origin for origin in PURE_DECORATORS if origin.rsplit(".", 1)[-1] == decorator.id), None)',
+        "c_side_effect_local_final",
+    ),
+    (
+        "ignore rebinding after import",
+        "                self.module_bindings[name] = None if name in self.module_bindings else origin",
+        "                self.module_bindings.setdefault(name, origin)",
+        "c_side_effect_rebound_import",
+    ),
+    (
+        "treat assignment from a call as a side effect",
+        "            return all(is_name_target(target) for target in stmt.targets)",
+        "            return (\n"
+        "                not (isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call))\n"
+        "                and all(is_name_target(target) for target in stmt.targets)\n"
+        "            )",
+        "c_side_effect_call_assignment",
+    ),
+    (
+        "treat subscript targets as definitions",
+        "    if isinstance(target, ast.Name):",
+        "    if isinstance(target, (ast.Name, ast.Subscript)):",
+        "c_side_effect_subscript",
+    ),
+    (
+        "skip class bodies",
+        '                return all(keyword.arg != "metaclass" for keyword in stmt.keywords) and self.body_is_definitions(\n'
+        "                    stmt.body, names, {}, docstring=True\n"
+        "                )",
+        '                return all(keyword.arg != "metaclass" for keyword in stmt.keywords)',
+        "c_side_effect_class_body",
+    ),
+    (
+        "accept property accessors on any name",
+        "                if class_bindings.get(receiver) is PROPERTY_MEMBER:",
+        "                if True:",
+        "c_side_effect_fake_setter",
+    ),
+    (
+        "compare statement locations",
+        "statements[ast.dump(stmt)].append(stmt)",
+        "statements[ast.dump(stmt, include_attributes=True)].append(stmt)",
+        "c_side_effect_moved",
+    ),
+    (
+        "hard-code the runner cap",
+        "    return cap, origin",
+        "    return 60, origin",
+        "c_leg_runner_default",
+    ),
+    (
+        "use the first cap override",
+        "                    cap = int(match[1])",
+        '                    if origin == "runner default":\n                        cap = int(match[1])',
+        "c_leg_last_override",
+    ),
+    (
+        "fold node IDs before counting leg arguments",
+        "        count = len(entries)",
+        "        count = len(set(entries))",
+        "c_leg_node_ids",
+    ),
 ]
 
 
@@ -417,6 +1444,13 @@ def test_mutant_is_caught(label, old, new, control, tmp_path):
     assert source.count(old) == 1, f"mutation {label!r} must apply exactly once, applies {source.count(old)}x"
     mutant = tmp_path / "booking_check.py"
     mutant.write_text(source.replace(old, new), encoding="utf-8")
+    sanity = tmp_path / "sanity"
+    sanity.mkdir()
+    result = run(mutant, *fixture_repo(sanity), (*BOOKED, VIA_HELPER, INTEGRATION, DECOY, UNTOUCHED_NAME))
+    clean = result.returncode in {0, 1, 4} and not any(error in result.stderr for error in ("Traceback", "SyntaxError"))
+    ok, detail = outcome(result, clean)
+    assert ok, f"mutant {label!r} failed its sanity call: {detail}"
+
     work = tmp_path / "work"
     work.mkdir()
     ok, detail = CONTROLS[control](mutant, work)
