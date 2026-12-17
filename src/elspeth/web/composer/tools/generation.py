@@ -1246,6 +1246,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         r"connection_sink_name_overlap|Connection names overlap with sink names|collides with a sink of the same name",
         "A connection and a sink share a name, making routing ambiguous.",
         "Resubmit the complete set_pipeline proposal with an unused connection name. Update matching on_success, routes or implicit ids. "
+        "For ordinary connections, rename the producer's on_success or routes destination and every consumer's corresponding input "
+        "to the same unused name, distinct from all outputs[].sink_name values. "
         "Rename a queue's id and own input together. For branches update fork_to and the barrier branch key or list entry. "
         f"{_CONSUMER_REWIRE}",
     ),
@@ -1658,6 +1660,14 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "routing_only_edit_invalid",
         "A routing-only upsert_node carried a field it does not change, a null route, or a node that is not a transform.",
         "Send id, node_type 'transform', input and only the routes that change. Use patch_node_options for options; send the whole step with upsert_node for anything else.",
+    ),
+    DirectValidationGuidance(
+        "pipeline_cycle",
+        "A cycle occurs when following routes brings rows back to a node they already passed through.",
+        "Find the route that closes the cycle: a node's on_success, on_error, routes destination or fork_to branch, "
+        "or the node id an aggregation or coalesce publishes when it has no on_success. "
+        "Point that route at a sink or at a connection read by a node further downstream, as that node type and field allow, "
+        "or rewire the consuming input. Never route rows to a node's own input or an upstream connection.",
     ),
     DirectValidationGuidance(
         "splice_ids_not_distinct",

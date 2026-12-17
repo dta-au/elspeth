@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from elspeth.web.composer.pipeline_planner import _PLANNER_DECLARED_TOOL_NAMES
 from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.composer.tools import generation, get_tool_definitions
 from elspeth.web.composer.tools._common import ToolResult
+from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.web.composer.test_deferred_contract_notice import FIXED_SOURCE, INT_TABLE, STR_TABLE, _coalesce, _join, _row_union
 from tests.unit.web.composer.test_fork_relay_real_config import (
@@ -24,6 +26,7 @@ from tests.unit.web.composer.test_fork_relay_real_config import (
     _two_barriers_args,
     _with_audit_reader,
 )
+from tests.unit.web.composer.test_fork_repair_suggestion_size import _aggregation
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
 from tests.unit.web.composer.test_queue_scope_admission import _queue_name_collision_args, dispatch
 from tests.unit.web.composer.test_read_drops_prompt_review_row import _read
@@ -258,6 +261,84 @@ def test_nested_coalesce_rename_updates_the_published_field() -> None:
     repaired = submit("left", "left")
     assert repaired.success
     assert repaired.validation.is_valid, repaired.validation.errors
+
+
+def test_connection_sink_overlap_repair_renames_both_ends_of_a_chain() -> None:
+    args = _valid_pipeline_args()
+    (transform,) = args["nodes"]
+    (output,) = args["outputs"]
+    args["outputs"].append(output | {"sink_name": "other"})
+    catalog = create_catalog_service()
+
+    def submit(on_success: str, consumer_input: str) -> ToolResult:
+        nodes = [
+            transform | {"on_success": on_success},
+            transform | {"id": "t2", "input": consumer_input, "on_success": "other"},
+        ]
+        return execute_tool("set_pipeline", args | {"nodes": nodes}, _empty_state(), catalog)
+
+    code = "connection_sink_name_overlap"
+    original = submit("main", "main")
+    original_codes = {entry.error_code for entry in original.validation.errors}
+    assert code in original_codes
+    assert "pipeline_cycle" not in original_codes
+
+    guidance = explain_validation_code(code)
+    assert guidance is not None
+    assert "For ordinary connections" in guidance[1]
+    assert "producer's on_success or routes destination" in guidance[1]
+    assert "every consumer's corresponding input" in guidance[1]
+
+    partial = submit("mid", "main")
+    assert any(entry.error_code == code for entry in partial.validation.errors)
+
+    repaired = submit("mid", "mid")
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors
+
+
+def test_pipeline_cycle_repair_names_where_to_route_rows() -> None:
+    args = _valid_pipeline_args()
+    args["nodes"][0]["on_success"] = "source_out"
+    result = execute_tool("set_pipeline", args, _empty_state(), create_catalog_service())
+
+    code = "pipeline_cycle"
+    entry = next(entry for entry in result.validation.errors if entry.error_code == code)
+    guidance = explain_validation_code(code)
+    assert guidance is not None
+
+    explained = execute_tool("explain_validation_error", {"error_text": code}, result.updated_state, _mock_catalog())
+    assert explained.success
+    assert explained.data["error_code"] == entry.error_code
+    assert explained.data["suggested_fix"] == guidance[1]
+
+    fix = guidance[1]
+    assert "a node's on_success" in fix
+    assert "on_error" in fix
+    assert "routes destination" in fix
+    assert "fork_to" in fix
+    assert "publishes when it has no on_success" in fix
+    assert "node id an aggregation or coalesce publishes when it has no on_success" in fix
+    assert "rewire the consuming input" in fix
+    assert "as that node type and field allow" in fix
+    assert "further downstream" in fix
+    assert "sink" in fix
+
+
+def test_pipeline_cycle_is_reported_when_on_error_feeds_own_input() -> None:
+    args = _valid_pipeline_args()
+    args["nodes"][0]["on_error"] = "source_out"
+    result = execute_tool("set_pipeline", args, _empty_state(), create_catalog_service())
+
+    assert any(entry.error_code == "pipeline_cycle" for entry in result.validation.errors)
+
+
+def test_pipeline_cycle_is_reported_when_aggregations_publish_implicitly() -> None:
+    state = _empty_state().with_source(_make_source("main")).with_output(_make_output("main"))
+    state = state.with_node(replace(_aggregation("batch_a"), input="batch_b", on_success=None))
+    state = state.with_node(replace(_aggregation("batch_b"), input="batch_a", on_success=None))
+
+    assert any(entry.error_code == "pipeline_cycle" for entry in state.validate().errors)
 
 
 def test_duplicate_consumer_explanation_keeps_fanout_outside_the_bound_fork() -> None:

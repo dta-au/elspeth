@@ -2850,18 +2850,14 @@ def _runtime_connection_targets(
     return targets
 
 
+def _runtime_node_input_connections(node: NodeSpec) -> tuple[str, ...]:
+    """Return a node's input connections, including identity branches for barriers."""
+    return _coalesce_branch_connections(node.branches) if node.node_type in ("coalesce", "row_union") else (node.input,)
+
+
 def _runtime_consumer_connections(nodes: tuple[NodeSpec, ...]) -> set[str]:
     """Return connection names runtime can resolve to processing nodes."""
-    consumers = {node.input for node in nodes if node.node_type not in ("coalesce", "row_union")}
-    for node in nodes:
-        if node.node_type == "coalesce" and node.branches is not None:
-            consumers.update(_coalesce_branch_connections(node.branches))
-        elif node.node_type == "row_union" and node.branches is not None:
-            # NodeSpec.input is only the serialized adapter placeholder for a
-            # row_union. Every declared branch value is a real consuming
-            # binding, including identity branches.
-            consumers.update(_coalesce_branch_connections(node.branches))
-    return consumers
+    return {connection for node in nodes for connection in _runtime_node_input_connections(node)}
 
 
 def _runtime_connection_is_downstream(
@@ -3001,7 +2997,7 @@ def _runtime_nodes_downstream_of_connection(
         for node in nodes:
             if node.id in reachable_node_ids or node.node_type == "queue":
                 continue
-            inputs = _coalesce_branch_connections(node.branches) if node.node_type in ("coalesce", "row_union") else (node.input,)
+            inputs = _runtime_node_input_connections(node)
             if reachable_connections.isdisjoint(inputs):
                 continue
             reachable_node_ids.add(node.id)
@@ -3414,12 +3410,12 @@ def route_destination_facts(state: CompositionState) -> dict[str, RouteDestinati
     ``source:<name>`` / ``node:<id>``) — to the facts a repair needs:
     the dangling value itself, ``declared_sinks`` (the candidate's
     ``outputs[].sink_name`` set), and for on_success failures
-    ``consumable_connections`` (the connections downstream nodes read as their
-    input). ``on_error`` may only target a sink or — from inside a bound
-    region — that region's closer (spec §7 rule 9; a closer-shaped
-    ``on_error`` is accepted, never dangling, so it never reaches this
-    dict). Coalesce ``on_success`` may only target sinks. Neither carries
-    ``consumable_connections``.
+    ``consumable_connections`` (connections read by nodes). For a node,
+    ``consumable_connections`` excludes its own inputs. ``on_error`` may only
+    target a sink or — from inside a bound region — that region's closer
+    (spec §7 rule 9; a closer-shaped ``on_error`` is accepted, never dangling,
+    so it never reaches this dict). Coalesce ``on_success`` may only target sinks.
+    Neither carries ``consumable_connections``.
 
     AWS acceptance runs 2026-07-30 (ticket elspeth-5904b1683a): the canonical
     CSV-to-JSON prompt intermittently exhausted its repair budget on
@@ -3470,7 +3466,7 @@ def route_destination_facts(state: CompositionState) -> dict[str, RouteDestinati
                     {
                         "dangling_on_success": node.on_success,
                         "declared_sinks": declared_sinks,
-                        "consumable_connections": consumable,
+                        "consumable_connections": sorted(consumer_connections.difference(_runtime_node_input_connections(node))),
                     },
                 )
             node_on_error = node.on_error
