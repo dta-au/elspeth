@@ -291,11 +291,12 @@ def handler(payload):
         raise AssertionError("per-file trust-boundary allowlist rule was accepted")
 
 
-def test_tier_expired_signed_entry_reports_a_repository_relative_path(tmp_path: Path, monkeypatch) -> None:
-    """Production wiring: the tier rule gives the allowlist filter its scan root, so a governance finding names the
-    allowlist file relative to the repository, not by its absolute path. The entry is EXPIRED rather than stale: the
-    loader binds a signed entry to its source file's fingerprint, so changing the file to make the entry stale would
-    be refused at load before any governance finding is reported."""
+def test_tier_stale_and_expired_signed_entry_report_repository_relative_paths(tmp_path: Path, monkeypatch) -> None:
+    """Production wiring: the tier rule gives the allowlist filter its scan root, so its governance findings name the
+    allowlist file relative to the repository, not by its absolute path. An expired signed entry against an UNCHANGED
+    file no longer suppresses, so it is reported both as stale (unused) and as expired, the same pattern as
+    test_trust_boundary_allowlist_does_not_suppress_expired_exact_entry. (A changed file is refused at load instead,
+    by the fingerprint binding: test_allowlist_judge_metadata_integrity.py::test_source_drift_after_judge_verdict_fails_at_load.)"""
     root = tmp_path / "src" / "elspeth"
     source = _write_source(
         root,
@@ -318,5 +319,5 @@ def handler(payload):
     _write_signed_allowlist(allowlist_dir, finding=raw[0], source_file=source, expires=date(2000, 1, 1))
     monkeypatch.setenv("ELSPETH_JUDGE_METADATA_HMAC_KEY", _TEST_HMAC_KEY)
     findings = tier_rule.scan_root(root, allowlist_dir_override=allowlist_dir)
-    expired = [finding.file_path for finding in findings if finding.rule_id == "allowlist.expired_entry"]
-    assert expired == ["allowlist/honesty.yaml"]
+    governance = sorted((finding.rule_id, finding.file_path) for finding in findings if finding.rule_id.startswith("allowlist."))
+    assert governance == [("allowlist.expired_entry", "allowlist/honesty.yaml"), ("allowlist.stale_entry", "allowlist/honesty.yaml")]
