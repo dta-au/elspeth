@@ -15,6 +15,7 @@ from elspeth_lints.core.allowlist_governance import (
     RULE_STALE_ENTRY,
     RULE_UNUSED_RULE,
     allowlist_governance_findings_for_root,
+    governance_display_path,
     repo_relative_governance_paths,
 )
 from elspeth_lints.core.protocols import Finding
@@ -89,3 +90,23 @@ def test_helper_does_not_strip_to_a_filesystem_root_base(tmp_path: Path) -> None
     assert [f.file_path for f in repo_relative_governance_paths([_finding(path)], root=Path("/proc"), allowlist_dir=allowlist_dir)] == [
         path
     ]
+
+
+def test_an_allowlist_inside_the_scan_root_is_reported_from_the_repository(tmp_path: Path) -> None:
+    # A canonical src/elspeth scan root belongs to the repository two levels up, so an allowlist inside it is
+    # src/elspeth/..., the location GitHub and SARIF output must name, not a path relative to the scan root.
+    root = tmp_path / "repo" / "src" / "elspeth"
+    allowlist_dir = root / "policy"
+    allowlist_dir.mkdir(parents=True)
+    path = governance_display_path(allowlist_dir / "demo.yaml", root=root, allowlist_dir=allowlist_dir)
+    assert path == "src/elspeth/policy/demo.yaml"
+
+
+def test_an_explicit_repo_root_wins_over_the_scan_root(tmp_path: Path) -> None:
+    root = tmp_path / "repo" / "pkg"
+    allowlist_dir = root / "policy"
+    allowlist_dir.mkdir(parents=True)
+    target = allowlist_dir / "demo.yaml"
+    assert governance_display_path(target, root=root, allowlist_dir=allowlist_dir) == "policy/demo.yaml"
+    explicit = governance_display_path(target, root=root, allowlist_dir=allowlist_dir, repo_root=tmp_path / "repo")
+    assert explicit == "pkg/policy/demo.yaml"

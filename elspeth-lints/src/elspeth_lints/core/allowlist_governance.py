@@ -76,26 +76,46 @@ def allowlist_governance_findings_for_root(
     )
 
 
-def repo_relative_governance_paths(findings: list[Finding], *, root: Path, allowlist_dir: Path) -> list[Finding]:
-    """Report governance findings' allowlist paths relative to the scanned repository.
+def governance_display_path(path: Path | str, *, root: Path, allowlist_dir: Path, repo_root: Path | None = None) -> str:
+    """Report an allowlist file's path relative to the scanned repository, as every other rule reports paths.
 
-    Every other rule reports a relative path, so an absolute allowlist path carries the local checkout root into
-    reports and makes findings from two trees differ only by that root. The base is the deepest directory that
-    holds both the scan root and the allowlist directory (the repository for ``src/elspeth`` and
-    ``config/cicd/...``). A path outside that base, or a base that is the filesystem root, is left as it is.
+    The base is the repository, found the way ``trust_boundary.shared.repository_root`` finds it: an explicit
+    ``repo_root`` wins; a canonical ``<repo>/src/elspeth`` scan root means ``<repo>``; any other scan root is the
+    repository itself. A path outside that base falls back to the deepest directory holding both the scan root and
+    the allowlist directory, unless that is the filesystem root. A path that fits neither is returned as given.
     """
-    base = Path(os.path.commonpath([root.resolve(), allowlist_dir.resolve()]))
-    if base == Path(base.anchor):
-        return findings
-    relative: list[Finding] = []
-    for finding in findings:
+    target = Path(path).resolve()
+    if repo_root is not None:
+        base = repo_root.resolve()
+    else:
+        scan = root.resolve()
+        base = scan.parent.parent if scan.name == "elspeth" and scan.parent.name == "src" else scan
+    candidates = [base]
+    try:
+        common = Path(os.path.commonpath([root.resolve(), allowlist_dir.resolve()]))
+    except ValueError:  # no common path at all, e.g. different drives
+        common = None
+    if common is not None and common != Path(common.anchor):
+        candidates.append(common)
+    for candidate in candidates:
         try:
-            path = Path(finding.file_path).resolve().relative_to(base).as_posix()
+            return target.relative_to(candidate).as_posix()
         except ValueError:
-            relative.append(finding)
             continue
-        relative.append(dataclasses.replace(finding, file_path=path))
-    return relative
+    return Path(path).as_posix()
+
+
+def repo_relative_governance_paths(
+    findings: list[Finding], *, root: Path, allowlist_dir: Path, repo_root: Path | None = None
+) -> list[Finding]:
+    """Rewrite each governance finding's path with :func:`governance_display_path`; fingerprints are unchanged."""
+    return [
+        dataclasses.replace(
+            finding,
+            file_path=governance_display_path(finding.file_path, root=root, allowlist_dir=allowlist_dir, repo_root=repo_root),
+        )
+        for finding in findings
+    ]
 
 
 def _governance_applies_to_root(

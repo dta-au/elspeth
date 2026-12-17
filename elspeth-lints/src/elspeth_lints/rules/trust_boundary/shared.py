@@ -718,10 +718,12 @@ def filter_allowlisted_findings(
     governance_emitted_dirs: set[str] | None = None,
     emit_allowlist_governance: bool = True,
     root: Path | None = None,
+    repo_root: Path | None = None,
 ) -> list[Finding]:
     """Return findings not covered by the trust-boundary allowlist.
 
-    With ``root`` (the scan root), governance findings report the allowlist path relative to the repository.
+    With ``root`` (the scan root, and ``repo_root`` when the rule knows it), governance findings report the
+    allowlist path relative to the repository.
     """
     active = [finding for finding in findings if _allowlist_match(allowlist, finding) is None]
     if allowlist_dir is None:
@@ -733,7 +735,7 @@ def filter_allowlisted_findings(
         enabled=emit_allowlist_governance,
     )
     if root is not None:
-        governance = repo_relative_governance_paths(governance, root=root, allowlist_dir=allowlist_dir)
+        governance = repo_relative_governance_paths(governance, root=root, allowlist_dir=allowlist_dir, repo_root=repo_root)
     return [*active, *governance]
 
 
