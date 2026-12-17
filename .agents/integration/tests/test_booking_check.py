@@ -802,6 +802,114 @@ def c_undecidable_without_touch_route(tool, d):
     return ok, "\n".join(outcome(result, ok)[1] for result in (missing, booked))
 
 
+def c_assignment_reexport(tool, d):
+    repo, _, _ = fixture_repo(d)
+    initializer = "src/p/__init__.py"
+    impl = "src/p/impl.py"
+    test = "tests/unit/test_assignment_reexport.py"
+    write(
+        repo,
+        initializer,
+        "from .impl import calculate as _calculate\ncalculate = _calculate\nfrom . import impl as mod\nother: object = mod.calculate\n",
+    )
+    write(repo, impl, "def calculate(): return 1\n")
+    write(repo, test, "from p import calculate\n")
+    base = commit(repo, "add assignment re-exports")
+    write(repo, impl, "def calculate(): return 2\n")
+    tip = commit(repo, "change the implementation")
+    result = run(tool, repo, base, tip, BOOKED)
+    ok = (
+        "UNDECIDABLE p: re-export by assignment at line 2" in result.stdout.splitlines()
+        and "UNDECIDABLE p: re-export by assignment at line 4" in result.stdout.splitlines()
+        and f"  BLOCKING (undecidable p) MISSING {test} -> {initializer} -> p.impl" in section(result.stdout, "PACKAGE-EXEC")
+    )
+    return outcome(result, result.returncode == 1 and ok)
+
+
+def c_assignment_call_is_not_reexport(tool, d):
+    repo, _, _ = fixture_repo(d)
+    test = "tests/unit/test_versioned.py"
+    write(repo, "src/versioned/__init__.py", 'from importlib.metadata import version\n__version__ = version("x")\n')
+    write(repo, test, "from versioned import __version__\n")
+    base = commit(repo, "add a package with a version lookup")
+    write(repo, ALPHA, "def f(): return 3\n")
+    tip = commit(repo, "change unrelated source")
+    result = run(tool, repo, base, tip, BOOKED)
+    ok = "UNDECIDABLE versioned:" not in result.stdout and all(test not in line for line in section(result.stdout, "PACKAGE-EXEC"))
+    return outcome(result, result.returncode == 0 and ok)
+
+
+def c_lazy_exports(tool, d):
+    repo, _, _ = fixture_repo(d)
+    initializer = "src/p/__init__.py"
+    impl = "src/p/impl.py"
+    test = "tests/unit/test_lazy_export.py"
+    lazy = (
+        "from importlib import import_module\n"
+        "from typing import TYPE_CHECKING\n"
+        'LAZY = {"calculate": (".impl", "calculate")}\n'
+        "def __getattr__(name):\n"
+        "    if name not in LAZY:\n"
+        "        raise AttributeError(name)\n"
+        "    module, symbol = LAZY[name]\n"
+        "    return getattr(import_module(module, __name__), symbol)\n"
+    )
+    write(repo, initializer, lazy)
+    write(repo, impl, "def calculate(): return 1\n")
+    write(repo, test, "from p import calculate as compute\n")
+    base = commit(repo, "add a lazy export")
+    write(repo, impl, "def calculate(): return 2\n")
+    tip = commit(repo, "change the lazy export's implementation")
+    unbound = run(tool, repo, base, tip, BOOKED)
+    no_change = run(tool, repo, base, base, BOOKED)
+
+    write(repo, initializer, lazy + "if TYPE_CHECKING:\n    from .impl import calculate\n")
+    base = commit(repo, "mirror the lazy name")
+    write(repo, impl, "def calculate(): return 3\n")
+    tip = commit(repo, "change the mirrored export's implementation")
+    bound = run(tool, repo, base, tip, BOOKED)
+    direct = section(bound.stdout, "DIRECT")
+    ok = (
+        unbound.returncode == bound.returncode == 1
+        and no_change.returncode == 4
+        and section(unbound.stdout, "DIRECT") == ["DIRECT: 0"]
+        and f"  BLOCKING (lazy name p.calculate unbound) MISSING {test} -> {initializer}" in section(unbound.stdout, "PACKAGE-EXEC")
+        and unbound.stdout.rstrip().endswith(", package-exec blocking missing 1, legs over cap 0")
+        and f"  MISSING {test} -> p.impl" in direct
+        and "    via re-export p.calculate -> p.impl" in direct
+        and "lazy name" not in bound.stdout
+        and "lazy name" not in no_change.stdout
+    )
+    return ok, "\n".join(outcome(result, ok)[1] for result in (unbound, no_change, bound))
+
+
+def c_lazy_submodules(tool, d):
+    repo, _, _ = fixture_repo(d)
+    initializer = "src/pkg/__init__.py"
+    submodule_test = "tests/unit/test_lazy_submodule.py"
+    subpackage_test = "tests/unit/test_lazy_subpackage.py"
+    ghost_test = "tests/unit/test_lazy_ghost.py"
+    write(repo, initializer, "def __getattr__(name):\n    raise AttributeError(name)\n")
+    write(repo, submodule_test, "from pkg import sub\n")
+    write(repo, subpackage_test, "from pkg import nested\n")
+    write(repo, ghost_test, "from pkg import ghost\n")
+    base = commit(repo, "add lazy package imports")
+    write(repo, "src/pkg/sub.py", "value = 1\n")
+    write(repo, "src/pkg/nested/__init__.py", "value = 2\n")
+    tip = commit(repo, "add a submodule and subpackage")
+    result = run(tool, repo, base, tip, (*BOOKED, submodule_test, subpackage_test))
+    direct = section(result.stdout, "DIRECT")
+    package_exec = section(result.stdout, "PACKAGE-EXEC")
+    ok = (
+        result.returncode == 1
+        and f"  {submodule_test} -> pkg.sub" in direct
+        and f"  {subpackage_test} -> pkg.nested" in direct
+        and "PACKAGE-EXEC: 1" in package_exec
+        and f"  BLOCKING (lazy name pkg.ghost unbound) MISSING {ghost_test} -> {initializer}" in package_exec
+    )
+    return outcome(result, ok)
+
+
 def c_module_reexports(tool, d):
     repo, _, _ = fixture_repo(d)
     write(
@@ -1079,6 +1187,10 @@ BETA_ADDITIONS = {
     ),
     "c_side_effect_dataclass_alias": ("import dataclasses as dc\n@dc.dataclass\nclass K: ...\n", []),
     "c_side_effect_typing_final": ("from typing import final\n@final\nclass K: pass\n", []),
+    "c_side_effect_shadowed_write_receiver": (
+        "import typing as t\ndef update():\n    import other as t\n    t.final = register\n@t.final\nclass K: pass\n",
+        [],
+    ),
     "c_side_effect_builtin_decorators": (
         "class K:\n"
         "    @staticmethod\n    def static(): ...\n"
@@ -1159,6 +1271,21 @@ def c_side_effect_written_receiver(tool, d):
     after = before + "@typing.final\nclass Item: pass\n"
     result = run(tool, *side_effect_repo(d, before, after), BETA_BOOKED)
     return side_effect_outcome(result, ["ClassDef (decorated) at line 6", "unresolvable decorator typing.final at line 5"])
+
+
+def c_side_effect_written_module(tool, d):
+    before = BETA_DEF + "import typing\nimport typing as t\nfrom typing import final as mark\ntyping.final = register\n"
+    after = before + "@t.final\nclass Item: pass\n@mark\nclass Other: pass\n"
+    result = run(tool, *side_effect_repo(d, before, after), BETA_BOOKED)
+    return side_effect_outcome(
+        result,
+        [
+            "ClassDef (decorated) at line 8",
+            "ClassDef (decorated) at line 10",
+            "unresolvable decorator t.final at line 7",
+            "unresolvable decorator mark at line 9",
+        ],
+    )
 
 
 def c_side_effect_removed(tool, d):
@@ -1252,12 +1379,16 @@ def c_leg_at_cap(tool, d):
 
 
 def c_leg_runner_default(tool, d):
-    config = "# MAXPATHS=60\n  # MAXPATHS=60\nLABEL=example\n"
+    config = "# use the runner default\nLABEL=example\n"
     return cap_control(tool, d, count=41, cap=40, origin="runner default", config=config)
 
 
 def c_leg_last_override(tool, d):
     return cap_control(tool, d, count=50, cap=60, config="MAXPATHS=30\nMAXPATHS=60\n")
+
+
+def c_leg_override_without_default(tool, d):
+    return cap_control(tool, d, count=60, cap=60, script='[ $# -le "$MAXPATHS" ]\n')
 
 
 def c_leg_node_ids(tool, d):
@@ -1321,6 +1452,7 @@ def c_leg_invalid_override(tool, d):
         'export "MAXPATHS"=10',
         'LABEL="unused MAXPATHS=60"',
         "LABEL=example # MAXPATHS=60",
+        "# MAXPATHS=60",
         " MAXPATHS=60",
         "MAXPATHS+=60",
         "MAXPATHS==60",
@@ -1367,103 +1499,29 @@ def c_leg_non_utf8(tool, d):
     return True, "\n".join(details)
 
 
-def c_leg_no_active_default(tool, d):
-    repo = fixture_repo(d)
-    leg = write_leg(d, "leg.txt", BOOKED)
-    runner = fixture_runner(d, script=f"  # {RUNNER_TEXT}")
-    commented = run(tool, *repo, None, legs=(leg,), runner=runner)
-    runner = fixture_runner(d, script='echo "$# ${MAXPATHS:-40}"\nprintf \'\n[ $# -le "${MAXPATHS:-40}" ]\n\'\n')
-    unrelated = run(tool, *repo, None, legs=(leg,), runner=runner)
-    ok = all(result.returncode == 3 and "missing ${MAXPATHS:-N} default" in result.stderr for result in (commented, unrelated))
-    return ok, "\n".join(outcome(result, ok)[1] for result in (commented, unrelated))
-
-
-def c_leg_real_runner(tool, d):
-    script = (
-        '"$VENV_PY" -I - "${ARGS[@]}" <<\'PY\' || echo "WARNING: result.json not written for $target" >&2\n'
-        # The apostrophes leave the decoy visible to the shell comparison scan if the body leaks through.
-        "example = '''Here is the runner's guard:\n"
-        '[ $# -le "${MAXPATHS:-99}" ]\n'
-        "That's the end of the guard.'''\n"
-        "PY\n"
-        "tr '\\n' ' ' <<< \"$GUARDREC\"\n"
-        "tr '\\n' ' ' <<< \"$RESULT\"\n" + RUNNER_TEXT
-    )
-    default_dir = d / "default"
-    override_dir = d / "override"
-    default_dir.mkdir()
-    override_dir.mkdir()
-    default_ok, default_detail = cap_control(
-        tool, default_dir, count=41, cap=40, origin="runner default", config="# no override\n", script=script
-    )
-    override_ok, override_detail = cap_control(tool, override_dir, count=41, cap=60, script=script)
-    return default_ok and override_ok, "\n".join((default_detail, override_detail))
-
-
-def c_leg_quoted_heredoc_terminator(tool, d):
-    script = 'cat << "END"\n END\nEND \n[ $# -le "${MAXPATHS:-99}" ]\ncontinued \\\nEND\n' + RUNNER_TEXT
+def c_leg_repeated_raw_default(tool, d):
+    script = "cat <<'TEXT'\n${MAXPATHS:-40} ${MAXPATHS:-40}\nTEXT\n"
     return cap_control(tool, d, count=40, cap=40, origin="runner default", config="", script=script)
-
-
-def c_leg_refuses_unsupported_heredoc(tool, d):
-    repo = fixture_repo(d)
-    leg = write_leg(d, "leg.txt", BOOKED)
-    scripts = (
-        # The first physical END line is part of the continued body line.
-        "cat <<END\ncontinued \\\nEND\n" + RUNNER_TEXT + "END\n",
-        "cat <<-END\n\tbody\n\tEND\n" + RUNNER_TEXT,
-        "cat <<\\END\nbody\nEND\n" + RUNNER_TEXT,
-        "cat <\\\n<END\nbody\nEND\n" + RUNNER_TEXT,
-        "cat <<'FIRST' <<\"SECOND\"\nbody\nFIRST\nbody\nSECOND\n" + RUNNER_TEXT,
-    )
-    details = []
-    for script in scripts:
-        runner = fixture_runner(d, script=script)
-        result = run(tool, *repo, None, legs=(leg,), runner=runner)
-        ok, detail = outcome(
-            result,
-            result.returncode == 3
-            and "runner contains an unsupported here-document form; cap undetermined" in result.stderr
-            and "RUNNER CAP:" not in result.stdout,
-        )
-        details.append(detail)
-        if not ok:
-            return False, "\n".join(details)
-    return True, "\n".join(details)
-
-
-def c_leg_unterminated_heredoc(tool, d):
-    repo = fixture_repo(d)
-    leg = write_leg(d, "leg.txt", BOOKED)
-    runner = fixture_runner(d, script=RUNNER_TEXT + "cat <<'PY'\nbody\n")
-    result = run(tool, *repo, None, legs=(leg,), runner=runner)
-    return outcome(
-        result,
-        result.returncode == 3
-        and "runner contains an unterminated here-document; cap undetermined" in result.stderr
-        and "RUNNER CAP:" not in result.stdout,
-    )
 
 
 def c_leg_runner_defaults(tool, d):
     repo = fixture_repo(d)
     leg = write_leg(d, "leg.txt", BOOKED)
-    runner = fixture_runner(
-        d,
-        script=('test "${MAXPATHS:-40}" -ge "$#"\nif (( $# <= ${MAXPATHS:-40} )); then :; fi\n' + " # " + RUNNER_TEXT.replace("40", "41")),
-    )
-    repeated = run(tool, *repo, None, legs=(leg,), runner=runner)
-    runner = fixture_runner(d, script=RUNNER_TEXT + 'if [[ "$#" -gt "${MAXPATHS:-41}" ]]; then refuse; fi\n')
+    script = 'echo "${MAXPATHS:-40} ${MAXPATHS:-41}"\n'
+    runner = fixture_runner(d, config="", script=script)
     conflicting = run(tool, *repo, None, legs=(leg,), runner=runner)
-    runner = fixture_runner(d, script='[ $# -le "$MAXPATHS" ] || refuse "too many paths"\n')
+    runner = fixture_runner(d, config="", script='[ $# -le "$MAXPATHS" ]\n')
     absent = run(tool, *repo, None, legs=(leg,), runner=runner)
+    runner = fixture_runner(d, script=script)
+    overridden = run(tool, *repo, None, legs=(leg,), runner=runner)
     ok = (
-        repeated.returncode == 0
-        and conflicting.returncode == absent.returncode == 3
+        conflicting.returncode == absent.returncode == 3
         and "conflicting MAXPATHS defaults" in conflicting.stderr
         and "missing ${MAXPATHS:-N} default" in absent.stderr
+        and overridden.returncode == 0
+        and "RUNNER CAP: 60 (from run.conf)" in overridden.stdout.splitlines()
     )
-    return ok, "\n".join(outcome(result, ok)[1] for result in (repeated, conflicting, absent))
+    return ok, "\n".join(outcome(result, ok)[1] for result in (conflicting, absent, overridden))
 
 
 def c_leg_without_runner(tool, d):
@@ -1524,6 +1582,10 @@ CONTROLS = {
         c_package_exec_information,
         c_star_initializer,
         c_undecidable_without_touch_route,
+        c_assignment_reexport,
+        c_assignment_call_is_not_reexport,
+        c_lazy_exports,
+        c_lazy_submodules,
         c_module_reexports,
         c_unaliased_module_reexports,
         c_shadowing_submodule,
@@ -1540,6 +1602,7 @@ CONTROLS = {
         c_side_effect_unresolvable_merge_base,
         c_side_effect_pure_decorators_on_both_sides,
         c_side_effect_written_receiver,
+        c_side_effect_written_module,
         c_side_effect_removed,
         c_side_effect_moved,
         c_side_effect_deleted_module,
@@ -1549,6 +1612,7 @@ CONTROLS = {
         c_leg_at_cap,
         c_leg_runner_default,
         c_leg_last_override,
+        c_leg_override_without_default,
         c_leg_node_ids,
         c_leg_selection_union,
         c_leg_per_call,
@@ -1557,11 +1621,7 @@ CONTROLS = {
         c_leg_missing_config,
         c_leg_missing_runner,
         c_leg_non_utf8,
-        c_leg_no_active_default,
-        c_leg_real_runner,
-        c_leg_quoted_heredoc_terminator,
-        c_leg_refuses_unsupported_heredoc,
-        c_leg_unterminated_heredoc,
+        c_leg_repeated_raw_default,
         c_leg_runner_defaults,
         c_leg_without_runner,
     )
@@ -1778,6 +1838,32 @@ MUTANTS = [
         "c_star_initializer",
     ),
     (
+        "ignore assignment re-exports",
+        '                    undecidable[package].add((stmt.lineno, "re-export by assignment"))',
+        "                    pass",
+        "c_assignment_reexport",
+    ),
+    (
+        "flag assignments that reference any imported name",
+        "                if isinstance(value, ast.Name) and value.id in names:",
+        "                if stmt.value is not None and any(\n"
+        "                    isinstance(part, ast.Name) and part.id in names for part in ast.walk(stmt.value)\n"
+        "                ):",
+        "c_assignment_call_is_not_reexport",
+    ),
+    (
+        "allow unbound lazy imports",
+        "                        unbound_lazy[path].add((module, alias.name))",
+        "                        pass",
+        "c_lazy_exports",
+    ),
+    (
+        "flag existing submodules as unbound lazy names",
+        ' and f"{module}.{alias.name}" not in tip_modules:',
+        ":",
+        "c_lazy_submodules",
+    ),
+    (
         "resolve shadowing submodules as ordinary imports",
         '                        undecidable[package].add((line, f"shadowing submodule {submodule}"))\n                        continue',
         "                        pass",
@@ -1885,9 +1971,17 @@ MUTANTS = [
     ),
     (
         "trust imported decorator receivers after attribute writes",
-        "return None if name in self.written_receivers else self.module_bindings[name]",
-        "return self.module_bindings[name]",
+        '                if isinstance(origin, str) and origin.rpartition(".")[0] in self.written_modules:',
+        "                if False:",
         "c_side_effect_written_receiver",
+    ),
+    (
+        "invalidate decorators by written receiver name",
+        '                if isinstance(origin, str) and origin.rpartition(".")[0] in self.written_modules:',
+        "                callee = decorator.func if isinstance(decorator, ast.Call) else decorator\n"
+        "                receiver = callee.value if isinstance(callee, ast.Attribute) else callee\n"
+        "                if isinstance(receiver, ast.Name) and any(name == receiver.id for name, _ in self.written_imports):",
+        "c_side_effect_written_module",
     ),
     (
         "allow attribute for-targets",
@@ -1925,32 +2019,9 @@ MUTANTS = [
     ("ignore the cap when there are no source changes", "return 1 if legs_over_cap else 4", "return 4", "c_leg_over_cap_no_source_change"),
     (
         "refuse only malformed bare cap overrides",
-        'elif "MAXPATHS" in line and not line.lstrip().startswith("#"):',
+        'elif "MAXPATHS" in line:',
         'elif line.startswith("MAXPATHS="):',
         "c_leg_invalid_override",
-    ),
-    (
-        "accept a runner default mentioned anywhere",
-        "        defaults = {\n"
-        "            int(value)\n"
-        "            for token in RUNNER_COMPARISONS.finditer(script)\n"
-        '            if token["comparison"] is not None\n'
-        '            for value in RUNNER_DEFAULT.findall(token["comparison"])\n'
-        "        }",
-        "        defaults = {int(value) for value in RUNNER_DEFAULT.findall(script)}",
-        "c_leg_no_active_default",
-    ),
-    (
-        "scan comparisons inside a quoted here-document body",
-        "        script = runner_without_heredoc_bodies(script)\n",
-        "        runner_without_heredoc_bodies(script)\n",
-        "c_leg_real_runner",
-    ),
-    (
-        "treat here-strings as here-documents",
-        '        if token["here_document"] is not None:',
-        '        if token["here_document"] is not None or token["here_string"] is not None:',
-        "c_leg_real_runner",
     ),
     (
         "assume a cap when a runner input is missing",

@@ -258,24 +258,16 @@ reported as `NOT-AT-TIP` without changing the exit code. A trial merge may
 contain the file. Any character below U+0020 or equal to U+007F anywhere in an
 entry, including in its node suffix, gives exit 2.
 
-`--runner PATH` is required with `--leg`. The checker reads the default from
-active runner lines that compare `$#` with `${MAXPATHS:-N}` using `test`,
-`[ ]`, `[[ ]]` or `(( ))`. Here-strings (`<<<`) open no body. For a
-here-document with a single- or double-quoted delimiter (`<<'WORD'` or
-`<<"WORD"`), the checker skips the body through the first line exactly equal
-to `WORD`, with no added leading or trailing whitespace. Spaces or tabs
-between `<<` and the quote are allowed. The delimiter must be one nonempty
-quoted word without backslashes. The checker reads body lines literally,
-without expansion or backslash-newline folding. Unsupported forms
-such as `<<WORD`, `<<-END` and `<<\WORD`, or multiple openers on one line,
-give exit 3 with `runner contains an unsupported here-document form; cap undetermined`.
-An unterminated quoted body also gives exit 3. The checker requires at least one
-active comparison, and all defaults must agree. The last exact
-`MAXPATHS=<digits>` line in `run.conf` beside the runner overrides the default.
-Every non-comment line containing `MAXPATHS` in `run.conf` must use that exact
-form. A missing or conflicting default, a malformed override, or a missing,
-unreadable or non-UTF-8 runner or `run.conf` gives exit 3. The checker reads the
-files as text. `RUNNER CAP` reports the cap and where it came from. Each leg
+`--runner PATH` is required with `--leg`. The cap comes from the last exact
+`MAXPATHS=<digits>` line in `run.conf` beside the runner. Every line containing
+`MAXPATHS` must use that exact form. Without an override, the checker reads
+every literal `${MAXPATHS:-N}` in the raw runner text, including in comments
+or here-documents. At least one default must be present and all values must
+agree. A missing or conflicting fallback default, a malformed override, or a
+missing, unreadable or non-UTF-8 runner or `run.conf` gives exit 3.
+`RUNNER CAP: C (from run.conf)` or `RUNNER CAP: C (from runner default)`
+reports the cap and its origin. This convenience check is graded P3 because
+the runner itself refuses over-cap calls with an explicit error. Each leg
 entry counts as one argument against that leg's cap, including repeated paths
 and multiple node IDs in one test file. `LEG-OVER-CAP` reports each leg that
 exceeds the cap. The summary counts over-cap legs, and they give exit 1 even
@@ -321,10 +313,13 @@ import of that test package and can serve as a helper.
   When any source module is touched, a test that imports an UNDECIDABLE
   package, a name below it, or an initializer that loads it is labelled
   `BLOCKING (undecidable P)` even when no route to a touched module is known.
-  This rule also applies to DIRECT and PATCH-TARGET files, which are omitted
-  from PACKAGE-EXEC in other cases. A missing blocking entry gives exit 1 and
-  contributes to `package-exec blocking missing` in the summary. Other
-  PACKAGE-EXEC entries are informational.
+  When the diff touches source Python, an explicit `from P import n` whose
+  name has no tracked binding in a package with module-level `__getattr__`
+  is labelled `BLOCKING (lazy name P.n unbound)` if `P.n` is also absent at
+  TIP as a `.py` module or package. Both rules also apply to DIRECT and
+  PATCH-TARGET files. A missing blocking entry gives exit 1 and contributes
+  to `package-exec blocking missing` in the summary. Other PACKAGE-EXEC
+  entries are informational.
 
 DIRECT, ONE-HOP, PATCH-TARGET and PACKAGE-EXEC show booked and unbooked
 entries and counts by area. `MISSING` marks the unbooked entries.
@@ -391,9 +386,11 @@ A star import leaves module origins uncertain. A bare builtin is available
 when the name is unbound throughout the module and the enclosing class body.
 An assignment, augmented assignment, `del` or `for` target that modifies an
 attribute of an import-bound name anywhere in the file makes every decorator
-resolved through that name unresolvable. Unresolved decorators and decorators
-from other origins make the decorated statement a side effect. Inside a
-function, parameters and other local bindings can shadow module origins.
+from the resolved module unresolvable. For example, `typing.final = register`
+also invalidates `@t.final` after `import typing as t`, as well as a bare
+`@final` imported from `typing`. Unresolved decorators and decorators from
+other origins make the decorated statement a side effect. Inside a function,
+parameters and other local bindings can shadow decorator origins.
 
 A method's `@x.setter`, `@x.getter` or `@x.deleter` is pure when an earlier
 method in the same class bound `x` using pure `property`, with no intervening
@@ -419,10 +416,18 @@ The checker reports `UNDECIDABLE P: <construct> at line N` for these cases.
 - A chain that cycles or would require more than 20 binding steps makes its
   starting package undecidable. The origins visited up to that point still
   count for re-export matches.
+- A top-level assignment in an initializer with an imported name as its
+  value, such as `calculate = _calculate`, or an attribute chain rooted in
+  one, such as `X = mod.attr`, reports
+  `UNDECIDABLE P: re-export by assignment at line N`. This check only
+  considers those two value shapes. A call such as `__version__ = version("x")`
+  leaves the package decidable under this rule.
 
-The checker ignores module-level `__getattr__` lazy exports and attribute
-access such as `import P` followed by `P.n`. The controls exercise the stop
-rule. Mutants cover rules where a one-change regression exists. Each mutant
+A package with module-level `__getattr__` depends on its `TYPE_CHECKING`
+imports to mirror lazy names for static resolution. The binding scan reads
+those imports and follows them as ordinary re-exports. Attribute access such
+as `import P` followed by `P.n` is ignored. The controls exercise the stop rule.
+Mutants cover rules where a one-change regression exists. Each mutant
 must match the real tool's exit on one fully booked, within-cap runner leg,
 finish with a valid summary, and emit no traceback or syntax error on that
 sanity call before its named control checks for the regression.

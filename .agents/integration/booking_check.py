@@ -19,9 +19,11 @@ through other source initializers.
 A PACKAGE-EXEC route to a touched module with a SIDE-EFFECT change makes the
 test BLOCKING. When the diff touches source Python, a test whose imports load
 an UNDECIDABLE package shows BLOCKING (undecidable P) even without recorded
-reach to a touched module. DIRECT and PATCH-TARGET files appear in PACKAGE-EXEC
-only when their imports load an undecidable package. Other PACKAGE-EXEC entries
-are informational. AST counts include nested Test* classes.
+reach to a touched module. An explicit from-import of an unbound lazy name
+shows BLOCKING (lazy name P.n unbound) when P.n is also absent as a module
+at TIP. These two rules also apply to DIRECT and PATCH-TARGET files. Other
+PACKAGE-EXEC entries are informational.
+AST counts include nested Test* classes.
 
 SIDE-EFFECT compares top-level statements at the merge-base and TIP as
 multisets of AST dumps without locations, paired with resolved decorator
@@ -57,9 +59,9 @@ bindings or a non-import binding has no import origin. A star import leaves
 module origins uncertain. A bare builtin is available when the name is unbound
 throughout the module and the enclosing class. An assignment, including an
 augmented assignment, del or for-target that writes an attribute of an
-import-bound name anywhere in the file makes decorators through that name
-unresolvable. Unresolved decorators and decorators from other origins are
-side effects.
+import-bound name anywhere in the file makes decorators from that module
+unresolvable, including other aliases and explicit from-imports. Unresolved
+decorators and decorators from other origins are side effects.
 
 A method's x.setter, x.getter or x.deleter is pure when x comes from an earlier
 method in the same class decorated with pure property, with no intervening
@@ -77,9 +79,12 @@ bindings can be followed for up to 20 steps. A star import creates no tracked
 bindings. If X.a is a module and X's initializer also binds a by an import from
 elsewhere, from X import a is undecidable in the importing initializer.
 A cycle or step limit makes the starting package undecidable and keeps the
-origins already visited. These three cases are reported as
-UNDECIDABLE P: <construct> at line N. The checker ignores module-level
-__getattr__ lazy exports and attribute access such as import P followed by P.n.
+origins already visited. A top-level assignment whose value is an imported
+name or an attribute chain rooted in one also makes the package undecidable.
+These cases are reported as UNDECIDABLE P: <construct> at line N. A package
+with module-level __getattr__ relies on TYPE_CHECKING imports to mirror its
+lazy exports for static resolution. Attribute access such as import P
+followed by P.n is ignored.
 
 Patch detection scans every Python file under tests/. It recognizes patch, patch.object,
 and patch.multiple, including attribute forms such as mock.patch.object and
@@ -95,16 +100,11 @@ separated by :: needs a name. Node IDs book the whole file. The checker does
 not verify that the node exists inside it. NOT-AT-TIP is informational because
 a booking can run on a trial merge. The selection and legs book their union.
 With --leg, --runner is required. Each leg entry counts as one runner path
-against that leg's cap. The default comes from active runner lines comparing
-$# with ${MAXPATHS:-N} using test, [ ], [[ ]] or (( )). Here-strings open no
-body. A here-document with a single- or double-quoted delimiter skips lines
-through the first line exactly equal to the delimiter, without folding body
-lines. Unsupported forms, multiple openers on one line and unterminated
-here-documents give exit 3 with an undetermined cap.
-At least one active comparison is required and the defaults must agree. The
-last exact MAXPATHS=<digits> line in the adjacent run.conf overrides the
-default. Every non-comment line containing MAXPATHS in run.conf must use that
-exact form. Both files must exist and be UTF-8. The checker reads them as text.
+against that leg's cap. The cap is the last exact MAXPATHS=<digits> line in
+the adjacent run.conf. Every line containing MAXPATHS must use that exact
+form. Without an override, the checker reads every literal ${MAXPATHS:-N}
+in the raw runner text. At least one is required and their values must agree.
+Both files must exist and be UTF-8. RUNNER CAP reports the value and origin.
 
 Without --collect the checker writes nothing. --collect requires HEAD to
 match TIP and runs pytest collection on missing DIRECT, ONE-HOP and
@@ -138,29 +138,6 @@ COLLECTION_MARKERS = (
 )
 COLLECTED = re.compile(r"^(?:=+\s*)?(?:(\d+)(?:/\d+)?|no) tests? collected\b", re.MULTILINE)
 RUNNER_DEFAULT = re.compile(r"\$\{MAXPATHS:-([0-9]+)\}")
-ARG_COUNT = r'(?:\$#|"\$#")'
-DEFAULT_OPERAND = r'(?:\$\{MAXPATHS:-[0-9]+\}|"\$\{MAXPATHS:-[0-9]+\}")'
-TEST_OPERATOR = r"[ \t]+-(?:eq|ne|lt|le|gt|ge)[ \t]+"
-ARITHMETIC_OPERATOR = r"[ \t]*(?:==|!=|<=|>=|<|>)[ \t]*"
-TEST_COMPARISON = rf"(?:{ARG_COUNT}{TEST_OPERATOR}{DEFAULT_OPERAND}|{DEFAULT_OPERAND}{TEST_OPERATOR}{ARG_COUNT})"
-ARITHMETIC_COMPARISON = rf"(?:{ARG_COUNT}{ARITHMETIC_OPERATOR}{DEFAULT_OPERAND}|{DEFAULT_OPERAND}{ARITHMETIC_OPERATOR}{ARG_COUNT})"
-RUNNER_SHELL_TEXT = r"""(?:^|(?<=[\s;&|()]))\#.*|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]"""
-# Recognize comparisons at command boundaries and skip shell comments and quoted messages.
-RUNNER_COMPARISONS = re.compile(
-    rf"(?:^|(?<=[;&|]))[ \t]*(?:(?:if|elif|else|then|while|until|do)[ \t]+)?(?:![ \t]+)?"
-    rf"(?P<comparison>\[\[[ \t]+{TEST_COMPARISON}[ \t]+\]\]|\[[ \t]+{TEST_COMPARISON}[ \t]+\]"
-    rf"|test[ \t]+{TEST_COMPARISON}|\(\([ \t]*{ARITHMETIC_COMPARISON}[ \t]*\)\))(?=\s|[;&|]|$)"
-    rf"|{RUNNER_SHELL_TEXT}",
-    re.MULTILINE,
-)
-# Recognize operators split by continuations so unsupported here-documents still give an error.
-RUNNER_REDIRECTIONS = re.compile(
-    r"(?P<here_string><(?:\\\n)*<(?:\\\n)*<)|"
-    r"(?P<here_document><(?:\\\n)*<)|"
-    rf"{RUNNER_SHELL_TEXT}|(?P<newline>\n)",
-    re.MULTILINE,
-)
-RUNNER_QUOTED_DELIMITER = re.compile(r"""[ \t]*(?:'([^'\\\n]+)'|"([^"\\\n]+)")(?=[ \t\n;&|<>()]|$)""")
 CAP_OVERRIDE = re.compile(r"MAXPATHS=([0-9]+)")
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 DECORATED_STATEMENTS = (*FUNCTIONS, ast.ClassDef)
@@ -245,47 +222,11 @@ def read_selection(path, label="selection"):
     return selected
 
 
-def runner_without_heredoc_bodies(script):
-    active = []
-    start = position = 0
-    delimiter = None
-    while token := RUNNER_REDIRECTIONS.search(script, position):
-        position = token.end()
-        if token["here_document"] is not None:
-            word = RUNNER_QUOTED_DELIMITER.match(script, position)
-            if delimiter is not None or token[0] != "<<" or word is None:
-                raise RunnerCapError("runner contains an unsupported here-document form; cap undetermined")
-            delimiter = word[1] or word[2]
-            position = word.end()
-        elif token["newline"] is not None and delimiter is not None:
-            closing_line = re.compile(rf"^{re.escape(delimiter)}(?:\n|$)", re.MULTILINE).search(script, position)
-            if closing_line is None:
-                break
-            active.append(script[start:position])
-            start = position = closing_line.end()
-            delimiter = None
-    if delimiter is not None:
-        raise RunnerCapError("runner contains an unterminated here-document; cap undetermined")
-    active.append(script[start:])
-    return "".join(active)
-
-
 def runner_cap(runner):
     config = runner.parent / "run.conf"
     try:
         script = runner.read_text(encoding="utf-8")
-        script = runner_without_heredoc_bodies(script)
-        defaults = {
-            int(value)
-            for token in RUNNER_COMPARISONS.finditer(script)
-            if token["comparison"] is not None
-            for value in RUNNER_DEFAULT.findall(token["comparison"])
-        }
-        if not defaults:
-            raise RunnerCapError(f"{runner}: missing ${{MAXPATHS:-N}} default")
-        if len(defaults) > 1:
-            raise RunnerCapError(f"{runner}: conflicting MAXPATHS defaults")
-        cap = defaults.pop()
+        cap = None
         origin = "runner default"
         with config.open(encoding="utf-8", newline="\n") as lines:
             for number, line in enumerate(lines, 1):
@@ -293,8 +234,15 @@ def runner_cap(runner):
                 if match := CAP_OVERRIDE.fullmatch(line):
                     cap = int(match[1])
                     origin = "run.conf"
-                elif "MAXPATHS" in line and not line.lstrip().startswith("#"):
+                elif "MAXPATHS" in line:
                     raise RunnerCapError(f"{config}:{number}: expected MAXPATHS=<digits>")
+        if cap is None:
+            defaults = {int(value) for value in RUNNER_DEFAULT.findall(script)}
+            if not defaults:
+                raise RunnerCapError(f"{runner}: missing ${{MAXPATHS:-N}} default")
+            if len(defaults) > 1:
+                raise RunnerCapError(f"{runner}: conflicting MAXPATHS defaults")
+            cap = defaults.pop()
     except (OSError, ValueError, RunnerCapError) as exc:
         raise RunnerCapError(f"cannot determine runner cap: {exc}") from exc
     return cap, origin
@@ -435,6 +383,44 @@ def scope_bindings(node, package=()):
                 yield from scope_bindings(child, package)
 
 
+def imported_attribute_writes(tree, package):
+    """Yield the possible import origins of written receivers in each Python scope."""
+
+    def scan_body(body, enclosing, parameters=(), *, is_class=False):
+        local = defaultdict(set)
+        for name in parameters:
+            local[name] = set()
+        for statement in body:
+            for name, origin in scope_bindings(statement, package):
+                candidates = local[name]
+                if origin is not None:
+                    candidates.add(origin)
+        bindings = {**enclosing, **local}
+        # A class namespace is visible to its body and to headers evaluated there.
+        # The bodies of its methods and nested classes inherit the enclosing scope.
+        for statement in body:
+            yield from visit(statement, bindings, enclosing if is_class else bindings)
+
+    def visit(node, bindings, enclosing):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.value, ast.Name):
+            name = node.value.id
+            for origin in bindings.get(name, ()):
+                yield name, origin
+        for field, value in ast.iter_fields(node):
+            if field == "body" and isinstance(node, DECORATED_STATEMENTS):
+                parameters = (
+                    (arg.arg for arg in ast.iter_child_nodes(node.args) if isinstance(arg, ast.arg)) if isinstance(node, FUNCTIONS) else ()
+                )
+                yield from scan_body(value, enclosing, parameters, is_class=isinstance(node, ast.ClassDef))
+                continue
+            children = value if isinstance(value, list) else (value,)
+            for child in children:
+                if isinstance(child, ast.AST):
+                    yield from visit(child, bindings, enclosing)
+
+    yield from scan_body(tree.body, {})
+
+
 class DefinitionClassifier:
     def __init__(self, tree, package):
         self.package = package
@@ -442,23 +428,19 @@ class DefinitionClassifier:
         self.module_bindings = {}
         self.function_names = set()
         self.decorator_origins = {}
-        self.written_receivers = {
-            node.value.id
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.value, ast.Name)
-        }
+        self.written_imports = set(imported_attribute_writes(tree, package))
+        self.written_modules = {origin for _, origin in self.written_imports}
         for stmt in tree.body:
             for name, origin in scope_bindings(stmt, package):
                 self.module_bindings[name] = None if name in self.module_bindings else origin
 
     def resolve_name(self, name, class_bindings, class_names):
         if name in class_bindings:
-            origin = class_bindings[name]
-            return None if isinstance(origin, str) and name in self.written_receivers else origin
+            return class_bindings[name]
         if name in self.function_names or "*" in self.function_names or "*" in class_bindings or "*" in self.module_bindings:
             return None
         if name in self.module_bindings:
-            return None if name in self.written_receivers else self.module_bindings[name]
+            return self.module_bindings[name]
         if name in BUILTIN_DECORATORS and name not in class_names:
             return f"builtins.{name}"
         return None
@@ -504,8 +486,13 @@ class DefinitionClassifier:
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
             return stmt.value.value is Ellipsis or (docstring and isinstance(stmt.value.value, str))
         if isinstance(stmt, DECORATED_STATEMENTS):
-            origins = tuple(self.decorator_origin(decorator, class_bindings or {}, class_names) for decorator in stmt.decorator_list)
-            self.decorator_origins[stmt] = origins
+            origins = []
+            for decorator in stmt.decorator_list:
+                origin = self.decorator_origin(decorator, class_bindings or {}, class_names)
+                if isinstance(origin, str) and origin.rpartition(".")[0] in self.written_modules:
+                    origin = None
+                origins.append(origin)
+            self.decorator_origins[stmt] = tuple(origins)
             pure = all(origin in PURE_DECORATORS or (origin is PROPERTY_ACCESSOR and isinstance(stmt, FUNCTIONS)) for origin in origins)
             if isinstance(stmt, ast.ClassDef):
                 names = {name for member in stmt.body for name, _ in scope_bindings(member)}
@@ -641,6 +628,7 @@ def scan_source_packages(paths, deleted_modules, read_tip_tree):
 
     packages, imports, raw_bindings = {}, {}, {}
     undecidable = defaultdict(set)
+    lazy_packages = set()
     for package, (path, relative) in modules.items():
         if not relative.endswith("/__init__.py"):
             continue
@@ -663,6 +651,15 @@ def scan_source_packages(paths, deleted_modules, read_tip_tree):
                 if alias.name != "*":
                     names[alias.asname or alias.name].add((module, alias.name, line))
         raw_bindings[package] = names
+        for stmt in tree.body:
+            if isinstance(stmt, FUNCTIONS) and stmt.name == "__getattr__":
+                lazy_packages.add(package)
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                value = stmt.value
+                while isinstance(value, ast.Attribute):
+                    value = value.value
+                if isinstance(value, ast.Name) and value.id in names:
+                    undecidable[package].add((stmt.lineno, "re-export by assignment"))
 
     # Check the importing package after collecting the possible bindings in all initializers.
     bindings = {}
@@ -684,7 +681,7 @@ def scan_source_packages(paths, deleted_modules, read_tip_tree):
                         continue
                 names[name].add((module, symbol, line))
         bindings[package] = names
-    return packages, imports, bindings, undecidable
+    return packages, imports, bindings, undecidable, lazy_packages, modules.keys()
 
 
 def resolve_reexports(bindings, undecidable):
@@ -788,8 +785,9 @@ def ast_test_count(tree):
     return count
 
 
-def scan_tests(repo, tip, paths, touched, origins, unparseable):
+def scan_tests(repo, tip, paths, touched, origins, lazy_packages, tip_modules, unparseable):
     imports, patches, counts, reexports = {}, {}, {}, {}
+    unbound_lazy = defaultdict(set)
     for path in sorted(paths):
         source = git(repo, "show", f"{tip}:{path}")
         tree = parse_python(source, path, unparseable)
@@ -805,6 +803,8 @@ def scan_tests(repo, tip, paths, touched, origins, unparseable):
                 for alias in aliases:
                     if alias.name == "*":
                         continue
+                    if module in lazy_packages and (module, alias.name) not in origins and f"{module}.{alias.name}" not in tip_modules:
+                        unbound_lazy[path].add((module, alias.name))
                     for origin in touched.intersection(origins.get((module, alias.name), ())):
                         reexport_hits.add((module, alias.name, origin))
             if reexport_hits:
@@ -813,7 +813,7 @@ def scan_tests(repo, tip, paths, touched, origins, unparseable):
         if hits:
             patches[path] = hits
         counts[path] = ast_test_count(tree)
-    return imports, patches, counts, reexports
+    return imports, patches, counts, reexports, unbound_lazy
 
 
 def find_importers(imports, patches, reexports, touched):
@@ -851,25 +851,30 @@ def find_importers(imports, patches, reexports, touched):
     return direct, one_hop, conftests
 
 
-def find_package_exec(imports, packages, executing, blocked_by, direct, patch_targets, side_effects):
+def find_package_exec(imports, packages, executing, blocked_by, direct, patch_targets, side_effects, unbound_lazy):
     entries = {}
     blocking = {}
     for path, modules in imports.items():
         if not is_test_file(path):
             continue
         undecidable_routes = modules & blocked_by.keys()
-        if not undecidable_routes and (path in direct or path in patch_targets):
+        lazy_names = unbound_lazy.get(path, ())
+        if not (undecidable_routes or lazy_names) and (path in direct or path in patch_targets):
             continue
         route_packages = modules & executing.keys()
-        if not (route_packages or undecidable_routes):
+        lazy_routes = {package for package, _ in lazy_names}
+        if not (route_packages or undecidable_routes or lazy_routes):
             continue
         entries[path] = " | ".join(
             f"{packages[package]} -> {', '.join(sorted(executing[package]))}" if package in executing else packages[package]
-            for package in sorted(route_packages | undecidable_routes)
+            for package in sorted(route_packages | undecidable_routes | lazy_routes)
         )
         causes = {cause for package in undecidable_routes for cause in blocked_by[package]}
         if causes or any(executing[package] & side_effects for package in route_packages):
             blocking[path] = "BLOCKING" + "".join(f" (undecidable {cause})" for cause in sorted(causes)) + " "
+        if lazy_names:
+            reasons = "".join(f" (lazy name {package}.{name} unbound)" for package, name in sorted(lazy_names))
+            blocking[path] = blocking.get(path, "BLOCKING").rstrip() + reasons + " "
     return entries, blocking
 
 
@@ -1027,19 +1032,25 @@ def check_booking(args):
         print_summary(0, 0, 0, 0, 0, 0, 0, legs_over_cap)
         return 1 if legs_over_cap else 4
 
-    packages, package_imports, bindings, undecidable = scan_source_packages(tip_sources, {sources[path] for path in deleted}, read_tip_tree)
+    packages, package_imports, bindings, undecidable, lazy_packages, tip_modules = scan_source_packages(
+        tip_sources, {sources[path] for path in deleted}, read_tip_tree
+    )
     origins = resolve_reexports(bindings, undecidable)
     for package, constructs in sorted(undecidable.items()):
         for line, construct in sorted(constructs):
             print(f"UNDECIDABLE {package}: {construct} at line {line}")
-    imports, patches, counts, reexports = scan_tests(repo, tip, paths, touched, origins, unparseable)
+    imports, patches, counts, reexports, unbound_lazy = scan_tests(
+        repo, tip, paths, touched, origins, lazy_packages, tip_modules, unparseable
+    )
     for path, error in sorted(unparseable.items()):
         print(f"UNPARSEABLE {path}: {error}")
     direct, one_hop, conftests = find_importers(imports, patches, reexports, touched)
     direct_patches = {path: hits for path, hits in patches.items() if path in direct}
     patch_targets = {path: hits for path, hits in patches.items() if is_test_file(path) and path not in direct}
     executing, blocked_by = executing_packages(package_imports, touched, undecidable)
-    package_exec, blocking = find_package_exec(imports, packages, executing, blocked_by, direct, patch_targets, effects.keys())
+    package_exec, blocking = find_package_exec(
+        imports, packages, executing, blocked_by, direct, patch_targets, effects.keys(), unbound_lazy
+    )
     missing_direct = print_importers("DIRECT", direct, selection, also_patches=direct_patches, reexports=reexports)
     missing_one_hop = print_importers("ONE-HOP", one_hop, selection)
     print_conftests(conftests, selection)
