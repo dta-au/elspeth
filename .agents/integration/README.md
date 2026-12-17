@@ -260,8 +260,11 @@ entry, including in its node suffix, gives exit 2.
 
 `--runner PATH` is required with `--leg`. The checker reads the default from
 active runner lines that compare `$#` with `${MAXPATHS:-N}` using `test`,
-`[ ]`, `[[ ]]` or `(( ))`. It requires at least one such comparison, and all
-defaults must agree. The last exact
+`[ ]`, `[[ ]]` or `(( ))`. Comparisons in here-document bodies are ignored.
+The body opened by `<<WORD`, `<<'WORD'`, `<<"WORD"` or `<<-WORD` ends at the
+first later line that equals `WORD`, after stripping leading tabs for `<<-`.
+An unterminated here-document gives exit 3. The checker requires at least one
+active comparison, and all defaults must agree. The last exact
 `MAXPATHS=<digits>` line in `run.conf` beside the runner overrides the default.
 Every non-comment line containing `MAXPATHS` in `run.conf` must use that exact
 form. A missing or conflicting default, a malformed override, or a missing,
@@ -306,26 +309,30 @@ import of that test package and can serve as a helper.
   DIRECT file shows its hits under DIRECT as `also patches` notes. Missing
   PATCH-TARGET files affect the exit code just like missing DIRECT files.
 - **PACKAGE-EXEC** lists tests whose imports load a source `__init__.py` that
-  imports a touched module, possibly through other source initializers. It
-  excludes DIRECT and PATCH-TARGET files. Each route shows the initializer
-  and the touched modules it reaches. A route that reaches any module with a
-  SIDE-EFFECT change makes the entry `BLOCKING`. A route through an
-  UNDECIDABLE package also blocks, labelled `BLOCKING (undecidable P)` even
-  when the touched module has no side effects. A missing blocking entry gives
-  exit 1 and contributes to `package-exec blocking missing` in the summary.
-  Other PACKAGE-EXEC entries are informational.
+  imports a touched module, possibly through other source initializers. Each
+  route shows the initializer and any touched modules it reaches. A route
+  that reaches a module with a SIDE-EFFECT change makes the entry `BLOCKING`.
+  When any source module is touched, a test that imports an UNDECIDABLE
+  package, a name below it, or an initializer that loads it is labelled
+  `BLOCKING (undecidable P)` even when no route to a touched module is known.
+  This rule also applies to DIRECT and PATCH-TARGET files, which are omitted
+  from PACKAGE-EXEC in other cases. A missing blocking entry gives exit 1 and
+  contributes to `package-exec blocking missing` in the summary. Other
+  PACKAGE-EXEC entries are informational.
 
 DIRECT, ONE-HOP, PATCH-TARGET and PACKAGE-EXEC show booked and unbooked
 entries and counts by area. `MISSING` marks the unbooked entries.
 
 SIDE-EFFECT compares the top-level statements at the merge-base and TIP as
 multisets. Each identity combines an AST dump without locations and the
-tuple of decorator origins resolved in that ref's file. An absent file
-contributes no statements. Moving a statement preserves its match. Changing
-its AST or a decorator's origin removes the old statement and adds the new
-one. `SIDE-EFFECT` reports each changed side effect with its kind and line on TIP for
-additions or the merge-base for removals. `SIDE-EFFECT MODULES` counts touched
-modules with at least one such statement.
+identities of its decorators in that ref's file. Each decorator uses its
+resolved origin when known. An unresolved decorator uses the AST dumps of all
+top-level statements that bind its root name, in source order. An absent file
+contributes no statements. Moving a statement preserves its match when its
+identity stays the same. Changing the identity removes the old statement and
+adds the new one. `SIDE-EFFECT` reports each changed side effect with its kind
+and line on TIP for additions or the merge-base for removals.
+`SIDE-EFFECT MODULES` counts touched modules with at least one such statement.
 
 The checker treats statements that only bind names under these rules as
 definitions.
@@ -351,6 +358,8 @@ expression statements, `with`, `assert`, `raise` and `match`.
 A decorator is checked by its expression, or by its callee for a call such
 as `@dataclass(frozen=True)`. The checker resolves imports and aliases in
 the module's own file on the side of the diff where the statement occurs.
+It resolves relative imports from the file's source package to absolute
+origins.
 Only these origins are pure.
 
 - `dataclasses.dataclass`
@@ -364,14 +373,15 @@ Only these origins are pure.
 
 For example, `from dataclasses import dataclass as dc` gives `@dc` the origin
 `dataclasses.dataclass`. `import functools as ft` gives `@ft.wraps` the origin
-`functools.wraps`. A module name bound more than once or bound by something
-other than an import has no import origin. A star import leaves module
-origins uncertain. A bare builtin is available when the name is unbound
-throughout the module and the enclosing class body. An assignment, augmented
-assignment, `del` or `for` target that modifies an attribute of an import-bound
-name anywhere in the file makes every decorator resolved through that name
-unresolvable. Unresolved decorators and decorators from other origins make
-the decorated statement a side effect.
+`functools.wraps`. In a file in `package`, `from .first import register` gives
+`@register` the origin `package.first.register`. A module name bound more
+than once or bound by something other than an import has no import origin.
+A star import leaves module origins uncertain. A bare builtin is available
+when the name is unbound throughout the module and the enclosing class body.
+An assignment, augmented assignment, `del` or `for` target that modifies an
+attribute of an import-bound name anywhere in the file makes every decorator
+resolved through that name unresolvable. Unresolved decorators and decorators
+from other origins make the decorated statement a side effect.
 
 A method's `@x.setter`, `@x.getter` or `@x.deleter` is pure when an earlier
 method in the same class bound `x` using pure `property`, with no intervening

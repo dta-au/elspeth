@@ -770,10 +770,36 @@ def c_star_initializer(tool, d):
         and "SIDE-EFFECT MODULES: 0" in result.stdout.splitlines()
         and section(result.stdout, "DIRECT") == ["DIRECT: 0"]
         and f"  BLOCKING (undecidable example) MISSING {test} -> {initializer} -> example.alpha" in entries
-        and f"  BLOCKING (undecidable example) MISSING {upstream} -> src/gateway/__init__.py -> example.alpha" in entries
+        and f"  BLOCKING (undecidable example) (undecidable idle) MISSING {upstream} -> src/gateway/__init__.py -> example.alpha" in entries
         and result.stdout.rstrip().endswith(", package-exec blocking missing 2, legs over cap 0")
     )
     return outcome(result, result.returncode == 1 and ok)
+
+
+def c_undecidable_without_touch_route(tool, d):
+    repo, _, _ = fixture_repo(d)
+    initializer = "src/api/__init__.py"
+    plugin = "src/backend/plugin.py"
+    test = "tests/unit/test_api.py"
+    write(repo, "src/backend/__init__.py", '__all__ = ["plugin"]\n')
+    write(repo, initializer, "from backend import *\n")
+    write(repo, plugin, "value = 1\n")
+    write(repo, test, "from api import plugin\n")
+    base = commit(repo, "expose the plugin through a star import")
+    write(repo, plugin, "value = 2\n")
+    tip = commit(repo, "change only the plugin")
+    missing = run(tool, repo, base, tip)
+    booked = run(tool, repo, base, tip, (test,))
+    ok = (
+        missing.returncode == 1
+        and booked.returncode == 0
+        and "UNDECIDABLE api: star import at line 1" in missing.stdout.splitlines()
+        and section(missing.stdout, "DIRECT") == ["DIRECT: 0"]
+        and f"  BLOCKING (undecidable api) MISSING {test} -> {initializer}" in section(missing.stdout, "PACKAGE-EXEC")
+        and f"  BLOCKING (undecidable api) {test} -> {initializer}" in section(booked.stdout, "PACKAGE-EXEC")
+        and missing.stdout.rstrip().endswith(", package-exec blocking missing 1, legs over cap 0")
+    )
+    return ok, "\n".join(outcome(result, ok)[1] for result in (missing, booked))
 
 
 def c_module_reexports(tool, d):
@@ -869,6 +895,7 @@ def c_reexport_cycle(tool, d):
     result = run(tool, repo, base, tip, (*BOOKED, direct, fallback))
     lines = result.stdout.splitlines()
     direct_entries = section(result.stdout, "DIRECT")
+    package_entries = section(result.stdout, "PACKAGE-EXEC")
     return outcome(
         result,
         result.returncode == 1
@@ -880,8 +907,8 @@ def c_reexport_cycle(tool, d):
         and "    via re-export left.public -> right" in direct_entries
         and f"  {fallback} -> right, values" in direct_entries
         and "    via re-export fallback.public -> values" in direct_entries
-        and f"  BLOCKING (undecidable left) (undecidable right) MISSING {execution} -> src/left/__init__.py -> right"
-        in section(result.stdout, "PACKAGE-EXEC"),
+        and f"  BLOCKING (undecidable left) (undecidable right) {direct} -> src/left/__init__.py -> right" in package_entries
+        and f"  BLOCKING (undecidable left) (undecidable right) MISSING {execution} -> src/left/__init__.py -> right" in package_entries,
     )
 
 
@@ -1084,6 +1111,29 @@ def c_side_effect_decorator_origin(tool, d):
     after = before.replace("from typing import final", "from registry import final")
     result = run(tool, *side_effect_repo(d, before, after), BETA_BOOKED)
     return side_effect_outcome(result, ["ClassDef (decorated) at line 5"])
+
+
+def c_side_effect_relative_decorator_origin(tool, d):
+    before = BETA_DEF + "from .first import register\n@register\nclass Item: pass\n"
+    repo, base, tip = side_effect_repo(d, before, before.replace(".first", ".second"))
+    changed = run(tool, repo, base, tip, BETA_BOOKED)
+    ok, detail = side_effect_outcome(changed, ["ClassDef (decorated) at line 5"] * 2)
+    details = [detail]
+    for equivalent in ("..core.first", "elspeth.core.first"):
+        write(repo, BETA, before.replace(".first", equivalent))
+        tip = commit(repo, "spell the original decorator import differently")
+        unchanged = run(tool, repo, base, tip, BETA_BOOKED)
+        unchanged_ok, unchanged_detail = side_effect_outcome(unchanged, [])
+        ok = ok and unchanged_ok
+        details.append(unchanged_detail)
+    return ok, "\n".join(details)
+
+
+def c_side_effect_unresolved_decorator_binding(tool, d):
+    before = BETA_DEF + "register = make_a()\nregister = make_default()\n@register\nclass Item: pass\n"
+    after = before.replace("make_a", "make_b")
+    result = run(tool, *side_effect_repo(d, before, after), BETA_BOOKED)
+    return side_effect_outcome(result, ["ClassDef (decorated) at line 6"] * 2)
 
 
 def c_side_effect_written_receiver(tool, d):
@@ -1309,6 +1359,35 @@ def c_leg_no_active_default(tool, d):
     return ok, "\n".join(outcome(result, ok)[1] for result in (commented, unrelated))
 
 
+def c_leg_heredoc_default(tool, d):
+    repo = fixture_repo(d)
+    leg = write_leg(d, "leg.txt", BOOKED)
+    active_check = '[ $# -le "$MAXPATHS" ] || refuse "too many paths"\n'
+    body = '[ $# -le "${MAXPATHS:-60}" ]\n'
+    details = []
+    for opener, closer in (("<<'END'", "END"), ('<<"END"', "END"), ("<<END", "END"), ("<<-END", "\tEND")):
+        runner = fixture_runner(d, script=f"cat {opener}\n{body}{closer}\n{active_check}")
+        result = run(tool, *repo, None, legs=(leg,), runner=runner)
+        ok, detail = outcome(result, result.returncode == 3 and "missing ${MAXPATHS:-N} default" in result.stderr)
+        details.append(detail)
+        if not ok:
+            return False, "\n".join(details)
+    script = f'printf "%s\\n" "<<IGNORED" # <<COMMENT\ncat <<FIRST <<- \'SECOND\'\nFIRST\n\t{body}\tSECOND\n{RUNNER_TEXT}'
+    runner = fixture_runner(d, config="# Use the runner default\n", script=script)
+    result = run(tool, *repo, None, legs=(leg,), runner=runner)
+    ok, detail = outcome(result, result.returncode == 0 and "RUNNER CAP: 40 (from runner default)" in result.stdout.splitlines())
+    details.append(detail)
+    return ok, "\n".join(details)
+
+
+def c_leg_unterminated_heredoc(tool, d):
+    repo = fixture_repo(d)
+    leg = write_leg(d, "leg.txt", BOOKED)
+    runner = fixture_runner(d, script=RUNNER_TEXT + "cat <<-END\n END\n\tEND \n")
+    result = run(tool, *repo, None, legs=(leg,), runner=runner)
+    return outcome(result, result.returncode == 3 and "unterminated here-document" in result.stderr)
+
+
 def c_leg_runner_defaults(tool, d):
     repo = fixture_repo(d)
     leg = write_leg(d, "leg.txt", BOOKED)
@@ -1387,6 +1466,7 @@ CONTROLS = {
         c_untouched_name,
         c_package_exec_information,
         c_star_initializer,
+        c_undecidable_without_touch_route,
         c_module_reexports,
         c_unaliased_module_reexports,
         c_shadowing_submodule,
@@ -1397,6 +1477,8 @@ CONTROLS = {
         c_side_effect_type_alias,
         c_side_effect_decorator_ref,
         c_side_effect_decorator_origin,
+        c_side_effect_relative_decorator_origin,
+        c_side_effect_unresolved_decorator_binding,
         c_side_effect_written_receiver,
         c_side_effect_removed,
         c_side_effect_moved,
@@ -1416,6 +1498,8 @@ CONTROLS = {
         c_leg_missing_runner,
         c_leg_non_utf8,
         c_leg_no_active_default,
+        c_leg_heredoc_default,
+        c_leg_unterminated_heredoc,
         c_leg_runner_defaults,
         c_leg_without_runner,
     )
@@ -1451,7 +1535,12 @@ MUTANTS = [
     ),
     ("two-dot diff", "{base}...{tip}", "{base}..{tip}", "c_merge_base"),
     ("nothing to check passes", "return 1 if legs_over_cap else 4", "return 1 if legs_over_cap else 0", "c_nothing_touched"),
-    ("drop relative import resolution", "            if node.level:", "            if False:", "c_relative_import"),
+    (
+        "drop relative import resolution",
+        "            module = from_import_module(node, package)",
+        "            module = node.module if not node.level else None",
+        "c_relative_import",
+    ),
     (
         "search patch targets as text",
         "        hits = find_patch_hits(tree, touched)",
@@ -1536,7 +1625,12 @@ MUTANTS = [
         "c_helper_and_conftest_patches",
     ),
     ("ignore implicit initializers", "via.add(initializer)", "pass", "c_implicit_initializers"),
-    ("skip relative imports with one dot", "            if node.level:", "            if node.level > 1:", "c_relative_same_package"),
+    (
+        "skip relative imports with one dot",
+        "            module = from_import_module(node, package)",
+        "            module = from_import_module(node, package) if node.level != 1 else None",
+        "c_relative_same_package",
+    ),
     ("allow empty selections", "    if not selected:\n", "    if False:\n", "c_empty_selection"),
     (
         "validate only the entire node suffix",
@@ -1641,6 +1735,12 @@ MUTANTS = [
         "c_star_initializer",
     ),
     (
+        "require recorded reach for undecidable packages",
+        "    pending = [(package, package) for package in undecidable]",
+        "    pending = [(package, package) for package in undecidable if reached[package] or package in touched]",
+        "c_undecidable_without_touch_route",
+    ),
+    (
         "promote only routes to side effects",
         "        if causes or any(executing[package] & side_effects for package in route_packages):",
         "        if any(executing[package] & side_effects for package in route_packages):",
@@ -1710,6 +1810,18 @@ MUTANTS = [
         "c_side_effect_decorator_origin",
     ),
     (
+        "leave relative decorator imports unresolved",
+        "        module = from_import_module(node, package)\n        for alias in node.names:",
+        "        module = node.module if not node.level else None\n        for alias in node.names:",
+        "c_side_effect_relative_decorator_origin",
+    ),
+    (
+        "compare unresolved decorators without their bindings",
+        "                origin if origin is not None else classifier.unresolved_decorator_identity(decorator)",
+        "                origin",
+        "c_side_effect_unresolved_decorator_binding",
+    ),
+    (
         "trust imported decorator receivers after attribute writes",
         "return None if name in self.written_receivers else self.module_bindings[name]",
         "return self.module_bindings[name]",
@@ -1765,6 +1877,18 @@ MUTANTS = [
         "        }",
         "        defaults = {int(value) for value in RUNNER_DEFAULT.findall(script)}",
         "c_leg_no_active_default",
+    ),
+    (
+        "scan runner here-document bodies for defaults",
+        "        script = skip_runner_heredocs(script)",
+        "        pass",
+        "c_leg_heredoc_default",
+    ),
+    (
+        "accept an unterminated runner here-document",
+        '                    raise RunnerCapError(f"unterminated here-document for {word!r}")',
+        '                    return "".join(active)',
+        "c_leg_unterminated_heredoc",
     ),
     (
         "assume a cap when a runner input is missing",
