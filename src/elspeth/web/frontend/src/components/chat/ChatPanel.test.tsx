@@ -3769,13 +3769,47 @@ describe("ChatPanel jump-to-latest pill (elspeth-4ad68a3769)", () => {
     expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "smooth" });
   });
 
-  it("scrolls smoothly when the jump-to-latest button is clicked", () => {
+  it("follows instantly when a switched-to session with a turn in progress loads its messages", () => {
     const { scroll } = renderScrolledUpPanel();
     const scrollTo = vi.spyOn(scroll, "scrollTo");
+    (useComposer as ReturnType<typeof vi.fn>).mockReturnValue({
+      sendMessage: vi.fn(),
+      retryMessage: vi.fn(),
+      isComposing: true,
+      compositionState: null,
+      error: null,
+    });
+
+    // The store publishes the switch with an empty transcript and the turn in progress, then the messages.
+    act(() => {
+      useSessionStore.setState({
+        activeSessionId: "session-2",
+        sessions: [session, { ...session, id: "session-2" }],
+        messages: [],
+      });
+    });
+    scrollTo.mockClear();
+    act(() => {
+      useSessionStore.setState({
+        messages: [{ ...message("user-2", "user", "Check the pipeline"), session_id: "session-2" }],
+      });
+    });
+
+    expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "auto" });
+  });
+
+  it("scrolls smoothly when the jump-to-latest button is clicked", () => {
+    const { scroll } = renderScrolledUpPanel();
+    const pillShownAtCall: boolean[] = [];
+    const scrollTo = vi.spyOn(scroll, "scrollTo").mockImplementation(() => {
+      pillShownAtCall.push(screen.queryByRole("button", { name: "Scroll to bottom" }) !== null);
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Scroll to bottom" }));
 
+    // The click scrolls while the pill is still shown; the follow after the pill clears comes later.
     expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "smooth" });
+    expect(pillShownAtCall[0]).toBe(true);
   });
 
   it("scrolls the transcript BY NAME, never by walking ancestors", () => {

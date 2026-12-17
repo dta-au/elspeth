@@ -557,8 +557,10 @@ export function ChatPanelContent({
     if (messages.length === 0 && !isComposing) return;
     if (showScrollButton) return;
     // Jump on the first follow so scroll events never see an in-between offset.
+    // A switch to a session with a turn in progress publishes an empty transcript
+    // before its messages load, so only a follow with messages ends the jump.
     scrollTranscriptToEnd(instantFollowPendingRef.current ? "auto" : preferredScrollBehavior());
-    instantFollowPendingRef.current = false;
+    if (messages.length > 0) instantFollowPendingRef.current = false;
   }, [activeSessionId, messages, isComposing, showScrollButton, scrollTranscriptToEnd]);
 
   // Return focus to input when composing ends only if focus stayed in the
