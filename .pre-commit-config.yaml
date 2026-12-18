@@ -201,7 +201,8 @@ repos:
         # scripts/trust_tier_ratchet.py runs the same rule with the
         # same arguments over the working tree and over `git archive HEAD`
         # (HEAD's rule code, src and allowlists together) and fails only when
-        # the commit ADDS a failing finding HEAD does not carry, comparing
+        # the commit ADDS a failing finding HEAD does not carry (during a
+        # merge: that no parent carries, per-key maximum), comparing
         # line-insensitive (path, rule, message) keys as a multiset. This is
         # AGENTS.md's own obligation ("compare the corpus before and after your
         # change, not to zero") made executable. CI does not run the signed
@@ -227,9 +228,11 @@ repos:
         # (pass_filenames: false, scans --root src/elspeth regardless of which
         # file triggered it); the `files` regex is purely the trigger condition
         # and matches every sibling policy gate above (freeze-guards,
-        # audit-evidence, composer-policy, plugin-contract). Per the header
-        # contract, src/elspeth/*.py edits are intentionally CI-covered, not a
-        # local trigger here. See issue elspeth-d3877f9262.
+        # audit-evidence, composer-policy, plugin-contract). src/elspeth/*.py
+        # edits are not a local trigger here, and CI does not run this rule
+        # either: a source change is compared before and after, keyless, in the
+        # change's handoff and again by the integrator's lint compare on the
+        # merged tree at landing. See issue elspeth-d3877f9262.
         files: ^(config/cicd/enforce_tier_model/|elspeth-lints/src/elspeth_lints/rules/trust_tier/)
         pass_filenames: false
 
