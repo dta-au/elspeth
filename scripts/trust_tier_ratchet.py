@@ -8,9 +8,10 @@ as a pre-commit entry it therefore refuses every commit that touches its
 trigger paths, including commits that strictly shrink the corpus. This script
 is the hook's entry instead. It runs the same rule with the same arguments and
 environment twice -- over the tree pre-commit is about to commit and over
-``git archive HEAD`` -- and fails only when the commit would ADD a failing
-finding that HEAD does not already carry. The CLI remains available for
-operator verification; CI does not run the signed trust-tier check.
+``git archive HEAD`` (plus once per merged parent during a merge, below) -- and
+fails only when the commit would ADD a failing finding that HEAD does not
+already carry. The CLI remains available for operator verification; CI does
+not run the signed trust-tier check.
 
 Findings are compared as a multiset of line-insensitive keys
 ``(path, rule id, message)``. Line and column numbers move under unrelated
@@ -22,7 +23,20 @@ appear in the counts but never gate.
 The HEAD run extracts ``git archive HEAD`` into a temporary directory and puts
 that copy's ``elspeth-lints/src`` on ``PYTHONPATH``, so it sees HEAD's rule
 code, HEAD's ``src/elspeth`` and HEAD's allowlists together; the import path is
-verified before the rule runs. The working-tree side is whatever is on disk:
+verified before the rule runs.
+
+While a merge is in progress (the repository has a ``MERGE_HEAD``, located with
+``git rev-parse --git-path MERGE_HEAD`` so linked worktrees work), HEAD is only
+the first parent, and a finding the merged branch already carries is not new.
+The baseline is then every parent: HEAD plus each commit listed in
+``MERGE_HEAD`` (more than one for an octopus merge). Each parent is exported
+and scanned on its own exactly as HEAD is, and a key counts as added only when
+the working tree carries it more times than EVERY parent does: the baseline is
+the per-key maximum over the parents, never their sum. A ``MERGE_HEAD`` that is
+empty or lists anything but full object ids of existing commits stops the
+ratchet without a verdict; it never falls back to HEAD alone.
+
+The working-tree side is whatever is on disk:
 the repo-local dispatcher runs pre-commit without stashing, so unstaged edits
 are visible here exactly as they are to every sibling whole-repo hook.
 
@@ -38,6 +52,7 @@ import argparse
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -53,6 +68,8 @@ LINTS_SOURCE_ROOT = "elspeth-lints/src"
 VERIFY_MODE_ENV = "ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE"
 VERIFY_MODE = "shape-only-when-key-missing"
 NON_GATING_SEVERITY = "note"
+# A full object id: SHA-1 (40 hex digits) or SHA-256 (64) repositories.
+FULL_OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 FindingKey = tuple[str, str, str]
 
@@ -89,7 +106,11 @@ class FindingRecord:
 
 @dataclass(frozen=True, slots=True)
 class AddedKey:
-    """A key whose staged multiplicity exceeds HEAD's, with every staged occurrence."""
+    """A key whose staged multiplicity exceeds the baseline's, with every staged occurrence.
+
+    ``head_multiplicity`` is the baseline's multiplicity: HEAD's, or during a
+    merge the maximum over the parents.
+    """
 
     head_multiplicity: int
     staged_multiplicity: int
@@ -97,8 +118,24 @@ class AddedKey:
 
 
 @dataclass(frozen=True, slots=True)
+class MergeParentCount:
+    """Corpus size of one ``MERGE_HEAD`` parent, scanned from its own export."""
+
+    sha: str
+    gating_count: int
+    note_count: int
+
+
+@dataclass(frozen=True, slots=True)
 class RatchetResult:
-    """Outcome of comparing the staged corpus against HEAD's."""
+    """Outcome of comparing the staged corpus against the baseline.
+
+    Without a merge the baseline is HEAD's corpus. During a merge
+    ``head_count``/``head_notes`` still describe HEAD (the first parent),
+    ``merge_parents`` describes each ``MERGE_HEAD`` parent, ``baseline_count``
+    is the size of the per-key maximum over all parents, and ``removed_count``
+    counts baseline occurrences the staged tree no longer carries.
+    """
 
     head_count: int
     staged_count: int
@@ -106,6 +143,8 @@ class RatchetResult:
     staged_notes: int
     added: tuple[AddedKey, ...]
     removed_count: int
+    baseline_count: int
+    merge_parents: tuple[MergeParentCount, ...] = ()
 
     @property
     def added_count(self) -> int:
@@ -116,17 +155,37 @@ class RatchetResult:
         return 1 if self.added else 0
 
 
-def compare_corpora(head: Sequence[FindingRecord], staged: Sequence[FindingRecord]) -> RatchetResult:
-    """Staged gating findings must be a sub-multiset of HEAD's; anything in surplus is added."""
-    head_gating = [finding for finding in head if finding.gates]
-    staged_gating = [finding for finding in staged if finding.gates]
-    head_keys = Counter(finding.key for finding in head_gating)
+def _gating(findings: Sequence[FindingRecord]) -> list[FindingRecord]:
+    return [finding for finding in findings if finding.gates]
+
+
+def compare_corpora(
+    head: Sequence[FindingRecord],
+    staged: Sequence[FindingRecord],
+    *,
+    merge_parents: Sequence[tuple[str, Sequence[FindingRecord]]] = (),
+) -> RatchetResult:
+    """Staged gating findings must be a sub-multiset of the baseline; anything in surplus is added.
+
+    The baseline is HEAD's gating corpus or, when ``merge_parents`` lists the
+    ``MERGE_HEAD`` parents as ``(sha, findings)``, the per-key maximum over HEAD
+    and every one of them: a key is added only when the staged tree carries it
+    more times than every parent does.
+    """
+    head_gating = _gating(head)
+    staged_gating = _gating(staged)
+    baseline = Counter(finding.key for finding in head_gating)
+    parent_counts: list[MergeParentCount] = []
+    for sha, findings in merge_parents:
+        parent_gating = _gating(findings)
+        baseline |= Counter(finding.key for finding in parent_gating)
+        parent_counts.append(MergeParentCount(sha=sha, gating_count=len(parent_gating), note_count=len(findings) - len(parent_gating)))
     staged_keys = Counter(finding.key for finding in staged_gating)
-    surplus = staged_keys - head_keys
-    deficit = head_keys - staged_keys
+    surplus = staged_keys - baseline
+    deficit = baseline - staged_keys
     added = tuple(
         AddedKey(
-            head_multiplicity=head_keys[key],
+            head_multiplicity=baseline[key],
             staged_multiplicity=staged_keys[key],
             occurrences=tuple(finding for finding in staged_gating if finding.key == key),
         )
@@ -139,11 +198,43 @@ def compare_corpora(head: Sequence[FindingRecord], staged: Sequence[FindingRecor
         staged_notes=len(staged) - len(staged_gating),
         added=added,
         removed_count=sum(deficit.values()),
+        baseline_count=sum(baseline.values()),
+        merge_parents=tuple(parent_counts),
     )
+
+
+ADVICE_LINE = "Remove the new finding or, for an honest Tier-3 boundary, stage it for the judge; never hand-edit an allowlist signature."
+
+
+def _format_merge_report(result: RatchetResult, *, head_sha: str) -> str:
+    """The merge verdict: names every parent and says the baseline is their per-key maximum."""
+    merge_names = ", ".join(f"MERGE_HEAD {parent.sha}" for parent in result.merge_parents)
+    lines = [
+        f"trust-tier ratchet: working tree vs HEAD {head_sha} and {merge_names}; baseline is the per-key maximum over the parents",
+        f"  parent HEAD {head_sha}: gating {result.head_count}, note {result.head_notes}",
+        *(f"  parent MERGE_HEAD {parent.sha}: gating {parent.gating_count}, note {parent.note_count}" for parent in result.merge_parents),
+        (
+            f"  gating findings: baseline {result.baseline_count}, staged {result.staged_count}, "
+            f"added {result.added_count}, removed {result.removed_count}"
+        ),
+        f"  note findings (never gate): staged {result.staged_notes}",
+    ]
+    if not result.added:
+        lines.append("OK: the staged tree adds no trust-tier finding relative to the merge parents.")
+        return "\n".join(lines) + "\n"
+    lines.append(f"FAIL: the staged tree adds {result.added_count} trust-tier finding(s) relative to every merge parent:")
+    for entry in result.added:
+        if entry.head_multiplicity:
+            lines.append(f"  (key already present {entry.head_multiplicity}x in the parent baseline, {entry.staged_multiplicity}x staged)")
+        lines.extend(f"+ {finding.render()}" for finding in entry.occurrences)
+    lines.append(ADVICE_LINE)
+    return "\n".join(lines) + "\n"
 
 
 def format_report(result: RatchetResult, *, head_sha: str) -> str:
     """Human-readable verdict: counts first, then every added finding verbatim."""
+    if result.merge_parents:
+        return _format_merge_report(result, head_sha=head_sha)
     lines = [
         f"trust-tier ratchet: working tree vs HEAD {head_sha}",
         (
@@ -160,9 +251,7 @@ def format_report(result: RatchetResult, *, head_sha: str) -> str:
         if entry.head_multiplicity:
             lines.append(f"  (key already present {entry.head_multiplicity}x in HEAD, {entry.staged_multiplicity}x staged)")
         lines.extend(f"+ {finding.render()}" for finding in entry.occurrences)
-    lines.append(
-        "Remove the new finding or, for an honest Tier-3 boundary, stage it for the judge; never hand-edit an allowlist signature."
-    )
+    lines.append(ADVICE_LINE)
     return "\n".join(lines) + "\n"
 
 
@@ -264,17 +353,71 @@ def run_tier_model_check(tree_root: Path, *, python: str) -> tuple[list[FindingR
     return parse_findings(completed.stdout, tree_root=tree_root), completed.stderr
 
 
-def export_head(repo_root: Path, destination: Path) -> str:
-    """Extract ``git archive HEAD`` into ``destination``; return HEAD's sha."""
-    head = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
-    if head.returncode != 0:
-        raise RatchetError(f"git rev-parse HEAD failed in {repo_root}:\n{head.stderr}")
-    archive = subprocess.run(["git", "-C", str(repo_root), "archive", "--format=tar", "HEAD"], capture_output=True, check=False)
+def export_revision(repo_root: Path, revision: str, destination: Path) -> str:
+    """Extract ``git archive <revision>`` into ``destination``; return the sha the revision names."""
+    resolved = subprocess.run(["git", "-C", str(repo_root), "rev-parse", revision], capture_output=True, text=True, check=False)
+    if resolved.returncode != 0:
+        raise RatchetError(f"git rev-parse {revision} failed in {repo_root}:\n{resolved.stderr}")
+    sha = resolved.stdout.strip()
+    archive = subprocess.run(["git", "-C", str(repo_root), "archive", "--format=tar", sha], capture_output=True, check=False)
     if archive.returncode != 0:
-        raise RatchetError(f"git archive HEAD failed in {repo_root}:\n{archive.stderr.decode(errors='replace')}")
+        raise RatchetError(f"git archive {revision} failed in {repo_root}:\n{archive.stderr.decode(errors='replace')}")
     with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
         tar.extractall(destination, filter="data")
-    return head.stdout.strip()
+    return sha
+
+
+def export_head(repo_root: Path, destination: Path) -> str:
+    """Extract ``git archive HEAD`` into ``destination``; return HEAD's sha."""
+    return export_revision(repo_root, "HEAD", destination)
+
+
+def merge_head_shas(repo_root: Path) -> tuple[str, ...]:
+    """The commits ``MERGE_HEAD`` lists, or ``()`` when no merge is in progress.
+
+    The file is located with ``git rev-parse --git-path`` so a linked worktree's
+    own git dir is used. A present file that is empty, unreadable or lists
+    anything but full object ids of existing commits raises ``RatchetError``:
+    the ratchet never falls back to HEAD alone while a merge is in progress.
+    """
+    located = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--git-path", "MERGE_HEAD"], capture_output=True, text=True, check=False
+    )
+    if located.returncode != 0:
+        raise RatchetError(f"git rev-parse --git-path MERGE_HEAD failed in {repo_root}:\n{located.stderr}")
+    merge_head = Path(located.stdout.rstrip("\n"))
+    if not merge_head.is_absolute():
+        merge_head = repo_root / merge_head
+    try:
+        content = merge_head.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RatchetError(f"cannot read {merge_head}: {exc}") from exc
+    shas = tuple(content.splitlines())
+    if not shas:
+        raise RatchetError(f"{merge_head} is empty; cannot establish the merge baseline")
+    for sha in shas:
+        if FULL_OBJECT_ID.fullmatch(sha) is None:
+            raise RatchetError(f"{merge_head} lists {sha!r}, which is not a full object id")
+        verified = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if verified.returncode != 0 or verified.stdout.strip() != sha:
+            raise RatchetError(f"{merge_head} lists {sha}, which is not a commit in {repo_root}")
+    return shas
+
+
+def _scan_revision(repo_root: Path, revision: str, tree: Path, *, python: str) -> tuple[str, list[FindingRecord]]:
+    """Export one revision into ``tree`` and run the rule over it with its own rule code, src and allowlists."""
+    tree.mkdir()
+    sha = export_revision(repo_root, revision, tree)
+    verify_lints_import_path(tree, python=python)
+    findings, _stderr = run_tier_model_check(tree, python=python)
+    return sha, findings
 
 
 def _repo_root_from_cwd() -> Path:
@@ -285,21 +428,27 @@ def _repo_root_from_cwd() -> Path:
 
 
 def ratchet(repo_root: Path, *, python: str) -> tuple[RatchetResult, str]:
-    """Run both sides and compare; returns the result and HEAD's sha."""
+    """Scan the baseline and the working tree and compare; returns the result and HEAD's sha.
+
+    The baseline is HEAD, plus every ``MERGE_HEAD`` parent while a merge is in progress.
+    """
+    merge_shas = merge_head_shas(repo_root)
     with tempfile.TemporaryDirectory(prefix="trust-tier-ratchet-head-") as scratch:
-        head_tree = Path(scratch) / "head"
-        head_tree.mkdir()
-        head_sha = export_head(repo_root, head_tree)
-        verify_lints_import_path(head_tree, python=python)
-        head_findings, _head_stderr = run_tier_model_check(head_tree, python=python)
+        head_sha, head_findings = _scan_revision(repo_root, "HEAD", Path(scratch) / "head", python=python)
+        merge_parents = [
+            _scan_revision(repo_root, sha, Path(scratch) / f"merge-head-{index}", python=python)
+            for index, sha in enumerate(merge_shas, start=1)
+        ]
     verify_lints_import_path(repo_root, python=python)
     staged_findings, staged_stderr = run_tier_model_check(repo_root, python=python)
     sys.stderr.write(staged_stderr)
-    return compare_corpora(head_findings, staged_findings), head_sha
+    return compare_corpora(head_findings, staged_findings, merge_parents=merge_parents), head_sha
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Fail only when the staged tree adds a trust-tier finding HEAD does not have.")
+    parser = argparse.ArgumentParser(
+        description="Fail only when the staged tree adds a trust-tier finding HEAD (during a merge: every parent) does not have."
+    )
     parser.add_argument("--repo-root", type=Path, default=None, help="Repository root (default: git rev-parse --show-toplevel)")
     parser.add_argument("--python", default=sys.executable, help="Interpreter for both lint runs (default: this one)")
     args = parser.parse_args(argv)
