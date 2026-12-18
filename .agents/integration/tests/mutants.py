@@ -311,6 +311,12 @@ MUT = [
         'if r["word"] != "DELETED" and not (r["word"] == "PRE-REGISTERED" and r["sha"] is None):',
         'if r["word"] != "DELETED":',
     ),
+    (
+        "M58 own drift measure skips a pre-registered row that records a sha",
+        "K40b-pre-registered-row-with-a-sha-and-no-branch-is-B-only",
+        'if r["word"] != "DELETED" and not (r["word"] == "PRE-REGISTERED" and r["sha"] is None):',
+        'if r["word"] != "DELETED" and not (r["word"] == "PRE-REGISTERED"):',
+    ),
 ]
 
 # (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"
