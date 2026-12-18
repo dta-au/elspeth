@@ -305,6 +305,12 @@ MUT = [
         'missing = [s for s in "PABCDEFGMI" if s not in sections]',
         'missing = [s for s in "PABCDEFMI" if s not in sections]',
     ),
+    (
+        "M57 own drift measure counts a pre-registered row with no sha",
+        "K40a-pre-registered-row-with-no-sha-and-no-branch-is-not-drift",
+        'if r["word"] != "DELETED" and not (r["word"] == "PRE-REGISTERED" and r["sha"] is None):',
+        'if r["word"] != "DELETED":',
+    ),
 ]
 
 # (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"

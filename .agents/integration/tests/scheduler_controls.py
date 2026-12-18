@@ -686,6 +686,14 @@ def _(c):
     return (has(c, "DRIFT-B:fix/gone") and not has(c, "DRIFT-DISAGREE")), f"rc={rc} open={c.open_keys()}"
 
 
+@case("K40a-pre-registered-row-with-no-sha-and-no-branch-is-not-drift")
+def _(c):
+    c.reg_kw = {"extra_s2": "| fix/pre | — | PRE-REGISTERED (12:00:00, A): NOT CREATED. Cut later | WP-ALPHA | A | n | - |\n"}
+    rc = c.run()
+    drift = sorted(k for k in c.alerts if k.startswith("DRIFT"))
+    return rc == 0 and drift == [], f"rc={rc} drift={drift} open={c.open_keys()}"
+
+
 @case("K41-tip-move-on-flying-row-is-info")
 def _(c):
     c.reg_kw = {

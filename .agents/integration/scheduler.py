@@ -875,7 +875,8 @@ def measure(a, now):
             for r in s2 + s3:
                 n = r["branch"]
                 if n not in heads:
-                    if r["word"] != "DELETED":
+                    # as branch-drift: a PRE-REGISTERED row with no sha is not yet created (I, not B)
+                    if r["word"] != "DELETED" and not (r["word"] == "PRE-REGISTERED" and r["sha"] is None):
                         mine["B"].add(n)
                 elif r["word"] == "DELETED":
                     mine["F"].add(n)
