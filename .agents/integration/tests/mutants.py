@@ -418,6 +418,18 @@ DRIFT_MUT = [
         '"--untracked-files=all"',
         '"--untracked-files=no"',
     ),
+    (
+        "DM19 a pre-registered row with no branch is drift",
+        "D03a-pre-registered-row-with-no-sha-and-no-branch-is-information",
+        'if word == "PRE-REGISTERED" and s is None:',
+        "if False:",
+    ),
+    (
+        "DM20 a pre-registered row with a sha and no branch is information",
+        "D03b-pre-registered-row-with-a-sha-and-no-branch-is-in-B",
+        'if word == "PRE-REGISTERED" and s is None:',
+        'if word == "PRE-REGISTERED":',
+    ),
 ]
 
 # (name, control case in checkins_controls.py, anchor in checkins.py, replacement)
