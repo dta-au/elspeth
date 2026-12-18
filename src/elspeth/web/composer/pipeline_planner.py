@@ -830,8 +830,10 @@ def _carries_hatch_passthrough_failure(exc: BaseException) -> bool:
 
     This covers integrity failures, lost ownership, and committed admission refusals.
     """
-    failure_types = (AuditIntegrityError, ComposerAdmissionRefused, SessionOperationFenceLost, ComposerOperationFenceLost)
-    return isinstance(exc, failure_types) or any(isinstance(leaf, failure_types) for leaf in required_failure_leaves(exc))
+    return isinstance(exc, (AuditIntegrityError, ComposerAdmissionRefused, SessionOperationFenceLost, ComposerOperationFenceLost)) or any(
+        isinstance(leaf, (AuditIntegrityError, ComposerAdmissionRefused, SessionOperationFenceLost, ComposerOperationFenceLost))
+        for leaf in required_failure_leaves(exc)
+    )
 
 
 class PlannerDeclined(PipelinePlannerError):
