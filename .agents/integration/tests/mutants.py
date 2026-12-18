@@ -305,6 +305,18 @@ MUT = [
         'missing = [s for s in "PABCDEFGMI" if s not in sections]',
         'missing = [s for s in "PABCDEFMI" if s not in sections]',
     ),
+    (
+        "M57 own drift measure counts a pre-registered row with no sha",
+        "K40a-pre-registered-row-with-no-sha-and-no-branch-is-not-drift",
+        'if r["word"] != "DELETED" and not (r["word"] == "PRE-REGISTERED" and r["sha"] is None):',
+        'if r["word"] != "DELETED":',
+    ),
+    (
+        "M58 own drift measure skips a pre-registered row that records a sha",
+        "K40b-pre-registered-row-with-a-sha-and-no-branch-is-B-only",
+        'if r["word"] != "DELETED" and not (r["word"] == "PRE-REGISTERED" and r["sha"] is None):',
+        'if r["word"] != "DELETED" and not (r["word"] == "PRE-REGISTERED"):',
+    ),
 ]
 
 # (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"
@@ -417,6 +429,18 @@ DRIFT_MUT = [
         "D35-untracked-file-counts-with-status-config-disabled",
         '"--untracked-files=all"',
         '"--untracked-files=no"',
+    ),
+    (
+        "DM19 a pre-registered row with no branch is drift",
+        "D03a-pre-registered-row-with-no-sha-and-no-branch-is-information",
+        'if word == "PRE-REGISTERED" and s is None:',
+        "if False:",
+    ),
+    (
+        "DM20 a pre-registered row with a sha and no branch is information",
+        "D03b-pre-registered-row-with-a-sha-and-no-branch-is-in-B",
+        'if word == "PRE-REGISTERED" and s is None:',
+        'if word == "PRE-REGISTERED":',
     ),
 ]
 

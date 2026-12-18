@@ -10,6 +10,7 @@
 # deleted is read as CLEAN (git status climbs to the main checkout). No locked worktrees exist as of 2026-12-14.
 # "Landed" means an ancestor of the LOCAL line ref that is off its first-parent chain (merged in) or
 # recorded LANDED. A branch on the chain is reported in I. A row marked LANDED is checked against plain ancestry (F).
+# A PRE-REGISTERED row with no local branch and no recorded sha is not yet created: reported in I, not B.
 #   branch-drift.sh --register FILE [--repo PATH] [--line REF]
 #   --register  required: the BRANCH-REGISTER.md to compare; BRANCH-DRIFT.md is written beside it.
 #   --repo      default: the main checkout (the first `git worktree list` entry) of the git repository that holds the
@@ -216,7 +217,9 @@ def main():
         for n, s in zip(names, shas):
             rowstate.setdefault(n, (i, word))
             if n not in local:
-                if word not in ABSENT_OK: B.append(f"line {i}: `{n}` has a row ({state[:40]}) but no local branch")
+                if word == "PRE-REGISTERED" and s is None:   # registered before it is cut: expected, not drift
+                    I.append(f"line {i}: `{n}` is PRE-REGISTERED and not yet created (no local branch, no recorded sha)")
+                elif word not in ABSENT_OK: B.append(f"line {i}: `{n}` has a row ({state[:40]}) but no local branch")
                 continue
             if word in ABSENT_OK:
                 F.append(f"line {i}: `{n}` is marked {word} but the branch exists @ {local[n][:10]}"); continue

@@ -241,6 +241,26 @@ def _(fx):
     return rc == 1 and fx.has("B", "`ghost`") and not fx.has("B", "`gone`"), f"rc={rc} B={fx.sec('B')}"
 
 
+PRE_ROW = "| fix/pre | {sha} | PRE-REGISTERED (12:00:00, builder-3): NOT CREATED. Cut later | WP-THREE | builder-3 | x | — |\n"
+
+
+@case("D03a-pre-registered-row-with-no-sha-and-no-branch-is-information")
+def _(fx):
+    fx.mkreg(lambda t: t.replace("| gone |", PRE_ROW.format(sha="—") + "| gone |", 1))
+    rc = fx.run()
+    b = fx.sec("B")
+    ok = rc == 0 and b == ["- none"] and fx.has("I", "`fix/pre` is PRE-REGISTERED and not yet created")
+    return ok, f"rc={rc} B={b} I={fx.sec('I')}"
+
+
+@case("D03b-pre-registered-row-with-a-sha-and-no-branch-is-in-B")
+def _(fx):
+    fx.mkreg(lambda t: t.replace("| gone |", PRE_ROW.format(sha="1234567890") + "| gone |", 1))
+    rc = fx.run()
+    ok = rc == 1 and fx.has("B", "`fix/pre`") and not fx.has("I", "fix/pre")
+    return ok, f"rc={rc} B={fx.sec('B')} I={fx.sec('I')}"
+
+
 @case("D04a-flying-and-approach-moves-are-M-only")
 def _(fx):
     fx.mkreg()
