@@ -280,6 +280,7 @@ def _open_owner_only_database(path: Path, *, read_only: bool = False) -> int:
 def _connect_owner_only_database(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     """Open SQLite through a validated, no-follow database descriptor."""
     descriptor = _open_owner_only_database(path, read_only=read_only)
+    conn: sqlite3.Connection | None = None
     try:
         identity = os.fstat(descriptor)
         descriptor_root = Path("/proc/self/fd")
@@ -289,18 +290,25 @@ def _connect_owner_only_database(path: Path, *, read_only: bool = False) -> sqli
             raise LocalAuthStorageSecurityError("Local auth storage requires a descriptor-backed filesystem path")
         connection_path = str(descriptor_root / str(descriptor))
         conn = sqlite3.connect(f"file:{connection_path}?mode=ro", uri=True) if read_only else sqlite3.connect(connection_path)
-        try:
-            current = os.stat(path, follow_symlinks=False)
-            if not stat.S_ISREG(current.st_mode) or current.st_dev != identity.st_dev or current.st_ino != identity.st_ino:
-                raise LocalAuthStorageSecurityError("Local auth database path changed during secure open")
-            if not read_only:
-                conn.execute("PRAGMA synchronous=FULL")
-        except BaseException:
-            conn.close()
-            raise
-        return conn
+        current = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(current.st_mode) or current.st_dev != identity.st_dev or current.st_ino != identity.st_ino:
+            raise LocalAuthStorageSecurityError("Local auth database path changed during secure open")
+        if not read_only:
+            conn.execute("PRAGMA synchronous=FULL")
+    except BaseException:
+        if conn is not None:
+            failed_connection = conn
+            conn = None
+            failed_connection.close()
+        raise
     finally:
-        os.close(descriptor)
+        try:
+            os.close(descriptor)
+        except BaseException:
+            if conn is not None:
+                conn.close()
+            raise
+    return conn
 
 
 def validate_existing_local_auth_store(path: Path) -> None:

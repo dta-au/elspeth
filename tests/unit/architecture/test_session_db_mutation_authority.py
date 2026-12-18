@@ -5458,7 +5458,8 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         # 6f8ac51139..e9c13618ff adds synchronous readback and refusal. The probe connection still stays in its with block.
-        fingerprint="b4d0c8cdd540bd63",
+        # Startup probe failure now disposes the engine.
+        fingerprint="39e12ef418f18dbd",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5925,7 +5926,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB._create_sqlcipher_engine._creator",
         "<sessions-write-connection>",
         "write_connection",
-        "bc4b6272008ed6ec",
+        # Failed SQLCipher setup now closes the connection before re-raising.
+        "1f11d4d6c3dd06a9",
         1,
         None,
         connection_escape=True,
@@ -6074,12 +6076,13 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
     ),
     # 6f8ac51139..e9c13618ff sets full sync after the writable open. Both opens remain local-auth-only and return the connection.
+    # Both local-auth opens now close the connection if setup or descriptor cleanup fails.
     WriterIdentity(
         "src/elspeth/web/auth/local.py",
         "_connect_owner_only_database",
         "<non-session-write-connection>",
         "write_connection",
-        "9d835f562531004c",
+        "82779932950e9c49",
         1,
         None,
         connection_escape=True,
@@ -6089,7 +6092,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "_connect_owner_only_database",
         "<non-session-write-connection>",
         "write_connection",
-        "9d835f562531004c",
+        "82779932950e9c49",
         2,
         None,
         connection_escape=True,
@@ -6405,7 +6408,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # 2026-11-16 http-deadline: the same rate-limiter-owned SQLite file, now
         # wrapped in _RollbackSQLiteBucket (rolls back a failed bucket write).
         # 6f8ac51139..e9c13618ff sets full sync on that file. Its ownership and rollback wrapper are unchanged.
-        "7d1c31991e3e0be4",
+        # Failed limiter startup now closes the owned SQLite connection.
+        "8d9d55cae86fdcc5",
         1,
         None,
         connection_escape=True,
@@ -6552,11 +6556,12 @@ _PRAGMA_ASSIGNMENT = re.compile(r"PRAGMA\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z0
 # and digest. The scope covers the code that establishes the receiver.
 _REVIEWED_SQLITE_CONNECTION_SETTINGS: dict[str, tuple[str, str, Literal["function", "module"], str]] = {
     # The initializer opens the rate limiter's connection and sets its sync mode.
+    # The initializer now closes that connection on startup failure.
     "src/elspeth/core/rate_limit/limiter.py": (
         "RateLimiter.__init__",
         "self._conn.execute('PRAGMA synchronous=FULL')",
         "function",
-        "3d0d75a6a65554b4f8ad57fe91079f4ab9be7772ddb9569eb9fccc37bd9eae69",
+        "f03260203801bba345db9bbf66574547330fdf5dc5111a122f4347d1588f822e",
     ),
     # The module binds the listener's cursor and the installer's SQLite dialect guard.
     "src/elspeth/core/sqlite.py": (

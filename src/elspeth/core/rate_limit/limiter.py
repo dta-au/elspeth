@@ -252,41 +252,46 @@ class RateLimiter:
 
         rates: list[Rate] = [Rate(requests_per_minute, self._window_ms)]
 
-        # Create bucket (persistent or in-memory)
-        if persistence_path:
-            Path(persistence_path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self._conn = sqlite3.connect(persistence_path, check_same_thread=False)
-            self._conn.execute("PRAGMA synchronous=FULL")
-            table_name = f"ratelimit_{name}"
-            self._conn.execute(SQLiteQueries.CREATE_BUCKET_TABLE.format(table=table_name))
-            self._conn.commit()
-            self._bucket: InMemoryBucket | SQLiteBucket = _RollbackSQLiteBucket(
-                rates=rates,
-                conn=self._conn,
-                table=table_name,
-            )
-            self._sqlite_bucket_lock = self._bucket.lock
-            self._sqlite_busy_timeout_ms: int | None = int(self._conn.execute("PRAGMA busy_timeout").fetchone()[0])
-        else:
-            self._bucket = InMemoryBucket(rates=rates)
-            self._sqlite_bucket_lock = None
-            self._sqlite_busy_timeout_ms = None
+        try:
+            # Create bucket (persistent or in-memory)
+            if persistence_path:
+                Path(persistence_path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self._conn = sqlite3.connect(persistence_path, check_same_thread=False)
+                self._conn.execute("PRAGMA synchronous=FULL")
+                table_name = f"ratelimit_{name}"
+                self._conn.execute(SQLiteQueries.CREATE_BUCKET_TABLE.format(table=table_name))
+                self._conn.commit()
+                self._bucket: InMemoryBucket | SQLiteBucket = _RollbackSQLiteBucket(
+                    rates=rates,
+                    conn=self._conn,
+                    table=table_name,
+                )
+                self._sqlite_bucket_lock = self._bucket.lock
+                self._sqlite_busy_timeout_ms: int | None = int(self._conn.execute("PRAGMA busy_timeout").fetchone()[0])
+            else:
+                self._bucket = InMemoryBucket(rates=rates)
+                self._sqlite_bucket_lock = None
+                self._sqlite_busy_timeout_ms = None
 
-        # Single limiter with per-minute rate. The wrapper owns blocking by
-        # polling try_acquire(), so configure pyrate-limiter in non-blocking
-        # mode once instead of mutating limiter flags on every acquire attempt.
-        # Omit the clock argument in production so pyrate-limiter keeps its
-        # wall-clock behavior; inject the adapter only for deterministic
-        # in-memory tests.
-        if clock is None:
-            self._limiter = Limiter(self._bucket, max_delay=None, raise_when_fail=False)
-        else:
-            self._limiter = Limiter(
-                self._bucket,
-                clock=_PyrateClockAdapter(clock),
-                max_delay=None,
-                raise_when_fail=False,
-            )
+            # Single limiter with per-minute rate. The wrapper owns blocking by
+            # polling try_acquire(), so configure pyrate-limiter in non-blocking
+            # mode once instead of mutating limiter flags on every acquire attempt.
+            # Omit the clock argument in production so pyrate-limiter keeps its
+            # wall-clock behavior; inject the adapter only for deterministic
+            # in-memory tests.
+            if clock is None:
+                self._limiter = Limiter(self._bucket, max_delay=None, raise_when_fail=False)
+            else:
+                self._limiter = Limiter(
+                    self._bucket,
+                    clock=_PyrateClockAdapter(clock),
+                    max_delay=None,
+                    raise_when_fail=False,
+                )
+        except BaseException:
+            if self._conn is not None:
+                self._conn.close()
+            raise
 
     def _monotonic(self) -> float:
         if self._clock is None:

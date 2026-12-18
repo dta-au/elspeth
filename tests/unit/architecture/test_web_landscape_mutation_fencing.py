@@ -14572,7 +14572,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     "src/elspeth/web/schema_probe.py": "0e4ba641686cba00c9b459e3cc241ce686847211197c2563a4991f5a5d31c4cd",
     # 6f8ac51139..e9c13618ff moves synchronous from NORMAL to FULL in the connect
     # listener and both invariant tuples. Locked EMPTY admission, occupancy and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "2d02d1a7c00387d1f15e3cfa3f54e09736d67f17179db20afc0836daea6dd354",
+    # Landscape startup failure now closes resources around the existing schema checks.
+    "src/elspeth/core/landscape/database.py": "edbdbec476aed43466e981a58ba839bd963502bc83dee2bce3b958ad4ca6a175",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -16174,7 +16175,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # 96162beb… -> the value below: _deserialize_outbox_records rejects bool
     # and float batch ordinals/sizes before publication or acknowledgement.
     # Reviewed against 44bb3fb02; guard/event/rollback ordering is unchanged.
-    "src/elspeth/core/landscape/journal.py": "a6056891cb8e7a3a748e638cb8475521d0701b29cc11ee80d031a1a71b991d1d",
+    # The journal opener hands off the verified descriptor to the stream constructor.
+    "src/elspeth/core/landscape/journal.py": "3e50d029a1e82fb6f898c08448cf07f840094a547882993d827a7756dbafb80b",
     # Installation in both engine constructors and bare-engine begin_write;
     # transaction ownership and engine/Connection event setup are also bound.
     # a41206e2… -> d9712b63… on the first 0.8.0 integration: release 9768ede9d
@@ -16228,7 +16230,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # An index-only store is refused with the declared CREATE INDEX statements; admission re-raises that refusal.
     # 6f8ac51139..e9c13618ff moves synchronous from NORMAL to FULL in the connect listener
     # and both invariant tuples. Deadline guard installation, journal attachment and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "598bcdd7a6fbe5de9468f8e79334d56906e32cd10540ba17754d94db93f88c05",
+    # Landscape startup closes engines, cursors and connections on failure.
+    "src/elspeth/core/landscape/database.py": "7173646f5b97dd33ba3087dc907477931c091b885aaa079e69e455b457190375",
 }
 
 

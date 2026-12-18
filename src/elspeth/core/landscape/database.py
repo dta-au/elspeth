@@ -1225,17 +1225,21 @@ class LandscapeDB:
                 include_payloads=dump_to_jsonl_include_payloads,
                 payload_base_path=dump_to_jsonl_payload_base_path,
             )
-        self._setup_engine(**engine_kwargs)
-        self._validate_schema()  # Check BEFORE create_tables
-        # Existing targets must already be current; only proven empty targets
-        # may receive their first epoch and schema.
-        self._sync_sqlite_schema_epoch()
-        self._create_tables()
-        self._create_additive_indexes()
-        self._sync_schema_identity()
-        self._sync_sqlite_schema_epoch()
-        if self._journal is not None:
-            self._journal.recover_pending(self.engine)
+        try:
+            self._setup_engine(**engine_kwargs)
+            self._validate_schema()  # Check BEFORE create_tables
+            # Existing targets must already be current; only proven empty targets
+            # may receive their first epoch and schema.
+            self._sync_sqlite_schema_epoch()
+            self._create_tables()
+            self._create_additive_indexes()
+            self._sync_schema_identity()
+            self._sync_sqlite_schema_epoch()
+            if self._journal is not None:
+                self._journal.recover_pending(self.engine)
+        except BaseException:
+            self.close()
+            raise
 
     def _setup_engine(self, **engine_kwargs: Any) -> None:
         """Create and configure the database engine."""
@@ -1297,18 +1301,20 @@ class LandscapeDB:
         @event.listens_for(engine, "connect")
         def set_sqlite_pragma(dbapi_connection: object, connection_record: object) -> None:
             cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]  # SQLAlchemy event passes DBAPI connection (has .cursor()) typed as object
-            if read_only:
-                cursor.execute("PRAGMA query_only=ON")
-            else:
-                # Enable WAL mode for better concurrency on writer-capable DBs.
-                cursor.execute("PRAGMA journal_mode=WAL")
-                # Sync acknowledged WAL commits before returning to the writer.
-                cursor.execute("PRAGMA synchronous=FULL")
-            # Enable foreign key enforcement
-            cursor.execute("PRAGMA foreign_keys=ON")
-            # Set busy timeout to avoid immediate SQLITE_BUSY errors under contention
-            cursor.execute("PRAGMA busy_timeout=5000")
-            cursor.close()
+            try:
+                if read_only:
+                    cursor.execute("PRAGMA query_only=ON")
+                else:
+                    # Enable WAL mode for better concurrency on writer-capable DBs.
+                    cursor.execute("PRAGMA journal_mode=WAL")
+                    # Sync acknowledged WAL commits before returning to the writer.
+                    cursor.execute("PRAGMA synchronous=FULL")
+                # Enable foreign key enforcement
+                cursor.execute("PRAGMA foreign_keys=ON")
+                # Set busy timeout to avoid immediate SQLITE_BUSY errors under contention
+                cursor.execute("PRAGMA busy_timeout=5000")
+            finally:
+                cursor.close()
 
         if read_only:
             # Read-only engines keep stock pysqlite behaviour: SELECTs run in
@@ -1531,12 +1537,16 @@ class LandscapeDB:
         def _creator() -> object:
             db = file_uri if file_uri is not None else resolved_path
             conn = sqlcipher3.connect(db, **connect_kwargs)
-            # PRAGMA key MUST be the first statement — SQLCipher contract.
-            # Escape double quotes in the passphrase (SQLite literal syntax:
-            # a literal " inside a double-quoted string is written as "").
-            # PRAGMA doesn't support parameter binding, so escaping is required.
-            escaped = passphrase.replace('"', '""')
-            conn.execute(f'PRAGMA key = "{escaped}"')
+            try:
+                # PRAGMA key MUST be the first statement — SQLCipher contract.
+                # Escape double quotes in the passphrase (SQLite literal syntax:
+                # a literal " inside a double-quoted string is written as "").
+                # PRAGMA doesn't support parameter binding, so escaping is required.
+                escaped = passphrase.replace('"', '""')
+                conn.execute(f'PRAGMA key = "{escaped}"')
+            except BaseException:
+                conn.close()
+                raise
             return conn
 
         return create_engine("sqlite:///", creator=_creator, echo=False, hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS)
@@ -2063,14 +2073,18 @@ class LandscapeDB:
             echo=False,
             hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS,
         )
-        cls._configure_sqlite(engine)
-        cls._verify_sqlite_pragmas(engine, "sqlite:///:memory:")
-        instance = cls._from_parts("sqlite:///:memory:", engine)
-        instance._sync_sqlite_schema_epoch()
-        _create_landscape_tables(engine)
-        instance._sync_schema_identity()
-        instance._sync_sqlite_schema_epoch()
-        return instance
+        try:
+            cls._configure_sqlite(engine)
+            cls._verify_sqlite_pragmas(engine, "sqlite:///:memory:")
+            instance = cls._from_parts("sqlite:///:memory:", engine)
+            instance._sync_sqlite_schema_epoch()
+            _create_landscape_tables(engine)
+            instance._sync_schema_identity()
+            instance._sync_sqlite_schema_epoch()
+            return instance
+        except BaseException:
+            engine.dispose()
+            raise
 
     @staticmethod
     def _sqlite_read_only_url(url: str) -> str:

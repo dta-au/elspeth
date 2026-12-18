@@ -670,38 +670,29 @@ class LandscapeJournal:
             LandscapeJournal._verify_owner_only_dir(directory)
 
     def _open_owner_only_append(self) -> TextIO:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _JOURNAL_OPEN_SECURITY_FLAGS
-
-        fd = os.open(self._path, flags, _JOURNAL_FILE_MODE)
-        try:
-            self._verify_owner_only_file(fd)
-            return os.fdopen(fd, "a", encoding="utf-8")
-        except Exception:
-            os.close(fd)
-            raise
+        return open(self._path, "a", encoding="utf-8", opener=self._open_verified_descriptor)
 
     def _open_owner_only_read(self) -> TextIO:
-        flags = os.O_RDONLY | _JOURNAL_OPEN_SECURITY_FLAGS
-        fd = os.open(self._path, flags)
-        try:
-            self._verify_owner_only_file(fd)
-            return os.fdopen(fd, "r", encoding="utf-8")
-        except Exception:
-            os.close(fd)
-            raise
+        return open(self._path, encoding="utf-8", opener=self._open_verified_descriptor)
 
     def _open_owner_only_read_write(self) -> BinaryIO:
-        flags = os.O_RDWR | _JOURNAL_OPEN_SECURITY_FLAGS
+        return open(self._path, "r+b", opener=self._open_verified_descriptor)
+
+    def _open_verified_descriptor(self, path: str, flags: int) -> int:
+        # open validates its arguments before calling the opener. Its FileIO
+        # owns the returned descriptor, including during wrapper construction.
         try:
-            fd = os.open(self._path, flags)
+            fd = os.open(path, flags | _JOURNAL_OPEN_SECURITY_FLAGS, _JOURNAL_FILE_MODE)
         except IsADirectoryError as exc:
+            if not flags & os.O_RDWR:
+                raise
             raise OSError("Landscape journal path must be a regular file") from exc
         try:
             self._verify_owner_only_file(fd)
-            return os.fdopen(fd, "r+b")
-        except Exception:
+        except BaseException:
             os.close(fd)
             raise
+        return fd
 
     @staticmethod
     def _verify_owner_only_file(fd: int) -> None:
