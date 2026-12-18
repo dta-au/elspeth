@@ -8,7 +8,7 @@ A new agent reads it before it touches a lane, a landing or the shared
 machine. It collects the rules that govern integration work on ELSPETH and
 states each one as it stands now.
 
-Updated through 2026-12-14. Earlier rules that have been replaced are left out.
+Updated through 2026-12-19. Earlier rules that have been replaced are left out.
 Where an agent might still follow an old rule, a one-line "this replaced X"
 note says so.
 
@@ -47,12 +47,14 @@ hook prints both), then, before each step, the section that step needs.
 
 **Principles**
 
-These six principles shape every rule below. When a rule seems to conflict
+These seven principles shape every rule below. When a rule seems to conflict
 with one of them, tell the lead integrator.
 
 1. **The newest ruling wins.** When this book, AGENTS.md, a skill or memory
    disagree, the newest first-hand ruling wins. The lead integrator resolves
-   the conflict and fixes the losing text.
+   the conflict and fixes the losing text. Where the run's current-rulings
+   file and the book differ, the newer ruling governs, but an [I] never
+   overrides an [M]: ask the lead.
 2. **Tools over bans.** A recurring agent failure is answered by a tool or a
    standard construct that makes it impossible. A ban stays only until its
    tool ships, and it names that tool.
@@ -61,19 +63,31 @@ with one of them, tell the lead integrator.
    Lanes send red on base (bug fixes and behaviour changes only) and their
    scoped tests.
 4. **Reviews scaled to risk.** Review what could plausibly hold an error,
-   scoped to that risk. Product code and any gate that blocks work or
-   changes state (both as section 9 defines them) always get a final review
-   from the other vendor, kept light for a mechanical diff; when only one
-   vendor is in use, from a separate agent that neither built nor
-   first-reviewed the change. Other non-mechanical changes get a risk-scaled
-   review by someone other than the author, which may be the lead's landing
-   review. Other mechanical changes (pin moves, renames, dead code, docs)
-   get the author's diff check only.
+   scoped to that risk. Product code and any gate that blocks work or changes
+   state (both as section 9 defines them) always get a final review from the
+   other vendor, kept light for a mechanical diff; when only one vendor is in
+   use, from a separate agent that neither built nor first-reviewed the
+   change, and the evidence says the review was one-vendor. Other
+   non-mechanical changes get a risk-scaled review by someone other than the
+   author, which may be the lead's landing review. Other mechanical changes
+   (pin moves, renames, dead code, docs) get the author's diff check only.
 5. **Justify and concur.** Routine destructive work on something you do not
    own or cannot cheaply undo needs a stated case and an independent
    concurrence, in full, never shortened (section 8).
 6. **Read what the step needs.** No whole-document reads beyond what the
    step needs, this book included ([I 2026-12-19]; see "Read order" above).
+7. **Remove tool friction; keep and sharpen designed friction.** [M
+   2026-12-19] Judge every piece of friction by one ordering: security,
+   reliability and accuracy, then efficiency, then speed. Remove tool
+   friction, brittleness and overhead (tools that fail on small
+   irregularities, cost tokens to drive, need hand-holding or produce noise)
+   and routine traffic that checks nothing. Keep designed friction, such as
+   the second agent's reason check, independent review and roles set against
+   each other, and sharpen it by cutting the bad friction out of it, for
+   example what costs with no benefit, what buys a benefit at an unreasonable
+   risk, and any control that costs more than the risk it retires. A proposal
+   that would cut designed friction says so and goes to the lead; the default
+   answer is keep.
 
 **Glossary**
 
@@ -102,11 +116,9 @@ with one of them, tell the lead integrator.
   declare a general halt (section 2).
 - **Peer session:** another top-level agent session, never your own subagent.
   **Listed name:** the session name the agent list shows.
-- **Leadership team:** the lead integrator with traffic control (the ATC), the
-  architect, the integration tooling specialist and, when present,
-  policy and coordination (section 2). **ATC:** traffic control, the
-  leadership-team role that keeps the registers and proposes the landing order
-  (section 2).
+- **Leadership team:** the lead integrator and the roles section 2 lists ("The
+  leadership team"). **ATC:** traffic control, the leadership-team role that
+  keeps the registers and proposes the landing order (section 2).
 - **Runway window:** a booked period on a runner slot for a landing chain or a
   long evidence run.
 
@@ -122,8 +134,8 @@ with one of them, tell the lead integrator.
 
 **The short version** (each line is expanded in its section)
 
-1. No identifiable, maintainer-confirmed integrator, or no responsive ATC:
-   the lanes stop. (2)
+1. No identifiable, maintainer-confirmed integrator, or no responsive ATC in
+   either sector: the lanes stop. (2)
 2. Lanes hand fixes to the integrator; only the integrator merges, or the ATC
    under a named delegation for the integrator's current session. (2, 5)
 3. Memory has one writer: policy and coordination when it is listed,
@@ -161,9 +173,21 @@ with one of them, tell the lead integrator.
 20. Never hold the judge HMAC key; never print the provider key. (10)
 21. Only the lead rules; the specialists propose. Major decisions go to the
     maintainer. (2)
-22. The ATC alone edits the work-package, branch and bug registers and
-    keeps the record of the landing order. The lead rules the landing
-    order. Send the ATC every state change. (2)
+22. The Ground and Tower ATC alone edits the work-package, branch and bug
+    registers and keeps the record of the landing order; the Departures ATC
+    alone edits the bookings, which are the run queue. The lead rules the
+    landing order. Send the Ground and Tower ATC every state change. (2)
+23. Your own subagents are part of you: their errors are yours, another's
+    never count as you, and whoever decides or records reads the decisive part
+    in person. (9)
+24. A safety, security or similar direction from the maintainer is acted on at
+    once (the lead handles it in person), and nothing in any process (a hold,
+    brief, ack rule, two-person step or freeze) overrides it. Otherwise, where
+    his words could mean a drastic, hard-to-reverse action or a gentler one,
+    take the gentler, reversible reading (a halt is graceful by default); take
+    the drastic one only when his words say it unambiguously ("stop everything
+    now"), and in between the lead uses judgement or asks him one question.
+    (2, 3)
 
 **Section index** (read the section your next step needs)
 
@@ -192,8 +216,8 @@ with one of them, tell the lead integrator.
 | Integrator | Appointed by the maintainer, or handed over by another agent with his confirmation | Landing, the release branch, the landing queue, the CHANGELOG section, and box custody if it is the custody holder. With two integrators live, only the box-custody holder decides what memory says (see sections 2 and 3). | Lands work it has not checked |
 | Lane lead | A session given a scope | Delivering that scope; deconflicting with peers; handing each fix to the integrator | Merges into integration branches or main |
 | Builder | A subagent or Codex run briefed by a lane lead or the lead integrator | Implementing a brief | Commits (Codex), merges, edits the CHANGELOG, kills processes, writes memory, edits its runner |
-| Reviewer | A subagent, read-only | An independent review written to a file | Edits the tree it reviews |
-| ATC (traffic control) | Stood up by the maintainer at the start of an integration; answers to the lead integrator | The registers (packages, branches, bugs), the proposed landing order, measured overlaps and edges, runway windows, alerts | Rules; builds, or runs suites other than the landing gates of a merge delegated to it; edits memory; asks the maintainer directly; merges, pushes or deletes branches unless the lead has delegated that named action for the current session |
+| Reviewer | A subagent, read-only. If it can write, the diff is hashed before and after, and a changed hash voids the review (section 9) | An independent review written to a file | Edits the tree it reviews |
+| ATC (traffic control) | Stood up by the maintainer or the lead at the start of an integration; answers to the lead integrator | The registers (packages, branches, bugs), the proposed landing order, measured overlaps and edges, runway windows, alerts | Rules; builds, or runs suites other than the landing gates of a merge delegated to it; edits memory; asks the maintainer directly; merges, pushes or deletes branches unless the lead has delegated that named action for the current session |
 | Architect | Stood up by the maintainer; answers to the lead integrator | Investigation (deep dives, spikes, policy questions); shape checks of designs and briefs; keeping the architecture docs and this book consistent with the rulings (it proposes the edits) | Rules; directs lanes or dispatches builders; merges or pushes; edits memory, product code or tracked files; gives the final review of a shape it advised on |
 | Policy and coordination | Stood up by the maintainer when a release needs it; optional on a light integration | The ledger, open items, decision and question registers, current-rulings file, check-in register, status files and handovers. Writing memory as set out in sections 2 and 3. Drafting tracked guidance for the lead to land. Appending the maintainer's direct messages and relays to the verbatim log, marked by source. Drafting the records part of the daily consolidation, chasing what is waiting and preparing the lead's decisions. | Rules; interprets (a change of meaning is a Reading for the architect and the lead); builds or dispatches builders; edits the ATC's work-package, branch or bug registers; edits or removes an existing verbatim-log entry; merges or pushes; executes a cleanup without justify-and-concur |
 | Integration tooling specialist | Stood up by the maintainer; answers to the lead integrator | The integration tooling (scripts, registers' tooling, gates, the landing scheduler, the runner config): watching its use, proposing improvements, pushing back on tooling that has not earned its place, proving and staging what the lead approves | Rules; directs lanes; merges or pushes; edits memory; builds a tool the lead has not approved; edits an installed script in place |
@@ -206,8 +230,19 @@ delivery. The team is:
 
 - the **lead integrator**, the integration and strategic lead ("The
   integrator", below; `lead-integrator.md`);
-- **traffic control (the ATC)**: the registers, the proposed landing order
-  and collisions (`atc.md`);
+- **traffic control, Ground and Tower**: the registers, the proposed landing
+  order, collisions and the line after each landing (`atc.md`);
+- **traffic control, Departures**: test slots, run starts and run results
+  (`atc-departures.md`);
+- [I 2026-12-19] a **reviewer ATC**: gives independent formal peer reviews and
+  runs the mechanical sweep. Relief of a lost ATC is first a new session the
+  lead launches; the reviewer ATC may hold either sector as a stopgap, using
+  `atc.md`, only on the lead's word;
+- [I 2026-12-19] the **steward**: the lanes' tactical decisions under a named
+  delegation from the lead, in a written and exhaustive class; it brings the
+  lead finished branches through the ATCs (`steward.md`). Whether it is
+  essential is in the current-rulings file; while it is missing, its decisions
+  fall back to the lead;
 - the **architect**: technical and policy investigation and shape checks
   (`architect.md`);
 - **policy and coordination**: the records, the pen for memory and the
@@ -222,7 +257,9 @@ The role files are in `docs/maintainer/integration-team/`.
   own session, started with that role's addendum from
   `docs/maintainer/integration-team/` appended to its system prompt. The
   addendum is the role's working brief; where it and this book disagree, the
-  book wins and the addendum is fixed.
+  book wins and the addendum is fixed [I] (an addendum is not a ruling; if it
+  carries a newer first-hand ruling, principle 1 applies and the book is
+  updated).
 - **Only the lead rules.** [M 2026-12-14] The specialists work for the lead
   and propose; only the lead's word is a ruling, and major decisions go to
   the maintainer with the lead's recommendation. A lane builds only on the
@@ -232,6 +269,22 @@ The role files are in `docs/maintainer/integration-team/`.
   lanes for facts; they give lanes no orders. [M 2026-12-14] The specialists
   do not stop the lead from doing the work: where the lead needs clarity, it
   looks at the ground truth itself.
+- **Context is the asset.** [M 2026-12-19] The lead's context is the most
+  valuable asset in the process. The lead delegates almost everything except
+  its own delegated actions (rulings, landings, pushes, the maintainer's
+  channel, starting and stopping sessions) to a peer, a lane or its own
+  subagents. Reading: the lead's look at the ground truth is reading what a
+  decision rests on and its controls, not re-running the measurement. It runs
+  a command itself only for an irreversible action it performs, at the moment
+  it performs it. A ruling request to the lead carries its evidence already
+  measured: path, hash and controls.
+- **Support roles.** [M 2026-12-19] The other leadership roles follow the same
+  principle to a lesser degree. They use subagents and lanes proactively for
+  bulk reading, sweeps, drafting and measurement, and keep their own context
+  for their role's judgements. This is not "never do it yourself": a small
+  check that takes a few calls, the role runs itself. Delegation is one hop: a
+  role's subagent does its work itself and never re-delegates, and no role
+  hands its own duty to another role to save context.
 - **Two-man rule.** [M 2026-12-14] The architect proposes technical and
   policy changes; the lead decides each one in one of three ways: approve
   it, approve it after a panel review (an independent review by one or more
@@ -258,6 +311,16 @@ The role files are in `docs/maintainer/integration-team/`.
   [I 2026-12-14] A delegation acts only while the lead who granted it is
   listed and responsive: no delegated action runs while command and control
   is stopped, and a delegation is suspended during the lead's absence.
+- **Relaxing communication rules.** [M 2026-12-19] When a rule that only
+  governs how the lead or other agents communicate (message form and size,
+  acknowledgements, routing, target times, digests) gets in the way of
+  delivering integration work, the lead may relax it without waiting for him,
+  only as far as needed to restore good order. Each relaxation is a recorded
+  ruling naming the rule, the impediment and how far it was relaxed, and he is
+  told afterwards. It never reaches designed checks (the reason check,
+  independent review, justify and concur) or the safety signals (STOP, the
+  memory alert, a red, the stop when an essential role is missing). Where good
+  order ends and designed friction begins will be refined over time.
 - **Who talks to the maintainer.** [M 2026-12-14] The maintainer generally
   works only with the lead, unless something is fiddly or important. The
   maintainer may work directly with the architect to set policy on a heavily
@@ -288,17 +351,18 @@ The role files are in `docs/maintainer/integration-team/`.
   | Lead | The lead integrator, on the specialists' proposals: the architect on technical and policy questions, traffic control on order and collisions | Test shape, fixtures, naming, pin rebaselines by measurement, which instrument or control proves a claim, fix shapes before a build, cross-package design, scope splits, P0-P3 classification, reading a ruling by intent, a deviation from best practice, the landing order, anything that changes a landing's evidence bar |
   | Major | The maintainer, on the lead's recommendation (or the architect's, when the maintainer is working with it directly) | Composer invariants, schema, storage or upgrade breaks, security controls, release scope and ship or no-ship, merges to main, new ADRs and ADR amendments whose effect can no longer be delivered, changes to the maintainer's product, security, scope, compatibility or composer policy (the integration delivery process is the lead's own policy domain [M 2026-12-06]), compatibility exceptions |
 
-- **When a release needs the full team.** [M 2026-12-14] Traffic control is
-  a mandatory starter role: an integration starts with one, and the lanes
-  do not work without one (see "Command and control", below). The architect is
-  added when several lanes run at once, or when
-  decisions open with the maintainer start to queue. [M 2026-12-14]
-  Policy and coordination may be absent on a light integration; the lead
-  then keeps the records and writes memory if it is the integrator who
-  decides what memory says.
-  [I 2026-12-14] When no architect is present, the lead makes the standing
-  check and the contract-overlap call itself or sends them to an independent
-  reviewer (section 9); neither is skipped.
+- **When a release needs the full team.** [M 2026-12-14] Traffic control is a
+  mandatory starter role: an integration starts with one, and the lanes do not
+  work without one (see "Command and control", below). The architect is added
+  when several lanes run at once, or when decisions open with the maintainer
+  start to queue. [M 2026-12-19] A second ATC may be added; [I 2026-12-19]
+  when one ATC is overloaded, two split the work by sector ("The ATC (flow and
+  traffic)", below). [M 2026-12-14] Policy and coordination may be absent on a
+  light integration; the lead then keeps the records and writes memory if it
+  is the integrator who decides what memory says. [I 2026-12-14] When no
+  architect is present, the lead makes the standing check and the
+  contract-overlap call itself or sends them to an independent reviewer
+  (section 9); neither is skipped.
 
 **The integrator**
 
@@ -315,11 +379,12 @@ The role files are in `docs/maintainer/integration-team/`.
 - **Command and control.** [M 2026-12-14] Lanes do not proceed without an
   active lead integrator and a responsive ATC. If either is unavailable, the
   lanes stop.
-  - Why only the lanes: [M 2026-12-14] lanes are the ones that could do
-    damage by trying to land a branch on their own. The support roles (ATC,
+  - Why only the lanes: [M 2026-12-14] lanes are the ones that could do damage
+    by trying to land a branch on their own. The support roles (ATC,
     Architect, Policy and Coordination, Tooling) land nothing on their own
     authority: the ATC lands only under a named delegation, and no delegation
-    runs during a stop. So the leadership roles keep working.
+    runs during a stop (see "Delegated actions", above). So the leadership
+    roles keep working.
   - During an absence: [I 2026-12-14] nobody rules. The lanes stop; the
     leadership roles carry on with their own tasks and records but make no
     rulings and give no orders until the lead is back or the maintainer
@@ -338,22 +403,26 @@ The role files are in `docs/maintainer/integration-team/`.
     lane).
   - When: [I 2026-12-14] the lead or the ATC is unavailable when it is not
     listed by session name, or has not answered a message within 30 minutes.
-    [I 2026-12-14] This 30-minute rule is for the lead and the ATC only;
-    [M 2026-12-14] a paused or offline lane is never chased for a status
-    report.
-    A lane checks at every start, resume and compaction, and before each new
-    step.
+    [I 2026-12-19] "Responsive", wherever this book uses it (delegations
+    included), means not unavailable by this rule: a shorter hold is not
+    absence. [I 2026-12-14] This 30-minute rule is for the lead and the ATC
+    only; [M 2026-12-14] a paused or offline lane is never chased for a status
+    report. A lane checks at every start, resume and compaction, and before
+    each new step.
   - What a lane stops: new work, test runs, merges and pushes. It commits its
-    own work locally as WIP, writes a RESUME note in its lane folder and
-    tells the maintainer. It leaves runs already in flight to finish, and
-    never kills one to stop: with no lead, nothing is killed (section 8).
+    own work locally as WIP, writes a RESUME note in its lane folder and sends
+    the one stop message ("A missing essential function", below). [I
+    2026-12-16] It leaves runs already in flight to finish, and never kills
+    one to stop: with no lead, nothing is killed (section 8).
   - Loud, not silent: [M 2026-12-14] coordination roles must not just block.
     The lead or the ATC, whichever is still answering, tells the maintainer
     at once, naming the missing session, its last write and its listed
     state. When the ATC is the one missing, the lead also starts the
     recovery below.
-  - Who lifts it: the missing session's return, or the maintainer appointing
-    a replacement. A peer or another support role cannot lift it.
+  - Who lifts it: the missing session's return, or a replacement in its place:
+    the lead recovers a lost ATC or starts a new one (see "Who starts or
+    replaces an ATC"), and the maintainer appoints a replacement only for the
+    lead. A peer or another support role cannot lift it.
   - Recovering the ATC is the lead's job. [M 2026-12-14] The lead, with the
     tooling specialist's help, tries to recover a lost ATC, or starts a new
     one; if that fails, it declares a general halt. Meanwhile the other
@@ -370,20 +439,57 @@ The role files are in `docs/maintainer/integration-team/`.
   - Lifting a general halt: [I 2026-12-14] the lead removes the stop file
     only once a responsive ATC is back, and tells every session by listed
     name; or the maintainer lifts it.
+- **A missing essential function.** [M 2026-12-19] The lead decides which
+  leadership functions are essential and records the set in the
+  current-rulings file; only a ruling changes it. If an essential function is
+  not listed or not answering, primary work stops: every lane stops and sends
+  one message saying it has stopped and which function is missing, to the
+  steward if there is one, otherwise to the lead, or to the maintainer when
+  the lead is the one missing. It sends it once, with no repeats or pinging.
+  Manager work does not stop: the lead tells every leadership role once that
+  primary work has stopped, and why, since they may be needed for the
+  clean-up. A missing function outside the set stops no lane; whoever notices
+  reports it once to the lead. The lead keeps the team in good order: it
+  recognises the fail state and recovers it, relaunching the role as a new
+  session (the reviewer ATC only as a stopgap for an ATC sector, on the lead's
+  word), or declares a general halt if recovery fails. It tells the maintainer
+  at once that primary work has stopped [M 2026-12-14], tells the lanes when
+  to resume, and reports the incident to him again after recovery or with the
+  halt. With Departures lost, armed launches run until their caps unless the
+  lead writes the runner STOP (as before). With both sectors lost, the lead
+  relieves Ground and Tower as above, the lead stops run starts or launches a
+  new Departures. The reviewer ATC gives the formal peer reviews; while it
+  holds a sector as a stopgap, the tooling specialist is the default formal
+  reviewer, unless the lead names another. It never reviews a sector it holds.
+  With the lead lost (the 30-minute rule), Departures arms nothing new and
+  holds its own waiters by their own STOP files, recording each for re-arming.
+  It never writes the runner STOP.
+- **Who starts or replaces an ATC.** [M 2026-12-14] [M 2026-12-19] The lead
+  recovers a lost ATC or starts a new one, under the recovery steps in
+  section 12. The maintainer appoints a replacement only for the lead.
+- **Scope, roles and sessions.** [M 2026-12-19] He delegated scope to the
+  lead, and the starting, stopping and restarting of ELSPETH Claude sessions.
+  That includes standing up a new role with a toolkit from the tooling
+  specialist. [I 2026-12-19] Stopping or restarting another role's session
+  still needs justify-and-concur, or the formal peer review when work is in
+  flight: the delegation removes asking him, not the second check.
 - **The lead directs policy and workflow.** Each release's appointed lead
-  integrator owns the delivery process, from scope to lanes to the
-  integration branch to the release. It may add, change or remove
-  arrangements there without asking, and lanes follow its directions and
-  this book. Lanes take workflow questions to the lead, not to the
-  maintainer. Moving scope between releases, configuration changes, security
-  decisions and the hard-to-reverse actions below still go to him.
-  - How: at every lane start or resume, identify your release's integrator by
-    its listed session name. Name it in every brief. If you cannot identify
-    it, start nothing, land nothing, launch no runs, and ask the maintainer.
-  - Reading: the stop covers new work, merges, pushes and test runs.
-    Leave runs already in flight alone unless they do harm. With no lead
-    integrator, no one can authorise stopping one (section 8), so report the
-    harm to the maintainer.
+  integrator owns the delivery process, from scope to lanes to the integration
+  branch to the release. It may add, change or remove arrangements there
+  without asking, and lanes follow its directions and this book. Lanes take
+  workflow questions to the lead, not to the maintainer. Moving scope between
+  releases, configuration changes (including a guard or harness configuration
+  change, which needs his first-hand yes; a relay is not enough [M
+  2026-12-06]), security decisions and the hard-to-reverse actions below still
+  go to him.
+  - How: at every lane start or resume, and after every compaction and before
+    each new step, identify your release's integrator by its listed session
+    name. Name it in every brief. If you cannot identify it, start nothing,
+    land nothing and launch no runs; tell the maintainer, and ask him to
+    appoint or confirm one.
+  - Reading: leave runs already in flight alone. With no lead, if a run in
+    flight is doing harm, a lane reports it to the maintainer and kills
+    nothing.
 - **One integrator per release line.** While one release closes, the next one
   already has its own integrator. Route each question or HANDOFF to the
   integrator of the release it belongs to.
@@ -440,18 +546,70 @@ landing scheduler (`.agents/integration/scheduler.py`) where one exists
   changing time horizons and urgencies, and must be slotted into several landing windows in the right order, with
   discipline and forethought. The maintainer added the role because one lead holding strategy, landing and
   tracking together was spread too thin.
+- **Sectors.** [M 2026-12-19] He approved a second ATC. [I 2026-12-19] The
+  work is split by function:
+  - **Ground and Tower** keeps the registers, the scheduler's edge, hold, ack
+    and pin inputs, the trial merge and the line's integrity after each
+    landing.
+  - **Departures** keeps the bookings file, which is the live run queue, plus
+    the results log, the GO files and their waiters, and its STATE file. It
+    runs the scheduler and the stall check. In the runner config it adds and
+    removes lanes and sets the slot order; the box limits there stay the
+    lead's.
+  - Every file has one writer, named in its header. A fact for another
+    sector's file is sent, never written.
+- **Handoffs are rows, not messages.** An item stays with its sender until the
+  receiver's row exists, and the sender reads that row.
+  - Departures books a run only from facts Ground recorded (READY, branch@sha,
+    the selection file and its hash), and refuses a request without them,
+    never measuring them itself.
+  - Tower requests landing windows as bookings.
+  - A lane sends its run request to Ground, which records the facts.
+  - After its post-landing check, Tower tells Departures, which releases the
+    bookings held behind that landing. Departures alone writes bookings.
+  - Ground copies run results into the registers.
+  - Before closing out a landed branch's worktrees, Ground reads Departures'
+    STATE and skips any tree an armed waiter or queued run names.
+- **Read-back.** Every booking and GO carries its branch@sha, slot, label and
+  selection hash, and the requester checks them against its request.
+- **Arming.** The waiter's call form, its process record and how a relief
+  verifies or replaces a waiter are in the waiter script's header. The
+  invariants:
+  - One live waiter per GO path, and none armed when its GO path exists. A
+    waiter is replaced only after it has been seen to exit on its own STOP
+    file.
+  - A trigger counts only if it is no older than the GO that started its
+    predecessor, so a stale exit file never opens the gate.
+  - Immediately before its GO, a waiter checks the runner STOP file and any
+    box hold, and writes a held marker instead if either is present.
+  - Each waiter has a cap; an expired one is re-armed with a fresh cap, and
+    the sweep flags it EXPIRED, not stalled.
+  - A used GO is removed once its exit is recorded.
+- **Results.** A result is exit 0 or 1 only. Every other exit is void,
+  recorded with its code, and never cited as red or green.
+- **STATE files.** Each sector keeps a STATE file of live items only,
+  rewritten atomically, with a freshness header (writer, write time, last log
+  entry). Departures' STATE cites each waiter's arming record rather than
+  copying it. An incoming controller reads STATE and the tail of its log,
+  verifies every live line against ground truth, and only then acts. A STATE
+  older than its log is rebuilt from ground truth.
+- **Go-around.** Any refusal, hold, STOP or line move aborts cleanly to the
+  last accepted state: a run is re-queued; a landing goes back to Tower with a
+  re-measure owed; a trial merge on a moved line goes back to prep. It is
+  reported, and never retried in a loop without a diagnosis.
 - **Register checks.** The ATC runs the tracking and drift scripts after every
   register edit; both exit 0. The drift script is
   `.agents/integration/branch-drift.sh`.
 - **Set tools.** Set-intersection tools run under the C locale.
-- **Cleanup.** Cleanup is executed by whoever the lead concurs with (section
-  8); the ATC marks the rows from its own measurement and deletes only under
-  a named delegation, which never replaces justify-and-concur for each
-  deletion.
+- **Cleanup.** Cleanup during a run is done by the work's owner: a landed lane
+  deletes its own disposable leftovers the same day [I 2026-12-17], or the ATC
+  at close-out. Deleting worktrees and branches, your own included, is
+  justify-and-concur (section 8). The ATC marks the rows from its own
+  measurement and deletes only under a named delegation, which never replaces
+  justify-and-concur for each deletion.
 - **Tidies.** A tidy is accepted only after the tree equality is measured.
 - **Drift.** A drift entry is either a fact to record or a defect to raise,
   never something to leave.
-- **ETAs.** A lane's ETA is labelled as the lane's estimate.
 - **Handover.** A handover to another ATC goes like an integrator handover
   (section 12); the maintainer or the lead names the successor.
 
@@ -510,9 +668,9 @@ never rules (the two-man rule, above). Its working brief is
   result, a stored shape, a public API), it sends the pair to the architect
   before it proposes the landing order. The architect classifies the overlap
   as a textual merge or a design conflict and advises the lead, and traffic
-  control books what the lead rules. Pure textual overlap goes straight to
-  the proposed order. Ordering edges that come from behaviour rather than
-  shared files are named by the architect or the owning lane, with the
+  control books what the lead rules. Pure textual overlap goes straight to the
+  proposed order. Ordering edges that come from behaviour rather than shared
+  files are named by the owning lane, the architect or the lead, with the
   reason; traffic control records every edge with its kind and source. The
   architect proposes bug priorities and package moves through the lead;
   traffic control applies the lead's word.
@@ -544,9 +702,9 @@ brief is `docs/maintainer/integration-team/policy-and-coordination.md`.
 - [M 2026-12-14] Memory files are kept current: each leads with the current
   rule, and a short History at the foot keeps only what is still needed to
   understand it. Historical detail is cut only where its source is in the
-  verbatim log; a ruling older than the log stays in History, since memory
-  may be its only copy. A store-wide rewrite requires drafting and
-  independent verification before the lead's approval (section 3).
+  verbatim log; a ruling older than the log stays in History, since memory may
+  be its only copy. A store-wide rewrite follows section 3 ("Independent
+  verification for rewrites").
 - [M 2026-12-14] Where technical questions and policy overlap, policy and
   coordination checks the architect's Readings against the verbatim log and
   the records. The architect checks drafts from policy and coordination for
@@ -591,11 +749,13 @@ suite, and `run.sh` takes only `tests/`.
 - Hard-to-reverse changes: deleting data or volumes; discarding uncommitted
   work; deleting an unmerged published remote branch; wiping, resetting,
   migrating or downgrading a store; rewriting landed or pushed history or
-  force-pushing. (Process kills, local CI cancels, end-of-work cleanup, and
-  deleting or abandoning a local branch the lead integrator has verified
-  semantically as superseded do not: see sections 5 and 8.)
-- Moving scope between releases, and any serious finding after a lock
-  (section 4).
+  force-pushing; deleting unlanded product code that nothing supersedes;
+  wiping shared state; merging to main (a Major decision, above). (Process
+  kills, local CI cancels, end-of-work cleanup, and deleting or abandoning a
+  local branch the lead integrator has verified semantically as superseded do
+  not: see sections 5 and 8.)
+- Moving scope between releases, and any serious finding before the merge (the
+  integrator's Reading, section 4) or after a lock.
 - `--no-verify` for a specific commit.
 - Confirming a new integrator or a change of box custody.
 - Rulings a plan reserves for him, and removing or narrowing a capability
@@ -659,11 +819,48 @@ Never use the question dialog tool.
     the original words makes it safe to smooth the rest.
 - **Ambiguity is asked, not resolved.** When a specific approval is ambiguous
   (for example, a general approval of additional scope that names no items),
-  ask which items it covers. Do not act on an ambiguous remark. State your
-  reading back to the maintainer and record his confirmation. Before taking an item to him, check any earlier ruling on
-  it against source and say what is missing.
+  ask which items it covers. A run of the maintainer's remarks on one topic
+  adds constraints to one design. A stated change of mind is acted on at once.
+  An interjection that might be one (for example "hang on") gets one inline
+  question first, and [I] no order on the topic goes out until he answers.
+  Never ask what a recorded ruling already answers. Case 2026-12-19: a thread
+  on acknowledgements. Do not act on an ambiguous remark. State your reading
+  back to the maintainer and record his confirmation. Before taking an item to
+  him, check any earlier ruling on it against source and say what is missing.
+- **Say when an action has gone past his words.** [M 2026-12-19] When you find
+  that an action of yours, or one you are running, has gone beyond the
+  maintainer's words (a scope, a pause, a limit), tell the lead once, and the
+  lead tells him, as a reading he can overrule: what is running, why it seemed
+  within his intent, and its cost and reversibility. Don't stop or undo it
+  silently, and don't report it as within scope. [I 2026-12-19] Until he
+  answers, carry on only if it is cheap, reversible and safe. This never
+  covers, after the fact, an action that needed a go-ahead or justify and
+  concur first. Case 2026-12-19: test runs kept going during a token pause; he
+  kept them, and inexpensive work during a pause became standing.
+- **His remarks reach policy and coordination through one file.** [M
+  2026-12-19] The lead logs each of his remarks verbatim at once. A burst of
+  remarks becomes one brief that the lead's own subagent writes and the lead
+  corrects, with one in-bucket line per brief (one line per remark that
+  changes something, outside a burst), rather than a message per remark. [I
+  2026-12-19] Urgent, safety and explicit orders are acted on at once. The
+  brief's mechanics are in the current-rulings file. Why: a dozen slightly
+  conflicting remarks, acted on one by one, stack-shock the policy team;
+  batching makes the check and the use the same moment. Policy and
+  coordination picks each line up within a short target time that the lead
+  sets and may suspend, routes it to its owner (tooling, design or policy) and
+  tracks it to his specific endorsement. The owner returns one coherent
+  position once the thread settles, the lead closes the loop with him, and
+  rulings that put a position into effect follow his endorsement. Urgent
+  traffic still goes by direct message.
+- **A ruling that replaces another says why.** [I 2026-12-19] When the lead
+  writes a ruling that supersedes or corrects another on the same thread, it
+  marks it either as a reversal, quoting his words that state the change of
+  mind, or as a continuation. Policy and coordination checks that mark as it
+  records the ruling and tells the lead once per thread when the mark is
+  missing or the quote states no reversal. Case 2026-12-19: an acknowledgement
+  thread changed four times in four minutes.
 - **First-hand or relayed.** A ruling you heard only through another session
-  is logged as "RELAYED by <listed name>; not confirmed first-hand". [Lead
+  is logged as "RELAYED by <listed name>; not confirmed first-hand". [I
   2026-12-14] A relay logged verbatim by policy and coordination (or by the
   lead when policy and coordination is not listed), sent by the session that
   heard the maintainer first-hand, with his exact words, who said them to
@@ -690,6 +887,18 @@ Never use the question dialog tool.
   relayed, tells the lead the line, records the lead's decision and replies
   with the file name. When policy and coordination is not listed, relay to
   the lead, who appends the words as relayed.
+- **Short rulings.** [I 2026-12-19] The lead's rulings to policy and
+  coordination carry the decision, its scope and its source, with a pointer to
+  the detail. A long one is recorded as a labelled summary.
+- **The records helper.** [I 2026-12-19] Ledger and verbatim-log lines are
+  appended with `.agents/integration/records.py`. The cite is taken from its
+  output, never computed.
+- **Pruning the current-rulings file.** [I 2026-12-19] The daily
+  consolidation prunes current-rulings entries whose stated end has passed.
+  Each leaves a dated one-line pointer to its ledger source.
+- **The ledger rolls over at a release.** [I 2026-12-19] The ledger is never
+  pruned. It is frozen in place when its release ships, and the next run
+  folder starts its own. A cite across releases names the folder.
 - **Memory has one writer.** [M 2026-12-14] The integrator who decides what
   memory says (section 2) decides through a single writer. Policy and
   coordination writes, edits and deletes the memory files and index on that
@@ -708,26 +917,43 @@ Never use the question dialog tool.
   agent.
   - Why: [M 2026-11-22] an overall rewrite or audit is a root-and-branch
     change to memory, a no-lone zone; general changes to memory are not.
-- **Label relayed figures.** [I 2026-11-19] "when you pass me a number from
-  an agent's summary that you haven't checked against a file, say so in the
-  same line." Every number carries one label: measured by me, measured by an
-  agent (file named), computed, read, or unchecked summary. Say which view or
-  configuration the instrument used.
+- **Label relayed figures.** [I 2026-11-19] "when you pass me a number from an
+  agent's summary that you haven't checked against a file, say so in the same
+  line." Every number carries one label: measured by me, measured by an agent
+  (file named), computed, read, or unchecked summary. Say which view or
+  configuration the instrument used. A lane's ETA is labelled as the lane's
+  estimate.
+- **Say what was not done.** [M 2026-12-19] A close-out, a sweep or a report
+  others will build on ends with "NOT DONE:", naming each item not done or not
+  checked. Write "none" only beside the list it was counted from. An
+  unfinished step reported as unfinished is a correct report. Case 2026-12-19:
+  a measured count found 4 worktrees with no note, which no report had named.
 - **Address sessions by listed name.** [M 2026-11-22] Address a session by its
   name, not by its socket. Copy the exact name the agent list shows, never a
-  socket path or a remembered address. Names change, so list again when
-  unsure. After a crash, each session confirms its own identity and what it
-  holds. Never infer lineage from a new name; ask the session. If two live
-  copies of one session appear, the maintainer closes one, and runs that
-  overlapped do not count as results.
+  socket path or a remembered address. [I 2026-12-19] Every session that
+  messages the team, a helper included, is named at launch, and its check-in
+  row carries the same exact name: an unnamed sender cannot be tracked as read
+  or unread. Names change, so list again when unsure. After a crash, each
+  session confirms its own identity and what it holds. Never infer lineage
+  from a new name; ask the session. If two live copies of one session appear,
+  the maintainer closes one, and runs that overlapped do not count as results.
+- **Acks.** [I 2026-12-19] Between sessions only (asking or telling the
+  maintainer is unchanged), ack in one line: an order that changes or stops
+  your work; a stop, halt or memwatch alert, after stopping; a custody
+  handover; a blocking question; a correction to what you acted on; or a
+  message marked ACK NEEDED, restating its critical point. A register row is
+  the ack for bookings and HANDOFFs (section 2); never send a bare ack, and
+  always send a reply that carries new information.
+- **Alarms reach Ground too.** [I 2026-12-19] A red, a STOP or a memwatch
+  alert goes at once to the lead and to Ground, never to the lead only, so a
+  lead on hold does not delay it.
 - **Instructions to builders go on disk too.** For a teammate that misses
   messages, write the instruction to a lane file it reads, numbered and
   time-stamped (for example `FROM-COORDINATOR.md`), and point the message at
   it. [M 2026-11-23] He preferred these lane files over new coordination
   infrastructure, because they had already solved the problem more cheaply.
-- **Re-verify status before you write it.** Before any status goes into a
-  HANDOFF or handover, re-read the lane's latest report and logs, not a resume
-  note. (AGENTS.md § Claims Must Be Measured.)
+- **Re-verify status before you write it** (AGENTS.md § Claims Must Be
+  Measured), from the lane's latest report and logs, never a resume note.
 
 ## 4. Releases and scope
 
@@ -796,16 +1022,19 @@ Never use the question dialog tool.
 | Source | [M 2026-11-21] Scope is now frozen: nothing new is added unless a show-stopper is found | [M 2026-11-23] No further changes are considered after the lock time; anything new found later is a fast fix for something the release's own work broke, or it goes to the next release |
 | New features | No | No |
 | Necessary fixes, broken core function, harm to users | Yes: [M] his direction to freeze is not guidance that blocks necessary changes; the patch has to work first and foremost | No, unless it is a fast fix of breakage this release caused |
-| Pre-existing defect found now | By severity | Next release, even if serious; raise a serious one with the maintainer rather than slip it in |
+| Pre-existing defect found now | By severity | Next release, even if serious; raise a serious one with the maintainer rather than slip it in. [I 2026-12-19] Exception: when the release's bar is no open P0-P2 at the main merge, a confirmed P0, P1 or P2 is fixed for that release, never deferred; a suspected one gets its red first, and is not deferred while it waits |
 
 - **A fast hotfix** is a small, quick correction of breakage the release's own
   work caused. It is not a feature, and not a pre-existing defect found late.
 - **The deferral bar.** [M 2026-11-22] Lean towards deferring, but reassess
-  anything serious. Late findings default to the next release.
+  anything serious. Late findings default to the next release. [I 2026-12-19]
+  The exception is a release whose bar is no open P0-P2 at the main merge:
+  there a confirmed P0, P1 or P2 is fixed for that release, never deferred; a
+  suspected one gets its red first, and is not deferred while it waits.
   Reading (the integrator's, not his words): serious means wrong results, an
   audit gap, data loss, or stuck or refused work. A serious finding goes to
-  the maintainer before the merge. A fix may be built off the green
-  candidate for evaluation; [M 2026-11-22] that is not yet a yes.
+  the maintainer before the merge. A fix may be built off the green candidate
+  for evaluation; [M 2026-11-22] that is not yet a yes.
 - **Bias to finishing.** [M 2026-11-21] Agents can still use their own
   judgement to surface scope or bring it in, but the general assumption is
   that the release should be put to bed. [M 2026-11-20] He would rather land
@@ -827,10 +1056,11 @@ Never use the question dialog tool.
   compatibility at 1.0. He may make a one-off variation for a specific need;
   that does not change the policy. Reading: before 1.0, write no migration
   code or compatibility shims for stores or records the current release
-  refuses, and say in the release notes what stops carrying over. [Lead
+  refuses, and say in the release notes what stops carrying over. [I
   2026-12-14] A shape change either refuses the old store at the door (an
-  epoch or format bump) or keeps the old shape readable. A release never
-  opens a store it would then fail on (see "Corrupt stored data" below).
+  epoch or format bump) or keeps the old shape readable. A release never opens
+  a store it would then fail on (see "Corrupt stored data fails closed"
+  below).
 - **Pipeline YAML.** [M 2026-11-15] YAML is the lowest-level extraction
   language, and the only one that must not break. [M 2026-11-16] A
   deliberate, documented plugin upgrade that refuses a YAML which ran with
@@ -856,7 +1086,7 @@ Never use the question dialog tool.
   still needs the maintainer. Before 0.8.18 each such change needed his
   explicit approval.
 - **Corrupt stored data fails closed.** [M 2026-11-22] Corrupted data is a
-  bug, and the system should not proceed in a buggy state. [Lead 2026-12-14]
+  bug, and the system should not proceed in a buggy state. [I 2026-12-14]
   Refuse an old shape at the earliest point that can tell: when the store is
   opened for a schema shape, when the record is loaded for a per-record
   shape (a typed refusal). Past that point a shape the current code does not
@@ -875,22 +1105,24 @@ Never use the question dialog tool.
 
 **How lanes run**
 
-- **One lane folder per run** under `.claude/lanes/<run>/` (gitignored),
-  owned by the lead integrator. It holds the runner (`run.sh` and its
-  `run.conf`), the current-rulings file, the ledger, the briefs, numbered
-  instruction files for builders (section 3), each lane's `HANDOFF.md`, the
-  three registers (ATC-edited), and `logs/` with every run's `.log` and `.exit` file.
-  The landing scheduler and the drift script are not kept in the folder: they
-  are tracked in `.agents/integration/` (see its README) and read the
-  registers and the scheduler's data files from here.
+- **One lane folder per run** under `.claude/lanes/<run>/` (gitignored), owned
+  by the lead integrator; the runner in it belongs to the box custody holder
+  (section 7). It holds the runner (`run.sh` and its `run.conf`), the
+  current-rulings file, the ledger, the briefs, numbered instruction files for
+  builders (section 3), each lane's `HANDOFF.md`, the three registers
+  (ATC-edited), and `logs/` with every run's `.log` and `.exit` file. The
+  landing scheduler and the drift script are not kept in the folder: they are
+  tracked in `.agents/integration/` (see its README) and read the registers
+  and the scheduler's data files from here.
 - **The current-rulings file** is the one copy of the rulings in force for
   the run, labelled by kind. Every lane reads it on every start and resume;
   relays point at it instead of restating rulings. Superseded rulings are
   deleted from it, not struck through.
 - **One branch and worktree per lane**, under `.claude/worktrees/<name>`, cut
-  from the base the integrator names. The custody holder registers the
-  worktree in `run.conf`; the lane runs tests only through the runner
-  (section 7) and never in another lane's worktree or the landing worktree.
+  from the base the integrator names. Departures registers the worktree in
+  `run.conf` (its box limits stay the custody holder's); the lane runs tests
+  only through the runner (section 7) and never in another lane's worktree or
+  the landing worktree.
 - **Evidence is on disk.** Every run writes a `.log` and an `.exit` file.
   Lanes and the lead wait on `.exit` files (section 7, "Runners and waits")
   and judge a lane from git and those files, not from its own summary.
@@ -907,7 +1139,7 @@ Never use the question dialog tool.
   branch-safety, a private-text check of the added lines) in place of the
   landing gates and without a booked runway window, then tells the ATC the
   merge sha.
-- **Proof depth follows risk.** [Lead 2026-12-14] A read-only report tool is
+- **Proof depth follows risk.** [I 2026-12-14] A read-only report tool is
   proved by its controls (a known positive and a known negative) and by
   mutants on its verdict logic. It does not get repeated review rounds
   chasing edge cases nobody has met; an unmet case is recorded as a known
@@ -923,14 +1155,14 @@ Never use the question dialog tool.
 3. Hand over with a `HANDOFF.md` (contents below), and copy the ATC on
    READY. Never merge into the
    integration branch or main.
-4. Prefer small, independent commits that each stand alone. Finished
-   independent commits beat a large set. Before handing off, tidy your own
-   unpublished commits (squash, reorder) so each is a coherent net change
-   that bisects. Record the tree hash before and after (`git rev-parse
-   HEAD^{tree}`): they must match. Never rebase across a merge, and update any
-   SHA you cited. The Bash guard allows `git commit --amend` only while
-   HEAD is on no remote-tracking ref, so a published commit is never amended
-   (section 8).
+4. Prefer small, independent commits that each stand alone. Why: [M
+   2026-12-06] a bisectable history was part of the reason for the full-merge
+   rule. Before handing off, tidy your own unpublished commits (squash,
+   reorder) so each is a coherent net change that bisects. Record the tree
+   hash before and after (`git rev-parse HEAD^{tree}`): they must match. Never
+   rebase across a merge, and update any SHA you cited. The Bash guard allows
+   `git commit --amend` only while HEAD is on no remote-tracking ref, so a
+   published commit is never amended (section 8).
 5. When the lead pauses a lane, stop its processes, commit its work locally
    as WIP on the lane branch (not pushed), record the SHAs and leave a RESUME
    file in the lane folder. Under a command-and-control stop (section 2),
@@ -1009,12 +1241,13 @@ Six items. The lead's landing gates cover the whole tree on the merge
   - `mypy src`;
   - the pre-commit hooks at the merge commit, including the elspeth-lints
     changed-file rules.
-  Before its HANDOFF a lane runs these as CI runs them, with its scoped tests
-  (section 6); the landing gates run them again on the merged tree.
+  Before its HANDOFF a lane runs its scoped tests, the landing gates whose
+  files are present, and the CI static steps as CI runs them (section 6); the
+  landing gates run them again on the merged tree.
 - **When the tip goes red, nothing else lands** until it is green. [I] If the
   landing gates on a merged tree fail, the lane is not landed: undo the
   local, unpushed merge (`git reset --keep`) and send the lane back for a fix
-  round. [Lead 2026-12-14] Send the lane the gate's log path and a tally of
+  round. [I 2026-12-14] Send the lane the gate's log path and a tally of
   the failures by error class; the lane diagnoses them.
 - Evidence from a throwaway merge counts only after you have checked its HEAD
   and tree are what you think they are. Record which evidence ran on which
@@ -1037,16 +1270,19 @@ Six items. The lead's landing gates cover the whole tree on the merge
   failed one to three newer pins on its first wide run.
 - When a worker calls a failure "pre-existing on base", check which commit it
   used as the base.
-- Use named two-dot ranges. Disable rerere for rebases
-  (`git -c rerere.enabled=false`); it can replay another lane's resolution.
+- Use named two-dot ranges (AGENTS.md § Canonical scripts). Disable rerere for
+  rebases (`git -c rerere.enabled=false`); it can replay another lane's
+  resolution.
 - After a crash, sweep every work branch with `git cherry <tip> <branch>`, and
   check behaviour, not commit subjects.
 
 **Pushing**
 
 - [M 2026-11-15] There is standing authority to push: get any and all ready
-  code off the box onto GitHub. [M 2026-11-21] He meant only publishing
-  the release branch itself; the work already done should not be lost.
+  code off the box onto GitHub. [M 2026-12-13] The integrator need not ask him
+  before a push, but CI runs on this box: check memory and the run queue
+  first. History: [M 2026-11-21] he meant only publishing the release branch
+  itself; the work already done should not be lost.
 - How: after each verified merge, push the candidate and release branches to
   origin. Plain push only: no force, no PR, not `main`, not another session's
   branch. Ask for anything else. This is stricter than AGENTS.md's leave to
@@ -1131,19 +1367,20 @@ Six items. The lead's landing gates cover the whole tree on the merge
   [M 2026-11-22] Make sure lanes are not running the full test suite: they
   can run just the relevant tests, and then a full green run comes before
   the push.
-- A scoped set is: tests for the touched modules, the new tests, ruff and
-  mypy on changed files, and every whole-tree gate whose inputs the change
-  could alter. State the selection and its exit codes in the HANDOFF.
-- [Lead 2026-12-14] Before its HANDOFF a lane runs its scoped tests, the
+- A scoped set follows AGENTS.md § Gotchas (tests by reach, every whole-tree
+  gate whose inputs could change), plus ruff and mypy on changed files; the CI
+  static steps still run whole-tree, as CI runs them. State the selection and
+  its exit codes in the HANDOFF.
+- [I 2026-12-14] Before its HANDOFF a lane runs its scoped tests, the
   landing gates whose files are present, and the CI static steps as CI runs
   them (ruff, format, mypy and the rest). It does not run the full suite. The
   lead's landing gates (section 5) run again on the merged tree, which is
   the tree that can see the most.
-- [Lead 2026-11-24] A branch that touches web worker or lifecycle code,
+- [I 2026-11-24] A branch that touches web worker or lifecycle code,
   `contracts/` or `core/` runs `test_web_landscape_mutation_fencing.py` and
   the fencing inventory before its HANDOFF. Those gates pin whole files by
   hash, so a locally green scoped run does not cover them.
-- [Lead 2026-11-24] The integrator runs the whole `tests/unit/architecture`
+- [I 2026-11-24] The integrator runs the whole `tests/unit/architecture`
   batch on the merged tree before every push of the integration branch, not
   only the gates the landed branches name.
 - This does not relax AGENTS.md. A change whose effects scoped checks cannot
@@ -1171,8 +1408,7 @@ Six items. The lead's landing gates cover the whole tree on the merge
 - The pre-push set includes `tests/integration`, because CI's default
   selection does. When an integrator's "full run" lists its directories,
   check that it covers what CI's default selection covers.
-- Do not re-run the full suite when the production tree is identical to the
-  one already gated (AGENTS.md § Gotchas).
+- No full-suite rerun on an already-gated identical tree: AGENTS.md § Gotchas.
 
 **Add these by name** (each was learned from a red that a green scoped run
 missed)
@@ -1260,18 +1496,24 @@ missed)
 
 **Evidence discipline**
 
-- Exit codes come from files: `pytest ... > "$log" 2>&1; echo "exit=$?"`.
-  Never from `tail`, `grep` or a pipe (AGENTS.md § Test Verification Policy).
+- Exit codes come from files, never a pipe: AGENTS.md § Test Verification
+  Policy.
 - Exit 5 (nothing collected) is a broken instrument: fix the paths and re-run.
   Never count it.
-- In a worktree, put both source roots on the path and check that
-  `elspeth.__file__` and `elspeth_lints.__file__` resolve inside it.
+- Worktree imports: AGENTS.md § Gotchas (both source roots; check both
+  `__file__`s).
 - Red results from a disk-full window are not results.
 - Timing- and lease-related behaviour that passes on an idle machine is weak
   evidence. Test it pinned to few cores under load.
 - For any per-turn or per-call path, assert the growth ratio at two sizes, not
   one size. Unbounded growth with session or graph size has been the
   recurring defect.
+- **No alarm is dropped unnamed.** [I 2026-12-19] A decision taken past a
+  tool's alarm (a checker's MISSING list, a gate's flag, a warning) names the
+  alarm, its count and what happens to each part: included; deferred, saying
+  where and why; or false, with the evidence. Case 2026-12-18: a test
+  selection set a checker's MISSING list aside without naming it, and a red
+  was found a day late.
 
 **Environment**
 
@@ -1295,10 +1537,10 @@ missed)
   change. Run it end to end on the candidate and on the base with the same
   model, and compare completion, turns, time, provider calls per transition
   and the final graph.
-- Clear every live run with the integrator first. Acceptance runs have
-  priority on the provider budget.
-- State in every report whether provider calls went out. Probes that do not
-  need a live model stop before the provider or use fakes.
+- Clear every live run with the integrator first; acceptance runs have
+  priority on the provider budget. Every report states whether provider calls
+  went out; probes that need no live model stop before the provider or use
+  fakes.
 - A lane-private local server with no prompt guard service configured needs
   `ELSPETH_WEB__COMPOSER_PROMPT_GUARD_MODE=debug-when-unconfigured` in its own
   start script or process environment, never in a tracked file. Say in the
@@ -1316,18 +1558,20 @@ the integrator's order rules [I] unless marked [M].
 
 **Limits**
 
-- The box limits (worker cap, core range, most test paths per run) live in
-  one place: the runner's config file, `run.conf`. This book does not restate
-  the numbers. When the limits change, the custody holder changes `run.conf`,
-  and the next run picks them up.
+- The box limits (worker cap, core range, most test paths per run) live in one
+  place: the runner's config file, `run.conf`. This book does not restate the
+  numbers. When the limits change, the custody holder changes them in
+  `run.conf` (Departures adds and removes its lanes, section 5), and the next
+  run picks them up.
 - One broad test run at a time across all sessions.
 - Run tests through the runner. Ask the custody holder only for exceptions:
   more than one broad run, exclusive use of the box, or a run outside the
-  runner.
+  runner. The holder measures the machine total with `ps` before granting one.
 - At least 12 GB of memory available (`free -g`, the "available" column)
   before a broad run starts. [M 2026-11-23] The figure means memory; the disk
   shortage that once also applied has been fixed. Still read `df -h /` before
-  a broad run, and stop if the disk is nearly full.
+  a broad run, and stop if the disk is nearly full. The runner's own start
+  floors are in run.conf.
 - Static checks take no lock.
 
 **Locks**
@@ -1338,7 +1582,6 @@ the integrator's order rules [I] unless marked [M].
 - Use the lock path the runner uses. Why: a brief once used a
   different path for the same lock name, and runs went unserialised for a
   day.
-- Measure the machine total with `ps` before granting an exception.
 
 **The coordinator owns the runner**
 
@@ -1356,6 +1599,11 @@ the integrator's order rules [I] unless marked [M].
   writes a `.exit` file with exit 2, and a stop writes one with exit 4, so a
   chain that checks exit files sees it fail. Test its refusals after changing
   it.
+- **Report parts, worst first.** [M 2026-12-19] When a result has parts (a
+  chain's legs, a sweep's groups), report each part's own outcome, worst first
+  (AGENTS.md § Reporting). Name a void part (section 2, "Results") or one
+  where 0 tests ran, and any red inside it. Case 2026-12-19: a chain's VOID
+  sat over a failed PostgreSQL leg.
 - The runner is coordinator-owned: lanes and builders may not edit it or run
   tests outside it. Why: a briefed builder once wrote its own runner and
   launched a 75-minute run on the long lock during a release gate. A limit
@@ -1412,6 +1660,9 @@ the integrator's order rules [I] unless marked [M].
   its first report. When a hold arrives, read each running chain's script to
   confirm the check exists before telling the integrator the hold is
   honoured.
+- **Pause order: dependents first.** [I 2026-12-19] To pause, hold the waiters
+  and lane launchers first and write the runner STOP last; to resume, reverse
+  the order: remove the STOP, then write the GOs.
 - **No pgrep waiters.** `until ! pgrep -f X` matches its own command line and
   never exits. Wait on an `.exit` file the run writes, on `$!` polled with
   `kill -0`, or with the harness's background-task notification. Never start
@@ -1442,10 +1693,21 @@ the integrator's order rules [I] unless marked [M].
   with the measured state. Why: four agents once idled three hours on lost
   notifications with all work uncommitted.
 - **Holds.** When the custody holder sets a hold, running rounds finish and
-  nothing new launches until it clears. A hold set by the maintainer clears
-  only on his word. Stop a queued waiter with a hold-file check in its script,
-  not with a signal. The maintainer may also reserve the box for one release
-  or one lane until it ships.
+  nothing new launches until it clears. [I 2026-12-19] After a pause or
+  standby from the maintainer, the lead may resume enduring-cost work within
+  its own scope, and every role acts on the lead's bring-up; it doesn't hold
+  for his direct word. When the lead has his resume word, the bring-up quotes
+  it. "Wait until the maintainer tells you to resume" is not an end of its
+  own, so the lead's bring-up ends it. A pause he set with its own end (a time
+  or event he named) ends at that end. The lead ends one earlier, or lifts a
+  hold he set on lanes, only when it is on lanes, the lead knows his reason
+  and that it no longer holds, and a formal peer review has passed; if it is
+  unclear, it stays. A tool mode he paused and signing clear only on his word,
+  and decisions reserved to him stay his. Case 2026-12-19: a role held a
+  bring-up for his own word, citing an older wording of this rule that let a
+  hold he set clear only on his word. Stop a queued waiter with a hold-file
+  check in its script, not with a signal. The maintainer may also reserve the
+  box for one release or one lane until it ships.
 - A lane told to use no box resources runs no tests, measurements or builds;
   its claims stay "by reading". OPEN: an earlier allowance for such a lane to
   run ruff was withdrawn pending the maintainer's answer, and no answer is
@@ -1456,9 +1718,11 @@ the integrator's order rules [I] unless marked [M].
 - The self-hosted CI runners run on the box and are limited by disk writes.
   [M] Do not re-enable extra runners or raise CI parallelism without asking
   the maintainer. Prefer more workers per job over more concurrent jobs.
-- While the full gate or a release's CI runs, peers run one run at a time,
-  through the runner, at the reduced worker cap the custody holder sets in
-  its config, with no broad runs, no Playwright suites and no new Codex
+- [I 2026-12-16] The full gate runs alone on the box: no other runner run and
+  no CI job. Its worker and free-memory limits, and when they end, are in the
+  current-rulings file. While a release's CI runs, peers run one run at a
+  time, through the runner, at the reduced worker cap the custody holder sets
+  in its config, with no broad runs, no Playwright suites and no new Codex
   launches.
 - [M, recorded for one release] When it is pushed, all local testing must
   stop until CI clears. Ask the custody holder whether this applies to
@@ -1471,13 +1735,16 @@ the integrator's order rules [I] unless marked [M].
 
 **Justify and concur**
 
-Routine destructive work on something you do not own, or cannot cheaply
-undo, needs a written case and an independent concurrence before it runs.
-The case shows the command is required, correct and proportionate; the
-concurrence shows a second agent re-checked every fact the case relies on.
-Together they are what gives the harness's action classifier the confidence
-to let the command run. The intent is to catch mistakes, not to police: no
-agent is presumed hostile.
+Routine destructive work on something you do not own, or cannot cheaply undo,
+needs a written case and an independent concurrence before it runs. [M
+2026-12-14] [I 2026-12-15] One exception: when the memory watch alerts, stop
+this repository's runner and CI test runs at once, then record the case and a
+second agent's independent check afterwards, in full. Other repositories'
+processes stay the maintainer's decision. The case shows the command is
+required, correct and proportionate; the concurrence shows a second agent
+re-checked every fact the case relies on. Together they are what gives the
+harness's action classifier the confidence to let the command run. The intent
+is to catch mistakes, not to police: no agent is presumed hostile.
 
 - **Scope.** Actions the agent does not own or cannot cheaply undo: process
   kills, CI cancels on the self-hosted runners, cleanup and deletion
@@ -1564,17 +1831,15 @@ F<n> <fact> did not hold: <command run> -> <output>. Do not run <command>.
     does the same thing or better (section 5, "Closing order");
   and for every tree: clean `git status`, ignored content inspected and not
   needed, and not in use.
-  [Lead 2026-12-14] Then use `scripts/worktree-cleanup.sh`, never a raw
+  [I 2026-12-14] Then use `scripts/worktree-cleanup.sh`, never a raw
   `git branch -d`/`-D` or `git worktree remove`: a landed branch with
   `--delete-branches` and `--branch`, a superseded one through a
   `--superseded <file>` verdict (one branch per file, or every branch named
   in one run). Report each tip hash.
   - Why: the script checks that a branch has landed or carries a recorded
     verdict before it deletes anything; a raw delete skips those checks.
-- **Hard to reverse stays with the maintainer:** deleting data or volumes,
-  deleting unlanded product code that nothing supersedes, deleting an
-  unmerged published remote branch, wiping shared state, and anything the
-  checker is unsure of.
+- **Hard to reverse stays with the maintainer:** the list in section 2 ("What
+  always goes to the maintainer"), and anything the checker is unsure of.
 - Why: a parent-PID walk once sent SIGTERM to every session on the box. Single
   sessions have also misattributed runs and mistaken their own `pgrep` shell
   for a new run. The safeguard is the second pair of eyes.
@@ -1662,7 +1927,165 @@ this. For any other process:
     5 required status checks are cancelled" despite green PR CI. A cancelled
     post-merge run on main once made the image build fail.
 
+**Stack shock: unwind, account, replan, resume**
+
+**Definition.** [M 2026-12-19] "stack shock specifically refers to the state
+where the stack is no longer able to
+absorb the changes required gracefully (a P3 patch slipping out of the stack
+is not stackshock unless it was holding
+up the entire rest of the stack somehow)". [I 2026-12-19] So an event or a
+slip is a stack shock only when it is
+load-bearing: it blocks the rest of the stack or the release. A slip that
+blocks nothing else is a normal re-rank,
+which the tower ATC handles without this procedure.
+
+**Why.** [M 2026-12-19] "me saying 'stop everything, we need a green branch
+now' could not be absorbed gracefully by
+definition (and that triggered a series of branches gracefully coming to a
+halt and then over a day of compacted
+contexts vanishing from living memory". [I 2026-12-19] The danger is not the
+pause: the branches stopped gracefully,
+but their state lived only in agents' context, and compaction erased it. A
+plane's state must survive compaction,
+not just the pause. Every manifest entry is a FILE (a resume note plus a
+durable commit or a ruled recipe) that an
+agent with no memory of the work can read. A plane whose only record is an
+agent's recollection is not accounted
+for, however gracefully it stopped.
+
+**Triggers.** [I 2026-12-19] Declare a stack shock on either of these:
+- (a) An event that invalidates the plan. It counts only if it stops or
+  invalidates work that other ranks or the release depend on: a pause, halt or
+  freeze; a change of order or scope from him; a token or vendor loss; a box
+  event (memwatch stop, disk, runner STOP, reboot); a lost essential function
+  (the set the lead rules, in the current-rulings file: primary work stops,
+  and each lane sends one "stopped" message to the steward or the lead;
+  manager work carries on; a function outside the set stops no lane, and the
+  lead recovers it); a CI runner loss. A fleet-wide pause always qualifies,
+  since it stops every rank at once. A pause or loss that touches only a leaf
+  is a re-rank.
+- (b) Slow onset: the tower ATC's detector flags a load-bearing dependency off
+  course. A P3 or leaf slip is not a trigger. The detector's rules, threshold
+  and controls are in its script header and the current-rulings file.
+
+**Who declares.** Anyone may raise one. The lead declares it as one ruling
+line: the trigger, the time from a date
+call, and the scope (the whole fleet, or named lanes). Every fleet-wide pause
+he orders is a stack shock by default,
+so the procedure is never skipped for a "short" pause. A narrower pause is
+judged as load-bearing or not. On every
+pause, shock or not, no in-flight work exists only as uncommitted files ([M
+2026-12-07], the freeze purpose).
+
+**The manifest: every plane, from live sources only.** A plane is anything
+that holds work or will act on its own.
+Its key is its IDENTITY, never its state: being dirty, armed, running or at a
+rank are fields. Committing a lane's
+work must not delete a key, and a renumbered order must not either; otherwise
+the success path goes red.
+
+| Kind | Key (identity) | Live source |
+|---|---|---|
+| branch | `branch:<name>` | `git for-each-ref refs/heads`, ahead of the line |
+| worktree | `tree:<path>` | `git worktree list --porcelain`; `git status --porcelain --untracked-files=all` (untracked included). Every tree is listed, including one on a landed branch. |
+| waiter | `wait:<GO path>` (one waiter per GO path) | the waiter's log, last line (fired, stopped, expired or held); a record alone can't tell fired from never armed |
+| launcher | `launch:<record path>` (stopping a waiter leaves its launcher waiting until its own cap) | its pid record |
+| chain | `chain:<exit-file path>` | the runner's `.exit` file and the run log |
+| work package | `wp:<WP>` | the work-package and branch registers |
+
+Fields per plane: the owner (the register's owner of record, never the owners
+file alone); the durable state (a commit sha on a named branch, a
+`wip:` commit included; or, only for a tests-only base tree, a recipe in the
+resume note, when the base sha and the
+overlay source sha are both reachable from named refs and the tests diff is
+measured empty); the resume note (a path); the disposition
+(continue, hold, re-plan or retire). Retire means land, supersede, or delete
+under justify-and-concur; unlanded
+product code is never deleted for convenience. A tar or a patch on disk is not
+a durable state: it is not a commit
+on a named branch, and it is outside the registers and the cleanup script's
+view.
+
+Who fills what: Ground runs the manifest script, which fills the key, kind,
+live source and measured state. Each
+owning lane fills its owner-side fields (durable state, resume note, proposed
+disposition) in its own resume note,
+which the script reads back by key; lanes write no manifest rows directly.
+Departures supplies the armed and running
+planes. Ground lists unowned planes (orphan branches, detached trees with no
+note, waiters with no record), and the
+lead assigns an owner or a disposition; silence never assigns one.
+
+**The conservation check.** A key in `before` is accounted if it is still
+present in `after` with a durable state
+and a disposition, or if it has a git-checkable successor: its work merged on
+the line; a wip sha on a named branch;
+for a fired waiter, its run-log row together with its log's "GO written" line
+(a used GO file is removed by design,
+so it is not the successor, and every GO removal is listed in a removal
+manifest); for a stopped waiter, a recorded
+stop or a re-arm on the same GO path; for a launcher, its chain key or its
+recorded stop; for a chain, its `.exit`
+file and run-log row; or a recorded retirement made under justify-and-concur.
+A waiter that expired at its cap (in the waiter script's
+header) with no re-arm is red. A held waiter is a live plane, never a
+successor.
+- Red if any `before` key is unaccounted, or any `after` key lacks a durable
+  state or a disposition. New keys are listed, not red; new work started
+  during a shock is a finding for the lead.
+- Compare keyed sets, not counts: one plane lost plus one added leaves a count
+  unchanged. The check fails closed: an unreadable source or a failed git
+  command is UNKNOWN, which is red. The script's mutants are real losses (a
+  key deleted with no successor, or one swapped for another).
+- The check runs twice: after the unwind (every plane durable before anything
+  resumes) and after the resume (nothing lost in the replan). A red goes to
+  the lead; nothing resumes on a red.
+
+**Replan, then a controlled resume.**
+1. Unwind, per lane: reach a coherent point, make a `wip:` commit, leave a
+   clean tree, stop queued runs, and write the resume note. Commit untracked
+   work, or put a recipe in the note for a base tree. List every armed waiter
+   by its record.
+2. The manifest and the first check (Ground, then the lead on reds).
+3. Replan: the tower ATC redraws the landing order against the new constraint;
+   the lead rules the order and each disposition, and policy and coordination
+   records the rulings. Departures clears the used GOs and re-books against
+   the new order. A waiter armed under the old plan is re-armed or stopped by
+   its own STOP file, never left to fire into a plan that no longer exists. A
+   launcher stops by its own STOP file too; otherwise it is a stranded plane.
+   A re-arm fires at once if its trigger already exists, so re-arm only when
+   the new order puts that run next. Re-booking needs Ground's recorded facts
+   and the worktree locks, and a replan that moves the line voids Ground's
+   recorded facts for that booking until Ground re-measures them. A pause
+   without a runner STOP keeps armed chains running by design; if the replan
+   must stop them, Departures stops each waiter by its own STOP file and
+   records it for re-arming, and never writes the runner STOP, which is the
+   lead's.
+4. Resume: lanes resume from their resume notes in the new order, under the
+   first-step lines of the lead's resume page. The second check then runs, and
+   the lead closes the shock with one ruling line: the before and after
+   counts, the reds (expected 0) and the retirements.
+
+| Role | Does |
+|---|---|
+| The lead | Declares the shock; assigns owners for unowned planes; rules dispositions and the new order; closes it. |
+| Ground | Runs the manifest script; keeps the register rows, including dirty trees and worktrees with no branch (path, HEAD, owner, src/tests split, durable state); runs both checks. |
+| Tower | Runs the slow-onset detector every sweep; redraws the landing order for the lead to rule. |
+| Departures | Keeps the armed and running planes, the bookings and the fired runs, each readable by key; after the replan, clears, re-arms or re-books. |
+| The reviewer ATC | The independent second check: per shock, checks a random sample of planes (five) against git. Relieves a lost sector only as a stopgap on the lead's word. |
+| Policy and coordination | Records the lead's ruling lines (declaration, rulings, close). |
+| Lanes | Unwind to a durable state; fill their plane fields in their resume notes; resume in the new order. |
+| The tooling specialist | Builds the manifest and check script and the detector, with controls. |
+
 ## 9. Subagents and models
+
+- **"You" includes your own subagents.** [M 2026-12-19] Subagents an agent
+  prompts, and that report to it, are part of that agent: a direction to "you"
+  generally means you and your personal subagents, and their errors are yours.
+  Another agent's subagents are never "you", so a second check stays
+  independent. [I 2026-12-19] Whoever decides or records reads the decisive
+  part in person before acting, and the lead's merge, push and delete commands
+  are in person too.
 
 **The current model rule**
 
@@ -1682,6 +2105,18 @@ this. For any other process:
     harness's tighter integration. Lane work, debugging and other complex
     tasks included, comes in larger chunks of work that suit Codex;
     leadership work needs the tighter subagent integration.
+- **Crunch and judgement.** [I 2026-12-19] Mechanical crunching (extracting,
+  counting, inventories, classifying by a mechanical criterion, with raw
+  cites) goes to a cheaper model. Judgement (grades, keep or remove, who
+  decides, whether meaning survived, where a rule came from) stays with a
+  stronger model or the role itself, which re-measures the decisive facts, in
+  person or through its own subagents (they gather; the role decides, and
+  stays responsible for retasking them until the evidence answers the question
+  or its absence is confirmed by a controlled measurement). A check of a
+  decision you would regret getting wrong runs as a separate agent,
+  cross-vendor where the reviews below require it. Case 2026-12-19: a cheaper
+  model's extraction held, while its judgement calls failed in every case
+  checked.
 - **Design and wording.** [M 2026-12-13] There is no special author for
   composer instruction text (skill, tool descriptions, hints); it is written
   under the ordinary model rule above, with the change it belongs to. Earlier
@@ -1702,11 +2137,8 @@ Every brief names:
   (section 2), verbatim;
 - the scope, files, and what not to change;
 - acceptance: red on base, green on the lane, the named tests;
-- where to write findings: a file in the lane folder, returning only the
-  path and a short summary (AGENTS.md § Subagent Reporting). The planning
-  and review paths under `docs/` are gitignored; a deliverable meant to be
-  tracked goes only to a path that `git check-ignore -v` shows is not
-  ignored;
+- where to write findings: AGENTS.md § Subagent Reporting (a lane-folder file;
+  return its path and a short summary);
 - the allowed write locations, and that the tree must be clean at the end;
 - the box rules: tests only through the runner (`run.sh <lane> <label>
   <files>`), `TMPDIR` under `~/.pt/<session>/<lane>`, prune on green, the
@@ -1721,25 +2153,25 @@ Every brief names:
 
 - Brief a reviewer with the code, not with your conclusion. Review is
   independent only when the context is.
-- Review scaled to risk. [M 2026-12-14] Generally, a final review comes
-  from a different vendor from the author's. [I] Product code is the shipped
-  package `src/elspeth`, plus `elspeth-lints/src` where it gates the
-  product; test files are outside it wherever they sit, including the
-  frontend `*.test.ts(x)` files under `src/elspeth`. Product code, and any
-  gate that blocks work or changes state wherever it lives (tests, scripts
-  or tooling), always gets that final review, kept light for a mechanical
-  diff. When only one
-  vendor is in use, the final review comes from a separate agent that
-  neither built nor first-reviewed the change. Any other non-mechanical
-  change (tests, agent tooling, scripts) gets a risk-scaled review by
-  someone other than the author, which may be the lead's landing review.
-  Any other mechanical change (pin moves, renames, dead code, docs) gets
-  the author's diff check only, with no review file. A review agent's risk
-  review is written to a file. [I] When the lead's landing review is the
-  one used, the lead's landing record counts as the review file when it
-  names the sha, the checks run and the findings. The reviewer must not
-  edit; when the reviewer can write, hash the diff before and after
-  (`git diff HEAD | sha256sum`), and a changed hash voids the review.
+- Review scaled to risk. [M 2026-12-14] Generally, a final review comes from a
+  different vendor from the author's. [I 2026-12-15; 2026-12-17] Product code
+  is the shipped package `src/elspeth`, plus `elspeth-lints/src` where it
+  gates the product; test files are outside it wherever they sit, including
+  the frontend `*.test.ts(x)` files under `src/elspeth`. Product code, and any
+  gate that blocks work or changes state wherever it lives (tests, scripts or
+  tooling), always gets that final review, kept light for a mechanical diff.
+  When only one vendor is in use, the final review comes from a separate agent
+  that neither built nor first-reviewed the change, and the evidence says the
+  review was one-vendor. Any other non-mechanical change (tests, agent
+  tooling, scripts) gets a risk-scaled review by someone other than the
+  author, which may be the lead's landing review. Any other mechanical change
+  (pin moves, renames, dead code, docs) gets the author's diff check only,
+  with no review file. A review agent's risk review is written to a file. [I]
+  When the lead's landing review is the one used, the lead's landing record
+  counts as the review file when it names the sha, the checks run and the
+  findings. The reviewer must not edit; when the reviewer can write, hash the
+  diff before and after (`git diff HEAD | sha256sum`), and a changed hash
+  voids the review.
 - Treat a subagent's decisive claims as claims. Verify them from the evidence
   before you hand off. Record each finding as CONFIRMED or REJECTED with
   evidence; only confirmed findings get a fix round.
@@ -1903,8 +2335,8 @@ and there are no tutorial-special paths. Read them there.
   failure is a composer defect, never a reason for a tutorial-only path.
 - [M 2026-11-18] Make sure all changes include appropriate guidance in the
   composer. Every HANDOFF names its composer guidance diff, and the skill
-  tool-inventory drift check passes. Guidance teaches; it never authors
-  structure.
+  tool-inventory drift check passes. [I] A change with no planner-facing
+  effect says so instead. Guidance teaches; it never authors structure.
 - Model-facing text is written under the ordinary model rule (section 9), as
   a set, briefed on the whole issue. The HANDOFF shows before and after, the
   pin's measured change, and the angles considered.
@@ -1917,10 +2349,11 @@ and there are no tutorial-special paths. Read them there.
 
 **Starting or resuming a lane**
 
-- [ ] Identify your release's integrator and the ATC by listed name. Either
-      not listed by session name, or has not answered a message within 30
-      minutes? Stop (section 2, "Command and control"), commit WIP, write a
-      RESUME note and tell the maintainer.
+- [ ] Identify your release's integrator and the ATC by listed name, at every
+  start and resume, after every compaction and before each new step. Either
+  not listed by session name, or has not answered a message within 30 minutes?
+  Stop (section 2, "Command and control"), commit WIP, write a RESUME note and
+  tell the maintainer.
 - [ ] Get the base commit from the integrator.
 - [ ] Tell the ATC when you create the branch; copy it on every new sha, on
       READY and on every bug.
@@ -1947,7 +2380,7 @@ and there are no tutorial-special paths. Read them there.
       keeps it and refuses a link.
 - [ ] Set `TMPDIR` and basetemp under `~/.pt/<session>/<lane>` (temp only;
       project work stays in the worktree).
-- [ ] The custody holder adds the lane's worktree to the runner's config;
+- [ ] Departures adds the lane's worktree to the runner's config;
       run one refused call to confirm the runner sees it (section 7).
 - [ ] Write the brief (section 9) into the lane folder.
 - [ ] On resume: re-read the lane's latest report, logs and `.exit` files, not
@@ -2038,6 +2471,8 @@ and there are no tutorial-special paths. Read them there.
 
 **Starting as ATC**
 
+- [ ] Per sector, start, hand over and relieve as section 2 "The ATC (flow and
+      traffic)" says.
 - [ ] Confirm the lead integrator by listed name, and that the maintainer or the lead appointed you.
 - [ ] Read your log, the three registers, the current-rulings file and the tail of the ledger.
 - [ ] Take over the registers on the lead's word; record the time; back them up outside the repo.
@@ -2051,12 +2486,16 @@ and there are no tutorial-special paths. Read them there.
 
 **Handing over as ATC**
 
+- [ ] Per sector, start, hand over and relieve as section 2 "The ATC (flow and
+      traffic)" says.
 - [ ] Tracking and drift at exit 0; overlaps re-measured on the current line.
 - [ ] Open alerts, booked windows and external holds with their dates, written in your log.
 - [ ] The successor confirms; only then stop editing.
 
 **Recovering the ATC (integrator)**
 
+- [ ] Per sector, start, hand over and relieve as section 2 "The ATC (flow and
+      traffic)" says.
 - [ ] The ATC is not listed by session name, or has not answered a message
       within 30 minutes: the lanes are stopped (section 2).
 - [ ] Recover, with the tooling specialist: read its listed state and last
