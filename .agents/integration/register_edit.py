@@ -33,9 +33,24 @@ Writes preserve the row's line ending.
 --file must not be a symlink (exit 3, refused before the lock).
 An exclusive lock on F.lock protects the read, edit and atomic replacement.
 The old and new rows are printed only after the replacement has succeeded.
-Exit 0 means success, 2 means usage error, and 3 means refusal or file/tool error.
+Exit 0 means success, 2 means usage error, 3 means refusal or file/tool error
+(nothing written), and 4 means written but not ledgered (--ledger only).
+--ledger TEXT --ledger-file LOG (together, on any operation): after the
+write, still under the lock, read the file back and require it to equal what
+was written byte for byte; only then append TEXT to LOG with records.py
+ledger. A mismatch or a failed append exits 4 AFTER the register was written:
+the message says so, and the edit must not be re-run (add and --keep-before
+are not idempotent). Both flags and LOG's existence are checked before the
+write (exit 2).
+A cell written in a column headed exactly "sha" must hold shas only (7-40
+lowercase hex, comma-separated, one per comma-separated Branch name when the
+table has a Branch column) or one of "—", "-" or empty: branch-drift.sh
+reads it that way. set checks the column it writes, add every cell, rewrite
+the cells it changes (exit 3).
 TEST HOOK (controls only). REGISTER_EDIT_TEST_HOLD=H creates H.held after the
 read under the lock, then waits up to 30 seconds for H to disappear.
+REGISTER_EDIT_TEST_TAMPER=T appends T to the register after the write and
+before the --ledger read-back, to plant a mismatch.
 """
 
 import argparse
@@ -43,6 +58,7 @@ import fcntl
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -53,6 +69,8 @@ from typing import NamedTuple
 PIPE = re.compile(r"(?<!\\)\|")
 SEPARATOR = re.compile(r":?-{3,}:?")
 HEADING = re.compile(r"^#{1,6} (.*)")
+SHA_LIST = re.compile(r"[0-9a-f]{7,40}(?:, [0-9a-f]{7,40})*")
+NO_SHA = ("—", "-", "")
 
 
 class RegisterError(Exception):
@@ -61,6 +79,10 @@ class RegisterError(Exception):
 
 class UsageError(Exception):
     pass
+
+
+class NotLedgeredError(Exception):
+    """The register was written but no ledger line was appended: exit 4, so a retry on 3 cannot repeat an add."""
 
 
 class Table(NamedTuple):
@@ -160,6 +182,23 @@ def require_new_key(lines, rows, key_column, key, *, skip=None):
             raise RegisterError(f"line {index + 1}: duplicate key {key!r}")
 
 
+def require_sha_cells(header, cells, written):
+    # branch-drift.sh reads a sha column as shas only, one per comma-separated Branch name; a decorated cell
+    # such as "0a48f84ac9 (was 4984675e08)" made it INCOMPLETE (exit 3), so a written sha cell holds nothing else
+    for column in written:
+        if header[column].strip() != "sha":
+            continue
+        value = cells[column].strip()
+        if value in NO_SHA:
+            continue
+        if not SHA_LIST.fullmatch(value):
+            raise RegisterError(f"column 'sha': expected shas only (7-40 hex, comma-separated) or one of {NO_SHA!r}, got {value!r}")
+        if "Branch" in header:
+            names = len(cells[header.index("Branch")].split(","))
+            if names != len(value.split(",")):
+                raise RegisterError(f"column 'sha': {len(value.split(','))} shas for {names} Branch names")
+
+
 def format_row(cells):
     return "| " + " | ".join(cell.replace("|", r"\|") for cell in cells) + " |"
 
@@ -195,6 +234,8 @@ def set_row(args, lines, table, key_column):
         cells[column] = f"{args.value} Before: {old}"
     else:
         cells[column] = args.value
+    require_sha_cells(table.header, cells, [column])
+    args.written_row = index
     return replace_row(lines, index, cells)
 
 
@@ -204,6 +245,8 @@ def add_row(args, lines, table, key_column):
     key = args.after_token if token else args.after
     index, _ = find_row(lines, table.rows, key_column, key, token=token)
     require_new_key(lines, table.rows, key_column, cells[key_column].strip())
+    require_sha_cells(table.header, cells, range(len(cells)))
+    args.written_row = index + 1
     after = format_row(cells)
     ending = line_ending(lines[index])
     if not ending:
@@ -224,6 +267,9 @@ def rewrite_row(args, lines, table, key_column):
     if key_column == 0 and key != args.key:
         raise RegisterError(f"line {args.line}: first-column key must remain {args.key!r}")
     require_new_key(lines, table.rows, key_column, key, skip=index)
+    old = row_cells(lines[index]) or []
+    require_sha_cells(table.header, cells, [n for n, cell in enumerate(cells) if n >= len(old) or old[n] != cell])
+    args.written_row = index
     return replace_row(lines, index, cells)
 
 
@@ -238,6 +284,13 @@ def hold_for_control():
         if time.monotonic() >= deadline:
             raise RegisterError(f"timed out waiting for {hold} to be removed")
         time.sleep(0.05)
+
+
+def tamper_for_control(path):
+    value = os.environ.get("REGISTER_EDIT_TEST_TAMPER")
+    if value:
+        with path.open("a", encoding="utf-8") as target:
+            target.write(value)
 
 
 def replace_file(path, lines, output):
@@ -274,6 +327,27 @@ def edit_register(args):
         key_column = 0 if args.key_column is None else column_index(table.header, args.key_column)
         output = args.operation(args, lines, table, key_column)
         replace_file(path, lines, output)
+        if args.ledger is None:
+            return 0
+        tamper_for_control(path)
+        with path.open(encoding="utf-8", errors="surrogateescape", newline="") as source:
+            written = source.read()
+        if written != "".join(lines):
+            raise NotLedgeredError(
+                f"{path}: read-back after the write does not match line {args.written_row + 1} as written;"
+                " NOT ledgered; check the register by hand and do not re-run the edit"
+            )
+    ledger = subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("records.py")), "ledger", "--file", str(args.ledger_file), "--text", args.ledger],
+        capture_output=True,
+        encoding="utf-8",
+    )
+    if ledger.returncode != 0:
+        raise NotLedgeredError(
+            f"register written and read back, but the ledger append failed (exit {ledger.returncode}):"
+            f" {ledger.stderr.strip()}; write the ledger line by hand and do not re-run the edit"
+        )
+    print(ledger.stdout.strip())
     return 0
 
 
@@ -300,6 +374,13 @@ def cell_argument(assignment):
     return name, text_argument(value, allow_empty=True)
 
 
+def ledger_text(value):
+    # records.py ledger's own rule, checked here so a refusal comes before the register is written
+    if not value or "\r" in value or "\n" in value:
+        raise argparse.ArgumentTypeError("--ledger text must be nonempty and one line")
+    return value
+
+
 def nonempty_replace(value):
     if not value:
         raise argparse.ArgumentTypeError("--replace must be nonempty")
@@ -316,7 +397,9 @@ def main():
         command.add_argument("--file", type=Path, required=True)
         command.add_argument("--section")
         command.add_argument("--key-column")
-        command.set_defaults(operation=operation)
+        command.add_argument("--ledger", type=ledger_text)
+        command.add_argument("--ledger-file", type=Path)
+        command.set_defaults(operation=operation, written_row=None)
 
     key = setter.add_mutually_exclusive_group(required=True)
     key.add_argument("--key", type=no_pipe)
@@ -337,6 +420,10 @@ def main():
     rewrite.add_argument("--cell", action="append", type=cell_argument, default=[])
 
     args = parser.parse_args()
+    if (args.ledger is None) != (args.ledger_file is None):
+        parser.error("--ledger and --ledger-file must be given together")
+    if args.ledger_file is not None and (args.ledger_file.is_symlink() or not args.ledger_file.is_file()):
+        parser.error(f"--ledger-file {args.ledger_file}: must be an existing regular file (checked before the register is written)")
     if args.command == "set":
         if (args.replace is None) != (args.replacement is None):
             setter.error("--replace and --with must be given together")
@@ -351,6 +438,9 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except NotLedgeredError as exc:
+        print(f"register_edit: {exc}", file=sys.stderr)
+        sys.exit(4)
     except (RegisterError, OSError, UnicodeError) as exc:
         print(f"register_edit: {exc}", file=sys.stderr)
         sys.exit(3)
