@@ -16,15 +16,14 @@ note says so.
 
 **Read order for a new agent**
 
-At session start, follow the maintainer-local session hook: it still asks
-for this book end to end (a change to read by step waits on the
-maintainer). On resume or after compaction, read the short version and the
-section index below, then the section your next step needs.
+[I 2026-12-19] Every role, the lead included, reads this book by section,
+not end to end. At session start, on resume and after compaction, read the
+short version and the section index below (the maintainer-local session
+hook prints both), then, before each step, the section that step needs.
 
 1. The short version and the section index below.
-2. This book end to end at session start, while the session hook asks for
-   it; afterwards, the section of this book, and of
-   [AGENTS.md](../../AGENTS.md), that your next step needs. AGENTS.md is the
+2. Before each step, the section of this book, and of
+   [AGENTS.md](../../AGENTS.md), that the step needs. AGENTS.md is the
    covenant for every agent.
 3. [CONTRIBUTING.md § Whole-tree gates](../../CONTRIBUTING.md#whole-tree-gates-and-conventions-you-will-hit),
    before you write code.
@@ -74,8 +73,7 @@ with one of them, tell the lead integrator.
    own or cannot cheaply undo needs a stated case and an independent
    concurrence, in full, never shortened (section 8).
 6. **Read what the step needs.** No whole-document reads beyond what the
-   step needs. The session hook still asks new sessions to read this book
-   end to end; follow it until its change is approved.
+   step needs, this book included ([I 2026-12-19]; see "Read order" above).
 
 **Glossary**
 
