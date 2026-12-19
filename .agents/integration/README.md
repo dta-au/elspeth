@@ -17,6 +17,7 @@ the product. `.dockerignore` keeps this folder out of the image, and the default
 | `register_edit.py` | Updates, inserts or repairs one row in a Markdown register. |
 | `records.py` | Appends a stamped line to a ledger or a verbatim entry to a log and prints the line numbers to cite; checks that a quote occurs byte for byte. |
 | `verbatim_scan.py` | Checks a commit against a private quote log supplied with `--log PATH`. By default, warns on 7–9 words and fails on 10 or more. Reports locations and dates without printing the text. |
+| `rolecheck.py` | Checks a role file against the newest system prompt in a session transcript. Reports counts and missing line indexes without printing the text. With `--old PATH`, also counts lines added since the previous version. |
 | `booking_check.py` | Finds test files missing from a booking that import or patch modules changed by a branch. |
 
 The inputs and the exit codes are described in each tool's own header.
