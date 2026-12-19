@@ -65,6 +65,8 @@ class Fx:
         self.dir = os.path.join(work, name)
         self.repo = os.path.join(self.dir, "repo")
         self.reg = os.path.join(self.dir, "reg", "BRANCH-REGISTER.md")
+        self.wtreg = os.path.join(self.dir, "reg", "WORKTREE-REGISTER.md")
+        self.auto_wtreg = True
         self.tool = tool
         os.makedirs(self.dir)
         subprocess.run(["git", "init", "-q", "-b", "main", self.repo], check=True, env=ENV)
@@ -144,12 +146,41 @@ By name: landed1, landed2, and the last one is rel/9.9.
             text = new
         write(self.reg, text)
 
+    def worktree_register(self):
+        rows = ["## Worktrees", "", "| Tree | Path | HEAD | Branch | Note |", "|---|---|---|---|---|"]
+        for block in self.g("worktree", "list", "--porcelain", "-z").split("\0\0")[1:]:
+            if not block:
+                continue
+            fields = dict(field.partition(" ")[::2] for field in block.split("\0"))
+            path, sha = fields["worktree"], fields["HEAD"]
+            branch, note = "DETACHED", "-"
+            if "detached" in fields:
+                count = int(self.g("rev-list", "--count", sha, "--not", "--branches", "--remotes", "--tags"))
+                if count:
+                    note = f"HOLDS {count} commit(s)"
+            else:
+                branch = fields["branch"].removeprefix("refs/heads/")
+            rows.append(f"| {os.path.basename(path)} | {path} | {sha[:10]} | {branch} | {note} |")
+        return "\n".join(rows) + "\n"
+
+    def mkwtreg(self, edit=None):
+        self.auto_wtreg = False
+        text = self.worktree_register()
+        if edit is not None:
+            new = edit(text)
+            if new == text:
+                raise RuntimeError("worktree register edit changed nothing")
+            text = new
+        write(self.wtreg, text)
+
     def run(self, omit=(), over=None, cwd=None, env=None, tool=None, expect_crash=False):
         flags = {"--repo": self.repo, "--register": self.reg, "--line": LINE, **(over or {})}
         cmd = ["bash", tool or self.tool]
         for k, v in flags.items():
             if k not in omit:
                 cmd += [k, v]
+        if self.auto_wtreg:
+            write(self.wtreg, self.worktree_register())
         r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd or self.dir, env=dict(ENV, **(env or {})))
         self.out, self.err = r.stdout, r.stderr
         saw(r.stdout + r.stderr, expect_crash)
@@ -800,6 +831,157 @@ def _(fx):
     ok = rc == 3 and p == [f"- line {line} (§2): 2 cells under a 7-column header: broken"]
     ok = ok and fx.has("G", f"detached worktree registered at {path}, but its directory is gone")
     return ok, f"rc={rc} P={p} G={g}"
+
+
+def check_w(fx, expected, **kwargs):
+    rc = fx.run(**kwargs)
+    w = fx.sec("W")
+    return rc == int(bool(expected)) and w == (expected or ["- none"]), f"rc={rc} W={w}"
+
+
+@case("D50-clean-attached-and-detached")
+def _(fx):
+    fx.mkreg()
+    fx.g("worktree", "add", "-q", os.path.join(fx.dir, "attached"), "hold")
+    fx.detached("wt")
+    return check_w(fx, [])
+
+
+@case("D51-no-row")
+def _(fx):
+    fx.mkreg()
+    path = fx.detached("wt")
+    fx.mkwtreg(lambda t: t.partition("| wt |")[0])
+    return check_w(fx, [f"- `wt`: worktree {path} has no WORKTREE-REGISTER row"])
+
+
+@case("D52-no-tree")
+def _(fx):
+    fx.mkreg()
+    fx.mkwtreg(lambda t: t + "| ghost | gone | - | hold | - |\n")
+    return check_w(fx, [f"- line 5: `ghost` path {fx.repo}/gone is not a linked worktree"])
+
+
+@case("D53-clean-detached-moved")
+def _(fx):
+    fx.mkreg()
+    path = fx.detached("wt")
+    fx.mkwtreg()
+    fx.g("-C", path, "checkout", "--detach", "fly")
+    return check_w(fx, [f"- line 5: `wt` recorded {fx.sha(LINE)}, now {fx.sha('fly')}"])
+
+
+@case("D53b-detached-move-leaves-commit")
+def _(fx):
+    fx.mkreg()
+    path = fx.detached("wt")
+    fx.g("-C", path, "commit", "--allow-empty", "-qm", "detached")
+    old = fx.g("-C", path, "rev-parse", "HEAD")[:10]
+    fx.mkwtreg()
+    fx.g("-C", path, "checkout", "--detach", LINE)
+    return check_w(
+        fx,
+        [
+            f"- line 5: `wt` recorded {old}, now {fx.sha(LINE)}; old HEAD {old} now holds 1 commit(s) "
+            "on no branch, remote or tag (reflog only)",
+            "- line 5: `wt`: stale HOLDS note (1 recorded, now 0)",
+        ],
+    )
+
+
+@case("D54b-accurate-holds-zero-note-is-silent")
+def _(fx):
+    # a detached tree whose note says HOLDS 0 and which holds nothing: accurate, not stale
+    fx.mkreg()
+    fx.detached("wt")
+    fx.mkwtreg(lambda t: t.replace("| DETACHED | - |", "| DETACHED | HOLDS 0 commit(s) on no ref |"))
+    return check_w(fx, [])
+
+
+@case("D53d-detached-tree-that-committed-on-still-holds-its-old-head")
+def _(fx):
+    # the tree commits on from its recorded HEAD: the old commit is still held by the tree, so it is not reflog-only
+    fx.mkreg()
+    path = fx.detached("wt")
+    fx.g("-C", path, "commit", "--allow-empty", "-qm", "detached one")
+    old = fx.g("-C", path, "rev-parse", "HEAD")[:10]
+    fx.mkwtreg()
+    fx.g("-C", path, "commit", "--allow-empty", "-qm", "detached two")
+    new = fx.g("-C", path, "rev-parse", "HEAD")[:10]
+    return check_w(
+        fx,
+        [
+            f"- line 5: `wt` recorded {old}, now {new}",
+            "- line 5: `wt`: 2 commit(s) on no ref, note says HOLDS 1 commits",
+        ],
+    )
+
+
+@case("D53c-old-head-not-found")
+def _(fx):
+    fx.mkreg()
+    fx.detached("wt")
+    old = "0" * 40
+    now = fx.sha(LINE)
+    fx.mkwtreg(lambda t: t.replace(now, old))
+    return check_w(fx, [f"- line 5: `wt` recorded {old}, now {now}; old HEAD {old} not found"])
+
+
+@case("D54-unreferenced-commit")
+def _(fx):
+    fx.mkreg()
+    path = fx.detached("wt")
+    fx.g("-C", path, "commit", "--allow-empty", "-qm", "detached")
+    entry = "- line 5: `wt`: 1 commit(s) on no ref"
+    for note, expected in (
+        ("-", [entry]),
+        ("HOLDS 1 commit", []),
+        ("HOLDS 2 commits", [entry + ", note says HOLDS 2 commits"]),
+    ):
+        fx.mkwtreg(lambda t, note=note: t.replace("HOLDS 1 commit(s)", note))
+        ok, why = check_w(fx, expected)
+        if not ok:
+            return False, f"{note}: {why}"
+    return True, "absent, matching and mismatched notes checked"
+
+
+@case("D55-export-ignored")
+def _(fx):
+    fx.mkreg()
+    fx.mkwtreg(lambda t: t + "| export:x | missing | - | EXPORT (git-free) | - |\n")
+    return check_w(fx, [])
+
+
+@case("D56-missing-worktree-register")
+def _(fx):
+    fx.mkreg()
+    fx.auto_wtreg = False
+    rc = fx.run()
+    return rc == 3 and fx.has("P", "WORKTREE-REGISTER.md is missing"), f"rc={rc} P={fx.sec('P')}"
+
+
+@case("D57-missing-path-column")
+def _(fx):
+    fx.mkreg()
+    fx.mkwtreg(lambda t: t.replace("Path", "Location"))
+    rc = fx.run()
+    return rc == 3 and fx.has("P", "missing column(s) Path"), f"rc={rc} P={fx.sec('P')}"
+
+
+@case("D58-home-path")
+def _(fx):
+    fx.mkreg()
+    path = fx.detached("wt")
+    fx.mkwtreg(lambda t: t.replace(path, "~/wt"))
+    return check_w(fx, [], env={"HOME": fx.dir})
+
+
+@case("D59-stale-holds")
+def _(fx):
+    fx.mkreg()
+    fx.detached("wt")
+    fx.mkwtreg(lambda t: t.replace("DETACHED | -", "(Detached) clean | HOLDS 1 commit"))
+    return check_w(fx, ["- line 5: `wt`: stale HOLDS note (1 recorded, now 0)"])
 
 
 def main():

@@ -25,7 +25,18 @@
 # In §6, Known: lines have the form `Known: <worktree-name> DETACHED`.
 # The name follows the same rules as a branch name. DETACHED must end the line or be followed by a space or comma.
 # Any `## ` heading ends the current section.
-# EXIT 0 means no drift. 1 means drift (sections A-G have entries). 3 means the report is INCOMPLETE (section P).
+# W reads the first table under ## Worktrees in WORKTREE-REGISTER.md beside --register. Columns by name:
+# Tree, Path, HEAD, Branch, Note. Skip EXPORT branches. Resolve paths from --repo or ~/ via HOME and compare
+# real paths. Exclude the main checkout and prunable trees. Report linked trees without rows and rows without trees.
+# DETACHED or (detached), ignoring case and trailing text, must agree with git. Only detached HEADs are compared
+# by prefix, even when clean. For each detached tree count commits unreachable from branches, remotes and tags.
+# Note must contain HOLDS N commit (plural allowed) for a positive count N. A positive HOLDS note at zero is stale.
+# When a detached HEAD moves, also count the old commit's history by the same rule, also excluding every worktree's
+# current HEAD (a tree that committed on still holds it). Report a positive count
+# on the move entry, or "not found" if the recorded prefix cannot be resolved (including "-").
+# EXIT 0 means no drift. 1 means drift (sections A-G or W have entries). 3 means the report is INCOMPLETE (section P).
+#   P includes a missing worktree register, heading, table or required column, wrong cell count, duplicate resolved
+#   path, HEAD other than 7-40 hex digits or "-", or unexpected git errors resolving or counting commits.
 #   Causes include an unreadable row or table, a missing header column, an empty table, a missing register, a malformed
 #   §6 Known: line, a missing §6 section, or a tool failure (bad --line or --repo).
 #   A status failure on a present detached worktree is exit 3.
@@ -90,6 +101,111 @@ def write(body, code):
     os.replace(tmp, out); print(f"wrote {out} (exit {code})"); sys.exit(code)
 def git(*a):
     return subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True, check=True).stdout
+def read_worktrees(P):
+    register = os.path.join(os.path.dirname(reg), "WORKTREE-REGISTER.md")
+    if not os.path.isfile(register):
+        P.append(f"WORKTREE-REGISTER.md is missing ({register})")
+        return None
+    with open(register) as f:
+        lines = f.read().splitlines()
+    found = False
+    header = None
+    rows = {}
+    for i, raw in enumerate(lines, 1):
+        if raw.startswith("## "):
+            if found: break
+            found = raw.rstrip() == "## Worktrees"
+            continue
+        if not found: continue
+        if not raw.startswith("|"):
+            if header is not None: break
+            continue
+        where = f"line {i} (WORKTREE-REGISTER.md)"
+        cells = [cell.strip() for cell in raw.strip()[1:].removesuffix("|").split("|")]
+        if header is None:
+            header = cells
+            missing = [c for c in ("Tree", "Path", "HEAD", "Branch", "Note") if c not in header]
+            if missing:
+                P.append(f"{where}: missing column(s) {', '.join(missing)}")
+                return None
+            continue
+        if len(cells) != len(header):
+            P.append(f"{where}: {len(cells)} cells under a {len(header)}-column header")
+            continue
+        if all(re.fullmatch(r":?-+:?", c) for c in cells): continue
+        row = dict(zip(header, cells))
+        if row["Branch"].startswith("EXPORT"): continue
+        if not re.fullmatch(r"[0-9a-fA-F]{7,40}|-", row["HEAD"]):
+            P.append(f"{where}: invalid HEAD {row['HEAD']!r}")
+            return None
+        path = os.path.realpath(os.path.join(repo, os.path.expanduser(row["Path"])))
+        if path in rows:
+            P.append(f"{where}: duplicate path {path} (also line {rows[path][0]})")
+            continue
+        rows[path] = (i, row)
+    if header is None:
+        P.append("WORKTREE-REGISTER.md: " + ("no table under ## Worktrees" if found else "missing ## Worktrees"))
+        return None
+    return rows
+
+def unreferenced_count(sha, label, P, held=()):
+    try:
+        return int(git("rev-list", "--count", sha, "--not", "--branches", "--remotes", "--tags", *held))
+    except subprocess.CalledProcessError as exc:
+        detail = " ".join(exc.stderr.splitlines())
+        P.append(f"{label}: git rev-list failed for {sha} (exit {exc.returncode}): {detail}")
+        return None
+
+def old_head_note(recorded, label, P, held):
+    missing = f"; old HEAD {recorded} not found"
+    if recorded == "-": return missing
+    try:
+        old = git("rev-parse", "--verify", "--quiet", recorded + "^{commit}").strip()
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 1: return missing
+        detail = " ".join(exc.stderr.splitlines())
+        P.append(f"{label}: git rev-parse failed for {recorded} (exit {exc.returncode}): {detail}")
+        return ""
+    # A commit that a worktree HEAD still holds (for example a tree that committed on from it) is not reflog-only.
+    count = unreferenced_count(old, label, P, held)
+    if count:
+        return f"; old HEAD {recorded} now holds {count} commit(s) on no branch, remote or tag (reflog only)"
+    return ""
+
+def compare_worktrees(worktrees, W, P):
+    rows = read_worktrees(P)
+    if rows is None: return
+    held = sorted({sha for _, sha, _, _ in worktrees if sha})
+    for index, (raw, sha, detached, prunable) in enumerate(worktrees):
+        path = os.path.realpath(raw)
+        entry = rows.pop(path, None)
+        if index == 0 or prunable: continue
+        note = ""
+        if entry is None:
+            label = f"`{os.path.basename(path)}`: worktree {path}"
+            W.append(f"{label} has no WORKTREE-REGISTER row")
+        else:
+            i, row = entry
+            label = f"line {i}: `{row['Tree']}`"
+            marked = bool(re.match(r"^(?:DETACHED\b|\(detached\))", row["Branch"], re.I))
+            recorded, note = row["HEAD"], row["Note"]
+            if marked != detached:
+                actual = "detached" if detached else "on a branch"
+                W.append(f"{label} recorded {row['Branch']}, now {actual}")
+            elif detached and not sha.startswith(recorded.lower()):
+                W.append(f"{label} recorded {recorded}, now {sha[:10]}" + old_head_note(recorded, label, P, held))
+        if not detached: continue
+        count = unreferenced_count(sha, label, P)
+        if count is None: continue
+        holds = re.search(r"\bHOLDS (\d+) commit", note)
+        if count == 0 and holds and int(holds.group(1)) > 0:   # "HOLDS 0" is an accurate note
+            W.append(f"{label}: stale HOLDS note ({holds.group(1)} recorded, now 0)")
+        elif count and (not holds or int(holds.group(1)) != count):
+            suffix = f", note says HOLDS {holds.group(1)} commits" if holds else ""
+            W.append(f"{label}: {count} commit(s) on no ref{suffix}")
+    for path, (i, row) in rows.items():
+        W.append(f"line {i}: `{row['Tree']}` path {path} is not a linked worktree")
+
 def main():
     if not os.path.isfile(reg):
         write([f"## P. INCOMPLETE", f"- the register is missing ({reg}); nothing compared"], 3)
@@ -134,6 +250,8 @@ def main():
         # was created from a line commit, or fast-forwarded onto it.
         return is_anc(sha) and (sha not in firstparent or word == "LANDED")
     A, B, C, D, E, F, G, M, I, P = ([] for _ in range(10))
+    W = []
+    compare_worktrees(worktrees, W, P)
     known6 = set()
     seen6 = False
     rows = []; sect = None; head = None; per_table = {2: 0, 3: 0}; seen_table = set()
@@ -267,10 +385,11 @@ def main():
     sec("E. Worktrees on a branch the register never names", E)
     sec("F. Row state contradicts git (DELETED but present; LANDED but not an ancestor)", F)
     sec("G. Dirty detached worktrees with no §6 Known: line", G)
+    sec("W. Worktree register", W)
     sec("M. Moved since recorded (FLYING / APPROACH rows; exit unaffected)", M)
     sec("I. Information (exit unaffected)", I)
     for x in P: print(f"branch-drift: INCOMPLETE: {x}", file=sys.stderr)
-    write(body, 3 if P else (1 if (A or B or C or D or E or F or G) else 0))
+    write(body, 3 if P else (1 if (A or B or C or D or E or F or G or W) else 0))
 try:
     main()
 except SystemExit:
