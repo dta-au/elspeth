@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, cast
 
 from pydantic import JsonValue
 
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.web.composer.audit import canonicalize_schema_violations
 from elspeth.web.composer.response_contracts import AdmittedResponse, ResponseContract
-from elspeth.web.composer.state import Severity, ValidationEntry
-from elspeth.web.composer.tools._common import ToolResult
 
 if TYPE_CHECKING:
     from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
@@ -63,95 +61,3 @@ class _ArgumentErrorResponse(_UncachedProjection):
 
 def argument_error_response(error: ToolArgumentError) -> AdmittedResponse:
     return _ArgumentErrorResponse(error.argument, error.code or "argument_error", error.category, error.schema_violations)
-
-
-@dataclass(frozen=True, slots=True)
-class ClosedProviderValidationEntry:
-    severity: Severity
-    error_code: str
-
-    def to_wire(self) -> dict[str, JsonValue]:
-        return {"component": "pipeline", "severity": self.severity, "error_code": self.error_code}
-
-
-@dataclass(frozen=True, slots=True)
-class ClosedProviderValidation:
-    is_valid: bool
-    errors: tuple[ClosedProviderValidationEntry, ...]
-    warnings: tuple[ClosedProviderValidationEntry, ...]
-    suggestions: tuple[ClosedProviderValidationEntry, ...]
-
-    def to_wire(self) -> dict[str, JsonValue]:
-        return {
-            "is_valid": self.is_valid,
-            "errors": [entry.to_wire() for entry in self.errors],
-            "warnings": [entry.to_wire() for entry in self.warnings],
-            "suggestions": [entry.to_wire() for entry in self.suggestions],
-            "semantic_contracts": [],
-            "graph_repair_suggestions": [],
-        }
-
-
-class _ClosedProviderDiscoveryPayload(TypedDict):
-    success: bool
-    validation: dict[str, JsonValue]
-    affected_nodes: list[str]
-    version: int
-    data: NotRequired[JsonValue]
-
-
-@dataclass(frozen=True, slots=True)
-class ClosedProviderDiscoveryEnvelope:
-    success: bool
-    validation: ClosedProviderValidation
-    affected_nodes: tuple[str, ...]
-    version: int
-    data: AdmittedResponse | None
-
-    def to_wire(self) -> _ClosedProviderDiscoveryPayload:
-        wire: _ClosedProviderDiscoveryPayload = {
-            "success": self.success,
-            "validation": self.validation.to_wire(),
-            "affected_nodes": list(self.affected_nodes),
-            "version": self.version,
-        }
-        if self.data is not None:
-            wire["data"] = self.data.to_wire()
-        return wire
-
-
-def _validation_entry(entry: ValidationEntry, fallback: str) -> ClosedProviderValidationEntry:
-    return ClosedProviderValidationEntry(entry.severity, entry.error_code or fallback)
-
-
-def closed_provider_envelope(
-    result: ToolResult, *, success: bool | None = None, data: AdmittedResponse | None = None
-) -> ClosedProviderDiscoveryEnvelope:
-    """Construct the final envelope without reading or traversing result.data."""
-    validation = result.validation
-    return ClosedProviderDiscoveryEnvelope(
-        result.success if success is None else success,
-        ClosedProviderValidation(
-            validation.is_valid,
-            tuple(_validation_entry(entry, "validation_error") for entry in validation.errors),
-            tuple(_validation_entry(entry, "validation_warning") for entry in validation.warnings),
-            tuple(_validation_entry(entry, "validation_suggestion") for entry in validation.suggestions),
-        ),
-        tuple(result.affected_nodes),
-        result.updated_state.version,
-        data,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _ProjectionFailure(_UncachedProjection):
-    def to_wire(self) -> dict[str, JsonValue]:
-        return {
-            "error": "The selected plugin schema cannot be represented in the bounded planner projection. Use get_plugin_assistance.",
-            "error_code": "schema_projection_unavailable",
-            "next_tool": "get_plugin_assistance",
-        }
-
-
-def schema_projection_failure() -> AdmittedResponse:
-    return _ProjectionFailure()

@@ -1,11 +1,10 @@
-"""The closed ToolResult wire vocabulary — one authority for producer, redaction, and planner twins.
+"""The closed ToolResult wire vocabulary shared by producer and redaction.
 
 ``ToolResult.to_dict`` (``tools/_common.py``) emits exactly these top-level keys;
 ``redaction._ToolResultResponseModel`` and ``redaction._tool_result_response_keys``
-admit exactly these; ``pipeline_planner._ClosedProviderDiscoveryPayload`` is a
-subset of these. ``tests/unit/web/composer/test_tool_result_envelope_gate.py``
-pins all three against this module from the AST and the live objects, so a key
-added in one place and not the others turns the tree red (elspeth-e405ad7cd2).
+admit exactly these. ``tests/unit/web/composer/test_tool_result_envelope_gate.py``
+pins the producers and redaction against this module from the AST and live objects
+(elspeth-e405ad7cd2).
 
 This module imports nothing from ``elspeth.web``: its production importers
 include ``redaction`` and ``tools/_common`` (grep for the module name before

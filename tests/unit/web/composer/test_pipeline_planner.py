@@ -414,6 +414,12 @@ _GET_PIPELINE_STATE_DOCUMENT_REFUSAL_CANONICAL_BYTES = 178
 # get_pipeline_state description says a page under large diagnostics carries a validation summary and where
 # the full diagnostics come from (0.8.16, +190 B); measured at 146,203 vs 146,013.
 _GET_PIPELINE_STATE_VALIDATION_SUMMARY_CANONICAL_BYTES = 190
+# Naming the three plugin identity fields adds 38 bytes to both measured scaffolds (144,973 -> 145,011).
+_GET_PLUGIN_SCHEMA_IDENTITY_FIELDS_CANONICAL_BYTES = 38
+# Teaching compact and full schema results grew both measured scaffolds from 145,011 to 145,123 bytes.
+_GET_PLUGIN_SCHEMA_RESULT_SHAPES_CANONICAL_BYTES = 112
+# Naming the policy capability fields grew both measured scaffolds from 145,123 to 145,162 bytes.
+_GET_PLUGIN_SCHEMA_POLICY_FIELDS_CANONICAL_BYTES = 39
 _FIXED_SCAFFOLDING_MAX_CANONICAL_BYTES = (
     int(_FIXED_SCAFFOLDING_BASELINE_BYTES * 1.10)
     + _POWER_AUTOMATE_CATALOG_CANONICAL_BYTES
@@ -444,6 +450,9 @@ _FIXED_SCAFFOLDING_MAX_CANONICAL_BYTES = (
     + _UPSERT_NODE_ROUTING_ONLY_CANONICAL_BYTES
     + _GET_PIPELINE_STATE_DOCUMENT_REFUSAL_CANONICAL_BYTES
     + _GET_PIPELINE_STATE_VALIDATION_SUMMARY_CANONICAL_BYTES
+    + _GET_PLUGIN_SCHEMA_IDENTITY_FIELDS_CANONICAL_BYTES
+    + _GET_PLUGIN_SCHEMA_RESULT_SHAPES_CANONICAL_BYTES
+    + _GET_PLUGIN_SCHEMA_POLICY_FIELDS_CANONICAL_BYTES
 )
 
 
@@ -2617,10 +2626,24 @@ def _options_feedback_entry(feedback: dict[str, Any]) -> dict[str, Any]:
 
 def test_schema_tool_description_lists_the_owned_promised_fields() -> None:
     from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS
-    from elspeth.web.composer.tools.generation import _GET_PLUGIN_SCHEMA_DECLARATION
 
-    fields = ", ".join(f"`{field}`" for field in PLUGIN_SCHEMA_PROMISED_FIELDS)
-    assert f"Result `data` carries {fields}." in _GET_PLUGIN_SCHEMA_DECLARATION.description
+    name, arguments = _schema_read("source", "csv")
+    call = _ParsedToolCall("read", name, canonical_json(arguments), arguments)
+    tools = planner_tool_definitions(dialect=ToolContractDialect.NONE)
+    description = next(tool["function"]["description"] for tool in tools if tool["function"]["name"] == name)
+    state = _empty_state()
+    schema = create_catalog_service().get_schema("source", "csv")
+    # The oversized description makes projection unavailable without changing admission.
+    full = schema.model_copy(update={"json_schema": {"type": "object", "description": "x" * (49 * 1024)}})
+    for payload, extra in (
+        (schema, {"plugin_id", "schema_hash"}),
+        (full, {"name", "plugin_type", "description", "policy_capabilities"}),
+    ):
+        result = ToolResult(success=True, updated_state=state, validation=state.validate(), affected_nodes=(), data=payload)
+        admitted = admit_discovery_result(name, result)
+        data = json.loads(_serialize_provider_discovery_result(call=call, result=admitted))["data"]
+        assert set(data) == set(PLUGIN_SCHEMA_PROMISED_FIELDS) | extra
+        assert not [key for key in data if f"`{key}`" not in description]
 
 
 @pytest.mark.asyncio

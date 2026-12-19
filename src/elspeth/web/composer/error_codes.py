@@ -23,9 +23,8 @@ catalogue ``_VALIDATION_GUIDANCE_BY_CODE`` is a subset.
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import Final, get_args
+from typing import Final
 
-from elspeth.contracts.blobs_inline import BlobInlineValidationCategory
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.web.plugin_policy.models import PluginUnavailableReason
 
@@ -96,9 +95,11 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "collector_on_success_dangling",
         "collector_plugin_not_batch_aware",
         "collector_scope_policy_invalid",
+        "connection_label_invalid",
         "connection_sink_name_overlap",
         "contract_config_invalid",
         "contract_probe_deferred",
+        "contract_probe_failed",
         "credential_material_rejected",
         "credential_literal_forbidden",
         "deferred_intent_claim",
@@ -360,8 +361,12 @@ REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
         *_EMITTED_VALIDATION_ERROR_CODES,
         *_EMITTED_POLICY_AND_EXECUTION_ERROR_CODES,
-        # Inline-blob validation builds its code from the closed category.
-        *(f"{category}_inline_blob_content" for category in get_args(BlobInlineValidationCategory) if category != "not_text"),
+        # Explicit admission for the codes derived by inline-blob validation.
+        "missing_inline_blob_content",
+        "oversized_inline_blob_content",
+        "not_ready_inline_blob_content",
+        "hash_mismatch_inline_blob_content",
+        "malformed_inline_blob_content",
         # The closed ``ToolArgumentError.code`` values, forwarded as
         # ``error_code`` by planner and discovery argument feedback.
         "DISCOVERY_ONLY",

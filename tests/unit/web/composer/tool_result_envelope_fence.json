@@ -9,12 +9,6 @@
   },
   {
    "surface": "tool-data",
-   "tool": "get_plugin_schema",
-   "key": "data.policy_capabilities",
-   "reason": "Same field as plugin_schemas.<kind/plugin>.policy_capabilities on the discovery surface: server-side control-coverage bookkeeping (CapabilityDeclaration) that no composer authoring path reads and that the required-control admission gate enforces independently, so the model gains nothing actionable from it (ratified F3b, 2026-09-02)."
-  },
-  {
-   "surface": "tool-data",
    "tool": "get_plugin_assistance",
    "key": "data.composer_hints[].text",
    "reason": "Pre-projection storage form only: hint_projection._project_hints rewrites get_plugin_assistance composer_hints to the plain text of the hints whose requires_tools this request offers before any provider, advisor, hatch or MCP delivery, so neither key ever reaches the planner."

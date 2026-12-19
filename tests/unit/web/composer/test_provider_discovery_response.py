@@ -1,7 +1,6 @@
-"""Closed provider envelope and policy-owned discovery response contracts."""
+"""Policy-owned discovery response contracts."""
 
 import json
-from dataclasses import FrozenInstanceError, replace
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -13,58 +12,8 @@ from elspeth.web.composer.planner_authoring_aids import PlannerPluginContract
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.provider_discovery_response import (
     argument_error_response,
-    closed_provider_envelope,
     projected_plugin_contract_response,
-    schema_projection_failure,
 )
-from elspeth.web.composer.state import ValidationEntry
-from elspeth.web.composer.tools._common import ToolResult
-from tests.unit.web.composer.test_state_response_contracts import state_cases
-
-
-def test_envelope_never_reads_raw_result_data():
-    state, _ = state_cases()["full"]
-    result = ToolResult(success=True, updated_state=state, validation=state.validate(), affected_nodes=(), data=None)
-    object.__setattr__(result, "data", object())
-    envelope = closed_provider_envelope(result)
-    assert "data" not in envelope.to_wire()
-    assert envelope.to_wire()["validation"]["semantic_contracts"] == []
-    assert envelope.to_wire()["validation"]["graph_repair_suggestions"] == []
-
-
-def test_envelope_preserves_validation_codes_and_owns_projected_data() -> None:
-    state, _ = state_cases()["full"]
-    validation = replace(
-        state.validate(),
-        errors=(ValidationEntry("private component", "private message", "high", "known"),),
-        warnings=(ValidationEntry("private", "private", "medium"),),
-        suggestions=(ValidationEntry("private", "private", "low"),),
-    )
-    contract = PlannerPluginContract("transform/example", "known-hash", {"type": "object"}, {"fields": []}, ())
-    result = ToolResult(True, state, validation, ("t1",), data={"private": "secret"})
-    envelope = closed_provider_envelope(result, success=False, data=projected_plugin_contract_response(contract))
-    wire = envelope.to_wire()
-
-    assert list(wire) == ["success", "validation", "affected_nodes", "version", "data"]
-    assert list(wire["validation"]) == ["is_valid", "errors", "warnings", "suggestions", "semantic_contracts", "graph_repair_suggestions"]
-    assert wire["validation"]["errors"] == [{"component": "pipeline", "severity": "high", "error_code": "known"}]
-    assert wire["validation"]["warnings"][0]["error_code"] == "validation_warning"
-    assert wire["validation"]["suggestions"][0]["error_code"] == "validation_suggestion"
-    assert wire["version"] == state.version
-    assert wire["data"] == contract.to_dict()
-    assert wire["success"] is False
-    assert "private" not in json.dumps(wire)
-    with pytest.raises(FrozenInstanceError):
-        envelope.validation.errors[0].error_code = "changed"
-
-
-def test_schema_projection_failure():
-    response = schema_projection_failure()
-    wire = response.to_wire()
-    assert wire["error_code"] == "schema_projection_unavailable"
-    assert list(wire) == ["error", "error_code", "next_tool"]
-    with pytest.raises(FrameworkBugError, match="cannot be cached"):
-        response.readmit(None)
 
 
 def test_projected_plugin_contract_preserves_owned_encoding_bytes():

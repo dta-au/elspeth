@@ -58,7 +58,7 @@ from scripts.cicd.composer_teaching import (
 from elspeth.contracts.composer_state import CompositionJsonObject
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.web.catalog.schemas import PluginSchemaInfo
-from elspeth.web.composer import discovery_response, pipeline_commit, provider_discovery_response, redaction, state, tool_batch
+from elspeth.web.composer import discovery_response, pipeline_commit, redaction, state, tool_batch
 from elspeth.web.composer import tool_result_envelope as env
 from elspeth.web.composer.prompts import build_system_prompt
 from elspeth.web.composer.tools import _common as common
@@ -2946,44 +2946,10 @@ def test_implicit_declarative_envelope_covers_every_required_key() -> None:
     [
         common.ToolResultPayload,
         discovery_response.AdmittedDiscoveryPayload,
-        provider_discovery_response.ClosedProviderDiscoveryEnvelope,
-        provider_discovery_response._ClosedProviderDiscoveryPayload,
     ],
 )
 def test_state_version_stays_integer_across_tool_result_framing(carrier: type) -> None:
     assert typing.get_type_hints(carrier)["version"] is int
-
-
-@pytest.mark.parametrize("include_data", [False, True])
-def test_closed_provider_discovery_payload_is_a_subset_of_the_registry(include_data: bool) -> None:
-    validation = provider_discovery_response.ClosedProviderValidation(True, (), (), ())
-    envelope = provider_discovery_response.ClosedProviderDiscoveryEnvelope(
-        True,
-        validation,
-        (),
-        1,
-        provider_discovery_response.schema_projection_failure() if include_data else None,
-    )
-    keys = set(envelope.to_wire())
-    assert set(env.TOOL_RESULT_REQUIRED_KEYS) <= keys <= set(env.tool_result_keys(data=include_data)), "unregistered provider envelope keys"
-    assert ("data" in keys) is include_data
-    assert tuple(validation.to_wire()) == env.VALIDATION_KEYS, "unregistered provider validation keys"
-
-
-@pytest.mark.parametrize("validation", [False, True])
-def test_closed_provider_registry_gate_rejects_an_extra_encoded_key(monkeypatch: pytest.MonkeyPatch, validation: bool) -> None:
-    test_closed_provider_discovery_payload_is_a_subset_of_the_registry(True)
-    target = (
-        provider_discovery_response.ClosedProviderValidation if validation else provider_discovery_response.ClosedProviderDiscoveryEnvelope
-    )
-    original = target.to_wire
-
-    def with_extra_key(self):
-        return {**original(self), "unexpected_provider_key": True}
-
-    monkeypatch.setattr(target, "to_wire", with_extra_key)
-    with pytest.raises(AssertionError, match="unregistered provider"):
-        test_closed_provider_discovery_payload_is_a_subset_of_the_registry(True)
 
 
 def test_no_shared_envelope_key_is_unadmitted_on_a_mutation_tool() -> None:
