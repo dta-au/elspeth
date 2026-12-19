@@ -23,7 +23,14 @@ from dataclasses import dataclass, replace
 from typing import Final, final
 
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.advisor_audit import ADVISOR_CHECKPOINT_PASS_AUDIT_KIND
+from elspeth.web.composer.advisor_checkpoint_telemetry import (
+    ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS,
+    AdvisorCheckpointTelemetryVerdict,
+    AdvisorCheckpointVerdictSource,
+    AdvisorPublicationVerdict,
+)
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from elspeth.web.sessions.schemas import AdvisorEndReviewPassResponse
 
@@ -53,12 +60,12 @@ def _is_advisor_checkpoint_pass_row(message: ChatMessageRecord) -> bool:
     return any("_kind" in envelope and envelope["_kind"] == ADVISOR_CHECKPOINT_PASS_AUDIT_KIND for envelope in message.tool_calls)
 
 
-# The closed value set of each enum field. AdvisorEndReviewPassResponse declares
-# the same sets; a stored value outside them leaves the row out of the view.
-END_REVIEW_VERDICTS: Final[frozenset[str]] = frozenset({"clean", "flagged", "unavailable", "request_rejected", "malformed"})
-END_REVIEW_SOURCES: Final[frozenset[str]] = frozenset({"prescan", "model"})
-END_REVIEW_PUBLICATION_VERDICTS: Final[frozenset[str]] = frozenset({"ADMIT", "WITHHOLD"})
-END_REVIEW_PROVIDER_ATTEMPTS: Final[frozenset[int]] = frozenset({0, 1, 2})
+# Verdicts, sources, and publication verdicts come from the advisor checkpoint
+# Literal types. The attempts set spans zero through the advisor pass maximum.
+END_REVIEW_VERDICTS: Final[frozenset[str]] = frozenset(literal_values(AdvisorCheckpointTelemetryVerdict))
+END_REVIEW_SOURCES: Final[frozenset[str]] = frozenset(literal_values(AdvisorCheckpointVerdictSource))
+END_REVIEW_PUBLICATION_VERDICTS: Final[frozenset[str]] = frozenset(literal_values(AdvisorPublicationVerdict))
+END_REVIEW_PROVIDER_ATTEMPTS: Final[frozenset[int]] = frozenset(range(ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS + 1))
 
 
 def _stored_pass(message: ChatMessageRecord) -> tuple[object, ...] | None:

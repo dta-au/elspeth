@@ -31,6 +31,12 @@ from elspeth.contracts.composer_interpretation import (
 )
 from elspeth.contracts.composer_progress import ComposerProgressPhase, ComposerProgressReason
 from elspeth.contracts.tool_calls import PROVIDER_TOOL_CALL_ID_MAX_LENGTH
+from elspeth.web.composer.advisor_checkpoint_telemetry import (
+    ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS,
+    AdvisorCheckpointTelemetryVerdict,
+    AdvisorCheckpointVerdictSource,
+    AdvisorPublicationVerdict,
+)
 from elspeth.web.execution.schemas import (
     DiscardSummary,
     RunAccounting,
@@ -238,10 +244,10 @@ class AdvisorEndReviewPassResponse(_StrictResponse):
 
     phase: Literal["end"]
     pass_index: int = Field(ge=0)
-    verdict: Literal["clean", "flagged", "unavailable", "request_rejected", "malformed"]
-    source: Literal["prescan", "model"]
-    provider_attempts: int = Field(ge=0, le=3)
-    publication_verdict: Literal["ADMIT", "WITHHOLD"] | None
+    verdict: AdvisorCheckpointTelemetryVerdict
+    source: AdvisorCheckpointVerdictSource
+    provider_attempts: int = Field(ge=0, le=ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS)
+    publication_verdict: AdvisorPublicationVerdict | None
 
 
 class ChatMessageResponse(_StrictResponse):

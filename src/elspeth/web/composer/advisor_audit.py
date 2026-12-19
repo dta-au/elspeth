@@ -47,10 +47,12 @@ from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.provider_rejection import SafeRequestRejection, SafeRequestRejectionData
 from elspeth.web.composer.advisor_checkpoint_telemetry import (
     ADVISOR_CHECKPOINT_PHASE_VALUES,
+    ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS,
     AdvisorCheckpointPhase,
     AdvisorCheckpointTelemetryVerdict,
     AdvisorCheckpointVerdictSource,
     AdvisorPreflightShape,
+    AdvisorPublicationVerdict,
     AdvisorTerminalPublicationBranch,
     record_advisor_checkpoint_pass,
     record_advisor_terminal_publication,
@@ -329,7 +331,7 @@ class AdvisorCheckpointPassData(TypedDict):
     note_present: bool | None
     url_redactions: int | None
     email_redactions: int | None
-    publication_verdict: Literal["ADMIT", "WITHHOLD"] | None
+    publication_verdict: AdvisorPublicationVerdict | None
     publication_binding: str | None
     request_rejection: NotRequired[SafeRequestRejectionData]
 
@@ -360,7 +362,7 @@ AdvisorAuditEnvelope = AdvisorCheckpointPassAuditEnvelope | AdvisorTerminalPubli
 
 
 def _require_publication_verdict(value: object) -> None:
-    if type(value) is not str or value not in ("ADMIT", "WITHHOLD"):
+    if type(value) is not str or value not in literal_values(AdvisorPublicationVerdict):
         raise AuditIntegrityError("Accepted END model pass requires explicit publication permission")
 
 
@@ -389,7 +391,7 @@ class AdvisorCheckpointPassRecord:
     note_present: bool | None
     url_redactions: int | None
     email_redactions: int | None
-    publication_verdict: Literal["ADMIT", "WITHHOLD"] | None
+    publication_verdict: AdvisorPublicationVerdict | None
     publication_binding: str | None
     request_rejection: SafeRequestRejection | None = None
 
@@ -410,8 +412,10 @@ class AdvisorCheckpointPassRecord:
             raise AuditIntegrityError("AdvisorCheckpointPassRecord.pass_index must be a non-negative exact int")
         if type(self.findings_hash) is not str or not self.findings_hash:
             raise AuditIntegrityError("AdvisorCheckpointPassRecord.findings_hash must be a non-empty exact string")
-        if type(self.provider_attempts) is not int or not 0 <= self.provider_attempts <= 3:
-            raise AuditIntegrityError("AdvisorCheckpointPassRecord.provider_attempts must be an exact int from zero to three")
+        if type(self.provider_attempts) is not int or not 0 <= self.provider_attempts <= ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS:
+            raise AuditIntegrityError(
+                f"AdvisorCheckpointPassRecord.provider_attempts must be an exact int from 0 to {ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS}"
+            )
         for name, value in (
             ("first_attempt_schema_valid", self.first_attempt_schema_valid),
             ("first_attempt_accepted", self.first_attempt_accepted),
@@ -491,7 +495,7 @@ class AdvisorCheckpointPassRecord:
         note_present: bool | None,
         url_redactions: int | None,
         email_redactions: int | None,
-        publication_verdict: Literal["ADMIT", "WITHHOLD"] | None,
+        publication_verdict: AdvisorPublicationVerdict | None,
         publication_binding: str | None,
         request_rejection: SafeRequestRejection | None = None,
     ) -> AdvisorCheckpointPassRecord:

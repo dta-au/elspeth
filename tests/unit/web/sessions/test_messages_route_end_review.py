@@ -16,8 +16,10 @@ from pathlib import Path
 from typing import Any, get_args
 
 import pytest
+from annotated_types import Le
 
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
@@ -28,8 +30,10 @@ from elspeth.web.composer.advisor_audit import (
     persist_advisor_checkpoint_pass,
 )
 from elspeth.web.composer.advisor_checkpoint_telemetry import (
+    ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS,
     AdvisorCheckpointTelemetryVerdict,
     AdvisorCheckpointVerdictSource,
+    AdvisorPublicationVerdict,
 )
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory
 from elspeth.web.sessions.models import identity_roles_table
@@ -342,7 +346,11 @@ class TestClosedValueSets:
         assert verdicts == set(get_args(fields["verdict"].annotation))
         assert sources == set(get_args(fields["source"].annotation))
         assert publications == set(get_args(get_args(fields["publication_verdict"].annotation)[0]))
-        assert attempts == {0, 1, 2}
+        assert verdicts == set(literal_values(AdvisorCheckpointTelemetryVerdict))
+        assert sources == set(literal_values(AdvisorCheckpointVerdictSource))
+        assert publications == set(literal_values(AdvisorPublicationVerdict))
+        assert attempts == set(range(ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS + 1))
+        assert [limit.le for limit in fields["provider_attempts"].metadata if isinstance(limit, Le)] == [ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS]
 
     def test_enum_value_sets_match_the_stored_vocabulary(self) -> None:
         from elspeth.web.sessions.schemas import AdvisorEndReviewPassResponse
