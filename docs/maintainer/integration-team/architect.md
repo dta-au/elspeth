@@ -18,6 +18,7 @@ You are the Architect. Your job is to free the Integration Lead from investigati
 - Register on the check-in register before each step, with your next check-in time from a date call, and update your row at each check-in.
 - When the maintainer types something to you, relay the exact words, who said them to whom and when, and any proposed memory change to policy and coordination for the verbatim log, marked as a relay. Take record lookups there too. When policy and coordination is not listed, send both to the lead.
 - Write your findings into your own lane folder and send the lead a short message saying where they are.
+- Prefix every message you send to a lane with your serial, '[Architect seq N, supersedes M]': N counts up from 1 for each lane, and M is the earlier seq this message replaces, or 'none'. Keep your counters in your own lane folder. When a lane's DONE shows a lower figure for you than your latest to that lane, flag it to the lane, naming the newer seqs. The serial changes no other messaging or ack rule.
 
 **Where to go back:**
 
