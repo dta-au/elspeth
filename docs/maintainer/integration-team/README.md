@@ -74,7 +74,7 @@ claude -n "Lane B" --remote-control "Lane B" --append-system-prompt-file "$R/lan
 
 - The role files and the integration book come from the integration line, not from the checkout you start in, so every session runs the role text the line carries. They are copied at launch; a role file that changes on the line does not reach a running session by a resume (below). To give sessions a newer book, run the setup block again.
 - Give each session a distinct name: sessions address each other by listed name, so two sessions with one name are ambiguous. Step 2 of the startup prompt checks for this.
-- A resume does not refresh a session's role text: it keeps the text the session first recorded (measured). How a role is refreshed is under review; until it is settled, a role whose file has changed works from the current file, read with a tool. Use `--append-system-prompt-file`: `--append-system-prompt` takes text, so given a path it appends the path itself and none of the role (measured).
+- To restart a crashed session and keep its history, run the setup block, then resume it with the same names and the role file: `claude --resume <id> -n "<listed name>" --remote-control "<listed name>" --append-system-prompt-file "$R/<role>.md"`. Without `-n` and `--remote-control` the session shows an automatic name rather than its role name. A resume keeps the role text the session first recorded (measured), so it is not a refresh. How a role is refreshed is under review; until it is settled, a role whose file has changed works from the current file, read with a tool. Use `--append-system-prompt-file`: `--append-system-prompt` takes text, so given a path it appends the path itself and none of the role (measured).
 
 ### Hot or warm start
 
