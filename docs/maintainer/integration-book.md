@@ -216,7 +216,7 @@ with one of them, tell the lead integrator.
 | Integrator | Appointed by the maintainer, or handed over by another agent with his confirmation | Landing, the release branch, the landing queue, the CHANGELOG section, and box custody if it is the custody holder. With two integrators live, only the box-custody holder decides what memory says (see sections 2 and 3). | Lands work it has not checked |
 | Lane lead | A session given a scope | Delivering that scope; deconflicting with peers; handing each fix to the integrator | Merges into integration branches or main |
 | Builder | A subagent or Codex run briefed by a lane lead or the lead integrator | Implementing a brief | Commits (Codex), merges, edits the CHANGELOG, kills processes, writes memory, edits its runner |
-| Reviewer | A subagent, read-only. If it can write, the diff is hashed before and after, and a changed hash voids the review (section 9) | An independent review written to a file | Edits the tree it reviews |
+| Review subagent | A subagent, read-only. If it can write, the diff is hashed before and after, and a changed hash voids the review (section 9) | An independent review written to a file | Edits the tree it reviews |
 | ATC (traffic control) | Stood up by the maintainer or the lead at the start of an integration; answers to the lead integrator | The registers (packages, branches, bugs), the proposed landing order, measured overlaps and edges, runway windows, alerts | Rules; builds, or runs suites other than the landing gates of a merge delegated to it; edits memory; asks the maintainer directly; merges, pushes or deletes branches unless the lead has delegated that named action for the current session |
 | Architect | Stood up by the maintainer; answers to the lead integrator | Investigation (deep dives, spikes, policy questions); shape checks of designs and briefs; keeping the architecture docs and this book consistent with the rulings (it proposes the edits) | Rules; directs lanes or dispatches builders; merges or pushes; edits memory, product code or tracked files; gives the final review of a shape it advised on |
 | Policy and coordination | Stood up by the maintainer when a release needs it; optional on a light integration | The ledger, open items, decision and question registers, current-rulings file, check-in register, status files and handovers. Writing memory as set out in sections 2 and 3. Drafting tracked guidance for the lead to land. Appending the maintainer's direct messages and relays to the verbatim log, marked by source. Drafting the records part of the daily consolidation, chasing what is waiting and preparing the lead's decisions. | Rules; interprets (a change of meaning is a Reading for the architect and the lead); builds or dispatches builders; edits the ATC's work-package, branch or bug registers; edits or removes an existing verbatim-log entry; merges or pushes; executes a cleanup without justify-and-concur |
@@ -234,10 +234,11 @@ delivery. The team is:
   order, collisions and the line after each landing (`atc.md`);
 - **traffic control, Departures**: test slots, run starts and run results
   (`atc-departures.md`);
-- [I 2026-12-19] a **reviewer ATC**: gives independent formal peer reviews and
-  runs the mechanical sweep. Relief of a lost ATC is first a new session the
-  lead launches; the reviewer ATC may hold either sector as a stopgap, using
-  `atc.md`, only on the lead's word;
+- [I 2026-12-19] the **reviewer**: the team's independent second session. It
+  reviews, concurs, checks reasons and drafts, scans tracked diffs for private
+  text and runs the monitoring sweep, lane liveness included, from outside
+  the roles it watches (`reviewer.md`). It holds no ATC sector: a lost ATC is
+  relieved by a new session the lead launches;
 - [I 2026-12-19] the **steward**: the lanes' tactical decisions under a named
   delegation from the lead, in a written and exhaustive class; it brings the
   lead finished branches through the ATCs (`steward.md`). Whether it is
@@ -398,9 +399,11 @@ The role files are in `docs/maintainer/integration-team/`.
     TEXT`); the overdue check skips the row until then and reports it
     overdue after. Its next check-in clears the declaration. The row is
     the liveness signal: nobody sends a status request to a row that is
-    offline, stood down or not overdue. Policy and coordination chases an
-    overdue row once, then reports it to the lead (and to the ATC for a
-    lane).
+    offline, stood down or not overdue. The reviewer's sweep and the lead's
+    refresh sense overdue rows. For a lane, the reviewer first measures
+    whether its work is live, then chases it once and reports to the lead
+    and the Ground and Tower ATC; an overdue leadership row goes to the lead
+    once (`reviewer.md`).
   - When: [I 2026-12-14] the lead or the ATC is unavailable when it is not
     listed by session name, or has not answered a message within 30 minutes.
     [I 2026-12-19] "Responsive", wherever this book uses it (delegations
@@ -451,16 +454,14 @@ The role files are in `docs/maintainer/integration-team/`.
   clean-up. A missing function outside the set stops no lane; whoever notices
   reports it once to the lead. The lead keeps the team in good order: it
   recognises the fail state and recovers it, relaunching the role as a new
-  session (the reviewer ATC only as a stopgap for an ATC sector, on the lead's
-  word), or declares a general halt if recovery fails. It tells the maintainer
+  session, or declares a general halt if recovery fails. It tells the maintainer
   at once that primary work has stopped [M 2026-12-14], tells the lanes when
   to resume, and reports the incident to him again after recovery or with the
   halt. With Departures lost, armed launches run until their caps unless the
   lead writes the runner STOP (as before). With both sectors lost, the lead
   relieves Ground and Tower as above, the lead stops run starts or launches a
-  new Departures. The reviewer ATC gives the formal peer reviews; while it
-  holds a sector as a stopgap, the tooling specialist is the default formal
-  reviewer, unless the lead names another. It never reviews a sector it holds.
+  new Departures. The reviewer gives the formal peer reviews; when it cannot,
+  the lead names another reviewer.
   With the lead lost (the 30-minute rule), Departures arms nothing new and
   holds its own waiters by their own STOP files, recording each for re-arming.
   It never writes the runner STOP.
@@ -1080,8 +1081,9 @@ Never use the question dialog tool.
   can go ahead if they are required; regular review processes apply.
   From 0.8.18, a change to the session schema epoch or to a database CHECK
   constraint needs no separate approval when the work requires it. The
-  hand-off names it, the reviewer checks it is needed, and the upgrade notes
-  say that stores written by earlier releases are refused at startup and what
+  hand-off names it, the HANDOFF's reviewer checks it is needed, and the
+  upgrade notes say that stores written by earlier releases are refused at
+  startup and what
   an operator must do. Wiping, resetting, migrating or downgrading a store
   still needs the maintainer. Before 0.8.18 each such change needed his
   explicit approval.
@@ -1208,8 +1210,8 @@ Six items. The lead's landing gates cover the whole tree on the merge
   cannot be fixed afterwards.
 - Hold a change for an independent review when its risk calls for one. It
   lands only after that review clears and its findings are ruled.
-- The reviewer works on a detached worktree at the handed-off SHA. The tree
-  you merge must equal the tree that was reviewed.
+- The HANDOFF's reviewer works on a detached worktree at the handed-off SHA.
+  The tree you merge must equal the tree that was reviewed.
 - Your own reading of the code is not proof. Where a claim decides the
   landing, ask for an executed proof.
 - "Accepted as code" is not "landed". A commit lands when a run on the merged
@@ -2072,7 +2074,7 @@ successor.
 | Ground | Runs the manifest script; keeps the register rows, including dirty trees and worktrees with no branch (path, HEAD, owner, src/tests split, durable state); runs both checks. |
 | Tower | Runs the slow-onset detector every sweep; redraws the landing order for the lead to rule. |
 | Departures | Keeps the armed and running planes, the bookings and the fired runs, each readable by key; after the replan, clears, re-arms or re-books. |
-| The reviewer ATC | The independent second check: per shock, checks a random sample of planes (five) against git. Relieves a lost sector only as a stopgap on the lead's word. |
+| The reviewer | The independent second check: per shock, checks a random sample of planes (five) against git. |
 | Policy and coordination | Records the lead's ruling lines (declaration, rulings, close). |
 | Lanes | Unwind to a durable state; fill their plane fields in their resume notes; resume in the new order. |
 | The tooling specialist | Builds the manifest and check script and the detector, with controls. |

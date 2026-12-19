@@ -17,6 +17,7 @@ One file per role:
 | `policy-and-coordination.md` | Policy and Coordination: records, policy upkeep and executive support |
 | `tooling-specialist.md` | Integration tooling specialist: keeps the integration tooling fit for purpose |
 | `steward.md` | Steward: the lanes' tactical decisions, under the lead's delegation |
+| `reviewer.md` | Reviewer: independent second checks and the monitoring sweep |
 | `lane-worker.md` | Lane worker: builds one package at a time for the lead (not a leadership role) |
 
 Rules for these files:
@@ -40,7 +41,7 @@ P=docs/maintainer/integration-team
 L=$(git config elspeth.integrationBranch)   # the integration line, set by the lead
 R=~/.pt/roles; mkdir -p "$R"
 if [ -n "$L" ]; then
-  for f in lead-integrator atc atc-departures architect policy-and-coordination tooling-specialist steward lane-worker; do
+  for f in lead-integrator atc atc-departures architect policy-and-coordination tooling-specialist steward reviewer lane-worker; do
     git show "$L:$P/$f.md" > "$R/$f.md" || echo "FAILED: $f.md not read from $L"
   done
   git show "$L:docs/maintainer/integration-book.md" > "$R/integration-book.md" || echo "FAILED: integration-book.md not read from $L"
@@ -59,6 +60,9 @@ claude -n "Policy and Coordination" --remote-control "Policy and Coordination" -
 
 # Optional: the integration tooling specialist
 claude -n "Tooling" --remote-control "Tooling" --append-system-prompt-file "$R/tooling-specialist.md" "Your listed name is Tooling. $START"
+
+# The reviewer: independent second checks and the monitoring sweep
+claude -n "Reviewer" --remote-control "Reviewer" --append-system-prompt-file "$R/reviewer.md" "Your listed name is Reviewer. $START"
 
 # Optional: the steward, when the lead delegates the lanes' tactical decisions
 claude -n "Steward" --remote-control "Steward" --append-system-prompt-file "$R/steward.md" "Your listed name is Steward. $START"
