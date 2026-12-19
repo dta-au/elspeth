@@ -47,7 +47,7 @@ class _Marker:
     limit: str
     path: _Path
 
-    def render(self) -> dict[str, Any]:
+    def render(self) -> dict[str, _Value]:
         parts: list[str] = []
         for segment in self.path:
             if segment is None:
