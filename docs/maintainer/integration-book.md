@@ -293,6 +293,13 @@ The role files are in `docs/maintainer/integration-team/`.
   check that takes a few calls, the role runs itself. Delegation is one hop: a
   role's subagent does its work itself and never re-delegates, and no role
   hands its own duty to another role to save context.
+- **When a delegate errs.** [M 2026-12-19] Taking the work back and doing it
+  yourself defeats the reason it was delegated. Instead, repair the
+  immediate harm, find the root cause (the brief, the role file, the tool,
+  or the check that missed it) and fix that cause, so the delegate gets it
+  right next time. The work stays delegated. [I 2026-12-19] This holds for
+  every role over its own delegates: lanes, peers acting under its
+  delegation, builders and its own subagents.
 - **Two-man rule.** [M 2026-12-14] The architect proposes technical and
   policy changes, and the lead settles each with one of three answers: yes;
   yes after a panel review (an independent review by one or more agents with
@@ -400,6 +407,12 @@ The role files are in `docs/maintainer/integration-team/`.
   - Check-ins: [M 2026-12-14] every lane and leadership role registers on
     the run's check-in register what it is working on and when it will next
     check in, updates its own row at each step, and keeps the time it gave.
+    [I 2026-12-19] The interval is 60 minutes for every role: its check-in
+    cron and `checkins.py set --every 60`. The 30-minute answer rule below is
+    unchanged. A lane with no assigned work hibernates: it stops its check-in
+    cron, writes STOOD DOWN (hibernating) on its row with the time and on
+    whose word, keeps its context, and is not messaged until it is woken to
+    be handed work.
     A role that will be away for longer than its interval, such as a paused
     lane, declares itself offline on its row with a reason and an end time
     at most 24 hours ahead (`checkins.py set --offline UNTIL --reason
@@ -635,8 +648,10 @@ landing scheduler (`.agents/integration/scheduler.py`) where one exists
 
 **What other roles do for it**
 
-- **In:** lanes copy the ATC on every state change. That means a branch created or deleted, a new sha, a
-  run starting or ending, a backup ref created, and a bug found. READY comes through the steward with its
+- **In:** [M 2026-12-19] lanes send the ATC and the steward their results and every state change, never
+  the lead ("Results go to the steward and the ATC", section 5). A state change means a branch created or
+  deleted, a new sha, a run starting or ending, a backup ref created, and a bug found. [I 2026-12-19] The ATC
+  must record these, so they keep coming, batched into one message per sweep or beat. READY comes through the steward with its
   sign-off; [I 2026-12-19] Ground records READY only when the signed sha equals the branch tip, measured with
   git. The lead forwards rulings, landings and order
   changes. The lander reports each window's start and end.
@@ -947,6 +962,14 @@ Never use the question dialog tool.
   session confirms its own identity and what it holds. Never infer lineage
   from a new name; ask the session. If two live copies of one session appear,
   the maintainer closes one, and runs that overlapped do not count as results.
+- **Pull, not push.** [I 2026-12-19] The lead writes each ruling once, with
+  its recipients, in its rulings log, and each role reads its own rows at its
+  next wake; nobody relays a ruling by message. Send a message only when the
+  recipient must act on it: an order to a lane, an answer that unblocks the
+  asker, a STOP, a red, a memory or disk alert, a landing, or a state change
+  the Ground and Tower ATC must record. Batch those into one message per
+  sweep or beat. No copies for information only, and no reply that only
+  acknowledges: acks go in the acks file.
 - **Acks.** [I 2026-12-19] Between sessions only (asking or telling the
   maintainer is unchanged), ack in one line: an order that changes or stops
   your work; a stop, halt or memwatch alert, after stopping; a custody
@@ -954,9 +977,12 @@ Never use the question dialog tool.
   message marked ACK NEEDED, restating its critical point. A register row is
   the ack for bookings and HANDOFFs (section 2); never send a bare ack, and
   always send a reply that carries new information.
-- **Alarms reach Ground too.** [I 2026-12-19] A red, a STOP or a memwatch
-  alert goes at once to the lead and to Ground, never to the lead only, so a
-  lead on hold does not delay it.
+- **Alarms reach Ground too.** [I 2026-12-19] A red on the line (a landing
+  gate, the release-branch gate, CI on a pushed tip), a STOP, or a memory or
+  disk alert goes at once to the lead and to Ground from whoever sees it,
+  never to the lead only, so a lead on hold does not delay it. A red inside a
+  lane's own review loop is not an alarm (section 5, "Results go to the
+  steward and the ATC").
 - **Instructions to builders go on disk too.** For a teammate that misses
   messages, write the instruction to a lane file it reads, numbered and
   time-stamped (for example `FROM-COORDINATOR.md`), and point the message at
@@ -1137,6 +1163,20 @@ Never use the question dialog tool.
 - **Evidence is on disk.** Every run writes a `.log` and an `.exit` file.
   Lanes and the lead wait on `.exit` files (section 7, "Runners and waits")
   and judge a lane from git and those files, not from its own summary.
+- **Results go to the steward and the ATC.** [M 2026-12-19] A lane sends its
+  results, reds, greens and run outcomes to the steward and the Ground and
+  Tower ATC, never to the lead, which does not track single packages: the
+  leadership team does. [I 2026-12-19] Bookings go to Departures, and a
+  question goes to the steward first. The lane's files are the record (the
+  evidence, the HANDOFF, the result files); one batched message per beat to
+  the steward and the ATC names what changed, because both must act on it.
+  Status nobody must act on stays in the files. A red inside the lane's own
+  review loop (red on base, a failing round) stays with the steward and the
+  ATC; the steward brings it to the lead only when it changes a grade, the
+  scope or a P0-P2 status. The steward brings the lead, as one consolidated
+  item, only what is outside its delegated class (a P0-P2 grade, a ruling, a
+  scope or policy question, a waiver). A lane writes to the lead directly
+  only in a safety or security emergency, or when no steward is listed.
 - **Bugs are registered at once.** Every bug a lane finds goes into the bug
   register, in scope or not, by writing each bug to an append-only intake
   file in the run's lane folder; the ATC drains each line into the bug
@@ -1686,6 +1726,10 @@ the integrator's order rules [I] unless marked [M].
   its first report. When a hold arrives, read each running chain's script to
   confirm the check exists before telling the integrator the hold is
   honoured.
+- **One instance per chain.** [I 2026-12-19] Every lane chain script takes a
+  single-instance `flock` on its own lock file at entry, so a second copy
+  cannot run beside the first. Case 2026-12-19: an unbooked duplicate run
+  overwrote a lane's result files.
 - **Pause order: dependents first.** [I 2026-12-19] To pause, hold the waiters
   and lane launchers first and write the runner STOP last; to resume, reverse
   the order: remove the STOP, then write the GOs.
