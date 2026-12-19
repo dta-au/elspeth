@@ -20,6 +20,12 @@ CRASH = ("tool crashed:", "harness error")  # printed by the control harnesses; 
 # (name, control case in scheduler_controls.py, anchor in scheduler.py, replacement)
 MUT = [
     (
+        "M61 the cross-check looks up full refs as branches",
+        "K98-full-ref-row-present-agrees-with-drift",
+        "cur = other_refs.get(n) if full_ref else heads.get(n)",
+        "cur = heads.get(n)",
+    ),
+    (
         "M59 the worktree register is not passed to drift",
         "K96-registered-worktrees-give-no-W-alert",
         '        shutil.copyfile(wreg, os.path.join(d, "WORKTREE-REGISTER.md"))',
@@ -329,6 +335,42 @@ MUT = [
 # (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"
 # clause has no mutant: both call sites only see rows whose state is not LANDED, so removing it changes no output.
 DRIFT_MUT = [
+    (
+        "DM29 missing owner flags even a deleted row",
+        "D61-owner-missing-on-deleted-row",
+        'if row.get("Owner") in ("", "-", "—") and word not in LANDED_OK:',
+        'if row.get("Owner") in ("", "-", "—"):',
+    ),
+    (
+        "DM30 Owner column is optional",
+        "D62-no-owner-column",
+        '("Branch", "sha", STATE_COL[sect], "Owner")',
+        '("Branch", "sha", STATE_COL[sect])',
+    ),
+    (
+        "DM31 full refs are looked up as local branches",
+        "D63-full-ref-row-present",
+        'full_ref = n.startswith("refs/") and not n.startswith("refs/heads/")',
+        "full_ref = False",
+    ),
+    (
+        "DM32 full refs skip the recorded sha comparison",
+        "D64-full-ref-row-moved",
+        "if not actual.startswith(s):",
+        "if not full_ref and not actual.startswith(s):",
+    ),
+    (
+        "DM33 unnamed origin branches are omitted",
+        "D66-origin-unnamed-info",
+        "if unnamed:",
+        "if False:",
+    ),
+    (
+        "DM34 other refs holding commits are omitted",
+        "D67-other-ref-info",
+        'I.append(f"ref `{ref}` holds {count} commit(s) on no branch, remote or tag ({status})")',
+        "pass",
+    ),
     (
         "DM28 an accurate HOLDS 0 note is called stale",
         "D54b-accurate-holds-zero-note-is-silent",

@@ -690,6 +690,12 @@ def measure(a, now):
     for ref in g.out("for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads").splitlines():
         sha, n = ref.split(" ", 1)
         heads[n] = sha
+    # full refs outside refs/heads (a register row may name one, e.g. refs/lane-x/keep): as branch-drift reads them
+    other_refs = {}
+    for ref in g.out("for-each-ref", "--format=%(objectname) %(refname)").splitlines():
+        sha, n = ref.split(" ", 1)
+        if not n.startswith("refs/heads/"):
+            other_refs[n] = sha
     ltb = None
     if a.landing_wt and os.path.isdir(a.landing_wt):
         h = subprocess.run(["git", "-C", a.landing_wt, "rev-parse", "HEAD"], capture_output=True, text=True)
@@ -879,13 +885,15 @@ def measure(a, now):
             mine = {"B": set(), "C": set(), "M": set(), "F": set()}
             for r in s2 + s3:
                 n = r["branch"]
-                if n not in heads:
+                full_ref = n.startswith("refs/") and not n.startswith("refs/heads/")
+                cur = other_refs.get(n) if full_ref else heads.get(n)
+                if cur is None:
                     # as branch-drift: a PRE-REGISTERED row with no sha is not yet created (I, not B)
                     if r["word"] != "DELETED" and not (r["word"] == "PRE-REGISTERED" and r["sha"] is None):
                         mine["B"].add(n)
-                elif r["word"] == "DELETED":
+                elif r["word"] == "DELETED" and not full_ref:  # as branch-drift: F is for branches only
                     mine["F"].add(n)
-                elif r["sha"] and not heads[n].startswith(r["sha"]):
+                elif r["sha"] and not cur.startswith(r["sha"]):
                     mine["M" if r["word"] in ("FLYING", "APPROACH") else "C"].add(n)
             for s, ms in mine.items():
                 theirs = {m.group(1) for x in sect.get(s, []) for m in [re.search(r"`([^`]+)`", x)] if m}
