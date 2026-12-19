@@ -79,6 +79,7 @@ from tests.unit.core.landscape.test_database_clock_authority import (
     _worker_registration_contract_violations,
 )
 
+from elspeth.core.landscape.schema import _PAYLOAD_UPDATE_RULES
 from elspeth_lints.core.ast_dump import stable_ast_dump
 
 
@@ -188,6 +189,12 @@ _SCHEDULER_PATH = "src/elspeth/core/landscape/scheduler_repository.py"
 _SINK_EFFECT_PATH = "src/elspeth/core/landscape/execution/sink_effects.py"
 _CHECKPOINT_PATH = "src/elspeth/core/checkpoint/manager.py"
 _AUDIT_EXPORT_PATH = "src/elspeth/core/landscape/execution/audit_export_snapshots.py"
+_LANDSCAPE_PREFIX = "src/elspeth/core/landscape/"
+_PAYLOAD_LEDGER_PREFIX = "src/elspeth/core/payload_ledger/"
+_DML_OWNER_PREFIXES = (_LANDSCAPE_PREFIX, _PAYLOAD_LEDGER_PREFIX)
+_PAYLOAD_LEDGER_TABLES = frozenset(table.name for table, _predicate in _PAYLOAD_UPDATE_RULES)
+_PAYLOAD_PROVISIONING_PATH = f"{_PAYLOAD_LEDGER_PREFIX}provisioning.py"
+_PAYLOAD_PROVISIONING_WRITERS = frozenset({(_PAYLOAD_PROVISIONING_PATH, "_record_pending"), (_PAYLOAD_PROVISIONING_PATH, "_admit_ready")})
 
 
 def _apis(path: str, owner: str, category: str, methods: Sequence[str]) -> tuple[MutationApi, ...]:
@@ -691,7 +698,8 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # Round 5: 165 -> 166; begin_run inserts one run_prompt_inputs row shape
 # inside its runs-row transaction. The live scanner adds one identity and
 # one write shape; no existing identity changes.
-_EXPECTED_DML_COUNT = 166
+# Payload provisioning adds three bootstrap DML identities.
+_EXPECTED_DML_COUNT = 169
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -826,7 +834,7 @@ _EXPECTED_DML_COUNT = 166
 # fenced_item_transaction's token_work_items update moves 604cf90ec1a6c2d4 ->
 # b9c5b2e0c7e8f6e8. Measured by the gate's scanner against git archives of
 # 9ef3350d9 and the fence change: one moved, no arrivals/departures, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "3e6ec85b9f2ffe2e502d6a3b2547b94c47b48b1a6d3d6f4180a4e527b441e621"
+_EXPECTED_DML_INVENTORY_SHA256 = "562e1a89f76c4cb5f031b768924c9260feccc545508a97145dd1f3b5e4dd92c6"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -861,6 +869,9 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
         ("nodes", "update"),
         ("operations", "insert"),
         ("operations", "update"),
+        ("payload_namespaces", "insert"),
+        ("payload_namespaces", "update"),
+        ("payload_store_identity", "insert"),
         ("preflight_results", "delete"),
         ("preflight_results", "insert"),
         ("routing_events", "insert"),
@@ -2266,6 +2277,8 @@ def _fingerprint(node: ast.AST) -> str:
 def _required_authority(path: str, symbol: str) -> str:
     if path == _CHECKPOINT_PATH:
         return "CheckpointMutationAuthority"
+    if path.startswith(_PAYLOAD_LEDGER_PREFIX):
+        return "PayloadLedgerMutationAuthority"
     if path.endswith("run_coordination_repository.py"):
         if any(symbol in {item.caller_symbol, item.callee_symbol} for item in _AUTHORITY_ESTABLISHMENTS):
             return "RunAuthorityEstablishment"
@@ -2294,7 +2307,7 @@ def _required_authority(path: str, symbol: str) -> str:
 def scan_dml_identities(units: Iterable[SourceUnit]) -> tuple[DmlIdentity, ...]:
     raw: list[DmlIdentity] = []
     for unit in units:
-        if not (unit.path.startswith("src/elspeth/core/landscape/") or unit.path == _CHECKPOINT_PATH):
+        if not (unit.path.startswith(_DML_OWNER_PREFIXES) or unit.path == _CHECKPOINT_PATH):
             continue
         resolver = _resolver_for_unit(unit)
         for node in ast.walk(unit.tree):
@@ -2811,7 +2824,7 @@ def scan_production_calls(units: Iterable[SourceUnit]) -> tuple[CallIdentity, ..
     for unit in units:
         # Calls inside the implementation establish the facade/helper graph;
         # they are not production consumers and are inventoried separately.
-        if unit.path.startswith("src/elspeth/core/landscape/") or unit.path == _CHECKPOINT_PATH:
+        if unit.path.startswith(_LANDSCAPE_PREFIX) or unit.path == _CHECKPOINT_PATH:
             continue
         resolver = _resolver_for_unit(unit)
         for node in ast.walk(unit.tree):
@@ -2872,7 +2885,7 @@ def _ordinalize_calls(raw: Iterable[CallIdentity]) -> tuple[CallIdentity, ...]:
 def scan_coordination_production_calls(units: Iterable[SourceUnit]) -> tuple[CallIdentity, ...]:
     raw: list[CallIdentity] = []
     for unit in units:
-        if unit.path.startswith("src/elspeth/core/landscape/"):
+        if unit.path.startswith(_LANDSCAPE_PREFIX):
             continue
         resolver = _resolver_for_unit(unit)
         for node in ast.walk(unit.tree):
@@ -2898,7 +2911,7 @@ def scan_coordination_production_calls(units: Iterable[SourceUnit]) -> tuple[Cal
 def scan_internal_landscape_wrapper_edges(units: Iterable[SourceUnit]) -> tuple[CallIdentity, ...]:
     raw: list[CallIdentity] = []
     for unit in units:
-        if not unit.path.startswith("src/elspeth/core/landscape/") and unit.path != _CHECKPOINT_PATH:
+        if not unit.path.startswith(_LANDSCAPE_PREFIX) and unit.path != _CHECKPOINT_PATH:
             continue
         for node in ast.walk(unit.tree):
             if (
@@ -5031,7 +5044,7 @@ def _caller_authority_violations(units: Iterable[SourceUnit]) -> tuple[str, ...]
     proof = _AuthorityProof(unit_list)
     violations: list[str] = []
     for unit in unit_list:
-        if unit.path.startswith("src/elspeth/core/landscape/") or unit.path == _CHECKPOINT_PATH:
+        if unit.path.startswith(_LANDSCAPE_PREFIX) or unit.path == _CHECKPOINT_PATH:
             continue
         resolver = _resolver_for_unit(unit)
         for call in ast.walk(unit.tree):
@@ -5555,7 +5568,7 @@ def _coordination_caller_authority_violations(units: Iterable[SourceUnit]) -> tu
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _COORDINATION_MUTATION_METHOD_NAMES
     }
     for unit in unit_list:
-        if unit.path.startswith("src/elspeth/core/landscape/"):
+        if unit.path.startswith(_LANDSCAPE_PREFIX):
             continue
         resolver = _resolver_for_unit(unit)
         for call in ast.walk(unit.tree):
@@ -5642,7 +5655,7 @@ def _internal_coordination_authority_violations(units: Iterable[SourceUnit]) -> 
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _COORDINATION_MUTATION_METHOD_NAMES
     }
     for unit in unit_list:
-        if not unit.path.startswith("src/elspeth/core/landscape/"):
+        if not unit.path.startswith(_LANDSCAPE_PREFIX):
             continue
         resolver = _resolver_for_unit(unit)
         for call in ast.walk(unit.tree):
@@ -5889,7 +5902,7 @@ def _proven_mutation_forwarder(receiver: ast.expr, method_name: str, resolver: _
     unproven. The inner facade calls also remain in the production inventory.
     """
     carrier = proof.receiver(receiver, resolver, use)
-    if carrier is None or carrier[1].unit.path.startswith("src/elspeth/core/landscape/"):
+    if carrier is None or carrier[1].unit.path.startswith(_LANDSCAPE_PREFIX):
         return False
     found = proof.member(*carrier, method_name)
     if found is None or not isinstance(found[0], ast.FunctionDef):
@@ -14003,7 +14016,7 @@ def _mutation_callable_escapes(units: Iterable[SourceUnit]) -> tuple[str, ...]:
                     continue
                 if _proven_mutation_forwarder(node.value, node.attr, resolver, node, proof):
                     continue
-                if unit.path.startswith("src/elspeth/core/landscape/") or unit.path == _CHECKPOINT_PATH:
+                if unit.path.startswith(_LANDSCAPE_PREFIX) or unit.path == _CHECKPOINT_PATH:
                     exact_fresh_creation_edge = (
                         unit.path == _FRESH_EPOCH_ONE_EXCEPTION.caller_path
                         and _symbol(node) == _FRESH_EPOCH_ONE_EXCEPTION.caller_symbol
@@ -14040,7 +14053,7 @@ def _is_canonical_dialect_dml_binding(origin: str, asname: str) -> bool:
 def _dml_callable_escape_violations(units: Iterable[SourceUnit]) -> tuple[str, ...]:
     violations: list[str] = []
     for unit in units:
-        if not unit.path.startswith("src/elspeth/core/landscape/") and unit.path != _CHECKPOINT_PATH:
+        if not unit.path.startswith(_DML_OWNER_PREFIXES) and unit.path != _CHECKPOINT_PATH:
             continue
         resolver = _resolver_for_unit(unit)
         for node in ast.walk(unit.tree):
@@ -14352,9 +14365,9 @@ def _unknown_or_raw_execution_violations(units: Iterable[SourceUnit]) -> tuple[s
     helper_keys = _subordinate_helper_keys(_function_index(unit_list), dml, _owned_reexports(unit_list), read_helpers)
     helper_violations = _transaction_order_violations(unit_list, dml)
     proven_helpers = {key for key in helper_keys if not any(row.startswith(f"{key[0]}:{key[1]} ") for row in helper_violations)}
-    violations: list[str] = []
+    violations = list(_payload_ledger_authority_violations(unit_list, dml))
     for unit in unit_list:
-        if not unit.path.startswith("src/elspeth/core/landscape/") and unit.path != _CHECKPOINT_PATH:
+        if not unit.path.startswith(_DML_OWNER_PREFIXES) and unit.path != _CHECKPOINT_PATH:
             continue
         resolver = _resolver_for_unit(unit)
         for node in ast.walk(unit.tree):
@@ -14599,33 +14612,89 @@ def _new_landscape_schema_stamp_is_proven(unit: SourceUnit, node: ast.Call, unit
     )
 
 
+def _payload_provisioning_openers(unit: SourceUnit) -> frozenset[ast.Call]:
+    """Recognize the leading LandscapeDB context of each uniquely defined writer."""
+    if unit.path != _PAYLOAD_PROVISIONING_PATH:
+        return frozenset()
+    definitions = Counter(
+        node.name
+        for node in _walk_same_scope(unit.tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (unit.path, node.name) in _PAYLOAD_PROVISIONING_WRITERS
+    )
+    openers = set()
+    for function in unit.tree.body:
+        if not isinstance(function, ast.FunctionDef) or (unit.path, function.name) not in _PAYLOAD_PROVISIONING_WRITERS:
+            continue
+        if definitions[function.name] != 1:
+            continue
+        body = function.body[1:] if ast.get_docstring(function) is not None else function.body
+        match body:
+            case [
+                ast.With(
+                    items=[
+                        ast.withitem(
+                            context_expr=ast.Call(
+                                func=ast.Attribute(value=ast.Name(id="db"), attr="write_connection"), args=[], keywords=[]
+                            ) as opener,
+                            optional_vars=ast.Name(id="conn"),
+                        )
+                    ]
+                ),
+                *_,
+            ]:
+                openers.add(opener)
+    return frozenset(openers)
+
+
+def _payload_ledger_authority_violations(units: Iterable[SourceUnit], dml: Iterable[DmlIdentity]) -> tuple[str, ...]:
+    """Assign ledger DML to its schema owner and reserve bootstrap transaction opening."""
+    violations = []
+    for site in dml:
+        ledger_table = site.table in _PAYLOAD_LEDGER_TABLES
+        if ledger_table != site.path.startswith(_PAYLOAD_LEDGER_PREFIX):
+            violations.append(f"{site.path}:{site.line} {site.symbol} {site.operation} {site.table} outside its DML owner")
+    for unit in units:
+        if not unit.path.startswith(_PAYLOAD_LEDGER_PREFIX):
+            continue
+        resolver = _resolver_for_unit(unit)
+        openers = _payload_provisioning_openers(unit)
+        if unit.path == _PAYLOAD_PROVISIONING_PATH and len(openers) != len(_PAYLOAD_PROVISIONING_WRITERS):
+            violations.append(f"{unit.path}: expected one leading write transaction opener per provisioning writer")
+        for node in ast.walk(unit.tree):
+            if not isinstance(node, ast.Call) or _resolved_callable_name(node.func, resolver, use=node) not in {
+                "write_connection",
+                "begin_write",
+            }:
+                continue
+            if node not in openers:
+                violations.append(f"{unit.path}:{node.lineno} {_symbol(node)} opens a payload ledger write transaction")
+    return tuple(violations)
+
+
 def _raw_write_surface_violations(units: Iterable[SourceUnit]) -> tuple[str, ...]:
     units = tuple(units)
     violations: list[str] = []
-    implementation_prefixes = (
-        "src/elspeth/core/landscape/",
-        _CHECKPOINT_PATH,
-    )
     raw_names = {
         "execute_insert",
         "execute_update",
         "write_connection",
         "write_repositories",
     }
-    landscape_tables = {table for table, _operation in _EXPECTED_DML_WRITE_SET}
+    landscape_tables = {table for table, _operation in _EXPECTED_DML_WRITE_SET} | _PAYLOAD_LEDGER_TABLES
     for unit in units:
-        if unit.path.startswith(implementation_prefixes):
+        if unit.path.startswith(_LANDSCAPE_PREFIX) or unit.path == _CHECKPOINT_PATH:
             continue
         resolver = _resolver_for_unit(unit)
+        ledger_unit = unit.path.startswith(_PAYLOAD_LEDGER_PREFIX)
+        openers = _payload_provisioning_openers(unit)
         for node in ast.walk(unit.tree):
-            if isinstance(node, ast.Call) and _resolved_callable_name(node.func, resolver, use=node) in raw_names:
-                violations.append(
-                    f"{unit.path}:{node.lineno} {_symbol(node)} raw .{_resolved_callable_name(node.func, resolver, use=node)}()"
-                )
-            if isinstance(node, ast.Call) and _call_name(node) in {"DatabaseOps", "LandscapeWriteRepositories"}:
-                violations.append(f"{unit.path}:{node.lineno} {_symbol(node)} raw {_call_name(node)} construction")
             if not isinstance(node, ast.Call):
                 continue
+            name = _resolved_callable_name(node.func, resolver, use=node)
+            if name in raw_names and node not in openers:
+                violations.append(f"{unit.path}:{node.lineno} {_symbol(node)} raw .{name}()")
+            if _call_name(node) in {"DatabaseOps", "LandscapeWriteRepositories"}:
+                violations.append(f"{unit.path}:{node.lineno} {_symbol(node)} raw {_call_name(node)} construction")
             if _new_landscape_schema_stamp_is_proven(unit, node, units):
                 continue
             for method, _receiver, payloads in _indirect_execution_payloads(node, resolver):
@@ -14639,22 +14708,21 @@ def _raw_write_surface_violations(units: Iterable[SourceUnit]) -> tuple[str, ...
                     for payload in payloads
                 ):
                     violations.append(f"{unit.path}:{node.lineno} {_symbol(node)} outside indirect Landscape DML")
-            construction_name = _resolved_callable_name(node.func, resolver, use=node)
-            if (
-                construction_name in {"insert", "update", "delete"}
-                and node.args
-                and _targets_landscape_schema(node.args[0], resolver, use=node)
-            ):
-                violations.append(f"{unit.path}:{node.lineno} {_symbol(node)} outside Landscape DML construction")
-            execution_name = _resolved_callable_name(node.func, resolver, use=node)
+            if name in {"insert", "update", "delete"}:
+                construction = _dml_shape(node, resolver)
+                if construction is not None and construction[0] in _PAYLOAD_LEDGER_TABLES:
+                    if not ledger_unit:
+                        violations.append(f"{unit.path}:{node.lineno} {_symbol(node)} outside payload ledger DML construction")
+                elif node.args and _targets_landscape_schema(node.args[0], resolver, use=node):
+                    violations.append(f"{unit.path}:{node.lineno} {_symbol(node)} outside Landscape DML construction")
             dynamic_execution = isinstance(node.func, ast.Call) and _call_name(node.func) == "getattr"
             if (
-                execution_name not in {"execute", "execute_insert", "execute_update", "exec_driver_sql", "scalar"} and not dynamic_execution
+                name not in {"execute", "execute_insert", "execute_update", "exec_driver_sql", "scalar"} and not dynamic_execution
             ) or not node.args:
                 continue
             shape = _raw_dml_shape(node, resolver)
             raw_sql = _raw_sql_literal(node, resolver)
-            if execution_name == "exec_driver_sql" and raw_sql is None:
+            if name == "exec_driver_sql" and raw_sql is None:
                 # A text carried by a name, a subscript of a literal container,
                 # or the method's own instance attribute is admitted only when
                 # EVERY candidate resolves and every one is a proven read or
@@ -14680,9 +14748,20 @@ def _raw_write_surface_violations(units: Iterable[SourceUnit]) -> tuple[str, ...
                 violations.append(f"{unit.path}:{node.lineno} {_symbol(node)} outside raw SQL write/DDL")
                 continue
             statement = resolver.resolve_statement(node.args[0], use=node)
+            metadata_module = _dml_table_metadata_module(statement, resolver)
+            if (
+                ledger_unit
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "execute"
+                and shape is None
+                and isinstance(statement, ast.Call)
+                and metadata_module == "elspeth.core.landscape.schema"
+            ):
+                construction = _dml_shape(statement, resolver)
+                if construction is not None and construction[0] in _PAYLOAD_LEDGER_TABLES:
+                    continue
             if shape is None and isinstance(statement, ast.Call):
                 shape = _dml_shape(statement, resolver) or _raw_dml_shape(statement, resolver)
-            metadata_module = _dml_table_metadata_module(statement, resolver)
             if metadata_module is not None and metadata_module.startswith(_NON_LANDSCAPE_SCHEMA_MODULES):
                 # Proven other-engine metadata: the statement binds to a Table
                 # this repository defines outside the Landscape schema.
@@ -14994,7 +15073,7 @@ def _function_owned_attribute_and_call_nodes(
 
 
 def _walk_same_scope(node: ast.AST) -> Iterable[ast.AST]:
-    """Walk one lexical function body, pruning nested scope decoys."""
+    """Walk the current lexical scope without descending into nested scopes."""
 
     stack = list(reversed(list(ast.iter_child_nodes(node))))
     while stack:
@@ -15748,7 +15827,7 @@ def _resolve_helper_candidates(
             if module_level:
                 result.update(module_level)
                 continue
-        if not unit.path.startswith("src/elspeth/core/landscape/") and unit.path != _CHECKPOINT_PATH:
+        if not unit.path.startswith(_LANDSCAPE_PREFIX) and unit.path != _CHECKPOINT_PATH:
             # Outside the repository package, common names such as record()
             # require source-resolved ownership; spelling is not an edge.
             continue
@@ -15785,7 +15864,7 @@ def _proven_read_statement_helpers(units: tuple[SourceUnit, ...]) -> set[tuple[s
     index = _function_index(units)
     candidates: dict[tuple[str, str], ast.FunctionDef | ast.AsyncFunctionDef] = {}
     for key, node in index.items():
-        if not key[0].startswith("src/elspeth/core/landscape/"):
+        if not key[0].startswith(_LANDSCAPE_PREFIX):
             continue
         resolver = _resolver_for_node(node)
         parameter = next((arg for arg in (*node.args.args, *node.args.kwonlyargs) if arg.arg == "query"), None)
@@ -15861,7 +15940,7 @@ def _subordinate_helper_keys(
     for key, node in index.items():
         if read_helpers is not None and key in read_helpers:
             continue
-        if not key[0].startswith("src/elspeth/core/landscape/"):
+        if not key[0].startswith(_LANDSCAPE_PREFIX):
             continue
         if not any(argument.arg == "conn" for argument in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)):
             continue
@@ -15885,7 +15964,7 @@ def _subordinate_helper_keys(
     candidates = {
         key: node
         for key, node in index.items()
-        if key[0].startswith("src/elspeth/core/landscape/")
+        if key[0].startswith(_LANDSCAPE_PREFIX)
         and any(argument.arg == "conn" for argument in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs))
     }
     changed = True
@@ -16012,7 +16091,7 @@ def _subordinate_helper_resolution_violations(
                     ):
                         continue
                 if (
-                    not unit.path.startswith("src/elspeth/core/landscape/")
+                    not unit.path.startswith(_LANDSCAPE_PREFIX)
                     and unit.path != _CHECKPOINT_PATH
                     and not _looks_like_any_landscape_receiver(call.func.value, resolver=resolver, use=call)
                 ):
@@ -16021,7 +16100,7 @@ def _subordinate_helper_resolution_violations(
                 not candidates
                 and isinstance(call.func, ast.Name)
                 and resolver.parameter(call.func.id, call) is not None
-                and not unit.path.startswith("src/elspeth/core/landscape/")
+                and not unit.path.startswith(_LANDSCAPE_PREFIX)
                 and unit.path != _CHECKPOINT_PATH
             ):
                 # A caller-supplied callable is not a reference to an imported
@@ -16111,7 +16190,7 @@ def _heartbeat_fence_implementation_violations(units: tuple[SourceUnit, ...]) ->
 def _non_run_writer_context(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[ast.AST, str] | None:
     resolver = _resolver_for_node(node)
     key = (resolver.unit.path, _symbol(node))
-    if key not in _NON_RUN_DML_WRITERS:
+    if key not in _NON_RUN_DML_WRITERS and key not in _PAYLOAD_PROVISIONING_WRITERS:
         return None
     if key[1] == "LandscapeJournal._before_commit":
         parameter = next((arg for arg in node.args.args if arg.arg == "conn"), None)
@@ -16147,6 +16226,10 @@ def _non_run_writer_violation(node: ast.FunctionDef | ast.AsyncFunctionDef, dml:
     actual = Counter((site.table, site.operation) for site in dml if (site.path, site.symbol) == key)
     if actual != Counter({(table, operation): 1}):
         return "non-run writer write set differs from its exact admitted table and operation"
+    return _non_run_writer_connection_violation(node)
+
+
+def _non_run_writer_connection_violation(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
     context = _non_run_writer_context(node)
     if context is None:
         return "non-run writer lacks its exact transaction connection"
@@ -17219,7 +17302,7 @@ def _deadline_target_lock_before(use, function, resolver, proof, parameters, *, 
         if found is None:
             continue
         callee, callee_resolver = found
-        if not callee_resolver.unit.path.startswith("src/elspeth/core/landscape/") or isinstance(callee, ast.AsyncFunctionDef):
+        if not callee_resolver.unit.path.startswith(_LANDSCAPE_PREFIX) or isinstance(callee, ast.AsyncFunctionDef):
             continue
         # This is an ordinary completed call, never a deferred generator.
         if any(isinstance(part, (ast.Yield, ast.YieldFrom, ast.Await)) for part in _walk_same_scope(callee)):
@@ -18494,7 +18577,7 @@ def _proven_coordination_deadline_writers(units: tuple[SourceUnit, ...]) -> froz
 
 @pytest.fixture(scope="module")
 def finalization_source_units():
-    return tuple(unit for unit in _production_units() if unit.path.startswith("src/elspeth/core/landscape/"))
+    return tuple(unit for unit in _production_units() if unit.path.startswith(_LANDSCAPE_PREFIX))
 
 
 def _finalization_mutate(units, path, old, new):
@@ -20406,6 +20489,11 @@ def _transaction_order_violations(
         if node is None:
             violations.append(f"{path}:{symbol} DML owner definition missing")
             continue
+        if (path, symbol) in _PAYLOAD_PROVISIONING_WRITERS:
+            reason = _non_run_writer_connection_violation(node)
+            if reason is not None:
+                violations.append(f"{path}:{symbol} {reason}")
+            continue
         if (path, symbol) in _NON_RUN_DML_WRITERS:
             reason = _non_run_writer_violation(node, dml)
             if reason is not None:
@@ -20598,7 +20686,7 @@ def _begin_run_production_call_violations(unit_list: Sequence[SourceUnit]) -> tu
     violations: list[str] = []
     begin_calls: list[tuple[SourceUnit, ast.Call]] = []
     for unit in unit_list:
-        if unit.path.startswith("src/elspeth/core/landscape/") or unit.path == _CHECKPOINT_PATH:
+        if unit.path.startswith(_LANDSCAPE_PREFIX) or unit.path == _CHECKPOINT_PATH:
             continue
         resolver = _resolver_for_unit(unit)
         for call in ast.walk(unit.tree):
@@ -21388,6 +21476,26 @@ def test_mutation_forwarder_proof_checks_every_inner_call(body: str, admitted: b
     call = next(node for node in ast.walk(unit.tree) if isinstance(node, ast.Call) and _symbol(node) == "forward")
     assert isinstance(call.func, ast.Attribute)
     assert _proven_mutation_forwarder(call.func.value, call.func.attr, _resolver_for_unit(unit), call, _AuthorityProof((unit,))) is admitted
+
+
+@pytest.mark.parametrize(("prefix", "external"), [(_LANDSCAPE_PREFIX, False), (_PAYLOAD_LEDGER_PREFIX, True)])
+def test_payload_ledger_forwarder_requires_external_caller_proof(prefix: str, external: bool) -> None:
+    unit = _parse_source(
+        f"{prefix}forwarder.py",
+        "from elspeth.contracts.coordination import WorkerMembershipToken\n"
+        "from elspeth.core.landscape.execution_repository import ExecutionRepository\n"
+        "class Wrapper:\n"
+        "    def __init__(self, execution: ExecutionRepository, member: WorkerMembershipToken):\n"
+        "        self.execution = execution\n"
+        "        self.member = member\n"
+        "    def begin_node_state(self):\n"
+        "        self.execution.begin_node_state(member_token=self.member)\n"
+        "def forward(wrapper: Wrapper):\n"
+        "    wrapper.begin_node_state()\n",
+    )
+    call = next(node for node in ast.walk(unit.tree) if isinstance(node, ast.Call) and _symbol(node) == "forward")
+    assert isinstance(call.func, ast.Attribute)
+    assert _proven_mutation_forwarder(call.func.value, call.func.attr, _resolver_for_unit(unit), call, _AuthorityProof((unit,))) is external
 
 
 def _d8_read_relay_unit(caller_source: str, *, rebound_helper: bool = False) -> SourceUnit:
@@ -22664,7 +22772,7 @@ def test_non_landscape_receiver_owners_are_pinned_to_the_tree() -> None:
         path = f"src/{module.replace('.', '/')}.py"
 
         assert path in units, f"{qualified}: no production unit at {path}"
-        assert not path.startswith("src/elspeth/core/landscape/"), f"{qualified}: a Landscape module is never a non-Landscape owner"
+        assert not path.startswith(_LANDSCAPE_PREFIX), f"{qualified}: a Landscape module is never a non-Landscape owner"
         assert (path, owner) not in landscape_owners, f"{qualified}: is a _MUTATION_APIS owner and cannot be admitted"
 
         # The pair is only ever reached for a name the escape scanner rows.
@@ -25987,6 +26095,7 @@ def test_required_work_reserve_rejects_protected_instance_formal_recovery() -> N
 @pytest.mark.landscape_long_run
 def test_no_mutation_alias_wrapper_dynamic_or_raw_write_escape_exists() -> None:
     units = _production_units()
+    assert sum(unit.path == _PAYLOAD_PROVISIONING_PATH for unit in units) == 1, "expected one payload ledger provisioning module"
     violations = (
         *_mutation_callable_escapes(units),
         *_internal_coordination_authority_violations(units),
@@ -25996,6 +26105,209 @@ def test_no_mutation_alias_wrapper_dynamic_or_raw_write_escape_exists() -> None:
         *_cross_database_violations(units),
     )
     assert not violations, _format_violations("Landscape mutation authority escape", violations)
+
+
+def test_payload_ledger_namespace_write_has_one_owner() -> None:
+    source = (
+        "from elspeth.core.landscape.schema import payload_namespaces_table\n"
+        "def update_namespace(conn):\n"
+        "    conn.execute(payload_namespaces_table.update())\n"
+    )
+    ledger = (_parse_source(f"{_PAYLOAD_LEDGER_PREFIX}probe.py", source),)
+    landscape = (_parse_source(f"{_LANDSCAPE_PREFIX}probe.py", source),)
+    third_package = (_parse_source("src/elspeth/core/probe/probe.py", source),)
+    assert not _unknown_or_raw_execution_violations(ledger)
+    assert not _raw_write_surface_violations(ledger)
+    assert any("payload_namespaces outside its DML owner" in row for row in _unknown_or_raw_execution_violations(landscape))
+    assert any("outside Landscape DML update payload_namespaces" in row for row in _raw_write_surface_violations(third_package))
+
+
+@pytest.mark.parametrize("extra_opener", ["db.write_connection()", "begin_write(db.engine)"])
+def test_payload_ledger_provisioning_alone_opens_write_transactions(extra_opener: str) -> None:
+    source = (
+        "from elspeth.core.landscape.database import begin_write\n"
+        "def _record_pending(db):\n"
+        "    with db.write_connection() as conn:\n"
+        "        pass\n"
+        "def _admit_ready(db):\n"
+        "    with db.write_connection() as conn:\n"
+        "        pass\n"
+    )
+    baseline = (_parse_source(_PAYLOAD_PROVISIONING_PATH, source),)
+    changed = (_parse_source(_PAYLOAD_PROVISIONING_PATH, source + f"def other(db):\n    with {extra_opener}:\n        pass\n"),)
+    assert not _payload_ledger_authority_violations(baseline, ())
+    assert not _raw_write_surface_violations(baseline)
+    assert any("other opens a payload ledger write transaction" in row for row in _payload_ledger_authority_violations(changed, ()))
+
+    duplicated = (_parse_source(_PAYLOAD_PROVISIONING_PATH, source + "    with db.write_connection() as another:\n        pass\n"),)
+    assert any(
+        "_admit_ready opens a payload ledger write transaction" in row for row in _payload_ledger_authority_violations(duplicated, ())
+    )
+    assert any("_admit_ready raw .write_connection()" in row for row in _raw_write_surface_violations(duplicated))
+
+    other_module = _parse_source(
+        f"{_PAYLOAD_LEDGER_PREFIX}probe.py",
+        "from elspeth.core.landscape.database import begin_write\n"
+        f"def _record_pending(db):\n    with {extra_opener} as conn:\n        pass\n",
+    )
+    assert any(
+        "_record_pending opens a payload ledger write transaction" in row
+        for row in _payload_ledger_authority_violations((*baseline, other_module), ())
+    )
+
+
+@pytest.mark.parametrize("writer", ["_record_pending", "_admit_ready"])
+@pytest.mark.parametrize("conditional", [False, True], ids=["unconditional", "conditional"])
+def test_payload_ledger_provisioning_rejects_duplicate_writer_definitions(writer: str, conditional: bool) -> None:
+    body = "    with db.write_connection() as conn:\n        pass\n"
+    source = f"def _record_pending(db):\n{body}def _admit_ready(db):\n{body}"
+    for duplicate_body in (body, "    pass\n"):
+        duplicate = f"def {writer}(db):\n{duplicate_body}"
+        if conditional:
+            duplicate = "if enabled:\n" + textwrap.indent(duplicate, "    ")
+        changed = (_parse_source(_PAYLOAD_PROVISIONING_PATH, source + duplicate),)
+        assert any(f"{writer} opens a payload ledger write transaction" in row for row in _payload_ledger_authority_violations(changed, ()))
+        assert any(f"{writer} raw .write_connection()" in row for row in _raw_write_surface_violations(changed))
+
+
+@pytest.mark.parametrize("scope", ["def other():", "class Other:"], ids=["nested", "method"])
+def test_payload_ledger_provisioning_ignores_other_scopes_when_counting_writer_definitions(scope: str) -> None:
+    body = "    with db.write_connection() as conn:\n        pass\n"
+    source = f"def _record_pending(db):\n{body}def _admit_ready(db):\n{body}"
+    decoys = f"{scope}\n    def _record_pending(self):\n        pass\n    def _admit_ready(self):\n        pass\n"
+    units = (_parse_source(_PAYLOAD_PROVISIONING_PATH, source + decoys),)
+    assert not _payload_ledger_authority_violations(units, ())
+    assert not _raw_write_surface_violations(units)
+
+
+@pytest.mark.parametrize(
+    "second_definition",
+    ["", "def _admit_ready(db):\n    pass\n    with db.write_connection() as conn:\n        pass\n"],
+    ids=["missing-writer", "opener-after-first-statement"],
+)
+def test_payload_ledger_provisioning_requires_both_leading_openers(second_definition: str) -> None:
+    source = "def _record_pending(db):\n    with db.write_connection() as conn:\n        pass\n"
+    changed = (_parse_source(_PAYLOAD_PROVISIONING_PATH, source + second_definition),)
+    assert any(
+        "one leading write transaction opener per provisioning writer" in row for row in _payload_ledger_authority_violations(changed, ())
+    )
+
+
+@pytest.mark.parametrize(
+    ("statement", "diagnostic"),
+    [
+        ("ops.execute_insert(query)", "raw .execute_insert()"),
+        ("ops.execute_update(query)", "raw .execute_update()"),
+        ("db.write_connection()", "raw .write_connection()"),
+        ("factory.write_repositories()", "raw .write_repositories()"),
+        ("DatabaseOps(db)", "raw DatabaseOps construction"),
+        ("LandscapeWriteRepositories(db)", "raw LandscapeWriteRepositories construction"),
+        ("conn.exec_driver_sql('CREATE TABLE local_example (id INTEGER)')", "outside raw SQL write/DDL"),
+        ("dispatch(conn.execute, payload_namespaces_table.update())", "outside indirect Landscape DML"),
+        ("conn.execute(runs_table.update())", "outside Landscape DML update runs"),
+    ],
+)
+def test_payload_ledger_retains_raw_write_surface_checks(statement: str, diagnostic: str) -> None:
+    def unit(path: str, operation: str) -> SourceUnit:
+        return _parse_source(
+            path,
+            "from elspeth.core.landscape.schema import payload_namespaces_table, runs_table\n"
+            "def probe(ops, db, factory, conn, query, dispatch):\n"
+            f"    {operation}\n",
+        )
+
+    outside = unit("src/elspeth/core/probe/probe.py", statement)
+    ledger = unit(f"{_PAYLOAD_LEDGER_PREFIX}probe.py", statement)
+    assert any(diagnostic in row for row in _raw_write_surface_violations((outside,)))
+    assert any(diagnostic in row for row in _raw_write_surface_violations((ledger,)))
+    assert not _raw_write_surface_violations((unit(ledger.path, "conn.execute(payload_namespaces_table.update())"),))
+
+
+def test_payload_ledger_direct_dml_requires_the_owned_table() -> None:
+    path = f"{_PAYLOAD_LEDGER_PREFIX}probe.py"
+    source = (
+        "from elspeth.core.landscape.schema import payload_namespaces_table\n"
+        "def probe(conn):\n"
+        "    conn.execute(payload_namespaces_table.update())\n"
+    )
+    owned = _parse_source(path, source)
+    other = _parse_source(path, source.replace("elspeth.core.landscape.schema", "elspeth.core.probe.schema"))
+    assert not _raw_write_surface_violations((owned,))
+    assert any("outside Landscape DML update payload_namespaces" in row for row in _raw_write_surface_violations((other,)))
+
+
+@pytest.mark.parametrize(
+    ("symbol", "subject", "count"),
+    [
+        ("_mutation_callable_escapes", "unit.path", 1),
+        ("_resolve_helper_candidates", "unit.path", 1),
+        ("_proven_read_statement_helpers", "key[0]", 1),
+        ("_subordinate_helper_keys", "key[0]", 2),
+        ("_subordinate_helper_resolution_violations", "unit.path", 2),
+        ("_deadline_target_lock_before", "callee_resolver.unit.path", 1),
+        ("finalization_source_units", "unit.path", 1),
+        ("_begin_run_production_call_violations", "unit.path", 1),
+        ("test_non_landscape_receiver_owners_are_pinned_to_the_tree", "path", 1),
+        ("test_source_resolved_returned_authority", "unit.path", 1),
+        ("test_finalization_graph_actual_missing_finalizer_calls_are_rejected", "unit.path", 1),
+        ("test_reconciliation_establishment_owns_its_pre_admission_transaction", "unit.path", 1),
+    ],
+)
+def test_landscape_only_authority_selectors_keep_their_prefix(symbol: str, subject: str, count: int) -> None:
+    """Keep the Landscape side of each named owner or caller selection explicit."""
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    [function] = [item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == symbol]
+    selectors = [
+        node
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "startswith"
+        and ast.unparse(node.func.value) == subject
+        and tuple(map(ast.unparse, node.args)) != ("'src/elspeth/web/'",)
+    ]
+    assert len(selectors) == count
+    assert [tuple(map(ast.unparse, call.args)) for call in selectors] == [("_LANDSCAPE_PREFIX",)] * count
+
+
+def test_additional_payload_ledger_dml_moves_inventory_digest() -> None:
+    path = f"{_PAYLOAD_LEDGER_PREFIX}probe.py"
+    source = (
+        "from elspeth.core.landscape.schema import payload_namespaces_table\n"
+        "def update_namespace(conn):\n"
+        "    conn.execute(payload_namespaces_table.update())\n"
+    )
+    original = scan_dml_identities((_parse_source(path, source),))
+    changed = scan_dml_identities((_parse_source(path, source + "    conn.execute(payload_namespaces_table.insert())\n"),))
+    assert [(site.table, site.operation) for site in original] == [("payload_namespaces", "update")]
+    assert {(site.table, site.operation) for site in changed} == {("payload_namespaces", "update"), ("payload_namespaces", "insert")}
+    assert _canonical_digest(changed) != _canonical_digest(original)
+
+
+def test_payload_ledger_uses_the_dml_callable_and_sql_checks() -> None:
+    alias = (_parse_source(f"{_PAYLOAD_LEDGER_PREFIX}alias.py", "from sqlalchemy import update as update_table\n"),)
+    assert any("aliased DML import" in violation for violation in _dml_callable_escape_violations(alias))
+    raw = (
+        _parse_source(
+            f"{_PAYLOAD_LEDGER_PREFIX}sql.py",
+            'def update_namespace(conn):\n    conn.exec_driver_sql("UPDATE payload_namespaces SET state = state")\n',
+        ),
+    )
+    assert any("raw SQL raw-update payload_namespaces is forbidden" in violation for violation in _unknown_or_raw_execution_violations(raw))
+
+
+def test_payload_ledger_is_an_external_caller_of_landscape_run_authority() -> None:
+    source = "def caller(factory, repo):\n    factory.run_lifecycle.set_export_status('completed')\n    repo.release_seat()\n"
+    ledger = (_parse_source(f"{_PAYLOAD_LEDGER_PREFIX}probe.py", source),)
+    landscape = (_parse_source(f"{_LANDSCAPE_PREFIX}probe.py", source),)
+    assert [call.method for call in scan_production_calls(ledger)] == ["set_export_status"]
+    assert [call.method for call in scan_coordination_production_calls(ledger)] == ["release_seat"]
+    assert not scan_internal_landscape_wrapper_edges(ledger)
+    assert {call.method for call in scan_internal_landscape_wrapper_edges(landscape)} == {"set_export_status", "release_seat"}
+    assert any("set_export_status" in violation for violation in _caller_authority_violations(ledger))
+    assert any("release_seat" in violation for violation in _coordination_caller_authority_violations(ledger))
+    assert not _internal_coordination_authority_violations(ledger)
+    assert any("release_seat" in violation for violation in _internal_coordination_authority_violations(landscape))
 
 
 def test_epoch_one_creation_edge_is_the_only_temporary_authority_exception() -> None:
@@ -26094,9 +26406,7 @@ def test_source_resolved_returned_authority(fault, admitted):
     consumer = _parse_source("src/elspeth/web/authority_consumer.py", consumer_source)
     # The real acquisition wrapper returns its token only after finalization;
     # include the owned admission, clock, registry and lifecycle dependencies.
-    dependencies = tuple(
-        unit for unit in _production_units() if unit.path.startswith("src/elspeth/core/landscape/") and unit.path != core_path
-    )
+    dependencies = tuple(unit for unit in _production_units() if unit.path.startswith(_LANDSCAPE_PREFIX) and unit.path != core_path)
     proof = _AuthorityProof((*dependencies, core, producer, consumer))
     call = next(part.value for part in ast.walk(consumer.tree) if isinstance(part, ast.Return))
     assert isinstance(call, ast.Call)
@@ -27694,7 +28004,7 @@ def test_finalization_graph_initial_creation_without_finalizer_stays_relevant():
     ],
 )
 def test_finalization_graph_actual_missing_finalizer_calls_are_rejected(method):
-    units = tuple(unit for unit in _production_units() if unit.path.startswith("src/elspeth/core/landscape/"))
+    units = tuple(unit for unit in _production_units() if unit.path.startswith(_LANDSCAPE_PREFIX))
     assert _deadline_finalization_caller_violations(units) == ()
     changed = []
     removed = 0
@@ -28205,7 +28515,7 @@ def test_run_start_subject_proof_refuses_external_binding_class_mutation():
 def test_reconciliation_establishment_owns_its_pre_admission_transaction(fault):
     recovery_path = "src/elspeth/web/execution/recovery.py"
     coordination_path = "src/elspeth/core/landscape/run_coordination_repository.py"
-    units = tuple(unit for unit in _production_units() if unit.path.startswith("src/elspeth/core/landscape/") or unit.path == recovery_path)
+    units = tuple(unit for unit in _production_units() if unit.path.startswith(_LANDSCAPE_PREFIX) or unit.path == recovery_path)
     if fault == "early_clock":
         altered = []
         for unit in units:
