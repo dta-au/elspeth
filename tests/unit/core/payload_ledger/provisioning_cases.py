@@ -12,6 +12,7 @@ oracle with it.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import errno
 import hashlib
@@ -242,6 +243,10 @@ def replace_registration_result(conn: Connection, monkeypatch: pytest.MonkeyPatc
         match fault, froms == [stores]:
             case "store-mismatch", True:
                 row["store_id"] = OTHER_ID
+            case "malformed-store", True:
+                row["store_id"] = STORE_ID.upper()
+            case "namespace-store-mismatch", False:
+                row["store_id"] = OTHER_ID
             case "wrong-singleton-key", True:
                 row["singleton_id"] = 2
             case (("null-store" | "null-store-only"), True):
@@ -356,6 +361,7 @@ class ProvisioningCases:
         [
             pytest.param(record_bytes(store_id=OTHER_ID), id="record-names-another-store"),
             pytest.param(record_bytes(root_id=OTHER_ID), id="record-names-another-root"),
+            pytest.param(record_bytes(namespace="second"), id="record-names-another-namespace"),
         ],
     )
     def test_record_naming_another_identity_is_refused(self, ledger_db: LandscapeDB, tmp_path: Path, record: bytes) -> None:
@@ -567,6 +573,76 @@ class ProvisioningCases:
         assert created == [temp_name()]
         assert (binding.store_id, binding.root_id) == (STORE_ID, ROOT_ID)
         assert_ready(ledger_db, root, binding)
+
+    def test_temp_recovery_syncs_cleanup_and_complete_publication_in_order(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Observe the names at each successful sync, including the empty root before republication."""
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        temp = root / temp_name()
+        write(temp, record_bytes()[:-9])
+        write_fd, fsync, link = os.write, os.fsync, os.link
+        events: list[tuple[str, ...]] = []
+        writes: list[int] = []
+
+        def short_write(fd: int, data: bytes) -> int:
+            if temp.exists() and os.path.samestat(os.fstat(fd), temp.stat()):
+                count = write_fd(fd, data[:7])
+                writes.append(count)
+                return count
+            return write_fd(fd, data)
+
+        def record_sync(fd: int) -> None:
+            fsync(fd)
+            target = os.fstat(fd)
+            if os.path.samestat(target, root.stat()):
+                events.append(("root sync", *sorted(entry.name for entry in root.iterdir())))
+            elif temp.exists() and os.path.samestat(target, temp.stat()):
+                assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
+                assert not (root / RECORD).exists()
+                assert len(writes) > 1
+                assert temp.read_bytes() == record_bytes()
+                events.append(("temp sync",))
+
+        def record_link(src: str, dst: str, **kwargs: Any) -> None:
+            link(src, dst, **kwargs)
+            events.append(("link", src, dst))
+
+        monkeypatch.setattr(os, "write", short_write)
+        monkeypatch.setattr(os, "fsync", record_sync)
+        monkeypatch.setattr(os, "link", record_link)
+        binding = provision_payload_root(ledger_db, root)
+        assert events == [
+            ("root sync",),
+            ("temp sync",),
+            ("link", temp_name(), RECORD),
+            ("root sync", RECORD, temp_name()),
+            ("root sync", RECORD),
+        ]
+        assert_ready(ledger_db, root, binding)
+
+    def test_temp_recovery_refuses_entry_arriving_after_cleanup(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        write(root / temp_name(), record_bytes())
+        remove = provisioning._remove_regular_temp
+
+        def remove_then_plant(path: Path, name: str, *, sync_ancestors: bool) -> bool:
+            removed = remove(path, name, sync_ancestors=sync_ancestors)
+            assert removed
+            plant_hidden(path)
+            return removed
+
+        monkeypatch.setattr(provisioning, "_remove_regular_temp", remove_then_plant)
+        with pytest.raises(PayloadLedgerError) as error:
+            provision_payload_root(ledger_db, root)
+        assert type(error.value) is PayloadRootPopulatedError
+        assert str(error.value) == POPULATED
+        assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
+        assert listing(root) == {".hidden": sha(b"hidden")}
 
     def test_temp_exemption_refuses_second_entry(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         plant_registration(ledger_db, PayloadProvisioningState.PENDING)
@@ -857,6 +933,59 @@ class ProvisioningCases:
             os.chmod(root, 0o700)
         assert listing(root) == {}
 
+    @pytest.mark.parametrize(
+        ("replacement", "error_type"),
+        [
+            pytest.param(None, PayloadBindingError, id="missing"),
+            pytest.param(record_bytes()[:-9], PayloadIdentityCorruptError, id="torn"),
+            pytest.param(record_bytes(root_id=OTHER_ID), PayloadBindingError, id="different-root"),
+        ],
+    )
+    def test_publication_requires_matching_readback_before_ready(
+        self,
+        ledger_db: LandscapeDB,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        replacement: bytes | None,
+        error_type: type[PayloadLedgerError],
+    ) -> None:
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        publish = provisioning._publish_identity
+
+        def change_after_publish(path: Path, identity: provisioning._RootIdentity) -> None:
+            publish(path, identity)
+            final = path / RECORD
+            assert final.read_bytes() == record_bytes()
+            final.unlink()
+            if replacement is not None:
+                write(final, replacement)
+
+        monkeypatch.setattr(provisioning, "_publish_identity", change_after_publish)
+        with pytest.raises(PayloadLedgerError) as error:
+            provision_payload_root(ledger_db, root)
+        assert type(error.value) is error_type
+        assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
+        assert listing(root) == ({} if replacement is None else {RECORD: sha(replacement)})
+
+    @pytest.mark.parametrize(
+        ("store_id", "root_id"),
+        [pytest.param(OTHER_ID, ROOT_ID, id="different-store"), pytest.param(STORE_ID, OTHER_ID, id="different-root")],
+    )
+    def test_ready_admission_requires_exact_pending_identity(
+        self, ledger_db: LandscapeDB, tmp_path: Path, store_id: str, root_id: str
+    ) -> None:
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        write(root / RECORD, record_bytes(store_id, root_id))
+        identity = provisioning._read_identity_record(root)
+        assert isinstance(identity, provisioning._RootIdentity)
+        with pytest.raises(PayloadBindingError) as error:
+            provisioning._admit_ready(ledger_db, identity)
+        assert type(error.value) is PayloadBindingError
+        assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
+        assert listing(root) == {RECORD: sha(record_bytes(store_id, root_id))}
+
     def test_ready_admission_requires_exactly_one_pending_row(
         self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -881,6 +1010,27 @@ class ProvisioningCases:
         assert type(error.value) is PayloadBindingError
         [binding] = admitted
         assert_ready(ledger_db, root, binding)
+
+    def test_publication_preserves_existing_final_record(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A different complete record arrives after the empty directory check."""
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        publish = provisioning._publish_identity
+        existing = record_bytes(root_id=OTHER_ID)
+
+        def plant_then_publish(path: Path, identity: provisioning._RootIdentity) -> None:
+            write(path / RECORD, existing)
+            publish(path, identity)
+
+        monkeypatch.setattr(provisioning, "_publish_identity", plant_then_publish)
+        with pytest.raises(PayloadLedgerError) as error:
+            provision_payload_root(ledger_db, root)
+        assert listing(root) == {RECORD: sha(existing), temp_name(): sha(record_bytes())}
+        assert type(error.value) is PayloadProvisioningError
+        assert isinstance(error.value.__cause__, FileExistsError)
+        assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
 
     def test_temp_create_is_exclusive(self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """RED (existence-level on base). A file already at the temp's exact name is never written through.
@@ -1069,6 +1219,30 @@ class BindingRecheckCases:
         assert type(idle_error.value) is PayloadBindingError
         assert_ready(ledger_db, binding.root, binding)
 
+    @pytest.mark.parametrize("marker", [False, 1], ids=["false", "integer-one"])
+    def test_recheck_requires_boolean_true_write_intent(self, ledger_db: LandscapeDB, tmp_path: Path, marker: int) -> None:
+        binding = provision_payload_root(ledger_db, tmp_path / "payloads")
+        with ledger_db.write_connection() as conn:
+            conn.execution_options(**{WRITE_INTENT_OPTION: marker})
+            assert conn.in_transaction()
+            assert conn.get_execution_options()[WRITE_INTENT_OPTION] is marker
+            with pytest.raises(PayloadBindingError) as error:
+                recheck_payload_binding(conn, binding)
+            assert type(error.value) is PayloadBindingError
+        assert_ready(ledger_db, binding.root, binding)
+
+    def test_recheck_refuses_unsupported_dialect(self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        binding = provision_payload_root(ledger_db, tmp_path / "payloads")
+        with ledger_db.write_connection() as conn, monkeypatch.context() as fixture:
+            # Keep the engine's shared dialect intact while varying only the connection's reported name.
+            dialect = copy.copy(conn.dialect)
+            dialect.name = "unsupported"
+            fixture.setattr(conn, "dialect", dialect)
+            with pytest.raises(PayloadBindingError) as error:
+                recheck_payload_binding(conn, binding)
+            assert type(error.value) is PayloadBindingError
+        assert_ready(ledger_db, binding.root, binding)
+
     def test_recheck_refuses_pending_row(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         """RED (existence-level on base). A PENDING registration is not a binding."""
         plant_registration(ledger_db, PayloadProvisioningState.PENDING)
@@ -1108,8 +1282,19 @@ class BindingRecheckCases:
             ("multiple-stores", PayloadIdentityCorruptError),
             ("wrong-singleton-key", PayloadIdentityCorruptError),
             ("null-store", PayloadIdentityCorruptError),
+            ("malformed-store", PayloadIdentityCorruptError),
+            ("namespace-store-mismatch", PayloadBindingError),
         ],
-        ids=["wrong-epoch", "store-mismatch", "multiple-namespaces", "multiple-stores", "wrong-singleton-key", "null-store"],
+        ids=[
+            "wrong-epoch",
+            "store-mismatch",
+            "multiple-namespaces",
+            "multiple-stores",
+            "wrong-singleton-key",
+            "null-store",
+            "malformed-store",
+            "namespace-store-mismatch",
+        ],
     )
     def test_recheck_refuses_invalid_registration(
         self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, error_type: type[PayloadLedgerError]

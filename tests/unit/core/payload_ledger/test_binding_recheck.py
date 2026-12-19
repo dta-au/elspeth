@@ -102,6 +102,12 @@ def test_begin_write_alone_sets_write_intent_before_begin() -> None:
         "conn.execution_options(elspeth_write_intent=True)",
         "engine.update_execution_options(**{'elspeth_write_intent': True})",
         "create_engine(url, execution_options={database.WRITE_INTENT_OPTION: True})",
+        pytest.param(
+            "from elspeth.core.landscape.database import WRITE_INTENT_OPTION as marker\nconn.execution_options(**{marker: True})",
+            id="imported-alias",
+        ),
+        pytest.param("conn.execution_options(**options)", id="opaque-mapping"),
+        pytest.param("conn.execution_options(**{**options})", id="nested-unpacking"),
     ],
 )
 def test_write_intent_scan_rejects_another_setter(statement: str) -> None:
@@ -116,6 +122,27 @@ def test_write_intent_scan_rejects_another_setter(statement: str) -> None:
     extra = ast.parse(statement)
     assert not _valid_write_intent(extra, database=False)
     tree.body.extend(extra.body)
+    assert not _valid_write_intent(tree, database=True)
+
+
+@pytest.mark.parametrize(
+    ("setter", "begin"),
+    [
+        pytest.param("conn.execution_options(**{WRITE_INTENT_OPTION: False})", "conn.begin()", id="false-marker"),
+        pytest.param("conn.execution_options(**{WRITE_INTENT_OPTION: True})", "engine.begin()", id="other-transaction"),
+    ],
+)
+def test_write_intent_scan_requires_exact_marker_and_transaction(setter: str, begin: str) -> None:
+    tree = ast.parse(
+        f"""\
+def begin_write(engine):
+    with engine.connect() as conn:
+        {setter}
+        with {begin}:
+            yield conn
+"""
+    )
+    assert len(_write_intent_setters(tree)) == 1
     assert not _valid_write_intent(tree, database=True)
 
 
