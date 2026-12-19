@@ -321,3 +321,59 @@ def test_landed_ref_that_moved_after_classification_is_skipped(repo: Path, tmp_p
     assert "SKIP  git branch -D merged   # ref changed since classification" in result.stdout
     assert "RUN   git branch -D merged" not in result.stdout
     assert "merged" in _branches(repo)
+
+
+def _record_push(repo: Path, ref: str = "dev") -> None:
+    """Point origin's tracking ref for dev at ``ref``: what a push of dev up to there leaves behind."""
+    _git(repo, "update-ref", "refs/remotes/origin/dev", _git(repo, "rev-parse", ref))
+
+
+def test_unpushed_merge_is_not_landed_while_the_local_line_is_ahead(repo: Path) -> None:
+    _record_push(repo)
+    tree = _worktree(repo, "unpushed")
+    _commit(tree, "unpushed work")
+    _git(repo, "merge", "--quiet", "--no-ff", "--no-edit", "unpushed")
+
+    result = _run(repo, "--execute")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _row(result.stdout, tree) == ["UNMERGED", "1"]
+    assert "base (pushed) : origin/dev @ " in result.stdout
+    assert tree.is_dir() and "unpushed" in _branches(repo)
+
+
+def test_unpushed_merged_branch_only_ref_is_neither_reported_nor_deleted(repo: Path) -> None:
+    _record_push(repo)
+    _branch_only(repo, "unpushed")
+
+    listing = _run(repo)
+    deleting = _run(repo, "--delete-branches", "--branch", "unpushed", "--execute")
+
+    assert listing.returncode == 0, listing.stdout + listing.stderr
+    assert _landed_refs(listing.stdout) == []
+    assert "unpushed" in _branches(repo), deleting.stdout + deleting.stderr
+
+
+def test_merge_on_the_pushed_line_stays_landed(repo: Path) -> None:
+    pushed = _branch_only(repo, "pushed")
+    _record_push(repo)
+    _branch_only(repo, "later")
+
+    result = _run(repo)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _landed_refs(result.stdout) == [f"LANDED-REF pushed {pushed[:9]}   # merged into dev; no worktree"]
+    assert "base (pushed) : origin/dev @ " in result.stdout
+
+
+def test_line_level_with_origin_keeps_the_local_rule(repo: Path) -> None:
+    tree = _worktree(repo, "merged")
+    _commit(tree, "merged work")
+    _git(repo, "merge", "--quiet", "--no-ff", "--no-edit", "merged")
+    _record_push(repo)
+
+    result = _run(repo)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _row(result.stdout, tree) == ["REMOVABLE", "-"]
+    assert "base (pushed)" not in result.stdout

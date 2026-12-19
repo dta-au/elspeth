@@ -80,6 +80,13 @@
 #     A landed branch with no worktree appears as LANDED-REF unless it is
 #     protected or listed in --superseded. Delete it only by naming it with
 #     --branch and passing --delete-branches and --execute.
+#   - Pushed history is the record of "landed". When the base is a local branch
+#     whose origin copy (refs/remotes/origin/<branch>) exists and lacks some of
+#     its commits,
+#     "landed" also requires ancestry of that origin copy: an unpushed merge on
+#     the local line can be dropped by a later reset of the line. The report
+#     names it in a "base (pushed)" line, and UNMERGED counts the commits
+#     beyond origin's copy. With no origin copy, the local rule stands alone.
 #   - protected branches (main, master, release/*, integration/*) are never
 #     deleted, landed, listed or not, and a worktree that has one checked out is
 #     never removed: it classifies PROTECTED ahead of the landed and ignored
@@ -254,6 +261,23 @@ fi
 BASE_SHA="$(git -C "$MAIN" rev-parse --verify --quiet "${BASE}^{commit}")" \
     || { echo "--base $BASE does not resolve to a commit" >&2; exit 2; }
 
+# Pushed history is the record of "landed". When the base is a local branch and
+# origin's copy of it exists but lags behind (unpushed merges, which a later
+# reset of the line can drop), "landed" also requires ancestry of origin's copy.
+case "$BASE" in
+    refs/heads/*) base_branch="${BASE#refs/heads/}" ;;
+    refs/*)       base_branch="" ;;
+    *)            base_branch="$BASE" ;;
+esac
+PUSHED_SHA=""; UNPUSHED=0
+if [ -n "$base_branch" ] \
+    && [ "$(git -C "$MAIN" rev-parse --verify --quiet "refs/heads/$base_branch^{commit}" || true)" = "$BASE_SHA" ] \
+    && origin_sha="$(git -C "$MAIN" rev-parse --verify --quiet "refs/remotes/origin/$base_branch^{commit}")"; then
+    UNPUSHED="$(git -C "$MAIN" rev-list --count "$origin_sha..$BASE_SHA")" \
+        || { echo "cannot count the base's commits not on origin/$base_branch" >&2; exit 3; }
+    [ "$UNPUSHED" -gt 0 ] && PUSHED_SHA="$origin_sha"
+fi
+
 is_protected() { case "$1" in main|master|release/*|integration/*) return 0 ;; *) return 1 ;; esac; }
 
 for b in "${!BRANCH_FILTER[@]}"; do
@@ -298,8 +322,12 @@ landed() {
     # The second argument is the full branch ref, or empty for a detached HEAD.
     local tip="$1" branch_ref="$2"
     [ -n "$tip" ] && { [ -z "$branch_ref" ] || [ -z "${FIRST_PARENT[$tip]:-}" ]; } \
-        && git -C "$MAIN" merge-base --is-ancestor "$tip" "$BASE_SHA"
+        && git -C "$MAIN" merge-base --is-ancestor "$tip" "$BASE_SHA" \
+        && { [ -z "$PUSHED_SHA" ] || git -C "$MAIN" merge-base --is-ancestor "$tip" "$PUSHED_SHA"; }
 }
+# Commits a not-landed tip holds beyond the record of "landed" (origin's copy
+# when the base is ahead of it).
+AHEAD_SHA="${PUSHED_SHA:-$BASE_SHA}"
 
 # ---------------------------------------------------------------------------
 # Snapshot the cwd of every live process ONCE. A worktree is IN-USE when some
@@ -415,7 +443,7 @@ flush() {
                     class="FRESH"; ahead=0
                 else
                     class="UNMERGED"
-                    ahead="$(git -C "$MAIN" rev-list --count "$BASE_SHA..$head")"
+                    ahead="$(git -C "$MAIN" rev-list --count "$AHEAD_SHA..$head")"
                 fi
             elif [ -n "$ignored" ] && [ "$DISCARD_IGNORED" = 0 ]; then
                 class="IGNORED"
@@ -423,7 +451,7 @@ flush() {
             elif ! landed "$head" "$branch"; then
                 # Reached only for a branch with a verdict (see FRESH and UNMERGED above).
                 class="SUPERSEDED"; REMOVABLE+=("$wt"); BRANCH_OF["$wt"]="$shortbranch"; SUPERSEDED_WT["$wt"]=1
-                ahead="$(git -C "$MAIN" rev-list --count "$BASE_SHA..$head")"
+                ahead="$(git -C "$MAIN" rev-list --count "$AHEAD_SHA..$head")"
             else
                 class="REMOVABLE"; REMOVABLE+=("$wt"); BRANCH_OF["$wt"]="${branch#refs/heads/}"
             fi
@@ -495,6 +523,9 @@ done
 # ---------------------------------------------------------------------------
 echo "main checkout : $MAIN"
 echo "base (landed) : $BASE @ ${BASE_SHA:0:9}   (from $BASE_SOURCE)"
+if [ -n "$PUSHED_SHA" ]; then
+    echo "base (pushed) : origin/$base_branch @ ${PUSHED_SHA:0:9}   ($BASE is $UNPUSHED commit(s) ahead of it: \"landed\" means an ancestor of both)"
+fi
 if [ "$BASE_SOURCE" = "main checkout's branch" ]; then
     # Two plain writes, not `tee /dev/stderr`: reopening stderr by path rewinds a
     # log file that already holds stdout (`> log 2>&1`) and overwrites its head.
