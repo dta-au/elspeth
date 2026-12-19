@@ -323,6 +323,18 @@ MUT = [
 # clause has no mutant: both call sites only see rows whose state is not LANDED, so removing it changes no output.
 DRIFT_MUT = [
     (
+        "DM28 an accurate HOLDS 0 note is called stale",
+        "D54b-accurate-holds-zero-note-is-silent",
+        "if count == 0 and holds and int(holds.group(1)) > 0:",
+        "if count == 0 and holds:",
+    ),
+    (
+        "DM27 the old-HEAD count ignores worktree HEADs",
+        "D53d-detached-tree-that-committed-on-still-holds-its-old-head",
+        "count = unreferenced_count(old, label, P, held)",
+        "count = unreferenced_count(old, label, P)",
+    ),
+    (
         "DM0 a name in prose registers a branch that holds commits off the line",
         "D02b-branch-named-only-in-prose-with-commits-off-the-line-in-A",
         "if not named(n) or prose_only:",
@@ -447,6 +459,42 @@ DRIFT_MUT = [
         "D03b-pre-registered-row-with-a-sha-and-no-branch-is-in-B",
         'if word == "PRE-REGISTERED" and s is None:',
         'if word == "PRE-REGISTERED":',
+    ),
+    (
+        "DM21 missing row ignored",
+        "D51-no-row",
+        'W.append(f"{label} has no WORKTREE-REGISTER row")',
+        "pass",
+    ),
+    (
+        "DM22 missing tree ignored",
+        "D52-no-tree",
+        "for path, (i, row) in rows.items():",
+        "for path, (i, row) in ():",
+    ),
+    (
+        "DM23 detached moves ignored",
+        "D53-clean-detached-moved",
+        "elif detached and not sha.startswith(recorded.lower()):",
+        "elif False:",
+    ),
+    (
+        "DM24 unreferenced commits ignored",
+        "D54-unreferenced-commit",
+        "elif count and (not holds or int(holds.group(1)) != count):",
+        "elif False:",
+    ),
+    (
+        "DM25 missing register ignored",
+        "D56-missing-worktree-register",
+        'P.append(f"WORKTREE-REGISTER.md is missing ({register})")',
+        "pass",
+    ),
+    (
+        "DM26 old detached HEAD not measured",
+        "D53b-detached-move-leaves-commit",
+        " + old_head_note(recorded, label, P, held)",
+        "",
     ),
 ]
 
