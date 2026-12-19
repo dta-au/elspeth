@@ -294,10 +294,11 @@ The role files are in `docs/maintainer/integration-team/`.
   role's subagent does its work itself and never re-delegates, and no role
   hands its own duty to another role to save context.
 - **Two-man rule.** [M 2026-12-14] The architect proposes technical and
-  policy changes; the lead decides each one in one of three ways: approve
-  it, approve it after a panel review (an independent review by one or more
-  agents with no part in the proposal, written to a file), or pause it and ask the maintainer
-  whether the risk is acceptable. Silence never approves. The architect does
+  policy changes, and the lead settles each with one of three answers: yes;
+  yes after a panel review (an independent review by one or more agents with
+  no part in the proposal, written to a file); or not yet, while the
+  maintainer is asked whether he accepts the risk. Silence never
+  approves. The architect does
   not set policy: it recommends from the maintainer's recorded words and
   names any gap.
   - Why: [M 2026-12-14] an old throwaway remark must not become, months
@@ -375,20 +376,19 @@ The role files are in `docs/maintainer/integration-team/`.
 **The integrator**
 
 - **Appointment.** [M 2026-11-23] A valid integrator is one he has appointed,
-  or one appointed by handover from another agent with his confirmation.
+  or one another agent handed the role to and he then confirmed.
   A peer naming itself does not count. Nor does a handover he has not
   confirmed.
-- **No command and control, no work.** [M 2026-11-23] If an agent or group
-  of agents cannot identify an integrator he has appointed, or one appointed
-  by handover from another agent with his confirmation, the lanes stop: no
-  lane does any more work.
+- **No command and control, no work.** [M 2026-11-23] When an agent, or a
+  group of them, cannot name an integrator he appointed, or one handed the
+  role and then confirmed by him, the lanes stop: no lane does any more work.
   - Why: the integrator owns landing, the box and the caps. Work without
     custody is how branches get lost and the box gets overrun.
 - **Command and control.** [M 2026-12-14] Lanes do not proceed without an
   active lead integrator and a responsive ATC. If either is unavailable, the
   lanes stop.
-  - Why only the lanes: [M 2026-12-14] lanes are the ones that could do damage
-    by trying to land a branch on their own. The support roles (ATC,
+  - Why only the lanes: [M 2026-12-14] lanes are the ones that could do damage,
+    by landing a branch without the integrator. The support roles (ATC,
     Architect, Policy and Coordination, Tooling) land nothing on their own
     authority: the ATC lands only under a named delegation, and no delegation
     runs during a stop (see "Delegated actions", above). So the leadership
@@ -525,7 +525,7 @@ The role files are in `docs/maintainer/integration-team/`.
   work he ruled may go ahead, his ruling wins.
 - **No branch gets lost.** [M 2026-11-17] Do not let too much work back up.
   If half a dozen branches are waiting to land, slow the workers down or land
-  more than one at a time. Work must never become isolated or lost because
+  several together. Work must never become isolated or lost because
   40 branches of fixes piled up and half of them were forgotten.
   - How: the ATC keeps, for the integrator, a live inventory of every
     unlanded branch and worktree, measured from git ("The ATC (flow and
@@ -551,7 +551,7 @@ landing scheduler (`.agents/integration/scheduler.py`) where one exists
 
 - **Why the role exists.** [M 2026-12-13] Track every branch from take-off, not from when it is about to land.
   Lose no branch, and let no branch cause a rebase nobody expected. [M 2026-12-14] Incoming packages arrive with
-  changing time horizons and urgencies, and must be slotted into several landing windows in the right order, with
+  deadlines and priorities that shift, and must be slotted into several landing windows in the right order, with
   discipline and forethought. The maintainer added the role because one lead holding strategy, landing and
   tracking together was spread too thin.
 - **Sectors.** [M 2026-12-19] He approved a second ATC. [I 2026-12-19] The
@@ -1071,8 +1071,8 @@ Never use the question dialog tool.
   epoch or format bump) or keeps the old shape readable. A release never opens
   a store it would then fail on (see "Corrupt stored data fails closed"
   below).
-- **Pipeline YAML.** [M 2026-11-15] YAML is the lowest-level extraction
-  language, and the only one that must not break. [M 2026-11-16] A
+- **Pipeline YAML.** [M 2026-11-15] Of the extraction languages, YAML sits
+  at the bottom level, and it alone must never break. [M 2026-11-16] A
   deliberate, documented plugin upgrade that refuses a YAML which ran with
   silently wrong behaviour is acceptable, with an upgrade note. [M
   2026-12-13] The special YAML line is lifted for now: a YAML change gets no
@@ -1174,8 +1174,8 @@ Never use the question dialog tool.
    the lead and copy the ATC. Never merge into the integration branch or
    main.
 4. Prefer small, independent commits that each stand alone. Why: [M
-   2026-12-06] a bisectable history was part of the reason for the full-merge
-   rule. Before handing off, tidy your own unpublished commits (squash,
+   2026-12-06] the full-merge rule exists partly so that history can be
+   bisected. Before handing off, tidy your own unpublished commits (squash,
    reorder) so each is a coherent net change that bisects. Record the tree
    hash before and after (`git rev-parse HEAD^{tree}`): they must match. Never
    rebase across a merge, and update any SHA you cited. The Bash guard allows
@@ -1389,7 +1389,7 @@ Six items. The lead's landing gates cover the whole tree on the merge
 
 - **Scoped tests per lane; the full gate on the release branch.** [M
   2026-11-15] Before a merge, run only the subset of relevant tests; the full
-  tests run on the release branch when a collection of work lands.
+  suite runs on the release branch once a batch of work has landed.
   [M 2026-11-22] Make sure lanes are not running the full test suite: they
   can run just the relevant tests, and then a full green run comes before
   the push.
@@ -1502,17 +1502,17 @@ missed)
 
 **Pins**
 
-- **Clean as you go.** [M 2026-11-22] This is not a matter of removing
-  everything, unless that is the most sensible way to do it; it is cleaning
-  as you go. When your work touches a pin, apply the keep test and say in
+- **Clean as you go.** [M 2026-11-22] The aim is not to remove everything
+  (unless that really is the best approach) but to clean up as you go.
+  When your work touches a pin, apply the keep test and say in
   the HANDOFF whether you kept, narrowed or deleted it.
 - Keep a pin only if it guards a property with no behavioural form, a change
   needs a human to think, and its key holds only what matters (names or
   fingerprints, not line numbers; a ceiling, not exact bytes).
 - Never put a pin in front of the behaviour check it protects.
 - Do not unwind pins inside a closing release; an open lane re-pins as normal.
-- **Rebaseline by measurement.** [M 2026-11-18] There are no hard caps: take
-  the easy wins and rebaseline. A size or count pin a change legitimately
+- **Rebaseline by measurement.** [M 2026-11-18] No limit is a hard cap: make
+  the cheap reductions, then rebaseline. A size or count pin a change legitimately
   moves is moved by the measured amount and reported. It is never a review
   finding or a blocker. Gates that check behaviour are unaffected.
 - For composer instruction text: [M 2026-11-19] A test cap exists to stop the
