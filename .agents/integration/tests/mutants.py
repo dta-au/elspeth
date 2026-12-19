@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Mutants of scheduler.py, branch-drift.sh, checkins.py and register_edit.py, each with a control case.
-  mutants.py [--tool TOOL] [--scheduler PATH] [--drift PATH] [--checkins PATH] [--register-edit PATH] --work DIR [--only MUTANT]
+"""Mutants of scheduler.py, branch-drift.sh, checkins.py, register_edit.py and verbatim_scan.py, each with a control case.
+  mutants.py [--tool TOOL] [--scheduler PATH] [--drift PATH] [--checkins PATH] [--register-edit PATH] [--verbatim-scan PATH] --work DIR [--only MUTANT]
   mutants.py --list
-Give the paths for the tools under test (all four by default). Scheduler mutants also need --drift.
+Give the paths for the tools under test (all five by default). Scheduler mutants also need --drift.
 A mutant whose anchor is not found exactly once counts as NOT killed (BAD-MUTANT), and so does a kill where the tool
 crashed (KILLED-BY-CRASH): only a wrong answer is a kill. A crash is read from the harness's "tool crashed:" line,
 which the harness takes from the WHOLE output of every run in the case (a Python traceback, a compile error or the
@@ -798,6 +798,217 @@ REGISTER_EDIT_MUT = [
     ),
 ]
 
+# (name, control case in verbatim_scan_controls.py, anchor in verbatim_scan.py, replacement)
+VERBATIM_SCAN_MUT = [
+    (
+        "VSM01 headers counted as quotes",
+        "VS03-header-is-not-a-quote",
+        'if line.startswith("## ")',
+        "if False",
+    ),
+    (
+        "VSM02 log windows reset at line breaks",
+        "VS05-wrapped-log",
+        "for key, start in windows(block, n):",
+        "for key, start in (pair for row in block for pair in windows([row], n)):",
+    ),
+    (
+        "VSM03 case folding dropped",
+        "VS06-normalisation",
+        "line.lower().translate(APOSTROPHES)",
+        "line.translate(APOSTROPHES)",
+    ),
+    (
+        "VSM04 apostrophes left unfolded",
+        "VS06-normalisation",
+        "line.lower().translate(APOSTROPHES)",
+        "line.lower()",
+    ),
+    (
+        "VSM05 fail threshold one word too low",
+        "VS07-tiers",
+        "type=int, default=10",
+        "type=int, default=9",
+    ),
+    (
+        "VSM06 working copy read in place of the committed blob",
+        "VS08-revision",
+        "data = read_blob(batch, oid, size)",
+        "data = (Path(repo) / path).read_bytes()",
+    ),
+    (
+        "VSM07 one run per window",
+        "VS09-merge-windows",
+        "active.length += 1",
+        "yield active\n            active = Run(line, n, source)",
+    ),
+    (
+        "VSM08 missing log passes",
+        "VS10-fail-closed",
+        "    args = parser.parse_args()",
+        "    args = parser.parse_args()\n    if not args.log.exists():\n        return 0",
+    ),
+    (
+        "VSM09 empty log passes",
+        "VS10-fail-closed",
+        'raise ScanError("no body lines in quote log")',
+        "return {}, 0, {}, 0",
+    ),
+    (
+        "VSM10 matches exit cleanly",
+        "VS01-planted-quote",
+        "return 1 if failures else 0",
+        "return 0",
+    ),
+    (
+        "VSM11 matching words echoed",
+        "VS11-no-leak",
+        "elif active is None:",
+        'elif active is None:\n            print(*key, end=" ", file=sys.stderr)',
+    ),
+    (
+        "VSM12 binary blobs scanned",
+        "VS12-binary",
+        r'if b"\0" in data[:8000]:',
+        "if False:",
+    ),
+    (
+        "VSM13 earlier file date suppresses a match",
+        "VS13-informational-dates",
+        "output.append((tier, report(repo, commit, path, run)))",
+        (
+            "if author_date(repo, commit, path, run.line) >= run.source.date[:10]:\n"
+            "                    output.append((tier, report(repo, commit, path, run)))"
+        ),
+    ),
+    (
+        "VSM14 an excluded path loses every entry",
+        "VS14-path-exclusion",
+        "if s.header not in excluded",
+        "if not excluded",
+    ),
+    (
+        "VSM15 non-header exclusion accepted",
+        "VS15-invalid-exclusions",
+        "if entry not in headers:",
+        'if entry not in headers and target == "*":',
+    ),
+    (
+        "VSM16 blank lines join adjacent log blocks",
+        "VS05-wrapped-log",
+        "if number in headers or not line.strip():",
+        "if number in headers or number == len(lines):",
+    ),
+    (
+        "VSM17 unquoted body lines dropped",
+        "VS05b-other-body-lines",
+        "        total += 1",
+        '        if not line.startswith("> "):\n            continue\n        total += 1',
+    ),
+    (
+        "VSM18 file windows reset at line breaks",
+        "VS04-wrapped-file",
+        "for key, line in windows(lines, n):",
+        "for key, line in (pair for row in lines for pair in windows([row], n)):",
+    ),
+    (
+        "VSM19 duplicate pairs ignored",
+        "VS15-invalid-exclusions",
+        "if entry in entries:",
+        "if False:",
+    ),
+    (
+        "VSM20 batch exit status ignored",
+        "VS18-git-failures",
+        "if batch.stdout.read(1) or batch.wait():",
+        "if batch.stdout.read(1):",
+    ),
+    (
+        "VSM21 failing blame trusted",
+        "VS18-git-failures",
+        "if result.returncode:",
+        'if result.returncode and args[0] != "blame":',
+    ),
+    (
+        "VSM22 four-word warning threshold accepted",
+        "VS07-tiers",
+        "if warn < 5 or warn > fail:",
+        "if warn < 4 or warn > fail:",
+    ),
+    (
+        "VSM23 malformed exclusions ignored",
+        "VS15-invalid-exclusions",
+        'raise ScanError(f"malformed exclusion at line {number}")',
+        "continue",
+    ),
+    (
+        "VSM24 binary check extends past byte 8000",
+        "VS17-tree-entries",
+        "data[:8000]",
+        "data[:8001]",
+    ),
+    (
+        "VSM25 named exclusions applied to every path",
+        "VS14-path-exclusion",
+        "blocked = global_entries | excluded.get(path, set())",
+        "blocked = set().union(*excluded.values())",
+    ),
+    (
+        "VSM26 shared window lost when the first source is excluded",
+        "VS14b-shared-window",
+        "for s in sources if s.header not in excluded",
+        "for s in sources[:1] if s.header not in excluded",
+    ),
+    (
+        "VSM27 global exclusion ignored",
+        "VS14c-global-exclusion",
+        "blocked = global_entries | excluded.get(path, set())",
+        "blocked = excluded.get(path, set())",
+    ),
+    (
+        "VSM28 global exclusion accepted without a reason",
+        "VS15b-invalid-global-exclusions",
+        'if target == "*" and not reason.strip():',
+        "if False:",
+    ),
+    (
+        "VSM29 global exclusion accepted for a non-header",
+        "VS15b-invalid-global-exclusions",
+        "if entry not in headers:",
+        'if entry not in headers and target != "*":',
+    ),
+    (
+        "VSM30 tier decided by window count",
+        "VS07-tiers",
+        "run.length >= fail",
+        "run.length - warn + 1 >= fail",
+    ),
+    (
+        "VSM31 unknown exclusion path accepted",
+        "VS15-invalid-exclusions",
+        'if excluded.keys() - {"*"} - blobs.keys():',
+        "if False:",
+    ),
+    (
+        "VSM32 warning threshold above fail accepted",
+        "VS07-tiers",
+        "if warn < 5 or warn > fail:",
+        "if warn < 5:",
+    ),
+    (
+        "VSM33 warning alone exits one",
+        "VS07-tiers",
+        "return 1 if failures else 0",
+        "return 1 if output else 0",
+    ),
+    (
+        "VSM34 warning threshold one word too low",
+        "VS07-tiers",
+        "type=int, default=7",
+        "type=int, default=6",
+    ),
+]
+
 
 def run_one(name, case, anchor, repl, src, suffix, harness, tool_flag, other, work):
     """Mutate one copy of the tool, run its one control case, and report KILLED / SURVIVED / BAD-MUTANT."""
@@ -825,9 +1036,15 @@ def main():
     ap.add_argument("--drift")
     ap.add_argument("--checkins")
     ap.add_argument("--register-edit")
+    ap.add_argument("--verbatim-scan")
     ap.add_argument("--work")
     ap.add_argument("--only", default=None)
-    ap.add_argument("--tool", choices=("scheduler", "drift", "checkins", "register-edit"), default=None, help="only this tool's mutants")
+    ap.add_argument(
+        "--tool",
+        choices=("scheduler", "drift", "checkins", "register-edit", "verbatim-scan"),
+        default=None,
+        help="only this tool's mutants",
+    )
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args()
     tools = {
@@ -835,6 +1052,7 @@ def main():
         "drift": (DRIFT_MUT, a.drift, ".sh", "drift_controls.py", []),
         "checkins": (CHECKINS_MUT, a.checkins, ".py", "checkins_controls.py", []),
         "register-edit": (REGISTER_EDIT_MUT, a.register_edit, ".py", "register_edit_controls.py", []),
+        "verbatim-scan": (VERBATIM_SCAN_MUT, a.verbatim_scan, ".py", "verbatim_scan_controls.py", []),
     }
     chosen = (a.tool,) if a.tool else tuple(tools)
     if a.list:

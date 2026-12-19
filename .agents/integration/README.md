@@ -16,6 +16,7 @@ the product. `.dockerignore` keeps this folder out of the image, and the default
 | `checkins.py` | Updates a named agent's check-in row or lists overdue check-ins. |
 | `register_edit.py` | Updates, inserts or repairs one row in a Markdown register. |
 | `records.py` | Appends a stamped line to a ledger or a verbatim entry to a log and prints the line numbers to cite; checks that a quote occurs byte for byte. |
+| `verbatim_scan.py` | Checks a commit against a private quote log supplied with `--log PATH`. By default, warns on 7–9 words and fails on 10 or more. Reports locations and dates without printing the text. |
 | `booking_check.py` | Finds test files missing from a booking that import or patch modules changed by a branch. |
 
 The inputs and the exit codes are described in each tool's own header.
