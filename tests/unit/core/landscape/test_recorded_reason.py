@@ -21,6 +21,7 @@ import pytest
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import EarlierReleaseTransformVerdictError, NodeStateStatus, NodeType, RoutingMode
+from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.errors import AuditIntegrityError, PluginContractViolation, TransformErrorReason
 from elspeth.contracts.results import FailureInfo
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
@@ -57,6 +58,9 @@ class _HostileRoot(dict[str, Any]):
 
 _OFFSET = timezone(timedelta(hours=2))
 _SYDNEY = ZoneInfo("Australia/Sydney")
+_CREDENTIAL_URL_KEY = "https://alice:hunter2pass@example.invalid/x"
+_SYNTHETIC_TOKEN_BODY = "SYNTHETIC" * 5 + "/" + "TESTVALUE" * 4 + "ONLY"
+_REDACTED_PATH_SEGMENT = REDACTED_CREDENTIAL_TEXT.replace("~", "~0").replace("/", "~1")
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["direct", "response"])
@@ -183,6 +187,41 @@ def test_redacted_container(nested: bool, value: Any, limit: str) -> None:
         "reason": "test_error",
         "detail": {"a~/b": [marker]} if nested else marker,
     }
+
+
+@pytest.mark.parametrize(
+    ("key", "secret", "recorded_key", "path"),
+    [
+        pytest.param(_CREDENTIAL_URL_KEY, "hunter2pass", REDACTED_CREDENTIAL_TEXT, f"/{_REDACTED_PATH_SEGMENT}", id="url"),
+        pytest.param(
+            _SYNTHETIC_TOKEN_BODY + "==",
+            _SYNTHETIC_TOKEN_BODY,
+            REDACTED_CREDENTIAL_TEXT,
+            f"/{_REDACTED_PATH_SEGMENT}",
+            id="token",
+        ),
+        pytest.param("items/a~b", None, "items/a~b", "/items~1a~0b", id="ordinary"),
+    ],
+)
+def test_width_marker_path_scrubs_mapping_key(key: str, secret: str | None, recorded_key: str, path: str) -> None:
+    reason: Any = {"reason": "api_error", key: list(range(513))}
+    recorded = record_transform_reason(reason)
+    if secret is not None:
+        assert all(part not in recorded.text for part in secret.split("/"))
+    assert json.loads(recorded.text)[recorded_key] == {"__evidence_redacted__": "width", "path": path}
+
+
+def test_depth_marker_path_scrubs_nested_mapping_key() -> None:
+    deep: Any = 1
+    for _ in range(31):
+        deep = [deep]
+    reason: Any = {"reason": "api_error", "outer": {_CREDENTIAL_URL_KEY: deep}}
+    recorded = record_transform_reason(reason)
+    assert "hunter2pass" not in recorded.text
+    node = json.loads(recorded.text)["outer"][REDACTED_CREDENTIAL_TEXT]
+    for _ in range(31):
+        node = node[0]
+    assert node == {"__evidence_redacted__": "depth", "path": f"/outer/{_REDACTED_PATH_SEGMENT}" + "/0" * 31}
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["root", "nested"])

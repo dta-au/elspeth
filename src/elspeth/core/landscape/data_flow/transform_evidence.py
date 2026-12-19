@@ -13,7 +13,11 @@ from uuid import UUID
 import numpy as np
 import pandas as pd
 
-from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
+from elspeth.contracts.credential_material import (
+    DEFAULT_CREDENTIAL_TRAVERSAL_POLICY,
+    REDACTED_CREDENTIAL_TEXT,
+    scrub_credential_material,
+)
 from elspeth.contracts.errors import TransformEvidenceViolation
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.secret_scrub import scrub_payload_for_audit
@@ -26,6 +30,7 @@ _MAX_NODES = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_nodes
 _MAX_DEPTH = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_depth
 
 type _Value = None | str | bool | int | float | Decimal | bytes | date | time | UUID | np.generic | list[_Value] | dict[str, _Value]
+type _Path = tuple[str | int, ...]
 
 
 class _EvidenceBudgetExceeded(ValueError):
@@ -35,12 +40,21 @@ class _EvidenceBudgetExceeded(ValueError):
 @dataclass(frozen=True)
 class _Marker:
     limit: str
-    path: str
+    path: _Path
 
     def render(self) -> dict[str, Any]:
-        # The pointer includes plugin keys. Apply the ordinary text classifier
-        # without charging the marker's fields against the evidence limits.
-        return scrub_payload_for_audit({"__evidence_redacted__": self.limit, "path": self.path})
+        parts: list[str] = []
+        for segment in self.path:
+            if isinstance(segment, str):
+                # Use the same key classification as the evidence mapping.
+                scrubbed = scrub_credential_material({segment: None})
+                key = next(iter(scrubbed)) if type(scrubbed) is dict else REDACTED_CREDENTIAL_TEXT
+                escaped = key.replace("~", "~0").replace("/", "~1")
+                parts.append(f"/{escaped}")
+            else:
+                parts.append(f"/{segment}")
+        # Scrub the complete pointer as text outside the evidence limits.
+        return scrub_payload_for_audit({"__evidence_redacted__": self.limit, "path": "".join(parts)})
 
 
 class _SetItems(list[_Value]):
@@ -82,11 +96,11 @@ class _Evidence:
         self.active: set[int] = set()
         self.needs_finish = False
 
-    def _marker(self, limit: str, path: str) -> _Marker:
+    def _marker(self, limit: str, path: _Path) -> _Marker:
         self.needs_finish = True
         return _Marker(limit, path)
 
-    def _object(self, pairs: Collection[tuple[Any, Any]], depth: int, path: str) -> dict[str, _Value] | _Marker:
+    def _object(self, pairs: Collection[tuple[Any, Any]], depth: int, path: _Path) -> dict[str, _Value] | _Marker:
         if len(pairs) > _MAX_WIDTH:
             if any(has_base(key, str) and str.__str__(key) == "__evidence_redacted__" for key, _ in pairs):
                 raise TransformEvidenceViolation("Reserved transform evidence marker")
@@ -102,11 +116,10 @@ class _Evidence:
                 continue
             if name in result:
                 raise TransformEvidenceViolation("Duplicate transform evidence key")
-            token = name.replace("~", "~0").replace("/", "~1")
-            result[name] = self.visit(value, depth + 1, f"{path}/{token}")
+            result[name] = self.visit(value, depth + 1, (*path, name))
         return result
 
-    def _array(self, value: Any, depth: int, path: str) -> Any:
+    def _array(self, value: Any, depth: int, path: _Path) -> Any:
         array = np.ndarray.view(value, type=np.ndarray)
         # Check intermediate lists too. A shape ending in zero can have a
         # huge prefix even though the scalar count is zero.
@@ -124,7 +137,7 @@ class _Evidence:
         self.remaining += 1  # the expanded root replaces this node
         return self.visit(array.tolist(), depth, path)
 
-    def visit(self, value: Any, depth: int, path: str) -> Any:
+    def visit(self, value: Any, depth: int, path: _Path) -> Any:
         if id(value) in self.active:
             raise TransformEvidenceViolation("Cycle in transform evidence")
         self.remaining -= 1
@@ -149,7 +162,7 @@ class _Evidence:
                 if has_base(value, container):
                     if container.__len__(value) > _MAX_WIDTH:
                         return self._marker("width", path)
-                    items = [self.visit(child, depth + 1, f"{path}/{i}") for i, child in enumerate(container.__iter__(value))]
+                    items = [self.visit(child, depth + 1, (*path, i)) for i, child in enumerate(container.__iter__(value))]
                     if container is set or container is frozenset:
                         self.needs_finish = True
                         return _SetItems(items)
@@ -196,7 +209,7 @@ def _leaf(value: Any) -> Any:
 def scrub_transform_evidence(reason: object) -> dict[str, _Value]:
     """The caller has already checked the complete root and extracted its category."""
     traversal = _Evidence()
-    owned = traversal.visit(reason, 0, "")
+    owned = traversal.visit(reason, 0, ())
     if type(owned) is _Marker:
         return owned.render()
     scrubbed = scrub_payload_for_audit(owned)
