@@ -2308,9 +2308,13 @@ rules stop the loop without capping rounds.
   the tree the package touches, not only the changed lines. This is still
   not a re-review of everything (section 5): the scope is the named classes.
 - **Escalate on residuals.** After each review, the ATC measures the
-  residual share: findings that reopen or extend one the previous round
-  claimed closed or partial, divided by all findings. At 50% or more, no
-  fix round is dispatched automatically. The lead decides:
+  residual share over P0-P2 findings only: the P0-P2 findings that reopen
+  or extend one the previous round claimed closed or partial, divided by
+  all P0-P2 findings in that round. [I 2026-12-19] P3s and nits are left
+  out of both counts, so they cannot dilute the share: the rule tests
+  convergence on what blocks the release. At 50% or more, no fix round is
+  dispatched automatically; the ATC raises it to the steward and the lead
+  the same day. The lead decides:
   - an architect shape re-check, by a reviewer not anchored on the earlier
     rounds;
   - a ruled split; or
@@ -2321,7 +2325,10 @@ rules stop the loop without capping rounds.
   included. A finding left open there cannot land as closed while it is
   P0-P2 ([M 2026-12-13] no release ships with P0-P2 open).
 - **Measure it.** The ATC's status record for each package carries, per
-  round: the findings, the residual share, the open count and a dated ETA.
+  round: the findings by grade, the P0-P2 residual share, the open P0-P2
+  count and a dated ETA. [I 2026-12-19] The record is what prompts the
+  escalation above: a package whose rounds are closed one class ruling at
+  a time can still fail to converge, and only the per-round share shows it.
   The rule is judged by the residual share falling, not by raw counts.
   [I 2026-12-19] A defect found at or after landing that the package's own
   review loop should have caught is recorded against the package and
