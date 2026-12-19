@@ -124,9 +124,9 @@ class Fx:
 
 ## 3. Orphans
 
-| Branch | sha | Ahead of line | Proposed disposition |
-|---|---|---|---|
-| orphanland | {s("orphanland")} | 0 | LANDED: delete |
+| Branch | sha | Ahead of line | Proposed disposition | Owner |
+|---|---|---|---|---|
+| orphanland | {s("orphanland")} | 0 | LANDED: delete | lead-x |
 
 ## 4. Landed: cleanup only
 
@@ -589,8 +589,9 @@ def _(fx):
 @case("D21-orphan-row-merged-into-the-line-is-drift")
 def _(fx):
     _merge_into_line(fx, "orph2")
-    row = f"| orph2 | {fx.sha('orph2')} | 0 | ORPHAN: check |\n"
-    fx.mkreg(lambda t: t.replace("| 0 | LANDED: delete |\n", "| 0 | LANDED: delete |\n" + row, 1))
+    row = f"| orph2 | {fx.sha('orph2')} | 0 | ORPHAN: check | lead-x |\n"
+    anchor = "| 0 | LANDED: delete | lead-x |\n"
+    fx.mkreg(lambda t: t.replace(anchor, anchor + row, 1))
     rc = fx.run()
     return rc == 1 and fx.has("D", "`orph2` is landed (an ancestor of"), f"rc={rc} D={fx.sec('D')}"
 
@@ -982,6 +983,97 @@ def _(fx):
     fx.detached("wt")
     fx.mkwtreg(lambda t: t.replace("DETACHED | -", "(Detached) clean | HOLDS 1 commit"))
     return check_w(fx, ["- line 5: `wt`: stale HOLDS note (1 recorded, now 0)"])
+
+
+@case("D60-owner-missing-on-flying-row")
+def _(fx):
+    fx.mkreg(lambda t: t.replace("| builder-1 |", "| - |", 1))
+    line = next(i for i, row in enumerate(read(fx.reg).splitlines(), 1) if row.startswith("| fly |"))
+    rc = fx.run()
+    o = fx.sec("O")
+    return rc == 1 and o == [f"- line {line}: `fly` (FLYING) has no owner"], f"rc={rc} O={o}"
+
+
+@case("D61-owner-missing-on-deleted-row")
+def _(fx):
+    fx.mkreg()  # gone is DELETED with Owner — and has no branch
+    rc = fx.run()
+    o = fx.sec("O")
+    return rc == 0 and o == ["- none"], f"rc={rc} O={o}"
+
+
+@case("D62-no-owner-column")
+def _(fx):
+    fx.mkreg(lambda t: t.replace("| Owner |", "| Contact |", 1))
+    rc = fx.run()
+    ok = rc == 3 and fx.has("P", "(§2): the table header has no 'Owner' column")
+    return ok, f"rc={rc} P={fx.sec('P')}"
+
+
+def keep_row(fx):
+    row = f"| refs/lane-x/keep | {fx.sha(LINE)} | KEPT | WP-TWO | builder-2 | keep | — |\n"
+    fx.mkreg(lambda t: t.replace("| gone |", row + "| gone |", 1))
+    return read(fx.reg).splitlines().index(row.strip()) + 1
+
+
+@case("D63-full-ref-row-present")
+def _(fx):
+    fx.g("update-ref", "refs/lane-x/keep", LINE)
+    keep_row(fx)
+    rc = fx.run()
+    sections = {letter: fx.sec(letter) for letter in "ABCD"}
+    return rc == 0 and all(v == ["- none"] for v in sections.values()), f"rc={rc} sections={sections}"
+
+
+@case("D64-full-ref-row-moved")
+def _(fx):
+    fx.g("update-ref", "refs/lane-x/keep", LINE)
+    line = keep_row(fx)
+    fx.g("update-ref", "refs/lane-x/keep", "fly")
+    rc = fx.run()
+    c = fx.sec("C")
+    expected = f"- line {line}: `refs/lane-x/keep` recorded {fx.sha(LINE)}, now {fx.sha('fly')} (KEPT)"
+    return rc == 1 and c == [expected], f"rc={rc} C={c}"
+
+
+@case("D65-full-ref-row-missing")
+def _(fx):
+    line = keep_row(fx)
+    rc = fx.run()
+    b = fx.sec("B")
+    expected = f"- line {line}: `refs/lane-x/keep` has a row (KEPT) but no such ref"
+    return rc == 1 and b == [expected], f"rc={rc} B={b}"
+
+
+@case("D66-origin-unnamed-info")
+def _(fx):
+    fx.g("update-ref", "refs/remotes/origin/x", LINE)
+    fx.g("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/x")
+    fx.mkreg(lambda t: t.replace("| x |", "| review |"))  # remove standalone x in Next actions
+    rc = fx.run()
+    info = fx.sec("I")
+    if rc != 0 or info != ["- origin branches the register never names (1): x"]:
+        return False, f"rc={rc} I={info}"
+    write(fx.reg, read(fx.reg) + "Also tracked: x.\n")
+    rc = fx.run()
+    return rc == 0 and fx.sec("I") == ["- none"], f"named rc={rc} I={fx.sec('I')}"
+
+
+@case("D67-other-ref-info")
+def _(fx):
+    fx.g("checkout", "-q", "--detach", LINE)
+    fx.c("held by lane-y")
+    fx.g("update-ref", "refs/lane-y/tmp", "HEAD")
+    fx.g("checkout", "-q", "main")
+    fx.g("update-ref", "refs/codex/a", LINE)
+    fx.mkreg()
+    rc = fx.run()
+    info = fx.sec("I")
+    expected = [
+        "- ref `refs/lane-y/tmp` holds 1 commit(s) on no branch, remote or tag (not registered)",
+        "- 1 other ref(s) outside refs/heads hold nothing off branches, remotes or tags (refs/codex 1)",
+    ]
+    return rc == 0 and info == expected, f"rc={rc} I={info}"
 
 
 def main():

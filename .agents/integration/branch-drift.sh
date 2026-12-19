@@ -17,11 +17,17 @@
 #               current directory. Outside a git repository: exit 2.
 #   --line      default: `git config elspeth.integrationBranch` read in --repo. Unset: exit 2.
 #   -h, --help  print the usage line to stdout and exit 0.
-# Register shape read: the §2 and §3 tables. Their columns are found by HEADER NAME ("Branch", "sha", and "State" in
+# Register shape read: the §2 and §3 tables. Their columns are found by HEADER NAME ("Branch", "sha", "Owner" and "State" in
 # §2 / "Proposed disposition" in §3); a Branch cell may hold several comma-separated branches with their shas in the
 # same order. "Is this branch named at all" is a whole-token search of the whole file (§4's prose list counts; a
 # name may be followed by "." or ","). A name found only outside the §2/§3 tables registers a branch only when the
 # branch is an ancestor of the line (it holds nothing unlanded); otherwise the branch is in A.
+# A name starting with refs/ outside refs/heads/ is a full ref. Check existence (B) and its commit (C or M).
+# Only local branches enter A and D.
+# O reports one entry per row with an empty Owner, "-" or "—", except LANDED, DELETED, SUPERSEDED, BACKUP or PROTECTED.
+# I lists unnamed origin branches by short name (excluding origin/HEAD). For refs outside heads, remotes and tags,
+# including refs/stash, I counts commits on no branch, remote or tag and says whether the register names the full ref.
+# Refs with zero such commits are grouped by namespace.
 # In §6, Known: lines have the form `Known: <worktree-name> DETACHED`.
 # The name follows the same rules as a branch name. DETACHED must end the line or be followed by a space or comma.
 # Any `## ` heading ends the current section.
@@ -34,7 +40,7 @@
 # When a detached HEAD moves, also count the old commit's history by the same rule, also excluding every worktree's
 # current HEAD (a tree that committed on still holds it). Report a positive count
 # on the move entry, or "not found" if the recorded prefix cannot be resolved (including "-").
-# EXIT 0 means no drift. 1 means drift (sections A-G or W have entries). 3 means the report is INCOMPLETE (section P).
+# EXIT 0 means no drift. 1 means drift (sections A-G, W or O have entries). 3 means the report is INCOMPLETE (section P).
 #   P includes a missing worktree register, heading, table or required column, wrong cell count, duplicate resolved
 #   path, HEAD other than 7-40 hex digits or "-", or unexpected git errors resolving or counting commits.
 #   Causes include an unreadable row or table, a missing header column, an empty table, a missing register, a malformed
@@ -206,14 +212,39 @@ def compare_worktrees(worktrees, W, P):
     for path, (i, row) in rows.items():
         W.append(f"line {i}: `{row['Tree']}` path {path} is not a linked worktree")
 
+def ref_info(refs, named, I, P):
+    origin = "refs/remotes/origin/"
+    unnamed = sorted(ref[len(origin):] for ref in refs if ref.startswith(origin)
+                     and ref != origin + "HEAD" and not named(ref[len(origin):]))
+    if unnamed:
+        I.append(f"origin branches the register never names ({len(unnamed)}): {', '.join(unnamed)}")
+    empty = Counter()
+    for ref, sha in refs.items():
+        if ref.startswith(("refs/heads/", "refs/remotes/", "refs/tags/")): continue
+        count = unreferenced_count(sha, f"ref `{ref}`", P)
+        if count is None: continue
+        if count:
+            status = "registered" if named(ref) else "not registered"
+            I.append(f"ref `{ref}` holds {count} commit(s) on no branch, remote or tag ({status})")
+        else:
+            empty["/".join(ref.split("/", 2)[:2])] += 1
+    if empty:
+        counts = ", ".join(f"{ns} {n}" for ns, n in sorted(empty.items()))
+        I.append(f"{sum(empty.values())} other ref(s) outside refs/heads hold nothing off branches, remotes or tags ({counts})")
+
 def main():
     if not os.path.isfile(reg):
         write([f"## P. INCOMPLETE", f"- the register is missing ({reg}); nothing compared"], 3)
     tip = git("rev-parse", "--verify", line + "^{commit}").strip()
     firstparent = set(git("rev-list", "--first-parent", tip).split())
-    local = {}
-    for l in git("for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads").splitlines():
-        sha, name = l.split(" ", 1); local[name] = sha
+    try:
+        listing = git("for-each-ref", "--format=%(refname) %(objectname)")
+    except subprocess.CalledProcessError as exc:
+        detail = f"git for-each-ref failed (exit {exc.returncode}): " + " ".join(exc.stderr.splitlines())
+        print(f"branch-drift: INCOMPLETE: {detail}", file=sys.stderr)
+        write(["## P. INCOMPLETE", f"- {detail}"], 3)
+    refs = dict(l.split(" ", 1) for l in listing.splitlines())
+    local = {ref.removeprefix("refs/heads/"): sha for ref, sha in refs.items() if ref.startswith("refs/heads/")}
     wt_branch = {}
     worktrees = []
     # NUL separators keep worktree paths unquoted and mark block boundaries with an empty field.
@@ -250,7 +281,7 @@ def main():
         # was created from a line commit, or fast-forwarded onto it.
         return is_anc(sha) and (sha not in firstparent or word == "LANDED")
     A, B, C, D, E, F, G, M, I, P = ([] for _ in range(10))
-    W = []
+    W, O = [], []
     compare_worktrees(worktrees, W, P)
     known6 = set()
     seen6 = False
@@ -275,27 +306,29 @@ def main():
                 P.append(f"line {i} (§{sect}): indented table row")
             continue
         if SEP.match(l): continue
-        cells = [c.strip() for c in l.strip().strip("|").split("|")]
+        cells = [c.strip() for c in l.strip()[1:].removesuffix("|").split("|")]
         if head is None:
             head = cells; seen_table.add(sect)
-            missing = [c for c in ("Branch", "sha", STATE_COL[sect]) if c not in head]
+            missing = [c for c in ("Branch", "sha", STATE_COL[sect], "Owner") if c not in head]
             if missing: P.append(f"line {i} (§{sect}): the table header has no {', '.join(repr(c) for c in missing)} column")
             continue
-        if any(c not in head for c in ("Branch", "sha", STATE_COL[sect])): continue   # already reported
+        if missing: continue   # already reported for this header
         if len(cells) != len(head):
             P.append(f"line {i} (§{sect}): {len(cells)} cells under a {len(head)}-column header: {cells[0][:60]}"); continue
-        bi, si, ti = head.index("Branch"), head.index("sha"), head.index(STATE_COL[sect])
-        names = [n.strip() for n in cells[bi].split(",")]
+        row = dict(zip(head, cells))
+        names = [n.strip() for n in row["Branch"].split(",")]
         bad = [n for n in names if not NAME.match(n)]
         if bad: P.append(f"line {i} (§{sect}): not a branch name: {', '.join(repr(b) for b in bad)}"); continue
-        sh = cells[si]
+        sh = row["sha"]
         shas = HEX.findall(sh)
         if not shas and sh not in ("—", "-", ""):
             P.append(f"line {i} (§{sect}): invalid sha cell {sh[:40]!r}")
             continue
         if shas and len(shas) != len(names):
-            P.append(f"line {i} (§{sect}): {len(names)} branches but {len(shas)} shas: {cells[bi][:60]}"); continue
-        state = cells[ti]; word = (state.split() or [""])[0].strip("*:(").upper()
+            P.append(f"line {i} (§{sect}): {len(names)} branches but {len(shas)} shas: {row['Branch'][:60]}"); continue
+        state = row[STATE_COL[sect]]; word = (state.split() or [""])[0].strip("*:(").upper()
+        if row.get("Owner") in ("", "-", "—") and word not in LANDED_OK:
+            O.append(f"line {i}: `{names[0]}` ({state[:40]}) has no owner")
         rows.append((i, sect, names, shas or [None] * len(names), word, state)); per_table[sect] += 1
     for s in (2, 3):
         if s not in seen_table: P.append(f"§{s}: no table found (sections renumbered or removed?)")
@@ -335,20 +368,36 @@ def main():
     rowstate = {}; compared = 0; nosha = 0
     for i, sect, names, shas, word, state in rows:
         for n, s in zip(names, shas):
-            rowstate.setdefault(n, (i, word))
-            if n not in local:
-                if word == "PRE-REGISTERED" and s is None:   # registered before it is cut: expected, not drift
-                    I.append(f"line {i}: `{n}` is PRE-REGISTERED and not yet created (no local branch, no recorded sha)")
-                elif word not in ABSENT_OK: B.append(f"line {i}: `{n}` has a row ({state[:40]}) but no local branch")
-                continue
-            if word in ABSENT_OK:
-                F.append(f"line {i}: `{n}` is marked {word} but the branch exists @ {local[n][:10]}"); continue
-            if word == "LANDED" and is_anc(local[n]) is False:
-                F.append(f"line {i}: `{n}` is marked LANDED but is not an ancestor of {line}")
+            full_ref = n.startswith("refs/") and not n.startswith("refs/heads/")
+            if full_ref:
+                # Require the exact name too: rev-parse can fall back to a branch named refs/...
+                try:
+                    actual = git("rev-parse", "--verify", "--quiet", n + "^{commit}").strip() if n in refs else None
+                except subprocess.CalledProcessError as exc:
+                    if exc.returncode != 1:
+                        detail = " ".join(exc.stderr.splitlines())
+                        P.append(f"line {i}: git rev-parse failed for {n} (exit {exc.returncode}): {detail}")
+                        continue
+                    actual = None
+                if actual is None:
+                    if word not in ABSENT_OK: B.append(f"line {i}: `{n}` has a row ({state[:40]}) but no such ref")
+                    continue
+            else:
+                rowstate.setdefault(n, (i, word))
+                actual = local.get(n)
+                if actual is None:
+                    if word == "PRE-REGISTERED" and s is None:   # registered before it is cut: expected, not drift
+                        I.append(f"line {i}: `{n}` is PRE-REGISTERED and not yet created (no local branch, no recorded sha)")
+                    elif word not in ABSENT_OK: B.append(f"line {i}: `{n}` has a row ({state[:40]}) but no local branch")
+                    continue
+                if word in ABSENT_OK:
+                    F.append(f"line {i}: `{n}` is marked {word} but the branch exists @ {actual[:10]}"); continue
+                if word == "LANDED" and is_anc(actual) is False:
+                    F.append(f"line {i}: `{n}` is marked LANDED but is not an ancestor of {line}")
             if s is None: nosha += 1; continue
             compared += 1
-            if not local[n].startswith(s):
-                msg = f"line {i}: `{n}` recorded {s}, now {local[n][:10]} ({word})"
+            if not actual.startswith(s):
+                msg = f"line {i}: `{n}` recorded {s}, now {actual[:10]} ({word})"
                 (M if word in MOVE_OK else C).append(msg)
     for n, sha in sorted(local.items()):
         # A name outside the §2/§3 tables (§4's prose list) registers only a branch that holds nothing off the line.
@@ -371,25 +420,27 @@ def main():
             D.append(f"`{n}` is landed (merged into {line}, not on its first-parent history) but its row says {st}")
         else:
             D.append(f"`{n}` is landed (an ancestor of {line}) but its row says {st}")
+    ref_info(refs, named, I, P)
     body = [f"- line {line} = {tip[:10]} (local ref); {len(local)} local branches; {len(rows)} rows read; "
-            f"{compared} branch/sha pairs compared; {nosha} rows with no sha", ""]
+            f"{compared} ref/sha pairs compared; {nosha} rows with no sha", ""]
     def sec(title, items):
         body.append(f"## {title} ({len(items)})")
         body.extend(f"- {x}" for x in items) if items else body.append("- none")
         body.append("")
     sec("P. INCOMPLETE: what could not be read (fix it; exit 3)", P)
     sec("A. Local branches the register never names", A)
-    sec("B. Rows whose branch does not exist locally (state not DELETED)", B)
-    sec("C. Recorded sha differs from the branch (any state but FLYING / APPROACH)", C)
+    sec("B. Rows whose branch or ref does not exist locally (state not DELETED)", B)
+    sec("C. Recorded sha differs from the branch or ref (any state but FLYING / APPROACH)", C)
     sec("D. Landed by measurement, row not LANDED / DELETED / superseded / backup / PROTECTED", D)
     sec("E. Worktrees on a branch the register never names", E)
     sec("F. Row state contradicts git (DELETED but present; LANDED but not an ancestor)", F)
     sec("G. Dirty detached worktrees with no §6 Known: line", G)
     sec("W. Worktree register", W)
+    sec("O. Rows with no owner (state not landed, deleted, superseded, backup or protected)", O)
     sec("M. Moved since recorded (FLYING / APPROACH rows; exit unaffected)", M)
     sec("I. Information (exit unaffected)", I)
     for x in P: print(f"branch-drift: INCOMPLETE: {x}", file=sys.stderr)
-    write(body, 3 if P else (1 if (A or B or C or D or E or F or G or W) else 0))
+    write(body, 3 if P else (1 if (A or B or C or D or E or F or G or W or O) else 0))
 try:
     main()
 except SystemExit:

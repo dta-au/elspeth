@@ -121,8 +121,8 @@ def branch_register(tips, extra_s1="", extra_s2="", s1_override=None):
         f"| fix/gamma | {short(tips['fix/gamma'])} | HOLDING | WP-GAMMA | A | n | 1 |\n"
         "| integration/test | - | PROTECTED | - | lead-x | - | - |\n"
         + extra_s2
-        + "\n## 3. Orphans\n\n| Branch | sha | Ahead of line | Proposed disposition |\n|---|---|---|---|\n"
-        "| fix/old | - | - | DELETED earlier |\n\n## 4. Landed\n\n- none\n"
+        + "\n## 3. Orphans\n\n| Branch | sha | Ahead of line | Proposed disposition | Owner |\n|---|---|---|---|---|\n"
+        "| fix/old | - | - | DELETED earlier | A |\n\n## 4. Landed\n\n- none\n"
         "\n## 6. Detached worktrees\n\n"
     )
 
@@ -610,8 +610,8 @@ def _(c):
     # a branch-drift that silently drops section B: the scheduler's own measure must disagree with it
     d = read(c.drift)
     bad = d.replace(
-        'sec("B. Rows whose branch does not exist locally (state not DELETED)", B)',
-        'sec("B. Rows whose branch does not exist locally (state not DELETED)", [])',
+        'sec("B. Rows whose branch or ref does not exist locally (state not DELETED)", B)',
+        'sec("B. Rows whose branch or ref does not exist locally (state not DELETED)", [])',
     )
     assert bad != d
     git(c.repo, "branch", "-D", "fix/unnamed")
@@ -1384,6 +1384,24 @@ def _(c):
     rc = c.run()
     ok = rc == 3 and "INCOMPLETE [drift]" in c.out and "WORKTREE-REGISTER.md is missing" in c.out
     return ok, f"rc={rc} out={c.out[-300:]!r}"
+
+
+@case("K98-full-ref-row-present-agrees-with-drift")
+def _(c):
+    # a §2 row naming a ref outside refs/heads that exists: neither drift nor the scheduler reports it in B
+    git(c.repo, "update-ref", "refs/lane-x/keep", LINE0)
+    c.reg_kw = {"extra_s2": f"| refs/lane-x/keep | {short(LINE0)} | KEPT | WP-ALPHA | A | n | 1 |\n"}
+    rc = c.run()
+    bad = sorted(k for k in c.alerts if k.startswith(("DRIFT-B", "DRIFT-DISAGREE")))
+    return rc == 0 and bad == [], f"rc={rc} B/disagree={bad} open={c.open_keys()}"
+
+
+@case("K99-full-ref-row-missing-is-B-on-both-sides")
+def _(c):
+    c.reg_kw = {"extra_s2": "| refs/lane-x/gone | abcdef1234 | KEPT | WP-ALPHA | A | n | 1 |\n"}
+    rc = c.run()
+    keys = sorted(k for k in c.alerts if k.startswith(("DRIFT-B", "DRIFT-DISAGREE")))
+    return rc == 1 and keys == ["DRIFT-B:refs/lane-x/gone"], f"rc={rc} keys={keys}"
 
 
 def main():
