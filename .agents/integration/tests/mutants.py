@@ -11,6 +11,7 @@ mutant run is killed."""
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 
@@ -765,6 +766,36 @@ REGISTER_EDIT_MUT = [
         "            temp_path.unlink(missing_ok=True)\n"
         "            raise",
     ),
+    (
+        "REM27 ledger without the read-back comparison",
+        "RE28-read-back-mismatch-is-not-ledgered",
+        'if written != "".join(lines):',
+        "if False:",
+    ),
+    (
+        "REM28 sha shape unchecked",
+        "RE29-decorated-sha-refused",
+        "        if not SHA_LIST.fullmatch(value):",
+        "        if False:",
+    ),
+    (
+        "REM29 sha count unchecked",
+        "RE32-sha-count-matches-branch-names",
+        '            if names != len(value.split(",")):',
+        "            if False:",
+    ),
+    (
+        "REM30 ledger file checked only after the write",
+        "RE31-ledger-refusals-before-the-write",
+        "if args.ledger_file is not None and (",
+        "if False and (",
+    ),
+    (
+        "REM31 rewrite checks unchanged cells too",
+        "RE30-plain-sha-and-dash-accepted",
+        "[n for n, cell in enumerate(cells) if n >= len(old) or old[n] != cell]",
+        "range(len(cells))",
+    ),
 ]
 
 
@@ -820,6 +851,9 @@ def main():
         ap.error("--drift is also required for scheduler mutants")
     work = os.path.abspath(a.work)
     os.makedirs(work, exist_ok=True)
+    if "register-edit" in chosen:
+        # register_edit.py --ledger runs records.py from its own folder, so a mutant copy in work needs it beside it
+        shutil.copy2(os.path.join(os.path.dirname(os.path.abspath(a.register_edit)), "records.py"), work)
     plan = []
     for tool in chosen:
         mutants, path, suffix, harness, other = tools[tool]
