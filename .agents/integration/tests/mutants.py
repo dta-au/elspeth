@@ -323,6 +323,12 @@ MUT = [
 # clause has no mutant: both call sites only see rows whose state is not LANDED, so removing it changes no output.
 DRIFT_MUT = [
     (
+        "DM0 a name in prose registers a branch that holds commits off the line",
+        "D02b-branch-named-only-in-prose-with-commits-off-the-line-in-A",
+        "if not named(n) or prose_only:",
+        "if not named(n):",
+    ),
+    (
         "DM1 the delete-candidate site uses bare ancestry",
         "D22-backup-at-a-line-commit-is-not-a-delete-candidate",
         'if st in ("SUPERSEDED", "BACKUP") and landed:',
