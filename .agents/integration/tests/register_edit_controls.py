@@ -79,6 +79,7 @@ class Fixture:
         self.tool = tool
         self.env = dict(os.environ)
         self.env.pop("REGISTER_EDIT_TEST_HOLD", None)
+        self.env.pop("REGISTER_EDIT_TEST_TAMPER", None)
         self.output = []
 
     def write(self, text):
@@ -545,6 +546,129 @@ def _(fx):
             if child.poll() is None:
                 child.kill()
             fx.collect(child)
+
+
+SHA_TABLE = (
+    "## 2. Branches\n"
+    "| Branch | sha | State |\n"
+    "|---|---|---|\n"
+    "| fix/a | 1234567890 | FLYING |\n"
+    "| fix/b, fix/c | abcdef1234, 0987654321 | FLYING |\n"
+    "| fix/d | dfe52caf30 (local) | FLYING |\n"
+)
+LEDGER_START = b"# ledger\n"
+
+
+def sha_fixture(fx):
+    ledger = fx.dir / "LOG.md"
+    ledger.write_bytes(LEDGER_START)
+    return fx.write(SHA_TABLE), ledger
+
+
+def ledger_lines(ledger):
+    return ledger.read_bytes()[len(LEDGER_START) :].decode().splitlines()
+
+
+def ledgered(fx, ledger, *args, text="Z: edit"):
+    result = fx.run(*args, "--ledger", text, "--ledger-file", str(ledger))
+    lines = ledger_lines(ledger)
+    return result, lines
+
+
+def unchanged_both(fx, before, ledger, code, diagnostics, *args):
+    result, lines = ledgered(fx, ledger, *args)
+    same = fx.file.read_bytes() == before
+    ok = result.returncode == code and same and lines == [] and all(part in result.stderr for part in diagnostics)
+    return ok, f"exit={result.returncode}, register unchanged={same}, ledger lines={len(lines)}, stderr={result.stderr.strip()[-160:]!r}"
+
+
+@case("RE27-ledger-after-read-back")
+def _(fx):
+    before, ledger = sha_fixture(fx)
+    result, lines = ledgered(fx, ledger, "set", "--key", "fix/a", "--column", "State", "--value", "READY", text="Z: fix/a READY")
+    expected = before.replace(b"| fix/a | 1234567890 | FLYING |", b"| fix/a | 1234567890 | READY |")
+    same = fx.file.read_bytes() == expected
+    one = len(lines) == 1 and lines[0].endswith("] Z: fix/a READY")
+    return result.returncode == 0 and same and one, f"exit={result.returncode}, expected bytes={same}, ledger={lines!r}"
+
+
+@case("RE28-read-back-mismatch-is-not-ledgered")
+def _(fx):
+    before, ledger = sha_fixture(fx)
+    fx.env["REGISTER_EDIT_TEST_TAMPER"] = "planted\n"
+    result, lines = ledgered(fx, ledger, "set", "--key", "fix/a", "--column", "State", "--value", "READY")
+    written = fx.file.read_bytes() != before
+    ok = result.returncode == 4 and written and lines == [] and "NOT ledgered" in result.stderr and "do not re-run" in result.stderr
+    return ok, f"exit={result.returncode}, register written={written}, ledger lines={len(lines)}, stderr={result.stderr.strip()[-160:]!r}"
+
+
+@case("RE29-decorated-sha-refused")
+def _(fx):
+    before, ledger = sha_fixture(fx)
+    checks = [
+        ("set", "--key", "fix/a", "--column", "sha", "--value", "0a48f84ac9 (was 4984675e08)"),
+        ("set", "--key", "fix/a", "--column", "sha", "--value", "0A48F84AC9"),
+        ("add", "--after", "fix/a", "--cell", "Branch=fix/e", "--cell", "sha=abc1234 local", "--cell", "State=FLYING"),
+        ("rewrite", "--line", "4", "--key", "fix/a", "--cell", "Branch=fix/a", "--cell", "sha=1234567890 x", "--cell", "State=FLYING"),
+    ]
+    for args in checks:
+        ok, why = unchanged_both(fx, before, ledger, 3, ("column 'sha'",), *args)
+        if not ok:
+            return ok, f"{args[0]} {args[-1]!r}: {why}"
+    # a pipe never reaches the register or the ledger either
+    return unchanged_both(fx, before, ledger, 2, ("no pipe",), "set", "--key", "fix/a", "--column", "sha", "--value", "0a48f84ac9 | x")
+
+
+@case("RE30-plain-sha-and-dash-accepted")
+def _(fx):
+    _before, ledger = sha_fixture(fx)
+    steps = [
+        ("set", "--key", "fix/a", "--column", "sha", "--value", "0a48f84ac9"),
+        ("set", "--key", "fix/a", "--column", "sha", "--value", "—"),
+        # a row whose sha cell already holds a decoration: other cells still edit, and rewrite keeps the old cell
+        ("set", "--key", "fix/d", "--column", "State", "--value", "PARKED"),
+        ("rewrite", "--line", "6", "--key", "fix/d", "--cell", "Branch=fix/d", "--cell", "sha=dfe52caf30 (local)", "--cell", "State=KEEP"),
+        ("add", "--after", "fix/d", "--cell", "Branch=fix/e, fix/f", "--cell", "sha=abc1234, def5678", "--cell", "State=FLYING"),
+    ]
+    for count, args in enumerate(steps, 1):
+        result, lines = ledgered(fx, ledger, *args, text=f"Z: step {count}")
+        if result.returncode != 0 or len(lines) != count:
+            return (
+                False,
+                f"{args[0]} {args[-1]!r}: exit={result.returncode}, ledger lines={len(lines)}, stderr={result.stderr.strip()[-160:]!r}",
+            )
+    text = fx.file.read_text()
+    ok = (
+        "| fix/a | — | FLYING |" in text
+        and "| fix/d | dfe52caf30 (local) | KEEP |" in text
+        and "| fix/e, fix/f | abc1234, def5678 | FLYING |" in text
+    )
+    return ok, f"final rows as expected={ok}"
+
+
+@case("RE31-ledger-refusals-before-the-write")
+def _(fx):
+    before, ledger = sha_fixture(fx)
+    set_a = ("set", "--key", "fix/a", "--column", "State", "--value", "READY")
+    for extra, needle in (
+        (("--ledger", "Z: x"), "given together"),
+        (("--ledger-file", str(ledger)), "given together"),
+        (("--ledger", "Z: x", "--ledger-file", str(fx.dir / "missing.md")), "existing regular file"),
+        (("--ledger", "", "--ledger-file", str(ledger)), "one line"),
+    ):
+        result = fx.run(*set_a, *extra)
+        same = fx.file.read_bytes() == before and ledger.read_bytes() == LEDGER_START
+        if result.returncode != 2 or not same or needle not in result.stderr:
+            return False, f"{extra!r}: exit={result.returncode}, unchanged={same}, stderr={result.stderr.strip()[-160:]!r}"
+    return True, "4 refusals, exit 2, register and ledger unchanged"
+
+
+@case("RE32-sha-count-matches-branch-names")
+def _(fx):
+    before, ledger = sha_fixture(fx)
+    return unchanged_both(
+        fx, before, ledger, 3, ("2 Branch names",), "set", "--key", "fix/b, fix/c", "--column", "sha", "--value", "abcdef1234"
+    )
 
 
 def main():
