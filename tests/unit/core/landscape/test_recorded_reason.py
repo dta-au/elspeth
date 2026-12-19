@@ -224,6 +224,58 @@ def test_depth_marker_path_scrubs_nested_mapping_key() -> None:
     assert node == {"__evidence_redacted__": "depth", "path": f"/outer/{_REDACTED_PATH_SEGMENT}" + "/0" * 31}
 
 
+@pytest.mark.parametrize(
+    ("limit", "container"),
+    [
+        pytest.param("width", list(range(513)), id="width"),
+        pytest.param("depth", np.zeros((1,) * 31), id="depth"),
+        pytest.param("budget", np.zeros((100, 100)), id="budget"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("key", "recorded_key", "path_segment"),
+    [
+        pytest.param(_CREDENTIAL_URL_KEY, REDACTED_CREDENTIAL_TEXT, _REDACTED_PATH_SEGMENT, id="secret"),
+        pytest.param("items/a~b", "items/a~b", "items~1a~0b", id="ordinary"),
+    ],
+)
+def test_nested_marker_path_scrubs_mapping_key(limit: str, container: Any, key: str, recorded_key: str, path_segment: str) -> None:
+    reason: Any = {"reason": "api_error", "outer": {key: container}}
+    recorded = record_transform_reason(reason)
+    assert "hunter2pass" not in recorded.text
+    assert json.loads(recorded.text)["outer"] == {
+        recorded_key: {"__evidence_redacted__": limit, "path": f"/outer/{path_segment}"},
+    }
+
+
+def test_marker_below_frozenset_points_to_set() -> None:
+    reason: Any = {"reason": "api_error", "items": frozenset({tuple(range(513))})}
+    details = audit.read_transform_verdict(record_transform_reason(reason).text)
+    assert details["items"] == [{"__evidence_redacted__": "width", "path": "/items"}]
+
+
+def test_redacted_key_collision_with_marker_records_diagnostic() -> None:
+    reason: Any = {
+        "reason": "api_error",
+        _CREDENTIAL_URL_KEY: "first",
+        "https://bob:otherpass@example.invalid/x": "second",
+        "items": list(range(513)),
+    }
+    assert audit.read_transform_verdict(record_transform_reason(reason).text) == {
+        "__non_canonical__": True,
+        "representation": "unavailable",
+        "serialization_error": "EvidenceKeyCollision: detail withheld",
+        "reason": "api_error",
+    }
+
+
+def test_marker_path_over_limit_is_null() -> None:
+    key = "a-" * 1000
+    reason: Any = {"reason": "api_error", key: list(range(513))}
+    details = audit.read_transform_verdict(record_transform_reason(reason).text)
+    assert details[key] == {"__evidence_redacted__": "width", "path": None}
+
+
 @pytest.mark.parametrize("nested", [False, True], ids=["root", "nested"])
 def test_reserved_evidence_marker(nested: bool) -> None:
     marker = {"__evidence_redacted__": "width", "path": "/items"}

@@ -28,13 +28,18 @@ from elspeth.core.canonical import canonical_json
 _MAX_WIDTH = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_width
 _MAX_NODES = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_nodes
 _MAX_DEPTH = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_depth
+_MAX_MARKER_PATH_LENGTH = 1024
 
 type _Value = None | str | bool | int | float | Decimal | bytes | date | time | UUID | np.generic | list[_Value] | dict[str, _Value]
-type _Path = tuple[str | int, ...]
+type _Path = tuple[str | int | None, ...]
 
 
-class _EvidenceBudgetExceeded(ValueError):
+class EvidenceBudgetExceeded(ValueError):
     """Even counting each redacted subtree once, the reason exceeds the node limit."""
+
+
+class EvidenceKeyCollision(ValueError):
+    """Credential redaction merged distinct keys in an evidence mapping."""
 
 
 @dataclass(frozen=True)
@@ -45,6 +50,9 @@ class _Marker:
     def render(self) -> dict[str, Any]:
         parts: list[str] = []
         for segment in self.path:
+            if segment is None:
+                # Set members have no stable index after redaction and sorting.
+                break
             if isinstance(segment, str):
                 # Use the same key classification as the evidence mapping.
                 scrubbed = scrub_credential_material({segment: None})
@@ -53,8 +61,11 @@ class _Marker:
                 parts.append(f"/{escaped}")
             else:
                 parts.append(f"/{segment}")
+        pointer = "".join(parts)
         # Scrub the complete pointer as text outside the evidence limits.
-        return scrub_payload_for_audit({"__evidence_redacted__": self.limit, "path": "".join(parts)})
+        return scrub_payload_for_audit(
+            {"__evidence_redacted__": self.limit, "path": pointer if len(pointer) <= _MAX_MARKER_PATH_LENGTH else None}
+        )
 
 
 class _SetItems(list[_Value]):
@@ -73,7 +84,8 @@ def _finish(original: Any, scrubbed: Any) -> Any:
             scrubbed.sort(key=canonical_json)
     elif type(scrubbed) is dict:
         # The scrubber preserves insertion order, but may redact keys.
-        # A collision cannot be paired with the original. Use the fallback.
+        if len(original) != len(scrubbed):
+            raise EvidenceKeyCollision
         for child, key in zip(original.values(), scrubbed, strict=True):
             scrubbed[key] = _finish(child, scrubbed[key])
     return scrubbed
@@ -106,9 +118,7 @@ class _Evidence:
                 raise TransformEvidenceViolation("Reserved transform evidence marker")
             return self._marker("width", path)
         result = {}
-        for index, (key, value) in enumerate(pairs):
-            if index >= _MAX_WIDTH:
-                return self._marker("width", path)
+        for key, value in pairs:
             name = _key(key)
             if name == "__evidence_redacted__":
                 raise TransformEvidenceViolation("Reserved transform evidence marker")
@@ -142,7 +152,7 @@ class _Evidence:
             raise TransformEvidenceViolation("Cycle in transform evidence")
         self.remaining -= 1
         if self.remaining < 0:
-            raise _EvidenceBudgetExceeded
+            raise EvidenceBudgetExceeded
         if depth > _MAX_DEPTH:
             return self._marker("depth", path)
         if value is pd.NA or value is pd.NaT:
@@ -162,11 +172,11 @@ class _Evidence:
                 if has_base(value, container):
                     if container.__len__(value) > _MAX_WIDTH:
                         return self._marker("width", path)
-                    items = [self.visit(child, depth + 1, (*path, i)) for i, child in enumerate(container.__iter__(value))]
                     if container is set or container is frozenset:
                         self.needs_finish = True
-                        return _SetItems(items)
-                    return items
+                        member_path = (*path, None)
+                        return _SetItems(self.visit(child, depth + 1, member_path) for child in container.__iter__(value))
+                    return [self.visit(child, depth + 1, (*path, i)) for i, child in enumerate(container.__iter__(value))]
             if has_base(value, np.ndarray):
                 return self._array(value, depth, path)
             return _leaf(value)

@@ -26,7 +26,12 @@ from elspeth.contracts.errors import AuditIntegrityError, RecordedReason, Transf
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.hashing import canonical_json_loads, repr_hash
 from elspeth.core.canonical import canonical_json, stable_hash
-from elspeth.core.landscape.data_flow.transform_evidence import _EvidenceBudgetExceeded, has_base, scrub_transform_evidence
+from elspeth.core.landscape.data_flow.transform_evidence import (
+    EvidenceBudgetExceeded,
+    EvidenceKeyCollision,
+    has_base,
+    scrub_transform_evidence,
+)
 
 __all__ = [
     "canonical_or_recorded_error_details_json",
@@ -79,7 +84,8 @@ def canonical_or_recorded_json(data: Any) -> str:
 
 
 _DIAGNOSTICS = {
-    _EvidenceBudgetExceeded: "EvidenceBudgetExceeded: detail withheld",
+    EvidenceBudgetExceeded: "EvidenceBudgetExceeded: detail withheld",
+    EvidenceKeyCollision: "EvidenceKeyCollision: detail withheld",
     rfc8785.IntegerDomainError: "IntegerDomainError: integer outside JSON range",
     rfc8785.FloatDomainError: "FloatDomainError: number outside JSON range",
     rfc8785.CanonicalizationError: "CanonicalizationError: unsupported JSON value",
