@@ -26,6 +26,7 @@ from uuid import UUID
 import pytest
 from litellm import ModelResponse
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus, ToolContractDialect
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptLedTo,
@@ -724,6 +725,7 @@ async def test_protocol_refusal_confirms_delivery_without_admitting_reply(tmp_pa
             b"name,score\nada,42\n",
             "text/csv",
             session_operation_context=custody.session_operation_context,
+            origin=UserRequest(),
         )
         completion = _ScriptedCompletion(
             _response_with_call_id("read-page", "get_blob_content", {"blob_id": str(blob.id)}),
