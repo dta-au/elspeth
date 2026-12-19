@@ -153,6 +153,24 @@ PINS = (
 )
 
 
+def worktree_register(repo):
+    """The lane's WORKTREE-REGISTER.md as branch-drift reads it, generated from the repo's own linked worktrees so
+    that it always matches them (drift's section W is then empty unless a case edits it)."""
+    rows = ["## Worktrees", "", "| Tree | Path | HEAD | Branch | Note |", "|---|---|---|---|---|"]
+    for block in git(repo, "worktree", "list", "--porcelain").split("\n\n")[1:]:
+        fields = dict(f.partition(" ")[::2] for f in block.splitlines() if f)
+        if "worktree" not in fields or "prunable" in fields:
+            continue
+        sha, note, branch = fields["HEAD"], "-", "DETACHED"
+        if "detached" in fields:
+            n = int(git(repo, "rev-list", "--count", sha, "--not", "--branches", "--remotes", "--tags"))
+            note = f"HOLDS {n} commit(s)" if n else "-"
+        else:
+            branch = fields["branch"].removeprefix("refs/heads/")
+        rows.append(f"| {os.path.basename(fields['worktree'])} | {fields['worktree']} | {sha[:10]} | {branch} | {note} |")
+    return "\n".join(rows) + "\n"
+
+
 class Case:
     def __init__(self, name):
         self.name = name
@@ -177,11 +195,20 @@ class Case:
         self.wpreg = WPREG
         self.pins = PINS
         self.reg_text = None
+        self.wtreg_edit = None  # a function applied to the generated WORKTREE-REGISTER.md
+        self.wtreg_omit = False  # True: the lane has no WORKTREE-REGISTER.md
         self.runs = os.path.join(self.dir, "runs")
 
     def materialise(self):
         write(os.path.join(self.lane, "BRANCH-REGISTER.md"), self.reg_text or branch_register(self.tips, **self.reg_kw))
         write(os.path.join(self.lane, "WP-REGISTER.md"), self.wpreg)
+        wreg = os.path.join(self.lane, "WORKTREE-REGISTER.md")
+        if self.wtreg_omit:
+            if os.path.exists(wreg):
+                os.remove(wreg)
+        else:
+            text = worktree_register(self.repo)
+            write(wreg, self.wtreg_edit(text) if self.wtreg_edit else text)
         for f, t in self.side.items():
             p = os.path.join(self.lane, "scheduler", f)
             if t is None:
@@ -1333,6 +1360,30 @@ def _(c):
     kept = _lane_file(c, "ALERTS.tsv") == alerts1
     ok = rc1 == 0 and "no result yet" not in rep1 and rc2 == 3 and crashed and stub and lr2.get("exit", 0) is None and kept
     return ok, f"rc={rc1},{rc2} crashed={crashed} stub={stub} last-run exit={lr2.get('exit', 'absent')} alerts kept={kept}"
+
+
+@case("K95-drift-W-entry-folds-as-an-alert")
+def _(c):
+    # the landing worktree has no WORKTREE-REGISTER row: drift's section W reports it; the scheduler must alert
+    c.wtreg_edit = lambda t: "\n".join(row for row in t.split("\n") if not row.startswith("| land |"))
+    rc = c.run()
+    w = sorted(k for k in c.alerts if k.startswith("DRIFT-W"))
+    return rc == 1 and w == ["DRIFT-W:land"], f"rc={rc} W={w} open={c.open_keys()}"
+
+
+@case("K96-registered-worktrees-give-no-W-alert")
+def _(c):
+    rc = c.run()
+    w = sorted(k for k in c.alerts if k.startswith("DRIFT-W"))
+    return rc == 0 and w == [] and "INCOMPLETE" not in c.out, f"rc={rc} W={w} out={c.out[-200:]!r}"
+
+
+@case("K97-no-worktree-register-is-incomplete")
+def _(c):
+    c.wtreg_omit = True
+    rc = c.run()
+    ok = rc == 3 and "INCOMPLETE [drift]" in c.out and "WORKTREE-REGISTER.md is missing" in c.out
+    return ok, f"rc={rc} out={c.out[-300:]!r}"
 
 
 def main():
