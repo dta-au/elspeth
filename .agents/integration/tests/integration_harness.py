@@ -15,6 +15,7 @@ DRIFT = os.path.join(TOOLS, "branch-drift.sh")
 CHECKINS = os.path.join(TOOLS, "checkins.py")
 REGISTER_EDIT = os.path.join(TOOLS, "register_edit.py")
 VERBATIM_SCAN = os.path.join(TOOLS, "verbatim_scan.py")
+ROLECHECK = os.path.join(TOOLS, "rolecheck.py")
 VERDICTS = ("PASS", "FAIL", "KILLED", "SURVIVED", "BAD-MUTANT", "KILLED-BY-CRASH")
 
 

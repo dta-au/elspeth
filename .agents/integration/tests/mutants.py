@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Mutants of scheduler.py, branch-drift.sh, checkins.py, register_edit.py and verbatim_scan.py, each with a control case.
-  mutants.py [--tool TOOL] [--scheduler PATH] [--drift PATH] [--checkins PATH] [--register-edit PATH] [--verbatim-scan PATH] --work DIR [--only MUTANT]
+"""Mutants of scheduler.py, branch-drift.sh, checkins.py, register_edit.py, verbatim_scan.py and rolecheck.py, each with a control case.
+  mutants.py [--tool TOOL] [--scheduler PATH] [--drift PATH] [--checkins PATH] [--register-edit PATH] [--verbatim-scan PATH] [--rolecheck PATH] [--work DIR] [--only MUTANT]
   mutants.py --list
-Give the paths for the tools under test (all five by default). Scheduler mutants also need --drift.
+Give the paths for the tools under test (all six by default). Scheduler mutants also need --drift.
+Supply --work unless listing mutants or running --tool rolecheck alone, which can use a temporary directory.
 A mutant whose anchor is not found exactly once counts as NOT killed (BAD-MUTANT), and so does a kill where the tool
 crashed (KILLED-BY-CRASH): only a wrong answer is a kill. A crash is read from the harness's "tool crashed:" line,
 which the harness takes from the WHOLE output of every run in the case (a Python traceback, a compile error or the
@@ -14,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CRASH = ("tool crashed:", "harness error")  # printed by the control harnesses; see the module docstring
@@ -1010,6 +1012,37 @@ VERBATIM_SCAN_MUT = [
 ]
 
 
+# (name, control case in rolecheck_controls.py, anchor in rolecheck.py, replacement)
+ROLECHECK_MUT = [
+    (
+        "RCM01 first shape wins",
+        "RC05-newest-wins",
+        'if isinstance(record, dict) and record.get("type") == "api-request-shape":',
+        'if system is None and isinstance(record, dict) and record.get("type") == "api-request-shape":',
+    ),
+    ("RCM02 any line suffices", "RC05-newest-wins", "ok = all(present)", "ok = any(present)"),
+    ("RCM03 new-only check skipped", "RC03-stale-session", "if old is not None:", "if False:"),
+    ("RCM04 new-only verdict inverted", "RC01-positive", "hits == len(new_only)", "hits != len(new_only)"),
+    ("RCM05 shared lines counted as additions", "RC03-stale-session", "if line not in old", "if line in old"),
+    ("RCM06 additions alone suffice", "RC10-privacy", "ok = ok and hits", "ok = hits"),
+    ("RCM07 threshold too high", "RC12-threshold", "len(text) >= 20", "len(text) > 20"),
+    ("RCM08 threshold too low", "RC12-threshold", "len(text) >= 20", "len(text) >= 19"),
+    ("RCM09 system whitespace left intact", "RC11-whitespace", r'flat = re.sub(r"\s+", " ", system)', "flat = system"),
+    ("RCM10 role whitespace left intact", "RC11-whitespace", 'text = " ".join(raw.split())', "text = raw"),
+    ("RCM11 current exits one", "RC01-positive", "return 0 if ok else 1", "return 1"),
+    ("RCM12 missing lines exit zero", "RC02-negative", "return 0 if ok else 1", "return 0"),
+    ("RCM13 bad input exits one", "RC06-no-shape", "return 2\n    flat =", "return 1\n    flat ="),
+    (
+        "RCM14 malformed middle line skipped",
+        "RC08-malformed-middle",
+        'raise ValueError(f"malformed JSON at line {number}") from None',
+        "continue",
+    ),
+    ("RCM15 incomplete final line rejected", "RC09-malformed-last", "if next(stream, None) is not None:", "if True:"),
+    ("RCM16 missing text disclosed", "RC10-privacy", "if missing:", "if missing:\n        print(role[missing[0] - 1], file=sys.stderr)"),
+]
+
+
 def run_one(name, case, anchor, repl, src, suffix, harness, tool_flag, other, work):
     """Mutate one copy of the tool, run its one control case, and report KILLED / SURVIVED / BAD-MUTANT."""
     tag = name.split()[0]
@@ -1037,11 +1070,12 @@ def main():
     ap.add_argument("--checkins")
     ap.add_argument("--register-edit")
     ap.add_argument("--verbatim-scan")
+    ap.add_argument("--rolecheck")
     ap.add_argument("--work")
     ap.add_argument("--only", default=None)
     ap.add_argument(
         "--tool",
-        choices=("scheduler", "drift", "checkins", "register-edit", "verbatim-scan"),
+        choices=("scheduler", "drift", "checkins", "register-edit", "verbatim-scan", "rolecheck"),
         default=None,
         help="only this tool's mutants",
     )
@@ -1053,6 +1087,7 @@ def main():
         "checkins": (CHECKINS_MUT, a.checkins, ".py", "checkins_controls.py", []),
         "register-edit": (REGISTER_EDIT_MUT, a.register_edit, ".py", "register_edit_controls.py", []),
         "verbatim-scan": (VERBATIM_SCAN_MUT, a.verbatim_scan, ".py", "verbatim_scan_controls.py", []),
+        "rolecheck": (ROLECHECK_MUT, a.rolecheck, ".py", "rolecheck_controls.py", []),
     }
     chosen = (a.tool,) if a.tool else tuple(tools)
     if a.list:
@@ -1060,6 +1095,14 @@ def main():
             for m in tools[tool][0]:
                 print(m[0].split()[0])
         return 0
+    if a.tool == "rolecheck" and a.work is None:
+        with tempfile.TemporaryDirectory(prefix="rolecheck-", dir=os.environ.get("TMPDIR") or ".") as work:
+            a.work = work
+            return run_selected(ap, a, tools, chosen)
+    return run_selected(ap, a, tools, chosen)
+
+
+def run_selected(ap, a, tools, chosen):
     if not a.work:
         ap.error("--work is required unless --list")
     for tool in chosen:
