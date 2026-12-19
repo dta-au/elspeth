@@ -7,8 +7,10 @@ from uuid import UUID
 
 import pytest
 
+from elspeth.contracts.composer_planner_audit import ComposerPlannerAttemptLedTo, ComposerPlannerAttemptOutcome, ComposerPlannerCode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.audit import BufferingRecorder, begin_dispatch, finish_plugin_crash
+from elspeth.web.composer.pipeline_planner import _RESPONSE_REREQUEST_BUDGET, PipelinePlannerError, _malformed_response_notice
 from elspeth.web.composer.private_diagnostic_facts import capture_failure_facts, capture_received_response
 from tests.unit.web.composer.test_pipeline_planner import _pipeline, _plan, _response, _ScriptedCompletion
 from tests.unit.web.composer.test_pipeline_planner_protocol_rejections import _cut_off_response
@@ -284,10 +286,18 @@ async def test_received_arguments_survive_pre_admission_refusal(tmp_path, tool_c
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
         assert json.loads(recorder.llm_calls[-1].private_diagnostics[0].result_canonical)["disposition"] == "admitted_receipt"
     else:
-        from elspeth.web.composer.pipeline_planner import PipelinePlannerError
-
-        with pytest.raises(PipelinePlannerError):
+        try:
             await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+        except PipelinePlannerError:
+            assert len(completion.requests) == 2, "Planner stopped before re-requesting"
+            raise
+        assert len(completion.requests) == 2
+        assert completion.requests[1]["messages"][-1] == {"role": "user", "content": _malformed_response_notice()}
+        first_attempt, second_attempt = recorder.planner_attempts
+        assert first_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+        assert first_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+        assert second_attempt.outcome is ComposerPlannerAttemptOutcome.ACCEPTED
+        assert second_attempt.led_to is ComposerPlannerAttemptLedTo.DONE
     received = recorder.llm_calls[0].private_diagnostics
     assert len(received) == (1 if refusal == "length" else 2)
     assert len({item.evidence_id for item in received}) == len(received)
@@ -296,6 +306,45 @@ async def test_received_arguments_survive_pre_admission_refusal(tmp_path, tool_c
         assert received[0].arguments_canonical is None
     else:
         assert json.loads(received[0].arguments_canonical) == authored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["duplicate", "malformed"])
+async def test_received_arguments_survive_response_rerequest_exhaustion(tmp_path, tool_context, refusal):
+    authored = {"pipeline": _pipeline(tmp_path)}
+    bad_reply = _response(("emit_pipeline_proposal", authored), ("list_sources", {}))
+    calls = bad_reply.choices[0].message.tool_calls
+    if refusal == "duplicate":
+        calls[1].id = calls[0].id
+    else:
+        calls[0].function.arguments = '{"pipeline":'
+    request_count = 1 + _RESPONSE_REREQUEST_BUDGET
+    completion = _ScriptedCompletion(*([bad_reply] * (request_count + 1)))
+    recorder = BufferingRecorder()
+
+    with pytest.raises(PipelinePlannerError) as caught:
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+
+    assert caught.value.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+    assert len(completion.requests) == request_count
+    received = recorder.llm_calls[0].private_diagnostics
+    assert len(received) == 2
+    assert len({item.evidence_id for item in received}) == 2
+    assert all(json.loads(item.result_canonical)["disposition"] == "received_not_admitted" for item in received)
+    if refusal == "malformed":
+        assert received[0].arguments_canonical is None
+    else:
+        assert json.loads(received[0].arguments_canonical) == authored
+    assert received[1].arguments_canonical == "{}"
+
+    attempts = recorder.planner_attempts
+    assert len(attempts) == request_count
+    assert all(attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE for attempt in attempts)
+    assert all(attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE for attempt in attempts[:-1])
+    assert attempts[-1].led_to is ComposerPlannerAttemptLedTo.TERMINAL
+
+    notice = {"role": "user", "content": _malformed_response_notice()}
+    assert [request["messages"].count(notice) for request in completion.requests] == list(range(request_count))
 
 
 def test_benign_failure_causes_remain_distinguishable_without_public_expansion():

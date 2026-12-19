@@ -7069,80 +7069,6 @@ async def test_settlement_cancellation_after_success_carries_both_planner_eviden
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "response",
-    [
-        _Response(choices=[], usage=_planner_usage()),
-        _Response(choices=[_Choice(message=None)], usage=_planner_usage()),  # type: ignore[arg-type]
-        # NOTE: the no-tool-call shape (content=None, tool_calls=None) left
-        # this matrix when the loop gained the bounded prose nudge — see
-        # test_empty_reply_gets_bounded_nudge_then_converges and
-        # test_empty_replies_exhaust_nudge_budget_then_terminate_malformed.
-        _Response(
-            choices=[_Choice(message=_Message(content=None, tool_calls=[_ToolCall(id="x", function=None)]))],
-            usage=_planner_usage(),
-        ),
-        _Response(
-            choices=[_Choice(message=_Message(content=None, tool_calls=[_ToolCall(id="x", function=_Function("", "{}"))]))],
-            usage=_planner_usage(),
-        ),
-        _Response(
-            choices=[_Choice(message=_Message(content=None, tool_calls=[_ToolCall(id="x", function=_Function("list_sources", 3))]))],
-            usage=_planner_usage(),
-        ),
-        _Response(
-            choices=[_Choice(message=_Message(content=None, tool_calls=[_ToolCall(id="x", function=_Function("list_sources", "{"))]))],
-            usage=_planner_usage(),
-        ),
-        _Response(
-            choices=[_Choice(message=_Message(content=None, tool_calls=[_ToolCall(id="x", function=_Function("list_sources", "[]"))]))],
-            usage=_planner_usage(),
-        ),
-        _response(("emit_pipeline_proposal", {"pipeline": {}}), ("emit_pipeline_proposal", {"pipeline": {}})),
-        # NOTE: the terminal-sibling shape (emit_pipeline_proposal batched with
-        # a discovery call) left this matrix when it became a repairable
-        # protocol rejection — see
-        # test_pipeline_planner_protocol_rejections.py::test_terminal_batched_with_discovery_*.
-    ],
-    ids=[
-        "choices",
-        "message",
-        "function",
-        "name",
-        "arguments-type",
-        "arguments-json",
-        "arguments-object",
-        "multiple-terminal",
-    ],
-)
-async def test_malformed_provider_tool_call_matrix_fails_without_dispatch(
-    tmp_path: Path,
-    tool_context: ToolContext,
-    response: _Response,
-) -> None:
-    completion = _ScriptedCompletion(response)
-    recorder = BufferingRecorder()
-    with pytest.raises(PipelinePlannerError):
-        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
-    assert len(recorder.llm_calls) == 1
-    audit = recorder.llm_calls[0]
-    sent = completion.requests[0]
-    assert audit.status.value == "malformed_response"
-    assert audit.messages_hash == stable_hash(sent["messages"])
-    assert audit.tools_spec_hash == stable_hash(sent["tools"])
-    assert audit.prompt_tokens == response.usage.get("prompt_tokens")
-    assert audit.completion_tokens == response.usage.get("completion_tokens")
-    assert audit.total_tokens == response.usage.get("total_tokens")
-    assert audit.provider_cost == response.usage["cost"]
-    assert audit.max_completion_tokens_requested == 800
-    assert audit.planner_policy_hash == _budget().audit_hash
-    assert audit.planner_call_ordinal == 1
-    assert audit.error_class == "PipelinePlannerError"
-    assert audit.error_message == "MALFORMED_RESPONSE"
-    assert recorder.invocations == ()
-
-
-@pytest.mark.asyncio
 async def test_terminal_cannot_replace_server_base_and_proposal_is_created_once(
     tmp_path: Path,
     tool_context: ToolContext,
@@ -7241,7 +7167,7 @@ async def test_planner_blob_pages_require_owned_admitted_delivery(tmp_path: Path
                 max_cumulative_provider_cost=Decimal("0.015") if delivery == "cost_refused" else Decimal("1"),
             )
             if delivery in ("cost_refused", "malformed"):
-                with pytest.raises(PipelinePlannerError):
+                with pytest.raises(PipelinePlannerError) as caught:
                     await _plan(
                         tmp_path=tmp_path,
                         tool_context=tool_context,
@@ -7252,6 +7178,13 @@ async def test_planner_blob_pages_require_owned_admitted_delivery(tmp_path: Path
                         budget=budget,
                         turn_evidence=evidence,
                     )
+                if delivery == "malformed":
+                    assert caught.value.planner_code is ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED
+                    malformed_attempt = recorder.planner_attempts[-1]
+                    assert malformed_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+                    assert malformed_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+                else:
+                    assert caught.value.planner_code is ComposerPlannerCode.COST_CAP_EXCEEDED
             else:
                 await _plan(
                     tmp_path=tmp_path,
@@ -7363,8 +7296,12 @@ async def test_planner_inspect_source_metadata_reaches_actual_end_only_after_del
                 "intent": intent,
             }
             if delivery == "malformed":
-                with pytest.raises(PipelinePlannerError):
+                with pytest.raises(PipelinePlannerError) as caught:
                     await _plan(**arguments)
+                assert caught.value.planner_code is ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED
+                malformed_attempt = recorder.planner_attempts[-1]
+                assert malformed_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+                assert malformed_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
             else:
                 await _plan(**arguments)
             assert len(completion.requests) == 2
@@ -10359,38 +10296,36 @@ async def test_empty_reply_overrun_engages_the_hatch_when_available(
 
 
 @pytest.mark.asyncio
-async def test_malformed_tool_call_arguments_stay_fatal(
+async def test_malformed_tool_call_exhaustion_preserves_physical_and_semantic_audit(
     tmp_path: Path,
     tool_context: ToolContext,
 ) -> None:
-    """Genuinely malformed output (non-prose) keeps the immediate terminal.
-
-    The nudge covers only the no-tool-call class; a tool call whose
-    arguments are not strict JSON is provider/model breakage, not thinking
-    aloud, and dies MALFORMED_RESPONSE on the spot exactly as before.
-    """
     bad_call = _ToolCall(id="call-1", function=_Function(name="list_sources", arguments="{not json"))
-    completion = _ScriptedCompletion(
-        _Response(
-            choices=[_Choice(message=_Message(content=None, tool_calls=[bad_call]))],
-            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
-        )
-    )
+    malformed = _Response(choices=[_Choice(message=_Message(content=None, tool_calls=[bad_call]))], usage=_planner_usage())
+    completion = _ScriptedCompletion(malformed, malformed, malformed)
 
     recorder = BufferingRecorder()
     with pytest.raises(PipelinePlannerError) as excinfo:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
     assert type(excinfo.value.code) is str and excinfo.value.code == "MALFORMED_RESPONSE"
-    assert len(completion.requests) == 1
-    (call,) = recorder.llm_calls
-    assert type(call.error_message) is str and call.error_message == "MALFORMED_RESPONSE"
-    (attempt,) = recorder.planner_attempts
-    assert attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
-    assert attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
-    assert attempt.led_to is ComposerPlannerAttemptLedTo.TERMINAL
-    assert attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
-    assert excinfo.value.planner_attempts == (attempt,)  # type: ignore[attr-defined]
+    assert len(completion.requests) == 3
+    assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2, 3]
+    assert all(call.status is ComposerLLMCallStatus.MALFORMED_RESPONSE for call in recorder.llm_calls)
+    assert all(type(call.error_message) is str and call.error_message == "MALFORMED_RESPONSE" for call in recorder.llm_calls)
+    attempts = recorder.planner_attempts
+    assert [attempt.ordinal for attempt in attempts] == [1, 2, 3]
+    assert [attempt.planner_call_ordinal for attempt in attempts] == [1, 2, 3]
+    assert [attempt.led_to for attempt in attempts] == [
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.TERMINAL,
+    ]
+    for attempt in attempts:
+        assert attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
+        assert attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+        assert attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+    assert excinfo.value.__dict__["planner_attempts"] == attempts
 
 
 @pytest.mark.asyncio

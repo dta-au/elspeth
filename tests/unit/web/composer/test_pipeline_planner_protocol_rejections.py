@@ -1,26 +1,32 @@
 """Planner response-protocol rejections that must stay classified and repairable.
 
-Covers three parser/loop classification seams in ``pipeline_planner``:
+Covers parser/loop classification seams in ``pipeline_planner``:
 
 * over-cap tool batches report ``TOOL_CALLS_EXHAUSTED`` (not a provider fault);
 * a terminal proposal batched with discovery calls is a repairable protocol
   rejection that closes the tool protocol and charges the repair budget;
 * a tool call cut off by the provider's own output limit below the configured
-  completion cap (``finish_reason='length'``) is repaired as a truncation.
+  completion cap (``finish_reason='length'``) is repaired as a truncation;
+* malformed responses are audited and re-requested within the budget shared
+  with unusable prose replies.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
+from uuid import UUID
 
 import pytest
 from litellm import ModelResponse
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus, ToolContractDialect
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptLedTo,
@@ -28,12 +34,32 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptPhase,
     ComposerPlannerCode,
 )
+from elspeth.contracts.errors import ComposerOwnedSettlementFailure
+from elspeth.core.canonical import stable_hash
+from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer import pipeline_planner
+from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner
 from elspeth.web.composer.audit import BufferingRecorder
-from elspeth.web.composer.pipeline_planner import PipelinePlannerError, _parse_response_tool_calls
+from elspeth.web.composer.pipeline_planner import (
+    PipelinePlannerError,
+    PlannerCustodyConfig,
+    PlannerOriginatingMessage,
+    _parse_response_tool_calls,
+)
+from elspeth.web.composer.protocol import ComposerAdmissionRefused
 from elspeth.web.composer.tools._common import ToolContext
+from elspeth.web.composer.turn_effects import TurnEvidence
+from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
+from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
+from elspeth.web.credential_scan import CredentialScanSurface
+from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.routes._helpers import freeform_planner_progress_reason
+from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer.test_pipeline_planner import (
+    _budget,
+    _Choice,
+    _custody,
+    _empty_state,
     _Function,
     _lifecycle,
     _Message,
@@ -42,7 +68,10 @@ from tests.unit.web.composer.test_pipeline_planner import (
     _planner_usage,
     _Response,
     _response,
+    _response_with_call_id,
     _ScriptedCompletion,
+    _session_context,
+    _text_response,
     _ToolCall,
 )
 
@@ -50,6 +79,30 @@ _HATCH_OVERRIDES = {
     "escape_hatch_model": "openrouter/advisor-under-test",
     "escape_hatch_provider": "openrouter",
 }
+
+
+@asynccontextmanager
+async def _planner_evidence(tmp_path: Path) -> AsyncIterator[tuple[TurnEvidence, PlannerOriginatingMessage, PlannerCustodyConfig]]:
+    engine, origin = await _session_context()
+    try:
+        with fenced_operation_context(engine, origin.session_id) as context:
+            evidence = TurnEvidence(
+                session_id=origin.session_id,
+                session_operation_context=context,
+                request_id=origin.message_id,
+                request=origin.content,
+                initial_state_id=None,
+                initial_state=_empty_state(),
+            )
+            custody = replace(
+                _custody(tmp_path),
+                session_engine=engine,
+                session_operation_context=context,
+                session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
+            )
+            yield evidence, origin, custody
+    finally:
+        engine.dispose()
 
 
 # --------------------------------------------------------------------------- #
@@ -217,18 +270,27 @@ async def test_terminal_batched_with_discovery_goes_to_hatch_when_budget_spent(
 
 
 @pytest.mark.asyncio
-async def test_hatch_turn_batching_terminal_with_discovery_reraises_the_original_exhaustion(
+@pytest.mark.parametrize(
+    "reply_kind", ["terminal-with-discovery", "malformed-json", "mixed-recovery", "malformed-recovery", "unreplayable-thinking"]
+)
+async def test_unusable_hatch_turn_reraises_the_original_exhaustion(
     tmp_path: Path,
     tool_context: ToolContext,
+    reply_kind: str,
 ) -> None:
-    """The advisor gets one shot: a batched terminal call on the hatch turn is final, not a repair.
+    """The advisor gets one shot at the puzzle, even when its reply is malformed."""
+    hatch_response = {
+        "terminal-with-discovery": _terminal_with_sibling(tmp_path),
+        "malformed-json": _cut_off_response(completion_tokens=640, finish_reason="tool_calls"),
+        "mixed-recovery": _response(("list_sources", {}), ("handoff_to_user", {"action": "park", "message": "Please pause."})),
+        "malformed-recovery": _malformed_recovery_response(),
+        "unreplayable-thinking": _native_thinking_with_invalid_wire_arguments(),
+    }[reply_kind]
+    completion = _ScriptedCompletion(_terminal_with_sibling(tmp_path), hatch_response)
+    model_overrides = dict(_HATCH_OVERRIDES)
+    if reply_kind == "unreplayable-thinking":
+        model_overrides["escape_hatch_tool_contract_dialect"] = ToolContractDialect.OPENAI_STRICT
 
-    The raised code alone cannot tell the arms apart — an ordinary-turn
-    fall-through would also end REPAIR_EXHAUSTED once the hatch is spent — so
-    the hatch attempt's own classification and the absence of any rejection
-    replies to the advisor's calls carry the assertion.
-    """
-    completion = _ScriptedCompletion(_terminal_with_sibling(tmp_path), _terminal_with_sibling(tmp_path))
     recorder = BufferingRecorder()
 
     with pytest.raises(PipelinePlannerError) as caught:
@@ -238,7 +300,7 @@ async def test_hatch_turn_batching_terminal_with_discovery_reraises_the_original
             completion=completion,
             recorder=recorder,
             repair_budget=0,
-            model_overrides=_HATCH_OVERRIDES,
+            model_overrides=model_overrides,
         )
 
     assert caught.value.code == "REPAIR_EXHAUSTED"
@@ -256,20 +318,551 @@ async def test_hatch_turn_batching_terminal_with_discovery_reraises_the_original
 
 
 @pytest.mark.asyncio
-async def test_two_terminal_calls_in_one_turn_stay_malformed(
-    tmp_path: Path,
-    tool_context: ToolContext,
+@pytest.mark.parametrize("hatch", [False, True], ids=["primary", "hatch"])
+async def test_unexpected_recovery_parser_error_escapes_planner(tmp_path: Path, tool_context: ToolContext, hatch: bool) -> None:
+    recovery = _response(("handoff_to_user", {"action": "park", "message": "Please pause."}))
+    responses = (_terminal_with_sibling(tmp_path), recovery) if hatch else (recovery,)
+    completion = _ScriptedCompletion(*responses)
+    recorder = BufferingRecorder()
+    failure = TypeError("unexpected recovery parser failure")
+
+    async with _planner_evidence(tmp_path) as (evidence, origin, custody):
+        with (
+            patch.object(pipeline_planner, "parse_recovery_tool_call", side_effect=failure) as parse_recovery,
+            pytest.raises(TypeError) as caught,
+        ):
+            await _plan(
+                tmp_path=tmp_path,
+                tool_context=tool_context,
+                completion=completion,
+                recorder=recorder,
+                repair_budget=0,
+                model_overrides=_HATCH_OVERRIDES if hatch else None,
+                originating_message=origin,
+                custody_config=custody,
+                turn_evidence=evidence,
+            )
+
+        assert caught.type is TypeError
+        assert caught.value is failure
+        parse_recovery.assert_called_once()
+        assert len(completion.requests) == (2 if hatch else 1)
+        if hatch:
+            assert completion.requests[-1]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]
+
+        call = recorder.llm_calls[-1]
+        (receipt,) = call.private_diagnostics
+        facts = json.loads(receipt.result_canonical)
+        assert facts["physical_call_id"] == call.call_id
+        assert facts["disposition"] == "admitted_receipt"
+        assert evidence.current_call_id("planner") == call.call_id
+        events = json.loads(evidence.transcript.snapshot().provider_json)["events"]
+        (reply,) = (event for event in events if event.get("provider_call_id") == call.call_id)
+        assert reply["admission"] == "admitted"
+
+
+@pytest.mark.asyncio
+async def test_unexpected_recovery_parser_error_still_marks_delivered_schema(tmp_path: Path, tool_context: ToolContext) -> None:
+    recovery_arguments = {"action": "park", "message": "Please pause."}
+    completion = _ScriptedCompletion(
+        _response_with_call_id("discover-schema", "get_plugin_schema", {"plugin_type": "source", "name": "csv"}),
+        _response_with_call_id("recovery-after-schema", "handoff_to_user", recovery_arguments),
+    )
+    failure = TypeError("unexpected recovery parser failure")
+    marks: list[tuple[str, str]] = []
+    mark_rounds: list[int] = []
+
+    def mark_schema_loaded(plugin_type: str, name: str) -> None:
+        marks.append((plugin_type, name))
+        mark_rounds.append(len(completion.requests))
+
+    with (
+        patch.object(pipeline_planner, "parse_recovery_tool_call", autospec=True, side_effect=failure) as parse_recovery,
+        pytest.raises(TypeError) as caught,
+    ):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            mark_schema_loaded=mark_schema_loaded,
+            turn_evidence_initial_state=_empty_state(),
+        )
+
+    assert caught.value is failure
+    parse_recovery.assert_called_once_with("handoff_to_user", recovery_arguments, "recovery-after-schema")
+    assert len(completion.requests) == 2
+    assert marks == [("source", "csv")]
+    assert mark_rounds == [2]
+
+
+_SYNTHETIC_CREDENTIAL = "ghp_" + "a" * 36
+
+
+def _credential_refusal(surface: CredentialScanSurface) -> CredentialMaterialRefused:
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        require_no_credential_material(_SYNTHETIC_CREDENTIAL, surface=surface)
+    return caught.value
+
+
+def _credential_bearing_recovery_reply() -> _Response:
+    return _response(("handoff_to_user", {"action": "park", "message": "Please pause. " + _SYNTHETIC_CREDENTIAL}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hatch", [False, True], ids=["primary", "hatch"])
+async def test_recovery_parser_credential_refusal_escapes_planner(tmp_path: Path, tool_context: ToolContext, hatch: bool) -> None:
+    recovery = _response(("handoff_to_user", {"action": "park", "message": "Please pause."}))
+    responses = (_terminal_with_sibling(tmp_path), recovery) if hatch else (recovery,)
+    completion = _ScriptedCompletion(*responses)
+    recorder = BufferingRecorder()
+    refusal = _credential_refusal("composer_recovery_reply")
+
+    with (
+        patch.object(pipeline_planner, "parse_recovery_tool_call", autospec=True, side_effect=refusal) as parse_recovery,
+        pytest.raises(CredentialMaterialRefused) as caught,
+    ):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            repair_budget=0,
+            model_overrides=_HATCH_OVERRIDES if hatch else None,
+        )
+
+    assert caught.value is refusal
+    assert caught.type is CredentialMaterialRefused
+    assert caught.value.surface == "composer_recovery_reply"
+    parse_recovery.assert_called_once()
+    assert len(completion.requests) == (2 if hatch else 1)
+    assert recorder.invocations == ()
+
+
+@pytest.mark.asyncio
+async def test_credential_bearing_recovery_control_refused_as_planner_response(tmp_path: Path, tool_context: ToolContext) -> None:
+    """The planner-response scan refuses the control before recovery parsing."""
+    completion = _ScriptedCompletion(_credential_bearing_recovery_reply())
+    recorder = BufferingRecorder()
+
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+
+    assert caught.type is CredentialMaterialRefused
+    assert caught.value.surface == "composer_planner_response"
+    assert caught.value.from_model_output is True
+    assert len(completion.requests) == 1
+    assert recorder.invocations == ()
+    (attempt,) = recorder.planner_attempts
+    assert attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
+    assert attempt.outcome is ComposerPlannerAttemptOutcome.INTERNAL_ERROR
+    assert attempt.planner_code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential", [True, False], ids=["credential", "direct"])
+async def test_hatch_admission_refusal_keeps_its_type(tmp_path: Path, tool_context: ToolContext, credential: bool) -> None:
+    hatch_reply = (
+        _credential_bearing_recovery_reply() if credential else _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}))
+    )
+    completion = _ScriptedCompletion(_terminal_with_sibling(tmp_path), hatch_reply)
+    recorder = BufferingRecorder()
+    refusal = ComposerAdmissionRefused("Hatch reply admission refused")
+    admit_provider_reply = AdvisorTranscriptOwner.admit_provider_reply
+
+    def refuse_hatch_reply(owner: AdvisorTranscriptOwner, provider_call_id: str | None) -> None:
+        # Transcript admission runs inside the model call after the attempt has begun.
+        if completion.requests[-1]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]:
+            raise refusal
+        admit_provider_reply(owner, provider_call_id)
+
+    admission = (
+        nullcontext()
+        if credential
+        else patch.object(AdvisorTranscriptOwner, "admit_provider_reply", autospec=True, side_effect=refuse_hatch_reply)
+    )
+    with admission, pytest.raises((ComposerAdmissionRefused, PipelinePlannerError)) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            repair_budget=0,
+            model_overrides=_HATCH_OVERRIDES,
+        )
+
+    if credential:
+        assert caught.type is CredentialMaterialRefused
+        assert cast(CredentialMaterialRefused, caught.value).surface == "composer_planner_response"
+    else:
+        assert caught.value is refusal
+    assert len(completion.requests) == 2
+    assert completion.requests[-1]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]
+    attempt = recorder.planner_attempts[-1]
+    assert attempt.phase is ComposerPlannerAttemptPhase.HATCH
+    assert attempt.outcome is ComposerPlannerAttemptOutcome.INTERNAL_ERROR
+    assert attempt.planner_code is None
+
+
+@pytest.mark.asyncio
+async def test_hatch_exception_group_with_admission_leaf_keeps_its_type(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(
+        _terminal_with_sibling(tmp_path),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    refusal = ComposerAdmissionRefused("Hatch reply admission refused")
+    settlement = ComposerOwnedSettlementFailure()
+    settlement.__cause__ = RequiredGenerationUnavailable("Required executor generation unavailable")
+    group = ExceptionGroup("Provider body and required settlement outcomes", [refusal, settlement])
+    admit_provider_reply = AdvisorTranscriptOwner.admit_provider_reply
+
+    def refuse_hatch_reply(owner: AdvisorTranscriptOwner, provider_call_id: str | None) -> None:
+        if completion.requests[-1]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]:
+            raise group
+        admit_provider_reply(owner, provider_call_id)
+
+    with (
+        patch.object(AdvisorTranscriptOwner, "admit_provider_reply", autospec=True, side_effect=refuse_hatch_reply),
+        pytest.raises((BaseExceptionGroup, PipelinePlannerError)) as caught,
+    ):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides=_HATCH_OVERRIDES,
+        )
+
+    assert caught.value is group
+    assert group.exceptions[0] is refusal
+    assert len(completion.requests) == 2
+    assert completion.requests[-1]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential", [True, False], ids=["credential", "direct"])
+async def test_hatch_candidate_admission_refusal_keeps_its_type(tmp_path: Path, tool_context: ToolContext, credential: bool) -> None:
+    completion = _ScriptedCompletion(
+        _terminal_with_sibling(tmp_path),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    refusal = (
+        _credential_refusal("composer_planner_response") if credential else ComposerAdmissionRefused("Hatch candidate admission refused")
+    )
+
+    with (
+        patch.object(pipeline_planner, "_build_valid_pipeline_plan", autospec=True, side_effect=refusal) as build_plan,
+        pytest.raises((ComposerAdmissionRefused, PipelinePlannerError)) as caught,
+    ):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides=_HATCH_OVERRIDES,
+        )
+
+    assert caught.type is type(refusal)
+    assert caught.value is refusal
+    assert len(completion.requests) == 2
+    assert completion.requests[-1]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]
+    build_plan.assert_awaited_once()
+    await_args = build_plan.await_args
+    assert await_args is not None
+    assert await_args.kwargs["model_identifier"] == _HATCH_OVERRIDES["escape_hatch_model"]
+
+
+# --------------------------------------------------------------------------- #
+# Parse-time malformed replies                                                 #
+# --------------------------------------------------------------------------- #
+
+
+_UNADMITTED_MODEL_TEXT = "Unadmitted reply marker"
+_UNADMITTED_ARGUMENT_TEXT = "Unadmitted argument marker"
+_MALFORMED_NOTICE = (
+    "Your previous response was malformed and has been discarded. Send one message with the intended tool calls again. "
+    "Each call needs a unique ID, a declared tool name, and one strict JSON object of arguments that matches that tool's declared parameters. "
+    "If one of them is emit_pipeline_proposal, send it alone."
+)
+
+
+def _malformed_response(*calls: _ToolCall) -> _Response:
+    return _Response(choices=[_Choice(message=_Message(content=_UNADMITTED_MODEL_TEXT, tool_calls=list(calls)))], usage=_planner_usage())
+
+
+def _malformed_recovery_response() -> _Response:
+    return _malformed_response(
+        _ToolCall(
+            "discarded-recovery-call",
+            _Function("handoff_to_user", json.dumps({"action": _UNADMITTED_ARGUMENT_TEXT, "message": "Please pause."})),
+        ),
+    )
+
+
+def _native_thinking_with_invalid_wire_arguments(*, valid_sibling: bool = False, empty_thinking: bool = False) -> ModelResponse:
+    calls = [
+        {
+            "id": "discarded-native-call",
+            "type": "function",
+            "function": {"name": "list_sources", "arguments": json.dumps({"unexpected": _UNADMITTED_ARGUMENT_TEXT})},
+        }
+    ]
+    if valid_sibling:
+        calls.append(
+            {
+                "id": "valid-native-sibling",
+                "type": "function",
+                "function": {"name": "list_sinks", "arguments": '{"_elspeth_no_arguments": true}'},
+            }
+        )
+    return ModelResponse(
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": _UNADMITTED_MODEL_TEXT,
+                    "thinking_blocks": []
+                    if empty_thinking
+                    else [{"type": "thinking", "thinking": "Discarded native thinking", "signature": "DISCARDED_NATIVE_SIGNATURE"}],
+                    "tool_calls": calls,
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        usage=_planner_usage(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid_sibling", [False, True], ids=["single-call", "valid-sibling"])
+async def test_unreplayable_native_thinking_is_discarded_and_rerequested(
+    tmp_path: Path, tool_context: ToolContext, valid_sibling: bool
 ) -> None:
     completion = _ScriptedCompletion(
-        _response(("emit_pipeline_proposal", {"pipeline": {}}), ("emit_pipeline_proposal", {"pipeline": {}})),
+        _native_thinking_with_invalid_wire_arguments(valid_sibling=valid_sibling),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
     )
     recorder = BufferingRecorder()
 
-    with pytest.raises(PipelinePlannerError) as caught:
-        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+    await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        recorder=recorder,
+        model_overrides={"tool_contract_dialect": ToolContractDialect.OPENAI_STRICT},
+    )
 
-    assert caught.value.code == "MALFORMED_RESPONSE"
-    assert len(completion.requests) == 1
+    assert len(completion.requests) == 2
+    initial, retried = completion.requests
+    assert retried["messages"] == [*initial["messages"], {"role": "user", "content": _MALFORMED_NOTICE}]
+    first_call, second_call = recorder.llm_calls
+    assert first_call.status is ComposerLLMCallStatus.SUCCESS
+    assert first_call.call_id != second_call.call_id
+    assert first_call.planner_call_ordinal == 1
+    first_attempt, second_attempt = recorder.planner_attempts
+    assert first_attempt.planner_call_ordinal == first_call.planner_call_ordinal
+    assert first_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+    assert first_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+    assert second_attempt.outcome is ComposerPlannerAttemptOutcome.ACCEPTED
+    assert second_attempt.led_to is ComposerPlannerAttemptLedTo.DONE
+    assert all(invocation.tool_name not in {"list_sources", "list_sinks"} for invocation in recorder.invocations)
+
+
+@pytest.mark.asyncio
+async def test_empty_native_thinking_uses_discovery_wire_repair(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(
+        _native_thinking_with_invalid_wire_arguments(empty_thinking=True),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    recorder = BufferingRecorder()
+
+    await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        recorder=recorder,
+        model_overrides={"tool_contract_dialect": ToolContractDialect.OPENAI_STRICT},
+    )
+
+    assert len(completion.requests) == 2
+    assert recorder.llm_calls[0].thinking_blocks == ()
+    (tool_reply,) = [message for message in completion.requests[1]["messages"] if message["role"] == "tool"]
+    assert tool_reply["tool_call_id"] == "discarded-native-call"
+    feedback = json.loads(tool_reply["content"])
+    assert feedback["success"] is False
+    assert feedback["data"]["argument_error"]["error_category"] == "wire_envelope"
+    assert recorder.invocations[0].status.value == "arg_error"
+
+
+@pytest.mark.asyncio
+async def test_malformed_recovery_arguments_are_rerequested_without_echo(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(
+        _malformed_recovery_response(),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    recorder = BufferingRecorder()
+
+    await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+
+    assert len(completion.requests) == 2
+    initial, retried = completion.requests
+    assert retried["messages"] == [*initial["messages"], {"role": "user", "content": _MALFORMED_NOTICE}]
+    first_attempt, second_attempt = recorder.planner_attempts
+    assert first_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+    assert first_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+    assert second_attempt.outcome is ComposerPlannerAttemptOutcome.ACCEPTED
+    assert second_attempt.led_to is ComposerPlannerAttemptLedTo.DONE
+
+
+@pytest.mark.asyncio
+async def test_protocol_refusal_confirms_delivery_without_admitting_reply(tmp_path: Path, tool_context: ToolContext) -> None:
+    recorder = BufferingRecorder()
+    async with _planner_evidence(tmp_path) as (evidence, origin, custody):
+        assert custody.session_engine is not None
+        assert custody.session_operation_context is not None
+        blob = await BlobServiceImpl(custody.session_engine, tmp_path).create_blob(
+            UUID(origin.session_id),
+            "delivery.csv",
+            b"name,score\nada,42\n",
+            "text/csv",
+            session_operation_context=custody.session_operation_context,
+            origin=UserRequest(),
+        )
+        completion = _ScriptedCompletion(
+            _response_with_call_id("read-page", "get_blob_content", {"blob_id": str(blob.id)}),
+            _response_with_call_id("discover", "list_sources", {}),
+            _malformed_recovery_response(),
+        )
+
+        # Prevent a later successful reply from overwriting this delivery stamp.
+        with pytest.raises(PipelinePlannerError) as caught:
+            await _plan(
+                tmp_path=tmp_path,
+                tool_context=tool_context,
+                completion=completion,
+                recorder=recorder,
+                originating_message=origin,
+                custody_config=custody,
+                turn_evidence=evidence,
+                budget=_budget(max_total_provider_calls=3),
+            )
+
+        assert caught.value.planner_code is ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED
+        assert len(completion.requests) == 3
+        for request in completion.requests[1:]:
+            assert any(message["role"] == "tool" and message["tool_call_id"] == "read-page" for message in request["messages"])
+        refused_call = recorder.llm_calls[-1]
+        assert refused_call.status is ComposerLLMCallStatus.SUCCESS
+        refusal = recorder.planner_attempts[-1]
+        assert refusal.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+        assert refusal.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+        events = json.loads(evidence.transcript.snapshot().provider_json)["events"]
+        (page,) = (event for event in events if event["role"] == "tool" and event["tool_call_id"] == "read-page")
+        assert page["primary_delivery"] == {
+            "status": "confirmed_in_successful_prepared_request",
+            "provider_call_id": refused_call.call_id,
+        }
+        assert all(event.get("provider_call_id") != refused_call.call_id for event in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(_Response(choices=[], usage=_planner_usage()), id="no-choice"),
+        pytest.param(_Response(choices=_malformed_response().choices * 2, usage=_planner_usage()), id="multiple-choices"),
+        pytest.param(_Response(choices=[_Choice(message=cast(_Message, None))], usage=_planner_usage()), id="missing-message"),
+        pytest.param(_malformed_response(_ToolCall("call-1", None)), id="missing-function"),
+        pytest.param(_malformed_response(_ToolCall("call-1", _Function("", "{}"))), id="blank-tool-name"),
+        pytest.param(_malformed_response(_ToolCall("call-1", _Function("list_sources", 3))), id="non-string-arguments"),
+        pytest.param(
+            _malformed_response(_ToolCall("call-1", _Function("list_sources", f"{{{_UNADMITTED_ARGUMENT_TEXT}"))),
+            id="non-json-arguments",
+        ),
+        pytest.param(
+            _malformed_response(_ToolCall("call-1", _Function("list_sources", json.dumps([_UNADMITTED_ARGUMENT_TEXT])))),
+            id="arguments-not-object",
+        ),
+        pytest.param(
+            _malformed_response(
+                _ToolCall("duplicate", _Function("list_sources", "{}")),
+                _ToolCall("duplicate", _Function("list_sinks", "{}")),
+            ),
+            id="duplicate-call-ids",
+        ),
+        pytest.param(
+            _malformed_response(
+                _ToolCall("call-1", _Function("emit_pipeline_proposal", "{}")),
+                _ToolCall("call-2", _Function("emit_pipeline_proposal", "{}")),
+            ),
+            id="two-terminal-proposals",
+        ),
+    ],
+)
+async def test_parse_time_malformed_response_is_audited_and_rerequested_without_dispatch(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    response: _Response,
+) -> None:
+    completion = _ScriptedCompletion(response, _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
+    recorder = BufferingRecorder()
+
+    await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder, repair_budget=0)
+
+    assert len(completion.requests) == 2
+    first_request, second_request = completion.requests
+    assert second_request["messages"][-1] == {"role": "user", "content": _MALFORMED_NOTICE}
+    assert all(message["role"] not in {"assistant", "tool"} for message in second_request["messages"])
+    retry_payload = json.dumps(second_request["messages"])
+    assert _UNADMITTED_MODEL_TEXT not in retry_payload
+    assert _UNADMITTED_ARGUMENT_TEXT not in retry_payload
+    assert all(invocation.tool_name == "emit_pipeline_proposal" for invocation in recorder.invocations)
+    assert [candidate.status for candidate in recorder.private_candidates] == ["accepted"]
+
+    first_call, second_call = recorder.llm_calls
+    assert first_call.status is ComposerLLMCallStatus.MALFORMED_RESPONSE
+    assert first_call.messages_hash == stable_hash(first_request["messages"])
+    assert first_call.tools_spec_hash == stable_hash(first_request["tools"])
+    assert first_call.prompt_tokens == response.usage["prompt_tokens"]
+    assert first_call.completion_tokens == response.usage["completion_tokens"]
+    assert first_call.total_tokens == response.usage["total_tokens"]
+    assert first_call.provider_cost == response.usage["cost"]
+    assert first_call.max_completion_tokens_requested == 800
+    assert first_call.planner_policy_hash == _budget().audit_hash
+    assert first_call.planner_call_ordinal == 1
+    assert first_call.error_class == "PipelinePlannerError"
+    assert first_call.error_message == "MALFORMED_RESPONSE"
+    assert second_call.planner_call_ordinal == 2
+    assert second_call.status is ComposerLLMCallStatus.SUCCESS
+
+    first_attempt, second_attempt = recorder.planner_attempts
+    assert first_attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
+    assert first_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+    assert first_attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+    assert first_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+    assert second_attempt.outcome is ComposerPlannerAttemptOutcome.ACCEPTED
+    assert second_attempt.led_to is ComposerPlannerAttemptLedTo.DONE
+
+
+@pytest.mark.asyncio
+async def test_rerequest_can_reuse_a_discarded_tool_call_id(tmp_path: Path, tool_context: ToolContext) -> None:
+    malformed = _malformed_response(_ToolCall("call-1", _Function("list_sources", f"{{{_UNADMITTED_ARGUMENT_TEXT}")))
+    completion = _ScriptedCompletion(
+        malformed,
+        _response(("list_sources", {})),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    recorder = BufferingRecorder()
+
+    await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+
+    assert len(completion.requests) == 3
+    assert recorder.llm_calls[0].status is ComposerLLMCallStatus.MALFORMED_RESPONSE
+    assert recorder.planner_attempts[1].outcome is ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED
+    assert recorder.planner_attempts[2].led_to is ComposerPlannerAttemptLedTo.DONE
+    (tool_result,) = [message for message in completion.requests[2]["messages"] if message["role"] == "tool"]
+    assert tool_result["tool_call_id"] == "call-1"
+    assert _UNADMITTED_MODEL_TEXT not in json.dumps(completion.requests[2]["messages"])
+    assert _UNADMITTED_ARGUMENT_TEXT not in json.dumps(completion.requests[2]["messages"])
 
 
 # --------------------------------------------------------------------------- #
@@ -320,21 +913,174 @@ async def test_length_finish_below_cap_with_unparseable_arguments_is_repaired_as
 
 
 @pytest.mark.asyncio
+async def test_at_cap_tool_call_parse_failure_keeps_visible_reply_and_repairs(tmp_path: Path, tool_context: ToolContext) -> None:
+    recorder = BufferingRecorder()
+
+    async with _planner_evidence(tmp_path) as (evidence, origin, custody):
+        completion = _ScriptedCompletion(
+            _cut_off_response(completion_tokens=800, finish_reason="tool_calls"),
+            _response_with_call_id(
+                "repaired-proposal", "emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path, session_id=origin.session_id)}
+            ),
+        )
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            originating_message=origin,
+            custody_config=custody,
+            turn_evidence=evidence,
+        )
+
+        assert len(completion.requests) == 2
+        first_call = recorder.llm_calls[0]
+        assert first_call.completion_tokens == first_call.max_completion_tokens_requested == 800
+        assert first_call.finish_reason == "tool_calls"
+        assert first_call.error_message == "RESPONSE_TRUNCATED"
+        attempt = recorder.planner_attempts[0]
+        assert attempt.phase is ComposerPlannerAttemptPhase.REPAIR
+        assert attempt.outcome is ComposerPlannerAttemptOutcome.TRUNCATED
+        assert attempt.led_to is ComposerPlannerAttemptLedTo.REPAIR
+        assert "cut off at the output token limit" in completion.requests[1]["messages"][-1]["content"]
+        events = json.loads(evidence.transcript.snapshot().provider_json)["events"]
+        (reply,) = (event for event in events if event.get("provider_call_id") == first_call.call_id)
+        assert reply["admission"] == "received_unadmitted"
+        (tool_call,) = reply["tool_calls"]
+        assert tool_call["received_arguments"] == _PARTIAL_PROPOSAL_ARGUMENTS
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("finish_reason", [None, "tool_calls", "stop"])
-async def test_unparseable_arguments_below_cap_without_length_finish_stay_fatal(
+async def test_unparseable_arguments_below_cap_without_length_finish_are_rerequested_until_budget_expires(
     tmp_path: Path,
     tool_context: ToolContext,
     finish_reason: str | None,
 ) -> None:
-    completion = _ScriptedCompletion(_cut_off_response(completion_tokens=640, finish_reason=finish_reason))
+    malformed = _cut_off_response(completion_tokens=640, finish_reason=finish_reason)
+    completion = _ScriptedCompletion(malformed, malformed, malformed)
     recorder = BufferingRecorder()
 
     with pytest.raises(PipelinePlannerError) as caught:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
     assert caught.value.code == "MALFORMED_RESPONSE"
-    assert len(completion.requests) == 1
-    assert recorder.llm_calls[0].error_message == "MALFORMED_RESPONSE"
+    assert len(completion.requests) == 3
+    assert len(completion.requests) == pipeline_planner._RESPONSE_REREQUEST_BUDGET + 1
+    assert [call.error_message for call in recorder.llm_calls] == ["MALFORMED_RESPONSE"] * 3
+    assert [attempt.led_to for attempt in recorder.planner_attempts] == [
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.TERMINAL,
+    ]
+    for request in completion.requests[1:]:
+        assert request["messages"][-1] == {"role": "user", "content": _MALFORMED_NOTICE}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(_native_thinking_with_invalid_wire_arguments(), id="unreplayable-thinking"),
+        pytest.param(
+            _response(("list_sources", {}), ("handoff_to_user", {"action": "park", "message": "Please pause."})),
+            id="mixed-recovery",
+        ),
+        pytest.param(_malformed_recovery_response(), id="malformed-recovery"),
+        pytest.param(
+            _response(("emit_pipeline_proposal", {}), ("emit_pipeline_proposal", {})),
+            id="two-terminal-proposals",
+        ),
+    ],
+)
+async def test_repeated_protocol_refusals_exhaust_rerequests_without_dispatch(
+    tmp_path: Path, tool_context: ToolContext, response: _Response | ModelResponse
+) -> None:
+    completion = _ScriptedCompletion(response, response, response)
+    recorder = BufferingRecorder()
+
+    with (
+        patch.object(pipeline_planner, "execute_discovery_tool_with_context") as discovery,
+        pytest.raises(PipelinePlannerError) as caught,
+    ):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            model_overrides={"tool_contract_dialect": ToolContractDialect.OPENAI_STRICT},
+        )
+
+    assert caught.value.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+    assert len(completion.requests) == pipeline_planner._RESPONSE_REREQUEST_BUDGET + 1
+    assert [attempt.led_to for attempt in recorder.planner_attempts] == [
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.TERMINAL,
+    ]
+    assert all(attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE for attempt in recorder.planner_attempts)
+    discovery.assert_not_called()
+    assert recorder.invocations == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hatch", [False, True], ids=["terminal", "hatch"])
+async def test_prose_and_malformed_responses_spend_one_rerequest_budget(tmp_path: Path, tool_context: ToolContext, hatch: bool) -> None:
+    malformed = _malformed_response(_ToolCall("call-1", _Function("emit_pipeline_proposal", f"{{{_UNADMITTED_ARGUMENT_TEXT}")))
+    completion = _ScriptedCompletion(
+        _text_response(""),
+        malformed,
+        _malformed_recovery_response(),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    recorder = BufferingRecorder()
+
+    with nullcontext() if hatch else pytest.raises(PipelinePlannerError) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            repair_budget=0,
+            model_overrides=_HATCH_OVERRIDES if hatch else None,
+        )
+
+    assert len(completion.requests) == (4 if hatch else 3)
+    assert len(completion.requests) - int(hatch) == pipeline_planner._RESPONSE_REREQUEST_BUDGET + 1
+    assert "contained no admissible text" in completion.requests[1]["messages"][-1]["content"]
+    assert completion.requests[2]["messages"][-1] == {"role": "user", "content": _MALFORMED_NOTICE}
+    assert [attempt.outcome for attempt in recorder.planner_attempts[:3]] == [
+        ComposerPlannerAttemptOutcome.PROSE_NUDGED,
+        ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE,
+        ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE,
+    ]
+    assert [attempt.led_to for attempt in recorder.planner_attempts[:3]] == [
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.CONTINUE,
+        ComposerPlannerAttemptLedTo.HATCH if hatch else ComposerPlannerAttemptLedTo.TERMINAL,
+    ]
+    assert recorder.planner_attempts[2].planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+    if hatch:
+        assert completion.requests[3]["model"] == _HATCH_OVERRIDES["escape_hatch_model"]
+        assert recorder.planner_attempts[3].led_to is ComposerPlannerAttemptLedTo.DONE
+        hatch_messages = json.dumps(completion.requests[3]["messages"])
+        assert _UNADMITTED_MODEL_TEXT not in hatch_messages
+        assert _UNADMITTED_ARGUMENT_TEXT not in hatch_messages
+    else:
+        assert caught is not None
+        assert caught.value.code == "MALFORMED_RESPONSE"
+
+
+@pytest.mark.asyncio
+async def test_malformed_response_exhaustion_retains_terminal_code(tmp_path: Path, tool_context: ToolContext) -> None:
+    """Keep the terminal code pinned on both the base and the rerequest path."""
+    malformed = _cut_off_response(completion_tokens=640, finish_reason="tool_calls")
+    completion = _ScriptedCompletion(malformed, malformed, malformed)
+
+    with pytest.raises(PipelinePlannerError) as caught:
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
+
+    assert caught.value.code == "MALFORMED_RESPONSE"
 
 
 def _length_stopped_tool_response(tmp_path: Path, *, discovery: bool = False) -> _Response:

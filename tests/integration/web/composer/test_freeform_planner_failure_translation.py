@@ -42,7 +42,7 @@ from elspeth.web.composer import hint_projection, pipeline_planner
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, diagnostic_evidence_identity
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
-from elspeth.web.composer.pipeline_planner import _HATCH_TRANSCRIPT_HEADER, _PROSE_NUDGE_BUDGET
+from elspeth.web.composer.pipeline_planner import _HATCH_TRANSCRIPT_HEADER, _RESPONSE_REREQUEST_BUDGET
 from elspeth.web.composer.progress import ComposerProgressRegistry
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
@@ -137,7 +137,7 @@ class _Response:
 def _malformed_completion() -> Any:
     """An empty-reply overrun whose escape-hatch turn is also unusable.
 
-    Three empty no-tool-call replies exhaust the nudge budget and engage the escape
+    Empty no-tool-call replies exhaust the shared response budget and engage the escape
     hatch; the advisor then answers with malformed tool-call arguments, so the
     hatch is spent and the overrun's terminal MALFORMED_RESPONSE disposition
     stands. The malformed arguments carry the leak sentinel.
@@ -170,7 +170,7 @@ def _malformed_completion() -> Any:
             usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
         )
 
-    responses = [*(_empty_reply() for _ in range(_PROSE_NUDGE_BUDGET + 1)), _malformed_arguments()]
+    responses = [*(_empty_reply() for _ in range(_RESPONSE_REREQUEST_BUDGET + 1)), _malformed_arguments()]
 
     async def completion(**_kwargs: Any) -> _Response:
         return responses.pop(0)
@@ -866,12 +866,12 @@ def test_complete_multi_clause_request_enters_empty_pipeline_planner(
         "expected_withheld_replies",
     ),
     [
-        # An empty (no-tool-call) reply is nudge-retried on its own bounded
+        # An empty (no-tool-call) reply is re-requested on the shared response
         # budget, the overrun engages the escape hatch, and the advisor's
         # malformed reply spends it — so every nudged attempt AND the hatch
         # call land as durable audit evidence alongside the terminal
         # MALFORMED_RESPONSE.
-        (_malformed_completion, 502, "invalid_provider_response", "MALFORMED_RESPONSE", _PROSE_NUDGE_BUDGET + 2, 0),
+        (_malformed_completion, 502, "invalid_provider_response", "MALFORMED_RESPONSE", _RESPONSE_REREQUEST_BUDGET + 2, 0),
         (_timeout_completion, 504, "provider_timeout", "TIMEOUT", 1, 0),
         # LiteLLM API errors are the declared retryable provider failure, so
         # every configured physical attempt must be present in the audit.
@@ -1191,7 +1191,7 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
                 usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
             )
         requests.append(deepcopy(kwargs))
-        if len(requests) <= _PROSE_NUDGE_BUDGET + 1:
+        if len(requests) <= _RESPONSE_REREQUEST_BUDGET + 1:
             return await fail_completion(**kwargs)
         return await ordinary_completion(**kwargs)
 
@@ -1270,7 +1270,7 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
 
     assert settled.final.json()["status"] == "completed", settled.final.text
     assert settled.result()["message"]["content"] == "No pipeline changes were requested."
-    assert len(requests) == _PROSE_NUDGE_BUDGET + 2
+    assert len(requests) == _RESPONSE_REREQUEST_BUDGET + 2
     hatch_request = requests[-1]
     (hatch_message,) = (
         message["content"]

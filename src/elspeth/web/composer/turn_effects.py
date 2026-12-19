@@ -573,7 +573,12 @@ class TurnEvidence:
         )
 
     def confirm_delivery(self, attempt: BlobDeliveryAttempt, retained_calls: Sequence[ComposerLLMCall]) -> bool:
-        """Caller invokes only after admission AND provider custody settle."""
+        """Record that the provider received the request's pages.
+
+        Call after provider custody settles. A successful physical call must
+        match the request's messages and tools hashes. Delivery holds
+        regardless of whether the reply is admitted to the transcript.
+        """
         if type(attempt) is not BlobDeliveryAttempt or attempt.owner is not self:
             raise TypeError("Delivery attempt belongs to a different request evidence owner")
         if attempt.generation != self._delivery_generations[attempt.scope] or attempt.registration_revision != self._registration_revision:
