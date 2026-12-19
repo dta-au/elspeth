@@ -21,27 +21,24 @@ import rfc8785
 from pydantic import JsonValue
 
 import elspeth.contracts.errors as contract_errors
-from elspeth.contracts import NodeStateStatus, NonCanonicalMetadata
+from elspeth.contracts import NonCanonicalMetadata
 from elspeth.contracts.errors import AuditIntegrityError, RecordedReason, TransformErrorCategory, TransformErrorReason
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.hashing import canonical_json_loads, repr_hash
 from elspeth.core.canonical import canonical_json, stable_hash
-from elspeth.core.landscape.data_flow.transform_evidence import has_base, scrub_transform_evidence
+from elspeth.core.landscape.data_flow.transform_evidence import _EvidenceBudgetExceeded, has_base, scrub_transform_evidence
 
 __all__ = [
     "canonical_or_recorded_error_details_json",
     "canonical_or_recorded_hash",
     "canonical_or_recorded_json",
     "canonical_or_recorded_repr_payload",
-    "decode_recorded_error",
     "decode_recorded_json",
     "envelope_diagnostic",
-    "read_node_error",
     "read_transform_verdict",
     "record_transform_reason",
     "recorded_text",
     "restore_recorded_reason",
-    "validate_recorded_transform_reason",
 ]
 
 
@@ -82,6 +79,7 @@ def canonical_or_recorded_json(data: Any) -> str:
 
 
 _DIAGNOSTICS = {
+    _EvidenceBudgetExceeded: "EvidenceBudgetExceeded: detail withheld",
     rfc8785.IntegerDomainError: "IntegerDomainError: integer outside JSON range",
     rfc8785.FloatDomainError: "FloatDomainError: number outside JSON range",
     rfc8785.CanonicalizationError: "CanonicalizationError: unsupported JSON value",
@@ -192,7 +190,7 @@ def record_transform_reason(reason: TransformErrorReason) -> RecordedReason:
 
 def restore_recorded_reason(text: str) -> RecordedReason:
     """Restore a durable verdict without passing it back through the recorder."""
-    validate_recorded_transform_reason(text)
+    read_transform_verdict(text)
     return _RecordedReason(text)
 
 
@@ -224,15 +222,6 @@ def envelope_diagnostic(details: object) -> str | None:
     if "reason" in details and not _known_category(details["reason"]):
         raise invalid
     fields = details.keys() - {"reason"}
-    if fields == {"__non_canonical__", "repr", "serialization_error"}:
-        if type(details["repr"]) is not str or not 0 < len(details["repr"]) <= 500:
-            raise invalid
-        # Older free text has no trustworthy message, even if prefixed by a known class.
-        for message in _DIAGNOSTICS.values():
-            name = message.partition(":")[0]
-            if diagnostic.startswith(name + ":"):
-                return f"{name}: detail withheld"
-        return _WITHHELD
     if fields != {"__non_canonical__", "representation", "serialization_error"} or details["representation"] != "unavailable":
         raise invalid
     if diagnostic != _WITHHELD and diagnostic not in _DIAGNOSTICS.values():
@@ -275,10 +264,10 @@ def decode_recorded_json(value: object) -> _RecordedObject:
 
 
 def _check_verdict(details: _RecordedObject) -> None:
-    if "reason" not in details or not _known_category(details["reason"]):
-        raise AuditIntegrityError("Invalid recorded transform verdict")
     if "repr" in details:
         raise contract_errors.EarlierReleaseTransformVerdictError(_EARLIER_RELEASE_VERDICT_MESSAGE)
+    if "reason" not in details or not _known_category(details["reason"]):
+        raise AuditIntegrityError("Invalid recorded transform verdict")
     # With the required category and no repr, only the current four-field
     # envelope or an ordinary verdict without reserved fields can pass.
     envelope_diagnostic(details)
@@ -289,83 +278,6 @@ def read_transform_verdict(value: object) -> _RecordedObject:
     details = decode_recorded_json(value)
     _check_verdict(details)
     return details
-
-
-def _check_execution_error(details: _RecordedObject) -> None:
-    required = {"exception", "type"}
-    if (
-        not required <= details.keys() <= required | {"traceback", "phase", "context"}
-        or any(type(details[k]) is not str or not details[k] for k in required)
-        or any(type(details[k]) is not str for k in ("traceback", "phase") if k in details)
-        or ("context" in details and type(details["context"]) is not dict)
-    ):
-        raise AuditIntegrityError("Invalid recorded execution error")
-
-
-def _check_barrier_error(details: _RecordedObject) -> None:
-    def valid_branches(value: JsonValue) -> bool:
-        return type(value) is list and all(type(name) is str for name in value)
-
-    required = {"failure_reason", "expected_branches", "branches_arrived"}
-    allowed = required | {"timeout_ms"}
-    if "merge_policy" in details:
-        allowed.update(("merge_policy", "select_branch", "member_disposition"))
-    if (
-        not required <= details.keys() <= allowed
-        or any(
-            type(details[k]) is not str or not details[k] for k in ("failure_reason", "merge_policy", "member_disposition") if k in details
-        )
-        or ("select_branch" in details and type(details["select_branch"]) is not str)
-        or ("timeout_ms" in details and (type(details["timeout_ms"]) is not int or details["timeout_ms"] < 0))
-        or not details["expected_branches"]
-        or not valid_branches(details["expected_branches"])
-        or not valid_branches(details["branches_arrived"])
-    ):
-        raise AuditIntegrityError("Invalid recorded barrier error")
-
-
-def read_node_error(status: object, value: object) -> _RecordedObject | None:
-    """Dispatch the four persisted FAILED shapes and enforce lifecycle nullability."""
-    if type(status) is NodeStateStatus:
-        status = status.value
-    if type(status) is not str or status not in NodeStateStatus:
-        raise AuditIntegrityError("Invalid recorded node status")
-    if status != NodeStateStatus.FAILED.value:
-        if value is not None:
-            raise AuditIntegrityError("Unexpected recorded node error")
-        return None
-    details = decode_recorded_json(value)
-    if "reason" in details:
-        _check_verdict(details)
-    elif "exception" in details:
-        _check_execution_error(details)
-    else:
-        _check_barrier_error(details)
-    return details
-
-
-def decode_recorded_error(text: str) -> Any:
-    """Decode node or transform errors for display, withholding historical raw detail."""
-    details = canonical_json_loads(text, object_pairs_hook=_unique_fields)
-    diagnostic = envelope_diagnostic(details)
-    if diagnostic is not None and "repr" in details:
-        details["serialization_error"] = diagnostic
-        details["repr"] = "withheld"
-    return details
-
-
-def validate_recorded_transform_reason(text: str) -> None:
-    """Validate a durable batch verdict without changing the bytes used for disposition."""
-    try:
-        details = decode_recorded_error(text)
-    except (ValueError, TypeError, RecursionError) as exc:
-        raise AuditIntegrityError("Invalid recorded transform reason JSON") from exc
-    if type(text) is not str or type(details) is not dict:
-        raise AuditIntegrityError("Invalid recorded transform reason")
-    if "repr" in details:
-        raise contract_errors.EarlierReleaseTransformVerdictError(_EARLIER_RELEASE_VERDICT_MESSAGE)
-    if "__non_canonical__" not in details and ("reason" not in details or not _known_category(details["reason"])):
-        raise AuditIntegrityError("Invalid recorded transform category")
 
 
 def canonical_or_recorded_repr_payload(data: Any) -> str:

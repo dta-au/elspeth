@@ -155,8 +155,6 @@ def test_cycles_are_contract_violations(nested: bool) -> None:
         pytest.param("\ud800", id="surrogate"),
         pytest.param({"\ud800": 1}, id="surrogate-key"),
         pytest.param(datetime.min.replace(tzinfo=_OFFSET), id="offset-overflow"),
-        pytest.param(np.empty((513, 0)), id="empty-wide-array"),
-        pytest.param(np.zeros((100, 100)), id="large-array"),
         pytest.param(np.float32("nan"), id="numpy-nan"),
     ],
 )
@@ -165,6 +163,62 @@ def test_value_failures_keep_category(nested: bool, value: Any) -> None:
     carrier = audit.record_transform_reason(reason)
     assert carrier.category == "test_error"
     assert audit.read_transform_verdict(carrier.text)["__non_canonical__"] is True
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "response"])
+@pytest.mark.parametrize(
+    ("value", "limit"),
+    [
+        pytest.param(np.empty((513, 0)), "width", id="empty-wide-array"),
+        pytest.param(np.zeros((100, 100)), "budget", id="large-array"),
+        pytest.param(np.zeros((1,) * 32), "depth", id="deep-array"),
+        pytest.param(dict.fromkeys(map(str, range(513))), "width", id="dict"),
+        pytest.param(set(range(513)), "width", id="set"),
+    ],
+)
+def test_redacted_container(nested: bool, value: Any, limit: str) -> None:
+    reason: Any = {"reason": "test_error", "detail": {"a~/b": [value]} if nested else value}
+    marker = {"__evidence_redacted__": limit, "path": "/detail/a~0~1b/0" if nested else "/detail"}
+    assert audit.read_transform_verdict(record_transform_reason(reason).text) == {
+        "reason": "test_error",
+        "detail": {"a~/b": [marker]} if nested else marker,
+    }
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "nested"])
+def test_reserved_evidence_marker(nested: bool) -> None:
+    marker = {"__evidence_redacted__": "width", "path": "/items"}
+    reason: Any = {"reason": "api_error", "items": marker} if nested else {"reason": "api_error", **marker}
+    with pytest.raises(contract_errors.TransformEvidenceViolation):
+        record_transform_reason(reason)
+
+
+def test_total_node_budget_envelope() -> None:
+    reason: Any = {"reason": "api_error", "items": [[1] * 500 for _ in range(9)]}
+    assert audit.read_transform_verdict(record_transform_reason(reason).text) == {
+        "__non_canonical__": True,
+        "representation": "unavailable",
+        "serialization_error": "EvidenceBudgetExceeded: detail withheld",
+        "reason": "api_error",
+    }
+
+
+def test_redaction_preserves_siblings_and_digest() -> None:
+    deep: Any = 1
+    for _ in range(40):
+        deep = {"x": deep}
+    reason: Any = {"reason": "api_error", "error": "HTTP 500", "items": [1] * 513, "nested": {"deep": deep}}
+    recorded = record_transform_reason(reason)
+    details = json.loads(recorded.text)
+    assert details["reason"] == "api_error"
+    assert details["error"] == "HTTP 500"
+    assert details["items"] == {"__evidence_redacted__": "width", "path": "/items"}
+    node = details["nested"]["deep"]
+    for _ in range(31):
+        node = node["x"]
+    assert node == {"__evidence_redacted__": "depth", "path": "/nested/deep" + "/x" * 31}
+    assert b'"error":"HTTP 500"' in recorded.text.encode()
+    assert recorded.digest == sha256(recorded.text.encode()).hexdigest()
 
 
 @pytest.mark.parametrize("key", ["reason", "__non_canonical__", "representation", "serialization_error", "repr"])
@@ -181,7 +235,11 @@ def test_root_width_counts_late_category() -> None:
     root[_Distinct("reason")] = "test_error"
     assert len(json.loads(audit.record_transform_reason(root).text)) == 512
     root["extra"] = 1
-    assert audit.read_transform_verdict(audit.record_transform_reason(root).text)["__non_canonical__"] is True
+    assert audit.read_transform_verdict(audit.record_transform_reason(root).text) == {
+        "reason": "test_error",
+        "__evidence_redacted__": "width",
+        "path": "",
+    }
 
 
 @pytest.mark.parametrize("root", [{}, {"reason": "unknown"}, MappingProxyType({"reason": "test_error"}), {"reason": 1}])
@@ -284,11 +342,6 @@ def test_numbers_recover_the_encoder_domain() -> None:
     assert decoded == {"i": 2**53 - 1, "d": 1e17, "f": 1.25}
 
 
-def test_unknown_status_is_not_a_nullable_node() -> None:
-    with pytest.raises(AuditIntegrityError, match="node status"):
-        audit.read_node_error("unknown", None)
-
-
 _ENVELOPE = {
     "__non_canonical__": True,
     "representation": "unavailable",
@@ -315,14 +368,32 @@ def test_restore_refuses_earlier_release_transform_verdict(with_category: bool) 
     assert "DISTINCT_ROW_VALUE" not in message
     assert "DISTINCT_SERIALIZER_DETAIL" not in message
 
-    if with_category:
-        with pytest.raises(EarlierReleaseTransformVerdictError) as read_error:
-            audit.read_transform_verdict(text)
-        assert str(read_error.value) == message
-    else:
-        with pytest.raises(AuditIntegrityError, match="Invalid recorded transform verdict") as missing:
-            audit.read_transform_verdict(text)
-        assert type(missing.value) is AuditIntegrityError
+    with pytest.raises(EarlierReleaseTransformVerdictError) as read_error:
+        audit.read_transform_verdict(text)
+    assert str(read_error.value) == message
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(
+            '{"__non_canonical__":true,"representation":"unavailable","serialization_error":"SerializationError: detail withheld"}',
+            id="missing-category",
+        ),
+        pytest.param(r'{"reason":"api_error","nested":{"value":"\ud800"}}', id="surrogate-value"),
+        pytest.param(r'{"reason":"api_error","nested":{"\ud800":1}}', id="surrogate-key"),
+        pytest.param('{"reason":"api_error","a":1,"a":2}', id="duplicate"),
+        pytest.param('{"reason":"api_error",', id="invalid-json"),
+    ],
+)
+def test_restore_refuses_corrupt_verdict(text: str) -> None:
+    with pytest.raises(AuditIntegrityError) as caught:
+        audit.restore_recorded_reason(text)
+    assert caught.value.__cause__ is None
+    context = caught.value.__context__
+    while context is not None:
+        assert "doc" not in dir(context)
+        context = context.__context__
 
 
 def test_unknown_transform_category_stays_an_audit_integrity_error() -> None:
@@ -352,29 +423,17 @@ def test_unknown_transform_category_stays_an_audit_integrity_error() -> None:
 )
 def test_only_current_verdict_shapes(bad: Any) -> None:
     text = json.dumps(bad)
-    for read in (audit.read_transform_verdict, lambda value: audit.read_node_error(NodeStateStatus.FAILED, value)):
-        with pytest.raises(AuditIntegrityError) as caught:
-            read(text)
-        assert "RAW" not in str(caught.value)
-        assert caught.value.__context__ is caught.value.__cause__ is None
+    with pytest.raises(AuditIntegrityError) as caught:
+        audit.read_transform_verdict(text)
+    assert "RAW" not in str(caught.value)
+    assert caught.value.__context__ is caught.value.__cause__ is None
 
 
 @pytest.mark.parametrize("details", [_ENVELOPE, {"reason": "test_error", "response": {"repr": 1}}])
 def test_current_verdict_shapes_round_trip(details: Any) -> None:
     text = json.dumps(details)
     assert audit.read_transform_verdict(text) == details
-    assert audit.read_node_error("failed", text) == details
-
-
-@pytest.mark.parametrize("status", list(NodeStateStatus))
-def test_node_error_nullability(status: NodeStateStatus) -> None:
-    if status is NodeStateStatus.FAILED:
-        with pytest.raises(AuditIntegrityError):
-            audit.read_node_error(status, None)
-    else:
-        assert audit.read_node_error(status, None) is None
-        with pytest.raises(AuditIntegrityError):
-            audit.read_node_error(status, json.dumps(_ENVELOPE))
+    assert audit.restore_recorded_reason(text).text == text
 
 
 _BRANCH = {"failure_reason": "timeout", "expected_branches": ["a"], "branches_arrived": [], "timeout_ms": 1}
@@ -388,27 +447,9 @@ _BRANCH = {"failure_reason": "timeout", "expected_branches": ["a"], "branches_ar
         {**_BRANCH, "merge_policy": "select", "select_branch": "a", "member_disposition": "scope_group_failed"},
     ],
 )
-def test_other_node_error_contracts(details: Any) -> None:
-    assert audit.read_node_error("failed", json.dumps(details)) == details
+def test_transform_verdict_refuses_other_node_errors(details: Any) -> None:
     with pytest.raises(AuditIntegrityError):
         audit.read_transform_verdict(json.dumps(details))
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [
-        {"type": "x"},
-        {"exception": "", "type": "x"},
-        {"exception": "x", "type": "y", "context": []},
-        {**_BRANCH, "timeout_ms": True},
-        {**_BRANCH, "expected_branches": []},
-        {**_BRANCH, "merge_policy": ""},
-        {**_BRANCH, "select_branch": "a"},
-    ],
-)
-def test_malformed_node_error_contracts(bad: Any) -> None:
-    with pytest.raises(AuditIntegrityError):
-        audit.read_node_error("failed", json.dumps(bad))
 
 
 @pytest.mark.parametrize("mismatched", [False, True], ids=["strict", "mismatch"])

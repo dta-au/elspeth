@@ -116,6 +116,13 @@ def _assert_recorded_reason(conn: Connection, state_id: str, text: str, divert_s
     elif kind == "secret":
         assert envelope["response"] == {"item": {"password": "<redacted-secret>"}}
         assert "synthetic" not in text
+    elif kind in ("size", "depth"):
+        detail: Any = {"__evidence_redacted__": "width", "path": "/detail"}
+        if kind == "depth":
+            detail = {"__evidence_redacted__": "depth", "path": "/detail" + "/0" * 32}
+            for _ in range(32):
+                detail = [detail]
+        assert envelope == {"reason": envelope["reason"], "detail": detail}
     else:
         assert set(envelope) == {"__non_canonical__", "representation", "serialization_error", "reason"}
         assert envelope["__non_canonical__"] is True
@@ -218,8 +225,8 @@ def test_batch_reason_survives_resume(tmp_path: Path, monkeypatch: pytest.Monkey
     _assert_resolved_batch(env["db"], run_id, kind, divert_store=env["payload_store"] if error_sink is not None else None)
 
 
-@pytest.mark.parametrize("earlier_release", [False, True], ids=["malformed-envelope", "earlier-release"])
-def test_resume_refuses_corrupt_failed_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier_release: bool) -> None:
+@pytest.mark.parametrize("kind", ["malformed-envelope", "earlier-release", "missing-category"])
+def test_resume_refuses_corrupt_failed_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
     transform = _NaNBatchTransform()
     env = _pipeline(tmp_path, transform, error_sink=None)
     _crash_sequence([(AggregationExecutor, "execute_flush", AggregationExecutor.execute_flush, True)], 1, monkeypatch)
@@ -227,8 +234,10 @@ def test_resume_refuses_corrupt_failed_verdict(tmp_path: Path, monkeypatch: pyte
         env["orchestrator"].run(env["config"], graph=env["graph"], payload_store=env["payload_store"])
     db = env["db"]
     run_id = _run_id(db)
-    if earlier_release:
+    if kind == "earlier-release":
         forged = '{"__non_canonical__":true,"repr":"old row detail","serialization_error":"old serializer detail"}'
+    elif kind == "missing-category":
+        forged = '{"__non_canonical__":true,"representation":"unavailable","serialization_error":"SerializationError: detail withheld"}'
     else:
         forged = '{"__non_canonical__":true,"reason":"batch_failed"}'
     with db.engine.begin() as conn:
@@ -238,7 +247,7 @@ def test_resume_refuses_corrupt_failed_verdict(tmp_path: Path, monkeypatch: pyte
         assert conn.execute(transform_errors_table.update().values(error_details_json=forged)).rowcount == 3
     with pytest.raises(AuditIntegrityError) as caught:
         _resume(env, run_id)
-    if earlier_release:
+    if kind == "earlier-release":
         # New contract with no base red. Keep the other cases collectable on 8eaae0213c.
         from elspeth.contracts.errors import EarlierReleaseTransformVerdictError
 
@@ -247,7 +256,9 @@ def test_resume_refuses_corrupt_failed_verdict(tmp_path: Path, monkeypatch: pyte
     else:
         assert type(caught.value) is AuditIntegrityError
     assert transform.batch_calls == 1
-    assert _audit(db, run_id)["terminals"] == []
+    audit = _audit(db, run_id)
+    assert audit["terminals"] == []
+    assert "pending_sink" not in audit["work_statuses"]
 
 
 def _assert_row_handoffs(db: LandscapeDB, run_id: str) -> dict[str, str]:

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 from types import MappingProxyType
@@ -27,21 +28,41 @@ _MAX_DEPTH = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_depth
 type _Value = None | str | bool | int | float | Decimal | bytes | date | time | UUID | np.generic | list[_Value] | dict[str, _Value]
 
 
+class _EvidenceBudgetExceeded(ValueError):
+    """Even counting each redacted subtree once, the reason exceeds the node limit."""
+
+
+@dataclass(frozen=True)
+class _Marker:
+    limit: str
+    path: str
+
+    def render(self) -> dict[str, Any]:
+        # The pointer includes plugin keys. Apply the ordinary text classifier
+        # without charging the marker's fields against the evidence limits.
+        return scrub_payload_for_audit({"__evidence_redacted__": self.limit, "path": self.path})
+
+
 class _SetItems(list[_Value]):
     """Mark an array for ordering after redaction, while bytes are still typed."""
 
 
-def _order_sets(original: Any, scrubbed: Any) -> None:
+def _finish(original: Any, scrubbed: Any) -> Any:
+    # The shared scrubber replaces even atomic leaves below its depth limit.
+    # Restore only engine markers, never the plugin subtree they replaced.
+    if type(original) is _Marker:
+        return original.render()
     if type(scrubbed) is list:
-        for child, recorded in zip(original, scrubbed, strict=True):
-            _order_sets(child, recorded)
+        for index, child in enumerate(original):
+            scrubbed[index] = _finish(child, scrubbed[index])
         if type(original) is _SetItems:
             scrubbed.sort(key=canonical_json)
     elif type(scrubbed) is dict:
         # The scrubber preserves insertion order, but may redact keys.
         # A collision cannot be paired with the original. Use the fallback.
-        for child, recorded in zip(original.values(), scrubbed.values(), strict=True):
-            _order_sets(child, recorded)
+        for child, key in zip(original.values(), scrubbed, strict=True):
+            scrubbed[key] = _finish(child, scrubbed[key])
+    return scrubbed
 
 
 def has_base(value: object, base: type) -> bool:
@@ -59,22 +80,33 @@ class _Evidence:
     def __init__(self) -> None:
         self.remaining = _MAX_NODES - 1
         self.active: set[int] = set()
-        self.has_sets = False
+        self.needs_finish = False
 
-    def _object(self, pairs: Iterable[tuple[Any, Any]], depth: int) -> dict[str, _Value]:
+    def _marker(self, limit: str, path: str) -> _Marker:
+        self.needs_finish = True
+        return _Marker(limit, path)
+
+    def _object(self, pairs: Collection[tuple[Any, Any]], depth: int, path: str) -> dict[str, _Value] | _Marker:
+        if len(pairs) > _MAX_WIDTH:
+            if any(has_base(key, str) and str.__str__(key) == "__evidence_redacted__" for key, _ in pairs):
+                raise TransformEvidenceViolation("Reserved transform evidence marker")
+            return self._marker("width", path)
         result = {}
         for index, (key, value) in enumerate(pairs):
             if index >= _MAX_WIDTH:
-                raise ValueError("Transform evidence object exceeds the scrub width")
+                return self._marker("width", path)
             name = _key(key)
+            if name == "__evidence_redacted__":
+                raise TransformEvidenceViolation("Reserved transform evidence marker")
             if depth == 0 and name == "reason":
                 continue
             if name in result:
                 raise TransformEvidenceViolation("Duplicate transform evidence key")
-            result[name] = self.visit(value, depth + 1)
+            token = name.replace("~", "~0").replace("/", "~1")
+            result[name] = self.visit(value, depth + 1, f"{path}/{token}")
         return result
 
-    def _array(self, value: Any, depth: int) -> Any:
+    def _array(self, value: Any, depth: int, path: str) -> Any:
         array = np.ndarray.view(value, type=np.ndarray)
         # Check intermediate lists too. A shape ending in zero can have a
         # huge prefix even though the scalar count is zero.
@@ -83,19 +115,23 @@ class _Evidence:
         for dimension in array.shape:
             width *= dimension
             nodes += width
-            if dimension > _MAX_WIDTH or nodes > self.remaining:
-                raise ValueError("Transform evidence array exceeds the scrub budget")
+            if dimension > _MAX_WIDTH:
+                return self._marker("width", path)
+            if nodes > self.remaining:
+                return self._marker("budget", path)
         if depth + array.ndim > _MAX_DEPTH:
-            raise ValueError("Transform evidence array exceeds the scrub depth")
+            return self._marker("depth", path)
         self.remaining += 1  # the expanded root replaces this node
-        return self.visit(array.tolist(), depth)
+        return self.visit(array.tolist(), depth, path)
 
-    def visit(self, value: Any, depth: int) -> Any:
+    def visit(self, value: Any, depth: int, path: str) -> Any:
         if id(value) in self.active:
             raise TransformEvidenceViolation("Cycle in transform evidence")
         self.remaining -= 1
-        if self.remaining < 0 or depth > _MAX_DEPTH:
-            raise ValueError("Transform evidence exceeds the scrub budget")
+        if self.remaining < 0:
+            raise _EvidenceBudgetExceeded
+        if depth > _MAX_DEPTH:
+            return self._marker("depth", path)
         if value is pd.NA or value is pd.NaT:
             return None
         if value is None or type(value) is bool:
@@ -104,22 +140,22 @@ class _Evidence:
         self.active.add(id(value))
         try:
             if has_base(value, dict):
-                return self._object(dict.items(value), depth)
+                return self._object(dict.items(value), depth, path)
             if type(value) is MappingProxyType:
-                return self._object(value.items(), depth)
+                return self._object(value.items(), depth, path)
             if has_base(value, PipelineRow):
-                return self._object(PipelineRow.to_dict(value).items(), depth)
+                return self._object(PipelineRow.to_dict(value).items(), depth, path)
             for container in (list, tuple, set, frozenset):
                 if has_base(value, container):
                     if container.__len__(value) > _MAX_WIDTH:
-                        raise ValueError("Transform evidence sequence exceeds the scrub width")
-                    items = [self.visit(child, depth + 1) for child in container.__iter__(value)]
+                        return self._marker("width", path)
+                    items = [self.visit(child, depth + 1, f"{path}/{i}") for i, child in enumerate(container.__iter__(value))]
                     if container is set or container is frozenset:
-                        self.has_sets = True
+                        self.needs_finish = True
                         return _SetItems(items)
                     return items
             if has_base(value, np.ndarray):
-                return self._array(value, depth)
+                return self._array(value, depth, path)
             return _leaf(value)
         finally:
             self.active.remove(id(value))
@@ -160,8 +196,10 @@ def _leaf(value: Any) -> Any:
 def scrub_transform_evidence(reason: object) -> dict[str, _Value]:
     """The caller has already checked the complete root and extracted its category."""
     traversal = _Evidence()
-    owned = traversal.visit(reason, 0)
+    owned = traversal.visit(reason, 0, "")
+    if type(owned) is _Marker:
+        return owned.render()
     scrubbed = scrub_payload_for_audit(owned)
-    if traversal.has_sets:
-        _order_sets(owned, scrubbed)
+    if traversal.needs_finish:
+        _finish(owned, scrubbed)
     return cast(dict[str, _Value], scrubbed)

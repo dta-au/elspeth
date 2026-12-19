@@ -83,10 +83,9 @@ KNOWN_ERROR_CATEGORIES: frozenset[str] = frozenset(get_args(TransformErrorCatego
 # must stay distinguishable on the operator surface.
 UNRECOGNIZED_CATEGORY = "unrecognized_category"
 
-# Emitted for the ``{"__non_canonical__": True, "repr": ..., "serialization_error": ...}``
-# envelope that ``canonical_or_recorded_error_details_json`` writes when the
-# plugin's ``error_details`` could not be canonically serialized.  Both of its
-# payload fields are Tier-3 free text, so neither is read here.
+# The ``__non_canonical__`` envelope carries ``representation: "unavailable"``,
+# an engine constant in ``serialization_error`` and the original ``reason``.
+# Only the envelope flag determines the category displayed here.
 NON_CANONICAL_CATEGORY = "non_canonical_error_details"
 
 # Bound on the rendered node id.  Node ids are authored configuration and the
