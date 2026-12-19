@@ -194,7 +194,7 @@ _PAYLOAD_LEDGER_PREFIX = "src/elspeth/core/payload_ledger/"
 _DML_OWNER_PREFIXES = (_LANDSCAPE_PREFIX, _PAYLOAD_LEDGER_PREFIX)
 _PAYLOAD_LEDGER_TABLES = frozenset(table.name for table, _predicate in _PAYLOAD_UPDATE_RULES)
 _PAYLOAD_PROVISIONING_PATH = f"{_PAYLOAD_LEDGER_PREFIX}provisioning.py"
-_PAYLOAD_PROVISIONING_WRITERS = frozenset({(_PAYLOAD_PROVISIONING_PATH, "_record_pending"), (_PAYLOAD_PROVISIONING_PATH, "_admit_ready")})
+_PAYLOAD_PROVISIONING_WRITERS = frozenset({(_PAYLOAD_PROVISIONING_PATH, "_decide_pending"), (_PAYLOAD_PROVISIONING_PATH, "_admit_ready")})
 
 
 def _apis(path: str, owner: str, category: str, methods: Sequence[str]) -> tuple[MutationApi, ...]:
@@ -834,7 +834,7 @@ _EXPECTED_DML_COUNT = 169
 # fenced_item_transaction's token_work_items update moves 604cf90ec1a6c2d4 ->
 # b9c5b2e0c7e8f6e8. Measured by the gate's scanner against git archives of
 # 9ef3350d9 and the fence change: one moved, no arrivals/departures, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "562e1a89f76c4cb5f031b768924c9260feccc545508a97145dd1f3b5e4dd92c6"
+_EXPECTED_DML_INVENTORY_SHA256 = "33c05bbd13bbfca40f9def016a025b84c9768fce1a1e34d1396a2ddd939481cc"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -26126,7 +26126,7 @@ def test_payload_ledger_namespace_write_has_one_owner() -> None:
 def test_payload_ledger_provisioning_alone_opens_write_transactions(extra_opener: str) -> None:
     source = (
         "from elspeth.core.landscape.database import begin_write\n"
-        "def _record_pending(db):\n"
+        "def _decide_pending(db):\n"
         "    with db.write_connection() as conn:\n"
         "        pass\n"
         "def _admit_ready(db):\n"
@@ -26148,19 +26148,19 @@ def test_payload_ledger_provisioning_alone_opens_write_transactions(extra_opener
     other_module = _parse_source(
         f"{_PAYLOAD_LEDGER_PREFIX}probe.py",
         "from elspeth.core.landscape.database import begin_write\n"
-        f"def _record_pending(db):\n    with {extra_opener} as conn:\n        pass\n",
+        f"def _decide_pending(db):\n    with {extra_opener} as conn:\n        pass\n",
     )
     assert any(
-        "_record_pending opens a payload ledger write transaction" in row
+        "_decide_pending opens a payload ledger write transaction" in row
         for row in _payload_ledger_authority_violations((*baseline, other_module), ())
     )
 
 
-@pytest.mark.parametrize("writer", ["_record_pending", "_admit_ready"])
+@pytest.mark.parametrize("writer", ["_decide_pending", "_admit_ready"])
 @pytest.mark.parametrize("conditional", [False, True], ids=["unconditional", "conditional"])
 def test_payload_ledger_provisioning_rejects_duplicate_writer_definitions(writer: str, conditional: bool) -> None:
     body = "    with db.write_connection() as conn:\n        pass\n"
-    source = f"def _record_pending(db):\n{body}def _admit_ready(db):\n{body}"
+    source = f"def _decide_pending(db):\n{body}def _admit_ready(db):\n{body}"
     for duplicate_body in (body, "    pass\n"):
         duplicate = f"def {writer}(db):\n{duplicate_body}"
         if conditional:
@@ -26173,8 +26173,8 @@ def test_payload_ledger_provisioning_rejects_duplicate_writer_definitions(writer
 @pytest.mark.parametrize("scope", ["def other():", "class Other:"], ids=["nested", "method"])
 def test_payload_ledger_provisioning_ignores_other_scopes_when_counting_writer_definitions(scope: str) -> None:
     body = "    with db.write_connection() as conn:\n        pass\n"
-    source = f"def _record_pending(db):\n{body}def _admit_ready(db):\n{body}"
-    decoys = f"{scope}\n    def _record_pending(self):\n        pass\n    def _admit_ready(self):\n        pass\n"
+    source = f"def _decide_pending(db):\n{body}def _admit_ready(db):\n{body}"
+    decoys = f"{scope}\n    def _decide_pending(self):\n        pass\n    def _admit_ready(self):\n        pass\n"
     units = (_parse_source(_PAYLOAD_PROVISIONING_PATH, source + decoys),)
     assert not _payload_ledger_authority_violations(units, ())
     assert not _raw_write_surface_violations(units)
@@ -26186,7 +26186,7 @@ def test_payload_ledger_provisioning_ignores_other_scopes_when_counting_writer_d
     ids=["missing-writer", "opener-after-first-statement"],
 )
 def test_payload_ledger_provisioning_requires_both_leading_openers(second_definition: str) -> None:
-    source = "def _record_pending(db):\n    with db.write_connection() as conn:\n        pass\n"
+    source = "def _decide_pending(db):\n    with db.write_connection() as conn:\n        pass\n"
     changed = (_parse_source(_PAYLOAD_PROVISIONING_PATH, source + second_definition),)
     assert any(
         "one leading write transaction opener per provisioning writer" in row for row in _payload_ledger_authority_violations(changed, ())

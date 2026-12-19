@@ -12,10 +12,11 @@ record before considering whether the root is populated:
 * a record matching a READY row returns the binding and creates nothing;
 * a record that names another store, namespace or root ID, or a READY row
   whose record is absent, refuses with :class:`PayloadBindingError`;
-* with no matching record, a root holding any entry (hidden files and empty
-  directories included) refuses with :class:`PayloadRootPopulatedError`
-  before any identity, namespace row or entry is created. A missing root is
-  new; a root that cannot be listed refuses.
+* with no matching record, a missing or empty root can be provisioned. The
+  matching PENDING registration permits recovery of its exact regular temp
+  as the sole entry. Any other populated root (including hidden files and
+  empty directories) refuses with :class:`PayloadRootPopulatedError`. A root
+  that cannot be listed refuses.
 
 Fresh provisioning records the namespace row PENDING, creates the root,
 publishes the identity record atomically (exclusive temp, fsync, no-replace
@@ -168,15 +169,20 @@ def provision_payload_root(
     record = _read_identity_record(path)
     if record is not _NoRecord.NO_RECORD:
         return _bind_recorded_root(db, path, record, registration)
-    if registration.row is not None:
-        if registration.row.state is PayloadProvisioningState.READY:
-            raise PayloadBindingError(ROOT_RECORD_MISSING_MESSAGE)
-        _refuse_populated(path)
-        return _publish_and_admit(db, path, registration.row.identity)
-    _refuse_populated(path)
-    store_id = uuid.uuid4().hex if registration.store_id is None else registration.store_id
-    identity = _RootIdentity(store_id=store_id, namespace=PARENT_NAMESPACE, root_id=uuid.uuid4().hex)
-    _record_pending(db, registration, identity)
+    if registration.row is not None and registration.row.state is PayloadProvisioningState.READY:
+        raise PayloadBindingError(ROOT_RECORD_MISSING_MESSAGE)
+    entries = frozenset() if _root_state(path) is _RootState.MISSING else _first_entries(path)
+    if entries:
+        if registration.row is None:
+            raise PayloadRootPopulatedError()
+        identity = _decide_pending(db, registration, entries)
+        if not _remove_regular_temp(path, _provisioning_temp_name(identity), sync_ancestors=True):
+            raise PayloadRootPopulatedError()
+        if _first_entries(path):
+            raise PayloadRootPopulatedError()
+    else:
+        identity = registration.row.identity if registration.row is not None else _decide_pending(db, registration, entries)
+        _create_root(path)
     return _publish_and_admit(db, path, identity)
 
 
@@ -239,14 +245,6 @@ def _first_entries(root: Path) -> frozenset[str]:
         raise PayloadRootUnreadableError(f"cannot list payload root {root}") from exc
 
 
-def _refuse_populated(root: Path) -> None:
-    """Refuse a root holding any entry. A missing root is new."""
-    if _root_state(root) is _RootState.MISSING:
-        return
-    if _first_entries(root):
-        raise PayloadRootPopulatedError()
-
-
 def _bind_recorded_root(db: LandscapeDB, root: Path, record: _RootIdentity, registration: _Registration) -> PayloadBinding:
     row = registration.row
     if row is None:
@@ -274,8 +272,7 @@ def _bind_recorded_root(db: LandscapeDB, root: Path, record: _RootIdentity, regi
 
 
 def _publish_and_admit(db: LandscapeDB, root: Path, identity: _RootIdentity) -> PayloadBinding:
-    """Create the root if missing, publish its record, verify it and admit READY."""
-    _create_root(root)
+    """Publish the record in the prepared root, verify it and admit READY."""
     _publish_identity(root, identity)
     if _read_identity_record(root) != identity:
         raise PayloadBindingError(f"payload identity record in {root} does not match its pending registration")
@@ -369,13 +366,15 @@ def _publish_identity(root: Path, identity: _RootIdentity) -> None:
         raise PayloadProvisioningError(f"cannot publish the payload identity record in {root}") from exc
 
 
-def _remove_regular_temp(root: Path, temp_name: str) -> bool:
+def _remove_regular_temp(root: Path, temp_name: str, *, sync_ancestors: bool = False) -> bool:
     """Unlink an exact provisioning temp only if it is a regular file."""
     try:
         root_fd = _open_root(root)
         with _owned_fd(root_fd):
             if not stat.S_ISREG(os.stat(temp_name, dir_fd=root_fd, follow_symlinks=False).st_mode):
                 return False
+            if sync_ancestors:
+                _sync_ancestors(root)
             os.unlink(temp_name, dir_fd=root_fd)
             os.fsync(root_fd)
             return True
@@ -416,11 +415,20 @@ def _read_registration(db: LandscapeDB) -> _Registration:
         return _read_registration_on(conn)
 
 
-def _record_pending(db: LandscapeDB, observed: _Registration, identity: _RootIdentity) -> None:
-    """Durably record the namespace PENDING, creating the store identity if absent."""
+def _decide_pending(db: LandscapeDB, observed: _Registration, entries: frozenset[str]) -> _RootIdentity:
+    """Return the durable PENDING identity authorized for this directory listing."""
     with db.write_connection() as conn:
         if _read_registration_on(conn) != observed:
             raise PayloadProvisioningError("the payload registration changed while provisioning was deciding")
+        if observed.row is not None:
+            # Fresh provisioning checks emptiness, commits PENDING, then writes
+            # the temp. The matching PENDING row is durable evidence of that check.
+            identity = observed.row.identity
+            if entries != {_provisioning_temp_name(identity)}:
+                raise PayloadRootPopulatedError()
+            return identity
+        store_id = uuid.uuid4().hex if observed.store_id is None else observed.store_id
+        identity = _RootIdentity(store_id=store_id, namespace=PARENT_NAMESPACE, root_id=uuid.uuid4().hex)
         if observed.store_id is None:
             conn.execute(payload_store_identity_table.insert().values(singleton_id=1, store_id=identity.store_id))
         conn.execute(
@@ -432,6 +440,7 @@ def _record_pending(db: LandscapeDB, observed: _Registration, identity: _RootIde
                 schema_epoch=SQLITE_SCHEMA_EPOCH,
             )
         )
+    return identity
 
 
 def _admit_ready(db: LandscapeDB, identity: _RootIdentity) -> None:

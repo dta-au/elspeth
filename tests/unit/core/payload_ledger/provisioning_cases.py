@@ -377,6 +377,7 @@ class ProvisioningCases:
             pytest.param(None, id="root-missing"),
             pytest.param(lambda root: root.mkdir(), id="root-empty"),
             pytest.param(plant_canonical, id="root-with-data"),
+            pytest.param(lambda root: write(root / temp_name(), record_bytes()), id="exact-temp-only"),
         ],
     )
     def test_ready_row_without_its_record_is_refused(
@@ -534,13 +535,141 @@ class ProvisioningCases:
         assert (binding.store_id, binding.root_id) == (STORE_ID, ROOT_ID)
         assert_ready(ledger_db, root, binding)
 
-    def test_interrupted_provisioning_temp_only_refused_as_populated(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        """RED (existence-level on base). The provisioning temp alone, with a PENDING row, is refused as populated."""
+    @pytest.mark.parametrize(
+        "contents",
+        [
+            pytest.param(record_bytes(), id="complete"),
+            pytest.param(record_bytes()[:-9], id="torn"),
+            pytest.param(b"", id="empty"),
+            pytest.param(b"invalid record\n", id="unparseable"),
+            pytest.param(record_bytes(store_id=OTHER_ID), id="content-names-another-store"),
+        ],
+    )
+    def test_interrupted_provisioning_temp_only_resumes(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: bytes
+    ) -> None:
+        """The exact temp is discarded and the final record is written from the committed PENDING identity."""
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        write(root / temp_name(), contents)
+        open_fd = os.open
+        created: list[str] = []
+
+        def record_create(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if path == temp_name() and flags & os.O_CREAT:
+                assert flags & os.O_EXCL
+                assert listing(root) == {}
+                created.append(path)
+            return open_fd(path, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "open", record_create)
+        binding = provision_payload_root(ledger_db, root)
+        assert created == [temp_name()]
+        assert (binding.store_id, binding.root_id) == (STORE_ID, ROOT_ID)
+        assert_ready(ledger_db, root, binding)
+
+    def test_temp_exemption_refuses_second_entry(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        plant_temp_and_canonical(root)
+        assert_refused(ledger_db, root, PayloadRootPopulatedError, POPULATED)
+
+    def test_temp_exemption_refuses_hidden_entry(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         plant_registration(ledger_db, PayloadProvisioningState.PENDING)
         root = tmp_path / "payloads"
         write(root / temp_name(), record_bytes())
+        plant_hidden(root)
         assert_refused(ledger_db, root, PayloadRootPopulatedError, POPULATED)
-        assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
+
+    def test_temp_exemption_refuses_empty_dir_entry(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        write(root / temp_name(), record_bytes())
+        plant_empty_dir(root)
+        assert_refused(ledger_db, root, PayloadRootPopulatedError, POPULATED)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            pytest.param(temp_name()[:-1] + "h", id="suffix-character-changed"),
+            pytest.param(temp_name() + "~", id="suffix-added"),
+            pytest.param(".elspeth-payload-identity.", id="prefix-only"),
+            pytest.param(temp_name("z" * 32), id="nonhex-root-id"),
+        ],
+    )
+    def test_temp_exemption_refuses_near_name(self, ledger_db: LandscapeDB, tmp_path: Path, name: str) -> None:
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        write(root / name, record_bytes())
+        assert_refused(ledger_db, root, PayloadRootPopulatedError, POPULATED)
+
+    @pytest.mark.parametrize("operation", ["open", "fsync"])
+    def test_temp_exemption_ancestor_sync_failure_preserves_temp(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: Literal["open", "fsync"]
+    ) -> None:
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path.resolve() / "first" / "second" / "payloads"
+        write(root / temp_name(), record_bytes()[:-9])
+        assert_ancestor_sync_refusal(ledger_db, root, monkeypatch, operation)
+
+    def test_temp_exemption_refuses_non_matching_pending_row(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        write(root / temp_name(OTHER_ID), record_bytes())
+        assert_refused(ledger_db, root, PayloadRootPopulatedError, POPULATED)
+
+    @pytest.mark.parametrize("entry_type", ["directory", "symlink"])
+    def test_temp_exemption_refuses_nonregular_exact_name(self, ledger_db: LandscapeDB, tmp_path: Path, entry_type: str) -> None:
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        entry = root / temp_name()
+        if entry_type == "directory":
+            entry.mkdir(parents=True)
+        else:
+            root.mkdir()
+            entry.symlink_to(tmp_path / "elsewhere")
+        assert_refused(ledger_db, root, PayloadRootPopulatedError, POPULATED)
+
+    def test_temp_exemption_rechecks_epoch_before_removing_temp(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        write(root / temp_name(), record_bytes())
+        write_connection = ledger_db.write_connection
+
+        @contextmanager
+        def fixture_connection() -> Iterator[Connection]:
+            with write_connection() as conn, monkeypatch.context() as fixture:
+                replace_registration_result(conn, fixture, "wrong-epoch")
+                yield conn
+
+        monkeypatch.setattr(ledger_db, "write_connection", fixture_connection)
+        assert_refused(ledger_db, root, PayloadIdentityCorruptError, None)
+
+    def test_temp_exemption_refuses_registration_changed_to_ready(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A committed state change after the listing must leave the exact temp untouched."""
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        write(root / temp_name(), record_bytes()[:-9])
+        entries = listing(root)
+        first_entries = provisioning._first_entries
+
+        def list_then_admit(path: Path) -> frozenset[str]:
+            names = first_entries(path)
+            if names == {temp_name()}:
+                with ledger_db.write_connection() as conn:
+                    conn.execute(namespaces.update().values(state=PayloadProvisioningState.READY))
+            return names
+
+        monkeypatch.setattr(provisioning, "_first_entries", list_then_admit)
+        with pytest.raises(PayloadLedgerError) as error:
+            provision_payload_root(ledger_db, root)
+        assert listing(root) == entries
+        assert type(error.value) is PayloadProvisioningError
+        assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "READY")
 
     def test_interrupted_provisioning_matching_record_completes_ready(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         """RED (existence-level on base). A complete matching record with a PENDING row is admitted READY."""
