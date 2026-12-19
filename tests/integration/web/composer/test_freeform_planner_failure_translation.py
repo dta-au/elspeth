@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
@@ -1307,6 +1307,123 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
     assert canonical["success"] is True
     assert "_unknown_response" in canonical
     assert "data" not in canonical
+
+
+@pytest.mark.parametrize("reader", ["hatch-transcript", "hatch-request-build", "advisor", "loop-request-build"])
+def test_stored_earlier_planner_schema_fails_the_turn_with_the_earlier_release_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str
+) -> None:
+    from elspeth.contracts.composer_result_origin import ToolResultOrigin
+    from elspeth.web.composer import service as composer_service
+    from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
+    from elspeth.web.composer.tool_result_message import build_tool_result_message
+    from tests.unit.web.composer.test_discovery_only_hint_projection import _earlier_planner_card
+
+    requests: list[dict[str, Any]] = []
+    empty = _malformed_completion()
+    conversational = _conversational_completion()
+
+    async def completion(**kwargs: Any) -> _Response:
+        requests.append(deepcopy(kwargs))
+        return cast(_Response, await (conversational if reader == "advisor" else empty)(**kwargs))
+
+    client, engine, sessions = _build_app(tmp_path, monkeypatch, completion)
+    created = client.post("/api/sessions", json={"title": "Stored planner schema"})
+    assert created.status_code == 201, created.text
+    session_id = UUID(created.json()["id"])
+
+    async def seed() -> None:
+        result, invocation = await _web_dispatch("get_plugin_schema")
+        content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+        selected = json.loads(serialize_admitted_discovery_result(admit_discovery_result("get_plugin_schema", result)))
+        assert selected["success"] is True
+        selected["data"] = _earlier_planner_card()
+        with fenced_operation_context(engine, session_id) as context:
+            event = VisibleToolEvent.capture(
+                context=context,
+                request_id=None,
+                tool_call_id=invocation.tool_call_id,
+                tool_name=invocation.tool_name,
+                received_arguments=envelope["invocation"]["arguments_canonical"],
+                effective_arguments=envelope["invocation"]["arguments_canonical"],
+                selected_result=json.dumps(selected),
+                result_variant=ToolResultVariant.PLANNER_SCHEMA,
+                display_arguments=envelope["invocation"]["arguments_canonical"],
+                display_result=content,
+                display_result_variant=ToolResultVariant.COMPLETED,
+            )
+            await sessions.add_message(
+                session_id,
+                "audit",
+                content,
+                tool_calls=[envelope, event.to_envelope()],
+                writer_principal="compose_loop",
+                session_operation_context=context,
+            )
+
+    asyncio.run(seed())
+    rebuilt_tool_rows: list[dict[str, Any]] = []
+
+    def rebuild_stored_tool_row(transcript: AdvisorVisibleTranscript) -> dict[str, Any]:
+        (event,) = [
+            event
+            for event in json.loads(transcript.provider_json)["events"]
+            if event["source"] == "persisted_session" and event.get("selected_variant") == "planner_schema"
+        ]
+        (invocation,) = event["legacy_invocations"]
+        return build_tool_result_message(
+            invocation["tool_call_id"],
+            event["content"],
+            (),
+            ToolResultOrigin("get_plugin_schema", ToolResultVariant.PLANNER_SCHEMA),
+        )
+
+    if reader == "hatch-request-build":
+        # The real hatch transcript renders first. Carry its stored selected
+        # result as an attributed tool row for the later request-build reader,
+        # so the test exercises the exception handler around await call_model.
+        project_messages = hint_projection.project_request_messages
+
+        def retain_stored_as_message(transcript: AdvisorVisibleTranscript, _offered: frozenset[str]) -> AdvisorVisibleTranscript:
+            rebuilt_tool_rows.append(rebuild_stored_tool_row(transcript))
+            return transcript
+
+        def project_with_stored_tool(messages: list[dict[str, Any]], offered: frozenset[str]) -> list[dict[str, Any]]:
+            return project_messages([*messages, *rebuilt_tool_rows], offered)
+
+        monkeypatch.setattr(hint_projection, "project_hatch_transcript", retain_stored_as_message)
+        monkeypatch.setattr(hint_projection, "project_request_messages", project_with_stored_tool)
+    elif reader == "loop-request-build":
+        # Ordinary loop history omits stored tool rows. Use the same stored
+        # selected result to exercise the loop's in-request tool-row reader.
+        prepare_delivery = ComposerServiceImpl._prepare_primary_delivery
+
+        async def prepare_with_stored_tool(service: ComposerServiceImpl, **kwargs: Any) -> Any:
+            evidence = kwargs["turn_evidence"]
+            assert evidence is not None
+            row = rebuild_stored_tool_row(evidence.transcript.snapshot())
+            rebuilt_tool_rows.append(row)
+            return await prepare_delivery(service, **(kwargs | {"messages": [*kwargs["messages"], row]}))
+
+        monkeypatch.setattr(composer_service, "_state_is_structurally_empty", lambda _state: False)
+        monkeypatch.setattr(ComposerServiceImpl, "_prepare_primary_delivery", prepare_with_stored_tool)
+
+    settled = settle_sync(
+        client,
+        client.app,
+        path=f"/api/sessions/{session_id}/messages",
+        body={"content": _EMPTY_INTENT, "operation_id": str(uuid4())},
+    )
+    terminal = settled.final.json()
+    assert terminal["status"] == "failed", settled.final.text
+    assert terminal["error"]["http_status"] == 409
+    detail = terminal["error"]["body"]["detail"]
+    assert detail["code"] == "session_conversation_earlier_release"
+    assert detail["message"] == "This session was recorded by an earlier release. Start a new session to continue in this release."
+    expected_requests = {"advisor": 1, "loop-request-build": 0}
+    assert len(requests) == expected_requests.get(reader, _RESPONSE_REREQUEST_BUDGET + 1)
+    if reader in {"hatch-request-build", "loop-request-build"}:
+        assert len(rebuilt_tool_rows) == 1
 
 
 _CONTEXT_BUDGET_DETAIL = "This conversation is too large for the composer to continue. Start a new session, or shorten your request."

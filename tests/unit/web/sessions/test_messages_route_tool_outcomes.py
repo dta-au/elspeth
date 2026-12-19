@@ -25,6 +25,7 @@ from uuid import UUID, uuid4
 
 import litellm
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import func, insert, select
@@ -70,6 +71,7 @@ def _seed_compose_turn_with_outcomes(
     read_envelope: StoredToolInvocationEnvelope | None = None,
     read_tool_name: str = "list_transforms",
     with_visible_companions: bool = False,
+    read_selected: tuple[str, ToolResultVariant] | None = None,
 ) -> dict[str, Any]:
     """One assistant round-trip: an applied mutation, a lookup, a rejection.
 
@@ -97,6 +99,11 @@ def _seed_compose_turn_with_outcomes(
         assert read_envelope is None
         context = make_compose_context(session_id)
         for call_id, tool_name in tools.items():
+            selected_result, selected_variant = (
+                read_selected
+                if call_id == "call_read" and read_selected is not None
+                else (json.dumps(contents[call_id] | {"version_after": 999}), ToolResultVariant.COMPLETED)
+            )
             event = VisibleToolEvent.capture(
                 context=context,
                 request_id=None,
@@ -105,10 +112,11 @@ def _seed_compose_turn_with_outcomes(
                 received_arguments="{}",
                 effective_arguments="{}",
                 # The selected version cannot establish that the tool applied a change.
-                selected_result=json.dumps(contents[call_id] | {"version_after": 999}),
-                result_variant=ToolResultVariant.COMPLETED,
+                selected_result=selected_result,
+                result_variant=selected_variant,
                 display_arguments="{}",
                 display_result=json.dumps(contents[call_id]),
+                display_result_variant=ToolResultVariant.COMPLETED,
             ).with_parent(assistant_id)
             envelopes[call_id] = [event.to_envelope()]
     elif read_envelope is not None:
@@ -462,6 +470,26 @@ async def test_malformed_legacy_invocation_still_fails_closed_with_a_state_id(te
     malformed = replace(row, tool_calls=[{"_kind": "audit"}])
     with pytest.raises(AuditIntegrityError, match="Historical tool audit invocation is malformed"):
         _tool_call_outcomes_by_call_id([malformed], state_versions_by_id={str(row.composition_state_id): 2})
+
+
+@pytest.mark.asyncio
+async def test_tool_row_listing_refuses_an_earlier_stored_planner_schema(test_client: TestClient, tmp_path: Path) -> None:
+    from tests.unit.web.composer.test_discovery_only_hint_projection import _completed, _earlier_planner_card, _stored_csv_schema
+
+    assert isinstance(test_client.app, FastAPI)
+    _install_stored_review_handlers(test_client.app, tmp_path)
+    seeded = _seed_compose_turn_with_outcomes(
+        test_client,
+        stored_contents={"call_read": _completed(success=True, data=_stored_csv_schema())},
+        read_tool_name="get_plugin_schema",
+        with_visible_companions=True,
+        read_selected=(json.dumps(_completed(success=True, data=_earlier_planner_card())), ToolResultVariant.PLANNER_SCHEMA),
+    )
+    path = f"/api/sessions/{seeded['session_id']}/messages"
+    assert (await _get(test_client, path)).status_code == 200
+    response = await _get(test_client, f"{path}?include_tool_rows=true")
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "session_conversation_earlier_release"
 
 
 @pytest.mark.asyncio

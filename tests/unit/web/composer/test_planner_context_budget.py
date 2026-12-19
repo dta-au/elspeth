@@ -898,7 +898,10 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
 # unchanged (3.621675 B/token, rate 3.2595075). The offer projection writes the two em dashes in the web_scrape
 # result as UTF-8, saving 8 wire B in the second call (162,240 decision bytes), so the estimate falls 2 tokens; the
 # parent measures 49,777.
-@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_775)])
+# Compact planner schema contract (0.8.21): 49,861 measured. The get_plugin_schema description lists the seven
+# promised fields (+76 B), and the compact web_scrape result adds usage_when_not_to_use, web_config_authority and
+# secret_requirements, so the repriced estimate rises 86 tokens; the parent measures 49,775.
+@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_861)])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
     tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, minimum: int
 ) -> None:

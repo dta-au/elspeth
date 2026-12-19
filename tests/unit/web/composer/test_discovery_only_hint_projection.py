@@ -5,24 +5,26 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import UserDict
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import pytest_asyncio
+from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.plugin_assistance import ComposerHint
+from elspeth.contracts.plugin_capabilities import WebConfigAuthority
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY, PromptGuardTrust, detach_prompt_guard_evidence
 from elspeth.web.catalog.schemas import PluginKind, PluginSchemaInfo
-from elspeth.web.composer import hint_projection
+from elspeth.web.composer import hint_projection, planner_authoring_aids
 from elspeth.web.composer._compose_loop_carriers import _CallModelOutcome
 from elspeth.web.composer.advisor_abandonment import build_abandonment_review
-from elspeth.web.composer.advisor_context import build_advisor_user_message
+from elspeth.web.composer.advisor_context import AdvisorContextRequest, build_advisor_user_message
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner, AdvisorVisibleTranscript
 from elspeth.web.composer.anti_anchor import AntiAnchorTracker
 from elspeth.web.composer.audit import BufferingRecorder
@@ -40,8 +42,13 @@ from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.composer.tool_result_message import build_tool_result_message
-from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT, read_plugin_schema_wire
+from elspeth.web.composer.tools._generation_schema_response import (
+    PLUGIN_SCHEMA_RESPONSE_CONTRACT,
+    SchemaSecretRequirement,
+    read_plugin_schema_wire,
+)
 from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.unit.web.composer._helpers import _empty_state, _make_llm_response, _make_settings
 
@@ -843,8 +850,242 @@ def test_schema_owned_wire_reader_round_trips() -> None:
 
 
 def test_planner_contract_owned_wire_reader_round_trips() -> None:
-    owned = PlannerPluginContract("source/csv", "schema", {"type": "object"}, {"fields": []}, (ComposerHint("Keep"),), ())
+    owned = PlannerPluginContract(
+        "source/csv",
+        "schema",
+        {"type": "object"},
+        {"fields": []},
+        (ComposerHint("Keep"),),
+        usage_when_not_to_use="Avoid writing records.",
+        web_config_authority=WebConfigAuthority.OPERATOR_PROFILED,
+        secret_requirements=(SchemaSecretRequirement("api_key", ("EXAMPLE_KEY", "SECOND_EXAMPLE_KEY")),),
+    )
     assert read_planner_plugin_contract_wire(json.loads(json.dumps(owned.to_dict()))) == owned
+
+
+@pytest.mark.parametrize("modes", [pytest.param(["transform"], id="list"), pytest.param(("transform", 1), id="non-string-member")])
+def test_planner_contract_requires_tuple_of_string_modes(modes: Any) -> None:
+    with pytest.raises(TypeError, match="aggregation_output_modes"):
+        PlannerPluginContract("transform/example", "schema", {}, {"fields": []}, (), aggregation_output_modes=modes)
+
+
+@pytest.mark.parametrize(
+    ("field", "candidates", "message"),
+    [
+        pytest.param("api_key", ["EXAMPLE_KEY"], "candidates", id="list"),
+        pytest.param("api_key", ("EXAMPLE_KEY", 1), "candidates", id="non-string-member"),
+        pytest.param(1, ("EXAMPLE_KEY",), "field", id="non-string-field"),
+    ],
+)
+def test_schema_secret_requirement_requires_immutable_strings(field: Any, candidates: Any, message: str) -> None:
+    with pytest.raises(TypeError, match=message):
+        SchemaSecretRequirement(field, candidates)
+
+
+def test_planner_contract_tuple_modes_are_frozen() -> None:
+    contract: Any = PlannerPluginContract("transform/example", "schema", {}, {"fields": []}, (), aggregation_output_modes=("transform",))
+    with pytest.raises(FrozenInstanceError):
+        contract.aggregation_output_modes += ("passthrough",)
+    assert contract.aggregation_output_modes == ("transform",)
+
+
+@pytest.fixture
+def planner_contract_wire() -> dict[str, JsonValue]:
+    contract = PlannerPluginContract("source/csv", "schema", {}, {"fields": []}, ())
+    return cast(dict[str, JsonValue], contract.to_dict())
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "cause_type"),
+    [
+        pytest.param("composer_hints", ["old hint"], TypeError, id="hint"),
+        pytest.param("composer_hints", [{"text": "", "requires_tools": []}], ValueError, id="hint-empty-text"),
+        pytest.param(
+            "composer_hints",
+            [{"text": "Use it.", "requires_tools": ["inspect_source", "inspect_source"]}],
+            ValueError,
+            id="hint-duplicate-tool",
+        ),
+        pytest.param("web_config_authority", "unknown", ValueError, id="authority"),
+        pytest.param("secret_requirements", {}, ValueError, id="secret-container"),
+        pytest.param("secret_requirements", [{"field": 1, "candidates": ["EXAMPLE_KEY"]}], ValueError, id="secret-field"),
+        pytest.param("secret_requirements", [{"field": "api_key", "candidates": [1]}], ValueError, id="secret-candidate"),
+    ],
+)
+def test_planner_contract_wire_chains_malformed_field_errors(
+    planner_contract_wire: dict[str, JsonValue], field: str, value: JsonValue, cause_type: type[Exception]
+) -> None:
+    planner_contract_wire[field] = value
+    with pytest.raises(CorruptDiscoveryResultError) as caught:
+        read_planner_plugin_contract_wire(planner_contract_wire)
+    assert isinstance(caught.value.__cause__, cause_type)
+
+
+def test_planner_contract_wire_propagates_unrelated_framework_bug(
+    planner_contract_wire: dict[str, JsonValue], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    defect = FrameworkBugError("unexpected failure reading secret requirements")
+
+    def fail_read(_value: JsonValue) -> tuple[SchemaSecretRequirement, ...]:
+        raise defect
+
+    monkeypatch.setattr(planner_authoring_aids, "read_schema_secret_requirements_wire", fail_read)
+    with pytest.raises(FrameworkBugError) as caught:
+        read_planner_plugin_contract_wire(planner_contract_wire)
+    assert caught.value is defect
+
+
+def test_planner_contract_wire_propagates_unrelated_secret_reader_value_error(
+    planner_contract_wire: dict[str, JsonValue], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    defect = ValueError("unexpected failure reading secret requirements")
+
+    def fail_read(_value: JsonValue) -> tuple[SchemaSecretRequirement, ...]:
+        raise defect
+
+    monkeypatch.setattr(planner_authoring_aids, "read_schema_secret_requirements_wire", fail_read)
+    with pytest.raises(ValueError) as caught:
+        read_planner_plugin_contract_wire(planner_contract_wire)
+    assert caught.value is defect
+
+
+@pytest.mark.parametrize(
+    ("plugin_id", "modes"),
+    [
+        pytest.param("transform/example", ["passthrough"], id="invalid-combination"),
+        pytest.param("source/csv", ["transform"], id="source-with-modes"),
+    ],
+)
+def test_planner_contract_wire_rejects_invalid_aggregation_modes(
+    planner_contract_wire: dict[str, JsonValue], plugin_id: str, modes: list[JsonValue]
+) -> None:
+    planner_contract_wire.update(plugin_id=plugin_id, aggregation_output_modes=modes)
+    with pytest.raises(CorruptDiscoveryResultError):
+        read_planner_plugin_contract_wire(planner_contract_wire)
+
+
+@pytest.mark.parametrize(
+    "faults",
+    [
+        pytest.param({"usage_when_not_to_use": 1, "aggregation_output_modes": ["passthrough"]}, id="usage-and-modes"),
+        pytest.param({"web_config_authority": None, "composer_hints": ["bad"]}, id="authority-and-hint"),
+    ],
+)
+def test_planner_contract_wire_checks_field_types_before_field_values(
+    planner_contract_wire: dict[str, JsonValue], faults: dict[str, JsonValue]
+) -> None:
+    planner_contract_wire.update(faults)
+    with pytest.raises(CorruptDiscoveryResultError) as caught:
+        read_planner_plugin_contract_wire(planner_contract_wire)
+    assert str(caught.value) == "planner plugin contract has invalid fields"
+    assert caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    ("plugin_id", "modes"),
+    [
+        pytest.param("transform/example", ["transform"], id="transform-only"),
+        pytest.param("transform/example", ["transform", "passthrough"], id="transform-and-passthrough"),
+        pytest.param("source/csv", [], id="source-without-modes"),
+    ],
+)
+def test_planner_contract_wire_accepts_valid_aggregation_modes(
+    planner_contract_wire: dict[str, JsonValue], plugin_id: str, modes: list[JsonValue]
+) -> None:
+    planner_contract_wire.update(plugin_id=plugin_id, aggregation_output_modes=modes)
+    assert read_planner_plugin_contract_wire(planner_contract_wire).aggregation_output_modes == tuple(modes)
+
+
+def _earlier_planner_card() -> dict[str, Any]:
+    return {
+        "plugin_id": "source/csv",
+        "schema_hash": "a" * 64,
+        "json_schema": {"type": "object"},
+        "knob_schema": {"fields": []},
+        "composer_hints": [],
+        "aggregation_output_modes": [],
+    }
+
+
+def test_planner_contract_wire_classifies_the_previous_shape_exactly() -> None:
+    from elspeth.web.interpretation_state import EarlierReleasePlannerContractError
+
+    previous = _earlier_planner_card()
+    with pytest.raises(EarlierReleasePlannerContractError):
+        read_planner_plugin_contract_wire(previous)
+    with pytest.raises(CorruptDiscoveryResultError):
+        read_planner_plugin_contract_wire(previous | {"usage_when_not_to_use": None})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("plugin_id", 1, id="plugin-id-not-string"),
+        pytest.param("schema_hash", None, id="schema-hash-not-string"),
+        pytest.param("json_schema", "x", id="json-schema-not-dict"),
+        pytest.param("knob_schema", [], id="knob-schema-not-dict"),
+        pytest.param("composer_hints", {}, id="hints-not-list"),
+        pytest.param("composer_hints", ["not a hint"], id="malformed-hint"),
+        pytest.param("aggregation_output_modes", "transform", id="modes-not-list"),
+        pytest.param("aggregation_output_modes", [1], id="mode-not-string"),
+        pytest.param("aggregation_output_modes", ["passthrough"], id="invalid-mode-combination"),
+    ],
+)
+def test_planner_contract_wire_rejects_invalid_previous_shape_values(field: str, value: JsonValue) -> None:
+    previous = _earlier_planner_card()
+    previous[field] = value
+    with pytest.raises(CorruptDiscoveryResultError) as caught:
+        read_planner_plugin_contract_wire(previous)
+    assert type(caught.value) is CorruptDiscoveryResultError
+
+
+@pytest.mark.parametrize("representation", ["selected", "canonical"])
+def test_advisor_request_refuses_earlier_planner_schema_in_stored_transcript(representation: str) -> None:
+    result = _completed(success=True, data=_earlier_planner_card())
+    transcript = _transcript("get_plugin_schema", result, ToolResultVariant.PLANNER_SCHEMA)
+    (event,) = json.loads(transcript.provider_json)["events"]
+    event["source"] = "persisted_session"
+    variant = event.pop("result_variant")
+    if representation == "selected":
+        event["selected_variant"] = variant
+        event["selected_result_retained"] = True
+    else:
+        canonical = event.pop("content")
+        event["content_ref"] = "legacy_invocations[0].result_canonical"
+        event["legacy_invocations"] = [{"tool_name": "get_plugin_schema", "result_canonical": canonical, "result_variant": variant}]
+    transcript = replace(transcript, provider_json=json.dumps({"events": [event]}))
+    arguments = AdvisorContextRequest(
+        trigger="deterministic_end_checkpoint",
+        problem_summary="Review this answer.",
+        recent_errors=(),
+        attempted_actions=(),
+        advisor_transcript=transcript,
+    )
+    with pytest.raises(EarlierReleaseStoredDataError) as caught:
+        build_advisor_user_message(arguments)
+    from elspeth.web.interpretation_state import EarlierReleasePlannerContractError
+
+    assert type(caught.value) is EarlierReleasePlannerContractError
+
+
+def test_legacy_abandonment_request_refuses_an_attributed_earlier_planner_schema() -> None:
+    from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
+
+    row = _message("get_plugin_schema", _completed(success=True, data=_earlier_planner_card()), ToolResultVariant.PLANNER_SCHEMA)
+    catalog = create_catalog_service()
+    with pytest.raises(EarlierReleaseStoredDataError) as caught:
+        build_abandonment_review(
+            request="Continue",
+            state=_empty_state(),
+            plugin_snapshot=PluginAvailabilitySnapshot.for_trained_operator(catalog),
+            messages=[row],
+            request_identity="request",
+            request_scope=(None, None, "request"),
+            registration_revision=0,
+        )
+    outcome = project_composer_operation_error(caught.value, request_id="request")
+    assert outcome.http_status == 409
+    assert outcome.error_type == "session_conversation_earlier_release"
 
 
 def test_planner_schema_and_terminal_feedback_project_contract_hints() -> None:

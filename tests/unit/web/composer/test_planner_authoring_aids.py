@@ -1624,20 +1624,32 @@ class TestDiscoveryDigest:
             discovery_digest(view, summaries=summaries)
 
     @pytest.mark.parametrize("name", ["web_scrape", "llm", "field_mapper"])
-    def test_selected_plugin_schema_remains_available_when_compact_attachment_budget_is_spent(self, name: str) -> None:
-        """Targeted discovery retains the admitted schema after aggregate compaction fills."""
-        from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
-        from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result
+    @pytest.mark.asyncio
+    async def test_selected_plugin_schema_remains_available_when_compact_attachment_budget_is_spent(
+        self, name: str, tmp_path: Path, tool_context: ToolContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The repair ledger can only hold an empty list; discovery still answers in compact form."""
+        from elspeth.web.composer import pipeline_planner
+        from tests.unit.web.composer.test_pipeline_planner import (
+            _plan,
+            _response,
+            _schema_read_results,
+            _ScriptedCompletion,
+            _text_response,
+        )
 
-        view, snapshot = _trained_view()
         arguments = {"plugin_type": "transform", "name": name}
-        result = _dispatch_tool("get_plugin_schema", arguments, _empty_state(), view, plugin_snapshot=snapshot)
-        assert result.success
-        admitted = admit_discovery_result("get_plugin_schema", result)
-        call = _ParsedToolCall("schema-call", "get_plugin_schema", json.dumps(arguments), arguments)
-        serialized = _serialize_provider_discovery_result(call=call, result=admitted, schema_contract_budget_remaining=0)
-        assert serialized == serialize_admitted_discovery_result(admitted)
-        assert json.loads(serialized)["success"] is True
+        monkeypatch.setattr(pipeline_planner, "_SELECTED_SCHEMA_CONTRACTS_BUDGET_BYTES", 2)
+        completion = _ScriptedCompletion(
+            _response(("get_plugin_schema", arguments)),
+            _text_response("Schema inspected."),
+        )
+        with pytest.raises(pipeline_planner.PlannerDeclined):
+            await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
+        (result,) = _schema_read_results(completion.requests[1])
+        assert result["success"] is True
+        assert result["data"].get("plugin_id") == f"transform/{name}"
+        assert "schema_hash" in result["data"]
 
     def test_text_sink_digest_entry_states_the_multiline_prohibition(self) -> None:
         """The exact g11 regression anchor, held on the stable token only.

@@ -428,6 +428,10 @@ class EarlierReleaseStoredDataError(Exception):
         return {"code": cls.code, "message": cls.public_message}
 
 
+class EarlierReleasePlannerContractError(EarlierReleaseStoredDataError):
+    """A stored planner plugin contract has the previous release's shape."""
+
+
 class UnregisteredStoredDecisionReviewError(EarlierReleaseStoredDataError):
     """A STORED pipeline-decision review names a user term this release does not register.
 

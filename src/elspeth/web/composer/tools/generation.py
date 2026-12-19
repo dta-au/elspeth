@@ -100,7 +100,7 @@ from elspeth.web.composer.tools._generation_responses import (
     PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
     PREVIEW_PIPELINE_RESPONSE_CONTRACT,
 )
-from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
+from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS, PLUGIN_SCHEMA_RESPONSE_CONTRACT
 from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     BlobToolRecord,
@@ -332,10 +332,10 @@ _GET_PLUGIN_SCHEMA_DECLARATION = ToolDeclaration(
     binding=bind_arguments(GetPluginSchemaArgumentsModel, _handle_get_plugin_schema, label="get_plugin_schema arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
-        "Get the full configuration schema for a plugin. Result `data` carries `name`, `plugin_type`, "
-        "`description`, `json_schema`, `knob_schema`, `usage_when_not_to_use` (the plugin's own stated "
-        "prohibition, binding on selection; null when it states none), `composer_hints`, `secret_requirements`, and "
-        "`web_config_authority` (`user_configurable` — author raw `options` directly; "
+        "Get the configuration schema for a plugin. Result `data` carries "
+        + ", ".join(f"`{field}`" for field in PLUGIN_SCHEMA_PROMISED_FIELDS)
+        + ". `usage_when_not_to_use` is the plugin's own stated prohibition, binding on selection, and is null when it states none. "
+        "`web_config_authority` tells you how to configure the plugin (`user_configurable` — author raw `options` directly; "
         "`user_configurable_with_policy` — author raw `options` the same way; `operator_profiled` — do not "
         "author raw options, author `options.profile` instead)."
     ),

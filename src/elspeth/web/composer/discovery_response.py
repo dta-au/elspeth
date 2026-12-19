@@ -8,7 +8,7 @@ from typing import Final, NotRequired, TypedDict
 
 from pydantic import JsonValue
 
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.web.composer._producer_resolver import source_producer_id
 from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT
 from elspeth.web.composer.response_contracts import AdmittedResponse, ResponseContract
@@ -18,6 +18,11 @@ from elspeth.web.composer.tools._generation_responses import PLUGIN_ASSISTANCE_R
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
 from elspeth.web.composer.tools._registry import response_contract_for
 from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, ProofUnavailable, _admit_source_proof_claims
+
+
+class CorruptDiscoveryResultError(AuditIntegrityError):
+    """A server-attributed discovery result does not match its result contract."""
+
 
 HINT_DISCOVERY_RESPONSE_CONTRACTS: Final = frozenset(
     {PLUGIN_INVENTORY_RESPONSE_CONTRACT, PLUGIN_ASSISTANCE_RESPONSE_CONTRACT, PLUGIN_SCHEMA_RESPONSE_CONTRACT}

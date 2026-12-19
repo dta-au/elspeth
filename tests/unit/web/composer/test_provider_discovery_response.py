@@ -15,7 +15,6 @@ from elspeth.web.composer.provider_discovery_response import (
     argument_error_response,
     closed_provider_envelope,
     projected_plugin_contract_response,
-    schema_budget_failure,
     schema_projection_failure,
 )
 from elspeth.web.composer.state import ValidationEntry
@@ -59,17 +58,10 @@ def test_envelope_preserves_validation_codes_and_owns_projected_data() -> None:
         envelope.validation.errors[0].error_code = "changed"
 
 
-@pytest.mark.parametrize(
-    "factory,code",
-    [
-        (schema_projection_failure, "schema_projection_unavailable"),
-        (schema_budget_failure, "schema_contract_budget_exceeded"),
-    ],
-)
-def test_fixed_failure_projections(factory, code):
-    response = factory()
+def test_schema_projection_failure():
+    response = schema_projection_failure()
     wire = response.to_wire()
-    assert wire["error_code"] == code
+    assert wire["error_code"] == "schema_projection_unavailable"
     assert list(wire) == ["error", "error_code", "next_tool"]
     with pytest.raises(FrameworkBugError, match="cannot be cached"):
         response.readmit(None)

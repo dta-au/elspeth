@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
 from pydantic import JsonValue
 
@@ -145,21 +145,13 @@ def closed_provider_envelope(
 
 @dataclass(frozen=True, slots=True)
 class _ProjectionFailure(_UncachedProjection):
-    kind: Literal["schema_unavailable", "schema_budget"]
-
     def to_wire(self) -> dict[str, JsonValue]:
-        if self.kind == "schema_unavailable":
-            message = "The selected plugin schema cannot be represented in the bounded planner projection. Use get_plugin_assistance."
-            code = "schema_projection_unavailable"
-        else:
-            message = "The selected plugin contracts exceed the aggregate planner schema budget. Use get_plugin_assistance."
-            code = "schema_contract_budget_exceeded"
-        return {"error": message, "error_code": code, "next_tool": "get_plugin_assistance"}
+        return {
+            "error": "The selected plugin schema cannot be represented in the bounded planner projection. Use get_plugin_assistance.",
+            "error_code": "schema_projection_unavailable",
+            "next_tool": "get_plugin_assistance",
+        }
 
 
 def schema_projection_failure() -> AdmittedResponse:
-    return _ProjectionFailure("schema_unavailable")
-
-
-def schema_budget_failure() -> AdmittedResponse:
-    return _ProjectionFailure("schema_budget")
+    return _ProjectionFailure()
