@@ -334,8 +334,7 @@ _GET_PLUGIN_SCHEMA_DECLARATION = ToolDeclaration(
     description=(
         "Get a plugin's configuration schema. Both `data` shapes share "
         + ", ".join(f"`{field}`" for field in PLUGIN_SCHEMA_PROMISED_FIELDS)
-        + ". Compact results add `plugin_id` and `schema_hash`. Full results add `name`, `plugin_type`, "
-        "`description` and `policy_capabilities` (`capability`, `control_role`, `blocks_positive_detection`). "
+        + ". Compact results add `plugin_id` and `schema_hash`. Full results add `name`, `plugin_type` and `description`. "
         "`usage_when_not_to_use` is the plugin's own stated prohibition, binding on selection, and is null when it states none. "
         "`web_config_authority` tells you how to configure the plugin (`user_configurable` — author raw `options` directly; "
         "`user_configurable_with_policy` — author raw `options` the same way; `operator_profiled` — do not "

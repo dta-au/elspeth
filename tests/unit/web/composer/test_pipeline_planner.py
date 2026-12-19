@@ -414,12 +414,13 @@ _GET_PIPELINE_STATE_DOCUMENT_REFUSAL_CANONICAL_BYTES = 178
 # get_pipeline_state description says a page under large diagnostics carries a validation summary and where
 # the full diagnostics come from (0.8.16, +190 B); measured at 146,203 vs 146,013.
 _GET_PIPELINE_STATE_VALIDATION_SUMMARY_CANONICAL_BYTES = 190
-# Naming the three plugin identity fields adds 38 bytes to both measured scaffolds (144,973 -> 145,011).
-_GET_PLUGIN_SCHEMA_IDENTITY_FIELDS_CANONICAL_BYTES = 38
-# Teaching compact and full schema results grew both measured scaffolds from 145,011 to 145,123 bytes.
-_GET_PLUGIN_SCHEMA_RESULT_SHAPES_CANONICAL_BYTES = 112
-# Naming the policy capability fields grew both measured scaffolds from 145,123 to 145,162 bytes.
-_GET_PLUGIN_SCHEMA_POLICY_FIELDS_CANONICAL_BYTES = 39
+# The shared-field rewrite used existing headroom. The get_plugin_schema description at 577aa51a54
+# measured at 607 vs 531 canonical bytes at 2eec05b4fd.
+_GET_PLUGIN_SCHEMA_SHARED_FIELDS_WITHIN_HEADROOM_BYTES = 76
+# Compact and full results bring cumulative growth to 182 bytes over 2eec05b4fd (713 vs 531).
+# With only the description varied, both scaffolds measured at 145,079 vs 144,897 bytes.
+# Charge only the additional 106 bytes measured at 145,079 vs 144,973 with the shared-field rewrite.
+_GET_PLUGIN_SCHEMA_RESULT_SHAPES_CANONICAL_BYTES = 182 - _GET_PLUGIN_SCHEMA_SHARED_FIELDS_WITHIN_HEADROOM_BYTES
 _FIXED_SCAFFOLDING_MAX_CANONICAL_BYTES = (
     int(_FIXED_SCAFFOLDING_BASELINE_BYTES * 1.10)
     + _POWER_AUTOMATE_CATALOG_CANONICAL_BYTES
@@ -450,9 +451,7 @@ _FIXED_SCAFFOLDING_MAX_CANONICAL_BYTES = (
     + _UPSERT_NODE_ROUTING_ONLY_CANONICAL_BYTES
     + _GET_PIPELINE_STATE_DOCUMENT_REFUSAL_CANONICAL_BYTES
     + _GET_PIPELINE_STATE_VALIDATION_SUMMARY_CANONICAL_BYTES
-    + _GET_PLUGIN_SCHEMA_IDENTITY_FIELDS_CANONICAL_BYTES
     + _GET_PLUGIN_SCHEMA_RESULT_SHAPES_CANONICAL_BYTES
-    + _GET_PLUGIN_SCHEMA_POLICY_FIELDS_CANONICAL_BYTES
 )
 
 
@@ -2635,15 +2634,15 @@ def test_schema_tool_description_lists_the_owned_promised_fields() -> None:
     schema = create_catalog_service().get_schema("source", "csv")
     # The oversized description makes projection unavailable without changing admission.
     full = schema.model_copy(update={"json_schema": {"type": "object", "description": "x" * (49 * 1024)}})
-    for payload, extra in (
-        (schema, {"plugin_id", "schema_hash"}),
-        (full, {"name", "plugin_type", "description", "policy_capabilities"}),
+    for payload, extra, untaught in (
+        (schema, {"plugin_id", "schema_hash"}, set()),
+        (full, {"name", "plugin_type", "description", "policy_capabilities"}, {"policy_capabilities"}),
     ):
         result = ToolResult(success=True, updated_state=state, validation=state.validate(), affected_nodes=(), data=payload)
         admitted = admit_discovery_result(name, result)
         data = json.loads(_serialize_provider_discovery_result(call=call, result=admitted))["data"]
         assert set(data) == set(PLUGIN_SCHEMA_PROMISED_FIELDS) | extra
-        assert not [key for key in data if f"`{key}`" not in description]
+        assert {key for key in data if f"`{key}`" not in description} == untaught
 
 
 @pytest.mark.asyncio
