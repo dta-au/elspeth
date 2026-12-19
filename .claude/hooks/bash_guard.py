@@ -23,6 +23,9 @@ that agents have run by mistake with wide damage:
   ``GIT_CONFIG_GLOBAL``, ``GIT_CONFIG_SYSTEM`` or ``GIT_CONFIG`` are unchecked.
   The guard sees only the agent's Bash commands, so pytest fixtures that set
   ``core.hooksPath`` through subprocess are unaffected.
+- in this repository (main and linked worktrees), or when the repository
+  is unknown, ``git worktree remove`` and forced branch deletion (``git branch
+  -D`` or delete with force). Use ``scripts/worktree-cleanup.sh``.
 - in the MAIN checkout only, git commands that discard uncommitted work:
   ``checkout -- <path>`` (also ``checkout <ref> -- <path>``, ``checkout .``
   and ``checkout -f``), ``restore`` (except ``--staged`` alone), ``reset
@@ -57,6 +60,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Iterator
+from functools import cache
 
 BOOK = 'docs/maintainer/integration-book.md, section 8, "How to kill a process"'
 
@@ -358,6 +362,12 @@ AMEND_MESSAGE = (
     "that could not be established for this repository. Amending published history "
     "rewrites what others have. Make a new commit instead, or ask the lead integrator."
 )
+CLEANUP_MESSAGE = (
+    "git worktree remove and git branch -D (forced branch deletion) are refused in this repository. "
+    "Use scripts/worktree-cleanup.sh for a dry run first, then run it with --execute. "
+    "Use --branch with --delete-branches for a branch with no worktree and --superseded "
+    "for a verified superseded branch. If the script refuses, ask the lead integrator."
+)
 DISCARD_MESSAGE = (
     "this git command discards uncommitted work, and its target is the MAIN checkout "
     "(or the target could not be read), which other sessions share. Work in your own "
@@ -572,6 +582,23 @@ def _git(directory: str, *args: str) -> str | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     return done.stdout if done.returncode == 0 else None
+
+
+def _common_dir(directory: str) -> str | None:
+    """Resolve Git's common directory relative to the directory it ran in."""
+    out = _git(directory, "rev-parse", "--git-common-dir")
+    if out is None:
+        return None
+    lines = out.splitlines()
+    if len(lines) != 1 or not lines[0].strip() or "\x00" in lines[0]:
+        return None
+    path = os.path.realpath(os.path.join(directory, lines[0]))
+    return path if os.path.isdir(path) else None
+
+
+@cache
+def _guard_common_dir() -> str | None:
+    return _common_dir(os.path.dirname(os.path.realpath(__file__)))
 
 
 def _is_linked_worktree(directory: str | None) -> bool:
@@ -1012,9 +1039,27 @@ def _git_refusal(
             return HOOKS_MESSAGE.format(spelling=hooks)
         if sub == "commit" and ("--amend", "--amend") in options:
             return None if not published_here and _head_is_unpublished(target) else AMEND_MESSAGE
+    if _is_cleanup(sub, args):
+        here = _guard_common_dir()
+        there = _common_dir(target) if target is not None else None
+        if here is None or there is None or here == there:
+            return CLEANUP_MESSAGE
+        return None
     if not _discards(sub, args):
         return None
     return None if _is_linked_worktree(target) else DISCARD_MESSAGE
+
+
+def _is_cleanup(sub: str, args: list[str]) -> bool:
+    if sub == "worktree":
+        return args[:1] == ["remove"]
+    if sub != "branch":
+        return False
+    flags = {opt for opt, _ in _git_arguments(args, "", set()) if opt is not None}
+    # git accepts an unambiguous prefix of a long option, so any prefix counts as the option itself.
+    delete = any(o == "d" or (o.startswith("--d") and "--delete".startswith(o)) for o in flags)
+    force = any(o == "f" or (o.startswith("--f") and "--force".startswith(o)) for o in flags)
+    return "D" in flags or (delete and force)
 
 
 def _discards(sub: str, args: list[str]) -> bool:

@@ -663,3 +663,89 @@ def test_hook_exit_codes_and_cwd_from_payload(repos: dict[str, Path]) -> None:
     assert refused.stderr.startswith("BLOCKED by .claude/hooks/bash_guard.py:")
     assert run("git stash", repos["wt"]).returncode == 0
     assert run("ls", repos["main"]).returncode == 0
+
+
+# --- cleanup: the guard's own repository, including linked worktrees -------------------------
+
+
+@pytest.fixture
+def cleanup_guard(repos: dict[str, Path]) -> ModuleType:
+    path = repos["main"] / ".claude" / "hooks" / "bash_guard.py"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(GUARD.read_bytes())
+    return _load(path)
+
+
+@pytest.mark.parametrize("where", ["main", "wt"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "git worktree remove {wt}",
+        "git worktree remove --force {wt}",
+        "git branch -D x",
+        "git branch -d -f x",
+        "git branch -df x",
+        "git branch -fd x",
+        "git branch --delete --force x",
+        "git branch -d --force x",
+        "git branch -rD x",
+        "git branch -Dr x",
+        "git branch --del --forc x",
+        "git branch --d -f x",
+    ],
+)
+def test_cleanup_is_refused_in_both_checkouts(cleanup_guard: ModuleType, repos: dict[str, Path], where: str, template: str) -> None:
+    command = template.format(wt=shlex.quote(str(repos["wt"])))
+    result = cleanup_guard.refusal(command, cwd=str(repos[where]))
+    assert result == cleanup_guard.CLEANUP_MESSAGE
+    assert "scripts/worktree-cleanup.sh" in result
+
+
+@pytest.fixture
+def other_repo(tmp_path: Path) -> Path:
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "--quiet")
+    return other
+
+
+def test_cleanup_follows_command_target(cleanup_guard: ModuleType, repos: dict[str, Path], other_repo: Path) -> None:
+    main = shlex.quote(str(repos["main"]))
+    wt = shlex.quote(str(repos["wt"]))
+    for command in (f"git -C {main} worktree remove {wt}", f"cd {main} && git branch -D x"):
+        assert cleanup_guard.refusal(command, cwd=str(other_repo)) == cleanup_guard.CLEANUP_MESSAGE
+    assert cleanup_guard.refusal("git branch -D x", cwd=str(other_repo)) is None
+    assert cleanup_guard.refusal(f"git -C {shlex.quote(str(other_repo))} branch -D x", cwd=str(repos["main"])) is None
+    assert cleanup_guard.refusal("git worktree remove y", cwd=str(other_repo)) is None
+
+
+@pytest.mark.parametrize("command", ["bash -c 'git branch -D x'", "git status; git worktree remove y"])
+def test_cleanup_in_shell_commands_is_refused(cleanup_guard: ModuleType, repos: dict[str, Path], command: str) -> None:
+    assert cleanup_guard.refusal(command, cwd=str(repos["wt"])) == cleanup_guard.CLEANUP_MESSAGE
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git branch -d x",
+        "git branch -f x HEAD",
+        "git branch -m x y",
+        "git branch --list",
+        "git branch -- -D",
+        "git branch -d -- -f",
+        "git worktree list",
+        "git worktree add y",
+        "git worktree prune",
+    ],
+)
+def test_non_cleanup_forms_are_allowed(cleanup_guard: ModuleType, repos: dict[str, Path], command: str) -> None:
+    assert cleanup_guard.refusal(command, cwd=str(repos["main"])) is None
+
+
+@pytest.mark.parametrize("command", ["git --git-dir=$X branch -D x", 'git -C "$(pwd)" worktree remove y'])
+def test_cleanup_with_unknown_target_is_refused(cleanup_guard: ModuleType, other_repo: Path, command: str) -> None:
+    assert cleanup_guard.refusal(command, cwd=str(other_repo)) is not None
+
+
+def test_cleanup_outside_a_repository_is_refused(cleanup_guard: ModuleType, tmp_path: Path) -> None:
+    assert cleanup_guard.refusal("git branch -D x", cwd=str(tmp_path)) == cleanup_guard.CLEANUP_MESSAGE
