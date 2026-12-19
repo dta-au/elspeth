@@ -20,7 +20,9 @@
 # Register shape read: the §2 and §3 tables. Their columns are found by HEADER NAME ("Branch", "sha", and "State" in
 # §2 / "Proposed disposition" in §3); a Branch cell may hold several comma-separated branches with their shas in the
 # same order. "Is this branch named at all" is a whole-token search of the whole file (§4's prose list counts; a
-# name may be followed by "." or ","). In §6, Known: lines have the form `Known: <worktree-name> DETACHED`.
+# name may be followed by "." or ","). A name found only outside the §2/§3 tables registers a branch only when the
+# branch is an ancestor of the line (it holds nothing unlanded); otherwise the branch is in A.
+# In §6, Known: lines have the form `Known: <worktree-name> DETACHED`.
 # The name follows the same rules as a branch name. DETACHED must end the line or be followed by a space or comma.
 # Any `## ` heading ends the current section.
 # EXIT 0 means no drift. 1 means drift (sections A-G have entries). 3 means the report is INCOMPLETE (section P).
@@ -231,8 +233,11 @@ def main():
                 msg = f"line {i}: `{n}` recorded {s}, now {local[n][:10]} ({word})"
                 (M if word in MOVE_OK else C).append(msg)
     for n, sha in sorted(local.items()):
-        if not named(n):
-            A.append(f"`{n}` @ {sha[:10]}" + (f" (worktree {', '.join(wt_branch[n])})" if n in wt_branch else ""))
+        # A name outside the §2/§3 tables (§4's prose list) registers only a branch that holds nothing off the line.
+        prose_only = named(n) and n not in rowstate and not PROTECTED.match(n) and is_anc(sha) is False
+        if not named(n) or prose_only:
+            A.append(f"`{n}` @ {sha[:10]}" + (f" (worktree {', '.join(wt_branch[n])})" if n in wt_branch else "")
+                     + (" (named only outside the §2/§3 tables, and holds commits not on the line)" if prose_only else ""))
             if n in wt_branch: E.append(f"`{n}`: worktree {', '.join(wt_branch[n])}")
             continue
         if PROTECTED.match(n) or is_anc(sha) is not True: continue

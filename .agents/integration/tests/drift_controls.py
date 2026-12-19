@@ -234,6 +234,16 @@ def _(fx):
     return rc == 1 and fx.has("A", "`stray`") and fx.has("A", "`fix/a`"), f"rc={rc} A={fx.sec('A')}"
 
 
+@case("D02b-branch-named-only-in-prose-with-commits-off-the-line-in-A")
+def _(fx):
+    # `prosey` holds a commit off the line and is named only in §4's prose; landed1 (an ancestor) stays out of A
+    fx.g("branch", "prosey", "fly")
+    fx.mkreg(lambda t: t.replace("By name: landed1,", "By name: prosey, landed1,"))
+    rc = fx.run()
+    ok = rc == 1 and fx.has("A", "`prosey`") and fx.has("A", "named only outside") and not fx.has("A", "landed1")
+    return ok, f"rc={rc} A={fx.sec('A')}"
+
+
 @case("D03-row-whose-branch-is-missing-in-B")
 def _(fx):
     fx.mkreg(lambda t: t.replace("| gone |", "| ghost | 1234567890 | HOLDING | WP-THREE | builder-3 | x | 9 |\n| gone |", 1))
