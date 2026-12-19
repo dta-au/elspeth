@@ -20,6 +20,13 @@ CRASH = ("tool crashed:", "harness error")  # printed by the control harnesses; 
 # (name, control case in scheduler_controls.py, anchor in scheduler.py, replacement)
 MUT = [
     (
+        "M59 the worktree register is not passed to drift",
+        "K96-registered-worktrees-give-no-W-alert",
+        '        shutil.copyfile(wreg, os.path.join(d, "WORKTREE-REGISTER.md"))',
+        "        pass",
+    ),
+    ("M60 drift section W is not folded", "K95-drift-W-entry-folds-as-an-alert", 'for s in "ABCDEFGWO":', 'for s in "ABCDEFG":'),
+    (
         "M01 pair() merges raw tips (line pollution)",
         "K14-conflict-with-line-and-line-to-be",
         'verdict, conf = g.pair(ltb or line, per[x]["tip"], per[y]["tip"])',
@@ -296,8 +303,8 @@ MUT = [
     (
         "M55 section G is not folded into alerts",
         "K93-drift-g-entry-folds-into-alert",
-        'for s in "ABCDEFG":',
-        'for s in "ABCDEF":',
+        'for s in "ABCDEFGWO":',
+        'for s in "ABCDEFWO":',
     ),
     (
         "M56 a drift report without section G is accepted",
