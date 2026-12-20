@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import structlog
-from sqlalchemy import Engine, delete, select, update
+from sqlalchemy import Engine, delete, event, select, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.schema import CreateTable
@@ -25,9 +25,11 @@ from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.audit import begin_dispatch, finish_success
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft
 from elspeth.web.composer.authority_hashing import composer_authority_hash
+from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.coordination.quota_authority import begin_provider_attempt_on_connection
+from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.composer_effect_receipts import insert_composer_effect_receipt
 from elspeth.web.sessions.composer_operations import ComposerOperationRunning
 from elspeth.web.sessions.engine import create_session_engine
@@ -84,6 +86,94 @@ async def _new_session(
     )
     session = await service.create_session(owner, "Receipt archive", "local")
     return service, session.id
+
+
+async def assert_private_replay_lookup(engine: Engine) -> None:
+    """Exercise both physical copies, including cached IN lists of different sizes."""
+    service, session_id = await _new_session(engine)
+    sid = str(session_id)
+    async with acquire_compose_context(service, session_id) as context:
+
+        def receipt(ordinal: int) -> AuditMessageDraft:
+            evidence = build_private_tool_evidence(
+                session_id=sid,
+                operation_id=context.fence.operation_id,
+                operation_epoch=context.fence.operation_epoch,
+                tool_call_id="reused-call",
+                tool_name="set_pipeline",
+                status="received_response",
+                arguments_canonical="{}",
+                result_canonical=None,
+                evidence_id=f"planner-response:provider:channel:{ordinal}:0",
+            )
+            return AuditMessageDraft(role="audit", content="private", tool_calls=(evidence.to_envelope(),))
+
+        first, second = receipt(1), receipt(2)
+        retained = (first, *(receipt(i) for i in range(3, 130)))
+        await service.add_messages_atomic(session_id, retained, writer_principal="compose_loop", session_operation_context=context)
+        with service._session_process_locked_begin(sid) as conn, service._session_write_lock(conn, sid):
+            if engine.dialect.name == "postgresql":
+                # Give the planner the actual same-session distribution.
+                conn.exec_driver_sql("ANALYZE chat_messages")
+            statements = []
+
+            def capture(_conn, _cursor, sql, parameters, _execution, _executemany):
+                statements.append((sql, parameters))
+
+            def pending(drafts: tuple[AuditMessageDraft, ...]) -> tuple[AuditMessageDraft, ...]:
+                return service._deduplicate_private_audit_drafts(
+                    conn,
+                    session_id=sid,
+                    drafts=drafts,
+                    writer_principal="compose_loop",
+                    session_operation_context=context,
+                    composition_state_id=None,
+                )
+
+            for drafts, expected in (((first,), ()), ((second,), (second,)), ((first, second), (second,))):
+                statements.clear()
+                event.listen(conn, "before_cursor_execute", capture)
+                try:
+                    assert pending(drafts) == expected
+                finally:
+                    event.remove(conn, "before_cursor_execute", capture)
+                ((sql, parameters),) = statements
+                if engine.dialect.name == "postgresql":
+                    plan = conn.exec_driver_sql("EXPLAIN (COSTS OFF) " + sql, parameters).scalars().all()
+                else:
+                    plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters).scalars(3).all()
+                for copy in ("envelope", "payload"):
+                    assert any(f"ix_chat_messages_private_{copy}_replay" in step for step in plan), plan
+
+            columns = chat_messages_table.c
+            original, sibling = conn.execute(
+                select(columns.id, columns.tool_calls).where(columns.session_id == sid).order_by(columns.sequence_no).limit(2)
+            ).all()
+            # Only the nested identity now matches the second draft. A lookup
+            # through that copy must surface the inconsistent envelope.
+            sibling.tool_calls[0]["evidence"]["evidence_id"] = "planner-response:provider:channel:2:0"
+            conn.execute(update(chat_messages_table).where(columns.id == sibling.id).values(tool_calls=sibling.tool_calls))
+            keys = select(columns.private_envelope_replay_key, columns.private_payload_replay_key).where(columns.id == sibling.id)
+            prefix = f"{context.fence.operation_id}:planner-response:provider:channel"
+            assert conn.execute(keys).one() == (f"{prefix}:3:0", f"{prefix}:2:0")
+            with pytest.raises(AuditIntegrityError):
+                pending((second,))
+
+            # Both copies of one row may match. Two physically distinct rows
+            # with the same identity must still be reported as corruption.
+            conn.execute(update(chat_messages_table).where(columns.id == sibling.id).values(tool_calls=original.tool_calls))
+            with pytest.raises(AuditIntegrityError, match="persisted private diagnostic identity repeats"):
+                pending((first,))
+
+
+@pytest.mark.asyncio
+async def test_sqlite_private_replay_lookup(tmp_path: Path) -> None:
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    try:
+        initialize_session_schema(engine)
+        await assert_private_replay_lookup(engine)
+    finally:
+        engine.dispose()
 
 
 async def assert_receipt_settlement_marker_values(engine: Engine) -> None:
@@ -218,7 +308,8 @@ async def _publish_approval_with_unlocated_evidence(
             corrupted_id = row.id
             if duplicate:
                 corrupted_id = str(uuid4())
-                conn.execute(messages.insert().values({**row._mapping, "id": corrupted_id, "sequence_no": row.sequence_no + 1}))
+                stored = {column.name: row._mapping[column] for column in messages.c if column.computed is None}
+                conn.execute(messages.insert().values({**stored, "id": corrupted_id, "sequence_no": row.sequence_no + 1}))
             assert (
                 conn.execute(
                     update(messages)

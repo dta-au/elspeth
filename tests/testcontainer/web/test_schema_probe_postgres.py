@@ -26,6 +26,7 @@ from tests.fixtures.landscape import leader_coordination_token
 from tests.helpers.postgres_target import postgres_test_target
 from tests.unit.architecture import test_digest_column_shape_checks as digest_gate
 from tests.unit.core.test_schema_shape import _static_check_issues
+from tests.unit.web.sessions.test_effect_receipt_session_delete import assert_private_replay_lookup
 
 from elspeth.contracts import Artifact
 from elspeth.contracts.enums import NodeType
@@ -94,6 +95,21 @@ def postgres_engine(postgres_url: str) -> Iterator[Engine]:
         with admin.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
             conn.exec_driver_sql(f'DROP DATABASE "{identifier}" WITH (FORCE)')
         admin.dispose()
+
+
+@pytest.mark.asyncio
+async def test_postgres_private_replay_lookup(postgres_engine: Engine) -> None:
+    # Exercise planner statistics in an isolated database.
+    init_session_schema(postgres_engine)
+    await assert_private_replay_lookup(postgres_engine)
+
+
+def test_postgres_refuses_writable_private_replay_key(postgres_engine: Engine) -> None:
+    init_session_schema(postgres_engine)
+    with postgres_engine.begin() as conn:
+        conn.exec_driver_sql("ALTER TABLE chat_messages ALTER COLUMN private_payload_replay_key DROP EXPRESSION")
+    with pytest.raises(SessionSchemaError, match="private_payload_replay_key"):
+        initialize_session_schema(postgres_engine)
 
 
 def test_postgres_prompt_approval_update_refused_and_blob_deletable(postgres_engine: Engine) -> None:

@@ -23,6 +23,8 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    ColumnElement,
+    Computed,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -38,6 +40,8 @@ from sqlalchemy import (
     event,
     text,
 )
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.compiler import SQLCompiler
 from sqlalchemy.sql.expression import false as sa_false
 from sqlalchemy.types import JSON
 
@@ -71,7 +75,8 @@ from elspeth.web.sessions.composer_operations import COMPOSER_OPERATION_REQUEST_
 # Epoch 79 adds file-prompt review snapshots and approval evidence. Earlier
 # rows remain valid with no snapshot; older databases are preserved/refused.
 # Epoch 80 adds Composer tool effect receipts and their provider-attempt custody.
-SESSION_SCHEMA_EPOCH = 80
+# Epoch 81 indexes both copies of a private diagnostic's replay identity.
+SESSION_SCHEMA_EPOCH = 81
 
 _SQLITE_ASCII_WHITESPACE = "char(9) || char(10) || char(11) || char(12) || char(13) || char(32)"
 _POSTGRESQL_ASCII_WHITESPACE = "chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(32)"
@@ -459,6 +464,33 @@ session_read_admissions_table = Table(
     CheckConstraint("expires_at > admitted_at", name="ck_session_read_admissions_expiry_after_admission"),
 )
 
+
+class _PrivateReplayKey(ColumnElement[str]):
+    """Derive each replay key from its own JSON copy, independent of the call locator."""
+
+    inherit_cache = False  # DDL only. The nested path changes the SQL.
+
+    def __init__(self, *, nested: bool) -> None:
+        super().__init__()
+        self.nested = nested
+
+
+@compiles(_PrivateReplayKey, "sqlite")
+def _sqlite_private_replay_key(element: _PrivateReplayKey, _compiler: SQLCompiler, **_kw: object) -> str:
+    path = "$[0].evidence" if element.nested else "$[0]"
+    return f"json_extract(tool_calls, '{path}.operation_id') || ':' || json_extract(tool_calls, '{path}.evidence_id')"
+
+
+@compiles(_PrivateReplayKey, "postgresql")
+def _postgresql_private_replay_key(element: _PrivateReplayKey, _compiler: SQLCompiler, **_kw: object) -> str:
+    # Extract each field in one pass. Keep the parentheses and casts that
+    # PostgreSQL reflects so admission can compare the expression exactly.
+    path = "0,evidence" if element.nested else "0"
+    operation = f"(tool_calls #>> '{{{path},operation_id}}'::text[])"
+    evidence = f"(tool_calls #>> '{{{path},evidence_id}}'::text[])"
+    return f"(({operation} || ':'::text) || {evidence})"
+
+
 chat_messages_table = Table(
     "chat_messages",
     metadata,
@@ -478,6 +510,8 @@ chat_messages_table = Table(
     Column("private_call_operation_id", String, nullable=True),
     Column("private_call_operation_epoch", Integer, nullable=True),
     Column("private_call_tool_call_id", String, nullable=True),
+    Column("private_envelope_replay_key", Text, Computed(_PrivateReplayKey(nested=False), persisted=True)),
+    Column("private_payload_replay_key", Text, Computed(_PrivateReplayKey(nested=True), persisted=True)),
     Column("tool_call_id", String, nullable=True),
     Column("sequence_no", Integer, nullable=False),
     Column("writer_principal", String, nullable=False),
@@ -557,6 +591,16 @@ Index(
     sqlite_where=_has_private_call,
     postgresql_where=_has_private_call,
 )
+
+for _copy in ("envelope", "payload"):
+    _replay_key = chat_messages_table.c[f"private_{_copy}_replay_key"]
+    Index(
+        f"ix_chat_messages_private_{_copy}_replay",
+        _replay_key,
+        chat_messages_table.c.session_id,
+        sqlite_where=_replay_key.is_not(None),
+        postgresql_where=_replay_key.is_not(None),
+    )
 
 message_ingress_receipts_table = Table(
     "message_ingress_receipts",

@@ -25,6 +25,7 @@ from elspeth.core.schema_shape import _connection_target_is_empty, collect_metad
 from elspeth.web.sessions.models import (
     SESSION_DB_APPLICATION_ID,
     SESSION_SCHEMA_EPOCH,
+    chat_messages_table,
     metadata,
     schema_identity_table,
 )
@@ -49,7 +50,7 @@ _UPGRADE_NOTES_POINTER = " See the upgrade notes for this release."
 # identity allowances, and fixes the active container policy singleton across
 # actors. Neither distinct epoch-76 predecessor is this combined contract.
 # Incompatible stores require a separately reviewed compatibility disposition.
-_COORDINATION_HARD_CUT_EPOCH = 80
+_COORDINATION_HARD_CUT_EPOCH = 81
 _COORDINATION_HARD_CUT_EXPIRY_INDEXES: dict[str, str] = {
     "auth_session_families": "ix_auth_session_families_expires_at",
     "web_instances": "ix_web_instances_lease_expires_at",
@@ -540,6 +541,19 @@ def _validate_current_schema(bind: Engine | Connection) -> None:
     if issues:
         first = issues[0]
         _schema_error(first.subject, expected=first.expected, actual=first.actual)
+
+    # The shared collector compares column types and indexes, but a writable
+    # or differently generated replay key could silently omit a retained row.
+    columns = {column["name"]: column for column in inspector.get_columns("chat_messages")}
+    for copy in ("envelope", "payload"):
+        name = f"private_{copy}_replay_key"
+        computed = chat_messages_table.c[name].computed
+        if computed is None:
+            _schema_error(f"chat_messages.{name} must be generated")
+        expected = {"persisted": True, "sqltext": str(computed.sqltext.compile(dialect=bind.dialect))}
+        actual = columns[name]["computed"] if "computed" in columns[name] else None
+        if actual != expected:
+            _schema_error(f"chat_messages.{name} generation mismatch", expected=expected, actual=actual)
 
     _validate_required_triggers(bind)
 

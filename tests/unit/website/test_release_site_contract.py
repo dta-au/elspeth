@@ -54,7 +54,9 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     candidate = changelog.split(f"\n## {CURRENT_VERSION} - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     upgrade = " ".join(candidate.split("### Upgrade notes", maxsplit=1)[1].split("\n### ", maxsplit=1)[0].split())
     assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in upgrade
-    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} adds the Composer tool effect receipt table" in upgrade
+    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} adds two indexed keys for replaying private Composer evidence" in upgrade
+    assert "retains the Composer tool effect receipt table" in upgrade
+    assert "refuses epoch-80 stores from earlier 0.8.21 builds" in upgrade
     assert "refuses Sessions stores from earlier releases on open" in upgrade
     assert (
         f"Preserve the old store with the application that recorded it and provision a new epoch-{SESSION_SCHEMA_EPOCH} Sessions store"
@@ -330,7 +332,8 @@ def test_get_started_has_runnable_cli_and_complete_composer_paths() -> None:
     assert "refuses Sessions stores from earlier releases on open" in current_text
     assert "Preserve the old store" in current_text
     assert "There is no migration" in current_text
-    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH}" in current_text
+    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} adds two indexed keys for replaying private Composer evidence" in current_text
+    assert "retains the Composer tool effect receipt table introduced in epoch 80" in current_text
     assert f"Landscape epoch {SQLITE_SCHEMA_EPOCH}" in current_text
     assert "Qualification uses explicitly new compatible stores" in current_text
     assert f"explicitly new epoch-{SQLITE_SCHEMA_EPOCH} Landscape target" in current_text

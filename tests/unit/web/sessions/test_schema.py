@@ -110,6 +110,8 @@ def test_open_refuses_current_identity_with_missing_session_table(tmp_path) -> N
     [
         (blobs_table, "ix_blobs_created_from_message_id"),
         (chat_messages_table, "ix_chat_messages_private_call"),
+        (chat_messages_table, "ix_chat_messages_private_envelope_replay"),
+        (chat_messages_table, "ix_chat_messages_private_payload_replay"),
     ],
 )
 def test_open_refuses_missing_session_index(tmp_path, table, index_name) -> None:
@@ -123,6 +125,22 @@ def test_open_refuses_missing_session_index(tmp_path, table, index_name) -> None
         with pytest.raises(SessionSchemaError, match=index_name):
             initialize_session_schema(engine)
         assert index.name not in {row["name"] for row in inspect(engine).get_indexes(table.name)}
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("copy", ["envelope", "payload"])
+def test_open_refuses_incorrect_replay_key_expression(tmp_path, monkeypatch, copy: str) -> None:
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    column = f"private_{copy}_replay_key"
+    try:
+        with monkeypatch.context() as changed:
+            changed.setattr(chat_messages_table.c[column].computed, "sqltext", text("NULL"))
+            _create_session_tables(engine)
+            _stamp_schema_sentinels(engine)
+        assert not probe_current_schema(engine)
+        with pytest.raises(SessionSchemaError, match=column):
+            initialize_session_schema(engine)
     finally:
         engine.dispose()
 
@@ -507,7 +525,8 @@ def test_current_schema_includes_coordination_hard_cut_tables_and_expiry_indexes
     # enforces its singleton across actors; neither epoch-76 predecessor suffices.
     # Epoch 79 adds optional full-text prompt review snapshots and approval evidence.
     # Epoch 80 adds Composer tool effect receipts.
-    assert SESSION_SCHEMA_EPOCH == 80
+    # Epoch 81 indexes private replay identities on both JSON copies.
+    assert SESSION_SCHEMA_EPOCH == 81
     assert {"prompt_review_snapshots", "prompt_file_approvals"} <= set(inspector.get_table_names())
     approval_columns = {column["name"]: column for column in inspector.get_columns("prompt_file_approvals")}
     assert approval_columns["blob_id"]["nullable"] is False
@@ -775,7 +794,10 @@ def test_epoch_36_database_is_rejected_by_epoch_44_runtime() -> None:
 def test_postgres_schema_emits_native_audit_trigger_ddl() -> None:
     """PostgreSQL bootstrap emits all native triggers, never SQLite syntax."""
     emitted: list[str] = []
-    engine = create_mock_engine("postgresql://", lambda sql, *_, **__: emitted.append(str(sql)))
+    engine = create_mock_engine(
+        "postgresql://",
+        lambda sql, *_, **__: emitted.append(str(sql.compile(dialect=engine.dialect))),
+    )
 
     _create_all_on_mock_engine(engine)
 

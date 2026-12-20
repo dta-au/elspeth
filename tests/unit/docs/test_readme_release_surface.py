@@ -62,7 +62,8 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     assert f"In {version} the Web Composer no longer adds a required prompt-shield or content-safety control for you" in text
     assert "payload purge is not available in this release" in text
     assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in text
-    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} adds the Composer tool effect receipt table" in text
+    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} adds two indexed keys for replaying private Composer evidence" in text
+    assert "retains the Composer tool effect receipt table introduced in epoch 80" in text
     assert "refuses Sessions stores from earlier releases on open" in text
     assert f"Preserve the old store and provision a new epoch-{SESSION_SCHEMA_EPOCH} Sessions store" in text
     assert f"There is no migration. Landscape remains at epoch {SQLITE_SCHEMA_EPOCH}" in text
