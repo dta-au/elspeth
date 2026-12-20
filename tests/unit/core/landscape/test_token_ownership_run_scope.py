@@ -36,7 +36,7 @@ def test_current_epoch_preserves_token_row_run_ownership_for_sqlite_and_postgres
     # coalesce_effects.group_id), epoch 37 (elspeth-07cd19ba73, the widened
     # auth provider CHECKs) and epoch 38 (elspeth-2d436dd6e8, the
     # scheduler_events seq key) do not touch the tokens/rows composite FK
-    # this test pins; bumped to track the live constant.
+    # this test pins.
     # Epoch 39 adds the durable web admission binding.
     # Epoch 40 adds call usage and admission policy evidence, retaining this FK.
     # Epoch 41 renames the approved prompt artifact anchor.
@@ -44,7 +44,8 @@ def test_current_epoch_preserves_token_row_run_ownership_for_sqlite_and_postgres
     # Epoch 43 adds digest shape CHECKs, retaining this FK.
     # Epochs 44-49 retain this FK. Epoch 50 adds calls.returned_model and also
     # retains the tokens/rows composite FK.
-    # Epoch 52 separates call timing and retains this FK.
+    # Epoch 51 adds run prompt input evidence and retains this FK.
+    # Separate call timing and the payload ledger retain the same ownership contract.
     assert SQLITE_SCHEMA_EPOCH == 52
     assert (
         "tokens",

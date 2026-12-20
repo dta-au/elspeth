@@ -39,7 +39,7 @@ from elspeth.core.landscape.schema import (
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run
 
 
-def test_epoch_is_forty_seven() -> None:
+def test_current_epoch_and_required_landscape_shape() -> None:
     # Epoch 37 (elspeth-07cd19ba73, pluggable SSO) widened the auth provider
     # CHECKs. Epoch 38 (elspeth-2d436dd6e8, elspeth-5d66fc5ed1): scheduler_events
     # gains an AUTOINCREMENT ``seq`` primary key that every reader orders by,
@@ -61,10 +61,13 @@ def test_epoch_is_forty_seven() -> None:
     # Epoch 50 retains provider-returned model attribution with call outcomes.
     # Epoch 51 adds exact admitted file prompt inputs.
     # Epoch 52 separates limiter wait from provider latency and records the run policy.
+    # The payload ledger adds store identity and per-namespace evidence.
     assert SQLITE_SCHEMA_EPOCH == 52
     assert ("runs", "rate_limit_policy_json") in set(_REQUIRED_COLUMNS)
     assert ("calls", "limiter_wait_ms") in set(_REQUIRED_COLUMNS)
     assert ("calls", "calls_limiter_wait_nonnegative") in set(_REQUIRED_CHECK_CONSTRAINTS)
+    assert ("payload_digests", "incarnation") in _REQUIRED_COLUMNS
+    assert ("payload_quarantine", "ix_payload_quarantine_unresolved") in _REQUIRED_INDEXES
     assert ("run_prompt_inputs", "content_sha256") in set(_REQUIRED_COLUMNS)
     assert ("calls", "returned_model") in set(_REQUIRED_COLUMNS)
     assert ("rows", "source_contract_json") in set(_REQUIRED_COLUMNS)

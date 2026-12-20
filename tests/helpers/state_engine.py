@@ -47,6 +47,13 @@ type CanonicalRow = dict[str, CanonicalValue]
 EXCLUDED_STATE_ENGINE_TABLES: tuple[str, ...] = (
     "auth_events",
     "elspeth_schema_identity",
+    # Ledger identities and evidence belong to the store or namespace across runs.
+    "payload_audit_events",
+    "payload_digests",
+    "payload_namespaces",
+    "payload_purge_intents",
+    "payload_quarantine",
+    "payload_store_identity",
     "sidecar_journal_outbox",
 )
 

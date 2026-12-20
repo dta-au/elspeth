@@ -502,9 +502,269 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        a run foreign key, before its first provider call.
 #   52 → calls records limiter wait separately from provider latency.
 #        runs records the effective rate limit policy at startup.
+#        The payload ledger requires a new Landscape and matched payload store.
 SQLITE_SCHEMA_EPOCH = 52
 
 schema_identity_table = create_schema_identity_table(metadata)
+
+# === Payload ledger ===
+
+
+class PayloadProvisioningState(StrEnum):
+    PENDING = "PENDING"
+    READY = "READY"
+
+
+class PayloadDigestState(StrEnum):
+    ACTIVE = "ACTIVE"
+    DELETING = "DELETING"
+    DELETED = "DELETED"
+
+
+class PayloadAuditEventKind(StrEnum):
+    DECISION = "DECISION"
+    DISCREPANCY = "DISCREPANCY"
+    REPAIR = "REPAIR"
+    CLEARANCE = "CLEARANCE"
+
+
+def _payload_text_storage(column: str, width: int | None = None, *, nullable: bool = False) -> CheckConstraint:
+    """Enforce PostgreSQL text storage and character bounds on SQLite."""
+    # SQLite length and GLOB stop at NUL. PostgreSQL text excludes NUL.
+    predicate = f"typeof({column}) = 'text' AND instr({column}, char(0)) = 0"
+    if width is not None:
+        predicate += f" AND length({column}) <= {width}"
+    if nullable:
+        predicate = f"{column} IS NULL OR ({predicate})"
+    return CheckConstraint(predicate, name=f"ck_payload_{column}_storage").ddl_if(dialect="sqlite")
+
+
+# One immutable identity per Landscape. Each physical root has its own
+# registration, which is also the row locked for namespace arbitration.
+payload_store_identity_table = Table(
+    "payload_store_identity",
+    metadata,
+    Column("singleton_id", Integer, primary_key=True, autoincrement=False),
+    Column("store_id", String(64), nullable=False, unique=True),
+    CheckConstraint("singleton_id = 1", name="ck_payload_store_singleton"),
+    CheckConstraint("length(store_id) > 0", name="ck_payload_store_id"),
+    _payload_text_storage("store_id", 64),
+)
+
+payload_namespaces_table = Table(
+    "payload_namespaces",
+    metadata,
+    Column("namespace", String(64), primary_key=True),
+    Column("store_id", String(64), ForeignKey("payload_store_identity.store_id"), nullable=False),
+    Column("root_id", String(64), nullable=False, unique=True),
+    Column("state", String(16), nullable=False),
+    Column("schema_epoch", Integer, nullable=False),
+    CheckConstraint("length(namespace) > 0 AND length(root_id) > 0", name="ck_payload_namespace_identity"),
+    _payload_text_storage("namespace", 64),
+    _payload_text_storage("store_id", 64),
+    _payload_text_storage("root_id", 64),
+    CheckConstraint(_enum_in_check("state", PayloadProvisioningState), name="ck_payload_namespace_state"),
+    CheckConstraint(f"schema_epoch = {SQLITE_SCHEMA_EPOCH}", name="ck_payload_namespace_epoch"),
+)
+
+
+payload_digests_table = Table(
+    "payload_digests",
+    metadata,
+    Column("namespace", String(64), ForeignKey("payload_namespaces.namespace"), primary_key=True),
+    Column("sha256", String(64), primary_key=True),
+    Column("state", String(16), nullable=False),
+    Column("incarnation", BigInteger, nullable=False),
+    Column("byte_receipt", String(64)),
+    Column("protection_hint", Integer, nullable=False),
+    CheckConstraint(_LowerHex64Check("sha256"), name="ck_payload_digest_sha256"),
+    _payload_text_storage("sha256"),
+    _payload_text_storage("namespace", 64),
+    _payload_text_storage("byte_receipt", 64, nullable=True),
+    CheckConstraint(_enum_in_check("state", PayloadDigestState), name="ck_payload_digest_state"),
+    CheckConstraint("incarnation >= 1", name="ck_payload_digest_incarnation"),
+    CheckConstraint("typeof(incarnation) = 'integer'", name="ck_payload_digest_counter_type").ddl_if(dialect="sqlite"),
+    CheckConstraint("protection_hint IN (0, 1)", name="ck_payload_digest_hint"),
+    CheckConstraint("byte_receipt IS NULL OR length(byte_receipt) > 0", name="ck_payload_digest_receipt"),
+    CheckConstraint("state <> 'DELETED' OR byte_receipt IS NULL", name="ck_payload_deleted_receipt"),
+)
+
+# Scheduling hint only. This row grants no authority. Writers compare the
+# window to database time. Retain the ticket through expiry and cooldown.
+payload_purge_intents_table = Table(
+    "payload_purge_intents",
+    metadata,
+    Column("namespace", String(64), ForeignKey("payload_namespaces.namespace"), primary_key=True),
+    Column("ticket", BigInteger, nullable=False),
+    Column("owner_id", String(128), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    Column("cooldown_until", DateTime(timezone=True), nullable=False),
+    CheckConstraint("ticket >= 1", name="ck_payload_intent_ticket"),
+    CheckConstraint("typeof(ticket) = 'integer'", name="ck_payload_intent_ticket_type").ddl_if(dialect="sqlite"),
+    CheckConstraint("length(owner_id) > 0", name="ck_payload_intent_owner"),
+    _payload_text_storage("namespace", 64),
+    _payload_text_storage("owner_id", 128),
+    CheckConstraint("cooldown_until > expires_at", name="ck_payload_intent_cooldown"),
+)
+
+# Evidence may concern an absent digest. Its key must survive revival and
+# is independent of the current incarnation in payload_digests.
+payload_audit_events_table = Table(
+    "payload_audit_events",
+    metadata,
+    Column("event_id", String(64), primary_key=True),
+    Column("namespace", String(64), ForeignKey("payload_namespaces.namespace"), nullable=False),
+    Column("sha256", String(64), nullable=False),
+    Column("event_kind", String(16), nullable=False),
+    Column("operation_id", String(128), nullable=False),
+    Column("actor_id", String(128), nullable=False),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    Column("evidence_json", Text, nullable=False),
+    CheckConstraint(_LowerHex64Check("sha256"), name="ck_payload_event_sha256"),
+    _payload_text_storage("sha256"),
+    _payload_text_storage("namespace", 64),
+    _payload_text_storage("event_id", 64),
+    _payload_text_storage("operation_id", 128),
+    _payload_text_storage("actor_id", 128),
+    _payload_text_storage("evidence_json"),
+    CheckConstraint(_enum_in_check("event_kind", PayloadAuditEventKind), name="ck_payload_event_kind"),
+    CheckConstraint(
+        "length(event_id) > 0 AND length(operation_id) > 0 AND length(actor_id) > 0 AND length(evidence_json) > 0",
+        name="ck_payload_event_evidence",
+    ),
+    UniqueConstraint("namespace", "sha256", "event_kind", "event_id", name="uq_payload_event_binding"),
+)
+
+# Constant discriminators bind each link to its role as well as the exact
+# namespace and digest. Only a recorded repair can support a clearance.
+payload_quarantine_table = Table(
+    "payload_quarantine",
+    metadata,
+    Column("original_event_id", String(64), primary_key=True),
+    Column("namespace", String(64), nullable=False),
+    Column("sha256", String(64), nullable=False),
+    Column("repair_event_id", String(64)),
+    Column("clearance_event_id", String(64)),
+    CheckConstraint(_LowerHex64Check("sha256"), name="ck_payload_quarantine_sha256"),
+    _payload_text_storage("sha256"),
+    _payload_text_storage("namespace", 64),
+    _payload_text_storage("original_event_id", 64),
+    _payload_text_storage("repair_event_id", 64, nullable=True),
+    _payload_text_storage("clearance_event_id", 64, nullable=True),
+    CheckConstraint("clearance_event_id IS NULL OR repair_event_id IS NOT NULL", name="ck_payload_quarantine_repair"),
+)
+for _role, _kind in (
+    ("original", PayloadAuditEventKind.DISCREPANCY),
+    ("repair", PayloadAuditEventKind.REPAIR),
+    ("clearance", PayloadAuditEventKind.CLEARANCE),
+):
+    payload_quarantine_table.append_column(Column(f"{_role}_kind", String(16), nullable=False, server_default=_kind.value))
+    payload_quarantine_table.append_constraint(
+        CheckConstraint(f"{_role}_kind = '{_kind.value}'", name=f"ck_payload_quarantine_{_role}_kind")
+    )
+    payload_quarantine_table.append_constraint(
+        ForeignKeyConstraint(
+            ["namespace", "sha256", f"{_role}_kind", f"{_role}_event_id"],
+            [
+                "payload_audit_events.namespace",
+                "payload_audit_events.sha256",
+                "payload_audit_events.event_kind",
+                "payload_audit_events.event_id",
+            ],
+            name=f"fk_payload_quarantine_{_role}",
+        )
+    )
+
+Index(
+    "ix_payload_quarantine_unresolved",
+    payload_quarantine_table.c.namespace,
+    payload_quarantine_table.c.sha256,
+    sqlite_where=payload_quarantine_table.c.clearance_event_id.is_(None),
+    postgresql_where=payload_quarantine_table.c.clearance_event_id.is_(None),
+)
+
+
+# Reservation and return to ACTIVE keep the exact receipt, including NULL.
+# A one-sided NULL must evaluate to FALSE even inside SQLite's WHEN NOT.
+_SAME_DIGEST_RECEIPT = (
+    "((NEW.byte_receipt IS NULL AND OLD.byte_receipt IS NULL) OR "
+    "(NEW.byte_receipt IS NOT NULL AND OLD.byte_receipt IS NOT NULL AND NEW.byte_receipt = OLD.byte_receipt))"
+)
+
+# UPDATE predicates use non-null keys and explicit tests for nullable evidence.
+# A retained row cannot be deleted and reinserted with an earlier counter.
+_PAYLOAD_UPDATE_RULES = (
+    (payload_store_identity_table, "FALSE"),
+    (
+        payload_namespaces_table,
+        "OLD.state = 'PENDING' AND NEW.state = 'READY' AND NEW.namespace = OLD.namespace "
+        "AND NEW.store_id = OLD.store_id AND NEW.root_id = OLD.root_id AND NEW.schema_epoch = OLD.schema_epoch",
+    ),
+    (
+        payload_digests_table,
+        "NEW.namespace = OLD.namespace AND NEW.sha256 = OLD.sha256 AND "
+        "((NEW.incarnation = OLD.incarnation AND ("
+        " (OLD.state IN ('ACTIVE', 'DELETED') AND NEW.state = OLD.state)"
+        f" OR (OLD.state IN ('ACTIVE', 'DELETED') AND NEW.state = 'DELETING' AND {_SAME_DIGEST_RECEIPT})"
+        f" OR (OLD.state = 'DELETING' AND NEW.state = 'ACTIVE' AND {_SAME_DIGEST_RECEIPT})"
+        " OR (OLD.state = 'DELETING' AND NEW.state = 'DELETED' AND NEW.byte_receipt IS NULL)"
+        ")) OR (OLD.state = 'DELETED' AND NEW.state = 'ACTIVE' "
+        "AND NEW.incarnation = OLD.incarnation + 1 AND NEW.byte_receipt IS NULL))",
+    ),
+    (
+        payload_purge_intents_table,
+        "NEW.namespace = OLD.namespace AND (NEW.ticket > OLD.ticket OR "
+        "(NEW.ticket = OLD.ticket AND NEW.owner_id = OLD.owner_id AND NEW.expires_at <= OLD.expires_at "
+        "AND NEW.cooldown_until = OLD.cooldown_until))",
+    ),
+    (payload_audit_events_table, "FALSE"),
+    (
+        payload_quarantine_table,
+        "NEW.original_event_id = OLD.original_event_id AND NEW.namespace = OLD.namespace AND NEW.sha256 = OLD.sha256 "
+        "AND OLD.clearance_event_id IS NULL AND (OLD.repair_event_id IS NULL OR "
+        "(NEW.repair_event_id IS NOT NULL AND NEW.repair_event_id = OLD.repair_event_id))",
+    ),
+)
+
+
+def _install_payload_guards(table: Table, allow_update: str) -> tuple[str, ...]:
+    """Attach identical row retention and update rules on both dialects."""
+    ddl = cast(Callable[[str], DDL], DDL)
+    name = table.name
+    # Keep inserts distinct from updates, including SQLite's REPLACE form.
+    same_key = " AND ".join(f"{column.name} = NEW.{column.name}" for column in table.primary_key.columns)
+    if table is payload_namespaces_table:
+        same_key += " OR root_id = NEW.root_id"
+    event.listen(
+        table,
+        "after_create",
+        ddl(
+            f"CREATE TRIGGER trg_{name}_insert BEFORE INSERT ON {name} "
+            f"WHEN EXISTS (SELECT 1 FROM {name} WHERE {same_key}) "
+            f"BEGIN SELECT RAISE(ABORT, '{name} already registered'); END"
+        ).execute_if(dialect="sqlite"),
+    )
+    function = f"fn_{name}_guard"
+    postgres = [
+        f"CREATE FUNCTION {function}() RETURNS trigger AS $$ "
+        f"BEGIN IF TG_OP = 'UPDATE' THEN IF {allow_update} THEN RETURN NEW; END IF; END IF; "
+        f"RAISE EXCEPTION '{name} transition refused' USING ERRCODE = '23000'; END; $$ LANGUAGE plpgsql"
+    ]
+    for action in ("UPDATE", "DELETE"):
+        trigger = f"CREATE TRIGGER trg_{name}_{action.lower()} BEFORE {action} ON {name}"
+        condition = f" WHEN NOT ({allow_update})" if action == "UPDATE" else ""
+        sqlite = f"{trigger}{condition} BEGIN SELECT RAISE(ABORT, '{name} transition refused'); END"
+        event.listen(table, "after_create", ddl(sqlite).execute_if(dialect="sqlite"))
+        postgres.append(f"{trigger} FOR EACH ROW EXECUTE FUNCTION {function}()")
+    for statement in postgres:
+        event.listen(table, "after_create", ddl(statement).execute_if(dialect="postgresql"))
+    return tuple(postgres)
+
+
+_POSTGRES_PAYLOAD_TRIGGER_DDL = tuple(
+    statement for _table, _allow in _PAYLOAD_UPDATE_RULES for statement in _install_payload_guards(_table, _allow)
+)
+
 
 sidecar_journal_outbox_table = Table(
     "sidecar_journal_outbox",
@@ -2359,7 +2619,9 @@ for _trigger_ddl in _POSTGRES_AUDIT_EXPORT_TRIGGER_DDL:
 
 # Every PostgreSQL plpgsql trigger DDL the Landscape emits. The MCP audit
 # profile derives each admitted trigger function's canonical body from here.
-POSTGRES_LANDSCAPE_TRIGGER_DDL: tuple[str, ...] = _POSTGRES_RUN_PROMPT_INPUT_TRIGGER_DDL + _POSTGRES_AUDIT_EXPORT_TRIGGER_DDL
+POSTGRES_LANDSCAPE_TRIGGER_DDL: tuple[str, ...] = (
+    _POSTGRES_RUN_PROMPT_INPUT_TRIGGER_DDL + _POSTGRES_AUDIT_EXPORT_TRIGGER_DDL + _POSTGRES_PAYLOAD_TRIGGER_DDL
+)
 
 # === Operations (Source/Sink I/O) ===
 # Operations are the source/sink equivalent of node_states - they provide

@@ -282,6 +282,17 @@ _TRIGGER_ATTACHMENTS = {
     ),
     # tgtype 19 = ROW(1) | BEFORE(2) | UPDATE(16), as for the siblings above.
     "elspeth_run_prompt_inputs_no_update": ("trg_run_prompt_inputs_no_update:run_prompt_inputs:19",),
+    **{
+        f"fn_{table}_guard": (f"trg_{table}_delete:{table}:11", f"trg_{table}_update:{table}:19")
+        for table in (
+            "payload_audit_events",
+            "payload_digests",
+            "payload_namespaces",
+            "payload_purge_intents",
+            "payload_quarantine",
+            "payload_store_identity",
+        )
+    },
 }
 
 
