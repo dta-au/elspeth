@@ -231,6 +231,13 @@ class TestSinkSettings:
         assert sink.options == {}
 
 
+@pytest.fixture
+def _isolated_export_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Export settings inspect permissions on existing paths relative to the working directory."""
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.mark.usefixtures("_isolated_export_paths")
 class TestLandscapeExportSettings:
     """LandscapeExportSettings for audit trail export configuration."""
 
@@ -428,6 +435,7 @@ class TestConcurrencySettings:
             ConcurrencySettings(max_workers=-1)
 
 
+@pytest.mark.usefixtures("_isolated_export_paths")
 class TestExportSinkValidation:
     """Validation that export.sink references a defined sink."""
 

@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts.audit_export import derive_public_export_config_hash
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
 from elspeth.core.landscape.auth_audit_repository import AuthAuditRepository
 from elspeth.core.landscape.database import LandscapeDB
@@ -193,5 +194,9 @@ def test_auth_history_pure_and_spooled_derivation_are_identical(signed: bool, ex
         )
         streamed = list(exporter.export_run("run", sign=signed))
         derived = exporter.derive_run_bundle("run", sign=signed)
-        assert streamed == [*derived.record_objects, derived.final_manifest]
+        assert streamed == deep_thaw([*derived.record_objects, derived.final_manifest])
+        # Both formats derive one canonical record per chunk here, with a detached manifest.
+        frames = tuple(canonical_json(record).encode("utf-8") + b"\n" for record in streamed[:-1])
+        assert frames == derived.record_frames == derived.chunk_bytes
+        assert canonical_json(streamed[-1]).encode("utf-8") == derived.signed_manifest_bytes
         assert len(derived.chunks) == len(derived.record_objects)

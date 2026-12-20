@@ -26,7 +26,7 @@ Subclasses that need FIFO coverage must inherit
 ``_process_row`` exposes a real concurrency surface (e.g., the
 ``_BatchContractExemplarTransform`` here, or a transform under load with
 real I/O). Subclasses with synchronous mocks (e.g., the Azure transforms
-under unittest.mock-patched httpx clients) get no useful FIFO coverage and
+using synchronous HTTPX mock transports) get no useful FIFO coverage and
 should NOT inherit the stress base — they would only restore the
 non-falsifiability defect this file documents.
 
@@ -53,11 +53,13 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Generator
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
-from elspeth.contracts import Determinism, PluginSchema, TransformProtocol, TransformResult
+from elspeth.contracts import Call, Determinism, PluginSchema, TransformProtocol, TransformResult
+from elspeth.contracts.call_data import LLMCallResponse
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.identity import TokenInfo
@@ -65,6 +67,7 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.engine.batch_adapter import ExceptionResult
 from elspeth.plugins.infrastructure import templates
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -314,9 +317,32 @@ class _BatchContractLandscape:
         self.allocated_state_ids.append(state_id)
         return len(self.allocated_state_ids) - 1
 
-    def record_call(self, **kwargs: Any) -> dict[str, Any]:
+    def record_call(self, **kwargs: Any) -> Call:
         self.recorded_calls.append(kwargs)
-        return kwargs
+        call_id = kwargs["call_id"]
+        usage = kwargs["token_usage"]
+        response = kwargs["response_data"]
+        error = kwargs["error"]
+        return Call(
+            call_id=call_id if call_id is not None else f"{kwargs['state_id']}-call-{kwargs['call_index']}",
+            state_id=kwargs["state_id"],
+            source_call_id=kwargs["source_call_id"],
+            call_index=kwargs["call_index"],
+            call_type=kwargs["call_type"],
+            status=kwargs["status"],
+            request_hash=stable_hash(kwargs["request_data"].to_dict()),
+            response_hash=stable_hash(response.to_dict()) if response is not None else None,
+            returned_model=response.model if isinstance(response, LLMCallResponse) else None,
+            error_json=canonical_json(error.to_dict()) if error is not None else None,
+            created_at=kwargs["created_at"] or datetime.now(UTC),
+            latency_ms=kwargs["latency_ms"],
+            limiter_wait_ms=kwargs["limiter_wait_ms"],
+            approved_prompt_artifact_hash=kwargs["approved_prompt_artifact_hash"],
+            prompt_tokens=usage.prompt_tokens,
+            completion_tokens=usage.completion_tokens,
+            cached_prompt_tokens=usage.cached_prompt_tokens,
+            reasoning_tokens=usage.reasoning_tokens,
+        )
 
 
 class BatchTransformContractTestBase(ABC):

@@ -521,18 +521,20 @@ def validate_allowed_http_origin(url: str | HttpTarget, allowed_origins: Sequenc
     origins are configured: it cannot be dispatched, so no caller may admit it.
     """
     if isinstance(url, HttpTarget):
-        target = url
+        target: HttpTarget | None = url
+        raw_url = url.url
     else:
         if type(url) is not str:
             raise TypeError(f"url must be str, got {type(url).__name__}")
         _refuse_ascii_control_characters(url)
-        if not allowed_origins:
-            return
-        target = parse_http_target(url)
+        target = None
+        raw_url = url
     if not allowed_origins:
         return
-    if "\\" in target.url:
+    if "\\" in raw_url:
         raise SSRFBlockedError("URL contains an ambiguous HTTP origin", kind="origin_not_allowed")
+    if target is None:
+        target = parse_http_target(raw_url)
     if target.encoded_authority:
         raise SSRFBlockedError("URL has no valid HTTP origin", kind="origin_not_allowed")
     origin = target.scheme, target.hostname.lower(), target.port

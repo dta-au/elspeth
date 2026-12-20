@@ -3366,21 +3366,21 @@ def _reviewed_call_created_at_transfers(sources: dict[str, str]) -> set[ClockVio
     Pin both facades and the complete final callee. Any new authority use,
     changed receiver, or altered forwarding body withdraws this admission.
     """
-    # record_operation_call re-derived by running this gate's digest on the tree after its
-    # index-reservation release came to cover the whole call; the created_at forward is unchanged.
+    # Both adapters forward provider latency and limiter wait separately. The timestamp
+    # still feeds the audit record only, under the existing database-time fence.
     reviewed = {
         (
             "src/elspeth/core/landscape/execution/calls.py",
             "CallAuditRepository.record_operation_call",
-        ): "80e1278ed195b24002b7ab6bcc22dde933f029ab4a010218e2b96f616c66174f",
+        ): "e3a0795cd56b4941aeaa05960e86fbc521ca0a7cc81b71d413afe3b4082f5097",
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository.record_operation_call",
-        ): "d469b287eba0cb373c6fa251cac80e6f679294f073c266f1e04dae68e1acf9d2",
+        ): "30a0948a8c0c106085a248218120ca9737d59eb0168c21b617f272e0ae8b6729",
         (
             "src/elspeth/core/landscape/plugin_audit_writer.py",
             "PluginAuditWriterAdapter.record_operation_call",
-        ): "76cc2b3f0c5fba2a703bdbeba8725c4d7a31b537ba37451edb8cd5f6ab757d12",
+        ): "d9a82eca03a75bc2d5049d071b8dd0551ae7f5af0d25027cb92b0bad10f66427",
     }
     paths = {path for path, _symbol in reviewed}
     if not paths <= sources.keys():
