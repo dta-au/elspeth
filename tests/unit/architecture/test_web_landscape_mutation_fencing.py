@@ -42,6 +42,7 @@ allowance.  The standalone ``register_run_leader`` wrapper is never admitted.
 from __future__ import annotations
 
 import ast
+import builtins
 import hashlib
 import json as _reserve_json
 import re
@@ -17515,6 +17516,30 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
         # A package or class dictionary can replace a protected descendant.
         return qualified is not None and any(qualified == name or name.startswith(qualified + ".") for name in protected_names)
 
+    proof = _AuthorityProof(units)
+    builtin_classes = {name for name, value in vars(builtins).items() if isinstance(value, type)}
+
+    def class_name(node, resolver):
+        if not isinstance(node, (ast.Name, ast.Attribute)):
+            return False
+        qualified = resolver.qualified_name(node, use=node)
+        return qualified is not None and (proof.class_for(qualified) is not None or qualified.removeprefix("builtins.") in builtin_classes)
+
+    def builtin_class_info(call, argument, resolver):
+        # Only the builtin's classinfo slot consumes a class without passing it to a callback.
+        if (
+            not isinstance(call, ast.Call)
+            or call.keywords
+            or len(call.args) != 2
+            or isinstance(call.args[0], ast.Starred)
+            or call.args[1] is not argument
+            or _reserve_builtin_class_check_binding(call, resolver) is None
+        ):
+            return False
+        if isinstance(argument, ast.Tuple):
+            return all(class_name(element, resolver) for element in argument.elts)
+        return class_name(argument, resolver)
+
     reviewed_callables = {
         unit.path.removeprefix("src/").removesuffix(".py").replace("/", ".") + "." + _symbol(node)
         for unit in units
@@ -17554,20 +17579,8 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
                         child = pending.pop()
                         child_name = resolver.qualified_name(child, use=child) if isinstance(child, (ast.Name, ast.Attribute)) else None
                         if namespace(child_name) or child_name in reviewed_callables:
-                            # The builtin consumes this exception type as class information.
-                            # Other tuple elements and uses of the same class are checked independently.
-                            if (
-                                child_name == "elspeth.core.landscape.lease_deadlines.LeaseDeadlineExpiredError"
-                                and isinstance(node, ast.Tuple)
-                                and child in node.elts
-                                and isinstance(parent, ast.Call)
-                                and not parent.keywords
-                                and len(parent.args) == 2
-                                and parent.args[1] is node
-                                and _reserve_proven_builtin_binding(parent, resolver, {"isinstance"}) == "isinstance"
-                            ):
-                                continue
-                            problems.add(f"deadline-dependency container/choice escape: {unit.path}:{node.lineno}")
+                            if not builtin_class_info(parent, node, resolver):
+                                problems.add(f"deadline-dependency container/choice escape: {unit.path}:{node.lineno}")
                             break
                         if isinstance(child, (ast.Dict, ast.List, ast.Set, ast.Tuple, ast.IfExp)):
                             pending.extend(ast.iter_child_nodes(child))
@@ -17598,6 +17611,8 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
             for argument in (*node.args, *(keyword.value for keyword in node.keywords)):
                 argument_name = resolver.qualified_name(argument, use=node)
                 if protected(argument_name) or namespace(argument_name):
+                    if builtin_class_info(node, argument, resolver):
+                        continue
                     problems.add(f"deadline-dependency opaque callback escape: {unit.path}:{node.lineno}")
     return tuple(sorted(problems))
 
@@ -19714,6 +19729,7 @@ def _namespace_fixture(extra):
         ("isinstance = callback\nisinstance(error, (ValueError, d.LeaseDeadlineExpiredError))", False),
         ("isinstance((ValueError, d.LeaseDeadlineExpiredError), tuple)", False),
         ("isinstance(error, (d.record_issued_deadline, d.LeaseDeadlineExpiredError))", False),
+        ("isinstance(error, d.record_issued_deadline)", False),
     ),
 )
 def test_deadline_exception_type_tuple_is_consumed_only_by_the_builtin_check(use, admitted):
@@ -19721,6 +19737,35 @@ def test_deadline_exception_type_tuple_is_consumed_only_by_the_builtin_check(use
     source = _parse_source(path, (_repo_root() / path).read_text())
     violations = _deadline_dependency_mutation_violations((source, *_namespace_fixture(use)), _DEADLINE_REGISTRY_NAMESPACES)
     assert (not violations) is admitted
+
+
+@pytest.mark.parametrize(
+    ("use", "expected"),
+    (
+        pytest.param("isinstance(db, LandscapeDB)", (), id="isinstance"),
+        pytest.param("issubclass(kind, LandscapeDB)", (), id="issubclass"),
+        pytest.param("isinstance(db, (ValueError, LandscapeDB))", (), id="tuple"),
+        pytest.param("callback(db, LandscapeDB)", (("opaque callback escape", 2),), id="callback"),
+        pytest.param("isinstance(LandscapeDB, type)", (("opaque callback escape", 2),), id="first-argument"),
+        pytest.param("isinstance = callback\nisinstance(db, LandscapeDB)", (("opaque callback escape", 3),), id="shadowed"),
+        pytest.param("packed = (ValueError, LandscapeDB)", (("container/choice escape", 2),), id="packed"),
+        pytest.param("isinstance(db, LandscapeDB, extra)", (("opaque callback escape", 2),), id="arity"),
+        pytest.param("isinstance(db, LandscapeDB, **kw)", (("opaque callback escape", 2),), id="keywords"),
+        pytest.param("isinstance(*objs, LandscapeDB)", (("opaque callback escape", 2),), id="starred"),
+        pytest.param(
+            "pair = (LandscapeDB, int)\nisinstance(db, pair[0])",
+            (("container/choice escape", 2), ("opaque callback escape", 3)),
+            id="subscript",
+        ),
+    ),
+)
+def test_deadline_database_class_is_consumed_only_by_builtin_type_checks(use, expected):
+    """Proves the fixture's exact static escape verdict, excluding runtime type-check behavior."""
+    path = "src/elspeth/core/landscape/database.py"
+    source = _parse_source(path, (_repo_root() / path).read_text())
+    consumer = _parse_source("src/elspeth/namespace_consumer.py", "from elspeth.core.landscape.database import LandscapeDB\n" + use)
+    violations = _deadline_dependency_mutation_violations((source, consumer), _DEADLINE_REGISTRY_NAMESPACES)
+    assert violations == tuple(f"deadline-dependency {kind}: {consumer.path}:{line}" for kind, line in expected)
 
 
 def test_deadline_namespace_direct_audited_calls_are_not_mutations():
