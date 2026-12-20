@@ -55,6 +55,12 @@ RUN VIRTUAL_ENV=/build-venv PATH="/build-venv/bin:$PATH" uv build \
       --active && \
     uv pip install --python /venv/bin/python --no-deps /dist/elspeth_llm_gateway-*.whl
 
+COPY compiled_notices/ ./compiled_notices/
+RUN --network=none /venv/bin/python -B -m compiled_notices.generate \
+    compiled_notices/data /usr/share/doc/elspeth/compiled && \
+    find /usr/share/doc/elspeth -type d -exec chmod 0755 {} + && \
+    find /usr/share/doc/elspeth -type f -exec chmod 0444 {} +
+
 FROM python:3.14-alpine@sha256:a18b20ad69e74df6cf6d2e1b1a260d7a1ecf5380fd83b310f83ba88c461cf894
 
 ARG GATEWAY_REVISION
@@ -87,6 +93,7 @@ RUN apk add --no-cache --upgrade \
     "sqlite-libs>=3.54.1-r0"
 
 COPY --from=builder /venv /venv
+COPY --from=builder /usr/share/doc/elspeth/compiled /usr/share/doc/elspeth/compiled
 
 # The runtime runs only /venv. The base image's system pip is never used, and
 # it vendors its own urllib3, msgpack and pkg_resources, which image scans

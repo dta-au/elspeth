@@ -314,7 +314,12 @@ or an image.
 - The release images now ship the Apache-2.0 licence text of the bundled `tokenizers` 0.22.2 dependency, whose
   installed package carries none, at `/usr/share/doc/elspeth/third-party/tokenizers-0.22.2/LICENSE` (root-owned,
   read-only). A test binds the shipped text to its recorded version and digest, and the release workflow checks the
-  text, its owner and mode inside each built image before publishing.
+  text, its owner and mode in the application images.
+- The application and gateway images include a native dependency index and
+  bundled notices under `/usr/share/doc/elspeth/compiled`. The index lists
+  the installed files, references visible in the binaries and additional
+  candidates from the build dependencies. The release workflow checks the
+  generated files against the installed wheels in each selected image.
 
 ### Dependencies
 
