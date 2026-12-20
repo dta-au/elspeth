@@ -148,6 +148,7 @@ jobs:
           set -euo pipefail
           INSTALL_EXTRAS="webui llm aws postgres"
           LEAN_IMAGE="elspeth-lean-postgres:${IMAGE_SHA}"
+          echo "LEAN_IMAGE=$LEAN_IMAGE" >> "$GITHUB_ENV"
           docker build --load \
             --build-arg INSTALL_EXTRAS="$INSTALL_EXTRAS" \
             --tag "$LEAN_IMAGE" \
@@ -195,7 +196,13 @@ jobs:
              cd /etc/elspeth/rds &&
              sha256sum -c global-bundle.pem.sha256'
 
-          docker image rm "$LEAN_IMAGE"
+      # Every shipped licence text must reach the lean image intact. The call
+      # is the step's whole run, so nothing in the step can pass it over.
+      - name: Check shipped licence texts in the lean image
+        run: bash scripts/cicd/check_shipped_licences.sh "$LEAN_IMAGE"
+
+      - name: Remove the lean image
+        run: docker image rm "$LEAN_IMAGE"
 
       # -----------------------------------------------------------------------
       # Determine which registries to push to
@@ -693,6 +700,12 @@ jobs:
                cd /etc/elspeth/rds &&
                sha256sum -c global-bundle.pem.sha256'
           done
+
+      # Every shipped licence text must reach each published image intact. An
+      # empty variable is a registry this run did not push; the script checks
+      # every image given. The call is the step's whole run.
+      - name: Check shipped licence texts in the published images
+        run: bash scripts/cicd/check_shipped_licences.sh "$GHCR_IMAGE" "$ACR_IMAGE"
 
       - name: Verify published gateway digest runtime contract
         if: needs.build-push.outputs.gateway_ghcr_digest != ''

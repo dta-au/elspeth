@@ -149,6 +149,14 @@ RUN test "$(sha256sum /runtime-root/etc/elspeth/rds/global-bundle.pem | cut -d' 
     find /runtime-root/etc/elspeth -type d -exec chmod 0755 {} + && \
     find /runtime-root/etc/elspeth -type f -exec chmod 0444 {} +
 
+# Ship the licence texts of bundled dependencies whose installed files carry
+# none. Each file is the upstream text at the exact release tag; the
+# dependency licence policy binds its digest and version.
+COPY deploy/third-party-licences/ /runtime-root/usr/share/doc/elspeth/third-party/
+RUN chown -R 0:0 /runtime-root/usr/share/doc/elspeth && \
+    find /runtime-root/usr/share/doc/elspeth -type d -exec chmod 0755 {} + && \
+    find /runtime-root/usr/share/doc/elspeth -type f -exec chmod 0444 {} +
+
 # Prepare everything the final stage would otherwise need to manufacture.
 # The debug distroless variant retains BusyBox utilities for the documented
 # Docker smoke and the AWS ECS launch wrapper, while the application identity
