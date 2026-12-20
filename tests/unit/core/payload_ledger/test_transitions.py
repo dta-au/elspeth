@@ -43,6 +43,7 @@ class _Text(str):
 
 @dataclass(frozen=True)
 class _Scalars:
+    state: State = State.ACTIVE
     byte_receipt: str = "receipt"
     protection_hint: int = 1
     sha256: str = DIGEST
@@ -129,10 +130,12 @@ class TransitionCases:
     @pytest.mark.parametrize(
         "invalid",
         [
+            pytest.param(_Scalars(state=cast(State, "ACTIVE")), id="state-str"),
             pytest.param(_Scalars(byte_receipt=cast(str, 123)), id="receipt-int"),
             pytest.param(_Scalars(byte_receipt=_Text("receipt")), id="receipt-subclass"),
             pytest.param(_Scalars(byte_receipt=""), id="receipt-empty"),
             pytest.param(_Scalars(byte_receipt="r" * 65), id="receipt-long"),
+            pytest.param(_Scalars(byte_receipt="receipt\x00suffix"), id="receipt-nul"),
             pytest.param(_Scalars(protection_hint=True), id="hint-bool"),
             pytest.param(_Scalars(protection_hint=2), id="hint-two"),
             pytest.param(_Scalars(sha256=_Text(DIGEST)), id="sha-subclass"),
@@ -143,9 +146,11 @@ class TransitionCases:
             pytest.param(_Scalars(operation_id=_Text("operation")), id="operation-subclass"),
             pytest.param(_Scalars(operation_id=""), id="operation-empty"),
             pytest.param(_Scalars(operation_id="o" * 129), id="operation-long"),
+            pytest.param(_Scalars(operation_id="operation\x00suffix"), id="operation-nul"),
             pytest.param(_Scalars(actor_id=_Text("writer")), id="actor-subclass"),
             pytest.param(_Scalars(actor_id=""), id="actor-empty"),
             pytest.param(_Scalars(actor_id="w" * 129), id="actor-long"),
+            pytest.param(_Scalars(actor_id="writer\x00suffix"), id="actor-nul"),
         ],
     )
     def test_invalid_scalar(self, ledger_db: LandscapeDB, tmp_path: Path, invalid: _Scalars) -> None:
@@ -162,7 +167,7 @@ class TransitionCases:
                     binding,
                     sha256=invalid.sha256,
                     expected=DigestVersion(State.ACTIVE, 7),
-                    state=State.ACTIVE,
+                    state=invalid.state,
                     byte_receipt=invalid.byte_receipt,
                     protection_hint=invalid.protection_hint,
                     operation_id=invalid.operation_id,
@@ -170,21 +175,25 @@ class TransitionCases:
                 )
             except (PayloadTransitionError, DBAPIError) as exc:
                 refusal = exc
-            assert writes == []
             assert type(refusal) is PayloadTransitionError
+            assert writes == []
         _assert_unchanged(ledger_db, binding, State.ACTIVE)
 
-    def test_matching_fields_require_payload_binding(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        """Prove matching READY fields alone are refused before DML, without testing a change of registration."""
-        from elspeth.core.payload_ledger.transitions import PayloadTransitionError
+    def test_matching_fields_require_payload_binding(self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Prove matching READY fields alone are refused before recheck or DML, without testing a change of registration."""
+        from elspeth.core.payload_ledger import transitions
+
+        def unexpected_recheck(conn: Connection, binding: PayloadBinding) -> None:
+            raise AssertionError("An unrelated object reached the payload binding recheck")
 
         binding = _prepare(ledger_db, tmp_path / "payloads", State.ACTIVE)
         other = SimpleNamespace(namespace=binding.namespace, store_id=binding.store_id, root_id=binding.root_id)
+        monkeypatch.setattr(transitions, "recheck_payload_binding", unexpected_recheck)
         with ledger_db.write_connection() as conn:
             writes = _writes(conn)
-            with pytest.raises(PayloadTransitionError) as error:
+            with pytest.raises(transitions.PayloadTransitionError) as error:
                 _apply(conn, cast(PayloadBinding, other), State.ACTIVE)
-            assert type(error.value) is PayloadTransitionError
+            assert type(error.value) is transitions.PayloadTransitionError
             assert writes == []
         _assert_unchanged(ledger_db, binding, State.ACTIVE)
 

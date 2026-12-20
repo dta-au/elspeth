@@ -50,14 +50,14 @@ def transition_digest(
     if not isinstance(binding, PayloadBinding):
         raise PayloadTransitionError("expected a payload binding")
     # SQL and JSON must record the same scalar values and types.
-    if byte_receipt is not None and (type(byte_receipt) is not str or not 1 <= len(byte_receipt) <= 64):
+    if byte_receipt is not None and (type(byte_receipt) is not str or not 1 <= len(byte_receipt) <= 64 or "\x00" in byte_receipt):
         raise PayloadTransitionError("invalid payload byte receipt")
     if type(protection_hint) is not int or protection_hint not in (0, 1):
         raise PayloadTransitionError("invalid payload protection hint")
     if type(sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", sha256) is None:
         raise PayloadTransitionError("invalid payload digest")
     for field, value in (("operation_id", operation_id), ("actor_id", actor_id)):
-        if type(value) is not str or not 1 <= len(value) <= 128:
+        if type(value) is not str or not 1 <= len(value) <= 128 or "\x00" in value:
             raise PayloadTransitionError(f"invalid payload {field}")
 
     recheck_payload_binding(conn, binding)
