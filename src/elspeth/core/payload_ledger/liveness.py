@@ -17,7 +17,7 @@ from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadBindingEr
 from elspeth.core.payload_ledger.provisioning import IDENTITY_RECORD_NAME, _open_root, _owned_fd, _RootIdentity
 
 LOCK_NAME = ".elspeth-payload.lock"
-_active = ContextVar[bool]("payload_liveness_active")
+_active = ContextVar[bool]("payload_liveness_active", default=False)
 
 
 class NestedAcquisitionError(PayloadLedgerError):
@@ -109,14 +109,22 @@ def liveness_lock(binding: PayloadBinding, mode: LockMode, *, budget_seconds: fl
     including the normal binding recheck, before leaving. Closing the private
     descriptor releases the flock and leaves the same inode for the next user.
     """
+    if _active.get():
+        raise NestedAcquisitionError("nested payload acquisition")
+    if not isinstance(binding, PayloadBinding):
+        raise PayloadBindingError("expected a payload binding")
+    if not isinstance(mode, LockMode):
+        raise PayloadLedgerError("expected a payload lock mode")
+    try:
+        if type(budget_seconds) not in (int, float) or not math.isfinite(budget_seconds) or budget_seconds < 0:
+            raise PayloadLedgerError("expected a finite nonnegative lock budget")
+        if type(retry_seconds) not in (int, float) or not math.isfinite(retry_seconds) or retry_seconds <= 0:
+            raise PayloadLedgerError("expected a finite positive lock retry interval")
+    except OverflowError as exc:
+        raise PayloadLedgerError("lock interval exceeds the floating-point range") from exc
+
     token = _active.set(True)
     try:
-        if token.old_value is True:
-            raise NestedAcquisitionError("nested payload acquisition")
-        if mode is not LockMode.SHARED and mode is not LockMode.EXCLUSIVE:
-            raise ValueError("expected a payload lock mode")
-        if not math.isfinite(budget_seconds) or budget_seconds < 0 or not math.isfinite(retry_seconds) or retry_seconds <= 0:
-            raise ValueError("expected a finite nonnegative budget and finite positive retry interval")
         root_fd = _open_root(binding.root)
         with _owned_fd(root_fd), ExitStack() as stack:
             _verify_identity(root_fd, binding)

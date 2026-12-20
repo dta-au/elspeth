@@ -1,17 +1,21 @@
-"""Existence-level tests of the local primitive. Production wiring is separate."""
+"""Local liveness lock tests. Production wiring is separate."""
 
 import errno
 import fcntl
 import os
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
 
-from elspeth.core.payload_ledger import liveness
-from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadBindingError
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.payload_ledger import liveness, provisioning
+from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadBindingError, PayloadLedgerError
 from elspeth.core.payload_ledger.liveness import AdvisoryFallback, LockMode, NestedAcquisitionError, liveness_lock
+from tests.unit.core.payload_ledger.provisioning_cases import assert_ready
 
 LOCK = ".elspeth-payload.lock"
 
@@ -151,3 +155,91 @@ def test_directory_capability(binding: PayloadBinding) -> None:
         assert result.fallback is None
         assert (moved / LOCK).is_file()
         assert not (binding.root / LOCK).exists()
+
+
+def test_binding_twin_refused_before_open(tmp_path: Path) -> None:
+    """Check nominal refusal on a READY root before open, without claiming a live DB recheck."""
+    root = tmp_path / "payloads"
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}") as db:
+        ready = provisioning.provision_payload_root(db, root)
+        assert_ready(db, root, ready)
+        twin = SimpleNamespace(store_id=ready.store_id, namespace=ready.namespace, root_id=ready.root_id, root=ready.root)
+        with patch.object(liveness, "_open_root", wraps=provisioning._open_root) as opened:
+            with pytest.raises(PayloadBindingError), liveness_lock(cast(PayloadBinding, twin), LockMode.SHARED, budget_seconds=0):
+                pytest.fail("entered with a binding twin")
+            opened.assert_not_called()
+        assert not (root / LOCK).exists()
+
+
+def test_invalid_mode_refused_before_open(binding: PayloadBinding) -> None:
+    """Check typed refusal of a mode name before open, without exercising flock."""
+    with patch.object(liveness, "_open_root", wraps=provisioning._open_root) as opened:
+        with pytest.raises(PayloadLedgerError), liveness_lock(binding, cast(LockMode, "SHARED"), budget_seconds=0):
+            pytest.fail("entered with a mode name")
+        opened.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("budget", "retry"),
+    [
+        pytest.param(True, 1, id="budget-bool"),
+        pytest.param("1", 1, id="budget-str"),
+        pytest.param(float("nan"), 1, id="budget-nan"),
+        pytest.param(float("inf"), 1, id="budget-inf"),
+        pytest.param(-1, 1, id="budget-negative"),
+        pytest.param(10**400, 1, id="budget-overflow"),
+        pytest.param(0, True, id="retry-bool"),
+        pytest.param(0, "1", id="retry-str"),
+        pytest.param(0, float("nan"), id="retry-nan"),
+        pytest.param(0, float("inf"), id="retry-inf"),
+        pytest.param(0, -1, id="retry-negative"),
+        pytest.param(0, 0, id="retry-zero"),
+        pytest.param(0, 10**400, id="retry-overflow"),
+    ],
+)
+def test_invalid_intervals_refused_before_open(binding: PayloadBinding, budget: object, retry: object) -> None:
+    """Check typed interval refusal before open, without measuring wait time."""
+    with patch.object(liveness, "_open_root", wraps=provisioning._open_root) as opened:
+        with (
+            pytest.raises(PayloadLedgerError),
+            liveness_lock(binding, LockMode.SHARED, budget_seconds=cast(float, budget), retry_seconds=cast(float, retry)),
+        ):
+            pytest.fail("entered with invalid lock timing")
+        opened.assert_not_called()
+
+
+def test_integer_intervals(binding: PayloadBinding) -> None:
+    """Check zero budget and a positive integer retry on first success, without timing a retry."""
+    with liveness_lock(binding, LockMode.SHARED, budget_seconds=0, retry_seconds=1) as result:
+        assert result.fallback is None
+        assert result.attempts == 1
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["dangling", "regular"])
+def test_symlink_lock_open_fallback(binding: PayloadBinding, existing: bool) -> None:
+    """Check local OPEN fallback and target preservation, without testing concurrent replacement."""
+    target = binding.root.with_name("target")
+    if existing:
+        target.write_bytes(b"marker")
+    original = target.stat() if existing else None
+    (binding.root / LOCK).symlink_to(target)
+    with patch.object(fcntl, "flock", wraps=fcntl.flock) as flock, liveness_lock(binding, LockMode.SHARED, budget_seconds=0) as result:
+        assert result.fallback is AdvisoryFallback.OPEN
+        assert result.attempts == 0
+        flock.assert_not_called()
+    if original is not None:
+        assert os.path.samestat(original, target.stat())
+        assert target.read_bytes() == b"marker"
+    else:
+        assert not target.exists()
+
+
+def test_hard_link_lock_open_fallback(binding: PayloadBinding) -> None:
+    """Check local OPEN fallback for a two-link inode, without exercising DB work."""
+    lock = binding.root / LOCK
+    lock.touch()
+    binding.root.with_name("second").hardlink_to(lock)
+    assert lock.stat().st_nlink == 2
+    with liveness_lock(binding, LockMode.SHARED, budget_seconds=0) as result:
+        assert result.fallback is AdvisoryFallback.OPEN
+        assert result.attempts == 0

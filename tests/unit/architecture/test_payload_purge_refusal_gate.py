@@ -237,9 +237,9 @@ def cli_entry_is_only_the_refusal_and_its_report(function: ast.FunctionDef | ast
 def names_bind_only_to_the_availability_module(tree: ast.Module, names: frozenset[str]) -> bool:
     """Each name is imported once from the availability module at module level and bound nowhere else in the module."""
     imported: list[str] = []
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == ALLOWED_MODULE:
-            imported.extend(alias.name for alias in node.names if alias.name in names and alias.asname is None)
+    for statement in tree.body:
+        if isinstance(statement, ast.ImportFrom) and statement.level == 0 and statement.module == ALLOWED_MODULE:
+            imported.extend(alias.name for alias in statement.names if alias.name in names and alias.asname is None)
     if sorted(imported) != sorted(names):
         return False
     for node in ast.walk(tree):
