@@ -18,12 +18,18 @@ from elspeth.core.landscape.schema import (
     metadata,
     schema_identity_table,
 )
+from elspeth.core.landscape.schema import payload_acquisition_quarantines_table as links
+from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
+from elspeth.core.landscape.schema import payload_attempts_table as attempts
 from elspeth.core.landscape.schema import (
     payload_audit_events_table as events,
 )
+from elspeth.core.landscape.schema import payload_claims_table as claims
 from elspeth.core.landscape.schema import (
     payload_digests_table as digests,
 )
+from elspeth.core.landscape.schema import payload_holders_table as holders
+from elspeth.core.landscape.schema import payload_manifest_members_table as manifest
 from elspeth.core.landscape.schema import (
     payload_namespaces_table as namespaces,
 )
@@ -137,8 +143,170 @@ def _assert_refused(db: LandscapeDB, expected: LandscapeSchemaShape = LandscapeS
     assert probe_schema_shape(db.engine) is expected
 
 
+_DEADLINE = _NOW + timedelta(hours=1)
+_HOLDER = holders.insert().values(
+    kind="RUN",
+    holder_id="run",
+    generation=1,
+    namespace="ns",
+    state="STAGING",
+    owner_id="owner",
+    request_id="request",
+    reservation_id="d" * 32,
+    created_at=_NOW,
+    reserved_until=_DEADLINE,
+    expires_at=_DEADLINE,
+)
+_ATTEMPT = attempts.insert().values(
+    kind="RUN",
+    holder_id="run",
+    generation=1,
+    namespace="ns",
+    attempt_id="a" * 32,
+    state="PENDING",
+    worker_id="worker",
+    member_count=1,
+    manifest_hash=_SHA256,
+    admitted_at=_NOW,
+)
+_MEMBER = manifest.insert().values(attempt_id="a" * 32, sha256=_SHA256, supplied=True)
+_ACQUIRED = acquisitions.insert().values(
+    attempt_id="a" * 32,
+    namespace="ns",
+    sha256=_SHA256,
+    incarnation=1,
+    temp_id="b" * 32,
+    supplied=True,
+)
+_CLAIM = claims.insert().values(
+    namespace="ns",
+    sha256=_SHA256,
+    kind="RUN",
+    holder_id="run",
+    generation=1,
+    attempt_id="a" * 32,
+    incarnation=1,
+    state="PENDING",
+)
+
+
 class PayloadLedgerSchemaCases:
     """Each case receives a fresh, independently reopenable Landscape."""
+
+    def test_holder_identity_is_stable_across_promotion_and_retirement(self, ledger_db: LandscapeDB) -> None:
+        db = ledger_db
+        _register(db)
+        _reject(db, _HOLDER.values(generation=0), "ck_payload_holder_generation")
+        _reject(db, _HOLDER.values(expires_at=None), "ck_payload_holder_deadline")
+        with db.write_connection() as conn:
+            conn.execute(_HOLDER)
+        promotion = holders.update().values(state="ACTIVE", expires_at=None)
+        _reject(db, promotion.values(owner_id="other"), "payload_holders transition refused")
+        with db.write_connection() as conn:
+            conn.execute(promotion)
+        next_generation = _HOLDER.values(generation=2, request_id="retry", reservation_id="e" * 32)
+        sqlite = db.engine.dialect.name == "sqlite"
+        _reject(db, next_generation, "payload_holders already registered" if sqlite else "uq_payload_holder_live")
+        if sqlite:
+            _reject(db, next_generation.prefix_with("OR REPLACE"), "payload_holders already registered")
+        with db.write_connection() as conn:
+            conn.execute(holders.update().values(state="RETIRED", retired_at=_DEADLINE, retirement_id="done"))
+        repeated_request = _HOLDER.values(generation=2, reservation_id="e" * 32)
+        _reject(db, repeated_request, "payload_holders already registered" if sqlite else "uq_payload_holder_request")
+        if sqlite:
+            _reject(db, repeated_request.prefix_with("OR REPLACE"), "payload_holders already registered")
+            _reject(db, next_generation.values(reservation_id="d" * 32).prefix_with("OR REPLACE"), "payload_holders already registered")
+        else:
+            _reject(db, next_generation.values(reservation_id="d" * 32), "uq_payload_holder_reservation")
+        with db.write_connection() as conn:
+            conn.execute(next_generation)
+            assert conn.execute(select(holders.c.generation, holders.c.state).order_by(holders.c.generation)).all() == [
+                (1, "RETIRED"),
+                (2, "STAGING"),
+            ]
+
+    def test_reaping_cannot_change_the_invalidation_receipt(self, ledger_db: LandscapeDB) -> None:
+        db = ledger_db
+        _register(db)
+        with db.write_connection() as conn:
+            conn.execute(_HOLDER)
+        _reject(db, _ATTEMPT.values(member_count=0), "ck_payload_attempt_size")
+        _reject(db, _ATTEMPT.values(state="SEALED"), "ck_payload_attempt_outcome")
+        _reject(db, _ATTEMPT.values(attempt_id="a" * 31), "ck_payload_attempt_id")
+        with db.write_connection() as conn:
+            conn.execute(_ATTEMPT)
+            conn.execute(attempts.update().values(state="INVALIDATED", disposition_id="stop", invalidated_at=_NOW))
+        reap = attempts.update().values(state="REAPED")
+        _reject(db, reap.values(disposition_id="changed"), "payload_attempts transition refused")
+        _reject(db, reap.values(invalidated_at=_DEADLINE), "payload_attempts transition refused")
+        with db.write_connection() as conn:
+            conn.execute(reap)
+            assert conn.execute(select(attempts.c.state, attempts.c.disposition_id)).one() == ("REAPED", "stop")
+
+    def test_retired_attempt_preserves_its_unverified_children(self, ledger_db: LandscapeDB) -> None:
+        db = ledger_db
+        _register(db)
+        with db.write_connection() as conn:
+            for statement in (_HOLDER, _DIGEST, _ATTEMPT, _MEMBER, _ACQUIRED, _CLAIM):
+                conn.execute(statement)
+            conn.execute(attempts.update().values(state="INVALIDATED", disposition_id="cancel", invalidated_at=_NOW))
+        for state in ("INVALIDATED", "REAPED"):
+            if state == "REAPED":
+                with db.write_connection() as conn:
+                    conn.execute(attempts.update().values(state=state))
+            _reject(db, acquisitions.update().values(byte_receipt="late"), "payload_acquisitions transition refused")
+            _reject(db, claims.update().values(state="SEALED"), "payload_claims transition refused")
+
+    def test_attempt_retains_independent_membership_and_exact_acquisition(self, ledger_db: LandscapeDB) -> None:
+        db = ledger_db
+        _register(db)
+        with db.write_connection() as conn:
+            conn.execute(_HOLDER)
+            conn.execute(_DIGEST)
+            conn.execute(_ATTEMPT)
+        sqlite = db.engine.dialect.name == "sqlite"
+        fk = "FOREIGN KEY constraint failed"
+        _reject(db, _ACQUIRED, fk if sqlite else "fk_payload_acquisition_manifest")
+        with db.write_connection() as conn:
+            conn.execute(_MEMBER)
+        _reject(db, _ACQUIRED.values(temp_id=None), "ck_payload_acquisition_mode")
+        _reject(db, _ACQUIRED.values(supplied=False, byte_receipt="earlier"), "ck_payload_acquisition_mode")
+        _reject(
+            db,
+            _ACQUIRED.values(supplied=False, byte_receipt="earlier", temp_id=None),
+            fk if sqlite else "fk_payload_acquisition_manifest",
+        )
+        _reject(db, _CLAIM, fk if sqlite else "fk_payload_claim_acquisition")
+        with db.write_connection() as conn:
+            conn.execute(_ACQUIRED)
+        link = links.insert().values(namespace="ns", attempt_id="a" * 32, sha256=_SHA256)
+        _reject(db, link.values(original_event_id="missing"), fk if sqlite else "fk_payload_acquisition_quarantine")
+        with db.write_connection() as conn:
+            for event_id in ("first", "second"):
+                conn.execute(_EVENT.values(event_id=event_id, event_kind="DISCREPANCY"))
+                conn.execute(_ORIGINAL.values(original_event_id=event_id))
+                conn.execute(link.values(original_event_id=event_id))
+            assert set(conn.scalars(select(links.c.original_event_id))) == {"first", "second"}
+        _reject(db, _CLAIM.values(incarnation=2), fk if sqlite else "fk_payload_claim_acquisition")
+        _reject(db, _CLAIM.values(generation=2), fk if sqlite else "fk_payload_claim_attempt")
+        with db.write_connection() as conn:
+            conn.execute(_CLAIM)
+            conn.execute(acquisitions.update().values(byte_receipt="durable"))
+            conn.execute(claims.update().values(state="SEALED"))
+            conn.execute(attempts.update().values(state="SEALED", sealed_at=_NOW))
+        _reject(db, claims.update().values(state="PENDING"), "payload_claims transition refused")
+        _reject(db, acquisitions.update().values(byte_receipt="different"), "payload_acquisitions transition refused")
+        _reject(db, manifest.update().values(supplied=False), "payload_manifest_members transition refused")
+        _reject(db, attempts.update().values(state="PENDING", sealed_at=None), "payload_attempts transition refused")
+        for table in (holders, attempts, manifest, acquisitions, links, claims):
+            _reject(db, table.delete(), f"{table.name} transition refused")
+        if sqlite:
+            for statement in (_ATTEMPT.values(generation=2), _ACQUIRED.values(sha256="d" * 64)):
+                _reject(db, statement.prefix_with("OR REPLACE"), f"{statement.table.name} already registered")
+        with db.write_connection() as conn:
+            assert conn.execute(select(attempts.c.state, attempts.c.worker_id)).one() == ("SEALED", "worker")
+            assert conn.execute(select(claims.c.state, claims.c.incarnation)).one() == ("SEALED", 1)
+            conn.execute(attempts.update().values(state="RETIRED", disposition_id="done"))
 
     @pytest.mark.parametrize("offset", [-1, 1], ids=["older", "newer"])
     def test_supported_schema_wall_on_both_dialects(self, ledger_db: LandscapeDB, offset: int) -> None:

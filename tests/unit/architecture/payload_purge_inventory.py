@@ -89,6 +89,10 @@ _ROUTES = frozenset(
         "BlobReplacementCoordinator",
         "retrieve_share_payload",
         "provision_payload_root",
+        "_verify_bound_files",
+        "_publish_file",
+        "_remove_regular_temp",
+        "_unlink_owned_temp",
         "_open_directory",
         "_open_root",
     ]
@@ -113,6 +117,7 @@ _PATH_INPUTS = {
     "FilesystemPayloadStore._path_for_hash": {"path"},
     "FilesystemPayloadStore._write_temp_payload_file": {"flags", "temp_name"},
     "_attempt_lock": {"flags"},
+    "_verify_bound_files": {"flags"},
     "provision_storage": {"probe", "roots", "blob_root"},
     "_check_payload_store": {"path", "directory"},
     "_classify_storage_kind": {"payloads"},

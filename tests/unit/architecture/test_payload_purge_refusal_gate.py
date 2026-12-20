@@ -536,6 +536,9 @@ def test_payload_inventory_plant(path: str, source: str, kind: str, expression: 
         ("plugins/transforms/llm/transform.py", "execute = self._execute_parallel if", "execute = self._execute_sequential if"),
         ("plugins/transforms/llm/transform.py", '"payload_store": payload_store,', '"other_store": payload_store,'),
         ("plugins/transforms/llm/transform.py", 'work["payload_store"],', 'other["payload_store"],'),
+        ("core/payload_ledger/provisioning.py", "LOCK_NAME, identity.lock_bytes()", "IDENTITY_RECORD_NAME, identity.lock_bytes()"),
+        ("core/payload_ledger/provisioning.py", "flags = os.O_NOFOLLOW | os.O_NONBLOCK", "flags = os.O_NONBLOCK"),
+        ("core/payload_ledger/provisioning.py", "linked_lock=record if has_lock else None", "linked_lock=None"),
         ("web/blobs/replacement.py", "os.unlink(path.name, dir_fd=directory_fd.session_fd)", "os.unlink(path.name, dir_fd=root_fd)"),
     ],
 )

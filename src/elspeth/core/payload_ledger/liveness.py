@@ -5,7 +5,6 @@ from __future__ import annotations
 import errno
 import math
 import os
-import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -14,9 +13,8 @@ from enum import Enum, auto
 from time import monotonic, sleep
 
 from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadBindingError, PayloadLedgerError
-from elspeth.core.payload_ledger.provisioning import IDENTITY_RECORD_NAME, _open_root, _owned_fd, _RootIdentity
+from elspeth.core.payload_ledger.provisioning import IDENTITY_RECORD_NAME, LOCK_NAME, _matches_record, _open_root, _owned_fd, _RootIdentity
 
-LOCK_NAME = ".elspeth-payload.lock"
 _active = ContextVar[bool]("payload_liveness_active", default=False)
 
 
@@ -50,16 +48,15 @@ def _verify_identity(root_fd: int, binding: PayloadBinding) -> None:
     try:
         fd = os.open(IDENTITY_RECORD_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=root_fd)
         with _owned_fd(fd):
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise PayloadBindingError("payload root identity is not a regular file")
-            with os.fdopen(fd, "rb", closefd=False) as record:
-                if record.read(len(expected) + 1) != expected:
-                    raise PayloadBindingError("payload root identity differs from the binding")
+            if not _matches_record(fd, expected):
+                raise PayloadBindingError("payload root identity differs from the binding")
     except OSError as exc:
         raise PayloadBindingError("cannot verify payload root identity") from exc
 
 
-def _attempt_lock(stack: ExitStack, root_fd: int, mode: LockMode, budget_seconds: float, retry_seconds: float) -> LockReport:
+def _attempt_lock(
+    stack: ExitStack, root_fd: int, binding: PayloadBinding, mode: LockMode, budget_seconds: float, retry_seconds: float
+) -> LockReport:
     start = monotonic()
     attempts = 0
 
@@ -71,11 +68,10 @@ def _attempt_lock(stack: ExitStack, root_fd: int, mode: LockMode, budget_seconds
     except ImportError:
         return report(AdvisoryFallback.FLOCK)
     try:
-        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-        fd = os.open(LOCK_NAME, flags, 0o600, dir_fd=root_fd)
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        fd = os.open(LOCK_NAME, flags, dir_fd=root_fd)
         stack.enter_context(_owned_fd(fd))
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if not _matches_record(fd, _RootIdentity(binding.store_id, binding.namespace, binding.root_id).lock_bytes()):
             return report(AdvisoryFallback.OPEN)
     except OSError:
         return report(AdvisoryFallback.OPEN)
@@ -128,7 +124,7 @@ def liveness_lock(binding: PayloadBinding, mode: LockMode, *, budget_seconds: fl
         root_fd = _open_root(binding.root)
         with _owned_fd(root_fd), ExitStack() as stack:
             _verify_identity(root_fd, binding)
-            result = _attempt_lock(stack, root_fd, mode, budget_seconds, retry_seconds)
+            result = _attempt_lock(stack, root_fd, binding, mode, budget_seconds, retry_seconds)
             if result.fallback is not None:
                 stack.close()
             yield result

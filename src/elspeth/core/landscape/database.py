@@ -29,6 +29,7 @@ from elspeth.contracts.url import SQLITE_CONNECT_PARAMS, SQLiteArguments, _scrub
 from elspeth.core.landscape.journal import LandscapeJournal
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table
+from elspeth.core.landscape.transaction_ownership import install_transaction_ownership
 from elspeth.core.schema_identity import (
     SCHEMA_IDENTITY_TABLE_NAME,
     SchemaIdentityMismatch,
@@ -591,6 +592,12 @@ _PAYLOAD_LEDGER_TABLES = (
     "payload_purge_intents",
     "payload_audit_events",
     "payload_quarantine",
+    "payload_holders",
+    "payload_attempts",
+    "payload_manifest_members",
+    "payload_acquisitions",
+    "payload_acquisition_quarantines",
+    "payload_claims",
 )
 _REQUIRED_COLUMNS += tuple((name, column.name) for name in _PAYLOAD_LEDGER_TABLES for column in metadata.tables[name].columns)
 
@@ -603,6 +610,8 @@ _REQUIRED_FOREIGN_KEYS: tuple[tuple[str, str, str], ...] = (
     ("payload_digests", "namespace", "payload_namespaces"),
     ("payload_purge_intents", "namespace", "payload_namespaces"),
     ("payload_audit_events", "namespace", "payload_namespaces"),
+    ("payload_holders", "namespace", "payload_namespaces"),
+    ("payload_manifest_members", "attempt_id", "payload_attempts"),
     ("run_web_plugin_policy", "run_id", "runs"),
     ("validation_errors", "row_id", "rows"),
     ("preflight_results", "run_id", "runs"),
@@ -623,6 +632,35 @@ _REQUIRED_FOREIGN_KEYS: tuple[tuple[str, str, str], ...] = (
 # Required composite foreign keys for run-scoped audit integrity.
 # Format: (table_name, constrained_columns, referenced_table, referenced_columns)
 _REQUIRED_COMPOSITE_FOREIGN_KEYS: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...]], ...] = (
+    (
+        "payload_attempts",
+        ("namespace", "kind", "holder_id", "generation"),
+        "payload_holders",
+        ("namespace", "kind", "holder_id", "generation"),
+    ),
+    ("payload_acquisitions", ("attempt_id", "sha256", "supplied"), "payload_manifest_members", ("attempt_id", "sha256", "supplied")),
+    ("payload_acquisitions", ("namespace", "attempt_id"), "payload_attempts", ("namespace", "attempt_id")),
+    ("payload_acquisitions", ("namespace", "sha256"), "payload_digests", ("namespace", "sha256")),
+    ("payload_acquisition_quarantines", ("attempt_id", "sha256"), "payload_acquisitions", ("attempt_id", "sha256")),
+    ("payload_acquisition_quarantines", ("namespace", "attempt_id"), "payload_attempts", ("namespace", "attempt_id")),
+    (
+        "payload_acquisition_quarantines",
+        ("namespace", "sha256", "original_event_id"),
+        "payload_quarantine",
+        ("namespace", "sha256", "original_event_id"),
+    ),
+    (
+        "payload_claims",
+        ("kind", "holder_id", "generation", "attempt_id"),
+        "payload_attempts",
+        ("kind", "holder_id", "generation", "attempt_id"),
+    ),
+    (
+        "payload_claims",
+        ("namespace", "sha256", "incarnation", "attempt_id"),
+        "payload_acquisitions",
+        ("namespace", "sha256", "incarnation", "attempt_id"),
+    ),
     *(
         (
             "payload_quarantine",
@@ -758,6 +796,28 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("payload_purge_intents", "ck_payload_intent_cooldown"),
     ("payload_audit_events", "ck_payload_event_kind"),
     ("payload_quarantine", "ck_payload_quarantine_repair"),
+    ("payload_holders", "ck_payload_holder_kind"),
+    ("payload_holders", "ck_payload_holder_state"),
+    ("payload_holders", "ck_payload_holder_generation"),
+    ("payload_holders", "ck_payload_holder_reservation"),
+    ("payload_holders", "ck_payload_holder_deadline"),
+    ("payload_holders", "ck_payload_holder_disposition"),
+    ("payload_attempts", "ck_payload_attempt_state"),
+    ("payload_attempts", "ck_payload_attempt_id"),
+    ("payload_attempts", "ck_payload_attempt_hash"),
+    ("payload_attempts", "ck_payload_attempt_size"),
+    ("payload_attempts", "ck_payload_attempt_worker"),
+    ("payload_attempts", "ck_payload_attempt_outcome"),
+    ("payload_attempts", "ck_payload_attempt_disposition"),
+    ("payload_manifest_members", "ck_payload_member_digest"),
+    ("payload_acquisitions", "ck_payload_acquisition_incarnation"),
+    ("payload_acquisitions", "ck_payload_acquisition_digest"),
+    ("payload_acquisitions", "ck_payload_acquisition_mode"),
+    ("payload_acquisition_quarantines", "ck_payload_link_digest"),
+    ("payload_acquisitions", "ck_payload_acquisition_temp"),
+    ("payload_acquisitions", "ck_payload_acquisition_receipt"),
+    ("payload_claims", "ck_payload_claim_state"),
+    ("payload_claims", "ck_payload_claim_digest"),
     ("auth_events", "ck_auth_events_event_type"),
     ("auth_events", "ck_auth_events_outcome"),
     ("auth_events", "ck_auth_events_provider"),
@@ -852,6 +912,10 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
 # Format: (table_name, index_name)
 _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("payload_quarantine", "ix_payload_quarantine_unresolved"),
+    ("payload_holders", "uq_payload_holder_live"),
+    ("payload_attempts", "ix_payload_attempts_holder_state"),
+    ("payload_attempts", "ix_payload_attempts_live"),
+    ("payload_claims", "ix_payload_claims_attempt"),
     ("auth_events", "ix_auth_events_occurred_at"),
     ("auth_events", "ix_auth_events_type_outcome"),
     ("auth_events", "ix_auth_events_user"),
@@ -1293,7 +1357,6 @@ class LandscapeDB:
             if engine_kwargs:
                 raise ValueError("SQLCipher construction does not accept SQLAlchemy engine kwargs")
             self._engine = self._create_sqlcipher_engine(self.connection_string, self._passphrase)
-            LandscapeDB._configure_sqlite(self._engine)
         else:
             self._engine = create_engine(
                 parse_database_url(self.connection_string),
@@ -1301,9 +1364,9 @@ class LandscapeDB:
                 hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS,
                 **engine_kwargs,
             )
-            # SQLite-specific configuration
-            if self.connection_string.startswith("sqlite"):
-                LandscapeDB._configure_sqlite(self._engine)
+        install_transaction_ownership(self._engine)
+        if self._passphrase is not None or self.connection_string.startswith("sqlite"):
+            LandscapeDB._configure_sqlite(self._engine)
         if self._journal is not None:
             self._journal.attach(self._engine)
         install_deadline_guard(self._engine)
@@ -2124,6 +2187,7 @@ class LandscapeDB:
             hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS,
         )
         try:
+            install_transaction_ownership(engine)
             cls._configure_sqlite(engine)
             cls._verify_sqlite_pragmas(engine, "sqlite:///:memory:")
             instance = cls._from_parts("sqlite:///:memory:", engine)
@@ -2301,6 +2365,7 @@ class LandscapeDB:
             engine = create_engine(parsed, echo=False, hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS, **engine_kwargs)
 
         try:
+            install_transaction_ownership(engine)
             # SQLite-specific configuration
             if passphrase is not None or parsed.get_backend_name() == "sqlite":
                 cls._configure_sqlite(engine, read_only=read_only)

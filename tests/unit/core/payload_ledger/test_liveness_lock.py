@@ -15,7 +15,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.payload_ledger import liveness, provisioning
 from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadBindingError, PayloadLedgerError
 from elspeth.core.payload_ledger.liveness import AdvisoryFallback, LockMode, NestedAcquisitionError, liveness_lock
-from tests.unit.core.payload_ledger.provisioning_cases import assert_ready
+from tests.unit.core.payload_ledger.provisioning_cases import assert_ready, lock_bytes
 
 LOCK = ".elspeth-payload.lock"
 
@@ -28,6 +28,7 @@ def binding(tmp_path: Path) -> PayloadBinding:
     (root / ".elspeth-payload-identity").write_bytes(
         f"elspeth-payload-store-identity 1\nstore_id {store_id}\nnamespace parent\nroot_id {root_id}\n".encode()
     )
+    (root / LOCK).write_bytes(lock_bytes(store_id, root_id))
     return PayloadBinding(store_id, "parent", root_id, root)
 
 
@@ -54,6 +55,7 @@ def test_mode_and_scope(binding: PayloadBinding, mode: LockMode) -> None:
 def test_nested_entry_precedes_io(binding: PayloadBinding, fallback: bool) -> None:
     """Check same-context refusal even during fallback, without exercising caller caches or DB checkout."""
     if fallback:
+        (binding.root / LOCK).unlink()
         (binding.root / LOCK).mkdir()
     with liveness_lock(binding, LockMode.SHARED, budget_seconds=0) as result:
         assert (result.fallback is not None) is fallback
@@ -67,6 +69,7 @@ def test_nested_entry_precedes_io(binding: PayloadBinding, fallback: bool) -> No
 @pytest.mark.parametrize("field", ["store_id", "namespace", "root_id"])
 def test_identity_precedes_fallback(binding: PayloadBinding, field: str) -> None:
     """Check the complete filesystem identity before any optional open, independently of DB registration."""
+    (binding.root / LOCK).unlink()
     (binding.root / LOCK).mkdir()
     wrong = {
         "store_id": replace(binding, store_id="a" * 32),
@@ -81,11 +84,20 @@ def test_identity_precedes_fallback(binding: PayloadBinding, field: str) -> None
 
 def test_open_failure(binding: PayloadBinding) -> None:
     """Check a real open error reports DB-only progress, without performing DB work."""
+    (binding.root / LOCK).unlink()
     (binding.root / LOCK).mkdir()
     with liveness_lock(binding, LockMode.EXCLUSIVE, budget_seconds=1) as result:
         assert result.fallback is AdvisoryFallback.OPEN
         assert result.attempts == 0
         assert result.wait_seconds >= 0
+
+
+def test_linked_identity_is_refused_before_lock_attempt(binding: PayloadBinding) -> None:
+    binding.root.with_name("second").hardlink_to(binding.root / ".elspeth-payload-identity")
+    with patch.object(liveness, "_attempt_lock") as attempt:
+        with pytest.raises(PayloadBindingError), liveness_lock(binding, LockMode.SHARED, budget_seconds=0):
+            pytest.fail("entered with a multiply-linked identity")
+        attempt.assert_not_called()
 
 
 @pytest.mark.parametrize(("mode", "operation"), [(LockMode.SHARED, fcntl.LOCK_SH), (LockMode.EXCLUSIVE, fcntl.LOCK_EX)])
@@ -131,14 +143,31 @@ def test_monotonic_budget(binding: PayloadBinding, available: bool) -> None:
 def test_stable_inode(binding: PayloadBinding) -> None:
     """Check repeated entries preserve an open inode and its contents, without claiming crash durability."""
     path = binding.root / LOCK
-    path.write_bytes(b"marker")
+    expected = lock_bytes(binding.store_id, binding.root_id)
     with path.open("rb") as original:
         for mode in LockMode:
             with liveness_lock(binding, mode, budget_seconds=0) as result:
                 assert result.fallback is None
                 assert os.path.samestat(os.fstat(original.fileno()), path.stat())
             assert os.path.samestat(os.fstat(original.fileno()), path.stat())
-            assert path.read_bytes() == b"marker"
+            assert path.read_bytes() == expected
+
+
+@pytest.mark.parametrize("contents", [None, b"", b"marker", lock_bytes()])
+def test_missing_or_wrong_lock_falls_back_without_creation_or_mutation(binding: PayloadBinding, contents: bytes | None) -> None:
+    path = binding.root / LOCK
+    if contents is None:
+        path.unlink()
+    else:
+        path.write_bytes(contents)
+    with patch.object(fcntl, "flock") as flock, liveness_lock(binding, LockMode.EXCLUSIVE, budget_seconds=0) as result:
+        assert result.fallback is AdvisoryFallback.OPEN
+        assert result.attempts == 0
+        flock.assert_not_called()
+    if contents is None:
+        assert not path.exists()
+    else:
+        assert path.read_bytes() == contents
 
 
 def test_directory_capability(binding: PayloadBinding) -> None:
@@ -163,12 +192,13 @@ def test_binding_twin_refused_before_open(tmp_path: Path) -> None:
     with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}") as db:
         ready = provisioning.provision_payload_root(db, root)
         assert_ready(db, root, ready)
+        original = (root / LOCK).stat()
         twin = SimpleNamespace(store_id=ready.store_id, namespace=ready.namespace, root_id=ready.root_id, root=ready.root)
         with patch.object(liveness, "_open_root", wraps=provisioning._open_root) as opened:
             with pytest.raises(PayloadBindingError), liveness_lock(cast(PayloadBinding, twin), LockMode.SHARED, budget_seconds=0):
                 pytest.fail("entered with a binding twin")
             opened.assert_not_called()
-        assert not (root / LOCK).exists()
+        assert os.path.samestat(original, (root / LOCK).stat())
 
 
 def test_invalid_mode_refused_before_open(binding: PayloadBinding) -> None:
@@ -222,6 +252,7 @@ def test_symlink_lock_open_fallback(binding: PayloadBinding, existing: bool) -> 
     if existing:
         target.write_bytes(b"marker")
     original = target.stat() if existing else None
+    (binding.root / LOCK).unlink()
     (binding.root / LOCK).symlink_to(target)
     with patch.object(fcntl, "flock", wraps=fcntl.flock) as flock, liveness_lock(binding, LockMode.SHARED, budget_seconds=0) as result:
         assert result.fallback is AdvisoryFallback.OPEN
@@ -237,7 +268,6 @@ def test_symlink_lock_open_fallback(binding: PayloadBinding, existing: bool) -> 
 def test_hard_link_lock_open_fallback(binding: PayloadBinding) -> None:
     """Check local OPEN fallback for a two-link inode, without exercising DB work."""
     lock = binding.root / LOCK
-    lock.touch()
     binding.root.with_name("second").hardlink_to(lock)
     assert lock.stat().st_nlink == 2
     with liveness_lock(binding, LockMode.SHARED, budget_seconds=0) as result:

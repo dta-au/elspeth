@@ -364,12 +364,17 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "filesystem",
             "os.open(IDENTITY_RECORD_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=root_fd)",
         ),
-        ("_attempt_lock", "path", "flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK"),
-        ("_attempt_lock", "filesystem", "os.open(LOCK_NAME, flags, 384, dir_fd=root_fd)"),
+        ("_attempt_lock", "path", "flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK"),
+        ("_attempt_lock", "filesystem", "os.open(LOCK_NAME, flags, dir_fd=root_fd)"),
         ("liveness_lock", "route", "_open_root(binding.root)"),
     ),
-    # Root, identity record and provisioning temporary file.
+    # Root, identity, lock and their exact provisioning temporary file.
     "core/payload_ledger/provisioning.py": (
+        ("provision_payload_root", "route", "_remove_regular_temp(path, _provisioning_temp_name(identity), sync_ancestors=True)"),
+        ("_bind_recorded_root", "route", "_verify_bound_files(root, record, pending=False)"),
+        ("_bind_recorded_root", "route", "_remove_regular_temp(root, temp_name, linked_lock=record if has_lock else None)"),
+        ("_bind_recorded_root", "route", "_verify_bound_files(root, record, pending=True, publish_lock=not has_lock)"),
+        ("_publish_and_admit", "route", "_verify_bound_files(root, identity, pending=True, publish_lock=True)"),
         (
             "_read_identity_record",
             "filesystem",
@@ -385,17 +390,35 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_publish_identity", "route", "_open_root(root)"),
         (
             "_publish_identity",
+            "route",
+            "_publish_file(root_fd, _provisioning_temp_name(identity), IDENTITY_RECORD_NAME, identity.record_bytes())",
+        ),
+        ("_verify_bound_files", "route", "_open_root(root)"),
+        ("_verify_bound_files", "path", "flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC"),
+        ("_verify_bound_files", "route", "_publish_file(root_fd, _provisioning_temp_name(identity), LOCK_NAME, identity.lock_bytes())"),
+        ("_verify_bound_files", "filesystem", "os.open(IDENTITY_RECORD_NAME, os.O_RDONLY | flags, dir_fd=root_fd)"),
+        ("_verify_bound_files", "filesystem", "os.open(LOCK_NAME, os.O_RDWR | flags, dir_fd=root_fd)"),
+        (
+            "_publish_file",
             "filesystem",
             "os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 384, dir_fd=root_fd)",
         ),
         (
-            "_publish_identity",
+            "_publish_file",
             "filesystem",
-            "os.link(temp_name, IDENTITY_RECORD_NAME, src_dir_fd=root_fd, dst_dir_fd=root_fd, follow_symlinks=False)",
+            "os.link(temp_name, final_name, src_dir_fd=root_fd, dst_dir_fd=root_fd, follow_symlinks=False)",
         ),
-        ("_publish_identity", "filesystem", "os.unlink(temp_name, dir_fd=root_fd)"),
+        ("_publish_file", "filesystem", "os.open(final_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=root_fd)"),
+        ("_unlink_owned_temp", "filesystem", "os.unlink(temp_name, dir_fd=root_fd)"),
+        ("_publish_file", "route", "_unlink_owned_temp(root_fd, temp_name, temp_fd)"),
+        ("_publish_file", "route", "_unlink_owned_temp(root_fd, temp_name, temp_fd)"),
+        ("_remove_regular_temp", "route", "_unlink_owned_temp(root_fd, temp_name, temp_fd)"),
         ("_remove_regular_temp", "route", "_open_root(root)"),
-        ("_remove_regular_temp", "filesystem", "os.unlink(temp_name, dir_fd=root_fd)"),
+        (
+            "_remove_regular_temp",
+            "filesystem",
+            "os.open(temp_name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=root_fd)",
+        ),
     ),
     # Raw store. Root and shard creation, temporary writes, install, cleanup and direct shard unlink.
     "core/payload_store.py": (
@@ -1481,6 +1504,12 @@ EXPORT_REFERENCES: dict[str, str] = {
 OTHER_TEXT: dict[str, tuple[str, ...]] = {
     "elspeth_schema_identity": ("application_id", "store_kind"),
     "payload_store_identity": ("store_id",),
+    "payload_holders": ("kind", "holder_id", "namespace", "state", "owner_id", "request_id", "reservation_id", "retirement_id"),
+    "payload_attempts": ("kind", "holder_id", "attempt_id", "namespace", "worker_id", "state", "manifest_hash", "disposition_id"),
+    "payload_manifest_members": ("attempt_id", "sha256"),
+    "payload_acquisitions": ("attempt_id", "sha256", "namespace", "temp_id", "byte_receipt"),
+    "payload_acquisition_quarantines": ("attempt_id", "sha256", "original_event_id", "namespace"),
+    "payload_claims": ("namespace", "sha256", "kind", "holder_id", "attempt_id", "state"),
     "payload_namespaces": ("namespace", "store_id", "root_id", "state"),
     "payload_digests": ("namespace", "sha256", "state", "byte_receipt"),
     "payload_purge_intents": ("namespace", "owner_id"),

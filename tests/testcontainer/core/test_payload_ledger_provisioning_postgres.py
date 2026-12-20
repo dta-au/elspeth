@@ -1,20 +1,24 @@
 """PostgreSQL payload root provisioning and binding recheck."""
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 import pytest
 from psycopg.errors import LockNotAvailable
-from sqlalchemy import create_engine, make_url, select
+from sqlalchemy import create_engine, event, make_url, select
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 from tests.helpers.postgres_target import postgres_test_target
-from tests.unit.core.payload_ledger.provisioning_cases import NAMESPACE, BindingRecheckCases, ProvisioningCases, assert_ready
+from tests.unit.core.payload_ledger.provisioning_cases import NAMESPACE, STORE_ID, BindingRecheckCases, ProvisioningCases, assert_ready
 
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
 from elspeth.core.landscape.schema import payload_namespaces_table as namespaces
+from elspeth.core.landscape.schema import payload_store_identity_table as stores
 from elspeth.core.payload_ledger.binding import PayloadBindingError, recheck_payload_binding
-from elspeth.core.payload_ledger.provisioning import provision_payload_root
+from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError, provision_payload_root
 
 pytestmark = pytest.mark.testcontainer
 
@@ -42,6 +46,68 @@ def ledger_db(postgres_url: str) -> Iterator[LandscapeDB]:
 
 class TestPostgresPayloadRootProvisioning(ProvisioningCases):
     """Apply the provisioning cases under PostgreSQL."""
+
+    @pytest.mark.parametrize("store_exists", [False, True])
+    def test_concurrent_first_provision_has_one_winner_and_a_typed_retry(
+        self, ledger_db: LandscapeDB, tmp_path: Path, store_exists: bool
+    ) -> None:
+        """Hold the winner's insert uncommitted until its competitor reaches the deciding write."""
+        root = tmp_path / "payloads"
+        if store_exists:
+            with ledger_db.write_connection() as conn:
+                conn.execute(stores.insert().values(singleton_id=1, store_id=STORE_ID))
+        inserted, competing = Event(), Event()
+
+        @event.listens_for(ledger_db.engine, "after_cursor_execute")
+        def pause_winner(connection: Connection, cursor: object, statement: str, parameters: object, context: object, many: bool) -> None:
+            if statement.startswith("INSERT INTO payload_namespaces") and not inserted.is_set():
+                inserted.set()
+                assert competing.wait(10)
+
+        @event.listens_for(ledger_db.engine, "before_cursor_execute")
+        def observe_competitor(
+            connection: Connection, cursor: object, statement: str, parameters: object, context: object, many: bool
+        ) -> None:
+            if inserted.is_set() and statement.startswith("INSERT INTO payload_"):
+                competing.set()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(provision_payload_root, ledger_db, root)
+            try:
+                assert inserted.wait(5)
+                with pytest.raises(PayloadProvisioningError):
+                    provision_payload_root(ledger_db, root)
+                assert competing.is_set()
+            finally:
+                competing.set()
+            winner = first.result()
+        assert_ready(ledger_db, root, winner)
+        assert provision_payload_root(ledger_db, root) == winner
+
+    def test_interleaved_initial_registration_read_is_not_corrupt(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """Commit the first registration between the contender's two READ COMMITTED observations."""
+        root = tmp_path / "payloads"
+        selected, committed = Event(), Event()
+
+        @event.listens_for(ledger_db.engine, "after_cursor_execute")
+        def pause_contender(
+            connection: Connection, cursor: object, statement: str, parameters: object, context: object, many: bool
+        ) -> None:
+            if statement.startswith("SELECT payload_store_identity.") and not selected.is_set():
+                selected.set()
+                assert committed.wait(15)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            contender = pool.submit(provision_payload_root, ledger_db, root)
+            try:
+                assert selected.wait(5)
+                winner = provision_payload_root(ledger_db, root)
+            finally:
+                committed.set()
+            with pytest.raises(PayloadProvisioningError):
+                contender.result()
+        assert_ready(ledger_db, root, winner)
+        assert provision_payload_root(ledger_db, root) == winner
 
 
 class TestPostgresPayloadBindingRecheck(BindingRecheckCases):

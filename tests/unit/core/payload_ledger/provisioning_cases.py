@@ -1,9 +1,6 @@
 """Shared SQLite and PostgreSQL cases for payload root provisioning and the binding recheck.
 
-Every test here is an existence-level red on base: the payload ledger package
-does not exist there, so this module fails to import. That red covers the new
-package's own API only. These tests call the provisioning API directly; they
-are not evidence that startup reaches it.
+These tests call the provisioning API directly. Startup is tested separately.
 
 Expected texts, file names and the identity record format are written out here
 rather than imported, so a changed constant in the package cannot move the
@@ -15,12 +12,15 @@ from __future__ import annotations
 import copy
 import dataclasses
 import errno
+import fcntl
 import hashlib
 import os
 import stat
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
@@ -46,6 +46,7 @@ from elspeth.core.payload_ledger.provisioning import (
 from tests.unit.core.landscape.payload_ledger_cases import _duplicate
 
 RECORD = ".elspeth-payload-identity"
+LOCK = ".elspeth-payload.lock"
 NAMESPACE = "parent"
 STORE_ID = "0123456789abcdef" * 2
 ROOT_ID = "fedcba9876543210" * 2
@@ -76,6 +77,10 @@ Rows = tuple[list[tuple[object, ...]], list[tuple[object, ...]]]
 
 def record_bytes(store_id: str = STORE_ID, root_id: str = ROOT_ID, namespace: str = NAMESPACE) -> bytes:
     return f"elspeth-payload-store-identity 1\nstore_id {store_id}\nnamespace {namespace}\nroot_id {root_id}\n".encode()
+
+
+def lock_bytes(store_id: str = STORE_ID, root_id: str = ROOT_ID) -> bytes:
+    return f"elspeth-payload-store-lock 1\nstore_id {store_id}\nnamespace parent\nroot_id {root_id}\n".encode()
 
 
 def temp_name(root_id: str = ROOT_ID) -> str:
@@ -176,11 +181,16 @@ def assert_refused(db: LandscapeDB, root: Path, error_type: type[PayloadLedgerEr
 
 
 def assert_ready(db: LandscapeDB, root: Path, binding: PayloadBinding) -> None:
-    """Require one READY registration and a root holding exactly its identity record."""
+    """Require one READY registration and exactly its immutable identity and lock."""
     assert binding.namespace == NAMESPACE
     assert binding.root == root.resolve()
     assert ledger_rows(db) == registered(binding.store_id, binding.root_id, "READY")
-    assert listing(root) == {RECORD: sha(record_bytes(binding.store_id, binding.root_id))}
+    assert listing(root) == {
+        RECORD: sha(record_bytes(binding.store_id, binding.root_id)),
+        LOCK: sha(lock_bytes(binding.store_id, binding.root_id)),
+    }
+    assert (root / LOCK).stat().st_nlink == 1
+    assert (root / RECORD).stat().st_nlink == 1
 
 
 def assert_ancestor_sync_refusal(db: LandscapeDB, root: Path, monkeypatch: pytest.MonkeyPatch, operation: Literal["open", "fsync"]) -> None:
@@ -379,6 +389,323 @@ class ProvisioningCases:
         assert ledger_rows(ledger_db) == rows
         assert listing(root) == files
 
+    @pytest.mark.parametrize("phase", ["before-identity-link", "before-lock-link"])
+    def test_competing_provisioner_cannot_unlink_an_active_temp(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+    ) -> None:
+        """Pause the active writer between fsync and link, then try to resume its PENDING state."""
+        root = tmp_path / "payloads"
+        link = os.link
+        paused, resume = Event(), Event()
+        target = RECORD if phase == "before-identity-link" else LOCK
+
+        def pause_first_link(src: str, dst: str, **kwargs: Any) -> None:
+            if dst == target and not paused.is_set():
+                paused.set()
+                assert resume.wait(15)
+            link(src, dst, **kwargs)
+
+        monkeypatch.setattr(os, "link", pause_first_link)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(provision_payload_root, ledger_db, root)
+            try:
+                assert paused.wait(5)
+                entries = listing(root)
+                rows = ledger_rows(ledger_db)
+                [(_, _, root_id, state, _)] = rows[1]
+                assert state == "PENDING" and isinstance(root_id, str)
+                temp = root / temp_name(root_id)
+                inode = temp.stat()
+                with pytest.raises(PayloadProvisioningError):
+                    provision_payload_root(ledger_db, root)
+                assert listing(root) == entries
+                assert os.path.samestat(inode, temp.stat())
+                assert ledger_rows(ledger_db) == rows
+            finally:
+                resume.set()
+            winner = first.result()
+        assert_ready(ledger_db, root, winner)
+        assert provision_payload_root(ledger_db, root) == winner
+
+    @pytest.mark.parametrize("stage", ["identity", "lock"])
+    def test_late_temp_creation_does_not_leave_a_temp_in_a_ready_root(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+    ) -> None:
+        """A contender resumes only after its peer has fully published and committed READY."""
+        root = tmp_path / "payloads"
+        root.mkdir()
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        if stage == "lock":
+            write(root / RECORD, record_bytes())
+        open_fd = os.open
+        paused, resume = Event(), Event()
+
+        def pause_creator(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if path == temp_name() and flags & os.O_CREAT and not paused.is_set():
+                paused.set()
+                assert resume.wait(15)
+            return open_fd(path, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "open", pause_creator)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            contender = pool.submit(provision_payload_root, ledger_db, root)
+            try:
+                assert paused.wait(5)
+                winner = provision_payload_root(ledger_db, root)
+                assert_ready(ledger_db, root, winner)
+                original = (root / LOCK).stat()
+            finally:
+                resume.set()
+            with pytest.raises(PayloadProvisioningError):
+                contender.result()
+        assert_ready(ledger_db, root, winner)
+        assert os.path.samestat(original, (root / LOCK).stat())
+        assert provision_payload_root(ledger_db, root) == winner
+
+    @pytest.mark.parametrize("pending", [False, True])
+    def test_unbound_lock_is_a_populated_root_without_any_lock_open(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pending: bool
+    ) -> None:
+        if pending:
+            plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        root = tmp_path / "payloads"
+        write(root / LOCK, lock_bytes())
+        open_fd = os.open
+
+        def forbid_lock(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            assert path not in (LOCK, root / LOCK)
+            return open_fd(path, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "open", forbid_lock)
+        assert_refused(ledger_db, root, PayloadRootPopulatedError, POPULATED)
+
+    @pytest.mark.parametrize("state", [PayloadProvisioningState.PENDING, PayloadProvisioningState.READY])
+    @pytest.mark.parametrize(
+        "fault", ["wrong-store", "wrong-root", "identity", "trailing", "empty", "symlink", "hardlink", "fifo", "directory"]
+    )
+    def test_lock_requires_exact_binding_and_inode(
+        self, ledger_db: LandscapeDB, tmp_path: Path, state: PayloadProvisioningState, fault: str
+    ) -> None:
+        root = tmp_path / "payloads"
+        plant_registration(ledger_db, state)
+        write(root / RECORD, record_bytes())
+        lock = root / LOCK
+        outside = tmp_path / "outside"
+        outside.write_bytes(lock_bytes())
+        if fault == "symlink":
+            lock.symlink_to(outside)
+        elif fault == "hardlink":
+            lock.hardlink_to(outside)
+        elif fault == "fifo":
+            os.mkfifo(lock)
+        elif fault == "directory":
+            lock.mkdir()
+        else:
+            lock.write_bytes(
+                {
+                    "wrong-store": lock_bytes(store_id=OTHER_ID),
+                    "wrong-root": lock_bytes(root_id=OTHER_ID),
+                    "identity": record_bytes(),
+                    "trailing": lock_bytes() + b"x",
+                    "empty": b"",
+                }[fault]
+            )
+        before = lock.lstat()
+        assert_refused(ledger_db, root, PayloadBindingError, None)
+        assert os.path.samestat(before, lock.lstat())
+        assert outside.read_bytes() == lock_bytes()
+
+    def test_ready_without_lock_is_refused_without_recreation(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        root = tmp_path / "payloads"
+        plant_registration(ledger_db, PayloadProvisioningState.READY)
+        write(root / RECORD, record_bytes())
+        assert_refused(ledger_db, root, PayloadBindingError, None)
+
+    @pytest.mark.parametrize("phase", ["create", "recover"])
+    def test_temp_inode_rechecked_after_exclusion(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+    ) -> None:
+        root = tmp_path / "payloads"
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        temp = root / temp_name()
+        if phase == "recover":
+            write(temp, b"torn")
+        flock = fcntl.flock
+        displaced: list[os.stat_result] = []
+
+        def swap_before_exclusion(fd: int, operation: int) -> None:
+            assert operation == fcntl.LOCK_EX | fcntl.LOCK_NB
+            displaced.append(os.fstat(fd))
+            assert os.path.samestat(temp.stat(), displaced[0])
+            temp.unlink()
+            temp.write_bytes(b"other temp")
+            flock(fd, operation)
+
+        monkeypatch.setattr(fcntl, "flock", swap_before_exclusion)
+        with pytest.raises(PayloadProvisioningError):
+            provision_payload_root(ledger_db, root)
+        assert len(displaced) == 1
+        assert not os.path.samestat(temp.stat(), displaced[0])
+        assert listing(root) == {temp_name(): sha(b"other temp")}
+        assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
+
+    @pytest.mark.parametrize("interrupted", [False, True])
+    def test_unsupported_temp_exclusion_permits_only_exclusive_creation(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+    ) -> None:
+        root = tmp_path / "payloads"
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+
+        def unsupported(fd: int, operation: int) -> None:
+            raise OSError(errno.ENOTSUP, "unsupported")
+
+        monkeypatch.setattr(fcntl, "flock", unsupported)
+        if interrupted:
+            write(root / temp_name(), b"unfinished")
+            assert_refused(ledger_db, root, PayloadProvisioningError, None)
+        else:
+            assert_ready(ledger_db, root, provision_payload_root(ledger_db, root))
+
+    @pytest.mark.parametrize("phase", ["file", "linked", "unlinked"])
+    def test_interrupted_lock_publication_restarts_before_ready(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+    ) -> None:
+        root = tmp_path / "payloads"
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        write(root / RECORD, record_bytes())
+        lock, temp = root / LOCK, root / temp_name()
+        fsync = os.fsync
+        failure = OSError(errno.EIO, "injected lock sync failure")
+
+        def fail_sync(fd: int) -> None:
+            target = os.fstat(fd)
+            if phase == "file" and temp.exists() and os.path.samestat(target, temp.stat()):
+                raise failure
+            if phase != "file" and os.path.samestat(target, root.stat()) and lock.exists() and temp.exists() is (phase == "linked"):
+                raise failure
+            fsync(fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", fail_sync)
+            with pytest.raises(PayloadProvisioningError) as refused:
+                provision_payload_root(ledger_db, root)
+            assert refused.value.__cause__ is failure
+        assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
+        assert lock.exists() is (phase != "file")
+        assert temp.exists() is (phase != "unlinked")
+        if phase == "linked":
+            assert temp.samefile(lock)
+        original = lock.stat() if lock.exists() else None
+        binding = provision_payload_root(ledger_db, root)
+        assert_ready(ledger_db, root, binding)
+        if original is not None:
+            assert os.path.samestat(original, lock.stat())
+
+    def test_lock_publication_never_overwrites_a_racing_name(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path / "payloads"
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        link = os.link
+        planted = b"competing lock"
+
+        def race_link(src: str, dst: str, **kwargs: Any) -> None:
+            if dst == LOCK:
+                assert (root / RECORD).read_bytes() == record_bytes()
+                assert (root / src).read_bytes() == lock_bytes()
+                write(root / LOCK, planted)
+            link(src, dst, **kwargs)
+
+        monkeypatch.setattr(os, "link", race_link)
+        with pytest.raises(PayloadProvisioningError) as error:
+            provision_payload_root(ledger_db, root)
+        assert isinstance(error.value.__cause__, FileExistsError)
+        assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
+        assert listing(root) == {RECORD: sha(record_bytes()), LOCK: sha(planted), temp_name(): sha(lock_bytes())}
+        assert_refused(ledger_db, root, PayloadProvisioningError, None)
+
+    def test_bound_identity_is_rechecked_after_lock_publication(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path / "payloads"
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        link = os.link
+
+        def change_identity_on_lock_link(src: str, dst: str, **kwargs: Any) -> None:
+            link(src, dst, **kwargs)
+            if dst == LOCK:
+                (root / RECORD).write_bytes(record_bytes(root_id=OTHER_ID))
+
+        monkeypatch.setattr(os, "link", change_identity_on_lock_link)
+        with pytest.raises(PayloadBindingError):
+            provision_payload_root(ledger_db, root)
+        assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
+        assert listing(root) == {RECORD: sha(record_bytes(root_id=OTHER_ID)), LOCK: sha(lock_bytes())}
+
+    def test_sole_temp_still_requires_an_empty_root_at_cleanup(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path / "payloads"
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        write(root / temp_name(), b"incomplete")
+        sync = provisioning._sync_ancestors
+
+        def sync_then_plant(path: Path) -> None:
+            sync(path)
+            plant_hidden(path)
+
+        monkeypatch.setattr(provisioning, "_sync_ancestors", sync_then_plant)
+        with pytest.raises(PayloadRootPopulatedError):
+            provision_payload_root(ledger_db, root)
+        assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
+        assert listing(root) == {temp_name(): sha(b"incomplete"), ".hidden": sha(b"hidden")}
+
+    def test_solo_temp_cannot_link_outside_root(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        root = tmp_path / "payloads"
+        root.mkdir()
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        outside = tmp_path / "outside"
+        outside.write_bytes(b"incomplete")
+        (root / temp_name()).hardlink_to(outside)
+        assert_refused(ledger_db, root, PayloadRootPopulatedError, POPULATED)
+        assert outside.stat().st_nlink == 2
+
+    @pytest.mark.parametrize("extra", ["none", "temp-link", "foreign-temp", "temp-link-and-other"])
+    def test_pending_complete_lock_retains_exact_inode_on_restart(self, ledger_db: LandscapeDB, tmp_path: Path, extra: str) -> None:
+        root = tmp_path / "payloads"
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        write(root / RECORD, record_bytes())
+        lock = root / LOCK
+        write(lock, lock_bytes())
+        if extra == "foreign-temp":
+            write(root / temp_name(), lock_bytes())
+        if extra in ("temp-link", "temp-link-and-other"):
+            (root / temp_name()).hardlink_to(lock)
+        if extra == "temp-link-and-other":
+            plant_hidden(root)
+        original = lock.stat()
+        if extra in ("foreign-temp", "temp-link-and-other"):
+            assert_refused(ledger_db, root, PayloadProvisioningError, None)
+        else:
+            first = provision_payload_root(ledger_db, root)
+            assert_ready(ledger_db, root, first)
+            assert provision_payload_root(ledger_db, root) == first
+        assert os.path.samestat(original, lock.stat())
+
+    @pytest.mark.parametrize("stage", ["identity", "identity-temp", "lock", "lock-temp"])
+    @pytest.mark.parametrize("operation", ["open", "fsync"])
+    def test_recorded_pending_rechecks_ancestors_before_recovery(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: Literal["open", "fsync"], stage: str
+    ) -> None:
+        root = tmp_path.resolve() / "first" / "second" / "payloads"
+        plant_registration(ledger_db, PayloadProvisioningState.PENDING)
+        write(root / RECORD, record_bytes())
+        if stage.startswith("lock"):
+            write(root / LOCK, lock_bytes())
+        if stage.endswith("-temp"):
+            (root / temp_name()).hardlink_to(root / (LOCK if stage.startswith("lock") else RECORD))
+        assert_ancestor_sync_refusal(ledger_db, root, monkeypatch, operation)
+
     @pytest.mark.parametrize(
         "record",
         [
@@ -468,6 +795,7 @@ class ProvisioningCases:
         root = tmp_path / "payloads"
         record = root / RECORD
         write(record, record_bytes() + extra)
+        write(root / LOCK, lock_bytes())
         plant_registration(ledger_db, PayloadProvisioningState.READY)
         target = record.stat()
         read = os.read
@@ -526,20 +854,29 @@ class ProvisioningCases:
         if phase == "temp-recovery":
             write(root / RECORD, record_bytes())
             write(root / temp_name(), record_bytes())
-        close = os.close
+        close, fsync = os.close, os.fsync
+        new_temp: int | None = None
+
+        def remember_temp(fd: int) -> None:
+            nonlocal new_temp
+            temp = root / temp_name()
+            if temp.exists() and os.path.samestat(os.fstat(fd), temp.stat()):
+                new_temp = fd
+            fsync(fd)
 
         def failing_close(fd: int) -> None:
-            if phase == "ancestor":
-                target = tmp_path
-            elif phase == "new-temp":
-                target = root / temp_name()
+            if phase == "new-temp":
+                # The exclusive creator keeps the descriptor until the
+                # no-replace link and temp removal have both completed.
+                matched = fd == new_temp
             else:
-                target = root
-            matched = target.exists() and os.path.samestat(os.fstat(fd), target.stat())
+                target = tmp_path if phase == "ancestor" else root
+                matched = os.path.samestat(os.fstat(fd), target.stat())
             close(fd)
             if matched:
                 raise OSError("injected provisioning close failure")
 
+        monkeypatch.setattr(os, "fsync", remember_temp)
         monkeypatch.setattr(os, "close", failing_close)
         with pytest.raises(PayloadLedgerError) as error:
             provision_payload_root(ledger_db, root)
@@ -547,7 +884,7 @@ class ProvisioningCases:
         assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
         expected_files = {
             "ancestor": {},
-            "new-temp": {temp_name(): sha(record_bytes())},
+            "new-temp": {RECORD: sha(record_bytes())},
             "publication": {RECORD: sha(record_bytes())},
             "temp-recovery": {RECORD: sha(record_bytes())},
         }
@@ -587,13 +924,13 @@ class ProvisioningCases:
         def record_create(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
             if path == temp_name() and flags & os.O_CREAT:
                 assert flags & os.O_EXCL
-                assert listing(root) == {}
+                assert listing(root) == ({} if not created else {RECORD: sha(record_bytes())})
                 created.append(path)
             return open_fd(path, flags, mode, dir_fd=dir_fd)
 
         monkeypatch.setattr(os, "open", record_create)
         binding = provision_payload_root(ledger_db, root)
-        assert created == [temp_name()]
+        assert created == [temp_name(), temp_name()]
         assert (binding.store_id, binding.root_id) == (STORE_ID, ROOT_ID)
         assert_ready(ledger_db, root, binding)
 
@@ -623,10 +960,14 @@ class ProvisioningCases:
                 events.append(("root sync", *sorted(entry.name for entry in root.iterdir())))
             elif temp.exists() and os.path.samestat(target, temp.stat()):
                 assert ledger_rows(ledger_db) == registered(STORE_ID, ROOT_ID, "PENDING")
-                assert not (root / RECORD).exists()
                 assert len(writes) > 1
-                assert temp.read_bytes() == record_bytes()
-                events.append(("temp sync",))
+                if (root / RECORD).exists():
+                    assert not (root / LOCK).exists()
+                    assert temp.read_bytes() == lock_bytes()
+                    events.append(("lock sync",))
+                else:
+                    assert temp.read_bytes() == record_bytes()
+                    events.append(("temp sync",))
 
         def record_link(src: str, dst: str, **kwargs: Any) -> None:
             link(src, dst, **kwargs)
@@ -642,6 +983,10 @@ class ProvisioningCases:
             ("link", temp_name(), RECORD),
             ("root sync", RECORD, temp_name()),
             ("root sync", RECORD),
+            ("lock sync",),
+            ("link", temp_name(), LOCK),
+            ("root sync", RECORD, temp_name(), LOCK),
+            ("root sync", RECORD, LOCK),
         ]
         assert_ready(ledger_db, root, binding)
 

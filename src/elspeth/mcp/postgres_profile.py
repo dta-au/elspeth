@@ -285,8 +285,14 @@ _TRIGGER_ATTACHMENTS = {
     **{
         f"fn_{table}_guard": (f"trg_{table}_delete:{table}:11", f"trg_{table}_update:{table}:19")
         for table in (
+            "payload_acquisition_quarantines",
+            "payload_acquisitions",
+            "payload_attempts",
             "payload_audit_events",
+            "payload_claims",
             "payload_digests",
+            "payload_holders",
+            "payload_manifest_members",
             "payload_namespaces",
             "payload_purge_intents",
             "payload_quarantine",

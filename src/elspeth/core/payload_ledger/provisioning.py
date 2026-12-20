@@ -9,7 +9,7 @@ physical root reads the same root ID.
 After validating the Landscape registration, provisioning checks the identity
 record before considering whether the root is populated:
 
-* a record matching a READY row returns the binding and creates nothing;
+* a record and lock matching a READY row return the binding and create nothing;
 * a record that names another store, namespace or root ID, or a READY row
   whose record is absent, refuses with :class:`PayloadBindingError`;
 * with no matching record, a missing or empty root can be provisioned. The
@@ -19,10 +19,10 @@ record before considering whether the root is populated:
   that cannot be listed refuses.
 
 Fresh provisioning records the namespace row PENDING, creates the root,
-publishes the identity record atomically (exclusive temp, fsync, no-replace
-link, directory fsync, temp removal, directory fsync), re-reads it, and admits
-READY. A PENDING row is resumed only from the filesystem states provisioning
-itself leaves.
+publishes first the identity and then its lock atomically (exclusive temp,
+fsync, no-replace link, directory fsync, temp removal, directory fsync),
+verifies both, and admits READY. A PENDING row is resumed only from the
+filesystem states provisioning itself leaves.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Literal
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import MultipleResultsFound
 
@@ -68,6 +69,7 @@ from elspeth.core.payload_ledger.binding import (
 PARENT_NAMESPACE = "parent"
 
 IDENTITY_RECORD_NAME = ".elspeth-payload-identity"
+LOCK_NAME = ".elspeth-payload.lock"
 
 POPULATED_ROOT_MESSAGE = (
     "This payload directory already contains data and has no matching store identity. "
@@ -94,7 +96,7 @@ _RECORD_HEADER = b"elspeth-payload-store-identity 1\n"
 _RECORD = re.compile(re.escape(_RECORD_HEADER) + rb"store_id ([0-9a-f]{32})\nnamespace ([a-z][a-z0-9-]{0,63})\nroot_id ([0-9a-f]{32})\n")
 _MAX_RECORD_BYTES = 512
 # Enough entries to tell "only provisioning's own files" from anything else.
-_ENTRY_PROBE_LIMIT = 3
+_ENTRY_PROBE_LIMIT = 4
 
 
 class PayloadRootPopulatedError(PayloadLedgerError):
@@ -139,7 +141,13 @@ class _RootIdentity:
             raise PayloadIdentityCorruptError("payload store identity does not fit the identity record format")
 
     def record_bytes(self) -> bytes:
-        return _RECORD_HEADER + f"store_id {self.store_id}\nnamespace {self.namespace}\nroot_id {self.root_id}\n".encode()
+        return _RECORD_HEADER + self._fields()
+
+    def lock_bytes(self) -> bytes:
+        return b"elspeth-payload-store-lock 1\n" + self._fields()
+
+    def _fields(self) -> bytes:
+        return f"store_id {self.store_id}\nnamespace {self.namespace}\nroot_id {self.root_id}\n".encode()
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,17 +186,16 @@ def provision_payload_root(
     if registration.row is not None and registration.row.state is PayloadProvisioningState.READY:
         raise PayloadBindingError(ROOT_RECORD_MISSING_MESSAGE)
     entries = frozenset() if _root_state(path) is _RootState.MISSING else _first_entries(path)
+    if entries and registration.row is None:
+        raise PayloadRootPopulatedError()
+    identity = _decide_pending(db, registration, entries)
     if entries:
-        if registration.row is None:
-            raise PayloadRootPopulatedError()
-        identity = _decide_pending(db, registration, entries)
         if not _remove_regular_temp(path, _provisioning_temp_name(identity), sync_ancestors=True):
             raise PayloadRootPopulatedError()
-        if _first_entries(path):
-            raise PayloadRootPopulatedError()
     else:
-        identity = registration.row.identity if registration.row is not None else _decide_pending(db, registration, entries)
         _create_root(path)
+    if _first_entries(path):
+        raise PayloadRootPopulatedError()
     return _publish_and_admit(db, path, identity)
 
 
@@ -257,23 +264,31 @@ def _bind_recorded_root(db: LandscapeDB, root: Path, record: _RootIdentity, regi
         raise PayloadBindingError(ROOT_RECORD_OTHER_LANDSCAPE_MESSAGE)
     if row.identity != record:
         raise PayloadBindingError(ROOT_IDENTITY_CONFLICT_MESSAGE)
-    if row.state is PayloadProvisioningState.PENDING:
-        # Interrupted after the link: the final record is complete, and the
-        # exact temp remains if the crash came before its removal.
-        entries = _first_entries(root)
-        temp_name = _provisioning_temp_name(row.identity)
-        if entries not in (frozenset({IDENTITY_RECORD_NAME}), frozenset({IDENTITY_RECORD_NAME, temp_name})):
-            raise PayloadProvisioningError(f"pending payload root {root} holds entries provisioning did not write")
-        if temp_name in entries:
-            if not _remove_regular_temp(root, temp_name):
-                raise PayloadProvisioningError("The payload provisioning temp must be a regular file.")
-        else:
-            # Recovery can observe the unlink even when its directory sync did not finish.
-            try:
-                _fsync_directory(root)
-            except OSError as exc:
-                raise PayloadProvisioningError(f"cannot sync payload root {root}") from exc
-        _admit_ready(db, record)
+    if row.state is PayloadProvisioningState.READY:
+        _verify_bound_files(root, record, pending=False)
+        return _binding(record, root)
+
+    # The final identity precedes any attempt to publish the lock. Both use
+    # the same exact temp, and each publication completes before the next.
+    entries = _first_entries(root)
+    temp_name = _provisioning_temp_name(record)
+    if IDENTITY_RECORD_NAME not in entries or entries - {IDENTITY_RECORD_NAME, temp_name, LOCK_NAME}:
+        raise PayloadProvisioningError(f"pending payload root {root} holds entries provisioning did not write")
+    if _read_registration(db) != registration:
+        raise PayloadProvisioningError("the payload registration changed while provisioning was deciding")
+    _sync_ancestors(root)
+    has_lock = LOCK_NAME in entries
+    if temp_name in entries:
+        if not _remove_regular_temp(root, temp_name, linked_lock=record if has_lock else None):
+            raise PayloadProvisioningError("The payload provisioning temp must be a regular file.")
+    elif not has_lock:
+        # Recovery can observe the identity temp unlink before its directory sync.
+        try:
+            _fsync_directory(root)
+        except OSError as exc:
+            raise PayloadProvisioningError(f"cannot sync payload root {root}") from exc
+    _verify_bound_files(root, record, pending=True, publish_lock=not has_lock)
+    _admit_ready(db, record)
     return _binding(record, root)
 
 
@@ -282,6 +297,7 @@ def _publish_and_admit(db: LandscapeDB, root: Path, identity: _RootIdentity) -> 
     _publish_identity(root, identity)
     if _read_identity_record(root) != identity:
         raise PayloadBindingError(f"payload identity record in {root} does not match its pending registration")
+    _verify_bound_files(root, identity, pending=True, publish_lock=True)
     _admit_ready(db, identity)
     return _binding(identity, root)
 
@@ -353,36 +369,145 @@ def _provisioning_temp_name(identity: _RootIdentity) -> str:
 
 def _publish_identity(root: Path, identity: _RootIdentity) -> None:
     """Publish the identity record so a final-named record is always complete."""
-    record = identity.record_bytes()
-    temp_name = _provisioning_temp_name(identity)
     try:
         root_fd = _open_root(root)
         with _owned_fd(root_fd):
-            temp_fd = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=root_fd)
-            with _owned_fd(temp_fd):
-                written = 0
-                while written < len(record):
-                    written += os.write(temp_fd, record[written:])
-                os.fsync(temp_fd)
-            os.link(temp_name, IDENTITY_RECORD_NAME, src_dir_fd=root_fd, dst_dir_fd=root_fd, follow_symlinks=False)
-            os.fsync(root_fd)
-            os.unlink(temp_name, dir_fd=root_fd)
-            os.fsync(root_fd)
+            _publish_file(root_fd, _provisioning_temp_name(identity), IDENTITY_RECORD_NAME, identity.record_bytes())
     except OSError as exc:
         raise PayloadProvisioningError(f"cannot publish the payload identity record in {root}") from exc
 
 
-def _remove_regular_temp(root: Path, temp_name: str, *, sync_ancestors: bool = False) -> bool:
+def _matches_record(fd: int, expected: bytes, *, links: int = 1) -> bool:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != links:
+        return False
+    with os.fdopen(fd, "rb", closefd=False) as record:
+        record.seek(0)
+        return record.read(len(expected) + 1) == expected
+
+
+def _verify_bound_files(root: Path, identity: _RootIdentity, *, pending: bool, publish_lock: bool = False) -> None:
+    """Verify the same directory capability before publishing or opening its lock."""
+    try:
+        root_fd = _open_root(root)
+        with _owned_fd(root_fd):
+            flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            identity_fd = os.open(IDENTITY_RECORD_NAME, os.O_RDONLY | flags, dir_fd=root_fd)
+            with _owned_fd(identity_fd):
+                if not _matches_record(identity_fd, identity.record_bytes()):
+                    raise PayloadBindingError("payload root identity differs from its registration")
+                if publish_lock:
+                    if _first_entries(root) != {IDENTITY_RECORD_NAME}:
+                        raise PayloadProvisioningError("the payload root changed before lock publication")
+                    try:
+                        _publish_file(root_fd, _provisioning_temp_name(identity), LOCK_NAME, identity.lock_bytes())
+                    except OSError as exc:
+                        raise PayloadProvisioningError(f"cannot publish the payload lock in {root}") from exc
+                lock_fd = os.open(LOCK_NAME, os.O_RDWR | flags, dir_fd=root_fd)
+                with _owned_fd(lock_fd):
+                    if not _matches_record(lock_fd, identity.lock_bytes()):
+                        raise PayloadBindingError("payload lock differs from its registration")
+                    if pending:
+                        if not publish_lock:
+                            # A restart can observe a linked lock before its directory sync.
+                            os.fsync(lock_fd)
+                            os.fsync(root_fd)
+                        if _first_entries(root) != {IDENTITY_RECORD_NAME, LOCK_NAME}:
+                            raise PayloadProvisioningError("the pending payload root changed before admission")
+                        _require_inode(root_fd, IDENTITY_RECORD_NAME, identity_fd)
+                        _require_inode(root_fd, LOCK_NAME, lock_fd)
+                        if not _matches_record(identity_fd, identity.record_bytes()) or not _matches_record(lock_fd, identity.lock_bytes()):
+                            raise PayloadBindingError("payload identity or lock changed before admission")
+                        if not os.path.samestat(os.fstat(root_fd), root.lstat()):
+                            raise PayloadProvisioningError("the pending payload directory changed before admission")
+    except OSError as exc:
+        raise PayloadBindingError("cannot verify the payload identity and lock") from exc
+
+
+def _require_inode(root_fd: int, name: str, fd: int) -> None:
+    if not os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=root_fd, follow_symlinks=False)):
+        raise PayloadProvisioningError("the payload provisioning file changed during publication")
+
+
+def _unlink_owned_temp(root_fd: int, temp_name: str, temp_fd: int) -> None:
+    _require_inode(root_fd, temp_name, temp_fd)
+    os.unlink(temp_name, dir_fd=root_fd)
+    os.fsync(root_fd)
+
+
+def _claim_temp(root_fd: int, temp_name: str, temp_fd: int, *, created: bool) -> None:
+    """Avoid taking an active writer's temp for an interrupted publication."""
+    try:
+        import fcntl
+    except ImportError as exc:
+        if not created:
+            raise PayloadProvisioningError("cannot establish exclusive access to the existing provisioning temp") from exc
+    else:
+        try:
+            fcntl.flock(temp_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            # Exclusive creation still proves ownership on a filesystem
+            # without flock. A previous owner's temp remains ambiguous.
+            if not created or exc.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise PayloadProvisioningError("cannot establish exclusive access to the provisioning temp") from exc
+    # Another starter can claim the name in the open-to-lock window.
+    _require_inode(root_fd, temp_name, temp_fd)
+
+
+def _publish_file(root_fd: int, temp_name: str, final_name: str, record: bytes) -> None:
+    """Publish one complete file, never replacing a competing final name."""
+    temp_fd = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=root_fd)
+    with _owned_fd(temp_fd):
+        _claim_temp(root_fd, temp_name, temp_fd, created=True)
+        written = 0
+        while written < len(record):
+            count = os.write(temp_fd, record[written:])
+            if not count:
+                raise PayloadProvisioningError("payload provisioning write made no progress")
+            written += count
+        os.fsync(temp_fd)
+        _require_inode(root_fd, temp_name, temp_fd)
+        try:
+            os.link(temp_name, final_name, src_dir_fd=root_fd, dst_dir_fd=root_fd, follow_symlinks=False)
+        except FileExistsError:
+            # A peer may have finished the same publication before our
+            # exclusive open. Do not strand our new temp in its READY root.
+            final_fd = os.open(final_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=root_fd)
+            with _owned_fd(final_fd):
+                if _matches_record(final_fd, record):
+                    _unlink_owned_temp(root_fd, temp_name, temp_fd)
+            raise
+        os.fsync(root_fd)
+        _require_inode(root_fd, final_name, temp_fd)
+        _unlink_owned_temp(root_fd, temp_name, temp_fd)
+
+
+def _remove_regular_temp(root: Path, temp_name: str, *, sync_ancestors: bool = False, linked_lock: _RootIdentity | None = None) -> bool:
     """Unlink an exact provisioning temp only if it is a regular file."""
     try:
         root_fd = _open_root(root)
         with _owned_fd(root_fd):
             if not stat.S_ISREG(os.stat(temp_name, dir_fd=root_fd, follow_symlinks=False).st_mode):
                 return False
-            if sync_ancestors:
-                _sync_ancestors(root)
-            os.unlink(temp_name, dir_fd=root_fd)
-            os.fsync(root_fd)
+            temp_fd = os.open(temp_name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=root_fd)
+            with _owned_fd(temp_fd):
+                _claim_temp(root_fd, temp_name, temp_fd, created=False)
+                info = os.fstat(temp_fd)
+                if not stat.S_ISREG(info.st_mode):
+                    return False
+                if linked_lock is not None:
+                    _require_inode(root_fd, LOCK_NAME, temp_fd)
+                    if not _matches_record(temp_fd, linked_lock.lock_bytes(), links=2):
+                        raise PayloadProvisioningError("the linked provisioning temp does not match the pending lock")
+                elif info.st_nlink != 1:
+                    if sync_ancestors or info.st_nlink != 2:
+                        return False
+                    _require_inode(root_fd, IDENTITY_RECORD_NAME, temp_fd)
+                if sync_ancestors:
+                    _sync_ancestors(root)
+                    if _first_entries(root) != {temp_name}:
+                        raise PayloadRootPopulatedError()
+                _unlink_owned_temp(root_fd, temp_name, temp_fd)
             return True
     except OSError as exc:
         raise PayloadProvisioningError(f"cannot remove the provisioning temp in {root}") from exc
@@ -404,6 +529,10 @@ def _read_registration_on(conn: Connection) -> _Registration:
         raise PayloadIdentityCorruptError("the Landscape has multiple parent payload namespace rows") from exc
     if row is None:
         return _Registration(store_id=store_id, row=None)
+    if store_id is None and row.store_id is not None and conn.dialect.name == "postgresql" and _read_store_id(conn) == row.store_id:
+        # READ COMMITTED can see the same competing commit between the
+        # singleton and namespace reads. Never combine the two snapshots.
+        raise PayloadProvisioningError("the payload registration changed during the initial read")
     if store_id is None or row.store_id != store_id:
         raise PayloadIdentityCorruptError("the payload namespace row names a store ID this Landscape does not hold")
     if row.schema_epoch != SQLITE_SCHEMA_EPOCH:
@@ -430,22 +559,43 @@ def _decide_pending(db: LandscapeDB, observed: _Registration, entries: frozenset
             # Fresh provisioning checks emptiness, commits PENDING, then writes
             # the temp. The matching PENDING row is durable evidence of that check.
             identity = observed.row.identity
-            if entries != {_provisioning_temp_name(identity)}:
+            if entries and entries != {_provisioning_temp_name(identity)}:
                 raise PayloadRootPopulatedError()
             return identity
         store_id = uuid.uuid4().hex if observed.store_id is None else observed.store_id
         identity = _RootIdentity(store_id=store_id, namespace=PARENT_NAMESPACE, root_id=uuid.uuid4().hex)
-        if observed.store_id is None:
-            conn.execute(payload_store_identity_table.insert().values(singleton_id=1, store_id=identity.store_id))
-        conn.execute(
-            payload_namespaces_table.insert().values(
-                namespace=identity.namespace,
-                store_id=identity.store_id,
-                root_id=identity.root_id,
-                state=PayloadProvisioningState.PENDING,
-                schema_epoch=SQLITE_SCHEMA_EPOCH,
-            )
-        )
+        values = {
+            "namespace": identity.namespace,
+            "store_id": identity.store_id,
+            "root_id": identity.root_id,
+            "state": PayloadProvisioningState.PENDING,
+            "schema_epoch": SQLITE_SCHEMA_EPOCH,
+        }
+        if conn.dialect.name == "postgresql":
+            # No row exists to lock on first use. A competing transaction
+            # must win both inserts or refuse before touching the root.
+            if observed.store_id is None:
+                claimed_store = conn.execute(
+                    postgresql_insert(payload_store_identity_table)
+                    .values(singleton_id=1, store_id=identity.store_id)
+                    .on_conflict_do_nothing(index_elements=[payload_store_identity_table.c.singleton_id])
+                    .returning(payload_store_identity_table.c.store_id)
+                ).scalar_one_or_none()
+                if claimed_store != identity.store_id:
+                    raise PayloadProvisioningError("another provisioner registered the payload store")
+            claimed_root = conn.execute(
+                postgresql_insert(payload_namespaces_table)
+                .values(**values)
+                .on_conflict_do_nothing(index_elements=[payload_namespaces_table.c.namespace])
+                .returning(payload_namespaces_table.c.root_id)
+            ).scalar_one_or_none()
+            if claimed_root != identity.root_id:
+                raise PayloadProvisioningError("another provisioner registered the payload namespace")
+        else:
+            # SQLite acquired the write lock before the deciding read.
+            if observed.store_id is None:
+                conn.execute(payload_store_identity_table.insert().values(singleton_id=1, store_id=identity.store_id))
+            conn.execute(payload_namespaces_table.insert().values(**values))
     return identity
 
 

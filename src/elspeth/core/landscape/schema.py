@@ -528,6 +528,30 @@ class PayloadAuditEventKind(StrEnum):
     CLEARANCE = "CLEARANCE"
 
 
+class PayloadHolderKind(StrEnum):
+    RUN = "RUN"
+    SHARE = "SHARE"
+
+
+class PayloadHolderState(StrEnum):
+    STAGING = "STAGING"
+    ACTIVE = "ACTIVE"
+    RETIRED = "RETIRED"
+
+
+class PayloadAttemptState(StrEnum):
+    PENDING = "PENDING"
+    SEALED = "SEALED"
+    INVALIDATED = "INVALIDATED"
+    REAPED = "REAPED"
+    RETIRED = "RETIRED"
+
+
+class PayloadClaimState(StrEnum):
+    PENDING = "PENDING"
+    SEALED = "SEALED"
+
+
 def _payload_text_storage(column: str, width: int | None = None, *, nullable: bool = False) -> CheckConstraint:
     """Enforce PostgreSQL text storage and character bounds on SQLite."""
     # SQLite length and GLOB stop at NUL. PostgreSQL text excludes NUL.
@@ -652,6 +676,7 @@ payload_quarantine_table = Table(
     _payload_text_storage("repair_event_id", 64, nullable=True),
     _payload_text_storage("clearance_event_id", 64, nullable=True),
     CheckConstraint("clearance_event_id IS NULL OR repair_event_id IS NOT NULL", name="ck_payload_quarantine_repair"),
+    UniqueConstraint("namespace", "sha256", "original_event_id", name="uq_payload_quarantine_binding"),
 )
 for _role, _kind in (
     ("original", PayloadAuditEventKind.DISCREPANCY),
@@ -684,12 +709,272 @@ Index(
 )
 
 
+# Admission generation is independent of worker and seat lifetime. Preserve
+# the original request and deadline through promotion and retirement.
+payload_holders_table = Table(
+    "payload_holders",
+    metadata,
+    Column("kind", String(16), primary_key=True),
+    Column("holder_id", String(64), primary_key=True),
+    Column("generation", BigInteger, primary_key=True),
+    Column("namespace", String(64), ForeignKey("payload_namespaces.namespace"), nullable=False),
+    Column("state", String(16), nullable=False),
+    Column("owner_id", String(128), nullable=False),
+    Column("request_id", String(128), nullable=False),
+    Column("reservation_id", String(32), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("reserved_until", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True)),
+    Column("retired_at", DateTime(timezone=True)),
+    Column("retirement_id", String(64)),
+    UniqueConstraint("kind", "holder_id", "request_id", name="uq_payload_holder_request"),
+    UniqueConstraint("reservation_id", name="uq_payload_holder_reservation"),
+    UniqueConstraint("namespace", "kind", "holder_id", "generation", name="uq_payload_holder_binding"),
+    CheckConstraint(_enum_in_check("kind", PayloadHolderKind), name="ck_payload_holder_kind"),
+    CheckConstraint(_enum_in_check("state", PayloadHolderState), name="ck_payload_holder_state"),
+    CheckConstraint("generation >= 1", name="ck_payload_holder_generation"),
+    CheckConstraint("typeof(generation) = 'integer'", name="ck_payload_holder_generation_type").ddl_if(dialect="sqlite"),
+    CheckConstraint("length(holder_id) > 0 AND length(owner_id) > 0 AND length(request_id) > 0", name="ck_payload_holder_identity"),
+    _payload_text_storage("holder_id", 64),
+    _payload_text_storage("owner_id", 128),
+    _payload_text_storage("request_id", 128),
+    _payload_text_storage("reservation_id"),
+    CheckConstraint(_OptionalLowerHex32Check("reservation_id"), name="ck_payload_holder_reservation"),
+    _payload_text_storage("retirement_id", 64, nullable=True),
+    CheckConstraint(
+        "reserved_until > created_at AND (state = 'RETIRED' OR "
+        "(state = 'STAGING' AND expires_at IS NOT NULL AND expires_at = reserved_until) OR "
+        "(state = 'ACTIVE' AND ((kind = 'RUN' AND expires_at IS NULL) OR "
+        "(kind = 'SHARE' AND expires_at IS NOT NULL AND expires_at > created_at AND expires_at <= reserved_until))))",
+        name="ck_payload_holder_deadline",
+    ),
+    CheckConstraint(
+        "(state = 'RETIRED' AND retired_at IS NOT NULL AND retirement_id IS NOT NULL AND length(retirement_id) > 0) OR "
+        "(state <> 'RETIRED' AND retired_at IS NULL AND retirement_id IS NULL)",
+        name="ck_payload_holder_disposition",
+    ),
+)
+Index(
+    "uq_payload_holder_live",
+    payload_holders_table.c.kind,
+    payload_holders_table.c.holder_id,
+    unique=True,
+    sqlite_where=payload_holders_table.c.state != PayloadHolderState.RETIRED,
+    postgresql_where=payload_holders_table.c.state != PayloadHolderState.RETIRED,
+)
+
+
+# Keep both the globally unique attempt ID and the complete ownership key.
+# A manifest cannot be moved between holders, even inside one namespace.
+payload_attempts_table = Table(
+    "payload_attempts",
+    metadata,
+    Column("kind", String(16), primary_key=True),
+    Column("holder_id", String(64), primary_key=True),
+    Column("generation", BigInteger, primary_key=True),
+    Column("attempt_id", String(32), primary_key=True),
+    Column("namespace", String(64), nullable=False),
+    Column("worker_id", String(128), nullable=False),
+    Column("seat_epoch", BigInteger),
+    Column("state", String(16), nullable=False),
+    Column("member_count", BigInteger, nullable=False),
+    Column("manifest_hash", String(64), nullable=False),
+    Column("admitted_at", DateTime(timezone=True), nullable=False),
+    Column("sealed_at", DateTime(timezone=True)),
+    Column("invalidated_at", DateTime(timezone=True)),
+    Column("disposition_id", String(64)),
+    ForeignKeyConstraint(
+        ["namespace", "kind", "holder_id", "generation"],
+        ["payload_holders.namespace", "payload_holders.kind", "payload_holders.holder_id", "payload_holders.generation"],
+        name="fk_payload_attempt_holder",
+    ),
+    UniqueConstraint("attempt_id", name="uq_payload_attempt_id"),
+    UniqueConstraint("namespace", "attempt_id", name="uq_payload_attempt_namespace"),
+    CheckConstraint(_enum_in_check("state", PayloadAttemptState), name="ck_payload_attempt_state"),
+    CheckConstraint(_OptionalLowerHex32Check("attempt_id"), name="ck_payload_attempt_id"),
+    CheckConstraint(_LowerHex64Check("manifest_hash"), name="ck_payload_attempt_hash"),
+    CheckConstraint("length(worker_id) > 0 AND (seat_epoch IS NULL OR seat_epoch >= 1)", name="ck_payload_attempt_worker"),
+    CheckConstraint("member_count >= 1", name="ck_payload_attempt_size"),
+    CheckConstraint(
+        "typeof(member_count) = 'integer' AND (seat_epoch IS NULL OR typeof(seat_epoch) = 'integer')",
+        name="ck_payload_attempt_counters",
+    ).ddl_if(dialect="sqlite"),
+    _payload_text_storage("attempt_id"),
+    _payload_text_storage("manifest_hash"),
+    _payload_text_storage("worker_id", 128),
+    _payload_text_storage("disposition_id", 64, nullable=True),
+    CheckConstraint(
+        "(state = 'PENDING' AND sealed_at IS NULL AND invalidated_at IS NULL AND disposition_id IS NULL) OR "
+        "(state = 'SEALED' AND sealed_at IS NOT NULL AND invalidated_at IS NULL AND disposition_id IS NULL) OR "
+        "(state = 'RETIRED' AND sealed_at IS NOT NULL AND invalidated_at IS NULL AND disposition_id IS NOT NULL) OR "
+        "(state IN ('INVALIDATED','REAPED') AND sealed_at IS NULL AND invalidated_at IS NOT NULL AND disposition_id IS NOT NULL)",
+        name="ck_payload_attempt_outcome",
+    ),
+    CheckConstraint("disposition_id IS NULL OR length(disposition_id) > 0", name="ck_payload_attempt_disposition"),
+)
+Index(
+    "ix_payload_attempts_holder_state",
+    payload_attempts_table.c.kind,
+    payload_attempts_table.c.holder_id,
+    payload_attempts_table.c.generation,
+    payload_attempts_table.c.state,
+    payload_attempts_table.c.attempt_id,
+)
+Index(
+    "ix_payload_attempts_live",
+    payload_attempts_table.c.namespace,
+    payload_attempts_table.c.attempt_id,
+    sqlite_where=payload_attempts_table.c.state.in_((PayloadAttemptState.PENDING, PayloadAttemptState.SEALED)),
+    postgresql_where=payload_attempts_table.c.state.in_((PayloadAttemptState.PENDING, PayloadAttemptState.SEALED)),
+)
+
+# Expected members, acquisitions and claims are independently queryable.
+# The digest's current incarnation can change after retirement.
+payload_manifest_members_table = Table(
+    "payload_manifest_members",
+    metadata,
+    Column("attempt_id", String(32), ForeignKey("payload_attempts.attempt_id"), primary_key=True),
+    Column("sha256", String(64), primary_key=True),
+    Column("supplied", Boolean, nullable=False),
+    # PostgreSQL requires a native boolean. Only SQLite needs a value CHECK.
+    CheckConstraint("supplied IN (0, 1)", name="ck_payload_member_supplied").ddl_if(dialect="sqlite"),
+    UniqueConstraint("attempt_id", "sha256", "supplied", name="uq_payload_member_mode"),
+    CheckConstraint(_LowerHex64Check("sha256"), name="ck_payload_member_digest"),
+    _payload_text_storage("sha256"),
+)
+
+payload_acquisitions_table = Table(
+    "payload_acquisitions",
+    metadata,
+    Column("attempt_id", String(32), primary_key=True),
+    Column("sha256", String(64), primary_key=True),
+    Column("namespace", String(64), nullable=False),
+    Column("incarnation", BigInteger, nullable=False),
+    Column("temp_id", String(32)),
+    Column("byte_receipt", String(64)),
+    Column("supplied", Boolean, nullable=False),
+    ForeignKeyConstraint(
+        ["attempt_id", "sha256", "supplied"],
+        ["payload_manifest_members.attempt_id", "payload_manifest_members.sha256", "payload_manifest_members.supplied"],
+        name="fk_payload_acquisition_manifest",
+    ),
+    ForeignKeyConstraint(
+        ["namespace", "attempt_id"],
+        ["payload_attempts.namespace", "payload_attempts.attempt_id"],
+        name="fk_payload_acquisition_attempt",
+    ),
+    ForeignKeyConstraint(
+        ["namespace", "sha256"],
+        ["payload_digests.namespace", "payload_digests.sha256"],
+        name="fk_payload_acquisition_digest",
+    ),
+    CheckConstraint(
+        "(supplied AND temp_id IS NOT NULL) OR (NOT supplied AND temp_id IS NULL AND byte_receipt IS NOT NULL)",
+        name="ck_payload_acquisition_mode",
+    ),
+    UniqueConstraint("temp_id", name="uq_payload_acquisition_temp"),
+    UniqueConstraint("namespace", "sha256", "incarnation", "attempt_id", name="uq_payload_acquisition_binding"),
+    CheckConstraint(_LowerHex64Check("sha256"), name="ck_payload_acquisition_digest"),
+    _payload_text_storage("sha256"),
+    CheckConstraint("incarnation >= 1", name="ck_payload_acquisition_incarnation"),
+    CheckConstraint("typeof(incarnation) = 'integer'", name="ck_payload_acquisition_counter").ddl_if(dialect="sqlite"),
+    CheckConstraint(_OptionalLowerHex32Check("temp_id"), name="ck_payload_acquisition_temp"),
+    CheckConstraint("byte_receipt IS NULL OR length(byte_receipt) > 0", name="ck_payload_acquisition_receipt"),
+    _payload_text_storage("temp_id", nullable=True),
+    _payload_text_storage("byte_receipt", 64, nullable=True),
+)
+
+# Every open discrepancy is a separate witness. A newer report cannot be
+# obscured by a still-open older one on the same digest.
+payload_acquisition_quarantines_table = Table(
+    "payload_acquisition_quarantines",
+    metadata,
+    Column("attempt_id", String(32), primary_key=True),
+    Column("sha256", String(64), primary_key=True),
+    Column("original_event_id", String(64), primary_key=True),
+    Column("namespace", String(64), nullable=False),
+    CheckConstraint(_LowerHex64Check("sha256"), name="ck_payload_link_digest"),
+    _payload_text_storage("sha256"),
+    ForeignKeyConstraint(
+        ["attempt_id", "sha256"],
+        ["payload_acquisitions.attempt_id", "payload_acquisitions.sha256"],
+        name="fk_payload_link_acquisition",
+    ),
+    ForeignKeyConstraint(
+        ["namespace", "attempt_id"],
+        ["payload_attempts.namespace", "payload_attempts.attempt_id"],
+        name="fk_payload_link_attempt",
+    ),
+    ForeignKeyConstraint(
+        ["namespace", "sha256", "original_event_id"],
+        ["payload_quarantine.namespace", "payload_quarantine.sha256", "payload_quarantine.original_event_id"],
+        name="fk_payload_acquisition_quarantine",
+    ),
+)
+
+payload_claims_table = Table(
+    "payload_claims",
+    metadata,
+    Column("namespace", String(64), primary_key=True),
+    Column("sha256", String(64), primary_key=True),
+    Column("kind", String(16), primary_key=True),
+    Column("holder_id", String(64), primary_key=True),
+    Column("generation", BigInteger, primary_key=True),
+    Column("attempt_id", String(32), primary_key=True),
+    Column("incarnation", BigInteger, nullable=False),
+    Column("state", String(16), nullable=False),
+    CheckConstraint(_enum_in_check("state", PayloadClaimState), name="ck_payload_claim_state"),
+    CheckConstraint(_LowerHex64Check("sha256"), name="ck_payload_claim_digest"),
+    _payload_text_storage("sha256"),
+    ForeignKeyConstraint(
+        ["kind", "holder_id", "generation", "attempt_id"],
+        ["payload_attempts.kind", "payload_attempts.holder_id", "payload_attempts.generation", "payload_attempts.attempt_id"],
+        name="fk_payload_claim_attempt",
+    ),
+    ForeignKeyConstraint(
+        ["namespace", "sha256", "incarnation", "attempt_id"],
+        [
+            "payload_acquisitions.namespace",
+            "payload_acquisitions.sha256",
+            "payload_acquisitions.incarnation",
+            "payload_acquisitions.attempt_id",
+        ],
+        name="fk_payload_claim_acquisition",
+    ),
+)
+Index("ix_payload_claims_attempt", payload_claims_table.c.attempt_id, payload_claims_table.c.sha256)
+
+
 # Reservation and return to ACTIVE keep the exact receipt, including NULL.
 # A one-sided NULL must evaluate to FALSE even inside SQLite's WHEN NOT.
 _SAME_DIGEST_RECEIPT = (
     "((NEW.byte_receipt IS NULL AND OLD.byte_receipt IS NULL) OR "
     "(NEW.byte_receipt IS NOT NULL AND OLD.byte_receipt IS NOT NULL AND NEW.byte_receipt = OLD.byte_receipt))"
 )
+
+
+def _retain_columns(table: Table, *, changing: frozenset[str]) -> str:
+    """Freeze all other evidence, including nullable identity components."""
+    if not changing.issubset(table.c.keys()):
+        raise ValueError(f"Unknown mutable column for {table.name}")
+    terms = []
+    for column in table.columns:
+        if column.name in changing:
+            continue
+        old, new = f"OLD.{column.name}", f"NEW.{column.name}"
+        if column.nullable:
+            terms.append(f"(({old} IS NULL AND {new} IS NULL) OR ({old} IS NOT NULL AND {new} IS NOT NULL AND {old} = {new}))")
+        else:
+            terms.append(f"{old} = {new}")
+    return " AND ".join(terms)
+
+
+# Receipt and seal writes precede the parent transition in the same savepoint.
+_PENDING_ATTEMPT = (
+    "EXISTS (SELECT 1 FROM payload_attempts AS a WHERE a.attempt_id = OLD.attempt_id "
+    "AND a.namespace = OLD.namespace AND a.state = 'PENDING')"
+)
+
 
 # UPDATE predicates use non-null keys and explicit tests for nullable evidence.
 # A retained row cannot be deleted and reinserted with an earlier counter.
@@ -724,6 +1009,34 @@ _PAYLOAD_UPDATE_RULES = (
         "AND OLD.clearance_event_id IS NULL AND (OLD.repair_event_id IS NULL OR "
         "(NEW.repair_event_id IS NOT NULL AND NEW.repair_event_id = OLD.repair_event_id))",
     ),
+    (
+        payload_holders_table,
+        _retain_columns(payload_holders_table, changing=frozenset({"state", "expires_at", "retired_at", "retirement_id"}))
+        + " AND ((OLD.state = 'STAGING' AND NEW.state = 'ACTIVE') OR "
+        "(OLD.state IN ('STAGING', 'ACTIVE') AND NEW.state = 'RETIRED' AND "
+        "((OLD.expires_at IS NULL AND NEW.expires_at IS NULL) OR "
+        "(OLD.expires_at IS NOT NULL AND NEW.expires_at IS NOT NULL AND OLD.expires_at = NEW.expires_at))))",
+    ),
+    (
+        payload_attempts_table,
+        _retain_columns(payload_attempts_table, changing=frozenset({"state", "sealed_at", "invalidated_at", "disposition_id"}))
+        + " AND ((OLD.state = 'PENDING' AND NEW.state IN ('SEALED','INVALIDATED')) OR "
+        "(OLD.state = 'INVALIDATED' AND NEW.state = 'REAPED' AND OLD.disposition_id = NEW.disposition_id "
+        "AND OLD.invalidated_at = NEW.invalidated_at) OR "
+        "(OLD.state = 'SEALED' AND NEW.state = 'RETIRED' AND OLD.sealed_at = NEW.sealed_at))",
+    ),
+    (payload_manifest_members_table, "FALSE"),
+    (payload_acquisition_quarantines_table, "FALSE"),
+    (
+        payload_acquisitions_table,
+        _retain_columns(payload_acquisitions_table, changing=frozenset({"byte_receipt"}))
+        + f" AND OLD.byte_receipt IS NULL AND NEW.byte_receipt IS NOT NULL AND {_PENDING_ATTEMPT}",
+    ),
+    (
+        payload_claims_table,
+        _retain_columns(payload_claims_table, changing=frozenset({"state"}))
+        + f" AND OLD.state = 'PENDING' AND NEW.state = 'SEALED' AND {_PENDING_ATTEMPT}",
+    ),
 )
 
 
@@ -735,6 +1048,16 @@ def _install_payload_guards(table: Table, allow_update: str) -> tuple[str, ...]:
     same_key = " AND ".join(f"{column.name} = NEW.{column.name}" for column in table.primary_key.columns)
     if table is payload_namespaces_table:
         same_key += " OR root_id = NEW.root_id"
+    elif table is payload_holders_table:
+        same_key += (
+            " OR reservation_id = NEW.reservation_id"
+            " OR (kind = NEW.kind AND holder_id = NEW.holder_id AND "
+            "(request_id = NEW.request_id OR (state <> 'RETIRED' AND NEW.state <> 'RETIRED')))"
+        )
+    elif table is payload_attempts_table:
+        same_key += " OR attempt_id = NEW.attempt_id"
+    elif table is payload_acquisitions_table:
+        same_key += " OR temp_id = NEW.temp_id"
     event.listen(
         table,
         "after_create",
