@@ -17,23 +17,25 @@ store, Composer conversations with tool calls recorded by an earlier release
 cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
-Payload purge is not available in this release. The session epoch moves to 80
-for the Composer tool effect receipt table and the Landscape epoch stays at 51.
-ELSPETH refuses Sessions stores from earlier releases on open: preserve the old
-store with the application that recorded it and provision a new epoch-80
-Sessions store; there is no migration. A 0.8.20 Landscape store is refused on
-open until the index statements its refusal names have been run, and a store
-created or upgraded by 0.8.21 is refused by earlier releases. Resuming a run
+Payload purge is not available in this release. The session epoch moves to 81
+and the Landscape epoch stays at 51. ELSPETH refuses earlier Sessions stores
+on open, including epoch 80. Preserve the old store with the application that
+recorded it and provision a new epoch-81 Sessions store. There is no migration.
+A 0.8.20 Landscape store is refused on open until the index statements its
+refusal names have been run. Earlier releases refuse to open a store
+created or upgraded by 0.8.21. Resuming a run
 across a release is not supported; finish or abandon interrupted runs before
 upgrading. The dated entry does not establish qualification, a published tag
 or an image.
 
 ### Upgrade notes
 
-- **Sessions epoch 80; Landscape stays at 51.** Sessions epoch 80 adds the
-  Composer tool effect receipt table (`composer_tool_effect_receipts`).
-  ELSPETH refuses Sessions stores from earlier releases on open. Preserve the
-  old store with the application that recorded it and provision a new epoch-80
+- **Sessions epoch 81 and Landscape epoch 51.** Sessions epoch 81 adds two
+  indexed keys for replaying private Composer evidence. It retains the Composer
+  tool effect receipt table (`composer_tool_effect_receipts`) introduced in
+  epoch 80. ELSPETH refuses Sessions stores from earlier releases on open.
+  It also refuses epoch-80 stores from earlier 0.8.21 builds. Preserve the
+  old store with the application that recorded it and provision a new epoch-81
   Sessions store. There is no migration. Landscape remains at epoch 51. A
   0.8.20 Landscape store is refused on open until the index statements below
   that its refusal names have been run. Apart from those index statements,

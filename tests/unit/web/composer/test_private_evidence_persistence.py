@@ -401,6 +401,42 @@ async def test_private_replay_finds_and_refuses_tampered_outer_binding(private_w
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("surviving_key", ["envelope", "payload"])
+async def test_private_replay_checks_unlocated_identity_with_discriminator_on_other_copy(private_writer, surviving_key):
+    service, session, context, evidence = private_writer
+    draft = AuditMessageDraft(role="audit", content="private", tool_calls=(evidence.to_envelope(),))
+    await service.add_messages_atomic(
+        session.id, (draft,), writer_principal="compose_loop", session_operation_context=context, audit_only=True
+    )
+    damaged = evidence.to_envelope()
+    if surviving_key == "envelope":
+        del damaged["_kind"]
+        del damaged["evidence"]["evidence_id"]
+    else:
+        del damaged["evidence"]["schema_version"]
+        del damaged["operation_id"]
+    with service._engine.begin() as conn:
+        assert (
+            conn.execute(
+                update(chat_messages_table)
+                .where(chat_messages_table.c.session_id == str(session.id))
+                .values(
+                    tool_calls=[damaged],
+                    private_call_operation_id=None,
+                    private_call_operation_epoch=None,
+                    private_call_tool_call_id=None,
+                )
+            ).rowcount
+            == 1
+        )
+    with pytest.raises(AuditIntegrityError):
+        await service.add_messages_atomic(
+            session.id, (draft,), writer_principal="compose_loop", session_operation_context=context, audit_only=True
+        )
+    assert len(await service.get_messages(session.id, limit=None)) == 1
+
+
+@pytest.mark.asyncio
 async def test_cancelled_alternate_tool_has_authored_arguments_and_absent_result(private_writer):
     service, session, context, _ = private_writer
     invocation = finish_cancelled(

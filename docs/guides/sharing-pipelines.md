@@ -86,15 +86,17 @@ legacy bytes are retained.
 ## First-deploy operator action
 
 Since 0.8.1, shareable-review state is part of the broader web session
-database contract. The 0.8.21 candidate expects `SESSION_SCHEMA_EPOCH=80`
+database contract. The 0.8.21 candidate expects `SESSION_SCHEMA_EPOCH=81`
 and `SQLITE_SCHEMA_EPOCH=51`. Confirm both against the deployed service's
 live schema constants before a fresh installation.
 
-Sessions epoch 80 adds the Composer tool effect receipt table. ELSPETH refuses
-Sessions stores from earlier releases on open. Preserve those stores and their
-compatible application. Provision a new epoch-80 Sessions store. There is no
-migration. Landscape remains at epoch 51. Use a separate epoch-51 Landscape
-target for the candidate.
+Sessions epoch 81 adds two indexed keys for replaying private Composer
+evidence. It retains the Composer tool effect receipt table introduced in
+epoch 80. ELSPETH refuses Sessions stores from earlier releases on open. It
+also refuses epoch-80 stores from earlier 0.8.21 builds. Preserve those stores
+and their compatible application. Provision a new epoch-81 Sessions store.
+There is no migration. Landscape remains at epoch 51. Use a separate epoch-51
+Landscape target for the candidate.
 Drain and isolate old/new workers; they must
 not share these stores. Compatibility keys do not automatically evict old
 replicas.

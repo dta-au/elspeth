@@ -10356,6 +10356,13 @@ class SessionServiceImpl:
         if not incoming:
             return tuple(drafts)
         existing: dict[tuple[str, int, str], tuple[str, str | None]] = {}
+        # A provider can reuse an evidence ID in another operation. Keep the
+        # exact operation and epoch checks on the same copy as each index
+        # probe, so colons in either ID never require splitting a key.
+        replay_keys = [f"{operation_id}:{evidence_id}" for operation_id, _, evidence_id in incoming]
+        envelope_json = chat_messages_table.c.tool_calls[0]
+        payload_json = envelope_json["evidence"]
+        fence = session_operation_context.fence
         rows = conn.execute(
             select(
                 chat_messages_table.c.role,
@@ -10363,24 +10370,24 @@ class SessionServiceImpl:
                 chat_messages_table.c.tool_calls,
                 chat_messages_table.c.composition_state_id,
             ).where(
-                chat_messages_table.c.session_id == session_id,
                 or_(
-                    chat_messages_table.c.tool_calls[0]["_kind"].as_string() == "composer_diagnostic_evidence",
-                    chat_messages_table.c.tool_calls[0]["evidence"]["schema_version"].as_string() == "composer.private-tool-evidence.v1",
+                    envelope_json["_kind"].as_string() == "composer_diagnostic_evidence",
+                    payload_json["schema_version"].as_string() == "composer.private-tool-evidence.v1",
                 ),
+                # Keep session_id in both branches. Factoring it out makes
+                # SQLite scan the session on databases without statistics.
                 or_(
                     and_(
-                        chat_messages_table.c.tool_calls[0]["operation_id"].as_string() == session_operation_context.fence.operation_id,
-                        chat_messages_table.c.tool_calls[0]["operation_epoch"].as_integer()
-                        == session_operation_context.fence.operation_epoch,
-                        chat_messages_table.c.tool_calls[0]["evidence_id"].as_string().in_([key[2] for key in incoming]),
+                        chat_messages_table.c.session_id == session_id,
+                        chat_messages_table.c.private_envelope_replay_key.in_(replay_keys),
+                        envelope_json["operation_id"].as_string() == fence.operation_id,
+                        envelope_json["operation_epoch"].as_integer() == fence.operation_epoch,
                     ),
                     and_(
-                        chat_messages_table.c.tool_calls[0]["evidence"]["operation_id"].as_string()
-                        == session_operation_context.fence.operation_id,
-                        chat_messages_table.c.tool_calls[0]["evidence"]["operation_epoch"].as_integer()
-                        == session_operation_context.fence.operation_epoch,
-                        chat_messages_table.c.tool_calls[0]["evidence"]["evidence_id"].as_string().in_([key[2] for key in incoming]),
+                        chat_messages_table.c.session_id == session_id,
+                        chat_messages_table.c.private_payload_replay_key.in_(replay_keys),
+                        payload_json["operation_id"].as_string() == fence.operation_id,
+                        payload_json["operation_epoch"].as_integer() == fence.operation_epoch,
                     ),
                 ),
             )

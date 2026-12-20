@@ -102,9 +102,11 @@ See the [release notes](CHANGELOG.md) for the specific behaviour and upgrade
 actions.
 
 Before upgrading, use the earlier application to finish interrupted runs and
-export what you need, including pipeline YAML. Sessions epoch 80 adds the
-Composer tool effect receipt table. ELSPETH refuses Sessions stores from
-earlier releases on open. Preserve the old store and provision a new epoch-80
+export what you need, including pipeline YAML. Sessions epoch 81 adds two
+indexed keys for replaying private Composer evidence. It retains the Composer
+tool effect receipt table introduced in epoch 80. ELSPETH refuses Sessions
+stores from earlier releases on open. It also refuses epoch-80 stores from
+earlier 0.8.21 builds. Preserve the old store and provision a new epoch-81
 Sessions store. There is no migration. Landscape remains at epoch 51. A 0.8.20
 Landscape store is refused on open until the index
 statements its refusal names have been run (the release notes list them), and
