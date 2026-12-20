@@ -1097,7 +1097,12 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # reopen-resume projection (271723c6... -> e6aa920f...) was measured by the
 # production harness first, then this pin was captured from this file's
 # parity failure on that manifest (previous pin c6db9aca...).
-EXPECTED_CASE_REGISTRY_SHA256 = "cfb2c41293ff0c74a8bc7b3aa157181ce72da164b9af248690de2793d5ab70d6"
+# Batch failure reasons use a structured evidence envelope (0.8.21).
+# The routed batch-failure rows' error_hash values move in the scenario manifest
+# because the recorded reason text changed. The scenario oracles were re-pinned
+# to that text. Restoring the previous error_hash values reproduces the previous
+# pin byte for byte. Captured from this file's parity failure (previous pin cfb2c412...).
+EXPECTED_CASE_REGISTRY_SHA256 = "c5449a12dc93b2ac04f0cb0de65064c89a0653b0c24fc8bd33d333cffea01836"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",
