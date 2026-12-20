@@ -1953,7 +1953,7 @@ class RateLimitSettings(BaseModel):
 
     def get_service_config(self, service_name: str) -> ResolvedServiceRateLimit:
         """Resolve rate and wait cap independently."""
-        return ResolvedServiceRateLimit.resolve(
+        return ResolvedServiceRateLimit.from_overrides(
             self.services.get(service_name), self.default_requests_per_minute, self.default_limiter_wait_seconds
         )
 

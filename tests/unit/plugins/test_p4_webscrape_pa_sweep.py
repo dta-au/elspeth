@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import create_autospec
 
 import pytest
+from pydantic import ValidationError
 
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.call_mode import CallModeSession
@@ -154,13 +155,8 @@ def test_164_api_key_custom_header_still_admitted() -> None:
 
 
 def test_164_basic_credential_without_colon_is_refused() -> None:
-    config = WebScrapeAuthConfig.model_validate({"scheme": "basic", "origin": "https://api.example.org", "credential": "nocolon"})
-    refused = False
-    try:
-        config.header()
-    except ValueError:
-        refused = True
-    assert refused
+    with pytest.raises(ValidationError, match="auth basic credential must be user-id:password"):
+        WebScrapeAuthConfig.model_validate({"scheme": "basic", "origin": "https://api.example.org", "credential": "nocolon"})
 
 
 def test_164_basic_credential_with_colon_still_encoded() -> None:

@@ -295,6 +295,9 @@ async def test_actual_finish_once_deferred_cancellation_requires_explicit_manual
         assert observation.original_root is root and observation.selected_original is original
 
 
+# Both full collections run under the 30s watchdog. Use the serial job's
+# frozen heap so they measure this invocation's cycles on a long-lived worker.
+@pytest.mark.timing_sensitive
 @pytest.mark.asyncio
 @pytest.mark.parametrize("disposition", ["consumed", "unconsumed", "fallback", "release_failure"])
 async def test_actual_invocation_traceback_cycles_have_no_process_global_root(operation_store, disposition):

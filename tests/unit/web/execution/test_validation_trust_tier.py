@@ -45,6 +45,9 @@ _ADJUDICATION_CANDIDATES = {
     # (it surfaced as a bare HTTP 500). R6 does not recognize the accumulated
     # violations.
     "_validation_materialization.py": ["R6:materialize_validation_yaml"] * 4,
+    # The owned InvalidDatabaseURL carries a closed reason enum. Only this
+    # member of the constructor error union can supply that diagnostic.
+    "_validation_runtime.py": ["R5:validate_runtime_plugins"],
     # Same closed-union discrimination as review_interpretations, at the
     # compiled-id identity seam (elspeth-ba01834a57): the strict materializer
     # returns CompositionState | InterpretationReviewPending, both owned types.
