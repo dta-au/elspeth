@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, create_autospec, patch
 import pytest
 
 from elspeth.contracts import PluginSchema
-from elspeth.contracts.contexts import LifecycleContext, SinkContext
+from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, SinkContext
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, SinkTransactionalInvariantError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json as contract_canonical_json
@@ -944,7 +944,7 @@ class TestDataverseMemberEffects:
         )
         plan = sink.prepare_effect(SinkEffectPrepareRequest(effect_id="a" * 64, effect_input=effect_input, inspection=inspection), ctx)
         lifecycle = _make_lifecycle_context_double()
-        limiter = MagicMock()
+        limiter = create_autospec(LimiterProtocol, instance=True, spec_set=True)
         limiter.acquire.side_effect = LimiterWaitExceeded("dataverse_sink", 1.25)
         lifecycle.rate_limit_registry = SimpleNamespace(get_limiter=lambda service: limiter)
         with patch("azure.identity.ClientSecretCredential") as credential:
@@ -976,6 +976,10 @@ class TestDataverseMemberEffects:
                         reconcile(plan, member, effect_input, ctx)
             finally:
                 sink.close()
+            if phase == "unattributed":
+                limiter.acquire.assert_not_called()
+            else:
+                limiter.acquire.assert_called_once()
             credential.return_value.get_token.assert_not_called()
 
     @patch("elspeth.plugins.sinks.dataverse.create_schema_from_config", return_value=FakeDataverseRowSchema)

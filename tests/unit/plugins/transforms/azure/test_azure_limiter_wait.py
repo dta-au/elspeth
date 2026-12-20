@@ -194,7 +194,12 @@ def test_search_cancellation_preserves_one_attempt_shutdown(stage: str) -> None:
     error = ConnectionError("connection lost") if stage == "connection" else InterruptedError("shutdown")
     if stage == "limiter":
         limiter.acquire.side_effect = error
-    send = Mock(side_effect=error)
+    sent: list[str] = []
+
+    def send(request: httpx.Request) -> httpx.Response:
+        sent.append(request.method)
+        raise error
+
     with (
         closing(AzureAISearchTransform(_BASE)) as transform,
         patch("socket.getaddrinfo", return_value=_PUBLIC_ADDRINFO),
@@ -210,12 +215,12 @@ def test_search_cancellation_preserves_one_attempt_shutdown(stage: str) -> None:
     limiter.acquire.assert_called_once()
     recorder.record_call.assert_called_once()
     if stage == "limiter":
-        send.assert_not_called()
+        assert sent == []
         assert isinstance(failure.value, LimiterWaitInterrupted)
         assert failure.value.__cause__ is error
         assert recorder.record_call.call_args.kwargs["error"].request_sent is False
     else:
-        send.assert_called_once()
+        assert sent == ["POST"]
         if stage == "connection":
             assert isinstance(failure.value, MaxRetriesExceeded)
             assert failure.value.attempts == 1
