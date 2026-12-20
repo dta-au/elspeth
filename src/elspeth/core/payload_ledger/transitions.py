@@ -30,6 +30,15 @@ class DigestVersion:
             raise PayloadTransitionError("invalid payload digest version")
 
 
+def _validate_text(field: str, value: str, limit: int) -> None:
+    if type(value) is not str or not 1 <= len(value) <= limit or "\x00" in value:
+        raise PayloadTransitionError(f"invalid payload {field}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise PayloadTransitionError(f"invalid payload {field}") from exc
+
+
 def transition_digest(
     conn: Connection,
     binding: PayloadBinding,
@@ -49,20 +58,21 @@ def transition_digest(
     """
     if not isinstance(binding, PayloadBinding):
         raise PayloadTransitionError("expected a payload binding")
+    if expected is not None and not isinstance(expected, DigestVersion):
+        raise PayloadTransitionError("expected a payload digest version")
+    if not isinstance(state, PayloadDigestState):
+        raise PayloadTransitionError("expected a payload digest state")
     # SQL and JSON must record the same scalar values and types.
-    if byte_receipt is not None and (type(byte_receipt) is not str or not 1 <= len(byte_receipt) <= 64 or "\x00" in byte_receipt):
-        raise PayloadTransitionError("invalid payload byte receipt")
+    if byte_receipt is not None:
+        _validate_text("byte receipt", byte_receipt, 64)
     if type(protection_hint) is not int or protection_hint not in (0, 1):
         raise PayloadTransitionError("invalid payload protection hint")
     if type(sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", sha256) is None:
         raise PayloadTransitionError("invalid payload digest")
-    for field, value in (("operation_id", operation_id), ("actor_id", actor_id)):
-        if type(value) is not str or not 1 <= len(value) <= 128 or "\x00" in value:
-            raise PayloadTransitionError(f"invalid payload {field}")
+    _validate_text("operation_id", operation_id, 128)
+    _validate_text("actor_id", actor_id, 128)
 
     recheck_payload_binding(conn, binding)
-    if expected is not None and not isinstance(expected, DigestVersion):
-        raise PayloadTransitionError("expected a payload digest version")
     if state is PayloadDigestState.DELETING or (expected is not None and expected.state is PayloadDigestState.DELETING):
         raise PayloadTransitionError("payload reservation requires an epoch")
     if expected is None:

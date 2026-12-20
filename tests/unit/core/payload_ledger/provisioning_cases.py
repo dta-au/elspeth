@@ -21,10 +21,11 @@ import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal
+from types import SimpleNamespace
+from typing import Any, Literal, cast
 
 import pytest
-from sqlalchemy import Select, literal, select
+from sqlalchemy import Select, event, literal, select
 from sqlalchemy.engine import Connection, Result
 from sqlalchemy.sql import Executable
 
@@ -267,6 +268,28 @@ def replace_registration_result(conn: Connection, monkeypatch: pytest.MonkeyPatc
 
 class ProvisioningCases:
     """Provisioning, populated-root refusal, binding and interrupted provisioning at the API."""
+
+    @pytest.mark.parametrize("invalid", ["db", "root", "telemetry_emit"])
+    def test_invalid_provisioning_argument(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
+    ) -> None:
+        """Prove API refusal before registration or root inspection, without exercising startup."""
+        root = tmp_path / "payloads"
+        db = cast(LandscapeDB, object()) if invalid == "db" else ledger_db
+        path = cast(Path, str(root)) if invalid == "root" else root
+        emit = cast(Callable[[PayloadRootSymlinkRefused], None], False) if invalid == "telemetry_emit" else None
+
+        def unexpected_read(*args: object, **kwargs: object) -> None:
+            raise AssertionError("Invalid provisioning input reached registration or root inspection")
+
+        with monkeypatch.context() as fixture:
+            fixture.setattr(provisioning, "_read_registration", unexpected_read)
+            fixture.setattr(provisioning, "_root_state", unexpected_read)
+            with pytest.raises(PayloadProvisioningError) as error:
+                provision_payload_root(db, path, telemetry_emit=emit)
+        assert type(error.value) is PayloadProvisioningError
+        assert not os.path.lexists(root)
+        assert ledger_rows(ledger_db) == ([], [])
 
     @pytest.mark.parametrize(
         "plant",
@@ -1197,6 +1220,28 @@ class ProvisioningCases:
 
 class BindingRecheckCases:
     """The binding recheck a ledger transaction runs before relying on a binding."""
+
+    def test_recheck_refuses_binding_twin_before_sql(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """Prove matching READY fields alone are refused before SQL, without exercising lock contention."""
+        binding = provision_payload_root(ledger_db, tmp_path / "payloads")
+        twin = SimpleNamespace(store_id=binding.store_id, namespace=binding.namespace, root_id=binding.root_id, root=binding.root)
+        with ledger_db.write_connection() as conn:
+            statements: list[str] = []
+
+            @event.listens_for(conn, "before_cursor_execute")
+            def observe(connection: Connection, cursor: object, statement: str, parameters: object, context: object, many: bool) -> None:
+                statements.append(statement)
+
+            refusal = None
+            try:
+                recheck_payload_binding(conn, cast(PayloadBinding, twin))
+            except PayloadBindingError as exc:
+                refusal = exc
+            assert statements == []
+            assert type(refusal) is PayloadBindingError
+            recheck_payload_binding(conn, binding)
+            assert statements
+        assert_ready(ledger_db, binding.root, binding)
 
     def test_recheck_passes_for_exact_ready_binding(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         """POSITIVE CONTROL. The exact READY binding passes inside the caller's write transaction."""

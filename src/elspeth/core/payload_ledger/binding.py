@@ -78,6 +78,8 @@ def recheck_payload_binding(conn: Connection, binding: PayloadBinding) -> None:
     arbitration there. On PostgreSQL the namespace row is locked with
     ``SELECT ... FOR UPDATE`` for the rest of the caller's transaction.
     """
+    if not isinstance(binding, PayloadBinding):
+        raise PayloadBindingError("expected a payload binding")
     if conn.dialect.name not in _SUPPORTED_DIALECTS:
         raise PayloadBindingError(f"payload binding recheck is unsupported for backend {conn.dialect.name!r}")
     options = conn.get_execution_options()

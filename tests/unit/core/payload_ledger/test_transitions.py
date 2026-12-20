@@ -51,6 +51,10 @@ class _Scalars:
     actor_id: str = "writer"
 
 
+def _unexpected_recheck(conn: Connection, binding: PayloadBinding) -> None:
+    raise AssertionError("Invalid transition input reached the payload binding recheck")
+
+
 def _writes(conn: Connection) -> list[str]:
     """Observe attempts on this connection even when a savepoint rolls back."""
     writes: list[str] = []
@@ -136,6 +140,7 @@ class TransitionCases:
             pytest.param(_Scalars(byte_receipt=""), id="receipt-empty"),
             pytest.param(_Scalars(byte_receipt="r" * 65), id="receipt-long"),
             pytest.param(_Scalars(byte_receipt="receipt\x00suffix"), id="receipt-nul"),
+            pytest.param(_Scalars(byte_receipt="receipt\ud800"), id="receipt-surrogate"),
             pytest.param(_Scalars(protection_hint=True), id="hint-bool"),
             pytest.param(_Scalars(protection_hint=2), id="hint-two"),
             pytest.param(_Scalars(sha256=_Text(DIGEST)), id="sha-subclass"),
@@ -147,17 +152,21 @@ class TransitionCases:
             pytest.param(_Scalars(operation_id=""), id="operation-empty"),
             pytest.param(_Scalars(operation_id="o" * 129), id="operation-long"),
             pytest.param(_Scalars(operation_id="operation\x00suffix"), id="operation-nul"),
+            pytest.param(_Scalars(operation_id="operation\ud800"), id="operation-surrogate"),
             pytest.param(_Scalars(actor_id=_Text("writer")), id="actor-subclass"),
             pytest.param(_Scalars(actor_id=""), id="actor-empty"),
             pytest.param(_Scalars(actor_id="w" * 129), id="actor-long"),
             pytest.param(_Scalars(actor_id="writer\x00suffix"), id="actor-nul"),
+            pytest.param(_Scalars(actor_id="writer\ud800"), id="actor-surrogate"),
         ],
     )
-    def test_invalid_scalar(self, ledger_db: LandscapeDB, tmp_path: Path, invalid: _Scalars) -> None:
-        """Prove typed refusal before DML for each input independently, without relying on database coercion."""
+    def test_invalid_scalar(self, ledger_db: LandscapeDB, tmp_path: Path, invalid: _Scalars, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Prove typed refusal before recheck or DML for each input independently, without relying on database coercion."""
+        from elspeth.core.payload_ledger import transitions
         from elspeth.core.payload_ledger.transitions import DigestVersion, PayloadTransitionError, transition_digest
 
         binding = _prepare(ledger_db, tmp_path / "payloads", State.ACTIVE)
+        monkeypatch.setattr(transitions, "recheck_payload_binding", _unexpected_recheck)
         with ledger_db.write_connection() as conn:
             writes = _writes(conn)
             refusal = None
@@ -179,16 +188,38 @@ class TransitionCases:
             assert writes == []
         _assert_unchanged(ledger_db, binding, State.ACTIVE)
 
+    def test_matching_fields_require_digest_version(self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Prove a version twin is refused before recheck or DML, without testing stale versions."""
+        from elspeth.core.payload_ledger import transitions
+
+        binding = _prepare(ledger_db, tmp_path / "payloads", State.ACTIVE)
+        other = SimpleNamespace(state=State.ACTIVE, incarnation=7)
+        monkeypatch.setattr(transitions, "recheck_payload_binding", _unexpected_recheck)
+        with ledger_db.write_connection() as conn:
+            writes = _writes(conn)
+            with pytest.raises(transitions.PayloadTransitionError) as error:
+                transitions.transition_digest(
+                    conn,
+                    binding,
+                    sha256=DIGEST,
+                    expected=cast(transitions.DigestVersion, other),
+                    state=State.ACTIVE,
+                    byte_receipt="receipt",
+                    protection_hint=1,
+                    operation_id="operation",
+                    actor_id="writer",
+                )
+            assert type(error.value) is transitions.PayloadTransitionError
+            assert writes == []
+        _assert_unchanged(ledger_db, binding, State.ACTIVE)
+
     def test_matching_fields_require_payload_binding(self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Prove matching READY fields alone are refused before recheck or DML, without testing a change of registration."""
         from elspeth.core.payload_ledger import transitions
 
-        def unexpected_recheck(conn: Connection, binding: PayloadBinding) -> None:
-            raise AssertionError("An unrelated object reached the payload binding recheck")
-
         binding = _prepare(ledger_db, tmp_path / "payloads", State.ACTIVE)
         other = SimpleNamespace(namespace=binding.namespace, store_id=binding.store_id, root_id=binding.root_id)
-        monkeypatch.setattr(transitions, "recheck_payload_binding", unexpected_recheck)
+        monkeypatch.setattr(transitions, "recheck_payload_binding", _unexpected_recheck)
         with ledger_db.write_connection() as conn:
             writes = _writes(conn)
             with pytest.raises(transitions.PayloadTransitionError) as error:

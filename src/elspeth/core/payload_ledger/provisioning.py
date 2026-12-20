@@ -159,6 +159,12 @@ def provision_payload_root(
     db: LandscapeDB, root: Path, *, telemetry_emit: Callable[[PayloadRootSymlinkRefused], None] | None = None
 ) -> PayloadBinding:
     """Return the exact READY binding, with optional delivery to the operator's telemetry sink."""
+    if not isinstance(db, LandscapeDB):
+        raise PayloadProvisioningError("expected a Landscape database")
+    if not isinstance(root, Path):
+        raise PayloadProvisioningError("expected a payload root path")
+    if telemetry_emit is not None and not callable(telemetry_emit):
+        raise PayloadProvisioningError("expected a callable telemetry sink")
     registration = _read_registration(db)
     try:
         path = root.expanduser()
