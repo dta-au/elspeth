@@ -11,7 +11,7 @@ from sqlalchemy import Connection, text
 from elspeth.contracts.hashing import is_lower_sha256_hex
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError, _validate_id
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.payload_ledger import semantics
+from elspeth.core.payload_ledger import cleanup, semantics
 from elspeth.core.payload_ledger.closure import (
     ClosurePlan,
     ClosureSeed,
@@ -68,6 +68,8 @@ class PurgeProjection(PurgePage):
     """Eligibility and pending work in one snapshot, with no promise of physical effects."""
 
     retirements: tuple[RetirementCandidate, ...]
+    expired_staging: bool
+    invalidated_attempts: bool
 
 
 def _page[T, C](
@@ -138,6 +140,8 @@ def dry_run_on(conn: Connection, binding: PayloadBinding, *, cutoff: datetime, c
         replace(page.next_cursor, retirement=after_retirement),
         more or page.has_more,
         retirements,
+        cleanup.staging_due_on(conn, binding),
+        cleanup.invalidations_due_on(conn, binding),
     )
 
 

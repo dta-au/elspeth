@@ -56,7 +56,13 @@ from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
 from elspeth.core.template_materialization import TemplateFileError
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
-from elspeth.managed import activation_configured
+from elspeth.managed import (
+    PIPELINE_COMMANDS,
+    activation_configured,
+    admit_pipeline_settings,
+    admit_pipeline_stores,
+    managed_pipeline_launch,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
@@ -128,6 +134,16 @@ class ElspethCommand(TyperCommand):
             _load_dotenv(env_file=options.env_file)
             if activation_configured():
                 raise click.ClickException("Deployment activation pins must come from the managed launch environment.")
+        if type(options) is _LaunchOptions and options.managed and ctx.info_name in PIPELINE_COMMANDS:
+            settings = ctx.params["settings" if ctx.info_name in ("run", "explain") else "settings_file"]
+            if not settings:
+                raise click.ClickException("Managed deployment requires explicit --settings.")
+            database = None if ctx.info_name == "run" else ctx.params["database"]
+            try:
+                with managed_pipeline_launch(database):
+                    return super().invoke(ctx)
+            except PayloadLedgerError as exc:
+                raise click.ClickException(f"Deployment activation failed. {exc}") from exc
         return super().invoke(ctx)
 
 
@@ -575,8 +591,8 @@ def main(
     configure_logging(json_output=json_logs, level=log_level)
 
     if managed:
-        if ctx.invoked_subcommand not in ("web", "purge") or env_file is not None:
-            raise click.ClickException("Managed activation requires web or purge without an environment file.")
+        if ctx.invoked_subcommand not in PIPELINE_COMMANDS | {"web", "purge"} or env_file is not None:
+            raise click.ClickException("Managed activation requires a supported deployment command without an environment file.")
     elif activation_configured():
         raise click.ClickException("Deployment activation requires --managed.")
 
@@ -759,6 +775,8 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
     for side_channel in ("depends_on", "collection_probes", "commencement_gates"):
         if raw_config.get(side_channel):
             raise ValueError(f"Replay/verify with {side_channel} is unsupported")
+    payloads = PayloadStoreSettings.model_validate(raw_config.get("payload_store", {}))
+    admit_pipeline_stores(landscape, payloads)
     parsed_url = parse_database_url(landscape.url)
     if (
         parsed_url.get_backend_name() == "sqlite"
@@ -776,7 +794,7 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
     )
     try:
         admit_source_run(db, RuntimeRunMode(mode, replay_from))
-        check_source(db, PayloadStoreSettings.model_validate(raw_config.get("payload_store", {})), source_run_id=replay_from)
+        check_source(db, payloads, source_run_id=replay_from)
         from elspeth.contracts.json_parser import parse_json_strict
 
         source = RecorderFactory.read_only(db).run_lifecycle.get_run(replay_from)
@@ -823,7 +841,7 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     from sqlalchemy.exc import SQLAlchemyError
 
     from elspeth.cli_helpers import resolve_audit_passphrase
-    from elspeth.core.config import LandscapeSettings
+    from elspeth.core.config import LandscapeSettings, PayloadStoreSettings
     from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
     from elspeth.core.payload_ledger.inspection import run_is_marked
     from elspeth.engine.orchestrator.run_modes import refuse_nonlive_resume
@@ -843,6 +861,7 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
         if "${" in landscape.url:
             raise ValueError("Resume requires a literal Landscape URL before secret resolution")
         db_url = landscape.url
+    admit_pipeline_stores(landscape, PayloadStoreSettings.model_validate(raw_config.get("payload_store", {})))
     try:
         db = LandscapeDB.from_url(
             db_url,
@@ -1033,6 +1052,7 @@ def _load_settings_with_secrets(
 
     if type(source_settings) is PowerAutomateArchive:
         loaded = load_nonlive_settings(settings_path, archive=source_settings)
+        admit_pipeline_settings(loaded.settings)
         return loaded.settings, []
     if run_mode is not RunMode.LIVE and has_power_automate_components(raw_config):
         raise ValueError("Power Automate nonlive loading requires admitted archive context")
@@ -1044,7 +1064,7 @@ def _load_settings_with_secrets(
     # Phase 3: Full config loading with Dynaconf (resolves ${VAR})
     # Now that secrets are in os.environ, Dynaconf can resolve them
     config = load_settings(settings_path, source_settings=source_settings)
-
+    admit_pipeline_settings(config)
     return config, secret_resolutions
 
 
@@ -1065,6 +1085,7 @@ def _load_runtime_settings_with_secrets(settings_path: Path, *, source_settings:
 
     if type(source_settings) is PowerAutomateArchive:
         loaded = load_nonlive_settings(settings_path, archive=source_settings)
+        admit_pipeline_settings(loaded.settings)
         return LoadedCLISettings(loaded.settings, (), loaded.power_automate_nonlive)
     config, resolutions = _load_settings_with_secrets(settings_path, source_settings=source_settings)
     return LoadedCLISettings(config, tuple(resolutions))
@@ -3024,7 +3045,7 @@ def purge(
         raise click.UsageError("Choose either --dry-run or --yes.")
     try:
         target = activation_target()
-        with target.launch() as active:
+        with target.launch(inspect_only=dry_run) as active:
             config = load_settings(settings)
             store = config.payload_store
             if store.shared or store.backend != "filesystem":
@@ -3032,12 +3053,7 @@ def purge(
             days = store.retention_days if retention_days is None else retention_days
             active.require_payload_root(store.base_path.expanduser())
             url = config.landscape.url
-            passphrase = resolve_audit_passphrase(config.landscape)
-            active.verify_existing(landscape_url=url, passphrase=passphrase)
-            if active.has_web_stores:
-                from elspeth.web.managed_launch import admit_managed_web
-
-                admit_managed_web(active)
+            active.require_landscape(url)
             if not (dry_run or yes):
                 typer.confirm(
                     f"Retire payloads older than {days} days and resume pending cleanup on {active.activation_id}? "
@@ -3045,11 +3061,17 @@ def purge(
                     default=False,
                     abort=True,
                 )
+            passphrase = resolve_audit_passphrase(config.landscape)
+            active.verify_existing(landscape_url=url, passphrase=passphrase)
+            if active.has_web_stores:
+                from elspeth.web.managed_launch import admit_managed_web
+
+                admit_managed_web(active)
             with LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=dry_run) as db:
                 binding = ready_binding(db, store)
                 manager = PurgeManager(db, FilesystemPayloadStore.open_existing(binding))
                 if dry_run:
-                    report_preview(manager.preview(target=target, retention_days=days))
+                    report_preview(manager.preview(active=active, retention_days=days))
                     return
                 with stop_after_disposition() as stop:
                     result = manager.purge_payloads(target=target, retention_days=days, actor_id="purge-" + generate_id(), stop=stop)

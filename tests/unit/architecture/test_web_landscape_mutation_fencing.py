@@ -5867,7 +5867,7 @@ def _export_seat_routes_are_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     for path, symbol, digest in (
         (_EXPORT_DRIVER, "resume_audit_export", "8d68f75beafee66e920a3ca57310845664e8e4255c141dc5856b9ce6a67c66aa"),
-        (_PURGE_DRIVER, "PurgeManager.purge_payloads", "c74273cee3403bd99a7c5db7ede5010f2b215bb11c47d6f207052a5363c2f154"),
+        (_PURGE_DRIVER, "PurgeManager.purge_payloads", "b9c6819ecb306d37843798fe6265a0e6f5a12da04a26aaa4d9c1cb7a8360de92"),
     ):
         unit = next(unit for unit in selected if unit.path == path)
         owners = [node for node in ast.walk(unit.tree) if isinstance(node, ast.FunctionDef) and _symbol(node) == symbol]
@@ -15468,7 +15468,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # checked_existing_or_empty is read-only and never calls the schema stamper.
     # The bounded SQLite writer supplies an optional busy wait before BEGIN.
     # Staging permit checks leave the EMPTY-only stamp unchanged.
-    "src/elspeth/core/landscape/database.py": "fec96915f6b477798d33395dc8e47d8f5592c4953ce39c3e56f695d674717ee5",
+    # Locked inspection changes read-only SQLite URIs only. Schema stamping still needs the empty-store proof.
+    "src/elspeth/core/landscape/database.py": "55d32bf7036c94f84faac242158d594eff4bd45f01c87a15df71a6b8f51fe096",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -17427,7 +17428,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # All three engine constructors install the deadline guard before the
     # payload guard. Bind the latter as well, including its exact outer
     # transaction, final durability check and PostgreSQL commit exemption.
-    "src/elspeth/core/landscape/database.py": "6b1ee19467fb4113d836fa556823168226ef04b8deaf75c3ecd98074af297b49",
+    "src/elspeth/core/landscape/database.py": "4001be92d020ab1c455da3053b59ef1cede6a4da188aa74820e0c0558d7583f2",
     _PAYLOAD_DURABILITY_PATH: "ed3327b4eec3af3ccbcf85d5712ed55ab72ffb483e6135c27bd4b4fe3de30fd7",
     _PAYLOAD_ARBITRATION_PATH: "ed8416e47e13490dc54cd17373693b1eef7982a923300c5a7805145a5e8c459c",
 }

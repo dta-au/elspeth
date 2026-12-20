@@ -45,6 +45,7 @@ from elspeth.core.payload_ledger.provisioning import (
     require_ready_payload_root,
 )
 from elspeth.core.schema_shape import database_target_is_empty
+from elspeth.core.sqlite_inspection import inspect_locked_files
 
 _LIMIT = 65536
 _Identifier = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
@@ -162,6 +163,12 @@ class _Stores(_Value):
     data: str | None
     local_auth: bool
 
+    def sqlite_files(self) -> tuple[Path, ...]:
+        files = [Path(dsn) for dsn in (self.landscape, self.sessions) if dsn is not None and not dsn.startswith("postgresql://")]
+        if self.data is not None and self.local_auth:
+            files.append(Path(self.data) / "auth.db")
+        return tuple(files)
+
     def components(self, backup: BackupSet) -> dict[_Role, tuple[Path, str]]:
         if self.landscape.startswith("postgresql://") or (self.sessions is not None and self.sessions.startswith("postgresql://")):
             raise ActivationError("PostgreSQL restore requires a qualified snapshot verifier")
@@ -192,7 +199,7 @@ class _Restore(_Value):
     backup: BackupSet
     outgoing: _Identity
     generation: int = Field(ge=1)
-    drained: bool = False
+    drained: Literal[True]
     completed: tuple[_Role, ...] = ()
 
 
@@ -232,7 +239,6 @@ class _Record(_Value):
                 or (self.state == "RESTORING" and self.identity != proof.outgoing)
                 or len(completed) != len(proof.completed)
                 or not completed.issubset(members)
-                or (completed and not proof.drained)
                 or (self.state == "ACTIVE" and completed != members.keys())
             ):
                 raise ActivationError("Incomplete deployment restore")
@@ -257,6 +263,7 @@ class _Control:
     target: ActivationTarget
     directory: int
     provisioning: bool = False
+    exclusive: bool = False
 
     def read(self, *, initial: bool = False) -> _Record | None:
         try:
@@ -313,7 +320,7 @@ class _Control:
 
 
 @contextmanager
-def _lock(target: ActivationTarget, *, exclusive: bool = False, provision: bool = False) -> Iterator[_Control]:
+def _lock(target: ActivationTarget, *, exclusive: bool = False, provision: bool = False, inspect_only: bool = False) -> Iterator[_Control]:
     """The directory is never replaced. Serialise cold writers without dropping the lifetime lock."""
     with ExitStack() as stack:
         try:
@@ -325,14 +332,23 @@ def _lock(target: ActivationTarget, *, exclusive: bool = False, provision: bool 
             mode = os.fstat(directory).st_mode
             if mode & stat.S_IWOTH or (mode & stat.S_ISGID and mode & stat.S_IWGRP):
                 raise ActivationError("Only the operator may replace activation records")
-            fcntl.flock(directory, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            if inspect_only and not exclusive:
+                # A running service holds a shared lock. Its WAL must stay
+                # visible. With no service, pin the cold files until close.
+                try:
+                    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    exclusive = True
+                except BlockingIOError:
+                    fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            else:
+                fcntl.flock(directory, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
             if provision:
                 writer = os.open(".provision", os.O_RDONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_NONBLOCK, 0o600, dir_fd=directory)
                 stack.enter_context(_owned_fd(writer))
                 fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (ImportError, OSError) as exc:
             raise ActivationError("Deployment control unavailable or in use") from exc
-        control = _Control(target, directory, provision)
+        control = _Control(target, directory, provision, exclusive)
         try:
             yield control
         finally:
@@ -359,13 +375,17 @@ class ActivationTarget:
             raise ActivationError("Invalid deployment activation target")
 
     @contextmanager
-    def launch(self) -> Iterator[ActiveDeployment]:
+    def launch(self, *, inspect_only: bool = False) -> Iterator[ActiveDeployment]:
         """Hold until all clients, including background work, have stopped."""
-        with _lock(self) as control:
+        with _lock(self, inspect_only=inspect_only) as control:
             record = control.read()
             if record is None or record.state != "ACTIVE":
                 raise ActivationError("Deployment is offline")
-            yield ActiveDeployment(self, record)
+            if inspect_only:
+                with inspect_locked_files(record.stores.sqlite_files(), exclusive=control.exclusive):
+                    yield ActiveDeployment(self, record, control)
+            else:
+                yield ActiveDeployment(self, record)
 
     def require_active(self) -> ActiveDeployment:
         """Read a fresh snapshot. A managed service must retain launch() as well."""
@@ -385,18 +405,15 @@ class ActivationTarget:
                 raise ActivationError("Expected an established deployment and selected recovery set")
             record.stores.components(backup)
             if record.state == "ACTIVE":
-                proof = _Restore(backup=backup, outgoing=record.identity, generation=self.generation)
+                # Keep the same exclusive lock from preflight through replacement.
+                # Refusal must leave the current generation available for recovery.
+                if _inspect_restore(record.stores, passphrase=passphrase) != record.identity:
+                    raise ActivationError("Unable to verify the outgoing deployment")
+                proof = _Restore(backup=backup, outgoing=record.identity, generation=self.generation, drained=True)
                 record = record.model_copy(update={"state": "RESTORING", "restore": proof})
                 control.write(record)
             elif record.restore is None or record.restore.backup != backup:
                 raise ActivationError("Another recovery set is already selected")
-            assert record.restore is not None
-            if not record.restore.drained:
-                if _inspect(record.stores, passphrase=passphrase, require_drained=True) != record.identity:
-                    raise ActivationError("Unable to verify the outgoing deployment")
-                proof = record.restore.model_copy(update={"drained": True})
-                record = record.model_copy(update={"restore": proof})
-                control.write(record)
             operation = RestoreOperation(control, record, passphrase)
             try:
                 yield operation
@@ -478,8 +495,18 @@ class ActiveDeployment:
         if self.cold:
             if self._control is None or not self._control.provisioning or self._control.read() != self._record:
                 raise ActivationError("Cold enrollment is no longer current")
+        elif self._control is not None:
+            if self._control.directory < 0 or self._control.read() != self._record:
+                raise ActivationError("Deployment inspection is no longer current")
         elif self.target.require_active() != self:
             raise ActivationError("Deployment activation changed")
+
+    def require_inspection(self) -> None:
+        """A fresh snapshot alone cannot keep restore excluded during a preview."""
+        control = self._control
+        if self._record.state != "ACTIVE" or control is None or control.provisioning or control.target != self.target:
+            raise ActivationError("Expected the current deployment inspection lease")
+        self.require_current()
 
     def require_landscape(self, url: str) -> None:
         if self._record.stores.landscape != _database(url):
@@ -569,6 +596,15 @@ def _inspect(stores: _Stores, *, url: str | None = None, passphrase: str | None,
         raise ActivationError("Cannot verify the existing Landscape and payload registrations") from exc
 
 
+def _inspect_restore(stores: _Stores, *, passphrase: str | None) -> _Identity:
+    """Inspect only Landscape under the exclusive restore lock, preserving a retryable installation."""
+    try:
+        with inspect_locked_files((Path(stores.landscape),), exclusive=True):
+            return _inspect(stores, passphrase=passphrase, require_drained=True)
+    except (OSError, ValueError) as exc:
+        raise ActivationError("Cannot inspect the restore Landscape") from exc
+
+
 def _existing_identity(db: LandscapeDB, stores: _Stores) -> _Identity:
     root = Path(stores.payloads)
     parent = require_ready_payload_root(db, root)
@@ -638,7 +674,7 @@ class RestoreOperation:
     _open: bool = True
 
     def _current(self) -> _Restore:
-        if not self._open or self._control.read() != self._record or self._record.restore is None or not self._record.restore.drained:
+        if not self._open or self._control.read() != self._record or self._record.restore is None:
             raise ActivationError("Restore no longer holds this deployment")
         return self._record.restore
 
@@ -663,7 +699,7 @@ class RestoreOperation:
             raise ActivationError("Incomplete deployment restore")
         for role, (path, expected) in components.items():
             _verify_component(role, path, expected)
-        identity = _inspect(self._record.stores, passphrase=self._passphrase, require_drained=True)
+        identity = _inspect_restore(self._record.stores, passphrase=self._passphrase)
         successor = replace(self._control.target, generation=proof.generation + 1)
         active = self._record.model_copy(update={"state": "ACTIVE", "generation": successor.generation, "identity": identity})
         self._control.write(active, successor=successor)

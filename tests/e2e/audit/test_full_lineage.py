@@ -174,11 +174,11 @@ class TestLineageAfterRetention:
         before = factory.query.get_row_data(row.row_id)
         assert before.state == RowDataState.AVAILABLE
 
-        deployment.age(run_id, timedelta(seconds=1))
-        preview = deployment.preview(0)
+        deployment.age(run_id, timedelta(days=2))
+        preview = deployment.preview(1)
         assert (run_id, row.source_data_ref) in {(item.holder.holder_id, item.sha256) for item in preview.retirements}
         assert deployment.store.exists(row.source_data_ref)
-        result = deployment.purge(0)
+        result = deployment.purge(1)
         assert result.complete
         assert result.physical_removals > 0
         assert not deployment.store.exists(row.source_data_ref)

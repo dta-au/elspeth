@@ -26,6 +26,7 @@ import bcrypt
 import structlog
 
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.core.sqlite_inspection import static_sqlite_read
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.local_schema import LocalAuthSchemaError, admit_local_auth_schema, create_local_auth_schema
 from elspeth.web.auth.models import (
@@ -289,7 +290,11 @@ def _connect_owner_only_database(path: Path, *, read_only: bool = False) -> sqli
         if not descriptor_root.is_dir():
             raise LocalAuthStorageSecurityError("Local auth storage requires a descriptor-backed filesystem path")
         connection_path = str(descriptor_root / str(descriptor))
-        conn = sqlite3.connect(f"file:{connection_path}?mode=ro", uri=True) if read_only else sqlite3.connect(connection_path)
+        if read_only:
+            query = "mode=ro&immutable=1" if static_sqlite_read(path) else "mode=ro"
+            conn = sqlite3.connect(f"file:{connection_path}?{query}", uri=True)
+        else:
+            conn = sqlite3.connect(connection_path)
         current = os.stat(path, follow_symlinks=False)
         if not stat.S_ISREG(current.st_mode) or current.st_dev != identity.st_dev or current.st_ino != identity.st_ino:
             raise LocalAuthStorageSecurityError("Local auth database path changed during secure open")

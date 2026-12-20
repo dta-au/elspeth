@@ -61,6 +61,7 @@ _EXPECTED_REFERENCES = Counter(
         ("cli.py", "purge", _MANAGER_IMPORT): 1,
         ("cli.py", "purge", "PurgeManager"): 1,
         ("cli.py", "purge", "manager.purge_payloads"): 1,
+        ("cli_purge.py", "<module>", "from elspeth.core.retention.report import purge_summary"): 1,
         ("core/retention/purge.py", "<module>", "from elspeth.core.payload_ledger.discovery import preview_purge"): 1,
         ("core/retention/purge.py", "<module>", "from elspeth.core.payload_ledger.executor import execute_purge_pass"): 1,
         ("core/retention/purge.py", "PurgeManager.preview", "preview_purge"): 1,
@@ -186,10 +187,9 @@ def _check_manager(tree: ast.Module) -> None:
     _guard(constructor[0], "not isinstance(db, LandscapeDB) or not isinstance(payload_store, FilesystemPayloadStore)")
     assert [ast.unparse(statement) for statement in constructor[1:]] == ["self._db = db", "self._root = payload_store.base_path"]
     admission = _body(_function(manager, "_admit"))
-    assert len(admission) == 3
-    _guard(admission[0], "not isinstance(target, ActivationTarget) or type(retention_days) is not int or retention_days < 0")
-    assert ast.unparse(admission[-2]) == "require_no_active_transaction(self._db.engine)"
-    lease = _with(admission[-1], "target.launch() as active")
+    _guard(admission[0], "not isinstance(active, ActiveDeployment) or type(retention_days) is not int or retention_days < 1")
+    assert ast.unparse(admission[1]) == "require_no_active_transaction(self._db.engine)"
+    lease = admission[2:]
     assert [ast.unparse(statement) for statement in lease[:4]] == [
         "active.require_payload_root(self._root)",
         "active.require_open_database(self._db)",
@@ -202,17 +202,26 @@ def _check_manager(tree: ast.Module) -> None:
     calculation = lease[5]
     assert isinstance(calculation, ast.Try) and not calculation.orelse and not calculation.finalbody
     assert _single(calculation.body) == "cutoff = now - timedelta(days=retention_days)"
-    assert ast.unparse(lease[6]) == "yield (binding, active.activation_id, cutoff)"
+    assert ast.unparse(lease[6]) == "return (binding, cutoff)"
 
     preview_body = _body(_function(manager, "preview"))
-    assert len(preview_body) == 1
-    preview = _with(preview_body[0], "self._admit(target, retention_days) as (binding, _, cutoff)")
-    assert _single(preview) == "return preview_purge(self._db, binding, cutoff=cutoff, cursor=PurgeCursor(), limit=_POLICY.page_size)"
+    _guard(preview_body[0], "type(active) is not ActiveDeployment")
+    assert [ast.unparse(stmt) for stmt in preview_body[1:]] == [
+        "active.require_inspection()",
+        "binding, cutoff = self._admit(active, retention_days)",
+        "return preview_purge(self._db, binding, cutoff=cutoff, cursor=PurgeCursor(), limit=_POLICY.page_size)",
+    ]
 
     purge = _body(_function(manager, "purge_payloads"))
-    assert len(purge) == 2
+    assert len(purge) == 3
     _guard(purge[0], "type(actor_id) is not str or not 1 <= len(actor_id) <= 128 or '\\x00' in actor_id")
-    execution = _with(purge[1], "self._admit(target, retention_days) as (binding, activation_id, cutoff)")
+    _guard(purge[1], "not isinstance(target, ActivationTarget)")
+    launched = _with(purge[2], "target.launch() as active")
+    assert [ast.unparse(stmt) for stmt in launched[:2]] == [
+        "binding, cutoff = self._admit(active, retention_days)",
+        "activation_id = active.activation_id",
+    ]
+    execution = launched[2:]
     assert len(execution) == 4
     observe = _with(
         execution[0],
@@ -242,13 +251,15 @@ def test_manager_admits_preview_and_qualified_execution() -> None:
     ("before", "after"),
     [
         ("self._db = db", "self._db = other"),
+        ("retention_days < 1", "retention_days < 0"),
         ("target.launch()", "other.launch()"),
         ("active.require_payload_root(self._root)", "pass"),
         ("active.require_open_database(self._db)", "active.require_open_database(other)"),
         ("active.require_binding(binding)", "pass"),
         ("now = read_landscape_decision_time(conn)", "now = datetime.now()"),
-        ("yield binding, active.activation_id, cutoff", "yield other, active.activation_id, cutoff"),
-        ("as (binding, _, cutoff)", "as (other, _, cutoff)"),
+        ("return binding, cutoff", "return other, cutoff"),
+        ("active.require_inspection()", "pass"),
+        ("activation_id = active.activation_id", "activation_id = other.activation_id"),
         ("LockMode.EXCLUSIVE", "LockMode.SHARED"),
         ("not supervisor.matches", "supervisor.matches"),
         ("storage=effects.StorageProfile.LOCAL", "storage=other"),
@@ -300,39 +311,42 @@ def _check_cli(entry: ast.FunctionDef) -> None:
     assert isinstance(attempt, ast.Try) and not attempt.finalbody and not attempt.orelse
     assert attempt.handlers and all(isinstance(handler.body[-1], ast.Raise) for handler in attempt.handlers)
     assert len(attempt.body) == 2 and ast.unparse(attempt.body[0]) == "target = activation_target()"
-    lease = _with(attempt.body[1], "target.launch() as active")
-    assert len(lease) == 11
+    lease = _with(attempt.body[1], "target.launch(inspect_only=dry_run) as active")
+    assert len(lease) == 12
     assert ast.unparse(lease[0]) == "config = load_settings(settings)"
     assert ast.unparse(lease[1]) == "store = config.payload_store"
     _guard(lease[2], "store.shared or store.backend != 'filesystem'")
-    assert [ast.unparse(stmt) for stmt in lease[3:8]] == [
+    assert [ast.unparse(stmt) for stmt in lease[3:7]] == [
         "days = store.retention_days if retention_days is None else retention_days",
         "active.require_payload_root(store.base_path.expanduser())",
         "url = config.landscape.url",
+        "active.require_landscape(url)",
+    ]
+    assert [ast.unparse(stmt) for stmt in lease[8:10]] == [
         "passphrase = resolve_audit_passphrase(config.landscape)",
         "active.verify_existing(landscape_url=url, passphrase=passphrase)",
     ]
-    web = lease[8]
+    web = lease[10]
     assert isinstance(web, ast.If) and ast.unparse(web.test) == "active.has_web_stores" and not web.orelse
     assert [ast.unparse(stmt) for stmt in web.body] == [
         "from elspeth.web.managed_launch import admit_managed_web",
         "admit_managed_web(active)",
     ]
-    prompt = lease[9]
+    prompt = lease[7]
     assert isinstance(prompt, ast.If) and ast.unparse(prompt.test) == "not (dry_run or yes)" and not prompt.orelse
     assert len(prompt.body) == 1 and isinstance(prompt.body[0], ast.Expr)
     confirm = prompt.body[0].value
     assert isinstance(confirm, ast.Call) and ast.unparse(confirm.func) == "typer.confirm"
     assert [ast.unparse(keyword) for keyword in confirm.keywords] == ["default=False", "abort=True"]
 
-    database = _with(lease[10], "LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=dry_run) as db")
+    database = _with(lease[11], "LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=dry_run) as db")
     assert len(database) == 4
     assert ast.unparse(database[0]) == "binding = ready_binding(db, store)"
     assert ast.unparse(database[1]) == "manager = PurgeManager(db, FilesystemPayloadStore.open_existing(binding))"
     preview = database[2]
     assert isinstance(preview, ast.If) and ast.unparse(preview.test) == "dry_run" and not preview.orelse
     assert [ast.unparse(stmt) for stmt in preview.body] == [
-        "report_preview(manager.preview(target=target, retention_days=days))",
+        "report_preview(manager.preview(active=active, retention_days=days))",
         "return",
     ]
     execute = _with(database[3], "stop_after_disposition() as stop")
@@ -358,7 +372,10 @@ def test_cli_reaches_the_enrolled_manager() -> None:
         ("'--settings'", "'--database'"),
         ("not options.managed", "options.managed"),
         ("yes and dry_run", "yes and not dry_run"),
-        ("target.launch()", "other.launch()"),
+        ("target.launch(inspect_only=dry_run)", "other.launch(inspect_only=dry_run)"),
+        ("inspect_only=dry_run", "inspect_only=False"),
+        ("active.require_landscape(url)", "pass"),
+        ("manager.preview(active=active", "manager.preview(active=other"),
         ("store.shared or", "store.shared and"),
         ("active.require_payload_root(store.base_path.expanduser())", "pass"),
         ("active.verify_existing(landscape_url=url, passphrase=passphrase)", "pass"),

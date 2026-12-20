@@ -64,15 +64,22 @@ class TestRetentionAgeMonotonicityProperties:
     @given(num_rows=row_counts)
     @settings(max_examples=20)
     def test_very_large_retention_no_expiry(self, tmp_path_factory: pytest.TempPathFactory, num_rows: int) -> None:
-        with _completed(tmp_path_factory, num_rows, timedelta(days=1)) as (deployment, refs):
+        with _completed(tmp_path_factory, num_rows, timedelta(days=2)) as (deployment, refs):
             assert _expired(deployment, 9999) == set()
-            assert _expired(deployment, 0) == set(refs)
+            assert _expired(deployment, 1) == set(refs)
 
     @given(num_rows=row_counts, days=retention_days)
     @settings(max_examples=20)
-    def test_zero_retention_expires_completed(self, tmp_path_factory: pytest.TempPathFactory, num_rows: int, days: int) -> None:
+    def test_current_cutoff_includes_recent_runs_but_positive_retention_keeps_them(
+        self, tmp_path_factory: pytest.TempPathFactory, num_rows: int, days: int
+    ) -> None:
         with _completed(tmp_path_factory, num_rows, timedelta(seconds=1)) as (deployment, refs):
-            assert _expired(deployment, 0) == set(refs)
+            binding = require_ready_payload_root(deployment.db, deployment.store.base_path)
+            with deployment.db.read_only_connection() as conn:
+                now = read_landscape_decision_time(conn)
+            projection = preview_purge(deployment.db, binding, cutoff=now, cursor=PurgeCursor(), limit=100)
+            assert not projection.has_more
+            assert {candidate.sha256 for candidate in projection.retirements} == set(refs)
             assert _expired(deployment, days) == set()
             assert all(deployment.store.exists(ref) for ref in refs)
 
@@ -124,4 +131,4 @@ class TestPurgeAccountingProperties:
             assert result.removed_bytes == sum(size for ref, size in sizes.items() if ref not in absent)
             assert all(batch.advisory_seconds >= 0 and batch.pages >= 0 for batch in result.batches)
             assert all(not path.exists() for path in files.values())
-            assert _expired(deployment, 0) == set()
+            assert _expired(deployment, 1) == set()

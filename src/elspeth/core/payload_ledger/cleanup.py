@@ -141,25 +141,44 @@ class _ChangedStage(Exception):
     """The original nomination no longer describes an expirable reservation."""
 
 
+def _unadmitted() -> tuple[ColumnElement[bool], ...]:
+    h = holders.c
+    return (
+        ~select(runs.c.run_id).where(runs.c.run_id == h.holder_id).exists(),
+        ~select(admissions.c.run_id).where(admissions.c.run_id == h.holder_id).exists(),
+    )
+
+
+def _expired(conn: Connection, binding: PayloadBinding) -> tuple[ColumnElement[bool], ...]:
+    h = holders.c
+    return (
+        h.namespace == binding.namespace,
+        h.kind == PayloadHolderKind.RUN,
+        h.expire_unadmitted.is_(True),
+        h.state == PayloadHolderState.STAGING,
+        h.expires_at <= read_landscape_decision_time(conn),
+        *_unadmitted(),
+    )
+
+
+def staging_due_on(conn: Connection, binding: PayloadBinding) -> bool:
+    return bool(conn.scalar(select(select(holders.c.holder_id).where(*_expired(conn, binding)).exists())))
+
+
+def invalidations_due_on(conn: Connection, binding: PayloadBinding) -> bool:
+    t = attempts.c
+    pending = select(t.attempt_id).where(t.namespace == binding.namespace, t.state == PayloadAttemptState.INVALIDATED)
+    return bool(conn.scalar(select(pending.exists())))
+
+
 def expire_staging(scope: ArbitrationScope, *, limit: int) -> int:
     """Retire only expired direct RUN reservations with no admission evidence."""
     size = _limit(scope, limit)
     h = holders.c
-    unadmitted = (
-        ~select(runs.c.run_id).where(runs.c.run_id == h.holder_id).exists(),
-        ~select(admissions.c.run_id).where(admissions.c.run_id == h.holder_id).exists(),
-    )
     with scope.coordination_transaction(scope.db.engine, read_only=True) as conn:
         rows = conn.execute(
             select(h.holder_id, h.generation, h.owner_id, h.reservation_id, h.request_id, h.expires_at)
-            .where(
-                h.namespace == scope.binding.namespace,
-                h.kind == PayloadHolderKind.RUN,
-                h.expire_unadmitted.is_(True),
-                h.state == PayloadHolderState.STAGING,
-                h.expires_at <= read_landscape_decision_time(conn),
-                *unadmitted,
-            )
+            .where(*_expired(conn, scope.binding))
             .order_by(h.expires_at, h.holder_id, h.generation)
             .limit(size)
         ).all()
@@ -172,7 +191,7 @@ def expire_staging(scope: ArbitrationScope, *, limit: int) -> int:
         confirm = partial(stage.confirmed_on, binding=scope.binding)
         try:
             with durable_transaction(scope.db, transaction=partial(scope.transaction, before_binding=lock), confirm=confirm) as conn:
-                if conn.scalar(select(h.generation).where(*stage.identity(scope.binding), *unadmitted)) is None:
+                if conn.scalar(select(h.generation).where(*stage.identity(scope.binding), *_unadmitted())) is None:
                     raise _ChangedStage
                 retire_staging_on(conn, scope.binding, authority, retirement_id=authority.reservation_id, require_expired=True)
         except _ChangedStage:

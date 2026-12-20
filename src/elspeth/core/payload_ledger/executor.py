@@ -33,7 +33,7 @@ from elspeth.core.landscape.schema import payload_permits_table as permits
 from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
 from elspeth.core.landscape.schema import payload_reservations_table as reservations
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger import arbitration, closure, discrepancy, effects, issuance, retirement, semantics
+from elspeth.core.payload_ledger import arbitration, cleanup, closure, discrepancy, effects, issuance, retirement, semantics
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.discovery import PurgeCursor, discover_on
@@ -144,6 +144,8 @@ class PurgeProgress:
     more: bool
     stopped: bool
     contention: bool
+    expired_stages: int = 0
+    reaped_attempts: int = 0
 
     @property
     def closed(self) -> bool:
@@ -289,6 +291,8 @@ class _Batch:
     occupied: list[str] = field(default_factory=list)
     planner_id: str = field(default_factory=lambda: uuid4().hex)
     retired: list[retirement.RetirementReceipt] = field(default_factory=list)
+    expired_stages: int = 0
+    reaped_attempts: int = 0
     settled: list[PurgeDisposition] = field(default_factory=list)
     unresolved: list[issuance.Issuance] = field(default_factory=list)
     resolved: list[issuance.Issuance] = field(default_factory=list)
@@ -343,9 +347,23 @@ class _Batch:
         limit = min(self.policy.page_size, scope.batch_limit)
         with scope.transaction() as conn:
             semantics.require_complete_on(conn, self.binding)
+            closure._cutoff(conn, self.cutoff)
+        self._admitting()
+        self.expired_stages = cleanup.expire_staging(scope, limit=limit)
+        self._admitting()
+        self.reaped_attempts = cleanup.reap_invalidated(scope, limit=limit)
+        self._admitting()
+        if self.expired_stages:
+            # Newly retired stages can sort before the previous page.
+            self.cursor = replace(self.cursor, retirement=None)
+        with scope.transaction() as conn:
+            if self.expired_stages == limit:
+                self.more |= cleanup.staging_due_on(conn, self.binding)
+            if self.reaped_attempts == limit:
+                self.more |= cleanup.invalidations_due_on(conn, self.binding)
             page = retirement.retirement_page_on(conn, self.binding, cutoff=self.cutoff, after=self.cursor.retirement, limit=limit)
             if len(page) == limit:
-                self.more = bool(retirement.retirement_page_on(conn, self.binding, cutoff=self.cutoff, after=page[-1].cursor, limit=1))
+                self.more |= bool(retirement.retirement_page_on(conn, self.binding, cutoff=self.cutoff, after=page[-1].cursor, limit=1))
         for _, items in groupby(page, key=lambda item: item.holder):
             group = tuple(items)
             first = group[0]
@@ -1004,6 +1022,8 @@ class _Batch:
             nominated=tuple(self.nominated),
             occupied=tuple(self.occupied),
             retirements=tuple(self.retired),
+            expired_stages=self.expired_stages,
+            reaped_attempts=self.reaped_attempts,
             dispositions=tuple(self.settled),
             unresolved=tuple(self.unresolved),
             resolved=tuple(self.resolved),

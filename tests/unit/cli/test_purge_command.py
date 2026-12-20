@@ -170,6 +170,25 @@ def test_managed_purge_sqlite(tmp_path: Path) -> None:
     assert_managed_purge(tmp_path, f"sqlite:///{tmp_path / 'landscape.db'}")
 
 
+@pytest.mark.parametrize("preview", [True, False], ids=["dry-run", "cancel"])
+def test_cold_managed_purge_does_not_create_sidecars(tmp_path: Path, preview: bool) -> None:
+    db_path = tmp_path / "landscape.db"
+    with enrolled_deployment(f"sqlite:///{db_path}", tmp_path) as case:
+        case.published_run("expired", b"old", grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True, age_days=90)
+        args = ["--managed", "purge", "--settings", str(case.settings)]
+        env = case.env
+    assert not Path(f"{db_path}-wal").exists()
+    assert not Path(f"{db_path}-shm").exists()
+    before = tree_listing(tmp_path)
+    if preview:
+        result = runner.invoke(app, [*args, "--dry-run"], env=env)
+        assert result.exit_code == 0 and "1 eligible" in result.output, (result.output, result.exception)
+    else:
+        result = runner.invoke(app, args, env=env, input="n\n")
+        assert result.exit_code == 1 and "Aborted" in result.output, (result.output, result.exception)
+    assert tree_listing(tmp_path) == before
+
+
 @pytest.mark.parametrize("mode", ["--yes", "--dry-run"])
 def test_missing_target_is_never_provisioned(tmp_path: Path, mode: str) -> None:
     control = tmp_path / "control"

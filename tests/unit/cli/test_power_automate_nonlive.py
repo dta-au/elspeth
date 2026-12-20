@@ -19,6 +19,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import nodes_table, run_sources_table, runs_table
 from elspeth.plugins.infrastructure.power_automate_nonlive import PowerAutomateArchive
 from tests.fixtures.landscape import leader_coordination_token
+from tests.fixtures.run_payload_admission import reserve_run_payload
 
 
 class _ForbiddenExternalCall:
@@ -74,7 +75,12 @@ def archived_pipeline(tmp_path, monkeypatch):
     node_id = f"source_input_{stable_hash(node_options)[:12]}"
     db = LandscapeDB.from_url(settings.landscape.url)
     factory = RecorderFactory(db)
-    factory.run_lifecycle.begin_run(config=safe, canonical_version=CANONICAL_VERSION, run_id="old-run")
+    factory.run_lifecycle.begin_run(
+        config=safe,
+        canonical_version=CANONICAL_VERSION,
+        run_id="old-run",
+        payload_admission=reserve_run_payload(db, settings.payload_store.base_path, "old-run"),
+    )
     token = leader_coordination_token(factory, "old-run")
     factory.data_flow.register_node(
         "power_automate",

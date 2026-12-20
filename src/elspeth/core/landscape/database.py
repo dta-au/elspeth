@@ -39,6 +39,7 @@ from elspeth.core.schema_identity import (
     schema_identity_mismatch,
 )
 from elspeth.core.schema_shape import SchemaShapeIssue, collect_metadata_shape_issues, database_target_is_empty
+from elspeth.core.sqlite_inspection import static_sqlite_read
 
 # Tier-1 branded Engine type.
 #
@@ -1992,6 +1993,8 @@ class LandscapeDB:
         if read_only:
             uri_params["mode"] = "ro"
             uri_params.pop("immutable", None)
+            if static_sqlite_read(Path(resolved_path)):
+                uri_params["immutable"] = "1"
 
         # When URI params are present, build a file: URI and enable uri=True
         # so that SQLite interprets them via the URI interface.
@@ -2545,8 +2548,8 @@ class LandscapeDB:
     def _sqlite_read_only_url(url: str) -> str:
         """Return a SQLite URI URL that opens the existing file read-only.
 
-        SQLite ``immutable=1`` is only safe for static, read-only-directory
-        snapshots with no WAL sidecar. Live WAL-mode audit databases may have
+        SQLite ``immutable=1`` requires a read-only directory or the exclusive
+        deployment lock and no WAL sidecar. Live WAL-mode audit databases may have
         committed schema or rows in the ``-wal`` file that immutable
         connections intentionally ignore.
         """
@@ -2563,7 +2566,7 @@ class LandscapeDB:
         db_path = Path(database)
         if not db_path.is_absolute():
             db_path = Path.cwd() / db_path
-        immutable = not Path(f"{db_path}-wal").exists() and not os.access(db_path.parent, os.W_OK)
+        immutable = static_sqlite_read(db_path) or (not Path(f"{db_path}-wal").exists() and not os.access(db_path.parent, os.W_OK))
         uri_path = quote(str(db_path), safe="/:")
         if immutable:
             return f"{parsed.drivername}:///file:{uri_path}?mode=ro&immutable=1&uri=true"

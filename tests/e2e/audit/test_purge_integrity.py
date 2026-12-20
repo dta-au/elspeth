@@ -50,8 +50,8 @@ def _run_pipeline(deployment: RetentionLandscape, source_data: list[dict[str, An
 
 
 def _purge_all(deployment: RetentionLandscape, run_id: str) -> None:
-    deployment.age(run_id, timedelta(seconds=1))
-    result = deployment.purge(0)
+    deployment.age(run_id, timedelta(days=2))
+    result = deployment.purge(1)
     assert result.complete
     assert result.physical_removals > 0
     assert {receipt.candidate.holder.holder_id for batch in result.batches for receipt in batch.retirements} == {run_id}

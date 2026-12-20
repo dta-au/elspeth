@@ -255,22 +255,27 @@ def test_corrupt_grade_aborts_before_effects_even_if_seat_release_fails(deployme
 class TestPublicPurge:
     def test_empty_pass_has_no_effects_or_debts(self, deployment: RetentionLandscape) -> None:
         assert _expired(deployment) == set()
-        result = deployment.purge(0)
+        result = deployment.purge(1)
         assert result.complete and result.exit_code == 0
         assert result.physical_removals == result.absent == result.logical_completions == result.removed_bytes == 0
         assert not result.unresolved and not result.pending_members
         assert not _retired(result) and not _outcomes(result)
         assert all(batch.epoch is None and batch.advisory_seconds >= 0 for batch in result.batches)
 
-    @pytest.mark.parametrize("days", [-1, True, 10**10])
-    def test_invalid_retention_refused_before_effects(self, deployment: RetentionLandscape, days: int) -> None:
+    @pytest.mark.parametrize("days", [-1, 0, True, 10**10])
+    @pytest.mark.parametrize("execute", [False, True], ids=["preview", "execute"])
+    def test_invalid_retention_refused_before_effects(self, deployment: RetentionLandscape, days: int, execute: bool) -> None:
         run = deployment.start("policy")
         ref = run.row(0, {"policy": 1})
         _finish(deployment, run)
-        for request in (deployment.preview, deployment.purge):
-            with pytest.raises(PayloadLedgerError, match=r"retention period|supported calendar"):
-                request(days)
-        assert deployment.store.exists(ref)
+        request = deployment.purge if execute else deployment.preview
+        with pytest.raises(PayloadLedgerError, match=r"retention period|supported calendar"):
+            request(days)
+        assert deployment.store.retrieve(ref) == canonical_json({"policy": 1}).encode()
+        with deployment.db.read_only_connection() as conn:
+            assert conn.scalar(select(runs_table.c.payloads_purged_at)) is None
+            assert conn.scalar(select(payload_retirements_table.c.retirement_id)) is None
+            assert conn.scalar(select(payload_permits_table.c.issuance_id)) is None
         assert _expired(deployment) == {("policy", ref)}
 
     @pytest.mark.parametrize("actor_id", ["", "a" * 129, "a\x00b"])
@@ -279,7 +284,7 @@ class TestPublicPurge:
         ref = run.row(0, {"actor": 1})
         _finish(deployment, run)
         with pytest.raises(PayloadLedgerError, match="actor"):
-            PurgeManager(deployment.db, deployment.store).purge_payloads(target=deployment.target, retention_days=0, actor_id=actor_id)
+            PurgeManager(deployment.db, deployment.store).purge_payloads(target=deployment.target, retention_days=1, actor_id=actor_id)
         assert deployment.store.exists(ref)
         assert _expired(deployment) == {("actor", ref)}
 
@@ -342,9 +347,10 @@ class TestPublicPurge:
         ref = run.row(0, {"recoverable": 1})
         run.finish(status)
         with deployment.db.write_connection() as conn:
-            conn.execute(runs_table.update().where(runs_table.c.run_id == "recoverable").values(completed_at=None))
-        assert not _expired(deployment, 0)
-        report = deployment.purge(0)
+            started = read_landscape_decision_time(conn) - timedelta(days=2)
+            conn.execute(runs_table.update().where(runs_table.c.run_id == "recoverable").values(started_at=started, completed_at=None))
+        assert not _expired(deployment, 1)
+        report = deployment.purge(1)
         assert report.complete and not _outcomes(report)
         assert deployment.store.exists(ref)
 

@@ -87,7 +87,8 @@ class RetentionLandscape:
         return RetentionRun(store, factory, leader)
 
     def preview(self, days: int) -> PurgeProjection:
-        return PurgeManager(self.db, self.store).preview(target=self.target, retention_days=days)
+        with self.target.launch(inspect_only=True) as active:
+            return PurgeManager(self.db, self.store).preview(active=active, retention_days=days)
 
     def purge(self, days: int) -> PurgePass:
         return PurgeManager(self.db, self.store).purge_payloads(target=self.target, retention_days=days, actor_id="retention-test")
