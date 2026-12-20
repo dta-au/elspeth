@@ -286,6 +286,8 @@ inspection records, not a substitute for exact `set_pipeline_arguments`.
 Named sources use the same routing semantics as the singular source without
 inline custody fields. `inline_blob` sits on `source` beside `options`, never
 inside it, and a source bound by `inline_blob` or `blob_id` authors no `path`.
+For `source.blob_id` and `source.inline_blob`, `null` means absent.
+Two non-null bindings are ambiguous and rejected.
 
 Use `source` only for the canonical single-source custody shape; use `sources`
 for plural named roots. Use stable, descriptive source/node/output ids. Edges

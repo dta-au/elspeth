@@ -1864,10 +1864,9 @@ class _SetPipelineNamedSourceModel(BaseModel):
 class _SetPipelineSourceModel(_SetPipelineNamedSourceModel):
     """Nested model for ``set_pipeline.source``.
 
-    Mirrors the JSON schema's ``source`` sub-object declared at
-    ``tools.py:949-1012``.  Required: ``plugin``, ``on_success`` (matching
-    the inner ``required: ["plugin", "on_success"]`` of the JSON schema).
-    All other fields are optional at the boundary; the runtime handler in
+    Mirrors the ``source`` schema in ``tools/sessions.py``. It requires
+    ``plugin``, ``on_success`` and ``on_validation_failure``.
+    All other fields are optional at the boundary. The runtime handler in
     :func:`_execute_set_pipeline` resolves them (``blob_id`` →
     :func:`_resolve_source_blob`; ``inline_blob`` →
     :func:`_prepare_blob_create`; ``options.path`` →
@@ -1895,15 +1894,10 @@ class _SetPipelineSourceModel(_SetPipelineNamedSourceModel):
 
     ``blob_id`` / ``inline_blob`` exclusivity
     ------------------------------------------
-    The JSON schema does NOT encode "exactly one of (blob_id, inline_blob)
-    or neither" (JSON Schema's ``oneOf`` is not used here); the handler at
-    :func:`_execute_set_pipeline` (``tools.py:4039``) rejects the
-    both-supplied case at runtime.  We deliberately do NOT replicate the
-    exclusivity at the Pydantic model layer — the handler's existing check
-    produces a recoverable ``_failure_result`` with a repair hint that the
-    LLM can act on, whereas a Pydantic-level rejection would surface as a
-    bare ARG_ERROR with no repair guidance.  Two channels for two failure
-    shapes (type vs semantic).
+    For each field, null means absent. Both may be absent.
+    ``build_set_pipeline_candidate`` rejects two non-null bindings with
+    ``source_binding_ambiguous``. Keeping this check in semantic admission
+    lets the LLM receive a repair hint instead of a bare ARG_ERROR.
     """
 
     blob_id: str | None = None

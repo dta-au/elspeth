@@ -2475,17 +2475,16 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                 "type": "object",
                 "additionalProperties": False,
                 "description": (
-                    "Source configuration. Use blob_id to bind an already uploaded session blob, or "
-                    "inline_blob to materialize user-provided literal data atomically with the pipeline. "
-                    "null carries NO meaning — it is not 'keep the existing source'. Every call must "
-                    "supply source or sources as a real object: on a full rebuild, re-supply the "
-                    "complete existing source block, including blob_id only when that block carries one."
+                    "Bind with blob_id or create a blob atomically with inline_blob. "
+                    "Two non-null bindings are ambiguous and rejected. Supply a source or sources object. "
+                    "A null source never preserves the current source. On rebuild, repeat the full source "
+                    "block including any existing blob_id."
                 ),
                 "properties": {
                     "plugin": {"type": "string"},
                     "blob_id": {
                         "type": ["string", "null"],
-                        "description": "Existing ready session blob ID to bind as this source (resolved exactly like set_source_from_blob).",
+                        "description": "Ready session blob ID as in set_source_from_blob. Here, null means absent.",
                     },
                     "options": {
                         "type": "object",
@@ -2511,7 +2510,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                     "inline_blob": {
                         "type": ["object", "null"],
                         "additionalProperties": False,
-                        "description": "Inline source content to create as a session blob before binding. Fields mirror create_blob.",
+                        "description": "Literal source data with create_blob fields. Here, null means absent.",
                         "properties": {
                             "filename": {"type": "string"},
                             "mime_type": {
