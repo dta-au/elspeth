@@ -4,12 +4,24 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import CheckConstraint, create_engine
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 
 from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, calls_table
 from tests.fixtures.landscape import make_recorder_with_run
+
+
+def test_wait_check_declares_the_numeric_type_reflected_by_each_store() -> None:
+    (wait_check,) = (
+        constraint
+        for constraint in calls_table.constraints
+        if isinstance(constraint, CheckConstraint) and constraint.name == "calls_limiter_wait_nonnegative"
+    )
+    condition = "limiter_wait_ms IS NULL OR limiter_wait_ms >= 0"
+    assert str(wait_check.sqltext.compile(dialect=sqlite.dialect())) == condition
+    assert str(wait_check.sqltext.compile(dialect=postgresql.dialect())) == condition + "::double precision"
 
 
 @pytest.mark.parametrize("missing", ["column", "check", "policy"])

@@ -1694,6 +1694,8 @@ def test_landscape_runtime_role_has_dml_but_no_ddl(postgres_engine: Engine) -> N
         "ALTER TABLE runs ALTER COLUMN config_hash SET DEFAULT 'changed'",
         "DROP INDEX ix_tokens_run_id; CREATE INDEX ix_tokens_run_id ON tokens (row_id)",
         "ALTER TABLE runs DROP CONSTRAINT ck_runs_openrouter_catalog_source",
+        "ALTER TABLE calls DROP CONSTRAINT calls_limiter_wait_nonnegative; "
+        "ALTER TABLE calls ADD CONSTRAINT calls_limiter_wait_nonnegative CHECK (limiter_wait_ms IS NULL OR limiter_wait_ms > 0)",
         "DROP INDEX ix_token_outcomes_terminal_unique; CREATE UNIQUE INDEX ix_token_outcomes_terminal_unique ON token_outcomes (token_id) WHERE completed = 0",
     ],
 )
