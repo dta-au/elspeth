@@ -86,8 +86,10 @@ def transition_digest(
 
     with conn.begin_nested():
         if expected is None:
-            result = conn.execute(
-                payload_digests_table.insert().values(
+            # INSERT rowcount is driver-dependent. Count the returned keys instead.
+            inserted = conn.execute(
+                payload_digests_table.insert()
+                .values(
                     namespace=binding.namespace,
                     sha256=sha256,
                     state=version.state,
@@ -95,7 +97,10 @@ def transition_digest(
                     byte_receipt=byte_receipt,
                     protection_hint=protection_hint,
                 )
-            )
+                .returning(payload_digests_table.c.namespace, payload_digests_table.c.sha256)
+            ).all()
+            if len(inserted) != 1:
+                raise PayloadTransitionError("payload transition requires exactly one matching digest")
         else:
             result = conn.execute(
                 payload_digests_table.update()
@@ -112,8 +117,8 @@ def transition_digest(
                     protection_hint=protection_hint,
                 )
             )
-        if result.rowcount != 1:
-            raise PayloadTransitionError("payload transition requires exactly one matching digest")
+            if result.rowcount != 1:
+                raise PayloadTransitionError("payload transition requires exactly one matching digest")
         evidence = json.dumps(
             {
                 "prior_state": expected.state if expected is not None else None,
@@ -125,9 +130,11 @@ def transition_digest(
             },
             sort_keys=True,
         )
+        event_id = uuid4().hex
         decision = conn.execute(
-            payload_audit_events_table.insert().values(
-                event_id=uuid4().hex,
+            payload_audit_events_table.insert()
+            .values(
+                event_id=event_id,
                 namespace=binding.namespace,
                 sha256=sha256,
                 event_kind=PayloadAuditEventKind.DECISION,
@@ -136,7 +143,9 @@ def transition_digest(
                 recorded_at=read_landscape_decision_time(conn),
                 evidence_json=evidence,
             )
+            .returning(payload_audit_events_table.c.event_id)
         )
-        if decision.rowcount != 1:
+        decision_ids = decision.scalars().all()
+        if len(decision_ids) != 1 or decision_ids[0] != event_id:
             raise PayloadTransitionError("payload transition requires exactly one decision")
     return version

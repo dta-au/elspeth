@@ -835,7 +835,8 @@ _EXPECTED_DML_COUNT = 172
 # fenced_item_transaction's token_work_items update moves 604cf90ec1a6c2d4 ->
 # b9c5b2e0c7e8f6e8. Measured by the gate's scanner against git archives of
 # 9ef3350d9 and the fence change: one moved, no arrivals/departures, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "05231431d86730b41fac511beb3a045adb68aa63c8881cc90a7965f590923b25"
+# R5: payload ledger inserts return their rows: 1811b09f958e34f2 -> 03debe906aee5bdb, 4898eabe866f536f -> 449bb387244ecc43.
+_EXPECTED_DML_INVENTORY_SHA256 = "f82e79f7174116a9f9582a1400826d5355c04c0e4cbe265b9c4c67b422cce8cd"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),

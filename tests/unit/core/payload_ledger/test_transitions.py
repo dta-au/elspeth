@@ -29,6 +29,12 @@ def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
 
 
 @pytest.fixture
+def ignore_digest_insert(ledger_db: LandscapeDB) -> None:
+    with ledger_db.write_connection() as conn:
+        conn.exec_driver_sql("CREATE TRIGGER ignore_digest BEFORE INSERT ON payload_digests BEGIN SELECT RAISE(IGNORE); END")
+
+
+@pytest.fixture
 def ignore_decision_insert(ledger_db: LandscapeDB) -> None:
     with ledger_db.write_connection() as conn:
         conn.exec_driver_sql(
@@ -424,6 +430,20 @@ class TransitionCases:
                 (after, "writer-24"),
             ]
         assert_ready(ledger_db, binding.root, binding)
+
+    @pytest.mark.usefixtures("ignore_digest_insert")
+    def test_zero_digest_insert(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """NEGATIVE CONTROL for refusal before a decision on a zero-row digest insert without a database exception."""
+        from elspeth.core.payload_ledger.transitions import PayloadTransitionError
+
+        binding = _prepare(ledger_db, tmp_path / "payloads", None)
+        with ledger_db.write_connection() as conn:
+            writes = _writes(conn)
+            with pytest.raises(PayloadTransitionError) as error:
+                _apply(conn, binding, None)
+            assert type(error.value) is PayloadTransitionError
+            assert writes == ["insert payload_digests"]
+        _assert_unchanged(ledger_db, binding, None)
 
     @pytest.mark.usefixtures("ignore_decision_insert")
     def test_zero_decisions(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
