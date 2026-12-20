@@ -292,6 +292,9 @@ def fingerprint_headers(
     return result
 
 
+NOT_RETAINED_NON_ASCII_HEADER_VALUE = "<not-retained-non-ascii-header-value>"
+
+
 def filter_response_headers(headers: dict[str, str], *, honor_development_mode: bool = True) -> dict[str, str]:
     """Filter out sensitive response headers from audit recording.
 

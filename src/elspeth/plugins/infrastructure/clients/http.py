@@ -66,6 +66,7 @@ from elspeth.plugins.infrastructure.clients.deadline import (
     deadline_bound_client,
     http_deadline_scope,
 )
+from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     filter_response_headers as _filter_response_headers,
 )
@@ -450,7 +451,12 @@ class AuditedHTTPClient(AuditedClientBase):
         )
 
     def _filter_response_headers(self, headers: dict[str, str]) -> dict[str, str]:
-        return _filter_response_headers(headers, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC)
+        # h11 admits only ASCII token names, including for headers we exclude.
+        if any(not name.isascii() for name in headers):
+            raise contract_errors.FrameworkBugError("HTTP transport returned a non-ASCII response header name")
+        filtered = _filter_response_headers(headers, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC)
+        # Replay cannot recover the wire encoding from a decoded string.
+        return {name: value if value.isascii() else NOT_RETAINED_NON_ASCII_HEADER_VALUE for name, value in filtered.items()}
 
     def _record_call(
         self,
@@ -1399,17 +1405,20 @@ class AuditedHTTPClient(AuditedClientBase):
                 ),
             )
 
-        # Reconstruct from bounded decoded bytes without the old wire encoding
-        # headers, so callers cannot accidentally decompress the content twice.
-        decoded_headers = httpx.Headers(
-            [(key, value) for key, value in response.headers.multi_items() if key.lower() not in ("content-encoding", "content-length")]
-        )
         return httpx.Response(
             response.status_code,
-            headers=decoded_headers,
+            headers=self._decoded_body_headers(response),
             content=b"".join(chunks),
             request=response.request,
             extensions=response.extensions,
+        )
+
+    @staticmethod
+    def _decoded_body_headers(response: httpx.Response) -> httpx.Headers:
+        # The body is already decoded. Keep unrelated wire bytes intact until
+        # classification instead of asking httpx to encode decoded text as ASCII.
+        return httpx.Headers(
+            [(key, value) for key, value in response.headers.raw if key.lower() not in (b"content-encoding", b"content-length")]
         )
 
     def _consume_policy_response(self, response: httpx.Response, *, deadline: HTTPDeadline) -> httpx.Response:
@@ -1527,12 +1536,9 @@ class AuditedHTTPClient(AuditedClientBase):
                 decoded_body=evidence,
             )
             raise HTTPPolicyError(failure, response_payload=payload)
-        headers = httpx.Headers(
-            [(key, value) for key, value in response.headers.multi_items() if key.lower() not in {"content-encoding", "content-length"}]
-        )
         return httpx.Response(
             response.status_code,
-            headers=headers,
+            headers=self._decoded_body_headers(response),
             content=bytes(captured),
             request=response.request,
             extensions={**response.extensions, "elspeth_decoded_body": evidence, "elspeth_http_deadline": deadline},
