@@ -15,9 +15,9 @@ from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.row_data import CallDataState
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.row_data import CallDataState
 from elspeth.core.landscape.schema import call_verifications_table, calls_table, runs_table
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.helpers.state_engine import capture_state_engine_image

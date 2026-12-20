@@ -2926,10 +2926,16 @@ Keep the original table name in sink settings. In artifact locations,
 `db+quoted://sales%402026@sqlite:///out.db`. Decode the table component
 once for `db+quoted://`. The artifact metadata retains the original name.
 
-### Landscape schema epoch 52
+### Landscape schema epoch 53
 
-Epoch 52 records the [rate limit policy](#rate-limit-settings) in
-`runs.rate_limit_policy_json`, separate from `settings_json` and `config_hash`.
+Epoch 53 adds the payload ledger. A Landscape database and its payload
+store form a pair. For a fresh installation choose an empty payload
+directory, including when the previous installation used the default
+`.elspeth/payloads`. A populated directory without a matching store
+identity cannot be reused.
+
+The [rate limit policy](#rate-limit-settings) introduced in epoch 52 remains
+in `runs.rate_limit_policy_json`, separate from `settings_json` and `config_hash`.
 This required field captures the policy in force at run start, including for
 Web runs where the operator supplies it. The policy records `enabled`, the
 default rate and wait cap, `persistence_enabled` and configured services.
@@ -2944,11 +2950,12 @@ before dispatch has no provider latency. A call with rate limiting disabled
 has no measured wait. Replay uses archived timings without acquiring
 capacity. Verify records fresh timings for live calls.
 
-This release refuses earlier Landscape stores, including epoch 51. Preserve
-each store with its compatible application. Provision an explicitly new,
-object-free target for a fresh installation. There is no in-place upgrade.
+This release refuses earlier Landscape stores, including epochs 51 and 52.
+Preserve each database, its payload store and its compatible application.
+Provision an explicitly new, object-free target for a fresh installation.
+There is no in-place upgrade.
 Do not delete, recreate, restamp or downgrade an existing store, or roll an
-older application back over an epoch-52 store. PostgreSQL schema-owner and
+older application back over an epoch-53 store. PostgreSQL schema-owner and
 runtime/DML roles remain separate.
 
 #### Earlier Landscape schema epochs (26 to 51)
@@ -3129,7 +3136,7 @@ compatibility record rather than relying on a structural probe alone.
 `audit-export-v4` includes the decoded `rate_limit_policy` object on the run
 record. Both operation and state call records contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-52). The extra fields change record hashes.
+columns](#landscape-schema-epoch-53). The extra fields change record hashes.
 Use the earlier application to finish pending exports and verify archived
 bundles. This release refuses `audit-export-v3` settings, bundles and pending
 exports. For new runs, remove an explicit `landscape.export.serialization_version`
@@ -3392,7 +3399,7 @@ Rate limits apply per-service across all uses in a pipeline. For example, if you
 The CLI announces the defaults and service count at run start when rate
 limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
 summary in the `run_started` event.
-See [Landscape](#landscape-schema-epoch-52) for the complete policy.
+See [Landscape](#landscape-schema-epoch-53) for the complete policy.
 
 The request timeout covers the provider call. Waiting for capacity can
 extend wall time beyond that timeout. A run shutdown interrupts a pending
@@ -3833,12 +3840,15 @@ because unread source rows may exist. In that case, start a fresh run. See
 
 ## Payload Store Settings
 
-Configure storage for large binary payloads.
+Configure storage for large binary payloads. When upgrading to 0.8.21,
+provision a new payload directory with the [new Landscape
+database](#landscape-schema-epoch-53). Preserve the old pair together.
 
 ```yaml
 payload_store:
   backend: filesystem
   base_path: .elspeth/payloads
+  shared: false
   retention_days: 90
 ```
 
@@ -3846,6 +3856,7 @@ payload_store:
 |-------|------|---------|-------------|
 | `backend` | string | `filesystem` | Storage backend |
 | `base_path` | path | `.elspeth/payloads` | Base path for filesystem backend |
+| `shared` | boolean | `false` | Set to `true` for a shared mount or if local visibility is uncertain. The CLI retries missing payload reads for a bounded interval and reports unresolved visibility as temporary. This setting grants no deletion authority. |
 | `retention_days` | int | `90` | Payload retention in days. Accepted, but has no effect in this release: payload purge is not available, so stored payloads are kept. |
 
 ---
@@ -4059,6 +4070,7 @@ rate_limit:
 payload_store:
   backend: filesystem
   base_path: .elspeth/payloads
+  shared: false
   retention_days: 90
 
 telemetry:

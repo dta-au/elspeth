@@ -52,8 +52,10 @@ _FILES = frozenset(
         "TemporaryDirectory",
     ]
 )
-_STORES = frozenset(["store", "retrieve", "retrieve_bounded", "read_output", "restore_output"])
-_FACTORIES = frozenset(["FilesystemPayloadStore", "SourceBoundPayloadStore", "PayloadStoreReadRepository"])
+_STORES = frozenset(["store", "store_as", "retrieve", "retrieve_bounded", "read_held", "read_output", "restore_output"])
+_FACTORIES = frozenset(
+    ["FilesystemPayloadStore", "SourceBoundPayloadStore", "PayloadStoreReadRepository", "LedgerStore", "PayloadIssuer", "RunPayloadStore"]
+)
 _ROUTES = frozenset(
     [
         "_open_payload_parent",
@@ -89,6 +91,21 @@ _ROUTES = frozenset(
         "BlobReplacementCoordinator",
         "retrieve_share_payload",
         "provision_payload_root",
+        "acquire_many",
+        "claim_on",
+        "seal_on",
+        "verify_member",
+        "repair_member",
+        "_install",
+        "publish_on",
+        "publish_staging_on",
+        "cleanup_temp",
+        "open_epoch_on",
+        "issue_on",
+        "confirm_issuance_on",
+        "_confirm_active",
+        "settle_on",
+        "retry_on",
         "_verify_bound_files",
         "_publish_file",
         "_remove_regular_temp",
@@ -189,6 +206,10 @@ def _sites(node: ast.AST, scope: str, parent: ast.AST, aliases: dict[str, str]) 
             yield scope, "alias", ast.unparse(node)
     if isinstance(node, ast.Call):
         name = aliases.get(node.func.id, node.func.id) if isinstance(node.func, ast.Name) else _leaf(node.func)
+        # Dispatch is also a common data field. Track invocations separately
+        # from the issuer, its confirmation and each terminal filesystem effect.
+        if name == "dispatch":
+            yield scope, "route", ast.unparse(node)
         for index, arg in enumerate(node.args):
             if _capability(arg):
                 yield scope, "argument", f"{ast.unparse(node.func)}[{index}] = {ast.unparse(arg)}"

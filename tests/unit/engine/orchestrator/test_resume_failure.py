@@ -144,6 +144,7 @@ def _insert_failed_run(db: LandscapeDB, run_id: str) -> None:
     tests must persist the run they resume — a missing or non-resumable run
     is now refused at entry with NonResumableRunError.
     """
+    from elspeth.contracts.payload_identity import PayloadRunMode
     from elspeth.core.landscape.schema import runs_table
 
     with db.write_connection() as conn:
@@ -156,6 +157,7 @@ def _insert_failed_run(db: LandscapeDB, run_id: str) -> None:
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version=CANONICAL_VERSION,
                 status=RunStatus.FAILED,
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",
             )
@@ -524,7 +526,7 @@ class TestResumeFinalizesAsFailed:
         # Create mock config and graph
         config = MagicMock(spec=PipelineConfig)
         graph = MagicMock(spec=ExecutionGraph)
-        payload_store = MagicMock(spec=PayloadStore)
+        payload_store = MockPayloadStore()
         settings = MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None)
 
         # Mock factory to capture finalize_run calls

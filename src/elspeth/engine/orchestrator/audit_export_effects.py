@@ -326,6 +326,7 @@ def prepare_audit_export_snapshot(
     content_store: AuditExportContentStore,
     content_store_resolver: AuditExportContentStoreResolver | None = None,
     repository: AuditExportSnapshotRepository | None = None,
+    check_export_authority: Callable[[], None] | None = None,
 ) -> SinkEffectAuditExportSnapshotInput:
     """Reuse or durably materialize one immutable export snapshot winner.
 
@@ -363,6 +364,8 @@ def prepare_audit_export_snapshot(
     witness: AuditExportTerminalWitness | None = None
     spool: BinaryIO | None = None
     try:
+        if check_export_authority is not None:
+            check_export_authority()
         with open_export_read_transaction(db.engine) as read_model:
             if snapshots.has_unsupported_version_for_run(read_model.connection, run_id):
                 raise ValueError("audit-export lineage contains unsupported exporter_version")
@@ -414,6 +417,7 @@ def prepare_audit_export_snapshot(
                 limits=_read_limits(config),
                 signed_manifest_verifier=verifier,
                 record_signature_verifier=record_verifier,
+                check_export_authority=check_export_authority,
             )
 
         assert bundle is not None and witness is not None and spool is not None
@@ -432,10 +436,19 @@ def prepare_audit_export_snapshot(
         if spool is not None:
             _contain_cleanup_failure(spool.close, "spool close after derivation failure", pending_exc=primary_exc)
         raise
+
+    def mark_orphans() -> None:
+        if check_export_authority is not None:
+            check_export_authority()
+        content_store.mark_candidate_orphans(candidate_id, descriptors)
+
     try:
         for descriptor, (offset, size) in zip(descriptors, offsets, strict=True):
+            content = _read_spooled(spool, offset, size)
+            if check_export_authority is not None:
+                check_export_authority()
             observed_ref = content_store.put_immutable(
-                _read_spooled(spool, offset, size),
+                content,
                 candidate_id=candidate_id,
                 object_kind=descriptor.object_kind,
             )
@@ -456,17 +469,20 @@ def prepare_audit_export_snapshot(
             limits=_read_limits(config),
             signed_manifest_verifier=verifier,
             record_signature_verifier=record_verifier,
+            check_export_authority=check_export_authority,
         )
         # The lineage lock, the signer-rotation recheck and the CAS insert all
         # run inside the repository's leader-fenced transaction (ADR-048 §2),
         # so no raw write connection is opened here.
+        if check_export_authority is not None:
+            check_export_authority()
         registration = snapshots.register_verified_candidate(
             verified,
             coordination_token=coordination_token,
             assert_signer_rotation_allowed=_assert_signer_rotation_allowed,
         )
         if not registration.inserted:
-            content_store.mark_candidate_orphans(candidate_id, descriptors)
+            mark_orphans()
         winner = registration.winner
     except BaseException as primary_exc:
         # The primary export, cancellation, or process-control exception is
@@ -474,7 +490,7 @@ def prepare_audit_export_snapshot(
         # substituted. Tier-1 cleanup failures retain their crash priority.
         try:
             _contain_cleanup_failure(
-                lambda: content_store.mark_candidate_orphans(candidate_id, descriptors),
+                mark_orphans,
                 f"orphan marking for candidate {candidate_id}",
                 pending_exc=primary_exc,
             )
@@ -500,6 +516,7 @@ def prepare_audit_export_snapshot(
         limits=_read_limits(config),
         signed_manifest_verifier=verifier,
         record_signature_verifier=record_verifier,
+        check_export_authority=check_export_authority,
     )
 
 
@@ -517,6 +534,7 @@ def execute_audit_export_effect(
     clock: Clock = DEFAULT_CLOCK,
     sleep: Callable[[float], None] | None = None,
     poll_interval: float = 0.5,
+    check_export_authority: Callable[[], None] | None = None,
 ) -> SinkEffectFinalizationResult:
     """Reserve and execute one zero-member audit-export snapshot effect.
 
@@ -554,8 +572,11 @@ def execute_audit_export_effect(
         clock=clock,
         sleep=sleep,
         poll_interval=poll_interval,
+        check_coordination_latch=check_export_authority,
     )
     # Capability preflight owns structural validation of the delayed adapter.
+    if check_export_authority is not None:
+        check_export_authority()
     return coordinator.execute_with_lease_wait(request, cast(Any, sink))
 
 

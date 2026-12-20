@@ -1,0 +1,363 @@
+"""Private, holder-bound payload acquisition. A digest alone never grants a read."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from dataclasses import dataclass, field, replace
+from functools import partial
+from time import monotonic
+from uuid import uuid4
+
+from sqlalchemy import Connection, select
+
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.payload_admission import ClaimRequest, PendingAttempt, SealedAttempt, VerifiedMember
+from elspeth.contracts.payload_identity import (
+    PayloadAttemptError,
+    PayloadAuthority,
+    PayloadAuthorityError,
+    PayloadBinding,
+    PayloadHolderKind,
+    PayloadLedgerError,
+    PayloadRunMode,
+    _validate_id,
+)
+from elspeth.contracts.payload_policy import ArbitrationLimits, ReopenPolicy
+from elspeth.contracts.payload_store import IntegrityError
+from elspeth.contracts.run_start import RunStartPermitBinding
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.journal import defer_journal_delivery
+from elspeth.core.landscape.run_coordination_repository import verify_and_extend_leader_fence, verify_membership_fence
+from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
+from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, PayloadAttemptState, PayloadHolderState, PayloadProvisioningState
+from elspeth.core.landscape.schema import operations_table as operations
+from elspeth.core.landscape.schema import payload_attempts_table as attempts
+from elspeth.core.landscape.schema import payload_holders_table as holders
+from elspeth.core.landscape.schema import payload_namespaces_table as namespaces
+from elspeth.core.landscape.schema import run_coordination_table as seats
+from elspeth.core.landscape.schema import run_start_admissions_table as permits
+from elspeth.core.landscape.schema import run_workers_table as workers
+from elspeth.core.landscape.schema import runs_table as runs
+from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
+from elspeth.core.payload_ledger import discrepancy, files, liveness
+from elspeth.core.payload_ledger.admission import resolve_run_authority_on
+from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadDeadlineError, _transaction, arbitrate
+from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, seal_on
+from elspeth.core.payload_ledger.authority import member_current_on, require_authority_on
+from elspeth.core.payload_ledger.durability import durable_transaction
+from elspeth.core.payload_ledger.liveness import LockMode, NestedAcquisitionError
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerStore:
+    """One staging reservation or active RUN. Never a bearer token or digest cache."""
+
+    db: LandscapeDB
+    binding: PayloadBinding
+    authority: PayloadAuthority
+    limits: ArbitrationLimits = field(kw_only=True)
+    reopen_policy: ReopenPolicy = field(kw_only=True)
+    max_members: int = field(kw_only=True)
+    prepared_permit: RunStartPermitBinding | None = field(default=None, kw_only=True)
+    window_seconds: float = field(default=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, kw_only=True)
+    open_operation_id: str | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.db, LandscapeDB)
+            or not isinstance(self.binding, PayloadBinding)
+            or not isinstance(self.authority, PayloadAuthority)
+            or not isinstance(self.limits, ArbitrationLimits)
+            or not isinstance(self.reopen_policy, ReopenPolicy)
+            or type(self.max_members) is not int
+            or self.max_members < 1
+        ):
+            raise PayloadLedgerError("Expected a bound payload writer and explicit acquisition limits")
+        if type(self.window_seconds) not in (int, float) or not 0 < self.window_seconds < math.inf:
+            raise PayloadLedgerError("Expected a finite positive leader window")
+        if self.prepared_permit is not None and (
+            self.authority.token is None
+            or type(self.prepared_permit) is not RunStartPermitBinding
+            or self.prepared_permit.run_id != self.authority.token.run_id
+        ):
+            raise PayloadAuthorityError("Prepared payload access requires the matching RUN")
+
+        if self.open_operation_id is not None:
+            _validate_id(self.open_operation_id, 64)
+            if self.authority.token is None:
+                raise PayloadAuthorityError("Operation outputs require an active RUN")
+
+    def _authorize(self, conn: Connection, *, admitting: bool = False) -> None:
+        """The first deciding DML on an active RUN fences its own worker scope."""
+        if self.authority.member_token is not None:
+            verify_membership_fence(conn, member_token=self.authority.member_token, verb="payload_acquisition")
+            require_authority_on(conn, self.binding, self.authority)
+            return
+        token = self.authority.token
+        if token is not None:
+            verify_and_extend_leader_fence(conn, token=token, window_seconds=self.window_seconds, verb="payload_acquisition")
+            if admitting and self.open_operation_id is not None:
+                # Lock the operation after the seat and before the namespace.
+                # Receipt verification happens later. The owning transaction
+                # still compares and completes the open operation atomically.
+                op = operations.c
+                current = conn.scalar(
+                    select(op.operation_id)
+                    .where(op.operation_id == self.open_operation_id, op.run_id == token.run_id, op.status == "open")
+                    .with_for_update()
+                )
+                if current != self.open_operation_id:
+                    raise PayloadAuthorityError("Output acquisition requires the RUN's open operation")
+            actual = resolve_run_authority_on(conn, self.binding, token=token, prepared_permit=self.prepared_permit)
+            if actual != self.authority:
+                raise PayloadAuthorityError("RUN authority changed before payload acquisition")
+        else:
+            require_authority_on(conn, self.binding, self.authority)
+            if not self._current_on(conn):
+                raise PayloadAuthorityError("Payload acquisition requires a live staging reservation")
+
+    def _current_on(self, conn: Connection) -> bool:
+        """Sample current authority on readback, without taking a new seat."""
+        if self.authority.member_token is not None:
+            return member_current_on(conn, self.binding, self.authority)
+        h = holders.c
+        key = self.authority.holder
+        identity = select(h.generation).where(
+            h.namespace == self.binding.namespace,
+            h.kind == key.kind,
+            h.holder_id == key.holder_id,
+            h.generation == key.generation,
+            h.reservation_id == self.authority.reservation_id,
+        )
+        token = self.authority.token
+        if token is None:
+            live = identity.where(
+                h.state == PayloadHolderState.STAGING,
+                h.owner_id == self.authority.worker_id,
+                h.expires_at > read_landscape_decision_time(conn),
+            )
+            if key.kind is PayloadHolderKind.RUN:
+                live = live.where(~select(runs.c.run_id).where(runs.c.run_id == key.holder_id).exists())
+        else:
+            r, seat, worker, permit = runs.c, seats.c, workers.c, permits.c
+            live = (
+                identity.join(runs, (r.run_id == h.holder_id) & (r.payload_holder_kind == h.kind) & (r.payload_generation == h.generation))
+                .join(seats, seat.run_id == r.run_id)
+                .join(workers, (worker.run_id == r.run_id) & (worker.worker_id == seat.leader_worker_id))
+                .where(
+                    h.state == PayloadHolderState.ACTIVE,
+                    h.expires_at.is_(None),
+                    r.payload_mode == PayloadRunMode.RUNNABLE,
+                    r.status == RunStatus.RUNNING,
+                    r.completed_at.is_(None),
+                    r.payloads_purged_at.is_(None),
+                    seat.leader_epoch == token.leader_epoch,
+                    seat.leader_worker_id == token.worker_id,
+                    worker.role == "leader",
+                    worker.status == "active",
+                )
+            )
+            prepared = select(permit.run_id).where(permit.run_id == token.run_id, permit.state == RunStartAdmissionState.PREPARED)
+            if self.prepared_permit is None:
+                live = live.where(~prepared.exists())
+            else:
+                expected = self.prepared_permit
+                live = live.where(
+                    prepared.where(
+                        permit.permit_id == expected.permit_id,
+                        permit.permit_epoch == expected.permit_epoch,
+                        permit.subject_hash == expected.subject_hash,
+                    ).exists()
+                )
+        return conn.scalar(live) == key.generation
+
+    def _matches(self, conn: Connection, attempt: PendingAttempt | SealedAttempt) -> bool:
+        return attempt.authority == self.authority and matches_attempt_on(conn, self.binding, attempt) and self._current_on(conn)
+
+    def acquire(self, content: bytes, *, deadline: float) -> SealedAttempt:
+        return self.acquire_many(supplied=(content,), adopt=(), deadline=deadline)
+
+    def adopt(self, sha256: str, *, deadline: float) -> SealedAttempt:
+        return self.acquire_many(supplied=(), adopt=(sha256,), deadline=deadline)
+
+    def acquire_many(self, *, supplied: tuple[bytes, ...], adopt: tuple[str, ...], deadline: float) -> SealedAttempt:
+        """Claim the complete bounded manifest once before verifying any member."""
+        require_no_active_transaction(self.db.engine)
+        if type(supplied) is not tuple or type(adopt) is not tuple or not 1 <= len(supplied) + len(adopt) <= self.max_members:
+            raise PayloadAttemptError("Expected a nonempty bounded payload acquisition")
+        contents: dict[str, bytes | None] = {}
+        for key in adopt:
+            contents[ClaimRequest(key, False).sha256] = None
+        for payload in supplied:
+            if type(payload) is not bytes:
+                raise PayloadAttemptError("Expected immutable payload bytes")
+            key = hashlib.sha256(payload).hexdigest()
+            if key in contents and contents[key] != payload:
+                raise PayloadAttemptError("Conflicting payload supply declarations")
+            contents[key] = payload
+        requests = tuple(ClaimRequest(key, content is not None) for key, content in contents.items())
+        with arbitrate(self.db, self.binding, LockMode.SHARED, limits=self.limits, deadline=deadline) as scope:
+            observations: dict[str, files.PayloadObservation] = {}
+            while True:
+                pending = self._claim(scope, requests)
+                verified: list[VerifiedMember] = []
+                repairs: list[files.VerifiedRepair] = []
+                misses: dict[str, files.PayloadObservation] = {}
+                first_miss: files.MissingPayloadError | files.PayloadUnavailableError | None = None
+                try:
+                    for member in pending.members:
+                        key = member.sha256
+                        data = contents[key]
+                        policy = self._reopen(deadline)
+                        if key in observations:
+                            if data is None:
+                                raise PayloadAttemptError("Cannot repair a borrowed payload")
+                            observation = observations[key]
+                            repair = files.repair_member(
+                                self.binding,
+                                pending,
+                                member,
+                                content=data,
+                                observation=observation,
+                                event_id=observation.event_id,
+                                policy=policy,
+                            )
+                            repairs.append(repair)
+                            verified.append(repair.verified)
+                            continue
+                        try:
+                            verified.append(files.verify_member(self.binding, pending, member, content=data, policy=policy))
+                        except (files.MissingPayloadError, files.PayloadUnavailableError) as exc:
+                            if exc.observation is None:
+                                raise
+                            misses[key] = exc.observation
+                            if first_miss is None:
+                                first_miss = exc
+                except (PayloadLedgerError, IntegrityError):
+                    self._abort(scope, pending, tuple(misses.values()))
+                    raise
+                if first_miss is None:
+                    return self._seal(scope, pending, tuple(verified), observations, repairs)
+                self._abort(scope, pending, tuple(misses.values()))
+                # At most one fresh attempt. A second miss or an unsupplied
+                # member cannot authorize a further installation.
+                if observations or any(contents[key] is None for key in misses):
+                    raise first_miss
+                observations = misses
+
+    def _reopen(self, deadline: float) -> ReopenPolicy:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise PayloadDeadlineError("Payload acquisition budget exhausted before verification")
+        return replace(self.reopen_policy, budget_seconds=min(remaining, self.reopen_policy.budget_seconds))
+
+    def _claim(self, scope: ArbitrationScope, requests: tuple[ClaimRequest, ...]) -> PendingAttempt:
+        def committed(conn: Connection) -> bool:
+            return self._matches(conn, pending)
+
+        with durable_transaction(
+            self.db, transaction=partial(scope.transaction, before_binding=partial(self._authorize, admitting=True)), confirm=committed
+        ) as conn:
+            pending = claim_on(conn, self.binding, self.authority, attempt_id=uuid4().hex, members=requests)
+        return pending
+
+    def _seal(
+        self,
+        scope: ArbitrationScope,
+        pending: PendingAttempt,
+        verified: tuple[VerifiedMember, ...],
+        observations: dict[str, files.PayloadObservation],
+        repairs: list[files.VerifiedRepair],
+    ) -> SealedAttempt:
+        def committed(conn: Connection) -> bool:
+            return self._matches(conn, sealed) and all(
+                discrepancy.matches_repair_on(conn, self.binding, observations[proof.verified.sha256], sealed, proof=proof)
+                for proof in repairs
+            )
+
+        with durable_transaction(
+            self.db, transaction=partial(scope.transaction, before_binding=self._authorize), confirm=committed
+        ) as conn:
+            sealed = seal_on(conn, self.binding, pending, verified=verified)
+            for proof in repairs:
+                discrepancy.record_repair_on(conn, self.binding, observations[proof.verified.sha256], sealed, proof=proof)
+        return sealed
+
+    def _abort(self, scope: ArbitrationScope, pending: PendingAttempt, observations: tuple[files.PayloadObservation, ...]) -> None:
+        disposition = uuid4().hex
+
+        def committed(conn: Connection) -> bool:
+            a, h, n = attempts.c, holders.c, namespaces.c
+            key = self.authority.holder
+            aborted = conn.scalar(
+                select(a.disposition_id)
+                .join_from(attempts, holders, (a.kind == h.kind) & (a.holder_id == h.holder_id) & (a.generation == h.generation))
+                .join(namespaces, h.namespace == n.namespace)
+                .where(
+                    n.schema_epoch == SQLITE_SCHEMA_EPOCH,
+                    n.state == PayloadProvisioningState.READY,
+                    n.store_id == self.binding.store_id,
+                    n.root_id == self.binding.root_id,
+                    h.namespace == a.namespace,
+                    h.reservation_id == self.authority.reservation_id,
+                    a.namespace == self.binding.namespace,
+                    a.attempt_id == pending.attempt_id,
+                    a.kind == key.kind,
+                    a.holder_id == key.holder_id,
+                    a.generation == key.generation,
+                    a.worker_id == self.authority.worker_id,
+                    a.seat_epoch == self.authority.seat_epoch,
+                    a.state == PayloadAttemptState.INVALIDATED,
+                    a.disposition_id == disposition,
+                )
+            )
+            return aborted == disposition and all(discrepancy.matches_observation_on(conn, self.binding, item) for item in observations)
+
+        with durable_transaction(
+            self.db, transaction=partial(scope.transaction, before_binding=self._authorize), confirm=committed
+        ) as conn:
+            for item in observations:
+                discrepancy.observe_on(conn, self.binding, pending, item)
+            abort_on(conn, self.binding, pending, disposition_id=disposition)
+
+    def _check_hold(self, sealed: SealedAttempt) -> None:
+        with self.db.read_only_connection() as conn:
+            if not self._matches(conn, sealed):
+                raise PayloadAttemptError("No matching live payload seal")
+
+    def read_held(self, sealed: SealedAttempt, sha256: str, *, max_bytes: int | None = None) -> bytes | None:
+        """Read under an independently confirmed hold. Never acquire a file lock here."""
+        require_no_active_transaction(self.db.engine)
+        if liveness._active.get():
+            raise NestedAcquisitionError("held read inside a payload acquisition")
+        if not isinstance(sealed, SealedAttempt) or len(sealed.members) > self.max_members or type(sha256) is not str:
+            raise PayloadAttemptError("Expected a bounded sealed payload attempt")
+        member = next((item for item in sealed.members if item.sha256 == sha256), None)
+        if member is None:
+            raise PayloadAttemptError("Digest is not a member of the supplied payload seal")
+        self._check_hold(sealed)
+        try:
+            content = files.read_held(self.binding, member, policy=self.reopen_policy, max_bytes=max_bytes)
+        except (files.MissingPayloadError, files.PayloadUnavailableError) as exc:
+            if exc.observation is not None:
+                self._record_miss(sealed, exc.observation)
+            raise
+        self._check_hold(sealed)
+        return content
+
+    def _record_miss(self, sealed: SealedAttempt, observation: files.PayloadObservation) -> None:
+        deadline = monotonic() + self.limits.statement_timeout_ms / 1000
+        opener = partial(_transaction, self.db, self.limits, deadline)
+        with (
+            defer_journal_delivery(self.db.engine),
+            durable_transaction(
+                self.db,
+                transaction=opener,
+                confirm=partial(discrepancy.matches_observation_on, binding=self.binding, observation=observation),
+            ) as conn,
+        ):
+            self._authorize(conn)
+            discrepancy.observe_on(conn, self.binding, sealed, observation)

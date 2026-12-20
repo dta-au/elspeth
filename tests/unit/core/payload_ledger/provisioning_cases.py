@@ -29,12 +29,13 @@ from sqlalchemy import Select, event, literal, select
 from sqlalchemy.engine import Connection, Result
 from sqlalchemy.sql import Executable
 
+from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, PayloadProvisioningState
 from elspeth.core.landscape.schema import payload_namespaces_table as namespaces
 from elspeth.core.landscape.schema import payload_store_identity_table as stores
 from elspeth.core.payload_ledger import provisioning
-from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadBindingError, PayloadLedgerError, recheck_payload_binding
+from elspeth.core.payload_ledger.binding import PayloadBindingError, recheck_payload_binding
 from elspeth.core.payload_ledger.provisioning import (
     PayloadIdentityCorruptError,
     PayloadProvisioningError,

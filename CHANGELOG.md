@@ -17,8 +17,8 @@ store, Composer conversations with tool calls recorded by an earlier release
 cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
-Payload purge is not available in this release. The session epoch moves to 81
-and the Landscape epoch moves to 52. Preserve both old stores with the
+Payload purge is not available in this release. The session epoch moves to 82
+and the Landscape epoch moves to 53. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
 across a release is not supported; finish or abandon interrupted runs before
@@ -27,17 +27,28 @@ or an image.
 
 ### Upgrade notes
 
-- **Sessions epoch 81 and Landscape epoch 52.** Sessions epoch 81 adds two
-  indexed keys for replaying private Composer evidence. It retains the Composer
-  tool effect receipt table (`composer_tool_effect_receipts`) introduced in
-  epoch 80. ELSPETH refuses Sessions stores from earlier releases on open.
-  It also refuses epoch-80 stores from earlier 0.8.21 builds. Preserve the
-  old store with the application that recorded it and provision a new epoch-81
-  Sessions store. There is no migration.
-- **Preserve the old Landscape store and provision a new epoch-52 Landscape store.**
-  ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
-  Adding indexes cannot supply the new run policy and call timing evidence.
+- **Sessions epoch 82 and Landscape epoch 53.** Sessions epoch 82 records
+  shared pipeline imports, their files and publication attempts in
+  `shared_imports`, `shared_import_files` and `shared_import_attempts`.
+  It retains the Composer tool effect receipt table
+  (`composer_tool_effect_receipts`) introduced in epoch 80 and the two
+  indexed keys for replaying private Composer evidence introduced in epoch 81.
+  ELSPETH refuses Sessions stores from earlier releases on open. It also
+  refuses epoch-80 and epoch-81 stores from earlier 0.8.21 builds. Preserve
+  the old store with the application that recorded it and provision a new
+  epoch-82 Sessions store. There is no migration.
+- **Preserve the old Landscape store and provision a new epoch-53 Landscape store.**
+  ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
+  and epoch-52 stores from earlier 0.8.21 builds. Adding indexes cannot
+  supply the run policy, call timing, payload records or journal offsets.
   This authorizes no migration, reset, restamping or downgrade.
+- **Provision a matching payload store.** Stop all users of the old store.
+  Preserve it alongside its original databases and application. Move it
+  aside before provisioning a new store, including when you use the default
+  `.elspeth/payloads` path. A nonempty directory without a matching store
+  identity cannot be used. Restore matching components together from a
+  verified backup. Old share links stop working at upgrade and library
+  entries do not carry over.
 - **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
   notes first.**
 - **Finish or abandon interrupted runs before upgrading.** Resuming a run across

@@ -8,9 +8,9 @@ from sqlalchemy import create_engine, make_url, select
 from tests.helpers.postgres_target import postgres_test_target
 from tests.unit.core.payload_ledger.test_attempts import AttemptCases, X, _Ledger
 
+from elspeth.contracts.payload_identity import PayloadAttemptError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import payload_attempts_table, payload_digests_table
-from elspeth.core.payload_ledger.attempts import PayloadAttemptError
 
 pytestmark = pytest.mark.testcontainer
 

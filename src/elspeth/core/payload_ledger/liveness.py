@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from time import monotonic, sleep
 
-from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadBindingError, PayloadLedgerError
+from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
+from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.provisioning import IDENTITY_RECORD_NAME, LOCK_NAME, _matches_record, _open_root, _owned_fd, _RootIdentity
 
 _active = ContextVar[bool]("payload_liveness_active", default=False)

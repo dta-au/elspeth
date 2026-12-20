@@ -302,9 +302,9 @@ class TestRecorderFactoryQueryMethods:
         assert events[0].edge_id == edge.edge_id
 
     def test_get_row_data_without_payload_ref(self) -> None:
+        from elspeth.contracts.row_data import RowDataState
         from elspeth.core.landscape.database import LandscapeDB
         from elspeth.core.landscape.factory import RecorderFactory
-        from elspeth.core.landscape.row_data import RowDataState
 
         db = LandscapeDB.in_memory()
         factory = RecorderFactory(db)  # No payload store

@@ -57,7 +57,7 @@ _CANCEL_GROUP = "Manual rejection preparation original cancellations"
 _STATUS_KEY = (_REDUCTION, "_is_public_refusal")
 _GROUP_EXEMPTIONS = {
     (_APP, "lifespan"): "Join the primary startup/shutdown failure with supervision or finalizer failures.",
-    (_APP, "_initialize_container_token_policy"): "Lifespan startup joins provisioning and supervision failures.",
+    (_APP, "_run_startup_worker"): "Lifespan startup joins provisioning and supervision failures.",
     (_APP, "_service_lifespan"): "Service lifespan joins its primary and shutdown failures.",
     (_APP, "create_app"): "Factory cleanup retains construction and finalizer failures.",
     (_SESSIONS, "_close_fork_operation_leases"): (

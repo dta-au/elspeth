@@ -26,6 +26,7 @@ from elspeth.contracts.coordination import (
     WorkerMembershipToken,
     mint_worker_id,
 )
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape import run_coordination_repository as coordination_module
@@ -51,6 +52,7 @@ def _seed_run(db: LandscapeDB, *, run_id: str, now: datetime, status: str = "run
             insert(runs_table).values(
                 run_id=run_id,
                 started_at=now,
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),

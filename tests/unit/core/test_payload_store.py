@@ -10,14 +10,13 @@ class TestPayloadStoreProtocol:
     """Test PayloadStore protocol definition."""
 
     def test_protocol_has_required_methods(self) -> None:
-        from elspeth.contracts.payload_store import PayloadStore
+        from elspeth.contracts.payload_store import DestructivePayloadStore, PayloadStore
 
-        # Protocol should define these methods
-        assert hasattr(PayloadStore, "store")
-        assert hasattr(PayloadStore, "retrieve")
-        assert hasattr(PayloadStore, "retrieve_bounded")
-        assert hasattr(PayloadStore, "exists")
-        assert hasattr(PayloadStore, "delete")
+        ordinary = {name for name in vars(PayloadStore) if not name.startswith("_")}
+        destructive = {name for name in vars(DestructivePayloadStore) if not name.startswith("_")}
+        assert ordinary == {"store", "retrieve", "retrieve_bounded", "exists"}
+        assert PayloadStore in DestructivePayloadStore.__bases__
+        assert destructive == {"delete"}
 
     def test_payload_not_found_error_is_not_a_keyerror(self) -> None:
         """PayloadNotFoundError must NOT be catchable by except KeyError.
@@ -34,6 +33,37 @@ class TestPayloadStoreProtocol:
 
 class TestFilesystemPayloadStore:
     """Test filesystem-based payload store."""
+
+    def test_open_existing_requires_the_exact_bound_directory_without_filesystem_mutation(self, tmp_path: Path) -> None:
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        from elspeth.core.landscape.database import LandscapeDB
+        from elspeth.core.payload_ledger.binding import PayloadBindingError
+        from elspeth.core.payload_ledger.provisioning import provision_payload_root
+        from elspeth.core.payload_store import FilesystemPayloadStore
+
+        root = tmp_path / "payload"
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}") as db:
+            binding = provision_payload_root(db, root)
+        original = {p.name: p.read_bytes() for p in root.iterdir()}
+        with (
+            patch("os.mkdir", side_effect=AssertionError("mkdir")),
+            patch("os.chmod", side_effect=AssertionError("chmod")),
+            patch("os.fchmod", side_effect=AssertionError("fchmod")),
+        ):
+            assert FilesystemPayloadStore.open_existing(binding).base_path == root
+            with pytest.raises(PayloadBindingError):
+                FilesystemPayloadStore.open_existing(replace(binding, root_id="f" * 32))
+            moved = root.rename(tmp_path / "elsewhere")
+            with pytest.raises(PayloadBindingError):
+                FilesystemPayloadStore.open_existing(binding)
+            assert not root.exists()
+            root.symlink_to(moved, target_is_directory=True)
+            with pytest.raises(PayloadBindingError):
+                FilesystemPayloadStore.open_existing(binding)
+            assert root.is_symlink()
+            assert {p.name: p.read_bytes() for p in moved.iterdir()} == original
 
     def test_store_returns_content_hash(self, tmp_path: Path) -> None:
         from elspeth.core.payload_store import FilesystemPayloadStore
@@ -82,6 +112,47 @@ class TestFilesystemPayloadStore:
         assert original_path.read_bytes() == content
         assert not other_path.exists()
         assert store.retrieve(content_hash) == content
+
+    def test_bounded_retrieve_limits_each_read_and_stops_after_first_excess_byte(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+        from typing import BinaryIO
+
+        from elspeth.core.payload_store import FilesystemPayloadStore
+
+        store = FilesystemPayloadStore(base_path=tmp_path)
+        chunk = 64 * 1024
+        content = b"x" * (chunk * 2 + 4)
+        digest = store.store(content)
+        small = store.store(b"a")
+        requests: list[int] = []
+        offsets: list[int] = []
+        fdopen = os.fdopen
+
+        def observe(fd: int, mode: str, *, closefd: bool, buffering: int = -1) -> BinaryIO:
+            handle = fdopen(fd, mode, buffering=buffering, closefd=closefd)
+            read = handle.read
+
+            def record(size: int = -1) -> bytes:
+                requests.append(size)
+                data = read(size)
+                offsets.append(os.lseek(fd, 0, os.SEEK_CUR))
+                return data
+
+            monkeypatch.setattr(handle, "read", record)
+            return handle
+
+        monkeypatch.setattr(os, "fdopen", observe)
+        assert store.retrieve_bounded(small, max_bytes=chunk * 4) == b"a"
+        assert requests and all(0 < size <= chunk for size in requests)
+        requests.clear()
+        assert store.retrieve_bounded(digest, max_bytes=chunk + 2) is None
+        assert requests == [chunk, 3]
+        assert offsets[-1] == chunk + 3
+        requests.clear()
+        assert store.retrieve_bounded(digest, max_bytes=len(content)) == content
+        assert all(0 < size <= chunk for size in requests)
 
     def test_bounded_retrieve_refuses_oversize_without_reading_whole_blob(self, tmp_path: Path) -> None:
         from elspeth.core.payload_store import FilesystemPayloadStore

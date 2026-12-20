@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine, insert, select
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts import NodeType
@@ -221,7 +222,8 @@ def _seed_run_grouped(
                 insert(run_workers_table).values(
                     run_id=run_id,
                     worker_id=worker_id,
-                    role="follower",
+                    role="leader" if worker_id == LEADER_WORKER_ID else "follower",
+                    entry_point="run" if worker_id == LEADER_WORKER_ID else "join",
                     status="active",
                     registered_at=now,
                     heartbeat_expires_at=datetime.now(UTC) + timedelta(hours=1),
@@ -1535,25 +1537,36 @@ def test_complete_barrier_refuses_a_consumed_token_with_two_blocked_rows() -> No
 
 def test_complete_barrier_passthrough_handoff_failure_is_value_free() -> None:
     """A refused handoff statement raises LandscapeRecordError without the bound row payloads."""
+    from sqlalchemy import event
+
     engine, repo = _make_bounded_repo(variable_limit=99)
     token_ids, payload = _seed_blocked(engine, repo, count=4)
-    # The hand-off UPDATE binds 8 values per row plus its fixed predicates:
-    # more than a 6-bind connection admits, so the database refuses it. The
-    # reads before it bind at most 4.
-    raw = engine.raw_connection()
-    try:
-        raw.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 6)
-    finally:
-        raw.close()
 
-    with pytest.raises(LandscapeRecordError, match="pending-sink handoff") as caught:
-        repo.complete_barrier(
-            barrier_key=BARRIER_KEY,
-            consumed_token_ids=[],
-            emitted_pending_sink=[_handoff(token_id, index, payload) for index, token_id in enumerate(token_ids)],
-            emitted_ready=[],
-            coordination_token=COORD_TOKEN,
-        )
+    # The leader fence also needs more than six binds. Lower SQLite's
+    # limit only for the handoff so that the intended write is refused.
+    def limit_handoff(
+        conn: Connection, cursor: sqlite3.Cursor, statement: str, parameters: object, context: object, executemany: bool
+    ) -> None:
+        if executemany and statement.startswith("UPDATE token_work_items "):
+            cursor.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 6)
+
+    event.listen(engine, "before_cursor_execute", limit_handoff)
+    try:
+        with pytest.raises(LandscapeRecordError, match="pending-sink handoff") as caught:
+            repo.complete_barrier(
+                barrier_key=BARRIER_KEY,
+                consumed_token_ids=[],
+                emitted_pending_sink=[_handoff(token_id, index, payload) for index, token_id in enumerate(token_ids)],
+                emitted_ready=[],
+                coordination_token=COORD_TOKEN,
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", limit_handoff)
+        raw = engine.raw_connection()
+        try:
+            raw.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 99)
+        finally:
+            raw.close()
 
     assert isinstance(caught.value.__cause__, SQLAlchemyError)
     assert "too many SQL variables" in str(caught.value.__cause__)

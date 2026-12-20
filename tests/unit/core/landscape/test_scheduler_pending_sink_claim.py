@@ -287,6 +287,7 @@ def _seed_prerequisites(engine: Tier1Engine) -> str:
                     run_id=RUN_ID,
                     worker_id=worker_id,
                     role=role,
+                    entry_point="run" if role == "leader" else "join",
                     status="active",
                     registered_at=database_now,
                     heartbeat_expires_at=database_now + timedelta(hours=1),

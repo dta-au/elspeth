@@ -115,7 +115,7 @@ class LeaderDrainCoordinator:
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None = None,
-        before_plugin_effects: Callable[[], None] | None = None,
+        before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
         register_graph_nodes_and_edges: RegisterGraphNodesAndEdges,
     ) -> RunResult:
         """Execute the run using the execution graph.
@@ -153,7 +153,14 @@ class LeaderDrainCoordinator:
 
         # 2. Initialize context + processor
         if before_plugin_effects is not None:
-            before_plugin_effects()
+            executing = before_plugin_effects()
+            if executing is not None:
+                # Crossing PREPARED invalidates the initialization writer.
+                # Both the repositories and plugins need the executing handle.
+                factory = executing
+                if factory.payload_store is None:
+                    raise OrchestrationInvariantError("Execution requires a bound payload store")
+                payload_store = factory.payload_store
         run_ctx = self._context_factory.initialize_run_context(
             factory,
             run_id,

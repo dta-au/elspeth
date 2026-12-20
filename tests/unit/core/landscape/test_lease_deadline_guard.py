@@ -23,7 +23,7 @@ from elspeth.core.landscape.lease_deadlines import (
     install_deadline_guard,
     record_issued_deadline,
 )
-from elspeth.core.landscape.schema import sidecar_journal_outbox_table
+from elspeth.core.landscape.schema import sidecar_journal_outbox_table, sidecar_journal_receipts_table
 
 _NOW = datetime(2026, 9, 8, 12, tzinfo=UTC)
 _KEY = DeadlineKey(DeadlineKind.ITEM, ("item",))
@@ -65,6 +65,7 @@ def engine(tmp_path: Path) -> Iterator[Engine]:
     engine = create_engine(f"sqlite:///{tmp_path / 'guard.db'}", pool_size=1, max_overflow=0)
     _PROBE.create(engine)
     sidecar_journal_outbox_table.create(engine)
+    sidecar_journal_receipts_table.create(engine)
     try:
         yield engine
     finally:

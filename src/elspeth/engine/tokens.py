@@ -97,7 +97,7 @@ def ingest_source_quarantine(
         quarantine_edge_id,
         RoutingMode.DIVERT,
         source_quarantine_reason(quarantine_error, substitutions),
-        run_id=coordination_token.run_id,
+        coordination_token=coordination_token,
         owner="ingest_source_quarantine",
     )
     scheduler.ingest_quarantine_row_with_pending_sink(
@@ -347,6 +347,8 @@ class TokenManager:
             work_item=work_item,
             row_id=parent_token.row_id,
             branches=branches,
+            node_id=node_id,
+            row_data=data,
             step_in_pipeline=step,
             parent_lineage_path=parent_token.lineage_path,
         )
@@ -649,6 +651,7 @@ class TokenManager:
             member_token=member_token,
             row_id=parent_token.row_id,
             child_payloads=expanded_rows,
+            node_id=node_id,
             output_contract=output_contract,
             step_in_pipeline=step,
             parent_path=parent_path,

@@ -41,6 +41,7 @@ from elspeth.web.sessions.protocol import RunRecord, SessionOperationAuthority
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from tests.fixtures.run_payload_admission import reserve_run_payload
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_live_operation_context
@@ -1368,7 +1369,7 @@ async def test_owner_failure_inside_the_abandon_window_stays_failed(
 )
 @pytest.mark.parametrize("refusal", ["engine", "helper"])
 async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
-    world_factory, monkeypatch: pytest.MonkeyPatch, owner_outcome: RunStatus | None, refusal: str
+    world_factory, monkeypatch: pytest.MonkeyPatch, owner_outcome: RunStatus | None, refusal: str, tmp_path: Path
 ) -> None:
     """A user cancel pending at a resume's refusal is materialized only on a run still running.
 
@@ -1397,7 +1398,8 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
     binding = RunStartPermitBinding(run_id, "permit-1", 1, "e" * 64)
     with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
         factory = make_factory(db)
-        factory.run_lifecycle.begin_run({}, "v1", run_id=run_id, run_start_permit=binding)
+        payload = reserve_run_payload(db, tmp_path / "payloads", run_id)
+        factory.run_lifecycle.begin_run({}, "v1", run_id=run_id, run_start_permit=binding, payload_admission=payload)
         owner = leader_token_for(db, run_id)
         RunStartAdmissionRepository(db).mark_executing(binding, coordination_token=owner)
         if owner_outcome is not None:
@@ -1427,6 +1429,7 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
     execution = Mock(spec=ExecutionServiceImpl)
     execution._session_service = sessions
     execution._settings = Mock(spec=WebSettings)
+    execution._settings.get_payload_store_path.return_value = tmp_path / "payloads"
 
     async def materialize(run: RunRecord, lease: SessionOperationLease, *, effects_may_have_begun: bool) -> None:
         await ExecutionServiceImpl._materialize_durable_cancellation(execution, run, lease, effects_may_have_begun=effects_may_have_begun)
@@ -1483,7 +1486,7 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner_outcome", [None, RunStatus.FAILED], ids=["still-running", "owner-failed"])
 async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
-    world_factory, monkeypatch: pytest.MonkeyPatch, owner_outcome: RunStatus | None
+    world_factory, monkeypatch: pytest.MonkeyPatch, owner_outcome: RunStatus | None, tmp_path: Path
 ) -> None:
     """The pipeline worker's pre-start cancels never take the ``web-durable-cancel`` seat.
 
@@ -1509,7 +1512,8 @@ async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
     binding = RunStartPermitBinding(run_id, "permit-1", 1, "f" * 64)
     with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
         factory = make_factory(db)
-        factory.run_lifecycle.begin_run({}, "v1", run_id=run_id, run_start_permit=binding)
+        payload = reserve_run_payload(db, tmp_path / "payloads", run_id)
+        factory.run_lifecycle.begin_run({}, "v1", run_id=run_id, run_start_permit=binding, payload_admission=payload)
         owner = leader_token_for(db, run_id)
         RunStartAdmissionRepository(db).mark_executing(binding, coordination_token=owner)
         if owner_outcome is not None:

@@ -526,7 +526,8 @@ def test_current_schema_includes_coordination_hard_cut_tables_and_expiry_indexes
     # Epoch 79 adds optional full-text prompt review snapshots and approval evidence.
     # Epoch 80 adds Composer tool effect receipts.
     # Epoch 81 indexes private replay identities on both JSON copies.
-    assert SESSION_SCHEMA_EPOCH == 81
+    # Epoch 82 persists independent shared import custody.
+    assert SESSION_SCHEMA_EPOCH == 82
     assert {"prompt_review_snapshots", "prompt_file_approvals"} <= set(inspector.get_table_names())
     approval_columns = {column["name"]: column for column in inspector.get_columns("prompt_file_approvals")}
     assert approval_columns["blob_id"]["nullable"] is False

@@ -5,8 +5,9 @@ Multi-worker ordering doctrine (ADR-030 §C.4 row 13, design line 284 / 501)
 At N=1 the journal is a reliable backup stream. Each transaction persists a
 batch in ``sidecar_journal_outbox`` before DBAPI commit. Only a successful
 commit makes that batch recoverable; publication fsyncs the JSONL file before
-acknowledging the outbox row. Durable batch IDs make recovery idempotent if a
-process stops between append and acknowledgement. Each batch is bound to a
+acknowledging the outbox row. The latest receipt anchors bounded recovery
+at an exact byte offset. Earlier receipts remain individually resolvable
+after their outbox rows are removed. Each batch is bound to a
 canonical sidecar owner; drains for that owner are serialized across database
 connections and never claim another sidecar's backlog.
 
@@ -37,7 +38,11 @@ from __future__ import annotations
 import json
 import os
 import stat
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
@@ -45,16 +50,20 @@ from typing import Any, BinaryIO, NotRequired, Protocol, TextIO, TypedDict, cast
 from uuid import uuid4
 
 import structlog
-from sqlalchemy import event
+from sqlalchemy import Update, event, select
+from sqlalchemy import exc as sa_exc
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine.interfaces import DBAPICursor, ExecutionContext
+from sqlalchemy.pool import ConnectionPoolEntry
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.landscape._helpers import now
+from elspeth.core.landscape.journal_payloads import JOURNAL_CALLS, JournalBinding, JournalHold, PreparedJournalCall, prepare_field
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard, rollback_failed_commit
-from elspeth.core.landscape.schema import sidecar_journal_outbox_table
+from elspeth.core.landscape.schema import sidecar_journal_outbox_table, sidecar_journal_receipts_table
 from elspeth.core.landscape.serialization import serialize_datetime
+from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_store import FilesystemPayloadStore
 
 logger = structlog.get_logger(__name__)
@@ -66,6 +75,62 @@ _JOURNAL_DIRECTORY_MODE = 0o700
 _JOURNAL_FILE_MODE = 0o600
 _NON_OWNER_PERMISSION_BITS = stat.S_IRWXG | stat.S_IRWXO
 _JOURNAL_OPEN_SECURITY_FLAGS = 0 if os.name == "nt" else os.O_CLOEXEC | os.O_NOFOLLOW
+_PAGE_BATCHES = 8
+_PAGE_BYTES = 64 * 1024 * 1024
+# Text representability backstops only. Read in chunks. These values are
+# neither a per-run memory budget nor a journal page size.
+_MAX_INLINE_BYTES = {"sqlite": 1_000_000_000, "postgresql": (1 << 30) - 1}
+
+
+@dataclass(frozen=True, slots=True)
+class JournalTicket:
+    """Exact destination and transaction identity for a delivery retry."""
+
+    journal_owner: str
+    batch_id: str
+
+
+class JournalStatus(StrEnum):
+    DELIVERED = "delivered"
+    PENDING = "pending"
+    UNKNOWN = "unknown"
+
+
+@dataclass(slots=True)
+class JournalDelivery:
+    """Committed tickets captured while the caller owns its arbitration resources."""
+
+    engine: Engine
+    tickets: list[JournalTicket] = field(default_factory=list)
+    journal: LandscapeJournal | None = None
+
+
+_delivery: ContextVar[JournalDelivery | None] = ContextVar("journal_delivery", default=None)
+
+
+@contextmanager
+def defer_journal_delivery(engine: Engine) -> Iterator[JournalDelivery]:
+    """Release locks, the deciding connection and its commit guards before draining."""
+    active = _delivery.get()
+    if active is not None and active.engine is engine:
+        yield active
+        return
+    delivery = JournalDelivery(engine)
+    token = _delivery.set(delivery)
+    try:
+        yield delivery
+    finally:
+        _delivery.reset(token)
+    if delivery.journal is not None:
+        delivery.journal._deliver_committed(delivery.tickets)
+
+
+@dataclass(frozen=True, slots=True)
+class _Batch:
+    sequence: int
+    batch_id: str
+    payload: bytes
+    count: int
 
 
 def discard_journal_transaction(conn: Connection) -> None:
@@ -98,10 +163,6 @@ class _JournalCompiledContext(Protocol):
     params: Mapping[str, object]
 
 
-class _JournalExecutionContext(Protocol):
-    compiled: _JournalCompiledContext | None
-
-
 class PayloadInfo(TypedDict, total=False):
     """Payload enrichment data for calls table inserts."""
 
@@ -129,6 +190,8 @@ class JournalRecord(TypedDict):
     request_payload_error: NotRequired[str]
     response_payload_error: NotRequired[str]
     _payload_ref_columns: NotRequired[list[str]]
+    _payload_id_column: NotRequired[str]
+    _payload_bindings: NotRequired[object]
     journal_batch_id: NotRequired[str]
     journal_batch_ordinal: NotRequired[int]
     journal_batch_size: NotRequired[int]
@@ -166,6 +229,7 @@ class LandscapeJournal:
         self._owner_lock_key = int.from_bytes(bytes.fromhex(self._owner_key)[:8], byteorder="big", signed=True)
         self._fail_on_error = fail_on_error
         self._include_payloads = include_payloads
+        self._payload_owner = object()
         self._payload_store: FilesystemPayloadStore | None = None
         if include_payloads:
             if payload_base_path is None:
@@ -181,14 +245,49 @@ class LandscapeJournal:
 
         self._ensure_owner_only_parent(self._path)
 
+    def prepare_call(
+        self,
+        *,
+        request_ref: str | None,
+        response_ref: str | None,
+        source: FilesystemPayloadStore | None = None,
+        request_bytes: bytes | None = None,
+        response_bytes: bytes | None = None,
+        hold: JournalHold | None = None,
+    ) -> PreparedJournalCall | None:
+        """Snapshot exact call refs before entering a writer's fenced transaction."""
+        reader = self._payload_store
+        if not self._include_payloads or (request_ref is None and response_ref is None):
+            return None
+        if self._engine is None or reader is None:
+            raise RuntimeError("Attach the configured journal before preparing call payloads")
+        require_no_active_transaction(self._engine)
+        if hold is not None and not isinstance(hold, JournalHold):
+            raise TypeError("Expected a journal payload hold")
+        if hold is not None and hold.store.db.engine is not self._engine:
+            raise AuditIntegrityError("Journal hold belongs to another Landscape")
+        same_hold = hold if hold is not None and reader.base_path.samefile(hold.store.binding.root) else None
+        same_source = (
+            source is not None
+            and (request_bytes is not None or response_bytes is not None)
+            and (hold is None or same_hold is not None)
+            and reader.base_path.samefile(source.base_path)
+        )
+        limit = _MAX_INLINE_BYTES[self._engine.dialect.name]
+        return PreparedJournalCall(
+            self._payload_owner,
+            prepare_field(reader, request_ref, supplied=request_bytes if same_source else None, hold=same_hold, max_bytes=limit),
+            prepare_field(reader, response_ref, supplied=response_bytes if same_source else None, hold=same_hold, max_bytes=limit),
+        )
+
     def attach(self, engine: Engine) -> None:
         """Attach journal listeners to a SQLAlchemy engine.
 
-        The engine's schema must already define ``sidecar_journal_outbox``
-        before any captured write commits. ``LandscapeDB`` provisions the
-        table through its ordinary schema lifecycle; direct test/tool callers
-        must provision the same metadata explicitly. ``attach`` never creates
-        schema on an arbitrary engine.
+        The engine's schema must already define ``sidecar_journal_outbox`` and
+        ``sidecar_journal_receipts`` before any captured write commits.
+        ``LandscapeDB`` provisions both tables through its ordinary schema
+        lifecycle. Direct test/tool callers must provision the same metadata
+        explicitly. ``attach`` never creates schema on an arbitrary engine.
 
         Listens to savepoint events in addition to commit/rollback so that
         writes inside rolled-back savepoints are discarded from the buffer
@@ -202,19 +301,25 @@ class LandscapeJournal:
         self._dialect_do_commit = original_do_commit
 
         def committed_do_commit(dbapi_connection: Any) -> None:
+            pending = dbapi_connection.info.pop(_PENDING_BATCH_IDS_KEY, ())
             try:
+                if pending:
+                    with closing(dbapi_connection.cursor()) as cursor:
+                        self._require_durable_commit(dbapi_connection, cursor)
                 original_do_commit(dbapi_connection)
             except BaseException:
-                if _PENDING_BATCH_IDS_KEY in dbapi_connection.info:
-                    dbapi_connection.info.pop(_PENDING_BATCH_IDS_KEY)
+                if pending:
+                    self._rollback_driver(dbapi_connection)
                 raise
-            if _PENDING_BATCH_IDS_KEY in dbapi_connection.info:
-                raw_pending_batch_ids = dbapi_connection.info.pop(_PENDING_BATCH_IDS_KEY)
-            else:
-                raw_pending_batch_ids = ()
-            pending_batch_ids = tuple(raw_pending_batch_ids)
-            if pending_batch_ids:
-                self._drain_committed_outbox(dbapi_connection, original_do_commit)
+            if not pending:
+                return
+            tickets = tuple(JournalTicket(self._owner_key, batch_id) for batch_id in pending)
+            delivery = _delivery.get()
+            if delivery is not None and delivery.engine is engine:
+                delivery.journal = self
+                delivery.tickets.extend(tickets)
+                return
+            self._deliver_committed(tickets, dbapi_connection)
 
         engine.dialect.do_commit = committed_do_commit  # type: ignore[method-assign]
         event.listen(engine, "after_cursor_execute", self._after_cursor_execute)
@@ -223,7 +328,15 @@ class LandscapeJournal:
         event.listen(engine, "savepoint", self._after_savepoint)
         event.listen(engine, "rollback_savepoint", self._after_rollback_savepoint)
         event.listen(engine, "release_savepoint", self._after_release_savepoint)
+        event.listen(engine, "checkin", self._after_checkin)
         install_deadline_guard(engine, after_journal=True)
+
+    @staticmethod
+    def _after_checkin(dbapi_connection: object, record: ConnectionPoolEntry) -> None:
+        """A late commit listener can fail without a Connection rollback event."""
+        record.info.pop(_BUFFER_STACK_KEY, None)
+        record.info.pop(_OUTBOX_WRITE_KEY, None)
+        record.info.pop(_PENDING_BATCH_IDS_KEY, None)
 
     def _ensure_buffer_stack(self, conn: Connection) -> list[list[JournalRecord]]:
         """Return the buffer stack for a connection, creating if needed.
@@ -242,7 +355,7 @@ class LandscapeJournal:
         cursor: object,
         statement: str,
         parameters: Any,
-        context: _JournalExecutionContext,
+        context: ExecutionContext,
         executemany: bool,
     ) -> None:
         if _OUTBOX_WRITE_KEY in conn.info and conn.info[_OUTBOX_WRITE_KEY] is True:
@@ -260,6 +373,12 @@ class LandscapeJournal:
             payload_ref_columns = self._payload_ref_columns_from_context(context, parameters)
             if payload_ref_columns is not None:
                 record["_payload_ref_columns"] = payload_ref_columns
+                compiled = context.compiled
+                record["_payload_id_column"] = (
+                    "journal_call_id" if compiled is not None and isinstance(compiled.statement, Update) else "call_id"
+                )
+                if JOURNAL_CALLS in context.execution_options:
+                    record["_payload_bindings"] = context.execution_options[JOURNAL_CALLS]
 
         stack = self._ensure_buffer_stack(conn)
         stack[-1].append(record)
@@ -320,6 +439,16 @@ class LandscapeJournal:
 
         conn.info[_OUTBOX_WRITE_KEY] = True
         try:
+            if conn.dialect.name == "postgresql":
+                # PostgreSQL sequences are allocated before commit. Serialize
+                # producers before allocation so a later batch never overtakes
+                # an invisible earlier one. Two-int keys are disjoint from the
+                # single-bigint lock held by the destination drainer.
+                key = bytes.fromhex(self._owner_key)
+                conn.exec_driver_sql(
+                    "SELECT pg_advisory_xact_lock(%s, %s)",
+                    (int.from_bytes(key[:4], signed=True), int.from_bytes(key[4:8], signed=True)),
+                )
             conn.execute(
                 sidecar_journal_outbox_table.insert().values(
                     batch_id=batch_id,
@@ -339,8 +468,9 @@ class LandscapeJournal:
     def _enrich_committed_records(self, records: list[JournalRecord]) -> None:
         for record in records:
             self._enrich_with_payloads(record)
-            if "_payload_ref_columns" in record:
-                record.pop("_payload_ref_columns")
+            record.pop("_payload_ref_columns", None)
+            record.pop("_payload_id_column", None)
+            record.pop("_payload_bindings", None)
 
     def _after_rollback(self, conn: Connection) -> None:
         discard_journal_transaction(conn)
@@ -348,19 +478,132 @@ class LandscapeJournal:
     # After this many consecutive failures, disable until next success
     _MAX_CONSECUTIVE_FAILURES = 5
 
-    def recover_pending(self, engine: Engine) -> None:
-        """Publish committed outbox batches left by a prior failed drain."""
-        if engine is not self._engine or self._dialect_do_commit is None:
-            raise RuntimeError("LandscapeJournal must be attached to this engine before recovery")
-        dbapi_connection = engine.raw_connection()
+    def _deliver_committed(self, tickets: Sequence[JournalTicket], connection: Any = None) -> None:
+        """An operational drain failure must never prompt replay of committed work."""
+        if self._engine is None or self._dialect_do_commit is None:
+            raise RuntimeError("LandscapeJournal must be attached before delivery")
+        driver = self._engine.dialect.loaded_dbapi
         try:
-            self._drain_committed_outbox(
-                dbapi_connection,
-                self._dialect_do_commit,
-                raise_on_publish_error=self._fail_on_error,
+            if connection is None:
+                self.drain_page()
+            else:
+                self._drain_committed_outbox(connection, self._dialect_do_commit)
+        except (driver.OperationalError, driver.InterfaceError, sa_exc.OperationalError, sa_exc.InterfaceError, sa_exc.TimeoutError) as exc:
+            logger.error(
+                "journal_outbox_delivery_unknown",
+                owner=self._owner_key,
+                batches=[ticket.batch_id for ticket in tickets],
+                status=JournalStatus.UNKNOWN.value,
+                error_type=type(exc).__name__,
             )
+
+    def recover_pending(self, engine: Engine) -> None:
+        """Recover every committed page on startup, releasing ownership between pages."""
+        if engine is not self._engine:
+            raise RuntimeError("LandscapeJournal must be attached to this engine before recovery")
+        while self.drain_page(raise_on_publish_error=self._fail_on_error):
+            pass
+
+    def drain_page(self, *, raise_on_publish_error: bool = False) -> tuple[JournalTicket, ...]:
+        """Publish at most one page after returning the caller's connection."""
+        if self._engine is None or self._dialect_do_commit is None:
+            raise RuntimeError("LandscapeJournal must be attached before recovery")
+        require_no_active_transaction(self._engine)
+        dbapi_connection = self._engine.raw_connection()
+        try:
+            return self._drain_committed_outbox(dbapi_connection, self._dialect_do_commit, raise_on_publish_error=raise_on_publish_error)
         finally:
             dbapi_connection.close()
+
+    def resolve(self, ticket: JournalTicket) -> JournalStatus:
+        """Resolve a committed batch in one fresh snapshot, including after a lost ACK."""
+        if self._engine is None or ticket.journal_owner != self._owner_key:
+            raise ValueError("Journal ticket does not belong to this destination")
+        require_no_active_transaction(self._engine)
+        outbox = sidecar_journal_outbox_table.c
+        receipts = sidecar_journal_receipts_table.c
+        with self._engine.connect() as conn:
+            if self._dialect_name == "postgresql":
+                conn.begin()
+                with closing(conn.connection.cursor()) as cursor:
+                    self._require_route(conn.connection, cursor)
+            pending, acknowledged = conn.execute(
+                select(
+                    select(outbox.sequence)
+                    .where(outbox.journal_owner == self._owner_key, outbox.batch_id == ticket.batch_id)
+                    .scalar_subquery(),
+                    select(receipts.sequence)
+                    .where(receipts.journal_owner == self._owner_key, receipts.batch_id == ticket.batch_id)
+                    .scalar_subquery(),
+                )
+            ).one()
+        if acknowledged is not None:
+            if pending is not None:
+                raise AuditIntegrityError("Landscape journal batch is both pending and acknowledged")
+            return JournalStatus.DELIVERED
+        return JournalStatus.PENDING if pending is not None else JournalStatus.UNKNOWN
+
+    @staticmethod
+    def _rollback_driver(connection: Any) -> None:
+        try:
+            connection.rollback()
+        except BaseException as error:
+            connection.invalidate(error)
+            raise
+
+    def _require_route(self, connection: Any, cursor: DBAPICursor) -> None:
+        from elspeth.core.payload_ledger.durability import PayloadDurabilityError
+
+        if self._dialect_name == "sqlite":
+            cursor.execute("PRAGMA synchronous")
+            row = cursor.fetchone()
+            if connection.driver_connection.in_transaction is not True or row is None or type(row[0]) is not int or row[0] != 2:
+                raise PayloadDurabilityError("Journal delivery requires a SQLite FULL transaction")
+        elif self._dialect_name == "postgresql":
+            from elspeth.core.payload_ledger.durability import require_postgres_cursor
+
+            if connection.driver_connection.autocommit is not False:
+                raise PayloadDurabilityError("Journal delivery requires a PostgreSQL transaction")
+            require_postgres_cursor(cursor)
+        else:
+            raise RuntimeError(f"Unsupported journal outbox dialect: {self._dialect_name!r}")
+
+    def _require_durable_commit(self, connection: Any, cursor: DBAPICursor) -> None:
+        self._require_route(connection, cursor)
+        if self._dialect_name == "postgresql":
+            cursor.execute("SET LOCAL statement_timeout = '0ms'")
+
+    def _read_page(self, cursor: DBAPICursor, last_sequence: int) -> tuple[_Batch, ...]:
+        # records_json is ASCII (json.dumps with ensure_ascii=True). Fetch
+        # only a bounded size index before selecting the actual text. An
+        # indivisible oversized transaction occupies one page by itself.
+        placeholder = "?" if self._dialect_name == "sqlite" else "%s"
+        cursor.execute(
+            f"SELECT o.sequence, o.batch_id, length(o.records_json), r.sequence FROM sidecar_journal_outbox o "
+            f"LEFT JOIN sidecar_journal_receipts r ON r.journal_owner = o.journal_owner AND r.batch_id = o.batch_id "
+            f"WHERE o.journal_owner = {placeholder} ORDER BY o.sequence LIMIT {placeholder}",
+            (self._owner_key, _PAGE_BATCHES),
+        )
+        budget = _PAGE_BYTES
+        batches: list[_Batch] = []
+        for sequence, batch_id, length, duplicate in cursor.fetchall():
+            if duplicate is not None or sequence <= last_sequence:
+                raise AuditIntegrityError("Landscape journal outbox overlaps acknowledged delivery")
+            if batches and length > budget:
+                break
+            cursor.execute(
+                f"SELECT records_json FROM sidecar_journal_outbox WHERE sequence = {placeholder} "
+                f"AND batch_id = {placeholder} AND journal_owner = {placeholder}",
+                (sequence, batch_id, self._owner_key),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise AuditIntegrityError("Landscape journal outbox changed during delivery")
+            records = self._deserialize_outbox_records(batch_id, row[0])
+            payload = b"".join((self._serialize_record(record) + "\n").encode("utf-8") for record in records)
+            batches.append(_Batch(sequence, batch_id, payload, len(records)))
+            budget -= length
+        return tuple(batches)
 
     def _drain_committed_outbox(
         self,
@@ -368,77 +611,78 @@ class LandscapeJournal:
         do_commit: Callable[[Any], None],
         *,
         raise_on_publish_error: bool = False,
-    ) -> None:
+    ) -> tuple[JournalTicket, ...]:
         cursor = dbapi_connection.cursor()
         try:
             if self._dialect_name == "sqlite":
-                # Acquire write ownership before the read snapshot. A deferred
-                # SELECT followed by DELETE can otherwise fail with
-                # SQLITE_BUSY_SNAPSHOT when another drain commits first.
                 cursor.execute("BEGIN IMMEDIATE")
                 placeholder = "?"
             elif self._dialect_name == "postgresql":
-                # Serialize the complete select -> fsync -> acknowledge cycle
-                # for one durable sidecar destination. SKIP LOCKED is not
-                # sufficient: two drains could claim different batches and
-                # append to the same file concurrently.
                 cursor.execute("SELECT pg_advisory_xact_lock(%s)", (self._owner_lock_key,))
                 placeholder = "%s"
             else:
                 raise RuntimeError(f"Unsupported journal outbox dialect: {self._dialect_name!r}")
-
+            self._require_route(dbapi_connection, cursor)
             cursor.execute(
-                f"SELECT sequence, batch_id, records_json FROM sidecar_journal_outbox "
-                f"WHERE journal_owner = {placeholder} ORDER BY sequence",
+                f"SELECT sequence, start_offset, end_offset, payload_sha256 FROM sidecar_journal_receipts "
+                f"WHERE journal_owner = {placeholder} ORDER BY sequence DESC LIMIT 1",
                 (self._owner_key,),
             )
-            rows = cursor.fetchall()
-            acknowledged: list[int] = []
-            for row_index, (raw_sequence, raw_batch_id, raw_records_json) in enumerate(rows):
-                sequence = int(raw_sequence)
-                batch_id = str(raw_batch_id)
-                records = self._deserialize_outbox_records(batch_id, str(raw_records_json))
-                try:
-                    published = self._append_committed_batch(
-                        batch_id,
-                        records,
-                        allow_later_torn_tail=row_index < len(rows) - 1,
-                    )
-                except OSError as exc:
-                    if raise_on_publish_error:
-                        raise
-                    logger.error(
-                        "journal_outbox_publish_deferred",
-                        event_type="journal_outbox_publish_deferred",
-                        batch_id=batch_id,
-                        error=str(exc),
-                    )
-                    break
-                if not published:
-                    break
-                acknowledged.append(sequence)
+            checkpoint = cursor.fetchone()
+            page = self._read_page(cursor, checkpoint[0] if checkpoint is not None else 0)
+            try:
+                offset = self._publish_page(checkpoint, page)
+            except OSError:
+                if raise_on_publish_error:
+                    raise
+                offset = None
+            if offset is None:
+                logger.error(
+                    "journal_outbox_publish_deferred",
+                    owner=self._owner_key,
+                    batches=[batch.batch_id for batch in page],
+                    status=JournalStatus.PENDING.value,
+                )
+            if offset is None or not page:
+                dbapi_connection.rollback()
+                return ()
 
-            for sequence in acknowledged:
+            for batch in page:
+                sequence, batch_id = batch.sequence, batch.batch_id
+                start_offset, end_offset = offset, offset + len(batch.payload)
+                payload_sha256 = sha256(batch.payload).hexdigest()
+                cursor.execute(
+                    f"INSERT INTO sidecar_journal_receipts (journal_owner, sequence, batch_id, start_offset, end_offset, "
+                    f"payload_sha256) VALUES ({placeholder}, {placeholder}, {placeholder}, {placeholder}, {placeholder}, {placeholder})",
+                    (self._owner_key, sequence, batch_id, start_offset, end_offset, payload_sha256),
+                )
+                if cursor.rowcount != 1:
+                    raise AuditIntegrityError("Landscape journal receipt was not created")
                 cursor.execute(
                     f"DELETE FROM sidecar_journal_outbox WHERE sequence = {placeholder} AND journal_owner = {placeholder}",
                     (sequence, self._owner_key),
                 )
                 if cursor.rowcount != 1:
                     raise AuditIntegrityError(f"sidecar journal outbox batch sequence {sequence} lost drain ownership")
+                offset = end_offset
+            self._require_durable_commit(dbapi_connection, cursor)
             try:
                 do_commit(dbapi_connection)
-            except BaseException as exc:
-                dbapi_connection.rollback()
-                logger.error(
-                    "journal_outbox_ack_deferred",
-                    event_type="journal_outbox_ack_deferred",
-                    batch_count=len(acknowledged),
-                    error=str(exc),
-                )
+            except OSError as exc:
                 if raise_on_publish_error:
                     raise
+                self._rollback_driver(dbapi_connection)
+                logger.error(
+                    "journal_outbox_ack_unknown",
+                    owner=self._owner_key,
+                    batches=[batch.batch_id for batch in page],
+                    status=JournalStatus.UNKNOWN.value,
+                    error_type=type(exc).__name__,
+                )
+                return ()
+            return tuple(JournalTicket(self._owner_key, batch.batch_id) for batch in page)
         except BaseException:
-            dbapi_connection.rollback()
+            self._rollback_driver(dbapi_connection)
             raise
         finally:
             cursor.close()
@@ -470,105 +714,64 @@ class LandscapeJournal:
             records.append(cast(JournalRecord, raw_record))
         return records
 
-    def _append_committed_batch(
-        self,
-        batch_id: str,
-        records: list[JournalRecord],
-        *,
-        allow_later_torn_tail: bool = False,
-    ) -> bool:
-        payload = "\n".join(self._serialize_record(record) for record in records) + "\n"
+    def _publish_page(self, checkpoint: Sequence[Any] | None, page: tuple[_Batch, ...]) -> int | None:
+        """Verify the last ACK and recognize only an exact pending prefix at EOF."""
         with self._lock:
-            if self._batch_is_fully_published(batch_id, records, allow_later_torn_tail=allow_later_torn_tail):
-                # A previous attempt may have fsynced the file but failed while
-                # publishing its directory entry. Retry that durability step
-                # before the outbox row can be acknowledged.
-                self._fsync_parent_directory()
-                return True
-            return self._append_payload_locked(payload, len(records))
+            start = 0
+            matched = 0
+            try:
+                handle = self._open_owner_only_read_write()
+            except FileNotFoundError as exc:
+                if checkpoint is not None:
+                    raise AuditIntegrityError("Landscape journal checkpoint file is missing") from exc
+            else:
+                with handle:
+                    if checkpoint is not None:
+                        _, previous, start, digest = checkpoint
+                        if previous < 0 or start <= previous:
+                            raise AuditIntegrityError("Landscape journal checkpoint offsets are inconsistent")
+                        handle.seek(previous)
+                        remaining = start - previous
+                        observed = sha256()
+                        while remaining:
+                            block = handle.read(min(remaining, 65536))
+                            if not block:
+                                raise AuditIntegrityError("Landscape journal is shorter than its durable checkpoint")
+                            observed.update(block)
+                            remaining -= len(block)
+                        if observed.hexdigest() != digest:
+                            raise AuditIntegrityError("Landscape journal differs from its durable checkpoint")
+                    elif page:
+                        # Blank leading lines are permitted by the JSONL reader.
+                        # Bound this check even if the destination is unrelated.
+                        prefix = handle.read(4096)
+                        start = len(prefix) - len(prefix.lstrip(b"\r\n"))
+                        handle.seek(start)
+                    for batch in page:
+                        current = handle.read(len(batch.payload))
+                        if not batch.payload.startswith(current):
+                            raise AuditIntegrityError("Landscape journal contains corrupt JSON or changed pending evidence")
+                        matched += len(current)
+                        if len(current) < len(batch.payload):
+                            break
+                    if handle.read(1):
+                        raise AuditIntegrityError("Landscape journal contains unrecognized data after pending batches")
 
-    def _batch_is_fully_published(
-        self,
-        batch_id: str,
-        records: list[JournalRecord],
-        *,
-        allow_later_torn_tail: bool = False,
-    ) -> bool:
-        """Return true for a complete batch, repairing only its torn tail.
-
-        A recoverable tear must be an exact prefix of the expected outbox
-        payload at EOF. Corrupt JSON elsewhere, changed record contents, and
-        incomplete batches followed by other data remain integrity failures.
-        """
-        if not self._path.exists():
-            return False
-
-        expected_lines = [(self._serialize_record(record) + "\n").encode("utf-8") for record in records]
-        expected_size = len(expected_lines)
-        with self._open_owner_only_read_write() as handle:
-            data = handle.read()
-            offset = 0
-            batch_start: int | None = None
-            next_ordinal = 0
-            batch_complete = False
-            tail: tuple[int, bytes] | None = None
-            for line_number, line in enumerate(data.splitlines(keepends=True), start=1):
-                if not line.endswith(b"\n"):
-                    tail = (offset, line)
-                    break
-                content = line[:-1]
-                if not content.strip():
-                    offset += len(line)
-                    continue
-                try:
-                    record = json.loads(content)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise AuditIntegrityError(f"Landscape journal contains corrupt JSON at line {line_number}") from exc
-                if type(record) is not dict or "journal_batch_id" not in record or record["journal_batch_id"] != batch_id:
-                    if batch_start is not None and not batch_complete:
-                        raise AuditIntegrityError(f"Landscape journal batch {batch_id!r} is partial before end of file")
-                    offset += len(line)
-                    continue
-                if "journal_batch_ordinal" not in record or "journal_batch_size" not in record:
-                    raise AuditIntegrityError(f"Landscape journal batch {batch_id!r} has inconsistent metadata")
-                ordinal = record["journal_batch_ordinal"]
-                if record["journal_batch_size"] != expected_size or type(ordinal) is not int:
-                    raise AuditIntegrityError(f"Landscape journal batch {batch_id!r} has inconsistent metadata")
-                if batch_complete or ordinal != next_ordinal or ordinal >= expected_size or line != expected_lines[ordinal]:
-                    raise AuditIntegrityError(f"Landscape journal batch {batch_id!r} has inconsistent content")
-                if batch_start is None:
-                    batch_start = offset
-                next_ordinal += 1
-                batch_complete = next_ordinal == expected_size
-                offset += len(line)
-
-            if batch_complete:
-                if tail is not None and not allow_later_torn_tail:
-                    raise AuditIntegrityError("Landscape journal contains corrupt JSON at final line")
-                return True
-
-            if batch_start is None:
-                if tail is None:
-                    return False
-                tail_offset, tail_content = tail
-                first_record = expected_lines[0][:-1]
-                if not tail_content or not first_record.startswith(tail_content):
-                    raise AuditIntegrityError("Landscape journal contains corrupt JSON at final line")
-                batch_start = tail_offset
-            elif tail is not None:
-                _, tail_content = tail
-                expected_tail = expected_lines[next_ordinal][:-1]
-                if not tail_content or not expected_tail.startswith(tail_content):
-                    raise AuditIntegrityError(f"Landscape journal batch {batch_id!r} has inconsistent torn tail")
-
-            # The only incomplete content is an exact prefix of this batch at
-            # EOF. Remove the whole attempted batch so replay can append it
-            # atomically from the durable outbox payload.
-            handle.seek(batch_start)
-            handle.truncate()
-            handle.flush()
-            os.fsync(handle.fileno())
-            return False
+            if not page:
+                return start
+            # An earlier append can have succeeded without either sync or
+            # ACK. Even an empty suffix must repeat both durability barriers.
+            suffix = b"".join(batch.payload for batch in page)[matched:]
+            if not self._append_payload_locked(suffix.decode("utf-8"), sum(batch.count for batch in page)):
+                return None
+            with self._open_owner_only_read_write() as published:
+                published.seek(start)
+                for batch in page:
+                    if published.read(len(batch.payload)) != batch.payload:
+                        raise AuditIntegrityError("Landscape journal appended bytes differ from the committed batch")
+                if published.read(1):
+                    raise AuditIntegrityError("Landscape journal grew unexpectedly during append")
+            return start
 
     def _append_records(self, records: list[JournalRecord]) -> bool:
         payload = "\n".join(self._serialize_record(record) for record in records) + "\n"
@@ -670,7 +873,7 @@ class LandscapeJournal:
             LandscapeJournal._verify_owner_only_dir(directory)
 
     def _open_owner_only_append(self) -> TextIO:
-        return open(self._path, "a", encoding="utf-8", opener=self._open_verified_descriptor)
+        return open(self._path, "a", encoding="utf-8", newline="", opener=self._open_verified_descriptor)
 
     def _open_owner_only_read(self) -> TextIO:
         return open(self._path, encoding="utf-8", opener=self._open_verified_descriptor)
@@ -766,9 +969,9 @@ class LandscapeJournal:
         sql = statement.lstrip().upper()
         return sql.startswith("INSERT") or sql.startswith("UPDATE") or sql.startswith("DELETE") or sql.startswith("REPLACE")
 
-    def _payload_ref_columns_from_context(self, context: _JournalExecutionContext, parameters: Any) -> list[str] | None:
+    def _payload_ref_columns_from_context(self, context: ExecutionContext, parameters: Any) -> list[str] | None:
         try:
-            compiled = context.compiled
+            compiled = cast("_JournalCompiledContext | None", context.compiled)
         except AttributeError as exc:
             raise AuditIntegrityError("Landscape journal SQLAlchemy execution context is missing compiled metadata") from exc
         if compiled is None:
@@ -788,19 +991,31 @@ class LandscapeJournal:
         return [str(column) for column in compiled.params]
 
     def _enrich_with_payloads(self, record: JournalRecord) -> None:
-        columns = record.get("_payload_ref_columns")
-        if columns is None or self._payload_store is None:
+        """Validate surviving statement bindings and resolve only their prepared data."""
+        if "_payload_ref_columns" not in record:
             return
+        columns = record["_payload_ref_columns"]
         if "request_ref" not in columns and "response_ref" not in columns:
+            if "_payload_bindings" in record:
+                raise AuditIntegrityError("Prepared journal call has no matching payload columns")
             return
-
+        rows = cast("list[object]", record["parameters"]) if record["executemany"] else [record["parameters"]]
+        bindings: tuple[JournalBinding | None, ...]
+        if "_payload_bindings" in record:
+            raw = record["_payload_bindings"]
+            if type(raw) is not tuple or len(raw) != len(rows) or not all(isinstance(item, JournalBinding) for item in raw):
+                raise AuditIntegrityError("Prepared journal calls do not match the statement rows")
+            bindings = raw
+        else:
+            bindings = (None,) * len(rows)
+        enrichments = [
+            self._payloads_for_values(self._columns_to_values(columns, params), record["_payload_id_column"], binding)
+            for params, binding in zip(rows, bindings, strict=True)
+        ]
         if record["executemany"]:
-            enrichments: list[PayloadInfo] = []
-            for param_set in cast("list[object]", record["parameters"]):
-                enrichments.append(self._payloads_for_params(columns, param_set))
             record["payloads"] = enrichments
         else:
-            payload_dict = self._payloads_for_params(columns, record["parameters"])
+            (payload_dict,) = enrichments
             if "request_ref" in payload_dict:
                 record["request_ref"] = payload_dict["request_ref"]
             if "request_payload" in payload_dict:
@@ -814,57 +1029,39 @@ class LandscapeJournal:
             if "response_payload_error" in payload_dict:
                 record["response_payload_error"] = payload_dict["response_payload_error"]
 
-    def _payloads_for_params(self, columns: list[str], params: Any) -> PayloadInfo:
-        values = self._columns_to_values(columns, params)
-        return self._payloads_for_values(values)
+    def _payloads_for_values(self, values: Mapping[str, object], id_column: str, binding: JournalBinding | None) -> PayloadInfo:
+        request = response = None
+        if binding is not None:
+            if (
+                binding.prepared.owner is not self._payload_owner
+                or id_column not in values
+                or type(values[id_column]) is not str
+                or values[id_column] != binding.call_id
+            ):
+                raise AuditIntegrityError("Prepared journal evidence does not match the final call ID or destination")
+            request, response = binding.prepared.request, binding.prepared.response
+        for column, prepared in (("request_ref", request), ("response_ref", response)):
+            actual = values[column] if column in values else None
+            if prepared is None:
+                if actual is not None:
+                    raise AuditIntegrityError(f"Missing prepared journal evidence for {column}")
+            elif type(actual) is not str or prepared.ref != actual:
+                raise AuditIntegrityError(f"Prepared journal evidence differs from the committed {column}")
 
-    def _payloads_for_values(self, values: Mapping[str, object]) -> PayloadInfo:
         result: PayloadInfo = {}
-
         if "request_ref" in values:
-            request_ref = cast("str | None", values["request_ref"])
-            request_payload, request_error = self._load_payload(request_ref)
-            result["request_ref"] = request_ref
-            result["request_payload"] = request_payload
-            if request_error is not None:
-                result["request_payload_error"] = request_error
-
+            result["request_ref"] = request.ref if request is not None else None
+            payload, error = request.resolve(strict=self._fail_on_error) if request is not None else (None, None)
+            result["request_payload"] = payload
+            if error is not None:
+                result["request_payload_error"] = error
         if "response_ref" in values:
-            response_ref = cast("str | None", values["response_ref"])
-            response_payload, response_error = self._load_payload(response_ref)
-            result["response_ref"] = response_ref
-            result["response_payload"] = response_payload
-            if response_error is not None:
-                result["response_payload_error"] = response_error
-
+            result["response_ref"] = response.ref if response is not None else None
+            payload, error = response.resolve(strict=self._fail_on_error) if response is not None else (None, None)
+            result["response_payload"] = payload
+            if error is not None:
+                result["response_payload_error"] = error
         return result
-
-    def _load_payload(self, ref: str | None) -> tuple[str | None, str | None]:
-        if ref is None:
-            return None, None
-        if self._payload_store is None:
-            return None, "payload_store_not_configured"
-        try:
-            content = self._payload_store.retrieve(ref)
-        except IntegrityError as exc:
-            # Hash mismatch = corruption or tampering — Tier 1 violation.
-            # Always crash regardless of _fail_on_error: payload integrity
-            # failures are not operational issues, they are audit violations.
-            raise AuditIntegrityError(
-                f"Payload integrity check failed for ref={ref!r}: {exc}. This indicates data corruption or tampering in the payload store."
-            ) from exc
-        except (OSError, PayloadNotFoundError) as exc:
-            logger.error("journal_payload_read_failed", error=str(exc), ref=ref)
-            if self._fail_on_error:
-                raise
-            return None, f"payload_read_failed: {exc}"
-        try:
-            return content.decode("utf-8"), None
-        except UnicodeDecodeError as exc:
-            logger.error("journal_payload_decode_failed", error=str(exc), ref=ref)
-            if self._fail_on_error:
-                raise
-            return None, f"payload_decode_failed: {exc}"
 
     @staticmethod
     def _columns_to_values(columns: list[str], params: Any) -> dict[str, object]:

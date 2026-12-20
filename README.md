@@ -102,15 +102,20 @@ See the [release notes](CHANGELOG.md) for the specific behaviour and upgrade
 actions.
 
 Before upgrading, use the earlier application to finish interrupted runs and
-export what you need, including pipeline YAML. Sessions epoch 81 adds two
-indexed keys for replaying private Composer evidence. It retains the Composer
-tool effect receipt table introduced in epoch 80. ELSPETH refuses Sessions
-stores from earlier releases on open. It also refuses epoch-80 stores from
-earlier 0.8.21 builds. Preserve the old store and provision a new epoch-81
-Sessions store. There is no migration.
+export what you need, including pipeline YAML. Sessions epoch 82 records
+shared pipeline imports, their files and publication attempts. It retains
+the Composer tool effect receipt table introduced in epoch 80 and the two
+indexed keys for replaying private Composer evidence introduced in epoch 81.
+ELSPETH refuses Sessions stores from earlier releases on open. It also
+refuses epoch-80 and epoch-81 stores from earlier 0.8.21 builds. Preserve
+the old store and provision a new epoch-82 Sessions store. There is no migration.
 
 ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
-Preserve the old Landscape store and provision a new epoch-52 Landscape store.
+It also refuses epoch-52 stores from earlier 0.8.21 builds.
+Preserve the old Landscape store and provision a new epoch-53 Landscape store.
+Epoch 53 adds the payload ledger. Keep the old payload store with its
+original database and use a fresh, empty payload directory for the new one.
+Old share links stop working and library entries do not carry over.
 Finish pending audit exports with the earlier application and retain it to
 verify existing bundles. New exports use `audit-export-v4` and record the run's
 rate limit policy and each call's wait separately from provider latency.

@@ -1,4 +1,4 @@
-"""Schema epoch + required-shape + provenance-write guards (epoch 36)."""
+"""Schema epoch, required shape and provenance write guards."""
 
 from __future__ import annotations
 
@@ -61,8 +61,8 @@ def test_current_epoch_and_required_landscape_shape() -> None:
     # Epoch 50 retains provider-returned model attribution with call outcomes.
     # Epoch 51 adds exact admitted file prompt inputs.
     # Epoch 52 separates limiter wait from provider latency and records the run policy.
-    # The payload ledger adds store identity and per-namespace evidence.
-    assert SQLITE_SCHEMA_EPOCH == 52
+    # Epoch 53 adds the payload ledger and refuses stores with earlier digest guards.
+    assert SQLITE_SCHEMA_EPOCH == 53
     assert ("runs", "rate_limit_policy_json") in set(_REQUIRED_COLUMNS)
     assert ("calls", "limiter_wait_ms") in set(_REQUIRED_COLUMNS)
     assert ("calls", "calls_limiter_wait_nonnegative") in set(_REQUIRED_CHECK_CONSTRAINTS)

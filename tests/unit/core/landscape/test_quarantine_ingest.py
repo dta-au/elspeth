@@ -187,7 +187,7 @@ def _ingest_through_the_repository_verb(h: _Harness, raw_row: object, *, leader:
         h.edge_id,
         RoutingMode.DIVERT,
         SourceQuarantineReason(quarantine_error=_ERROR),
-        run_id=leader.run_id,
+        coordination_token=leader,
         owner="test_quarantine_ingest",
     )
     h.factory.scheduler.ingest_quarantine_row_with_pending_sink(

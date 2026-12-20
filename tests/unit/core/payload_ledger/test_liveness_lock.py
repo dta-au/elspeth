@@ -11,9 +11,10 @@ from unittest.mock import patch
 
 import pytest
 
+from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.payload_ledger import liveness, provisioning
-from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadBindingError, PayloadLedgerError
+from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.liveness import AdvisoryFallback, LockMode, NestedAcquisitionError, liveness_lock
 from tests.unit.core.payload_ledger.provisioning_cases import assert_ready, lock_bytes
 

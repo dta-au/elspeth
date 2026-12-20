@@ -15,13 +15,12 @@ binding value as authority without that recheck.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import MultipleResultsFound
 
+from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION
 from elspeth.core.landscape.schema import (
     SQLITE_SCHEMA_EPOCH,
@@ -31,10 +30,6 @@ from elspeth.core.landscape.schema import (
 )
 
 _SUPPORTED_DIALECTS = frozenset({"sqlite", "postgresql"})
-
-
-class PayloadLedgerError(Exception):
-    """Base class for payload ledger refusals."""
 
 
 class PayloadBindingError(PayloadLedgerError):
@@ -56,16 +51,6 @@ def _read_store_id(conn: Connection) -> str | None:
     if store.singleton_id != 1 or not isinstance(store_id, str) or re.fullmatch(r"[0-9a-f]{32}", store_id) is None:
         raise PayloadIdentityCorruptError("the Landscape payload store identity row is invalid")
     return store_id
-
-
-@dataclass(frozen=True, slots=True)
-class PayloadBinding:
-    """An exact READY binding of one payload root. Grants nothing by itself."""
-
-    store_id: str
-    namespace: str
-    root_id: str
-    root: Path
 
 
 def recheck_payload_binding(conn: Connection, binding: PayloadBinding) -> None:

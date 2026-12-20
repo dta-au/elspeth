@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -35,6 +35,10 @@ from elspeth.core.landscape.schema import (
     scheduler_events_table,
     token_work_items_table,
 )
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator, prepare_for_run
 from tests.e2e.recovery.harness import (
@@ -103,18 +107,39 @@ def _pause_on_token_work_statement(
     return pause
 
 
+def _member_scheduler(db: LandscapeDB, token: WorkerMembershipToken, root: Path) -> TokenSchedulerRepository:
+    store = member_payload_store(
+        db,
+        binding=require_ready_payload_root(db, root),
+        member_token=token,
+        dependencies=PayloadDependencyPlan.from_graph(_join_inputs()["graph"]),
+    )
+    return TokenSchedulerRepository(db.engine, payload_store=store)
+
+
+def _leader_scheduler(db: LandscapeDB, token: CoordinationToken, root: Path) -> TokenSchedulerRepository:
+    store = RunPayloadStore.resume(
+        db,
+        binding=require_ready_payload_root(db, root),
+        token=token,
+        dependencies=PayloadDependencyPlan.from_graph(_join_inputs()["graph"]),
+    )
+    return TokenSchedulerRepository(db.engine, payload_store=store)
+
+
 def _claim_ready_as_registered_process(
     db: LandscapeDB,
     run_id: str,
     worker_id: str,
-    now_iso: str,
+    payload_root: Path,
     expected_token_id: str | None,
 ) -> None:
     """Child action: cross the registered READY-claim production repository."""
-    claimed = RecorderFactory(db).scheduler.claim_ready(
+    member = member_token_for(db.engine, run_id=run_id, worker_id=worker_id)
+    claimed = _member_scheduler(db, member, payload_root).claim_ready(
         lease_owner=worker_id,
         lease_seconds=_DEFAULT_LEASE_SECONDS,
-        member_token=member_token_for(db.engine, run_id=run_id, worker_id=worker_id),
+        member_token=member,
     )
     if expected_token_id is None:
         assert claimed is None
@@ -128,7 +153,7 @@ def _contend_ready_claim_as_registered_process(
     db: LandscapeDB,
     run_id: str,
     worker_id: str,
-    now_iso: str,
+    payload_root: Path,
     expected_token_id: str | None,
     call_entered: Any,
     call_returned: Any,
@@ -142,7 +167,7 @@ def _contend_ready_claim_as_registered_process(
         listener = _pause_on_token_work_statement(db, before_update, permit_update, pause_statement_prefix)
     call_entered.set()
     try:
-        _claim_ready_as_registered_process(db, run_id, worker_id, now_iso, expected_token_id)
+        _claim_ready_as_registered_process(db, run_id, worker_id, payload_root, expected_token_id)
         call_returned.set()
     finally:
         if listener is not None:
@@ -153,20 +178,20 @@ def _park_pending_sink_as_registered_process(
     db: LandscapeDB,
     run_id: str,
     worker_id: str,
-    now_iso: str,
+    payload_root: Path,
     expected_token_id: str,
 ) -> None:
     """Child action: claim READY and park the exact result bundle."""
-    factory = RecorderFactory(db)
-    datetime.fromisoformat(now_iso)
-    claimed = factory.scheduler.claim_ready(
+    member = member_token_for(db.engine, run_id=run_id, worker_id=worker_id)
+    scheduler = _member_scheduler(db, member, payload_root)
+    claimed = scheduler.claim_ready(
         lease_owner=worker_id,
         lease_seconds=_DEFAULT_LEASE_SECONDS,
-        member_token=member_token_for(factory._db.engine, run_id=run_id, worker_id=worker_id),
+        member_token=member,
     )
     assert claimed is not None
     assert claimed.token_id == expected_token_id
-    factory.scheduler.mark_pending_sink(
+    scheduler.mark_pending_sink(
         work_item_id=claimed.work_item_id,
         row_payload_json=claimed.row_payload_json,
         sink_name="output",
@@ -175,14 +200,14 @@ def _park_pending_sink_as_registered_process(
         error_hash=None,
         error_message=None,
         expected_lease_owner=worker_id,
-        member_token=member_token_for(factory._db.engine, run_id=run_id, worker_id=worker_id),
+        member_token=member,
     )
 
 
 def _claim_pending_sink_as_registered_process(
     db: LandscapeDB,
     coordination_token: CoordinationToken,
-    now_iso: str,
+    payload_root: Path,
     expected_token_id: str | None,
 ) -> None:
     """Child action: cross the registered complete-bundle claim boundary."""
@@ -194,7 +219,7 @@ def _claim_pending_sink_as_registered_process(
                 coordination_token=coordination_token,
             )
         return
-    claimed = RecorderFactory(db).scheduler.claim_pending_sink(
+    claimed = _leader_scheduler(db, coordination_token, payload_root).claim_pending_sink(
         lease_owner=coordination_token.worker_id,
         lease_seconds=_DEFAULT_LEASE_SECONDS,
         coordination_token=coordination_token,
@@ -210,7 +235,7 @@ def _claim_pending_sink_as_registered_process(
 def _contend_pending_sink_claim_as_registered_process(
     db: LandscapeDB,
     coordination_token: CoordinationToken,
-    now_iso: str,
+    payload_root: Path,
     expected_token_id: str | None,
     call_entered: Any,
     call_returned: Any,
@@ -230,7 +255,7 @@ def _contend_pending_sink_claim_as_registered_process(
         )
     call_entered.set()
     try:
-        _claim_pending_sink_as_registered_process(db, coordination_token, now_iso, expected_token_id)
+        _claim_pending_sink_as_registered_process(db, coordination_token, payload_root, expected_token_id)
         call_returned.set()
     finally:
         if listener is not None:
@@ -242,7 +267,7 @@ def _recover_expired_as_registered_leader_process(
     run_id: str,
     leader_id: str,
     leader_epoch: int,
-    now_iso: str,
+    payload_root: Path,
     expected_count: int,
 ) -> None:
     """Child action: run the strict leader-fenced production recovery verb."""
@@ -251,7 +276,7 @@ def _recover_expired_as_registered_leader_process(
     # the parent acquired it for -- a deposed seat fails here, not silently.
     coordination_token = leader_token_for(db, run_id)
     assert (coordination_token.worker_id, coordination_token.leader_epoch) == (leader_id, leader_epoch)
-    recovered = RecorderFactory(db).scheduler.recover_expired_leases(coordination_token=coordination_token)
+    recovered = _leader_scheduler(db, coordination_token, payload_root).recover_expired_leases(coordination_token=coordination_token)
     assert recovered == expected_count
 
 
@@ -303,7 +328,7 @@ def _refuse_live_seat_process(
 def _join_follower_process(
     db: LandscapeDB,
     run_id: str,
-    now_iso: str,
+    payload_root: str,
     worker_id_path: str,
 ) -> None:
     with db.engine.connect() as conn:
@@ -316,6 +341,7 @@ def _join_follower_process(
             run_id=run_id,
             settings=make_worker_settings(),
             window_seconds=10**9,
+            payload_binding=require_ready_payload_root(db, Path(payload_root)),
             **_join_inputs(),
         )
     Path(worker_id_path).write_text(member_token.worker_id, encoding="utf-8")
@@ -537,7 +563,7 @@ def test_registered_process_ready_claim_has_one_owner_and_zero_mutation_loser(
         action_args=(
             crashed.run_id,
             winner_id,
-            clock.now_utc().isoformat(),
+            crashed.payload_store.base_path,
             token_id,
             winner_entered,
             winner_returned,
@@ -554,7 +580,7 @@ def test_registered_process_ready_claim_has_one_owner_and_zero_mutation_loser(
             action_args=(
                 crashed.run_id,
                 loser_id,
-                clock.now_utc().isoformat(),
+                crashed.payload_store.base_path,
                 None,
                 loser_entered,
                 loser_returned,
@@ -625,7 +651,7 @@ def test_registered_process_pending_sink_claim_preserves_bundle_and_refuses_pred
         database_url=crashed.db.connection_string,
         seam="registered-pending-producer",
         action=_park_pending_sink_as_registered_process,
-        action_args=(crashed.run_id, producer_id, clock.now_utc().isoformat(), token_id),
+        action_args=(crashed.run_id, producer_id, crashed.payload_store.base_path, token_id),
     ) as producer:
         producer.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
         _release_and_assert_clean(producer)
@@ -663,7 +689,7 @@ def test_registered_process_pending_sink_claim_preserves_bundle_and_refuses_pred
         action=_contend_pending_sink_claim_as_registered_process,
         action_args=(
             leader_token,
-            clock.now_utc().isoformat(),
+            crashed.payload_store.base_path,
             token_id,
             winner_entered,
             winner_returned,
@@ -679,7 +705,7 @@ def test_registered_process_pending_sink_claim_preserves_bundle_and_refuses_pred
             action=_contend_pending_sink_claim_as_registered_process,
             action_args=(
                 predecessor_token,
-                clock.now_utc().isoformat(),
+                crashed.payload_store.base_path,
                 None,
                 loser_entered,
                 loser_returned,
@@ -837,7 +863,7 @@ def test_child_process_worker_and_lease_heartbeats_have_exact_owned_deltas(
         database_url=crashed.db.connection_string,
         seam="registered-lease-heartbeat-claim",
         action=_claim_ready_as_registered_process,
-        action_args=(crashed.run_id, follower_id, follower_heartbeat_now.isoformat(), token_id),
+        action_args=(crashed.run_id, follower_id, crashed.payload_store.base_path, token_id),
     ) as claimant:
         claimant.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
         _release_and_assert_clean(claimant)
@@ -855,7 +881,6 @@ def test_child_process_worker_and_lease_heartbeats_have_exact_owned_deltas(
     before_lease_heartbeat.diff(after_lease_heartbeat).assert_only({"token_work_items": {"lease_expires_at", "updated_at"}})
     assert before_lease_heartbeat.tables["scheduler_events"] == after_lease_heartbeat.tables["scheduler_events"]
 
-    contender_now = beyond_original_ttl + timedelta(seconds=1)
     before_contender = after_lease_heartbeat
     with spawn_database_process_at_seam(
         database_url=crashed.db.connection_string,
@@ -865,7 +890,7 @@ def test_child_process_worker_and_lease_heartbeats_have_exact_owned_deltas(
             crashed.run_id,
             leader_id,
             leader_token.leader_epoch,
-            contender_now.isoformat(),
+            crashed.payload_store.base_path,
             0,
         ),
     ) as recovery_contender:
@@ -895,7 +920,7 @@ def test_inactive_registered_process_is_refused_for_claim_and_disposition_withou
         database_url=crashed.db.connection_string,
         seam="active-disposition-owner-claim",
         action=_claim_ready_as_registered_process,
-        action_args=(crashed.run_id, disposition_worker, clock.now_utc().isoformat(), disposition_token_id),
+        action_args=(crashed.run_id, disposition_worker, crashed.payload_store.base_path, disposition_token_id),
     ) as claimant:
         claimant.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
         _release_and_assert_clean(claimant)
@@ -954,7 +979,7 @@ def test_inactive_registered_process_is_refused_for_claim_and_disposition_withou
         (108, missing_member, AuditIntegrityError, "missing-membership-corruption"),
     ):
         data = {"id": sequence, "value": sequence * 10}
-        row, token = crashed.factory.data_flow.create_row_with_token(
+        row, token = crashed.leader_factory(leader_token).data_flow.create_row_with_token(
             source_node_id=crashed.source_node_id,
             row_index=sequence,
             data=data,
@@ -1008,7 +1033,7 @@ def test_stale_and_foreign_recovery_authority_changes_only_refusal_evidence(
         database_url=crashed.db.connection_string,
         seam="recovery-fence-owner-claim",
         action=_claim_ready_as_registered_process,
-        action_args=(crashed.run_id, owner_id, clock.now_utc().isoformat(), token_id),
+        action_args=(crashed.run_id, owner_id, crashed.payload_store.base_path, token_id),
     ) as claimant:
         claimant.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
         _release_and_assert_clean(claimant)
@@ -1071,7 +1096,7 @@ def test_registered_leader_process_recovers_transform_and_sink_redrive_exactly(
         database_url=crashed.db.connection_string,
         seam="registered-transform-claim",
         action=_claim_ready_as_registered_process,
-        action_args=(crashed.run_id, transform_owner, clock.now_utc().isoformat(), transform_token_id),
+        action_args=(crashed.run_id, transform_owner, crashed.payload_store.base_path, transform_token_id),
     ) as transform_claimant:
         transform_claimant.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
         _release_and_assert_clean(transform_claimant)
@@ -1081,7 +1106,7 @@ def test_registered_leader_process_recovers_transform_and_sink_redrive_exactly(
         database_url=crashed.db.connection_string,
         seam="registered-sink-producer",
         action=_park_pending_sink_as_registered_process,
-        action_args=(crashed.run_id, sink_producer, clock.now_utc().isoformat(), sink_token_id),
+        action_args=(crashed.run_id, sink_producer, crashed.payload_store.base_path, sink_token_id),
     ) as sink_producer:
         sink_producer.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
         _release_and_assert_clean(sink_producer)
@@ -1089,7 +1114,7 @@ def test_registered_leader_process_recovers_transform_and_sink_redrive_exactly(
         database_url=crashed.db.connection_string,
         seam="registered-sink-redrive-claim",
         action=_claim_pending_sink_as_registered_process,
-        action_args=(leader_token, clock.now_utc().isoformat(), sink_token_id),
+        action_args=(leader_token, crashed.payload_store.base_path, sink_token_id),
     ) as sink_claimant:
         sink_claimant.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
         _release_and_assert_clean(sink_claimant)
@@ -1138,7 +1163,7 @@ def test_registered_leader_process_recovers_transform_and_sink_redrive_exactly(
             crashed.run_id,
             leader_id,
             leader_token.leader_epoch,
-            recovery_now.isoformat(),
+            crashed.payload_store.base_path,
             2,
         ),
     ) as recovery:
@@ -1198,7 +1223,7 @@ def test_registered_leader_process_recovers_transform_and_sink_redrive_exactly(
         database_url=crashed.db.connection_string,
         seam="registered-recovered-sink-winner",
         action=_claim_pending_sink_as_registered_process,
-        action_args=(leader_token, recovery_now.isoformat(), sink_token_id),
+        action_args=(leader_token, crashed.payload_store.base_path, sink_token_id),
     ) as winner:
         winner.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
         winner_image = capture_state_engine_image(crashed.factory, run_id=crashed.run_id)
@@ -1206,7 +1231,7 @@ def test_registered_leader_process_recovers_transform_and_sink_redrive_exactly(
             database_url=crashed.db.connection_string,
             seam="registered-recovered-sink-loser",
             action=_claim_pending_sink_as_registered_process,
-            action_args=(predecessor_token, recovery_now.isoformat(), None),
+            action_args=(predecessor_token, crashed.payload_store.base_path, None),
         ) as loser:
             loser.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
             loser_image = capture_state_engine_image(crashed.factory, run_id=crashed.run_id)
@@ -1313,7 +1338,7 @@ def test_registered_process_coordination_release_takeover_join_depart_and_evict(
         database_url=crashed.db.connection_string,
         seam="registered-follower-admit-depart",
         action=_join_follower_process,
-        action_args=(crashed.run_id, now_iso, str(departing_path)),
+        action_args=(crashed.run_id, str(crashed.payload_store.base_path), str(departing_path)),
     ) as admit_depart:
         admit_depart.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
         departing_id = departing_path.read_text(encoding="utf-8")
@@ -1332,7 +1357,7 @@ def test_registered_process_coordination_release_takeover_join_depart_and_evict(
         database_url=crashed.db.connection_string,
         seam="registered-follower-admit-evict",
         action=_join_follower_process,
-        action_args=(crashed.run_id, now_iso, str(evicted_path)),
+        action_args=(crashed.run_id, str(crashed.payload_store.base_path), str(evicted_path)),
     ) as admit_evict:
         admit_evict.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
         evicted_id = evicted_path.read_text(encoding="utf-8")

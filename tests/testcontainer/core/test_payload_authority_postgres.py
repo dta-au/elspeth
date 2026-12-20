@@ -12,10 +12,10 @@ from sqlalchemy import Connection, create_engine, event, make_url, select
 from tests.helpers.postgres_target import postgres_test_target
 from tests.unit.core.payload_ledger.test_authority import AuthorityCases, _reserve
 
+from elspeth.contracts.payload_identity import PayloadAuthority, PayloadAuthorityError, PayloadHolderKind
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import payload_holders_table
-from elspeth.core.payload_ledger.authority import PayloadAuthority, PayloadAuthorityError
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
 pytestmark = pytest.mark.testcontainer
@@ -64,26 +64,33 @@ class TestPostgresAuthority(AuthorityCases):
 
 
 @pytest.mark.parametrize("request_id", ["create", "other"])
-def test_concurrent_creator_rechecks_first_generation(ledger_db: LandscapeDB, tmp_path: Path, request_id: str) -> None:
+@pytest.mark.parametrize("kind", [PayloadHolderKind.RUN, PayloadHolderKind.SHARE])
+def test_concurrent_creator_rechecks_first_generation(
+    ledger_db: LandscapeDB, tmp_path: Path, request_id: str, kind: PayloadHolderKind
+) -> None:
     binding = provision_payload_root(ledger_db, tmp_path / "payload")
     inspected = Event()
 
     def concurrent_reservation() -> PayloadAuthority:
         with ledger_db.write_connection() as second:
 
-            @event.listens_for(second, "after_cursor_execute")
+            @event.listens_for(second, "before_cursor_execute" if kind is PayloadHolderKind.RUN else "after_cursor_execute")
             def observe(connection: Connection, cursor: object, statement: str, params: object, context: object, many: bool) -> None:
-                if "FROM payload_holders" in statement and "FOR UPDATE" in statement:
+                if kind is PayloadHolderKind.RUN:
+                    if "pg_advisory_xact_lock" in statement:
+                        inspected.set()
+                elif "FROM payload_holders" in statement and "FOR UPDATE" in statement:
                     inspected.set()
 
-            return _reserve(second, binding, request_id=request_id, expires_at=until)
+            return _reserve(second, binding, kind=kind, request_id=request_id, expires_at=until)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         with ledger_db.write_connection() as first:
             until = read_landscape_decision_time(first) + timedelta(minutes=10)
-            admitted = _reserve(first, binding, expires_at=until)
+            admitted = _reserve(first, binding, kind=kind, expires_at=until)
             retry = pool.submit(concurrent_reservation)
-            # The second holder lookup observed no committed first row.
+            # A RUN waits at the absent-key lock. A SHARE sees no committed
+            # first row, then waits on the namespace before retrying.
             assert inspected.wait(30)
         if request_id == "create":
             assert retry.result() == admitted

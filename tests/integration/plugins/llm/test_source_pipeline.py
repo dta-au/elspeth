@@ -21,6 +21,7 @@ from sqlalchemy import func, select
 from elspeth.contracts import CallStatus, CallType, Determinism, PipelineRow, ResumePoint, RunStatus, SourceProtocol
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.errors import GracefulShutdownError, IncompleteSourceResumeError
+from elspeth.contracts.row_data import RowDataState
 from elspeth.contracts.sink_effects import SinkEffectState
 from elspeth.contracts.types import AggregationName
 from elspeth.core.canonical import stable_hash
@@ -29,7 +30,6 @@ from elspeth.core.config import AggregationSettings, CheckpointSettings, SourceS
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.row_data import RowDataState
 from elspeth.core.landscape.schema import node_states_table, operations_table, rows_table, tokens_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig

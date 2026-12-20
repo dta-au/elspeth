@@ -28,6 +28,7 @@ from elspeth.core.landscape.schema import payload_claims_table as claims
 from elspeth.core.landscape.schema import (
     payload_digests_table as digests,
 )
+from elspeth.core.landscape.schema import payload_epochs_table as epochs
 from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.schema import payload_manifest_members_table as manifest
 from elspeth.core.landscape.schema import (
@@ -47,6 +48,7 @@ from tests.fixtures.schema_mutations import copy_metadata_for_mutation
 _SHA256 = "0123456789abcdef" * 4
 _NOW = datetime(2026, 12, 16, tzinfo=UTC)
 _STORE = stores.insert().values(singleton_id=1, store_id="store")
+_EPOCH = epochs.insert().values(namespace="ns", epoch_id="epoch", executor_id="executor", storage="local", state="OPEN", opened_at=_NOW)
 _NAMESPACE = namespaces.insert().values(
     namespace="ns", root_id="root", store_id="store", state=PayloadProvisioningState.PENDING, schema_epoch=SQLITE_SCHEMA_EPOCH
 )
@@ -192,6 +194,277 @@ _CLAIM = claims.insert().values(
 
 class PayloadLedgerSchemaCases:
     """Each case receives a fresh, independently reopenable Landscape."""
+
+    def test_only_exact_committed_dispositions_can_end_attempt_protection(self, ledger_db: LandscapeDB) -> None:
+        db = ledger_db
+        _register(db)
+        with db.write_connection() as conn:
+            for statement in (_DIGEST, _HOLDER, _ATTEMPT, _MEMBER):
+                conn.execute(statement)
+        for table, statement in ((acquisitions, _ACQUIRED), (claims, _CLAIM)):
+            _reject(db, statement.values(protection_ended_by="future"), f"{table.name} transition refused")
+            with db.write_connection() as conn:
+                conn.execute(statement)
+            _reject(db, table.update().values(protection_ended_by="future"), f"{table.name} transition refused")
+        with db.write_connection() as conn:
+            conn.execute(attempts.update().values(state="INVALIDATED", disposition_id="cancelled", invalidated_at=_NOW))
+        _reject(db, acquisitions.update().values(protection_ended_by="cancelled"), "payload_acquisitions transition refused")
+        for table in (claims, acquisitions):
+            _reject(db, table.update().values(protection_ended_by="unrelated"), f"{table.name} transition refused")
+            with db.write_connection() as conn:
+                assert conn.execute(table.update().values(protection_ended_by="cancelled")).rowcount == 1
+            _reject(db, table.update().values(protection_ended_by=None), f"{table.name} transition refused")
+        with db.write_connection() as conn:
+            conn.execute(attempts.update().values(state="REAPED"))
+            for table in (claims, acquisitions):
+                assert conn.execute(select(table.c.protection_ended_by)).scalar_one() == "cancelled"
+
+    def test_published_fields_and_edges_require_exact_obligations(self, ledger_db: LandscapeDB) -> None:
+        from elspeth.core.landscape.schema import (
+            payload_associations_table,
+            payload_declarations_table,
+            payload_edges_table,
+            payload_obligations_table,
+            payload_publications_table,
+        )
+
+        db = ledger_db
+        _register(db)
+        identity = {"namespace": "ns", "kind": "RUN", "holder_id": "run", "generation": 1}
+        with db.write_connection() as conn:
+            for statement in (_HOLDER, _DIGEST, _ATTEMPT, _MEMBER, _ACQUIRED, _CLAIM):
+                conn.execute(statement)
+            conn.execute(acquisitions.update().values(byte_receipt="verified"))
+            conn.execute(claims.update().values(state="SEALED"))
+            conn.execute(attempts.update().values(state="SEALED", sealed_at=_NOW))
+            conn.execute(
+                payload_publications_table.insert().values(
+                    **identity,
+                    publication_id="pub",
+                    operation_id="operation",
+                    owner_table="operations",
+                    owner_key="operation",
+                    manifest_hash=_SHA256,
+                    member_count=1,
+                    published_at=_NOW,
+                )
+            )
+        field = payload_associations_table.insert().values(
+            publication_id="pub", namespace="ns", field_name="output_data_ref", sha256=_SHA256, incarnation=1, critical=True
+        )
+        obligation = payload_obligations_table.insert().values(
+            **identity, publication_id="pub", sha256=_SHA256, incarnation=1, attempt_id="a" * 32, critical=True
+        )
+        fk = "FOREIGN KEY constraint failed"
+        sqlite = db.engine.dialect.name == "sqlite"
+        _reject(db, field, fk if sqlite else "fk_payload_association_obligation")
+        _reject(db, obligation.values(incarnation=2), fk if sqlite else "fk_payload_obligation_claim")
+        with db.write_connection() as conn:
+            conn.execute(obligation)
+            conn.execute(field)
+            conn.execute(
+                payload_declarations_table.insert().values(
+                    publication_id="pub", operation_id="operation", kind="SOURCE_LOAD", metadata_sha256=_SHA256, edge_count=0
+                )
+            )
+        _reject(db, field.values(field_name="different", incarnation=2), fk if sqlite else "fk_payload_association_obligation")
+        edge = payload_edges_table.insert().values(
+            publication_id="pub",
+            role="SNAPSHOT_CHILD",
+            namespace="ns",
+            left_sha256=_SHA256,
+            left_incarnation=1,
+            right_sha256="e" * 64,
+            right_incarnation=1,
+        )
+        _reject(db, edge, fk if sqlite else "fk_payload_edge_right")
+        _reject(db, payload_associations_table.update().values(critical=False), "payload_associations transition refused")
+        _reject(db, payload_declarations_table.update().values(edge_count=1), "payload_declarations transition refused")
+
+    def test_only_one_live_reservation_and_permit_owns_a_member(self, ledger_db: LandscapeDB) -> None:
+        from elspeth.core.landscape.schema import (
+            payload_members_table,
+            payload_permits_table,
+            payload_reservations_table,
+            payload_work_table,
+        )
+
+        db = ledger_db
+        _register(db)
+        work = payload_work_table.insert().values(
+            work_id="work",
+            namespace="ns",
+            kind="PURGE",
+            seed_sha256=_SHA256,
+            seed_incarnation=1,
+            revision=1,
+            topology_revision=0,
+            state="APPROVED",
+            planner_id="planner",
+            created_at=_NOW,
+            cutoff=_NOW,
+            member_count=1,
+        )
+        version = {"namespace": "ns", "sha256": _SHA256, "work_id": "work", "incarnation": 1}
+        member = payload_members_table.insert().values(**version, state="VERIFIED", discovery_ordinal=0)
+        reservation = payload_reservations_table.insert().values(
+            **version,
+            epoch_id="epoch",
+            origin="ABSENT",
+            original_hint=0,
+            reserved_at=_NOW,
+            state="HELD",
+        )
+        permit = payload_permits_table.insert().values(
+            **version,
+            issuance_id="first",
+            executor_id="executor",
+            epoch_id="epoch",
+            state="ISSUING",
+            issued_at=_NOW,
+        )
+        with db.write_connection() as conn:
+            conn.execute(_EPOCH)
+            conn.execute(work)
+            conn.execute(member)
+            conn.execute(work.values(work_id="rival", seed_sha256="a" * 64))
+        sqlite = db.engine.dialect.name == "sqlite"
+        _reject(db, member.values(work_id="rival"), "payload_members already registered" if sqlite else "uq_payload_member_frozen")
+        _reject(db, reservation.values(original_receipt="stale"), "ck_payload_reservation_origin")
+        with db.write_connection() as conn:
+            conn.execute(reservation)
+            conn.execute(payload_members_table.update().values(state="RESERVED"))
+            conn.execute(payload_work_table.update().where(payload_work_table.c.work_id == "work").values(state="ADMITTED"))
+            conn.execute(permit)
+        _reject(db, payload_reservations_table.update().values(origin="ACTIVE"), "payload_reservations transition refused")
+        if sqlite:
+            _reject(db, permit.values(issuance_id="again").prefix_with("OR REPLACE"), "payload_permits already registered")
+        else:
+            # All three unique indexes apply to this request. PostgreSQL can
+            # report any of them first depending on physical index order.
+            from psycopg.errors import UniqueViolation
+
+            with pytest.raises(IntegrityError) as failure, db.write_connection() as conn:
+                conn.execute(permit.values(issuance_id="again"))
+            assert isinstance(failure.value.orig, UniqueViolation)
+            assert failure.value.orig.diag.constraint_name in {
+                "uq_payload_permit_member",
+                "uq_payload_permit_executor",
+                "uq_payload_permit_digest",
+            }
+        done = payload_permits_table.update().values(state="RESOLVED", disposition_id="proof", disposed_at=_NOW)
+        _reject(db, done, "ck_payload_permit_proof")
+        with db.write_connection() as conn:
+            conn.execute(done.values(proof_json='{"verified":true}'))
+            conn.execute(permit.values(issuance_id="again"))
+        _reject(db, payload_permits_table.delete(), "payload_permits transition refused")
+        _reject(db, done.values(proof_json="changed"), "payload_permits transition refused")
+
+    def test_import_receipt_uses_one_grant_and_one_destination(self, ledger_db: LandscapeDB) -> None:
+        from elspeth.core.landscape.schema import payload_grants_table, payload_imports_table, payload_pins_table
+
+        db = ledger_db
+        _register(db)
+        grant = payload_grants_table.insert().values(
+            namespace="ns",
+            kind="SHARE",
+            holder_id="run",
+            generation=1,
+            opened_at=_NOW,
+            expires_at=_DEADLINE,
+            scope="review",
+            grant_hash=_SHA256,
+        )
+        pin = payload_pins_table.insert().values(
+            pin_id="pin",
+            namespace="ns",
+            kind="SHARE",
+            holder_id="run",
+            generation=1,
+            owner_id="reader",
+            issued_at=_NOW,
+            expires_at=_DEADLINE,
+            member_count=1,
+            manifest_hash=_SHA256,
+        )
+        acceptance = payload_imports_table.insert().values(
+            import_id="import",
+            pin_id="pin",
+            destination_id="destination",
+            manifest_hash=_SHA256,
+            accepted_at=_NOW,
+        )
+        with db.write_connection() as conn:
+            conn.execute(_HOLDER.values(kind="SHARE", state="ACTIVE"))
+        _reject(db, grant.values(expires_at=_NOW), "ck_payload_grant_window")
+        _reject(db, pin.values(member_count=0), "ck_payload_pin_size")
+        _reject(db, pin.values(expires_at=_NOW), "ck_payload_pin_window")
+        with db.write_connection() as conn:
+            conn.execute(grant)
+            conn.execute(pin)
+            conn.execute(acceptance)
+            conn.execute(payload_grants_table.update().values(closed_at=_DEADLINE))
+            conn.execute(payload_pins_table.update().values(released_at=_DEADLINE))
+        _reject(db, payload_grants_table.update().values(closed_at=None), "payload_grants transition refused")
+        _reject(db, payload_pins_table.update().values(released_at=None), "payload_pins transition refused")
+        _reject(db, payload_imports_table.update().values(destination_id="elsewhere"), "payload_imports transition refused")
+        if db.engine.dialect.name == "sqlite":
+            _reject(db, acceptance.values(import_id="later").prefix_with("OR REPLACE"), "payload_imports already registered")
+        else:
+            _reject(db, acceptance.values(import_id="later"), "uq_payload_import_destination")
+
+    def test_payload_epoch_keeps_the_executor_and_close_record(self, ledger_db: LandscapeDB) -> None:
+        _register(ledger_db)
+        with ledger_db.write_connection() as conn:
+            conn.execute(_EPOCH)
+        _reject(ledger_db, epochs.update().values(state="CLOSED"), "payload_epochs transition refused")
+        close = epochs.update().values(state="CLOSED", closed_at=_DEADLINE, close_id="receipt")
+        _reject(ledger_db, close.values(executor_id="other"), "payload_epochs transition refused")
+        if ledger_db.engine.dialect.name == "sqlite":
+            _reject(ledger_db, _EPOCH.values(epoch_id="second").prefix_with("OR REPLACE"), "payload_epochs already registered")
+        else:
+            _reject(ledger_db, _EPOCH.values(epoch_id="second"), "uq_payload_epoch_open")
+        with ledger_db.write_connection() as conn:
+            conn.execute(close)
+            conn.execute(_EPOCH.values(epoch_id="second"))
+        _reject(ledger_db, epochs.update().values(close_id="changed"), "payload_epochs transition refused")
+        _reject(ledger_db, epochs.delete(), "payload_epochs transition refused")
+
+    def test_committed_sidecar_offsets_are_retained_per_destination(self, ledger_db: LandscapeDB) -> None:
+        from elspeth.core.landscape.schema import sidecar_journal_receipts_table as receipts
+
+        receipt = receipts.insert().values(
+            journal_owner="a" * 64, sequence=1, batch_id="b" * 32, start_offset=0, end_offset=48, payload_sha256="e" * 64
+        )
+        _reject(ledger_db, receipt.values(end_offset=0), "ck_sidecar_receipt_offsets")
+        _reject(ledger_db, receipt.values(start_offset=-1), "ck_sidecar_receipt_offsets")
+        _reject(ledger_db, receipt.values(sequence=0), "ck_sidecar_receipt_sequence")
+        with ledger_db.write_connection() as conn:
+            conn.execute(receipt)
+            conn.execute(receipt.values(journal_owner="c" * 64))
+        _reject(ledger_db, receipts.update().values(end_offset=80), "sidecar_journal_receipts transition refused")
+        _reject(ledger_db, receipts.delete(), "sidecar_journal_receipts transition refused")
+        if ledger_db.engine.dialect.name == "sqlite":
+            _reject(ledger_db, receipt.values(sequence=2).prefix_with("OR REPLACE"), "sidecar_journal_receipts already registered")
+        else:
+            _reject(ledger_db, receipt.values(sequence=2), "uq_sidecar_receipt_batch")
+
+    @pytest.mark.parametrize(
+        ("table", "name", "columns", "predicate"),
+        [
+            ("payload_holders", "ix_payload_holder_staging", "namespace kind expires_at holder_id generation", "STAGING"),
+            ("payload_acquisitions", "ix_payload_acquisition_open", "namespace sha256 incarnation", "protection_ended_by IS NULL"),
+            ("payload_claims", "ix_payload_claim_open", "namespace sha256 incarnation", "protection_ended_by IS NULL"),
+            ("payload_associations", "ix_payload_association_current", "namespace sha256 incarnation", "retirement_id IS NULL"),
+            ("payload_pin_members", "ix_payload_pin_member_open", "namespace sha256 incarnation", "released_at IS NULL"),
+        ],
+    )
+    def test_live_probes_use_narrow_partial_keys(self, ledger_db: LandscapeDB, table: str, name: str, columns: str, predicate: str) -> None:
+        engine = ledger_db.engine
+        (index,) = [entry for entry in inspect(engine).get_indexes(table) if entry["name"] == name]
+        assert index["column_names"] == columns.split()
+        assert not index["unique"]
+        assert predicate in str(index["dialect_options"][f"{engine.dialect.name}_where"])
 
     def test_holder_identity_is_stable_across_promotion_and_retirement(self, ledger_db: LandscapeDB) -> None:
         db = ledger_db
@@ -488,7 +761,7 @@ class PayloadLedgerSchemaCases:
         with ledger_db.write_connection() as conn:
             conn.execute(_DIGEST)
         with ledger_db.connection() as conn:
-            assert conn.execute(select(digests)).one() == ("ns", _SHA256, "ACTIVE", 1, None, 0)
+            assert conn.execute(select(digests)).one() == ("ns", _SHA256, "ACTIVE", 1, None, 0, None)
 
     def test_digest_shape_on_every_relation(self, ledger_db: LandscapeDB) -> None:
         _register(ledger_db)
@@ -523,8 +796,8 @@ class PayloadLedgerSchemaCases:
             conn.execute(_DIGEST.values(namespace="other", state="DELETED"))
         with ledger_db.connection() as conn:
             assert conn.execute(select(digests).order_by(digests.c.namespace)).tuples().all() == [
-                ("ns", _SHA256, "ACTIVE", 2, "receipt", 1),
-                ("other", _SHA256, "DELETED", 1, None, 0),
+                ("ns", _SHA256, "ACTIVE", 2, "receipt", 1, None),
+                ("other", _SHA256, "DELETED", 1, None, 0, None),
             ]
 
     def test_intent_expiry_round_trip(self, ledger_db: LandscapeDB) -> None:

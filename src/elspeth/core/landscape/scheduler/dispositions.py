@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from sqlalchemy import and_, bindparam, case, select, update
 from sqlalchemy.engine import Connection, RowMapping
@@ -26,6 +26,7 @@ from elspeth.core.landscape.scheduler.events import SchedulerEventRecord, Schedu
 from elspeth.core.landscape.scheduler.fencing import fenced_write
 from elspeth.core.landscape.scheduler.group_losses import record_group_losses
 from elspeth.core.landscape.scheduler.payload_codec import scrubbed_row_payload_json
+from elspeth.core.landscape.scheduler.payloads import SchedulerPayloads
 from elspeth.core.landscape.scheduler.work_items import (
     insert_work_items_idempotent,
     item_from_mapping,
@@ -38,6 +39,9 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     work_item_token_decided_clause,
 )
+
+if TYPE_CHECKING:
+    from elspeth.core.payload_ledger.runtime import RunPayloadPublication
 
 
 class _PendingSinkTerminalMiss(Exception):
@@ -112,9 +116,10 @@ class SchedulerDispositionRepository:
         TokenWorkStatus.PENDING_SINK: SchedulerEventType.MARK_PENDING_SINK,
     }
 
-    def __init__(self, engine: Tier1Engine, *, events: SchedulerEventStore) -> None:
+    def __init__(self, engine: Tier1Engine, *, events: SchedulerEventStore, payloads: SchedulerPayloads) -> None:
         self._engine = engine
         self._events = events
+        self._payloads = payloads
 
     def mark_blocked(
         self,
@@ -700,6 +705,18 @@ class SchedulerDispositionRepository:
                 terminalized = changed
         return terminalized
 
+    def _prepare_claim(
+        self, member_token: WorkerMembershipToken, work_item_id: str, image: DispositionImage
+    ) -> tuple[SchedulerPayloads, RunPayloadPublication | None]:
+        return self._payloads.prepare_claim(
+            member_token=member_token,
+            item_id=work_item_id,
+            row_payload_json=image.row_payload_json if isinstance(image, BlockedImage | PendingSinkImage) else None,
+            sink_name=image.sink_name if isinstance(image, PendingSinkImage) else None,
+            queue_key=image.queue_key if isinstance(image, BlockedImage) else None,
+            barrier_key=image.barrier_key if isinstance(image, BlockedImage) else None,
+        )
+
     def _transition(
         self,
         *,
@@ -714,7 +731,14 @@ class SchedulerDispositionRepository:
     ) -> TokenWorkItem:
         if expected_lease_owner != member_token.worker_id:
             raise ValueError("disposition lease owner must match membership token")
+        prepared = None
+        if isinstance(image, BlockedImage | PendingSinkImage):
+            _, prepared = self._prepare_claim(member_token, work_item_id, image)
         with fenced_member_transaction(self._engine, member_token=member_token, verb="_transition") as conn:
+            if prepared is not None:
+                # Publish while the item authority still owns the lease. A
+                # failed disposition CAS or readback rolls this back too.
+                prepared.publish_on(conn)
             after = self._transition_on(
                 conn,
                 work_item_id=work_item_id,
@@ -726,6 +750,8 @@ class SchedulerDispositionRepository:
                 member_token=member_token,
                 require_complete_pending_sink_bundle=require_complete_pending_sink_bundle,
             )
+            if isinstance(image, BlockedImage | PendingSinkImage):
+                self._payloads.check_on(conn, prepared, work_item=after)
         return item_from_mapping(after)
 
     def _transition_with_ready_children(
@@ -744,6 +770,8 @@ class SchedulerDispositionRepository:
             raise ValueError("atomic child disposition requires at least one READY emission")
         if expected_lease_owner != member_token.worker_id:
             raise ValueError("disposition lease owner must match membership token")
+        scoped, parent = self._prepare_claim(member_token, work_item_id, image)
+        prepared_children = tuple(scoped.prepare_emission(run_id=member_token.run_id, emission=child) for child in emitted_ready)
         with fenced_member_transaction(self._engine, member_token=member_token, verb="_transition_with_ready_children") as conn:
             children = [
                 self._prepare_ready_emission_on(
@@ -775,6 +803,10 @@ class SchedulerDispositionRepository:
             ]
             rows_by_id = {row["work_item_id"]: row for row in persisted_children}
             child_rows = tuple(rows_by_id[event.work_item_id] for _values, event in children)
+            for prepared, child in zip(prepared_children, child_rows, strict=True):
+                scoped.publish_on(conn, prepared, work_item=child, replay=child["work_item_id"] not in inserted_ids)
+            if parent is not None:
+                parent.publish_on(conn)
             parent_row = self._transition_on(
                 conn,
                 work_item_id=work_item_id,
@@ -785,6 +817,8 @@ class SchedulerDispositionRepository:
                 member_token=member_token,
                 require_complete_pending_sink_bundle=require_complete_pending_sink_bundle,
             )
+            if isinstance(image, BlockedImage | PendingSinkImage):
+                scoped.check_on(conn, parent, work_item=parent_row)
         return item_from_mapping(parent_row), tuple(item_from_mapping(row) for row in child_rows)
 
     def _prepare_ready_emission_on(

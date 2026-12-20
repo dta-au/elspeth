@@ -475,6 +475,19 @@ def test_landscape_text_classification() -> None:
 # Each snippet can also be appended verbatim to its named production module
 # in a disposable tree for a comparison with the original deletion gate.
 _PLANTS = (
+    ("core/payload_store.py", "def run(issuer, permit):\n    issuer.dispatch(permit)", "route", "issuer.dispatch(permit)"),
+    (
+        "core/payload_store.py",
+        "from elspeth.core.payload_ledger.effects import PayloadIssuer as Issuer\ndef build(scope):\n    return Issuer(scope)",
+        "construct",
+        "Issuer(scope)",
+    ),
+    (
+        "core/payload_store.py",
+        "from elspeth.core.payload_ledger.attempts import claim_on as claim\ndef prepare(conn):\n    claim(conn)",
+        "route",
+        "claim(conn)",
+    ),
     ("core/payload_store.py", "def drop(root, name):\n    (root / name).unlink()", "filesystem", "(root / name).unlink()"),
     (
         "core/payload_store.py",
@@ -532,6 +545,14 @@ def test_payload_inventory_plant(path: str, source: str, kind: str, expression: 
     [
         ("web/readiness.py", '".readiness-probe-"', '".another-probe-"'),
         ("core/payload_store.py", "os.unlink(path.name, dir_fd=dir_fd)", "os.unlink(path.name)"),
+        ("core/payload_ledger/effects.py", "os.unlink(key, dir_fd=shard_fd)", "os.unlink(key, dir_fd=root_fd)"),
+        ("core/payload_ledger/effects.py", "os.unlink(name, dir_fd=shard_fd)", "os.unlink(key, dir_fd=shard_fd)"),
+        (
+            "core/payload_ledger/effects.py",
+            "self._confirm_active(self._scope, permit, for_dispatch=True)",
+            "self._confirm_active(self._scope, permit, for_dispatch=False)",
+        ),
+        ("core/payload_ledger/files.py", "src_dir_fd=shard_fd, dst_dir_fd=shard_fd", "src_dir_fd=shard_fd, dst_dir_fd=root_fd"),
         ("web/app.py", "payload_store=share_payload_store,", "payload_store=payload_store,"),
         ("plugins/transforms/llm/transform.py", "execute = self._execute_parallel if", "execute = self._execute_sequential if"),
         ("plugins/transforms/llm/transform.py", '"payload_store": payload_store,', '"other_store": payload_store,'),
@@ -559,6 +580,8 @@ def test_payload_operand_change(path: str, before: str, after: str) -> None:
     ("path", "scope", "kind", "expression"),
     [
         ("core/payload_store.py", "FilesystemPayloadStore.delete", "filesystem", "os.unlink(path.name, dir_fd=dir_fd)"),
+        ("core/payload_ledger/effects.py", "PayloadIssuer.dispatch", "filesystem", "os.unlink(key, dir_fd=shard_fd)"),
+        ("core/payload_ledger/effects.py", "cleanup_temp", "filesystem", "os.unlink(name, dir_fd=shard_fd)"),
         ("web/readiness.py", "_probe_directory", "filesystem", "tempfile.mkstemp(prefix='.readiness-probe-', dir=directory)"),
         (
             "web/shareable_reviews/service.py",

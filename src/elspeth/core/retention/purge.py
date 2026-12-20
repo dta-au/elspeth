@@ -24,7 +24,7 @@ from elspeth.contracts import RunStatus
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import canonical_json_loads
-from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
+from elspeth.contracts.payload_store import DestructivePayloadStore, PayloadNotFoundError
 from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape.model_loaders import validate_run_lifecycle_row
@@ -99,12 +99,12 @@ class PurgeManager:
     from the PayloadStore while preserving audit hashes in Landscape.
     """
 
-    def __init__(self, db: "LandscapeDB", payload_store: PayloadStore) -> None:
+    def __init__(self, db: "LandscapeDB", payload_store: DestructivePayloadStore) -> None:
         """Initialize PurgeManager.
 
         Args:
             db: Landscape database connection
-            payload_store: PayloadStore instance for blob operations
+            payload_store: Store authorized for destructive blob operations
         """
         self._db = db
         self._payload_store = payload_store

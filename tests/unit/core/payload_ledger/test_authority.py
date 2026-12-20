@@ -11,29 +11,33 @@ import pytest
 from sqlalchemy import Connection, event, select
 
 from elspeth.contracts.coordination import CoordinationToken, mint_worker_id
+from elspeth.contracts.payload_admission import ClaimRequest, RunPayloadAdmission, VerifiedMember
+from elspeth.contracts.payload_identity import (
+    HolderKey,
+    PayloadAttemptError,
+    PayloadAuthority,
+    PayloadAuthorityError,
+    PayloadBinding,
+    PayloadHolderKind,
+    PayloadRunMode,
+)
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository, fenced_leader_transaction
 from elspeth.core.landscape.schema import (
     PayloadAttemptState,
-    PayloadHolderKind,
     PayloadHolderState,
     payload_attempts_table,
     payload_digests_table,
     payload_holders_table,
 )
-from elspeth.core.payload_ledger.attempts import ClaimRequest, PayloadAttemptError, VerifiedMember, claim_on, seal_on
-from elspeth.core.payload_ledger.authority import (
-    HolderKey,
-    PayloadAuthority,
-    PayloadAuthorityError,
-    require_authority_on,
-    reserve_holder_on,
-    retire_staging_on,
-)
-from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadBindingError
+from elspeth.core.payload_ledger.admission import admit_run_on
+from elspeth.core.payload_ledger.attempts import claim_on, seal_on
+from elspeth.core.payload_ledger.authority import require_authority_on, reserve_holder_on, retire_staging_on
+from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
-from tests.fixtures.landscape import expire_leader_seat, make_recorder_with_run
+from tests.fixtures.landscape import expire_leader_seat
+from tests.unit.core.payload_ledger.test_admission import _header, _seat
 
 
 @pytest.fixture
@@ -336,21 +340,23 @@ class AuthorityCases:
         with ledger_db.write_connection() as conn:
             staging = _reserve(conn, binding)
         run_id = staging.holder.holder_id
-        token = make_recorder_with_run(db=ledger_db, run_id=run_id).coordination_token
-        leader = PayloadAuthority(staging.holder, token.worker_id, token.leader_epoch, reservation_id=staging.reservation_id, token=token)
+        request = RunPayloadAdmission(binding, staging, "create", (), PayloadRunMode.RUNNABLE)
+        with ledger_db.write_connection() as conn, admit_run_on(conn, run_id=run_id, admission=request, permit=None) as created:
+            _header(conn, created, run_id=run_id, permit=None)
+            token = _seat(conn, RunCoordinationRepository(ledger_db.engine), run_id=run_id)
+            leader = PayloadAuthority(
+                staging.holder, token.worker_id, token.leader_epoch, reservation_id=staging.reservation_id, token=token
+            )
+            with pytest.raises(PayloadAuthorityError):
+                require_authority_on(conn, binding, leader)
         with pytest.raises(PayloadAuthorityError):
             replace(leader, worker_id="other")
         with pytest.raises(PayloadAuthorityError):
             replace(leader, seat_epoch=True)
         with pytest.raises(PayloadAuthorityError):
             replace(leader, token=cast(CoordinationToken, token.membership))
-        with ledger_db.write_connection() as conn:
-            with pytest.raises(PayloadAuthorityError):
-                require_authority_on(conn, binding, leader)
-            # Model the promoted image. Production promotion belongs to run admission.
-            conn.execute(payload_holders_table.update().values(state=PayloadHolderState.ACTIVE, expires_at=None))
-            with pytest.raises(PayloadAuthorityError):
-                require_authority_on(conn, binding, staging)
+        with ledger_db.write_connection() as conn, pytest.raises(PayloadAuthorityError):
+            require_authority_on(conn, binding, staging)
         expire_leader_seat(ledger_db, run_id)
         with fenced_leader_transaction(ledger_db.engine, token=token, window_seconds=80, verb="claim") as conn:
             require_authority_on(conn, binding, leader)

@@ -9,9 +9,10 @@ from uuid import uuid4
 
 from sqlalchemy.engine import Connection
 
+from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import PayloadAuditEventKind, PayloadDigestState, payload_audit_events_table, payload_digests_table
-from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadLedgerError, recheck_payload_binding
+from elspeth.core.payload_ledger.binding import recheck_payload_binding
 
 
 class PayloadTransitionError(PayloadLedgerError):

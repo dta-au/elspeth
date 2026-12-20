@@ -465,7 +465,9 @@ def _make_resume_config_and_database(tmp_path: Path) -> tuple[Path, Path]:
     return settings_path, db_path
 
 
-def _fake_config(*, with_depends_on: bool) -> SimpleNamespace:
+def _fake_config(tmp_path: Path, *, with_depends_on: bool) -> SimpleNamespace:
+    from elspeth.core.config import PayloadStoreSettings
+
     return SimpleNamespace(
         run_mode=RunMode.LIVE,
         depends_on=[SimpleNamespace(name="indexer")] if with_depends_on else [],
@@ -477,8 +479,17 @@ def _fake_config(*, with_depends_on: bool) -> SimpleNamespace:
         max_bound_region_depth=5,
         queues={},
         sinks={"output": SimpleNamespace(options={})},
-        landscape=SimpleNamespace(export=SimpleNamespace(enabled=False, sink=None)),
+        landscape=SimpleNamespace(url=f"sqlite:///{tmp_path / 'landscape.db'}", export=SimpleNamespace(enabled=False, sink=None)),
+        payload_store=PayloadStoreSettings(base_path=tmp_path / "payloads"),
     )
+
+
+def _provision_resume_root(tmp_path: Path, db_path: Path) -> None:
+    from elspeth.core.landscape import LandscapeDB
+    from elspeth.core.payload_ledger.provisioning import provision_payload_root
+
+    with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db:
+        provision_payload_root(db, tmp_path / "payloads")
 
 
 class TestCLIRunCallsResolvePreflight:
@@ -502,7 +513,7 @@ class TestCLIRunCallsResolvePreflight:
             patch("elspeth.cli._execute_pipeline_with_instances") as mock_execute,
             patch("elspeth.plugins.infrastructure.probe_factory.build_collection_probes", return_value=[]),
         ):
-            mock_config = _fake_config(with_depends_on=True)
+            mock_config = _fake_config(tmp_path, with_depends_on=True)
             mock_load.return_value = (mock_config, [])
 
             mock_plugins.return_value = _FakePluginBundle()
@@ -556,7 +567,7 @@ class TestCLIRunCallsResolvePreflight:
             patch("elspeth.cli._execute_pipeline_with_instances") as mock_execute,
             patch("elspeth.plugins.infrastructure.probe_factory.build_collection_probes", return_value=[]),
         ):
-            mock_config = _fake_config(with_depends_on=False)
+            mock_config = _fake_config(tmp_path, with_depends_on=False)
             mock_load.return_value = (mock_config, [])
 
             mock_plugins.return_value = _FakePluginBundle()
@@ -592,7 +603,7 @@ class TestCLIRunCallsResolvePreflight:
             patch("elspeth.cli._execute_pipeline_with_instances") as mock_execute,
             patch("elspeth.plugins.infrastructure.probe_factory.build_collection_probes", return_value=[]),
         ):
-            mock_config = _fake_config(with_depends_on=True)
+            mock_config = _fake_config(tmp_path, with_depends_on=True)
             mock_load.return_value = (mock_config, [])
 
             mock_plugins.return_value = _FakePluginBundle()
@@ -612,7 +623,7 @@ class TestCLIRunCallsResolvePreflight:
         legacy_bundle = _FakePluginBundle(sinks={"output": object()}, sink_effect_modes={})
 
         with (
-            patch("elspeth.cli._load_settings_with_secrets", return_value=(_fake_config(with_depends_on=False), [])),
+            patch("elspeth.cli._load_settings_with_secrets", return_value=(_fake_config(tmp_path, with_depends_on=False), [])),
             patch("elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config", return_value=legacy_bundle),
             patch("elspeth.cli.ExecutionGraph") as graph_cls,
             patch("elspeth.cli._ensure_output_directories") as ensure_directories,
@@ -669,8 +680,8 @@ def test_cli_resume_reissues_admission_for_post_resume_live_mode(tmp_path: Path)
     from elspeth.contracts.sink_effects import SinkEffectInputKind
     from elspeth.engine.orchestrator.preflight import require_sink_effect_admission
 
-    settings_path, _db_path = _make_resume_config_and_database(tmp_path)
-    (tmp_path / "payloads").mkdir(mode=0o700)
+    settings_path, db_path = _make_resume_config_and_database(tmp_path)
+    _provision_resume_root(tmp_path, db_path)
     resume_point = SimpleNamespace(sequence_number=0, barrier_scalars=None)
     captured: dict[str, Any] = {}
 
@@ -753,7 +764,7 @@ def test_cli_run_exit_code_reflects_terminal_status(
         patch("elspeth.cli._execute_pipeline_with_instances") as mock_execute,
         patch("elspeth.plugins.infrastructure.probe_factory.build_collection_probes", return_value=[]),
     ):
-        mock_load.return_value = (_fake_config(with_depends_on=False), [])
+        mock_load.return_value = (_fake_config(tmp_path, with_depends_on=False), [])
         mock_plugins.return_value = _FakePluginBundle()
         mock_graph_cls.from_plugin_instances.return_value = _FakeGraph()
         mock_execute.return_value = {
@@ -787,8 +798,8 @@ def test_cli_resume_exit_code_reflects_terminal_status(
     from elspeth.contracts.checkpoint import ResumeCheck
     from elspeth.contracts.enums import RunStatus
 
-    settings_path, _db_path = _make_resume_config_and_database(tmp_path)
-    (tmp_path / "payloads").mkdir(mode=0o700)
+    settings_path, db_path = _make_resume_config_and_database(tmp_path)
+    _provision_resume_root(tmp_path, db_path)
     resume_point = SimpleNamespace(sequence_number=0, barrier_scalars=None)
 
     def fake_execute(**kwargs: Any) -> SimpleNamespace:

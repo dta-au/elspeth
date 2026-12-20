@@ -59,7 +59,9 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     transform_errors_table,
 )
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator.follower import FollowerProcessor, build_follower_processor
 from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids, build_source_id_map, load_edge_map
@@ -200,7 +202,7 @@ class _Run:
     factory: RecorderFactory
     leader: CoordinationToken
     clock: MockClock
-    payload_store: FilesystemPayloadStore
+    payload_store: RunPayloadStore
     config: PipelineConfig
     graph: Any
     transforms: list[BaseTransform]
@@ -214,14 +216,22 @@ class _Run:
         # worker_id is the run_workers primary key: scope it to the run so
         # runs sharing one database (the PostgreSQL module) never collide.
         member = self.factory.run_coordination.admit_follower(
-            run_id=self.run_id, worker_id=f"{worker_id}:{self.run_id}", config_hash=stable_hash({}), window_seconds=80
+            run_id=self.run_id,
+            worker_id=f"{worker_id}:{self.run_id}",
+            config_hash=stable_hash({}),
+            window_seconds=80,
+            payload_binding=self.payload_store.binding,
         )
+        store = member_payload_store(
+            self.db, binding=self.payload_store.binding, member_token=member, dependencies=self.payload_store.dependencies
+        )
+        factory = make_factory(self.db, payload_store=store)
         follower = build_follower_processor(
-            factory=self.factory,
+            factory=factory,
             member_token=member,
             graph=self.graph,
             config=self.config,
-            payload_store=self.payload_store,
+            payload_store=store,
             clock=self.clock,
             scheduler_heartbeat_seconds=heartbeat_seconds,
             retry_config=RuntimeRetryConfig.from_settings(_run_settings().retry),
@@ -229,8 +239,8 @@ class _Run:
         ctx = PluginContext(
             run_id=self.run_id,
             config={},
-            landscape=self.factory.plugin_audit_writer(),
-            payload_store=self.payload_store,
+            landscape=factory.plugin_audit_writer(),
+            payload_store=store,
             member_token=member,
         )
         for transform in self.transforms:
@@ -345,10 +355,16 @@ def _begin_run(
     """
     clock = MockClock(start=_CLOCK_EPOCH)
     db = LandscapeDB(db_url if db_url is not None else f"sqlite:///{tmp_path / 'audit.db'}")
-    payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-    factory = make_factory(db, payload_store=payload_store)
-    run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1", leader_worker_id=f"retry-leader:{uuid4().hex}")
-    leader = leader_coordination_token(factory, run.run_id)
+    stage = RunPayloadContext.stage(db, root=tmp_path / "payloads", run_id=uuid4().hex)
+    staging_factory = make_factory(db, payload_store=stage.store)
+    run = staging_factory.run_lifecycle.begin_run(
+        config={},
+        canonical_version="v1",
+        run_id=stage.run_id,
+        leader_worker_id=f"retry-leader:{uuid4().hex}",
+        payload_admission=stage.admission,
+    )
+    leader = leader_coordination_token(staging_factory, run.run_id)
 
     def rotate_the_in_flight_lease(run_id: str) -> None:
         """The leader's live sweep reaps this claim's lease while the plugin is inside it."""
@@ -361,7 +377,7 @@ def _begin_run(
                 .values(lease_expires_at=read_landscape_transaction_time(conn) - timedelta(seconds=1))
             )
             assert aged.rowcount == 1, f"expected exactly the in-flight lease to be LEASED, matched {aged.rowcount}"
-        recovered = TokenSchedulerRepository(db.engine).recover_expired_leases(coordination_token=leader, stall_budget_seconds=0)
+        recovered = factory.scheduler.recover_expired_leases(coordination_token=leader, stall_budget_seconds=0)
         assert recovered == 1
 
     transforms = build_transforms(rotate_the_in_flight_lease, clock)
@@ -369,6 +385,8 @@ def _begin_run(
     config, graph = _build_two_source_pipeline(
         {"orders": orders}, transforms, {"output": CollectSink("output"), "quarantine": CollectSink("quarantine")}
     )
+    payload_store = stage.activate(token=leader, dependencies=PayloadDependencyPlan.from_graph(graph))
+    factory = make_factory(db, payload_store=payload_store)
     for node in graph.get_nodes():
         register_test_node(factory.data_flow, run.run_id, node.node_id, node_type=node.node_type, plugin_name=node.plugin_name)
     for edge in graph.get_edges():

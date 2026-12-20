@@ -28,6 +28,7 @@ from elspeth.contracts.payload_store import (
     PayloadNotFoundError,
     PayloadStore,
 )
+from elspeth.contracts.row_data import RowDataResult, RowDataState
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -43,7 +44,6 @@ from elspeth.core.landscape.model_loaders import (
     TokenOutcomeLoader,
     TokenParentLoader,
 )
-from elspeth.core.landscape.row_data import RowDataResult, RowDataState
 from elspeth.core.landscape.run_status_projection import AuditRunStatusProjection
 from tests.fixtures.audit_hashing import fake_error_hash
 from tests.fixtures.landscape import (

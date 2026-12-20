@@ -40,6 +40,7 @@ from elspeth.contracts.coordination import WorkerMembershipToken, mint_worker_id
 from elspeth.contracts.enums import NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, JoinNotReadyError, JoinRefusedError, OrchestrationInvariantError
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.routing import EdgeInfo
 from elspeth.contracts.types import NodeID
@@ -49,12 +50,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time, read_landscape_transaction_time
 from elspeth.core.landscape.factory import DataFlowReadRepository, RunLifecycleReadRepository
 from elspeth.core.landscape.run_lifecycle_repository import RunSourceLifecycleRecord
-from elspeth.core.landscape.schema import (
-    run_coordination_events_table,
-    run_coordination_table,
-    run_workers_table,
-    runs_table,
-)
+from elspeth.core.landscape.schema import run_coordination_events_table, run_coordination_table, run_workers_table, runs_table
 from elspeth.core.rate_limit import RateLimitRegistry
 from elspeth.engine.orchestrator.core import Orchestrator
 from tests.fixtures.audit_hashing import fake_sha256
@@ -134,6 +130,7 @@ def _begin_run_with_leader(
                 config_hash=config_hash,
                 settings_json="{}",
                 rate_limit_policy_json=policy.to_json(),
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 canonical_version=CANONICAL_VERSION,
                 status="running",
                 openrouter_catalog_sha256="0" * 64,

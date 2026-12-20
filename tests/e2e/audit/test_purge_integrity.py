@@ -12,10 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from elspeth.contracts import RunStatus
+from elspeth.contracts.row_data import RowDataState
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.lineage import explain
-from elspeth.core.landscape.row_data import RowDataState
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.core.retention.purge import PurgeManager
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig

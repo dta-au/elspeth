@@ -11,14 +11,16 @@ import pytest
 from sqlalchemy import Connection, Insert, Table, Update, event, select
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
+from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH
 from elspeth.core.landscape.schema import PayloadDigestState as State
 from elspeth.core.landscape.schema import payload_audit_events_table as events
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_namespaces_table as namespaces
-from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadBindingError
+from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
+from tests.unit.core.landscape.payload_ledger_cases import _EPOCH
 from tests.unit.core.payload_ledger.provisioning_cases import DIGEST, NAMESPACE, assert_ready, listing
 
 
@@ -78,9 +80,17 @@ def _prepare(db: LandscapeDB, root: Path, prior: State | None) -> PayloadBinding
     binding = provision_payload_root(db, root)
     if prior is not None:
         with db.write_connection() as conn:
+            if prior is State.DELETING:
+                conn.execute(_EPOCH.values(namespace=NAMESPACE))
             conn.execute(
                 digests.insert().values(
-                    namespace=NAMESPACE, sha256=DIGEST, state=prior, incarnation=7, byte_receipt=None, protection_hint=0
+                    namespace=NAMESPACE,
+                    sha256=DIGEST,
+                    state=prior,
+                    incarnation=7,
+                    byte_receipt=None,
+                    protection_hint=0,
+                    purge_epoch="epoch" if prior is State.DELETING else None,
                 )
             )
     return binding
@@ -113,14 +123,15 @@ def _apply(
 
 def _assert_unchanged(db: LandscapeDB, binding: PayloadBinding, prior: State | None) -> None:
     with db.connection() as conn:
-        expected = [] if prior is None else [(NAMESPACE, DIGEST, prior, 7, None, 0)]
+        epoch = "epoch" if prior is State.DELETING else None
+        expected = [] if prior is None else [(NAMESPACE, DIGEST, prior, 7, None, 0, epoch)]
         assert conn.execute(select(digests)).tuples().all() == expected
         assert conn.execute(select(events)).all() == []
     assert_ready(db, binding.root, binding)
 
 
 def _assert_decision(conn: Connection, prior: State | None, incarnation: int, receipt: str | None) -> str:
-    assert conn.execute(select(digests)).one() == (NAMESPACE, DIGEST, "ACTIVE", incarnation, receipt, 1)
+    assert conn.execute(select(digests)).one() == (NAMESPACE, DIGEST, "ACTIVE", incarnation, receipt, 1, None)
     decision = conn.execute(select(events)).one()
     assert (decision.namespace, decision.sha256, decision.event_kind) == (NAMESPACE, DIGEST, "DECISION")
     assert (decision.actor_id, decision.operation_id) == ("writer-23", "operation-57")
@@ -256,7 +267,7 @@ class TransitionCases:
         with ledger_db.connection() as conn:
             row = conn.execute(select(digests)).one()
             decision = conn.execute(select(events)).one()
-        assert row == (NAMESPACE, DIGEST, "ACTIVE", 7, receipt, hint)
+        assert row == (NAMESPACE, DIGEST, "ACTIVE", 7, receipt, hint, None)
         assert (decision.namespace, decision.sha256) == (row.namespace, row.sha256)
         assert (decision.event_kind, decision.operation_id, decision.actor_id) == ("DECISION", operation, actor)
         evidence = json.loads(decision.evidence_json)
@@ -340,7 +351,7 @@ class TransitionCases:
             assert type(error.value) is PayloadTransitionError
             assert writes == ["update payload_digests"]
         with ledger_db.connection() as conn:
-            assert conn.execute(select(digests)).one() == ("other", DIGEST, "ACTIVE", 7, None, 0)
+            assert conn.execute(select(digests)).one() == ("other", DIGEST, "ACTIVE", 7, None, 0, None)
             assert conn.execute(select(events)).all() == []
         assert listing(binding.root) == before
 
@@ -421,9 +432,9 @@ class TransitionCases:
             _apply(conn, binding, None, sha256=after, actor_id="writer-24")
         with ledger_db.connection() as conn:
             assert set(conn.execute(select(digests)).tuples()) == {
-                (NAMESPACE, before, "ACTIVE", 1, None, 1),
-                (NAMESPACE, DIGEST, "ACTIVE", 7, None, 0),
-                (NAMESPACE, after, "ACTIVE", 1, None, 1),
+                (NAMESPACE, before, "ACTIVE", 1, None, 1, None),
+                (NAMESPACE, DIGEST, "ACTIVE", 7, None, 0, None),
+                (NAMESPACE, after, "ACTIVE", 1, None, 1, None),
             }
             assert conn.execute(select(events.c.sha256, events.c.actor_id).order_by(events.c.sha256)).tuples().all() == [
                 (before, "writer-23"),
@@ -485,7 +496,14 @@ class TransitionCases:
 
     @pytest.mark.parametrize(
         ("prior", "target"),
-        [(None, State.DELETING), (State.ACTIVE, State.DELETING), (State.DELETED, State.DELETING), (State.DELETING, State.ACTIVE)],
+        [
+            (None, State.DELETING),
+            (State.ACTIVE, State.DELETING),
+            (State.DELETED, State.DELETING),
+            (State.DELETING, State.ACTIVE),
+            (State.DELETING, State.DELETED),
+            (State.DELETING, State.DELETING),
+        ],
     )
     def test_primitive_excludes_reservations(self, ledger_db: LandscapeDB, tmp_path: Path, prior: State | None, target: State) -> None:
         """Prove the primitive excludes reservation writes and returns, without testing CLOSED origin rules."""
@@ -494,7 +512,7 @@ class TransitionCases:
         binding = _prepare(ledger_db, tmp_path / "payloads", prior)
         with ledger_db.write_connection() as conn:
             writes = _writes(conn)
-            with pytest.raises(PayloadTransitionError) as error:
+            with pytest.raises(PayloadTransitionError, match="payload reservation requires an epoch") as error:
                 _apply(conn, binding, prior, state=target)
             assert type(error.value) is PayloadTransitionError
             assert writes == []

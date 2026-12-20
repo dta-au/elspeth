@@ -28,11 +28,13 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import (
     RunSourceLifecycleState,
     operations_table,
+    payload_declarations_table,
     rows_table,
     run_sources_table,
     runs_table,
     token_outcomes_table,
 )
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, leader_drain
 from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
@@ -67,14 +69,14 @@ def test_source_cancellation_does_not_advance_or_seal_an_incomplete_input(
     checkpoints = CheckpointManager(db)
     payloads = FilesystemPayloadStore(tmp_path / "payloads")
     snapshots: list[bytes] = []
-    original_store = payloads.store
+    original_store = RunPayloadStore.store
 
-    def observe_store(content: bytes) -> str:
+    def observe_store(self: RunPayloadStore, content: bytes) -> str:
         if content.startswith(b'{"version": 1, "source_name":'):
             snapshots.append(content)
-        return original_store(content)
+        return original_store(self, content)
 
-    monkeypatch.setattr(payloads, "store", observe_store)
+    monkeypatch.setattr(RunPayloadStore, "store", observe_store)
     event = threading.Event()
     # This controls only the driver's mechanical direct/idle fetch branch;
     # it is not evidence of aggregation timeout eligibility or timing.
@@ -201,7 +203,7 @@ class _SnapshotSource(JSONSource):
 def test_cancellation_during_snapshot_publication_preserves_cold_resume(
     tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Once metadata is committed, finish publication before honoring a stop."""
+    """Finish an admitted snapshot and its metadata before honoring a stop."""
     source_path = tmp_path / "source.jsonl"
     source_path.write_text('{"query":"a"}\n{"query":"b"}\n{"query":"c"}\n')
     db = LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}")
@@ -210,9 +212,9 @@ def test_cancellation_during_snapshot_publication_preserves_cold_resume(
     payloads = FilesystemPayloadStore(tmp_path / "payloads")
     event = threading.Event()
     published: list[str] = []
-    original_store = payloads.store
+    original_store = RunPayloadStore.store
 
-    def stop_during_publication(content: bytes) -> str:
+    def stop_during_publication(self: RunPayloadStore, content: bytes) -> str:
         if content.startswith(b'{"version": 1, "source_name":'):
             with db.connection() as connection:
                 operation = connection.execute(
@@ -220,16 +222,16 @@ def test_cancellation_during_snapshot_publication_preserves_cold_resume(
                         operations_table.c.operation_type == "source_load"
                     )
                 ).one()
-            assert operation.status == "completed"
-            assert operation.output_data_ref is not None
+            assert operation.status == "open"
+            assert operation.output_data_ref is None
             event.set()
-            reference = original_store(content)
+            reference = original_store(self, content)
             assert reference == hashlib.sha256(content).hexdigest()
             published.append(reference)
             return reference
-        return original_store(content)
+        return original_store(self, content)
 
-    monkeypatch.setattr(payloads, "store", stop_during_publication)
+    monkeypatch.setattr(RunPayloadStore, "store", stop_during_publication)
     options = {"path": str(source_path), "snapshot_for_resume": True, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
     source = _SnapshotSource(options)
     sink = CollectSink("output")
@@ -253,6 +255,16 @@ def test_cancellation_during_snapshot_publication_preserves_cold_resume(
     with db.connection() as connection:
         assert connection.execute(select(run_sources_table.c.lifecycle_state)).scalar_one() == "exhausted"
         assert connection.execute(select(rows_table.c.row_id)).all() == []
+        operation = operations_table.c
+        declaration = payload_declarations_table.c
+        status, metadata, child = connection.execute(
+            select(operation.status, operation.output_data_ref, declaration.snapshot_child_sha256)
+            .join_from(operations_table, payload_declarations_table, declaration.operation_id == operation.operation_id)
+            .where(operation.operation_type == "source_load", declaration.metadata_sha256 == operation.output_data_ref)
+        ).one()
+        assert status == "completed"
+        assert metadata is not None
+        assert child == published[0]
 
     source_path.unlink()
     event.clear()

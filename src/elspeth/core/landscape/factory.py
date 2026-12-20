@@ -524,7 +524,9 @@ class RecorderFactory:
         # snapshot opens whose journal_mode legitimately reads ``delete`` —
         # there is nothing it could ever do, so skip construction entirely
         # and fail loudly on access instead.
-        self._scheduler: TokenSchedulerRepository | None = None if db.is_read_only else TokenSchedulerRepository(db.engine)
+        self._scheduler: TokenSchedulerRepository | None = (
+            None if db.is_read_only else TokenSchedulerRepository(db.engine, payload_store=payload_store)
+        )
         # Same posture for the coordination substrate (epoch 21, ADR-030): a
         # pure write/arbitration surface whose constructor runs the same
         # SQLite Tier-1 PRAGMA probe when applicable — nothing it could do on

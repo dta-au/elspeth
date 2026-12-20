@@ -340,6 +340,10 @@ _PINNED: dict[SiteKey, tuple[Access, str]] = {
     ("core/landscape/database.py", "LandscapeDB._create_sqlcipher_engine", "create_engine(creator)", 1): _LANDSCAPE_FULL,
     ("core/landscape/database.py", "LandscapeDB.in_memory", "create_engine", 1): _LANDSCAPE_FULL,
     _LANDSCAPE_ADMISSION: ("READ-ONLY", "LandscapeDB._sqlite_read_only_url quotes the path and sets mode=ro and uri=true"),
+    ("core/landscape/database.py", "LandscapeDB.checked_existing_or_empty", "create_engine", 1): (
+        "NOT-SQLITE",
+        "Only the PostgreSQL branch creates an engine directly. SQLite uses sqlite_inspection_engine.",
+    ),
     ("core/landscape/database.py", "LandscapeDB.from_url", "create_engine", 1): _LANDSCAPE_FULL,
     ("core/rate_limit/limiter.py", "RateLimiter.__init__", "sqlite3.connect", 1): (
         "WRITABLE-FULL",

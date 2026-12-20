@@ -47,6 +47,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import MultipleResultsFound
 
 from elspeth.contracts.events import TelemetryEvent
+from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import (
     SQLITE_SCHEMA_EPOCH,
@@ -54,19 +55,15 @@ from elspeth.core.landscape.schema import (
     payload_namespaces_table,
     payload_store_identity_table,
 )
-from elspeth.core.payload_ledger.binding import (
-    PayloadBinding,
-    PayloadBindingError,
-    PayloadLedgerError,
-    _read_store_id,
-)
+from elspeth.core.payload_ledger.binding import PayloadBindingError, _read_store_id, recheck_payload_binding
 from elspeth.core.payload_ledger.binding import (
     PayloadIdentityCorruptError as PayloadIdentityCorruptError,
 )
 
-# The one ledger namespace of a Landscape's parent payload store. The Landscape
-# binds exactly one parent root; its row is found by this key, never by path.
+# A Landscape has one parent and, when sharing is enabled, one dedicated
+# child. They have distinct roots, registrations and locks under one store ID.
 PARENT_NAMESPACE = "parent"
+SHARE_NAMESPACE = "shares"
 
 IDENTITY_RECORD_NAME = ".elspeth-payload-identity"
 LOCK_NAME = ".elspeth-payload.lock"
@@ -167,28 +164,110 @@ def provision_payload_root(
     db: LandscapeDB, root: Path, *, telemetry_emit: Callable[[PayloadRootSymlinkRefused], None] | None = None
 ) -> PayloadBinding:
     """Return the exact READY binding, with optional delivery to the operator's telemetry sink."""
+    return _provision(db, root, parent=None, telemetry_emit=telemetry_emit)
+
+
+def preflight_payload_root(db: LandscapeDB | None, root: Path) -> None:
+    """Check a live-run destination without creating a Landscape or repairing a root.
+
+    Pass None for a fresh Landscape. Interrupted provisioning may resume only
+    under the original registration. Provisioning repeats all checks on use.
+    """
+    if (db is not None and not isinstance(db, LandscapeDB)) or not isinstance(root, Path):
+        raise PayloadProvisioningError("expected a Landscape database or None and a payload root path")
+    path = _resolve_root(root)
+    row = None if db is None else _read_registration(db, PARENT_NAMESPACE).row
+    record = _read_identity_record(path)
+    if record is not _NoRecord.NO_RECORD:
+        row = _check_record(record, row)
+        if row.state is PayloadProvisioningState.READY:
+            _verify_bound_files(path, record, pending=False)
+            return
+        entries = _pending_entries(path, record)
+    else:
+        if row is not None and row.state is PayloadProvisioningState.READY:
+            raise PayloadBindingError(ROOT_RECORD_MISSING_MESSAGE)
+        entries = frozenset() if _root_state(path) is _RootState.MISSING else _first_entries(path)
+        if entries and (row is None or entries != {_provisioning_temp_name(row.identity)}):
+            raise PayloadRootPopulatedError()
+    if row is not None and entries:
+        _preflight_pending_files(path, row.identity, entries)
+
+
+def require_ready_registration_on(conn: Connection, binding: PayloadBinding) -> None:
+    """Check the registration in the caller's snapshot without granting write or filesystem authority."""
+    if not isinstance(binding, PayloadBinding) or binding.namespace not in (PARENT_NAMESPACE, SHARE_NAMESPACE):
+        raise PayloadBindingError("Expected a parent or shares payload binding")
+    if not conn.in_transaction() or conn.invalidated:
+        raise PayloadBindingError("Payload registration requires the caller's transaction")
+    row = _read_registration_on(conn, binding.namespace).row
+    if (
+        row is None
+        or row.state is not PayloadProvisioningState.READY
+        or row.identity.store_id != binding.store_id
+        or row.identity.namespace != binding.namespace
+        or row.identity.root_id != binding.root_id
+    ):
+        raise PayloadBindingError("Expected a matching READY payload registration")
+
+
+def require_ready_payload_root(db: LandscapeDB, root: Path) -> PayloadBinding:
+    """Open an existing parent without creating a registration or repairing interrupted provisioning."""
+    if not isinstance(db, LandscapeDB) or not isinstance(root, Path):
+        raise PayloadProvisioningError("expected a Landscape database and payload root path")
+    row = _read_registration(db, PARENT_NAMESPACE).row
+    if row is None or row.state is not PayloadProvisioningState.READY:
+        raise PayloadBindingError("Expected a READY parent payload registration")
+    path = _resolve_root(root)
+    _verify_bound_files(path, row.identity, pending=False, read_only=db.is_read_only)
+    return _binding(row.identity, path)
+
+
+def provision_share_root(db: LandscapeDB, parent_binding: PayloadBinding) -> PayloadBinding:
+    """Bind only the dedicated shares directory under this Landscape's verified parent."""
+    if not isinstance(parent_binding, PayloadBinding) or parent_binding.namespace != PARENT_NAMESPACE:
+        raise PayloadBindingError("Expected the parent payload binding")
+    parent = require_ready_payload_root(db, parent_binding.root)
+    if parent != parent_binding:
+        raise PayloadBindingError(ROOT_IDENTITY_CONFLICT_MESSAGE)
+    return _provision(db, parent.root / SHARE_NAMESPACE, parent=parent)
+
+
+def _resolve_root(root: Path, *, telemetry_emit: Callable[[PayloadRootSymlinkRefused], None] | None = None) -> Path:
+    try:
+        path = root.expanduser()
+        _root_state(path, telemetry_emit=telemetry_emit)
+        return path.resolve()
+    except RuntimeError as exc:
+        raise PayloadProvisioningError("cannot resolve the payload root path") from exc
+
+
+def _provision(
+    db: LandscapeDB,
+    root: Path,
+    *,
+    parent: PayloadBinding | None,
+    telemetry_emit: Callable[[PayloadRootSymlinkRefused], None] | None = None,
+) -> PayloadBinding:
     if not isinstance(db, LandscapeDB):
         raise PayloadProvisioningError("expected a Landscape database")
     if not isinstance(root, Path):
         raise PayloadProvisioningError("expected a payload root path")
     if telemetry_emit is not None and not callable(telemetry_emit):
         raise PayloadProvisioningError("expected a callable telemetry sink")
-    registration = _read_registration(db)
-    try:
-        path = root.expanduser()
-        _root_state(path, telemetry_emit=telemetry_emit)
-        path = path.resolve()
-    except RuntimeError as exc:
-        raise PayloadProvisioningError("cannot resolve the payload root path") from exc
+    registration = _read_registration(db, PARENT_NAMESPACE if parent is None else SHARE_NAMESPACE)
+    path = _resolve_root(root, telemetry_emit=telemetry_emit)
+    if parent is not None and (registration.store_id != parent.store_id or path != parent.root / SHARE_NAMESPACE):
+        raise PayloadBindingError(ROOT_IDENTITY_CONFLICT_MESSAGE)
     record = _read_identity_record(path)
     if record is not _NoRecord.NO_RECORD:
-        return _bind_recorded_root(db, path, record, registration)
+        return _bind_recorded_root(db, path, record, registration, parent=parent)
     if registration.row is not None and registration.row.state is PayloadProvisioningState.READY:
         raise PayloadBindingError(ROOT_RECORD_MISSING_MESSAGE)
     entries = frozenset() if _root_state(path) is _RootState.MISSING else _first_entries(path)
     if entries and registration.row is None:
         raise PayloadRootPopulatedError()
-    identity = _decide_pending(db, registration, entries)
+    identity = _decide_pending(db, registration, entries, parent=parent)
     if entries:
         if not _remove_regular_temp(path, _provisioning_temp_name(identity), sync_ancestors=True):
             raise PayloadRootPopulatedError()
@@ -196,7 +275,7 @@ def provision_payload_root(
         _create_root(path)
     if _first_entries(path):
         raise PayloadRootPopulatedError()
-    return _publish_and_admit(db, path, identity)
+    return _publish_and_admit(db, path, identity, parent=parent)
 
 
 def _root_state(path: Path, *, telemetry_emit: Callable[[PayloadRootSymlinkRefused], None] | None = None) -> _RootState:
@@ -217,6 +296,8 @@ def _root_state(path: Path, *, telemetry_emit: Callable[[PayloadRootSymlinkRefus
         raise PayloadProvisioningError(SYMLINK_ROOT_MESSAGE)
     if not stat.S_ISDIR(mode):
         raise PayloadProvisioningError(f"payload root is not a directory: {path}")
+    if mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise PayloadProvisioningError(f"payload root is group/world-writable: {path}")
     return _RootState.DIRECTORY
 
 
@@ -258,23 +339,65 @@ def _first_entries(root: Path) -> frozenset[str]:
         raise PayloadRootUnreadableError(f"cannot list payload root {root}") from exc
 
 
-def _bind_recorded_root(db: LandscapeDB, root: Path, record: _RootIdentity, registration: _Registration) -> PayloadBinding:
-    row = registration.row
+def _check_record(record: _RootIdentity, row: _NamespaceRow | None) -> _NamespaceRow:
     if row is None:
         raise PayloadBindingError(ROOT_RECORD_OTHER_LANDSCAPE_MESSAGE)
     if row.identity != record:
         raise PayloadBindingError(ROOT_IDENTITY_CONFLICT_MESSAGE)
-    if row.state is PayloadProvisioningState.READY:
-        _verify_bound_files(root, record, pending=False)
-        return _binding(record, root)
+    return row
 
+
+def _pending_entries(root: Path, record: _RootIdentity) -> frozenset[str]:
     # The final identity precedes any attempt to publish the lock. Both use
     # the same exact temp, and each publication completes before the next.
     entries = _first_entries(root)
     temp_name = _provisioning_temp_name(record)
     if IDENTITY_RECORD_NAME not in entries or entries - {IDENTITY_RECORD_NAME, temp_name, LOCK_NAME}:
         raise PayloadProvisioningError(f"pending payload root {root} holds entries provisioning did not write")
-    if _read_registration(db) != registration:
+    return entries
+
+
+def _preflight_pending_files(root: Path, identity: _RootIdentity, entries: frozenset[str]) -> None:
+    """Check an interrupted publication without claiming, syncing or removing its temp."""
+    temp_name = _provisioning_temp_name(identity)
+    try:
+        root_fd = _open_root(root)
+        with _owned_fd(root_fd):
+            temp = os.stat(temp_name, dir_fd=root_fd, follow_symlinks=False) if temp_name in entries else None
+            if temp is not None and not stat.S_ISREG(temp.st_mode):
+                raise PayloadProvisioningError("The payload provisioning temp must be a regular file.")
+            # A partial temp has one link. After publication its only other
+            # link must be the final file being published, always the lock last.
+            temp_links = 1
+            for name, expected in ((IDENTITY_RECORD_NAME, identity.record_bytes()), (LOCK_NAME, identity.lock_bytes())):
+                if name not in entries:
+                    continue
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=root_fd)
+                with _owned_fd(fd):
+                    linked = temp is not None and os.path.samestat(temp, os.fstat(fd))
+                    if name == LOCK_NAME and temp is not None and not linked:
+                        raise PayloadProvisioningError("The provisioning temp does not name the pending lock.")
+                    if not _matches_record(fd, expected, links=2 if linked else 1):
+                        raise PayloadBindingError("Pending payload file differs from its registration")
+                    if linked:
+                        temp_links += 1
+            if temp is not None and temp.st_nlink != temp_links:
+                raise PayloadProvisioningError("The provisioning temp has an unexpected link.")
+    except OSError as exc:
+        raise PayloadProvisioningError("Cannot verify interrupted payload provisioning.") from exc
+
+
+def _bind_recorded_root(
+    db: LandscapeDB, root: Path, record: _RootIdentity, registration: _Registration, *, parent: PayloadBinding | None
+) -> PayloadBinding:
+    row = _check_record(record, registration.row)
+    if row.state is PayloadProvisioningState.READY:
+        _verify_bound_files(root, record, pending=False)
+        return _binding(record, root)
+
+    entries = _pending_entries(root, record)
+    temp_name = _provisioning_temp_name(record)
+    if _read_registration(db, record.namespace) != registration:
         raise PayloadProvisioningError("the payload registration changed while provisioning was deciding")
     _sync_ancestors(root)
     has_lock = LOCK_NAME in entries
@@ -287,18 +410,25 @@ def _bind_recorded_root(db: LandscapeDB, root: Path, record: _RootIdentity, regi
             _fsync_directory(root)
         except OSError as exc:
             raise PayloadProvisioningError(f"cannot sync payload root {root}") from exc
-    _verify_bound_files(root, record, pending=True, publish_lock=not has_lock)
-    _admit_ready(db, record)
-    return _binding(record, root)
+    return _finish_provisioning(db, root, record, parent=parent, publish_lock=not has_lock)
 
 
-def _publish_and_admit(db: LandscapeDB, root: Path, identity: _RootIdentity) -> PayloadBinding:
+def _publish_and_admit(db: LandscapeDB, root: Path, identity: _RootIdentity, *, parent: PayloadBinding | None) -> PayloadBinding:
     """Publish the record in the prepared root, verify it and admit READY."""
     _publish_identity(root, identity)
     if _read_identity_record(root) != identity:
         raise PayloadBindingError(f"payload identity record in {root} does not match its pending registration")
-    _verify_bound_files(root, identity, pending=True, publish_lock=True)
-    _admit_ready(db, identity)
+    return _finish_provisioning(db, root, identity, parent=parent, publish_lock=True)
+
+
+def _finish_provisioning(
+    db: LandscapeDB, root: Path, identity: _RootIdentity, *, parent: PayloadBinding | None, publish_lock: bool
+) -> PayloadBinding:
+    """Finish all filesystem work before the transaction that admits the registration."""
+    _verify_bound_files(root, identity, pending=True, publish_lock=publish_lock)
+    if parent is not None:
+        _verify_bound_files(parent.root, _RootIdentity(parent.store_id, parent.namespace, parent.root_id), pending=False)
+    _admit_ready(db, identity, parent=parent)
     return _binding(identity, root)
 
 
@@ -308,7 +438,9 @@ def _create_root(root: Path) -> None:
         if _root_state(root) is _RootState.MISSING:
             root.parent.mkdir(parents=True, exist_ok=True)
             os.mkdir(root, 0o700)
-            os.chmod(root, 0o700)
+            fd = _open_directory(root)
+            with _owned_fd(fd):
+                os.fchmod(fd, 0o700)
     except OSError as exc:
         raise PayloadProvisioningError(f"cannot create payload root {root}") from exc
     _sync_ancestors(root)
@@ -386,7 +518,7 @@ def _matches_record(fd: int, expected: bytes, *, links: int = 1) -> bool:
         return record.read(len(expected) + 1) == expected
 
 
-def _verify_bound_files(root: Path, identity: _RootIdentity, *, pending: bool, publish_lock: bool = False) -> None:
+def _verify_bound_files(root: Path, identity: _RootIdentity, *, pending: bool, publish_lock: bool = False, read_only: bool = False) -> None:
     """Verify the same directory capability before publishing or opening its lock."""
     try:
         root_fd = _open_root(root)
@@ -403,7 +535,7 @@ def _verify_bound_files(root: Path, identity: _RootIdentity, *, pending: bool, p
                         _publish_file(root_fd, _provisioning_temp_name(identity), LOCK_NAME, identity.lock_bytes())
                     except OSError as exc:
                         raise PayloadProvisioningError(f"cannot publish the payload lock in {root}") from exc
-                lock_fd = os.open(LOCK_NAME, os.O_RDWR | flags, dir_fd=root_fd)
+                lock_fd = os.open(LOCK_NAME, (os.O_RDONLY if read_only else os.O_RDWR) | flags, dir_fd=root_fd)
                 with _owned_fd(lock_fd):
                     if not _matches_record(lock_fd, identity.lock_bytes()):
                         raise PayloadBindingError("payload lock differs from its registration")
@@ -513,7 +645,7 @@ def _remove_regular_temp(root: Path, temp_name: str, *, sync_ancestors: bool = F
         raise PayloadProvisioningError(f"cannot remove the provisioning temp in {root}") from exc
 
 
-def _read_registration_on(conn: Connection) -> _Registration:
+def _read_registration_on(conn: Connection, namespace: str) -> _Registration:
     store_id = _read_store_id(conn)
     try:
         row = conn.execute(
@@ -523,10 +655,10 @@ def _read_registration_on(conn: Connection) -> _Registration:
                 payload_namespaces_table.c.root_id,
                 payload_namespaces_table.c.state,
                 payload_namespaces_table.c.schema_epoch,
-            ).where(payload_namespaces_table.c.namespace == PARENT_NAMESPACE)
+            ).where(payload_namespaces_table.c.namespace == namespace)
         ).one_or_none()
     except MultipleResultsFound as exc:
-        raise PayloadIdentityCorruptError("the Landscape has multiple parent payload namespace rows") from exc
+        raise PayloadIdentityCorruptError(f"the Landscape has multiple {namespace} payload namespace rows") from exc
     if row is None:
         return _Registration(store_id=store_id, row=None)
     if store_id is None and row.store_id is not None and conn.dialect.name == "postgresql" and _read_store_id(conn) == row.store_id:
@@ -545,15 +677,18 @@ def _read_registration_on(conn: Connection) -> _Registration:
     return _Registration(store_id=store_id, row=_NamespaceRow(state=state, identity=identity, schema_epoch=row.schema_epoch))
 
 
-def _read_registration(db: LandscapeDB) -> _Registration:
+def _read_registration(db: LandscapeDB, namespace: str) -> _Registration:
     with db.connection() as conn:
-        return _read_registration_on(conn)
+        return _read_registration_on(conn, namespace)
 
 
-def _decide_pending(db: LandscapeDB, observed: _Registration, entries: frozenset[str]) -> _RootIdentity:
+def _decide_pending(db: LandscapeDB, observed: _Registration, entries: frozenset[str], *, parent: PayloadBinding | None) -> _RootIdentity:
     """Return the durable PENDING identity authorized for this directory listing."""
     with db.write_connection() as conn:
-        if _read_registration_on(conn) != observed:
+        namespace = PARENT_NAMESPACE if parent is None else SHARE_NAMESPACE
+        if parent is not None:
+            recheck_payload_binding(conn, parent)
+        if _read_registration_on(conn, namespace) != observed:
             raise PayloadProvisioningError("the payload registration changed while provisioning was deciding")
         if observed.row is not None:
             # Fresh provisioning checks emptiness, commits PENDING, then writes
@@ -563,7 +698,7 @@ def _decide_pending(db: LandscapeDB, observed: _Registration, entries: frozenset
                 raise PayloadRootPopulatedError()
             return identity
         store_id = uuid.uuid4().hex if observed.store_id is None else observed.store_id
-        identity = _RootIdentity(store_id=store_id, namespace=PARENT_NAMESPACE, root_id=uuid.uuid4().hex)
+        identity = _RootIdentity(store_id=store_id, namespace=namespace, root_id=uuid.uuid4().hex)
         values = {
             "namespace": identity.namespace,
             "store_id": identity.store_id,
@@ -599,9 +734,11 @@ def _decide_pending(db: LandscapeDB, observed: _Registration, entries: frozenset
     return identity
 
 
-def _admit_ready(db: LandscapeDB, identity: _RootIdentity) -> None:
+def _admit_ready(db: LandscapeDB, identity: _RootIdentity, *, parent: PayloadBinding | None = None) -> None:
     """Admit READY by the PENDING -> READY update; exactly one row must move."""
     with db.write_connection() as conn:
+        if parent is not None:
+            recheck_payload_binding(conn, parent)
         statement = (
             payload_namespaces_table.update()
             .where(

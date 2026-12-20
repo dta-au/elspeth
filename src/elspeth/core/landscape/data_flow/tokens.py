@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
@@ -26,8 +27,11 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, 
 from elspeth.contracts.enums import FrameKind, NodeStateStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, RunLeadershipLostError
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, pop_fork_frame, truncate_at_closer_frame
+from elspeth.contracts.payload_dependencies import DependencyManifest
+from elspeth.contracts.payload_identity import PayloadAssociation, PayloadRunMode
+from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
-from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.core.ids import generate_id
@@ -41,6 +45,7 @@ from elspeth.core.landscape.data_flow.serialization import (
 from elspeth.core.landscape.item_fencing import fenced_item_transaction
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.ports import LandscapeConnectionProvider
+from elspeth.core.landscape.reproducibility import _REPLAY_ONLY_DETERMINISM, _validate_node_determinism_values
 from elspeth.core.landscape.run_coordination_repository import (
     fenced_leader_transaction,
     fenced_member_transaction,
@@ -54,20 +59,106 @@ from elspeth.core.landscape.schema import (
     group_losses_table,
     group_records_table,
     node_states_table,
+    nodes_table,
     rows_table,
+    runs_table,
     token_lineage_frames_table,
     token_outcomes_table,
     token_parents_table,
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
 if TYPE_CHECKING:
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.core.landscape.data_flow.outcomes import TokenOutcomeRepository
     from elspeth.core.landscape.execution.node_states import NodeStateRepository
 
-__all__ = ["RowTokenRepository"]
+__all__ = ["PreparedSourceRow", "RowTokenRepository"]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedSourceRow:
+    """Exact source identity and sealed evidence ready for a fenced insert."""
+
+    row: Row
+    token_id: str
+    associations: tuple[PayloadAssociation, ...]
+    publication: RunPayloadPublication | None
+
+
+@dataclass(frozen=True, slots=True)
+class _TokenEnvelope:
+    """One detached transform output, with its type-faithful bytes and digest."""
+
+    row: PipelineRow
+    content: bytes
+    digest: str
+
+    @classmethod
+    def encode(cls, data: Mapping[str, object], contract: SchemaContract) -> _TokenEnvelope:
+        detached = dict(data)
+        content = checkpoint_dumps({"data": detached, "contract": contract.to_checkpoint_format()}).encode("utf-8")
+        return cls(PipelineRow(detached, contract), content, sha256(content).hexdigest())
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedChild:
+    token_id: str
+    publication: RunPayloadPublication | None
+
+    def publish_on(self, conn: Connection) -> None:
+        if self.publication is not None:
+            self.publication.publish_on(conn)
+
+
+def _require_prior_on(conn: Connection, prepared: RunPayloadPublication | None, *, owner_key: str) -> None:
+    """Only the winning transaction knows the actual child/effect ID.
+
+    Compare the proposed roles, digests and incarnations with that durable
+    owner's exact receipt. Never publish new evidence on a retry.
+    """
+    if prepared is None:
+        return
+    receipt = prepared.receipt
+    table = receipt.owner_table
+    publication_id = stable_hash((receipt.holder.holder_id, table, owner_key))
+    expected = replace(receipt, owner_key=owner_key, publication_id=publication_id, operation_id=f"{table}:{publication_id}")
+    replace(prepared, receipt=expected).require_prior_on(conn)
+
+
+def _row_dependencies(
+    store: RunPayloadStore,
+    data: Mapping[str, object] | PipelineRow,
+    *,
+    node_id: str,
+    route_label: str | None = None,
+) -> DependencyManifest:
+    if store.dependencies is None:
+        raise AuditIntegrityError("A runnable row requires a compiled payload dependency plan")
+    return store.dependencies.classify(data, node_id=node_id, route_label=route_label, after_node=route_label is None)
+
+
+def _associations(dependencies: DependencyManifest, *fields: PayloadAssociation) -> tuple[PayloadAssociation, ...]:
+    roles = (*fields, *(PayloadAssociation(entry.location, entry.sha256, True) for entry in dependencies.entries))
+    return tuple(sorted(roles, key=lambda role: (role.field_name, role.sha256)))
+
+
+def _prepare_publication(
+    store: RunPayloadStore,
+    table: str,
+    key: str,
+    fields: tuple[PayloadAssociation, ...],
+) -> RunPayloadPublication:
+    publication_id = stable_hash((store.run_id, table, key))
+    return store.prepare(
+        fields,
+        operation_id=f"{table}:{publication_id}",
+        publication_id=publication_id,
+        owner_table=table,
+        owner_key=key,
+    )
 
 
 def _expected_child_frames(
@@ -296,9 +387,116 @@ class RowTokenRepository:
         ).scalar()
         return bool(count)
 
-    def _prepare_source_row_record(
+    def _run_store(self, run_id: str, *, leader: CoordinationToken | None = None) -> RunPayloadStore | None:
+        store = self._payload_store
+        if not isinstance(store, RunPayloadStore):
+            header = self._ops.execute_fetchone(select(runs_table.c.payload_mode).where(runs_table.c.run_id == run_id))
+            if header is None:
+                raise AuditIntegrityError(f"No run header for row payload in run {run_id!r}")
+            if header.payload_mode == PayloadRunMode.RUNNABLE:
+                raise AuditIntegrityError("A RUNNABLE row requires a bound payload store")
+            if header.payload_mode is None and store is None:
+                return None
+            if header.payload_mode != PayloadRunMode.AUDIT_ONLY or (store is not None and not isinstance(store, EphemeralPayloadStore)):
+                raise AuditIntegrityError("Row payload store does not match the authorized run mode")
+            return None
+        if store.run_id != run_id or store.db.engine is not self._db.engine:
+            raise AuditIntegrityError("Row payload store belongs to a different run or database")
+        if leader is not None and store.authority.token != leader:
+            raise AuditIntegrityError("Row payload store belongs to a different leader")
+        return store
+
+    def _critical_for_source(self, run_id: str, *, row_id: str, source_node_id: str | None = None) -> bool:
+        """Apply the same source-node determinism rule as the reproducibility grade."""
+        query = select(nodes_table.c.determinism).where(nodes_table.c.run_id == run_id)
+        if source_node_id is None:
+            query = query.join_from(
+                nodes_table,
+                rows_table,
+                and_(nodes_table.c.run_id == rows_table.c.run_id, nodes_table.c.node_id == rows_table.c.source_node_id),
+            ).where(rows_table.c.row_id == row_id)
+        else:
+            query = query.where(nodes_table.c.node_id == source_node_id)
+        node = self._ops.execute_fetchone(query)
+        if node is None:
+            raise AuditIntegrityError(f"Missing source node for row {row_id!r} in run {run_id!r}")
+        return _validate_node_determinism_values((node.determinism,), run_id=run_id)[0] in _REPLAY_ONLY_DETERMINISM
+
+    def _prepare_outputs(
         self,
-        run_id: str,
+        store: RunPayloadStore | None,
+        *,
+        row_id: str,
+        parent_key: str,
+        node_id: str | None,
+        verb: str,
+        envelopes: Sequence[_TokenEnvelope],
+        replay: bool,
+    ) -> list[_PreparedChild]:
+        """Seal each output before the fence. A prior claim forbids rewriting its bytes."""
+        if not envelopes:
+            return []
+        assert self._payload_store is not None
+        payload_store = self._payload_store if store is None else store
+        critical = False
+        manifests = []
+        if store is not None:
+            if node_id is None:
+                raise AuditIntegrityError(f"{verb}: a RUNNABLE output requires the current node")
+            critical = self._critical_for_source(store.run_id, row_id=row_id)
+            # Classify the entire batch before acquiring even its first member.
+            # A proposed token has no committed ID yet. Its parent and ordinal
+            # identify the same rejected output across retries.
+            for ordinal, envelope in enumerate(envelopes):
+                manifest = _row_dependencies(store, envelope.row, node_id=node_id)
+                if manifest.rejections:
+                    store.require_runnable(
+                        manifest,
+                        owner_table="tokens",
+                        owner_key=stable_hash((verb, node_id, parent_key, ordinal)),
+                        envelope_sha256=envelope.digest,
+                    )
+                manifests.append(manifest)
+        prepared = []
+        for ordinal, envelope in enumerate(envelopes):
+            token_id = generate_id()
+            if not replay:
+                stored_ref = payload_store.store(envelope.content)
+                if stored_ref != envelope.digest:
+                    if verb == "coalesce_tokens":
+                        raise AuditIntegrityError(
+                            f"coalesce_tokens payload store violated its content-addressed contract: expected {envelope.digest}, got {stored_ref}"
+                        )
+                    raise AuditIntegrityError(f"{verb}: payload store returned an identity other than the required SHA-256 content address")
+            publication = None
+            if store is not None:
+                publication = _prepare_publication(
+                    store,
+                    "tokens",
+                    token_id,
+                    _associations(manifests[ordinal], PayloadAssociation("token_data_ref", envelope.digest, critical)),
+                )
+            prepared.append(_PreparedChild(token_id, publication))
+        return prepared
+
+    def _prior_outputs_match(self, parent: TokenRef, refs: Sequence[str]) -> bool:
+        """Do not try to adopt uncommitted bytes from a divergent replay request."""
+        rows = self._ops.execute_fetchall(
+            select(tokens_table.c.token_data_ref)
+            .join_from(
+                token_parents_table,
+                tokens_table,
+                and_(tokens_table.c.token_id == token_parents_table.c.token_id, tokens_table.c.run_id == token_parents_table.c.run_id),
+            )
+            .where(token_parents_table.c.parent_token_id == parent.token_id, token_parents_table.c.run_id == parent.run_id)
+            .order_by(token_parents_table.c.ordinal)
+            .limit(len(refs) + 1)
+        )
+        return [row.token_data_ref for row in rows] == list(refs)
+
+    def prepare_source_row(
+        self,
+        coordination_token: CoordinationToken,
         source_node_id: str,
         row_index: int,
         data: Mapping[str, object],
@@ -306,9 +504,14 @@ class RowTokenRepository:
         source_row_index: int | None,
         ingest_sequence: int | None,
         row_id: str | None,
+        token_id: str | None,
         quarantined: bool,
         source_contract_json: str | None,
-    ) -> Row:
+    ) -> PreparedSourceRow:
+        """Resolve source bytes and any cold references before taking the leader fence."""
+        if not isinstance(coordination_token, CoordinationToken):
+            raise TypeError("prepare_source_row requires a CoordinationToken")
+        run_id = coordination_token.run_id
         row_id = row_id or generate_id()
         missing_identity_fields = []
         if source_row_index is None:
@@ -334,6 +537,9 @@ class RowTokenRepository:
             data_hash = stable_hash(data)
 
         timestamp = now()
+        store = self._run_store(run_id, leader=coordination_token)
+        publication = None
+        associations: tuple[PayloadAssociation, ...] = ()
 
         # Landscape owns payload persistence - serialize and store if configured
         final_payload_ref: str | None = None
@@ -345,9 +551,25 @@ class RowTokenRepository:
                 payload_bytes = canonical_or_recorded_repr_payload(data).encode("utf-8")
             else:
                 payload_bytes = canonical_json(data).encode("utf-8")
-            final_payload_ref = self._payload_store.store(payload_bytes)
+            if store is not None:
+                dependencies = DependencyManifest() if quarantined else _row_dependencies(store, data, node_id=source_node_id)
+                if dependencies.rejections:
+                    store.require_runnable(
+                        dependencies,
+                        owner_table="rows",
+                        owner_key=stable_hash((source_node_id, source_row_index, ingest_sequence)),
+                        envelope_sha256=data_hash,
+                    )
+                critical = self._critical_for_source(run_id, row_id=row_id, source_node_id=source_node_id)
+                final_payload_ref = store.store(payload_bytes)
+                if final_payload_ref != sha256(payload_bytes).hexdigest():
+                    raise AuditIntegrityError("Stored source payload does not match the source bytes")
+                associations = _associations(dependencies, PayloadAssociation("source_data_ref", final_payload_ref, critical))
+                publication = _prepare_publication(store, "rows", row_id, associations)
+            else:
+                final_payload_ref = self._payload_store.store(payload_bytes)
 
-        return Row(
+        row = Row(
             row_id=row_id,
             run_id=run_id,
             source_node_id=source_node_id,
@@ -359,6 +581,7 @@ class RowTokenRepository:
             source_contract_json=source_contract_json,
             created_at=timestamp,
         )
+        return PreparedSourceRow(row, token_id or generate_id(), associations, publication)
 
     @staticmethod
     def _row_insert_values(row: Row) -> dict[str, object]:
@@ -395,40 +618,32 @@ class RowTokenRepository:
 
         The leader epoch fence and both inserts share one transaction.
         """
+        prepared = self.prepare_source_row(
+            coordination_token,
+            source_node_id,
+            row_index,
+            data,
+            source_row_index=source_row_index,
+            ingest_sequence=ingest_sequence,
+            row_id=row_id,
+            token_id=token_id,
+            quarantined=quarantined,
+            source_contract_json=source_contract_json,
+        )
         with fenced_leader_transaction(
             self._db.engine,
             token=coordination_token,
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             verb="create_row_with_token",
         ) as conn:
-            return self.insert_row_with_token_on(
-                conn,
-                coordination_token=coordination_token,
-                source_node_id=source_node_id,
-                row_index=row_index,
-                data=data,
-                source_row_index=source_row_index,
-                ingest_sequence=ingest_sequence,
-                row_id=row_id,
-                token_id=token_id,
-                quarantined=quarantined,
-                source_contract_json=source_contract_json,
-            )
+            return self.insert_row_with_token_on(conn, coordination_token=coordination_token, prepared=prepared)
 
     def insert_row_with_token_on(
         self,
         conn: Connection,
         *,
         coordination_token: CoordinationToken,
-        source_node_id: str,
-        row_index: int,
-        data: Mapping[str, object],
-        source_row_index: int | None = None,
-        ingest_sequence: int | None = None,
-        row_id: str | None = None,
-        token_id: str | None = None,
-        quarantined: bool = False,
-        source_contract_json: str | None = None,
+        prepared: PreparedSourceRow,
     ) -> tuple[Row, Token]:
         """Connection-accepting rows+tokens insert: composes into the caller's transaction.
 
@@ -443,19 +658,34 @@ class RowTokenRepository:
             conn, token=coordination_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="insert_row_with_token_on"
         )
         run_id = coordination_token.run_id
-        row = self._prepare_source_row_record(
-            run_id=run_id,
-            source_node_id=source_node_id,
-            row_index=row_index,
-            data=data,
-            source_row_index=source_row_index,
-            ingest_sequence=ingest_sequence,
-            row_id=row_id,
-            quarantined=quarantined,
-            source_contract_json=source_contract_json,
-        )
+        if type(prepared) is not PreparedSourceRow:
+            raise TypeError("insert_row_with_token_on requires a PreparedSourceRow")
+        row, publication = prepared.row, prepared.publication
+        if row.run_id != run_id:
+            raise AuditIntegrityError("Prepared source row belongs to a different run")
+        store = self._payload_store
+        if isinstance(store, RunPayloadStore):
+            if not isinstance(publication, RunPayloadPublication):
+                raise AuditIntegrityError("Prepared source row lacks its required payload publication")
+            receipt = publication.receipt
+            publication_id = stable_hash((run_id, "rows", row.row_id))
+            if (
+                store.authority.token != coordination_token
+                or receipt.holder != store.authority.holder
+                or receipt.owner_table != "rows"
+                or receipt.owner_key != row.row_id
+                or receipt.publication_id != publication_id
+                or receipt.operation_id != f"rows:{publication_id}"
+                or receipt.associations != prepared.associations
+                or not any(a.field_name == "source_data_ref" and a.sha256 == row.source_data_ref for a in receipt.associations)
+            ):
+                raise AuditIntegrityError("Prepared source publication does not match the row")
+        else:
+            mode = conn.execute(select(runs_table.c.payload_mode).where(runs_table.c.run_id == run_id)).scalar_one()
+            if publication is not None or prepared.associations or mode == PayloadRunMode.RUNNABLE:
+                raise AuditIntegrityError("A prepared source publication requires a bound payload store")
         token = Token(
-            token_id=token_id or generate_id(),
+            token_id=prepared.token_id,
             row_id=row.row_id,
             run_id=run_id,
             created_at=row.created_at,
@@ -475,6 +705,8 @@ class RowTokenRepository:
         )
         if result.rowcount == 0:
             raise AuditIntegrityError(f"create_row_with_token: token INSERT affected zero rows (token_id={token.token_id})")
+        if publication is not None:
+            publication.publish_on(conn)
         # Root tokens have an empty lineage_path — no frames rows needed
         # (_insert_lineage_frames no-ops on an empty frame sequence).
 
@@ -553,6 +785,8 @@ class RowTokenRepository:
         *,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
+        node_id: str | None = None,
+        row_data: PipelineRow | None = None,
         step_in_pipeline: int | None = None,
         parent_lineage_path: tuple[LineageFrame, ...] | None = None,
     ) -> tuple[list[Token], str]:
@@ -601,6 +835,32 @@ class RowTokenRepository:
 
         if parent_ref.run_id != member_token.run_id or parent_ref.token_id != work_item.token_id:
             raise AuditIntegrityError("fork_token: parent does not belong to the claimed work item")
+        store = self._run_store(member_token.run_id)
+        prepared: list[_PreparedChild] = []
+        manifests = []
+        if store is not None:
+            from elspeth.core.payload_ledger.member import for_claim
+
+            if node_id is None or not isinstance(row_data, PipelineRow):
+                raise AuditIntegrityError("A RUNNABLE fork requires the current node and row")
+            store = for_claim(store, member_token=member_token, work_item=work_item)
+            for branch in branches:
+                manifest = _row_dependencies(store, row_data, node_id=node_id, route_label=branch)
+                if manifest.rejections:
+                    envelope = _TokenEnvelope.encode(row_data.to_dict(), row_data.contract)
+                    store.require_runnable(
+                        manifest,
+                        owner_table="tokens",
+                        owner_key=stable_hash(("fork_token", node_id, parent_ref.token_id, branch)),
+                        envelope_sha256=envelope.digest,
+                    )
+                manifests.append(manifest)
+        for ordinal in range(len(branches)):
+            token_id = generate_id()
+            publication = None
+            if store is not None:
+                publication = _prepare_publication(store, "tokens", token_id, _associations(manifests[ordinal]))
+            prepared.append(_PreparedChild(token_id, publication))
         with fenced_item_transaction(self._db.engine, member_token=member_token, work_item=work_item, verb="fork_token") as conn:
             self._outcomes.lock_token_outcome_dependencies((parent_ref,), conn=conn)
             existing_terminal = (
@@ -617,7 +877,7 @@ class RowTokenRepository:
                 .one_or_none()
             )
             if existing_terminal is not None:
-                return self._reconcile_fork_replay(
+                prior_children, prior_group = self._reconcile_fork_replay(
                     conn,
                     parent_ref=parent_ref,
                     row_id=row_id,
@@ -625,6 +885,9 @@ class RowTokenRepository:
                     step_in_pipeline=step_in_pipeline,
                     outcome=existing_terminal,
                 )
+                for child, proposed in zip(prior_children, prepared, strict=True):
+                    _require_prior_on(conn, proposed.publication, owner_key=child.token_id)
+                return prior_children, prior_group
 
             fork_group_id = generate_id()
             if parent_lineage_path is None:
@@ -634,8 +897,8 @@ class RowTokenRepository:
                 parent_frames = parent_lineage_path
             children = []
             # 1. Create child tokens
-            for branch_name in branches:
-                child_id = generate_id()
+            for branch_name, proposed in zip(branches, prepared, strict=True):
+                child_id = proposed.token_id
                 child_path = (*parent_frames, LineageFrame(kind=FrameKind.FORK, group_id=fork_group_id, member_key=branch_name))
                 children.append(
                     Token(
@@ -650,6 +913,8 @@ class RowTokenRepository:
             self._insert_child_tokens_on(
                 conn, run_id=member_token.run_id, children=children, parent_token_id=parent_ref.token_id, verb="fork_token"
             )
+            for proposed in prepared:
+                proposed.publish_on(conn)
 
             # Mint the durable group record for the fork opener (spec §4.3
             # canon: group_records mints for BOTH FORK and EXPAND openers).
@@ -894,9 +1159,8 @@ class RowTokenRepository:
         # string) — canonical_json would stringify datetime and destroy Tier-1 fidelity.
         # Crash on store failure: a merged token with no persisted payload is
         # unreconstructable on resume (Tier-1 audit invariant).
-        envelope = {"data": dict(merged_payload), "contract": merged_contract.to_checkpoint_format()}
-        envelope_bytes = checkpoint_dumps(envelope).encode("utf-8")
-        expected_token_data_ref = sha256(envelope_bytes).hexdigest()
+        envelope = _TokenEnvelope.encode(merged_payload, merged_contract)
+        expected_token_data_ref = envelope.digest
         canonical_parent_ids = tuple(sorted(ordered_parent_ids))
         parent_set_hash = stable_hash(canonical_parent_ids)
         effect_hash = stable_hash(
@@ -915,6 +1179,29 @@ class RowTokenRepository:
 
         if run_id != coordination_token.run_id:
             raise AuditIntegrityError("coalesce_tokens: parents do not belong to the authority's run")
+        store = self._run_store(run_id, leader=coordination_token)
+        effect_query = select(coalesce_effects_table).where(*scope)
+        prior = self._ops.execute_fetchone(effect_query)
+        proposed = None
+        effect_id = generate_id()
+        effect_publication = None
+        if prior is None or prior.expected_token_data_ref == expected_token_data_ref:
+            (proposed,) = self._prepare_outputs(
+                store,
+                row_id=row_id,
+                parent_key=parent_set_hash,
+                node_id=coalesce_node_id,
+                verb="coalesce_tokens",
+                envelopes=(envelope,),
+                replay=prior is not None,
+            )
+            if store is not None:
+                effect_publication = _prepare_publication(
+                    store,
+                    "coalesce_effects",
+                    effect_id,
+                    (PayloadAssociation("expected_token_data_ref", expected_token_data_ref, False),),
+                )
         with fenced_leader_transaction(
             self._db.engine, token=coordination_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="coalesce_tokens"
         ) as conn:
@@ -930,9 +1217,9 @@ class RowTokenRepository:
                 parent_state_ids=normalized_state_ids,
                 coalesce_node_id=resolved_node_id,
             )
-            existing = conn.execute(select(coalesce_effects_table).where(*scope).with_for_update()).mappings().one_or_none()
+            existing = conn.execute(effect_query.with_for_update()).mappings().one_or_none()
             if existing is not None:
-                return self._validate_and_load_coalesce_effect(
+                committed = self._validate_and_load_coalesce_effect(
                     conn,
                     existing,
                     ordered_parent_ids=ordered_parent_ids,
@@ -941,6 +1228,13 @@ class RowTokenRepository:
                     effect_hash=effect_hash,
                     expected_token_data_ref=expected_token_data_ref,
                 )
+                if proposed is None:
+                    raise AuditIntegrityError("coalesce_tokens: committed output changed before the fence")
+                _require_prior_on(conn, proposed.publication, owner_key=committed.token_id)
+                _require_prior_on(conn, effect_publication, owner_key=existing["effect_id"])
+                return committed
+            if prior is not None or proposed is None:
+                raise AuditIntegrityError("coalesce_tokens: committed effect disappeared before the fence")
 
             if parent_lineage_paths is None:
                 parent_paths = [
@@ -992,16 +1286,9 @@ class RowTokenRepository:
                 )
             merged_frames = remaining_paths.pop()
 
-            token_data_ref = self._payload_store.store(envelope_bytes)
-            if token_data_ref != expected_token_data_ref:
-                raise AuditIntegrityError(
-                    "coalesce_tokens payload store violated its content-addressed contract: "
-                    f"expected {expected_token_data_ref}, got {token_data_ref}"
-                )
-
             join_group_id = generate_id()
-            token_id = generate_id()
-            effect_id = generate_id()
+            token_id = proposed.token_id
+            token_data_ref = expected_token_data_ref
             timestamp = now()
             result = conn.execute(
                 tokens_table.insert().values(
@@ -1072,6 +1359,9 @@ class RowTokenRepository:
                 raise AuditIntegrityError(
                     f"coalesce_tokens: normalized effect member INSERT affected zero rows or an incomplete batch (effect_id={effect_id})"
                 )
+            proposed.publish_on(conn)
+            if effect_publication is not None:
+                effect_publication.publish_on(conn)
 
             return Token(
                 token_id=token_id,
@@ -1362,6 +1652,7 @@ class RowTokenRepository:
         *,
         member_token: WorkerMembershipToken,
         output_contract: SchemaContract,
+        node_id: str | None = None,
         step_in_pipeline: int | None = None,
         parent_path: TerminalPath = TerminalPath.EXPAND_PARENT,
         parent_batch_id: str | None = None,
@@ -1495,25 +1786,42 @@ class RowTokenRepository:
 
         # Prepare each child's self-contained {data, contract} envelope and its
         # protocol-defined content address before taking the expansion claim.
-        # Exact or divergent replay performs no payload-store writes. A new claim
-        # stores the envelopes after the terminal-outcome lock/check and verifies
-        # that the store returned the required SHA-256 identities before any DB
-        # child insert.
+        # A preliminary read avoids rewrites on retry. The locked check below
+        # remains authoritative if two contenders prepare the same expansion.
         # checkpoint_dumps is type-faithful (datetime preserved as datetime, not
         # stringified) — canonical_json would destroy Tier-1 fidelity.
         # Crash on store failure: a child token with no persisted payload is
         # unreconstructable on resume (epoch 11 invariant).
-        contract_fmt = output_contract.to_checkpoint_format()
-        child_payload_bytes = [
-            checkpoint_dumps({"data": dict(payload), "contract": contract_fmt}).encode("utf-8") for payload in child_payloads
-        ]
-        child_data_refs = [sha256(payload_bytes).hexdigest() for payload_bytes in child_payload_bytes]
+        envelopes = [_TokenEnvelope.encode(payload, output_contract) for payload in child_payloads]
+        child_data_refs = [envelope.digest for envelope in envelopes]
 
         if self._outcomes is None:
             raise RuntimeError("expand_token requires the token-outcome repository capability")
 
         if parent_ref.run_id != member_token.run_id:
             raise AuditIntegrityError("expand_token: parent does not belong to the authority's run")
+        terminal = select(token_outcomes_table.c.outcome, token_outcomes_table.c.path, token_outcomes_table.c.batch_id).where(
+            token_outcomes_table.c.token_id == parent_ref.token_id,
+            token_outcomes_table.c.run_id == parent_ref.run_id,
+            token_outcomes_table.c.completed == 1,
+        )
+        replay = self._ops.execute_fetchone(terminal) is not None
+        store = self._run_store(member_token.run_id)
+        if store is not None:
+            from elspeth.core.payload_ledger.member import for_member
+
+            store = for_member(store, member_token=member_token)
+        prepared = []
+        if not replay or store is None or self._prior_outputs_match(parent_ref, child_data_refs):
+            prepared = self._prepare_outputs(
+                store,
+                row_id=row_id,
+                parent_key=parent_ref.token_id,
+                node_id=node_id,
+                verb="expand_token",
+                envelopes=envelopes,
+                replay=replay,
+            )
         with fenced_member_transaction(self._db.engine, member_token=member_token, verb="expand_token") as conn:
             # Serialize expansion contenders on PostgreSQL before child inserts;
             # SQLite's write_connection() already holds BEGIN IMMEDIATE.  The
@@ -1521,20 +1829,7 @@ class RowTokenRepository:
             # batch expansion paths.
             locked_refs = tuple(item.parent_ref for item in dispositions) if dispositions else (parent_ref,)
             self._outcomes.lock_token_outcome_dependencies(locked_refs, conn=conn)
-            existing_terminal = (
-                conn.execute(
-                    select(
-                        token_outcomes_table.c.outcome,
-                        token_outcomes_table.c.path,
-                        token_outcomes_table.c.batch_id,
-                    )
-                    .where(token_outcomes_table.c.token_id == parent_ref.token_id)
-                    .where(token_outcomes_table.c.run_id == parent_ref.run_id)
-                    .where(token_outcomes_table.c.completed == 1)
-                )
-                .mappings()
-                .one_or_none()
-            )
+            existing_terminal = conn.execute(terminal).mappings().one_or_none()
             if existing_terminal is not None:
                 if parent_path == TerminalPath.EXPAND_PARENT and existing_terminal["path"] == TerminalPath.EXPAND_PARENT.value:
                     return self._reconcile_expansion_replay(
@@ -1546,6 +1841,7 @@ class RowTokenRepository:
                         outcome=existing_terminal,
                         expand_group_id=None,
                         expected_path=TerminalPath.EXPAND_PARENT,
+                        prepared=prepared,
                     )
                 if parent_path == TerminalPath.BATCH_CONSUMED and existing_terminal["path"] == TerminalPath.BATCH_CONSUMED.value:
                     assert parent_batch_id is not None  # validated above
@@ -1573,6 +1869,7 @@ class RowTokenRepository:
                         outcome=existing_terminal,
                         expand_group_id=batch_claim.expansion_group_id,
                         expected_path=TerminalPath.BATCH_CONSUMED,
+                        prepared=prepared,
                     )
                 raise AuditIntegrityError(
                     f"expand_token: parent token {parent_ref.token_id!r} already has a terminal outcome ({existing_terminal.path!r})"
@@ -1584,11 +1881,8 @@ class RowTokenRepository:
                 self._assert_parent_lineage(conn, parent_ref=parent_ref, supplied=parent_lineage_path)
                 parent_frames = parent_lineage_path
 
-            stored_refs = [self._payload_store.store(payload_bytes) for payload_bytes in child_payload_bytes]
-            if stored_refs != child_data_refs:
-                raise AuditIntegrityError(
-                    "expand_token: payload store returned an identity other than the required SHA-256 content address"
-                )
+            if replay:
+                raise AuditIntegrityError("expand_token: committed parent outcome disappeared before the fence")
 
             if parent_path == TerminalPath.BATCH_CONSUMED:
                 assert parent_batch_id is not None  # validated above
@@ -1628,8 +1922,8 @@ class RowTokenRepository:
                         f"expand_token: batch {parent_batch_id!r} already claimed an expansion ({existing_claim.expansion_group_id!r})"
                     )
 
-            for payload_ref in child_data_refs:
-                child_id = generate_id()
+            for payload_ref, proposed in zip(child_data_refs, prepared, strict=True):
+                child_id = proposed.token_id
                 child_path = (*parent_frames, LineageFrame(kind=FrameKind.EXPAND, group_id=expand_group_id, member_key=child_id))
                 children.append(
                     Token(
@@ -1645,6 +1939,8 @@ class RowTokenRepository:
             self._insert_child_tokens_on(
                 conn, run_id=member_token.run_id, children=children, parent_token_id=parent_ref.token_id, verb="expand_token"
             )
+            for proposed in prepared:
+                proposed.publish_on(conn)
 
             # Mint the durable group record for the expand opener (spec §4.3
             # canon: BATCH_CONSUMED flushes included — one row per aggregation
@@ -1787,13 +2083,29 @@ class RowTokenRepository:
         # checkpoint_dumps is type-faithful (datetime survives, unlike
         # canonical_json) — Tier-1 fidelity for resume reconstruction.
         output_envelopes = [
-            checkpoint_dumps({"data": dict(payload), "contract": contract.to_checkpoint_format()}).encode("utf-8")
-            for payload, contract in zip(output_payloads, output_contracts, strict=True)
+            _TokenEnvelope.encode(payload, contract) for payload, contract in zip(output_payloads, output_contracts, strict=True)
         ]
-        output_data_refs = [sha256(envelope).hexdigest() for envelope in output_envelopes]
+        output_data_refs = [envelope.digest for envelope in output_envelopes]
 
         if run_id != coordination_token.run_id:
             raise AuditIntegrityError("collect_tokens: members do not belong to the authority's run")
+        release = select(group_records_table.c.group_id, group_records_table.c.member_count).where(
+            group_records_table.c.run_id == run_id,
+            group_records_table.c.opener_token_id == representative.token_id,
+        )
+        store = self._run_store(run_id, leader=coordination_token)
+        replay = self._ops.execute_fetchone(release) is not None
+        prepared = []
+        if not replay or store is None or self._prior_outputs_match(representative, output_data_refs):
+            prepared = self._prepare_outputs(
+                store,
+                row_id=row_id,
+                parent_key=group_id,
+                node_id=collector_node_id,
+                verb="collect_tokens",
+                envelopes=output_envelopes,
+                replay=replay,
+            )
         with fenced_leader_transaction(
             self._db.engine, token=coordination_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="collect_tokens"
         ) as conn:
@@ -1833,13 +2145,9 @@ class RowTokenRepository:
                 )
             base_path = base_paths.pop()
 
-            existing = conn.execute(
-                select(group_records_table.c.group_id, group_records_table.c.member_count)
-                .where(group_records_table.c.run_id == run_id)
-                .where(group_records_table.c.opener_token_id == representative.token_id)
-            ).one_or_none()
+            existing = conn.execute(release).one_or_none()
             if existing is not None:
-                return self._reconcile_collect_replay(
+                prior = self._reconcile_collect_replay(
                     conn,
                     representative=representative,
                     run_id=coordination_token.run_id,
@@ -1848,6 +2156,13 @@ class RowTokenRepository:
                     committed_member_count=int(existing.member_count),
                     output_data_refs=output_data_refs,
                 )
+                if len(prepared) != len(prior.children):
+                    raise AuditIntegrityError("collect_tokens: committed children changed before the fence")
+                for child, proposed in zip(prior.children, prepared, strict=True):
+                    _require_prior_on(conn, proposed.publication, owner_key=child.token_id)
+                return prior
+            if replay:
+                raise AuditIntegrityError("collect_tokens: committed release disappeared before the fence")
 
             if not output_payloads:
                 # M=0 durable footprint (spec §4.3/§5 authority; mirrors
@@ -1874,18 +2189,11 @@ class RowTokenRepository:
                     )
                 return CommittedCollect(release_group_id=release_group_id, children=())
 
-            assert self._payload_store is not None  # guarded above whenever output_payloads is non-empty
-            stored_refs = [self._payload_store.store(envelope) for envelope in output_envelopes]
-            if stored_refs != output_data_refs:
-                raise AuditIntegrityError(
-                    "collect_tokens: payload store returned an identity other than the required SHA-256 content address"
-                )
-
             release_group_id = generate_id()
             children: list[CommittedChild] = []
             durable_children: list[Token] = []
-            for payload_ref in output_data_refs:
-                child_id = generate_id()
+            for payload_ref, proposed in zip(output_data_refs, prepared, strict=True):
+                child_id = proposed.token_id
                 child_path = (*base_path, LineageFrame(kind=FrameKind.EXPAND, group_id=release_group_id, member_key=child_id))
                 durable_children.append(
                     Token(
@@ -1906,6 +2214,8 @@ class RowTokenRepository:
                 parent_token_id=representative.token_id,
                 verb="collect_tokens",
             )
+            for proposed in prepared:
+                proposed.publish_on(conn)
 
             result = conn.execute(
                 group_records_table.insert().values(
@@ -2103,6 +2413,7 @@ class RowTokenRepository:
         outcome: RowMapping,
         expand_group_id: str | None,
         expected_path: TerminalPath,
+        prepared: Sequence[_PreparedChild],
     ) -> tuple[list[Token], str]:
         """Return a previously committed exact expansion or refuse divergence.
 
@@ -2160,4 +2471,8 @@ class RowTokenRepository:
             # Unreachable: `exact` already required `expand_group_id is not None` above.
             # Narrowing guard only — mypy cannot follow that through `exact`.
             raise AuditIntegrityError(f"expand_token: exact replay for parent token {parent_ref.token_id!r} lost its expand_group_id")
+        if len(prepared) != len(children):
+            raise AuditIntegrityError("expand_token: committed children changed before the fence")
+        for (child, _ordinal), proposed in zip(children, prepared, strict=True):
+            _require_prior_on(conn, proposed.publication, owner_key=child.token_id)
         return [child for child, _ordinal in children], expand_group_id

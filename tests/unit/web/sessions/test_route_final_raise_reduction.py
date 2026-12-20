@@ -67,8 +67,11 @@ from tests.unit.web.execution.test_routes import _execution_service
 from tests.unit.web.sessions import test_route_group_reduction_http as group_http
 from tests.unit.web.sessions import test_route_lease_wrapper as lease_http
 from tests.unit.web.sessions.test_routes import _compose_session_operation_context, _save_test_composition_state
-from tests.unit.web.shareable_reviews.test_service import _ok_validation
+from tests.unit.web.shareable_reviews import test_service as review_fixtures
+from tests.unit.web.shareable_reviews.test_service import ReviewStore, _ok_validation
 from tests.unit.web.test_app import _settings
+
+review_store = review_fixtures.payload_store
 
 operation_store = group_http.operation_store
 group_route_app = group_http.group_route_app
@@ -160,11 +163,11 @@ def _expire_read_admission(engine: Engine, context: SessionOperationContext) -> 
     ],
 )
 async def test_explicit_lease_close_presents_integrity_leaf(
-    operation_store, group_route_app, expired_releases, tmp_path, method, path, payload, expected_kind, expected_body_error
+    operation_store, group_route_app, expired_releases, tmp_path, method, path, payload, expected_kind, expected_body_error, review_store
 ):
     engine, _, _, service, sid = operation_store
     group_route_app.state.settings = _settings(tmp_path, e2e_state_seed_enabled=True, workflow_governance="on")
-    blob_service = _install_readiness_and_share_services(group_route_app, operation_store, tmp_path)
+    blob_service = _install_readiness_and_share_services(group_route_app, operation_store, tmp_path, review_store)
     if path == "/approvals":
         await _save_test_composition_state(service, sid, CompositionStateData(is_valid=True), provenance="session_seed")
         # The route compiles its binding through its own protocol, which the execution double lacks.
@@ -280,7 +283,7 @@ def _library_fork_path(app, operation_store, tmp_path, composition):
     return f"/api/library/{entry.entry_id}/fork"
 
 
-def _install_readiness_and_share_services(app, operation_store, tmp_path) -> BlobServiceImpl:
+def _install_readiness_and_share_services(app, operation_store, tmp_path, review_store: ReviewStore) -> BlobServiceImpl:
     engine, repository, _, service, _ = operation_store
     settings = app.state.settings
     execution = _execution_service()
@@ -295,6 +298,7 @@ def _install_readiness_and_share_services(app, operation_store, tmp_path) -> Blo
     app.state.readiness_service = readiness
     blob_service = BlobServiceImpl(engine, tmp_path, session_operation_authority=repository)
     app.state.blob_service = blob_service
+    app.state.share_grants = review_store.grants
     app.state.shareable_review_service = ShareableReviewService(
         session_service=service,
         execution_service=execution,
@@ -303,17 +307,16 @@ def _install_readiness_and_share_services(app, operation_store, tmp_path) -> Blo
         settings=settings,
         sessions_db_engine=engine,
         session_operation_authority=repository,
-        payload_store=FilesystemPayloadStore(tmp_path / "payloads" / "shares"),
-        legacy_payload_store=None,
+        grants=review_store.grants,
         telemetry=app.state.sessions_telemetry,
         blob_service=app.state.blob_service,
     )
     return blob_service
 
 
-async def _shared_import_path(app, client, operation_store, tmp_path):
+async def _shared_import_path(app, client, operation_store, tmp_path, review_store: ReviewStore):
     _, _, _, _, sid = operation_store
-    _install_readiness_and_share_services(app, operation_store, tmp_path)
+    _install_readiness_and_share_services(app, operation_store, tmp_path, review_store)
     preview = await client.get(f"/api/sessions/{sid}/shareable-files")
     assert preview.status_code == 200, preview.text
     shared = await client.post(
@@ -336,7 +339,7 @@ async def _shared_import_path(app, client, operation_store, tmp_path):
     ],
 )
 async def test_seed_close_presents_integrity_leaf(
-    operation_store, group_route_app, expired_releases, tmp_path, route_module, route_template, archive_fails
+    operation_store, group_route_app, expired_releases, tmp_path, route_module, route_template, archive_fails, review_store, monkeypatch
 ):
     engine, _, _, service, sid = operation_store
     group_route_app.state.settings = _settings(tmp_path, workflow_governance="on")
@@ -352,6 +355,10 @@ async def test_seed_close_presents_integrity_leaf(
     original_close = SessionOperationLease.close
     original_archive = service.archive_session
     archive_error = OSError("private archive error detail")
+    # A shared import becomes visible in the seed transaction. It may
+    # only be archived on the branch where that transaction failed.
+    seed_error = LookupError("shared seed failed before publication") if route_module is share_routes and archive_fails else None
+    headers = {"Idempotency-Key": str(uuid4())} if route_module is share_routes else {}
     integrity = AuditIntegrityError("owned seeder work failed during explicit close")
     handle_integrity = group_route_app.exception_handlers[AuditIntegrityError]
     observed_groups = []
@@ -366,7 +373,7 @@ async def test_seed_close_presents_integrity_leaf(
         if lease.context.operation_kind is not SessionOperationKind.COMPOSE:
             await original_close(lease)
             return
-        assert sys.exception() is None, "The seeder must successfully reach its close"
+        assert sys.exception() is seed_error
         lease.create_task(fail_owned_work())
         group_http._expire_fence(engine, lease.context)
         try:
@@ -405,14 +412,21 @@ async def test_seed_close_presents_integrity_leaf(
         elif route_module is library_routes:
             path = _library_fork_path(group_route_app, operation_store, tmp_path, composition)
         else:
-            path = await _shared_import_path(group_route_app, client, operation_store, tmp_path)
+            path = await _shared_import_path(group_route_app, client, operation_store, tmp_path, review_store)
+
+        if seed_error is not None:
+
+            async def fail_save(*_args, **_kwargs):
+                raise seed_error
+
+            monkeypatch.setattr(service, "save_composition_state_with_interpretations", fail_save)
 
         with (
             patch.object(SessionOperationLease, "close", new=expire_and_close),
             patch.object(service, "archive_session", new=observe_archive),
             patch.object(route_module, "reduce_for_http", new=observe_reduction),
         ):
-            response = await client.post(path, json=payload)
+            response = await client.post(path, json=payload, headers=headers)
 
     (expired,) = expired_releases
     (original_group,) = observed_groups
@@ -437,6 +451,15 @@ async def test_seed_close_presents_integrity_leaf(
         assert seeded_id == sid
         assert archive_records == []
         assert events == ["reduced", "presented"]
+    elif route_module is share_routes and seed_error is None:
+        assert seeded_id != sid
+        assert archive_records == []
+        assert events == ["reduced", "presented"]
+        async with group_http._client(group_route_app) as client:
+            recovered = await client.post(path, headers=headers)
+        assert recovered.status_code == 201, recovered.text
+        assert recovered.json()["session_id"] == str(seeded_id)
+        assert recovered.json()["state_id"] == str((await service.get_current_state(seeded_id)).id)
     else:
         assert seeded_id != sid
         assert archive_records == [(seeded_id, original_group)]
@@ -449,11 +472,11 @@ async def test_seed_close_presents_integrity_leaf(
 
 
 @pytest.mark.asyncio
-async def test_shared_import_keeps_primary_error_and_types_archive_cause(operation_store, group_route_app, tmp_path):
+async def test_shared_import_keeps_primary_error_and_types_archive_cause(operation_store, group_route_app, tmp_path, review_store):
     _, _, _, service, sid = operation_store
     await _save_test_composition_state(service, sid, group_http._restorable_state(), provenance="session_seed")
     async with group_http._client(group_route_app) as client:
-        path = await _shared_import_path(group_route_app, client, operation_store, tmp_path)
+        path = await _shared_import_path(group_route_app, client, operation_store, tmp_path, review_store)
 
     import_error = LookupError("seeding failed")
     archive_error = OSError("archiving failed")
@@ -465,7 +488,7 @@ async def test_shared_import_keeps_primary_error_and_types_archive_cause(operati
         raise archive_error
 
     group_route_app.state.library_state_seeder = fail_seed
-    request = Request({"type": "http", "app": group_route_app})
+    request = Request({"type": "http", "app": group_route_app, "headers": []})
     with patch.object(service, "archive_session", new=fail_archive), pytest.raises(LookupError) as caught:
         await share_importer.import_shared_snapshot(
             token=path.split("/")[-2], request=request, user=UserIdentity(user_id="alice", username="alice")

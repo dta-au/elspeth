@@ -2001,6 +2001,11 @@ class PayloadStoreSettings(BaseModel):
         default=Path(".elspeth/payloads"),
         description="Base path for filesystem backend",
     )
+    shared: bool = Field(
+        default=False,
+        strict=True,
+        description="Use bounded shared-filesystem retries for CLI payload reads and treat unresolved visibility as transient.",
+    )
     retention_days: int = Field(
         default=90,
         gt=0,

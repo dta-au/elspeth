@@ -13,7 +13,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -46,6 +46,7 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, 
 from elspeth.contracts.credential_material import scrub_credential_material
 from elspeth.contracts.database_url import InvalidDatabaseURL
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.secrets import (
     FingerprintKeyMissingError,
     SecretDecryptionError,
@@ -55,6 +56,8 @@ from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.logging import configure_logging
+from elspeth.core.payload_ledger.grants import ShareGrants
+from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_async_client
 from elspeth.plugins.transforms.llm.model_catalog import (
@@ -753,8 +756,13 @@ async def _initialize_container_token_policy(app: FastAPI) -> None:
         storage_bytes=app.state.settings.quota_container_storage_bytes,
         record=record,
     )
+    await _run_startup_worker(app, work, name="container-token-policy-startup")
+
+
+async def _run_startup_worker[T](app: FastAPI, work: Coroutine[object, object, T], *, name: str) -> T:
+    """Arm recovery at cancellation, then join provisioning before any of its owners can close."""
     try:
-        task = asyncio.create_task(work, name="container-token-policy-startup")
+        task = asyncio.create_task(work, name=name)
     except BaseException:
         work.close()
         raise
@@ -771,13 +779,15 @@ async def _initialize_container_token_policy(app: FastAPI) -> None:
             except BaseException as failure:
                 failures.append(failure)
     try:
-        task.result()
+        result = task.result()
     except BaseException as failure:
         failures.append(failure)
+    else:
+        if not failures:
+            return result
     if len(failures) == 1:
         raise failures[0]
-    if failures:
-        raise BaseExceptionGroup("Container token policy startup failed", failures)
+    raise BaseExceptionGroup(f"{name} failed", failures)
 
 
 async def _join_cancelled_orphan_task(task: asyncio.Task[None]) -> list[BaseException]:
@@ -890,6 +900,21 @@ async def _join_execution_lifecycle(registry: ExecutionLeaseReleaseRegistry, ser
     return failures
 
 
+def _open_share_grants(
+    settings: WebSettings, state_mode: Literal["sqlite-single", "external-postgresql"], owners: ExitStack
+) -> ShareGrants:
+    """Register the parent before creating any children and retain the DB through worker shutdown."""
+    db = owners.enter_context(open_landscape_db(settings, state_mode))
+    shared = state_mode == "external-postgresql"
+    if shared:
+        root = settings.payload_store_path
+        assert root is not None
+    else:
+        root = settings.get_payload_store_path()
+    parent = provision_payload_root(db, root)
+    return ShareGrants(db, provision_share_root(db, parent), policy=RunPayloadPolicy.for_storage(shared=shared))
+
+
 @asynccontextmanager
 async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Async lifespan context manager for the FastAPI application.
@@ -904,6 +929,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
     slog = structlog.get_logger()
 
     execution_service: ExecutionServiceImpl | None = None
+    share_owners = ExitStack()
     orphan_task: asyncio.Task[None] | None = None
     serving_started = False
     primary_failure: BaseException | None = None
@@ -912,7 +938,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Recovery waits until the executor and current identity policy are wired.
         # Candidate ownership is decided by durable fences and membership.
         settings: WebSettings = app.state.settings
-        state_mode: str = app.state.deployment_state_mode
+        state_mode: Literal["sqlite-single", "external-postgresql"] = app.state.deployment_state_mode
         create_landscape_tables = state_mode == "sqlite-single"
         if state_mode == "external-postgresql":
             landscape_url = settings.landscape_url
@@ -944,6 +970,11 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
                     f"FATAL: SSO discovery failed ({type(exc).__name__}). "
                     "Configure the sso_authorization_endpoint/sso_token_endpoint/sso_jwks_uri override or fix discovery."
                 ) from None
+
+        share_grants = await _run_startup_worker(
+            app, run_sync_in_worker(_open_share_grants, settings, state_mode, share_owners), name="share-grants-startup"
+        )
+        app.state.share_grants = share_grants
 
         # Join the deployment only after the startup sweeps have settled: from
         # here on peers see this process as a live owner. A registration failure
@@ -994,28 +1025,8 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             tutorial_profile=settings.default_llm_profile,
         )
 
-        # ShareableReviewService — Phase 6A completion gestures.
-        #
-        # Depends on:
-        #   * ``execution_service`` (for mark-time validation)
-        #   * ``readiness_service`` (for the frozen-at-mark-time audit-readiness
-        #     snapshot embedded in the share blob)
-        #   * the sessions-DB engine (for authenticated completion-event reads)
-        #   * the session-operation authority (for fenced completion-event writes)
-        #   * a share-only ``FilesystemPayloadStore`` under the mounted payload
-        #     directory; run purge deletes hashes in the parent store only
-        #   * the ``ShareTokenSigner`` primitive (HMAC over WebSettings'
-        #     required ``shareable_link_signing_key``)
-        if state_mode == "external-postgresql":
-            payload_store_path = settings.payload_store_path
-            assert payload_store_path is not None
-        else:
-            payload_store_path = settings.get_payload_store_path()
-        payload_store = FilesystemPayloadStore(payload_store_path)
-        app.state.payload_store = payload_store
-        share_payload_store = FilesystemPayloadStore(payload_store.base_path / "shares")
-        app.state.share_payload_store = share_payload_store
-        library_payload_store = FilesystemPayloadStore(payload_store.base_path / "library")
+        # The library keeps its own store alongside the dedicated shares root.
+        library_payload_store = FilesystemPayloadStore(share_grants.binding.root.parent / "library")
         app.state.library_payload_store = library_payload_store
         app.state.library_authority = RepositoryLibraryAuthority(app.state.session_engine, payload_store=library_payload_store)
         # ``shareable_link_signing_key`` is a ``SecretBytes`` (DC-2 FIX-L —
@@ -1031,8 +1042,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             settings=settings,
             sessions_db_engine=app.state.session_engine,
             session_operation_authority=session_service.session_operation_authority,
-            payload_store=share_payload_store,
-            legacy_payload_store=payload_store,
+            grants=share_grants,
             # Phase 8 Sub-task 7c — composer.session.completed_total counter.
             # ``app.state.sessions_telemetry`` is set in ``create_app`` (the
             # synchronous factory) BEFORE the lifespan runs, so it is
@@ -1297,6 +1307,10 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
         from elspeth.web.async_workers import shutdown_async_workers
 
         await observe_shutdown(shutdown_async_workers)
+        try:
+            share_owners.close()
+        except BaseException as failure:
+            shutdown_failures.append(failure)
     failures = ([primary_failure] if primary_failure is not None else []) + shutdown_failures
     if len(failures) == 1:
         raise failures[0]

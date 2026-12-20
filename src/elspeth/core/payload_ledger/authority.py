@@ -2,93 +2,66 @@
 
 from __future__ import annotations
 
-import re
-from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import Connection, Row, select
+from sqlalchemy import ColumnElement, Connection, Row, select
 
-from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.advisory_locks import ELSPETH_PAYLOAD_RUN_LOCK_CLASSID
+from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.errors import SchedulerLeaseLostError
+from elspeth.contracts.payload_identity import (
+    HolderKey,
+    PayloadAuthority,
+    PayloadAuthorityError,
+    PayloadBinding,
+    PayloadHolderKind,
+    PayloadRunMode,
+    _validate_id,
+)
+from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import (
-    PayloadHolderKind,
     PayloadHolderState,
     payload_holders_table,
     run_coordination_table,
+    run_start_admissions_table,
     run_workers_table,
+    runs_table,
+    token_work_items_table,
 )
-from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadLedgerError, recheck_payload_binding
+from elspeth.core.payload_ledger.binding import recheck_payload_binding
 
 
-class PayloadAuthorityError(PayloadLedgerError):
-    """The supplied identity cannot act for this holder generation."""
-
-
-def _validate_id(value: str, limit: int) -> None:
-    if type(value) is not str or not 1 <= len(value) <= limit or "\x00" in value:
-        raise PayloadAuthorityError("Invalid payload holder identifier")
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise PayloadAuthorityError("Invalid payload holder identifier") from exc
-
-
-@dataclass(frozen=True, slots=True)
-class HolderKey:
-    kind: PayloadHolderKind
-    holder_id: str
-    generation: int
-
-    def __post_init__(self) -> None:
-        _validate_id(self.holder_id, 64)
-        if not isinstance(self.kind, PayloadHolderKind) or type(self.generation) is not int or not 1 <= self.generation < 2**63:
-            raise PayloadAuthorityError("Invalid payload holder key")
-
-
-@dataclass(frozen=True, slots=True)
-class PayloadAuthority:
-    """A claim on a holder. Every deciding transaction must recheck it."""
-
-    holder: HolderKey
-    worker_id: str
-    seat_epoch: int | None
-    # A rollback can free the same generation even for the same request.
-    reservation_id: str = field(kw_only=True)
-    token: CoordinationToken | None = field(default=None, kw_only=True)
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.holder, HolderKey):
-            raise PayloadAuthorityError("Expected a payload holder key")
-        _validate_id(self.worker_id, 128)
-        if type(self.reservation_id) is not str or re.fullmatch(r"[0-9a-f]{32}", self.reservation_id) is None:
-            raise PayloadAuthorityError("Invalid payload reservation identifier")
-        if self.seat_epoch is None and self.token is None:
-            return
-        if (
-            self.holder.kind is not PayloadHolderKind.RUN
-            or type(self.seat_epoch) is not int
-            or self.seat_epoch < 1
-            or not isinstance(self.token, CoordinationToken)
-            or type(self.token.run_id) is not str
-            or type(self.token.worker_id) is not str
-            or type(self.token.leader_epoch) is not int
-            or self.token.run_id != self.holder.holder_id
-            or self.token.worker_id != self.worker_id
-            or self.token.leader_epoch != self.seat_epoch
-        ):
-            raise PayloadAuthorityError("Expected the exact run leader token")
+def _require_write_transaction(conn: Connection) -> None:
+    # Before any SELECT or SAVEPOINT could implicitly begin a new transaction.
+    options = conn.get_execution_options()
+    if not conn.in_transaction() or WRITE_INTENT_OPTION not in options or options[WRITE_INTENT_OPTION] is not True:
+        raise PayloadAuthorityError("Payload authority requires the caller's write transaction")
 
 
 def _require_writer(conn: Connection, binding: PayloadBinding) -> None:
-    # Before any SELECT or SAVEPOINT could implicitly begin a new transaction.
-    options = conn.get_execution_options()
     if not isinstance(binding, PayloadBinding):
         raise PayloadAuthorityError("Expected a payload binding")
-    if not conn.in_transaction() or WRITE_INTENT_OPTION not in options or options[WRITE_INTENT_OPTION] is not True:
-        raise PayloadAuthorityError("Payload authority requires the caller's write transaction")
+    _require_write_transaction(conn)
+
+
+def lock_run_admission_on(conn: Connection, run_id: str) -> None:
+    """Serialize initial staging and audit-only admission before a RUN row exists."""
+    _require_write_transaction(conn)
+    _validate_id(run_id, 64)
+    if conn.dialect.name == "sqlite":
+        # BEGIN IMMEDIATE already excludes a competing first writer.
+        return
+    if conn.dialect.name != "postgresql":
+        raise PayloadAuthorityError("Unsupported database for RUN admission")
+    conn.exec_driver_sql(
+        "SELECT pg_catalog.pg_advisory_xact_lock(%s, pg_catalog.hashtext(%s))",
+        (ELSPETH_PAYLOAD_RUN_LOCK_CLASSID, run_id),
+    )
 
 
 def _utc(value: datetime) -> datetime:
@@ -130,6 +103,8 @@ def reserve_holder_on(
     if type(expires_at) is not datetime or expires_at.utcoffset() != timedelta(0):
         raise PayloadAuthorityError("Expected a UTC staging deadline")
 
+    if kind is PayloadHolderKind.RUN:
+        lock_run_admission_on(conn, holder_id)
     holders = payload_holders_table
     identity = (holders.c.kind == kind, holders.c.holder_id == holder_id)
     latest = select(holders).where(*identity).order_by(holders.c.generation.desc()).limit(1)
@@ -144,6 +119,13 @@ def reserve_holder_on(
             if conn.scalar(latest.with_only_columns(holders.c.generation)) != generation:
                 savepoint.rollback()
                 continue
+            # A promotion or cancellation may have committed while we
+            # waited on the holder. No header can acquire a new generation.
+            if (
+                kind is PayloadHolderKind.RUN
+                and conn.scalar(select(runs_table.c.run_id).where(runs_table.c.run_id == holder_id)) is not None
+            ):
+                raise PayloadAuthorityError("A RUN with a header cannot reserve another generation")
             now = read_landscape_decision_time(conn)
             if expires_at <= now:
                 raise PayloadAuthorityError("Staging deadline has passed")
@@ -209,12 +191,136 @@ def _lock_leader(conn: Connection, token: CoordinationToken) -> None:
         raise PayloadAuthorityError("Payload run leader lacks active membership")
 
 
+def _executing(run_id: str) -> ColumnElement[bool]:
+    from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
+
+    permit = run_start_admissions_table.c
+    return ~select(permit.run_id).where(permit.run_id == run_id, permit.state != RunStartAdmissionState.EXECUTING).exists()
+
+
+def require_joinable_run_on(conn: Connection, binding: PayloadBinding, *, run_id: str) -> None:
+    """Check the executing generation while the admission transaction holds the run seat."""
+    _require_writer(conn, binding)
+    h, r = payload_holders_table.c, runs_table.c
+    holder = conn.scalar(
+        select(h.generation)
+        .join(runs_table, (r.run_id == h.holder_id) & (r.payload_holder_kind == h.kind) & (r.payload_generation == h.generation))
+        .where(
+            h.kind == PayloadHolderKind.RUN,
+            h.holder_id == run_id,
+            h.namespace == binding.namespace,
+            h.state == PayloadHolderState.ACTIVE,
+            h.expires_at.is_(None),
+            r.status == RunStatus.RUNNING,
+            r.completed_at.is_(None),
+            r.payloads_purged_at.is_(None),
+            r.payload_mode == PayloadRunMode.RUNNABLE,
+            r.payload_admission_hash.is_not(None),
+            _executing(run_id),
+        )
+        .with_for_update(of=payload_holders_table)
+    )
+    if holder is None:
+        raise PayloadAuthorityError("Expected an executing, unmarked RUN payload generation")
+    recheck_payload_binding(conn, binding)
+
+
+def _lock_active_run(conn: Connection, token: CoordinationToken, holder: HolderKey) -> None:
+    # Seat ownership can outlive a terminal transition. Lock the run before
+    # the holder and namespace, in the same order as the retirement decision.
+    run = runs_table.c
+    current = conn.scalar(
+        select(run.payload_generation)
+        .where(
+            run.run_id == token.run_id,
+            run.payload_holder_kind == holder.kind,
+            run.payload_mode == PayloadRunMode.RUNNABLE,
+            run.payload_admission_hash.is_not(None),
+            run.status == RunStatus.RUNNING,
+            run.completed_at.is_(None),
+            run.payloads_purged_at.is_(None),
+        )
+        .with_for_update()
+    )
+    if current != holder.generation:
+        raise PayloadAuthorityError("Expected the current unmarked RUN generation after leader arbitration")
+
+
+def _item_claim(member: WorkerMembershipToken, item: TokenWorkItem) -> ColumnElement[bool]:
+    work = token_work_items_table.c
+    return (
+        (work.run_id == member.run_id)
+        & (work.work_item_id == item.work_item_id)
+        & (work.attempt == item.attempt)
+        & (work.row_id == item.row_id)
+        & (work.token_id == item.token_id)
+        & (work.lease_owner == member.worker_id)
+        & (work.status == TokenWorkStatus.LEASED)
+    )
+
+
+def _lock_member(conn: Connection, member: WorkerMembershipToken, item: TokenWorkItem | None) -> None:
+    worker = run_workers_table.c
+    if (
+        conn.scalar(
+            select(worker.worker_id)
+            .where(worker.run_id == member.run_id, worker.worker_id == member.worker_id, worker.status == "active")
+            .with_for_update()
+        )
+        is None
+    ):
+        raise PayloadAuthorityError("Payload worker lacks active membership")
+    if (
+        item is not None
+        and conn.scalar(select(token_work_items_table.c.work_item_id).where(_item_claim(member, item)).with_for_update()) is None
+    ):
+        raise SchedulerLeaseLostError(work_item_id=item.work_item_id, lease_owner=member.worker_id, run_id=member.run_id)
+
+
+def member_current_on(conn: Connection, binding: PayloadBinding, authority: PayloadAuthority) -> bool:
+    """Read all member witnesses in one snapshot, including an optional item CAS identity."""
+    member = authority.member_token
+    if member is None:
+        raise PayloadAuthorityError("Expected membership")
+    h, r, w, seat = payload_holders_table.c, runs_table.c, run_workers_table.c, run_coordination_table.c
+    valid = (
+        select(h.generation)
+        .join(runs_table, (r.run_id == h.holder_id) & (r.payload_holder_kind == h.kind) & (r.payload_generation == h.generation))
+        .join(run_coordination_table, seat.run_id == r.run_id)
+        .join(run_workers_table, w.run_id == r.run_id)
+        .where(
+            h.namespace == binding.namespace,
+            h.kind == PayloadHolderKind.RUN,
+            h.holder_id == member.run_id,
+            h.reservation_id == authority.reservation_id,
+            h.state == PayloadHolderState.ACTIVE,
+            h.expires_at.is_(None),
+            r.payload_mode == PayloadRunMode.RUNNABLE,
+            r.payload_admission_hash.is_not(None),
+            r.status == RunStatus.RUNNING,
+            r.completed_at.is_(None),
+            r.payloads_purged_at.is_(None),
+            _executing(member.run_id),
+            seat.leader_epoch == authority.seat_epoch,
+            w.worker_id == member.worker_id,
+            w.status == "active",
+            (w.role == "follower") | ((w.role == "leader") & (seat.leader_worker_id == w.worker_id)),
+        )
+    )
+    if authority.item is not None:
+        valid = valid.where(select(token_work_items_table.c.work_item_id).where(_item_claim(member, authority.item)).exists())
+    return conn.scalar(valid) == authority.holder.generation
+
+
 def _lock_holder(conn: Connection, binding: PayloadBinding, authority: PayloadAuthority) -> Row[Any]:
     _require_writer(conn, binding)
     if not isinstance(authority, PayloadAuthority):
         raise PayloadAuthorityError("Expected payload authority")
     if authority.token is not None:
         _lock_leader(conn, authority.token)
+        _lock_active_run(conn, authority.token, authority.holder)
+    elif authority.member_token is not None:
+        _lock_member(conn, authority.member_token, authority.item)
     key = authority.holder
     holder = payload_holders_table.c
     row = conn.execute(
@@ -224,6 +330,11 @@ def _lock_holder(conn: Connection, binding: PayloadBinding, authority: PayloadAu
     ).one_or_none()
     if row is None or row.namespace != binding.namespace or row.reservation_id != authority.reservation_id:
         raise PayloadAuthorityError("No matching payload holder")
+    # A member cannot take the seat lock after the worker lock. A takeover
+    # locks this holder to invalidate the preceding epoch's pending attempts.
+    # Read the observed epoch after that serialization point.
+    if authority.member_token is not None and not member_current_on(conn, binding, authority):
+        raise PayloadAuthorityError("Payload membership no longer belongs to this executing RUN generation")
     recheck_payload_binding(conn, binding)
     return row
 
@@ -233,12 +344,12 @@ def require_authority_on(conn: Connection, binding: PayloadBinding, authority: P
     row = _lock_holder(conn, binding, authority)
     now = read_landscape_decision_time(conn)
     if row.state == PayloadHolderState.ACTIVE and authority.holder.kind is PayloadHolderKind.RUN:
-        if authority.token is None or row.expires_at is not None:
-            raise PayloadAuthorityError("Active run requires its current leader")
+        if not authority.active_run or row.expires_at is not None:
+            raise PayloadAuthorityError("Active run requires its current leader or member")
         return now
     if (
         row.state not in (PayloadHolderState.STAGING, PayloadHolderState.ACTIVE)
-        or authority.token is not None
+        or authority.active_run
         or row.owner_id != authority.worker_id
         or row.expires_at is None
         or _utc(row.expires_at) <= now
@@ -259,13 +370,14 @@ def retire_staging_on(
     A deadline blocks publication but does not retire anything. Even an
     expired reservation needs this exact disposition before reuse.
     """
-    from elspeth.core.payload_ledger.attempts import retire_holder_attempts_on
+    from elspeth.core.payload_ledger.attempts import require_holder_attempt_dispositions_on, retire_holder_attempts_on
 
     _validate_id(retirement_id, 64)
     row = _lock_holder(conn, binding, authority)
-    if authority.token is not None or row.owner_id != authority.worker_id:
+    if authority.active_run or row.owner_id != authority.worker_id:
         raise PayloadAuthorityError("Only the staging owner may retire this reservation")
     if row.state == PayloadHolderState.RETIRED and row.retirement_id == retirement_id:
+        require_holder_attempt_dispositions_on(conn, binding, holder=authority.holder)
         return
     if row.state != PayloadHolderState.STAGING:
         raise PayloadAuthorityError("Expected the current staging reservation")

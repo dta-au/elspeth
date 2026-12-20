@@ -13,6 +13,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 from tests.helpers.postgres_target import postgres_test_target
 from tests.unit.core.payload_ledger.provisioning_cases import NAMESPACE, STORE_ID, BindingRecheckCases, ProvisioningCases, assert_ready
+from tests.unit.core.payload_ledger.share_provisioning_cases import ShareProvisioningCases
 
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
 from elspeth.core.landscape.schema import payload_namespaces_table as namespaces
@@ -44,7 +45,7 @@ def ledger_db(postgres_url: str) -> Iterator[LandscapeDB]:
         yield db
 
 
-class TestPostgresPayloadRootProvisioning(ProvisioningCases):
+class TestPostgresPayloadRootProvisioning(ProvisioningCases, ShareProvisioningCases):
     """Apply the provisioning cases under PostgreSQL."""
 
     @pytest.mark.parametrize("store_exists", [False, True])

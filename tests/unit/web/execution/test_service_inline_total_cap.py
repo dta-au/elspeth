@@ -152,7 +152,7 @@ def test_approval_compile_enforces_the_total(service: ExecutionServiceImpl, size
 @patch("elspeth.web.execution.service.build_validated_runtime_graph")
 @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
 @patch("elspeth.web.execution.service.open_landscape_db")
-@patch("elspeth.web.execution.service.FilesystemPayloadStore")
+@patch("elspeth.web.execution.service._stage_web_payloads")
 def test_run_admission_enforces_the_total(
     mock_payload_cls: MagicMock,
     mock_landscape_cls: MagicMock,

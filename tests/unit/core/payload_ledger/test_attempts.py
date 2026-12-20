@@ -14,10 +14,19 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import Connection, CursorResult, Update, event, select
 
+from elspeth.contracts.payload_admission import AcquiredMember, ClaimRequest, PendingAttempt, SealedAttempt, VerifiedMember
+from elspeth.contracts.payload_identity import (
+    PayloadAttemptError,
+    PayloadAuthority,
+    PayloadAuthorityError,
+    PayloadBinding,
+    PayloadHolderKind,
+    PayloadLedgerError,
+)
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
-from elspeth.core.landscape.schema import PayloadAuditEventKind, PayloadDigestState, PayloadHolderKind, PayloadHolderState
+from elspeth.core.landscape.schema import PayloadAuditEventKind, PayloadDigestState, PayloadHolderState
 from elspeth.core.landscape.schema import payload_acquisition_quarantines_table as quarantine_links
 from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
 from elspeth.core.landscape.schema import payload_attempts_table as attempts
@@ -28,23 +37,12 @@ from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.schema import payload_manifest_members_table as manifest
 from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
 from elspeth.core.payload_ledger import authority as authority_module
-from elspeth.core.payload_ledger.attempts import (
-    AcquiredMember,
-    ClaimRequest,
-    PayloadAttemptError,
-    PendingAttempt,
-    SealedAttempt,
-    VerifiedMember,
-    abort_on,
-    claim_on,
-    reap_on,
-    require_seal_on,
-    seal_on,
-)
-from elspeth.core.payload_ledger.authority import PayloadAuthority, PayloadAuthorityError, reserve_holder_on, retire_staging_on
-from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadBindingError, PayloadLedgerError
+from elspeth.core.payload_ledger.attempts import abort_on, claim_on, reap_on, require_seal_on, seal_on
+from elspeth.core.payload_ledger.authority import reserve_holder_on, retire_staging_on
+from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
-from tests.fixtures.landscape import expire_leader_seat, make_recorder_with_run
+from tests.fixtures.landscape import expire_leader_seat
+from tests.unit.core.landscape.payload_ledger_cases import _EPOCH
 
 X = "1" * 64
 Z = "2" * 64
@@ -244,6 +242,7 @@ class AttemptCases:
 
     def test_new_install_on_deleted_only_and_no_borrow_before_receipt(self, ledger: _Ledger) -> None:
         with ledger.db.write_connection() as conn:
+            conn.execute(_EPOCH.values(namespace=ledger.binding.namespace))
             conn.execute(
                 digests.insert(),
                 [
@@ -253,6 +252,7 @@ class AttemptCases:
                         "state": PayloadDigestState.DELETED,
                         "incarnation": 3,
                         "protection_hint": 0,
+                        "purge_epoch": None,
                     },
                     {
                         "namespace": ledger.binding.namespace,
@@ -260,6 +260,7 @@ class AttemptCases:
                         "state": PayloadDigestState.DELETING,
                         "incarnation": 4,
                         "protection_hint": 0,
+                        "purge_epoch": "epoch",
                     },
                 ],
             )
@@ -273,6 +274,11 @@ class AttemptCases:
         with pytest.raises(PayloadAttemptError):
             ledger.claim(X, supplied=False)
         assert ledger.seal(pending).members == (VerifiedMember(X, 4, "verified", attempt_id=pending.attempt_id, quarantine_ids=()),)
+        with ledger.db.connection() as conn:
+            assert set(conn.execute(select(digests.c.sha256, digests.c.state, digests.c.incarnation, digests.c.purge_epoch))) == {
+                (X, "ACTIVE", 4, None),
+                (Z, "DELETING", 4, "epoch"),
+            }
 
     @pytest.mark.usefixtures("ignore_second_claim")
     def test_ignored_member_rolls_back_admission_inside_caller_transaction(self, ledger: _Ledger) -> None:
@@ -387,14 +393,21 @@ class AttemptCases:
             require_seal_on(conn, ledger.binding, current)
 
     def test_slow_unopposed_leader_keeps_pending_protection_through_renewal(self, ledger: _Ledger) -> None:
-        # Model the holder row after promotion. Production wiring belongs to run admission.
+        from elspeth.contracts.payload_admission import RunPayloadAdmission
+        from elspeth.contracts.payload_identity import PayloadRunMode
+        from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+        from elspeth.core.landscape.schema import runs_table
+        from elspeth.core.payload_ledger.admission import admit_run_on
+        from tests.unit.core.payload_ledger.test_admission import _header, _seat
+
         run_id = ledger.authority.holder.holder_id
-        token = make_recorder_with_run(db=ledger.db, run_id=run_id).coordination_token
+        admission = RunPayloadAdmission(ledger.binding, ledger.authority, "reservation", (), PayloadRunMode.RUNNABLE)
+        with ledger.db.write_connection() as conn, admit_run_on(conn, run_id=run_id, admission=admission, permit=None) as created:
+            _header(conn, created, run_id=run_id, permit=None)
+            token = _seat(conn, RunCoordinationRepository(ledger.db.engine), run_id=run_id)
         leader = PayloadAuthority(
             ledger.authority.holder, token.worker_id, token.leader_epoch, token=token, reservation_id=ledger.authority.reservation_id
         )
-        with ledger.db.write_connection() as conn:
-            conn.execute(holders.update().values(state=PayloadHolderState.ACTIVE, expires_at=None))
         with fenced_leader_transaction(ledger.db.engine, token=token, window_seconds=80, verb="claim") as conn:
             pending = claim_on(conn, ledger.binding, leader, attempt_id=uuid4().hex, members=(ClaimRequest(X, True),))
         expire_leader_seat(ledger.db, run_id)
@@ -409,6 +422,27 @@ class AttemptCases:
             )
         with fenced_leader_transaction(ledger.db.engine, token=token, window_seconds=80, verb="publish") as conn:
             require_seal_on(conn, ledger.binding, sealed)
+            conn.execute(
+                runs_table.update().where(runs_table.c.run_id == run_id).values(payloads_purged_at=read_landscape_decision_time(conn))
+            )
+            with pytest.raises(PayloadAuthorityError, match="unmarked"):
+                require_seal_on(conn, ledger.binding, sealed)
+
+    def test_active_share_cannot_expand_its_acquisition(self, ledger: _Ledger) -> None:
+        with ledger.db.write_connection() as conn:
+            share = reserve_holder_on(
+                conn,
+                ledger.binding,
+                kind=PayloadHolderKind.SHARE,
+                holder_id="s",
+                owner_id="worker",
+                request_id="grant",
+                expires_at=read_landscape_decision_time(conn) + timedelta(hours=1),
+            )
+            conn.execute(holders.update().where(holders.c.holder_id == "s").values(state=PayloadHolderState.ACTIVE))
+            with pytest.raises(PayloadAttemptError, match="staging"):
+                claim_on(conn, ledger.binding, share, attempt_id=uuid4().hex, members=(ClaimRequest(X, True),))
+            assert conn.scalar(select(attempts.c.attempt_id)) is None
 
     def test_many_members_seal_as_one_or_none(self, ledger: _Ledger) -> None:
         keys = tuple(f"{i:064x}" for i in range(201))
@@ -451,6 +485,198 @@ class AttemptCases:
         with pytest.raises(PayloadAttemptError):
             ledger.seal(b)
 
+    def test_member_retirement_is_exact_across_a_multi_member_seal(self, ledger: _Ledger) -> None:
+        from sqlalchemy.exc import IntegrityError
+
+        from elspeth.core.landscape.schema import payload_retirements_table as retirements
+        from elspeth.core.payload_ledger.protection import ProtectionState, inspect_protection_on, refresh_hints_on
+
+        sealed = ledger.seal(ledger.claim(X, Z))
+        with ledger.db.write_connection() as conn:
+            conn.execute(
+                retirements.insert().values(
+                    retirement_id="one",
+                    namespace=ledger.binding.namespace,
+                    kind="RUN",
+                    holder_id="owner",
+                    generation=1,
+                    sha256=X,
+                    incarnation=1,
+                    critical=False,
+                    decision_hash="1" * 64,
+                    retired_at=read_landscape_decision_time(conn),
+                    state="DUE",
+                    revision=1,
+                )
+            )
+            with pytest.raises(IntegrityError), conn.begin_nested():
+                conn.execute(claims.update().where(claims.c.sha256 == Z).values(retirement_id="one", protection_ended_by="one"))
+            conn.execute(claims.update().where(claims.c.sha256 == X).values(retirement_id="one", protection_ended_by="one"))
+            conn.execute(acquisitions.update().where(acquisitions.c.sha256 == X).values(protection_ended_by="one"))
+            with pytest.raises(IntegrityError), conn.begin_nested():
+                conn.execute(claims.update().where(claims.c.sha256 == X).values(retirement_id=None))
+            refresh_hints_on(conn, ledger.binding, (X, Z), operation_id="one", actor_id="who")
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.CLEAR
+            assert inspect_protection_on(conn, ledger.binding, sha256=Z, incarnation=1) is ProtectionState.PROTECTED
+            with pytest.raises(PayloadAttemptError):
+                require_seal_on(conn, ledger.binding, sealed)
+            # A second acquisition cannot inherit a disposition issued for
+            # another attempt while it is still PENDING.
+            new_id = uuid4().hex
+            for table in (attempts, manifest, acquisitions, claims):
+                query = select(table)
+                if table is not attempts:
+                    query = query.where(table.c.sha256 == X)
+                row = dict(conn.execute(query).mappings().one())
+                row["attempt_id"] = new_id
+                if table is attempts:
+                    row.update(state="PENDING", sealed_at=None, member_count=1)
+                if table is acquisitions:
+                    row.update(temp_id=uuid4().hex, protection_ended_by=None)
+                if table is claims:
+                    row.update(state="PENDING", protection_ended_by=None)
+                conn.execute(table.insert().values(row))
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.INCONSISTENT
+
+    def test_exact_attempt_commit_readback(self, ledger: _Ledger) -> None:
+        from elspeth.core.payload_ledger.attempts import matches_attempt_on
+
+        pending = ledger.claim(X, Z)
+        with ledger.db.connection() as conn:
+            assert matches_attempt_on(conn, ledger.binding, pending)
+            assert not matches_attempt_on(conn, ledger.binding, replace(pending, members=pending.members[:1]))
+            assert not matches_attempt_on(
+                conn, ledger.binding, replace(pending, authority=replace(pending.authority, reservation_id=uuid4().hex))
+            )
+        sealed = ledger.seal(pending)
+        with ledger.db.connection() as conn:
+            assert not matches_attempt_on(conn, ledger.binding, pending)
+            assert matches_attempt_on(conn, ledger.binding, sealed)
+            assert not matches_attempt_on(
+                conn, ledger.binding, replace(sealed, members=(replace(sealed.members[0], byte_receipt="other"), sealed.members[1]))
+            )
+
+    @pytest.mark.parametrize("ended_claim", [False, True])
+    def test_partial_disposition_is_detected_even_with_a_zero_hint(self, ledger: _Ledger, ended_claim: bool) -> None:
+        from elspeth.core.payload_ledger.protection import ProtectionState, has_live_sources_on, inspect_protection_on
+
+        pending = ledger.claim(X)
+        with ledger.db.write_connection() as conn:
+            now = read_landscape_decision_time(conn)
+            conn.execute(attempts.update().values(state="INVALIDATED", disposition_id="stop", invalidated_at=now))
+            if ended_claim:
+                conn.execute(claims.update().values(protection_ended_by="stop"))
+            conn.execute(digests.update().values(protection_hint=0))
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.INCONSISTENT
+            assert has_live_sources_on(conn, ledger.binding, (X,))
+            if not ended_claim:
+                conn.execute(claims.update().values(protection_ended_by="stop"))
+            conn.execute(acquisitions.update().values(protection_ended_by="stop"))
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.CLEAR
+            assert not has_live_sources_on(conn, ledger.binding, (X,))
+            assert conn.scalar(select(attempts.c.attempt_id)) == pending.attempt_id
+
+    def test_undisposed_seal_cannot_be_discounted_by_attempt_state_alone(self, ledger: _Ledger) -> None:
+        from elspeth.core.payload_ledger.protection import ProtectionState, inspect_protection_on
+
+        ledger.seal(ledger.claim(X))
+        with ledger.db.write_connection() as conn:
+            conn.execute(attempts.update().values(state="RETIRED", disposition_id="unrelated"))
+            conn.execute(digests.update().values(protection_hint=0))
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.INCONSISTENT
+            conn.execute(holders.update().values(state="RETIRED", retirement_id="other", retired_at=read_landscape_decision_time(conn)))
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.INCONSISTENT
+
+    def test_correctly_retired_unpublished_seal_no_longer_protects(self, ledger: _Ledger) -> None:
+        from elspeth.core.payload_ledger.protection import ProtectionState, inspect_protection_on
+
+        ledger.seal(ledger.claim(X))
+        with ledger.db.write_connection() as conn:
+            retire_staging_on(conn, ledger.binding, ledger.authority, retirement_id="done")
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.CLEAR
+
+    def test_false_zero_and_false_positive_both_require_quarantine(self, ledger: _Ledger) -> None:
+        from elspeth.core.payload_ledger.protection import ProtectionState, inspect_protection_on
+
+        pending = ledger.claim(X)
+        with ledger.db.write_connection() as conn:
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.PROTECTED
+            conn.execute(digests.update().values(protection_hint=0))
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.INCONSISTENT
+            conn.execute(digests.update().values(protection_hint=1))
+            abort_on(conn, ledger.binding, pending, disposition_id="abort")
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.CLEAR
+            conn.execute(digests.update().values(protection_hint=1))
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.INCONSISTENT
+            conn.execute(digests.update().values(protection_hint=0))
+            _quarantine(conn, ledger.binding, X)
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.QUARANTINED
+
+    @pytest.mark.parametrize("seal", [True, False])
+    def test_independent_acquisition_catches_missing_claim_pair(self, ledger: _Ledger, seal: bool) -> None:
+        from elspeth.core.payload_ledger.protection import ProtectionState, inspect_protection_on
+
+        pending = ledger.claim(X)
+        if seal:
+            ledger.seal(pending)
+        with ledger.db.write_connection() as conn:
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.PROTECTED
+            new_id = uuid4().hex
+            for table in (attempts, manifest, acquisitions):
+                row = dict(conn.execute(select(table)).mappings().one())
+                row["attempt_id"] = new_id
+                if table is acquisitions:
+                    row["temp_id"] = uuid4().hex
+                conn.execute(table.insert().values(row))
+            assert inspect_protection_on(conn, ledger.binding, sha256=X, incarnation=1) is ProtectionState.INCONSISTENT
+
+    def test_freeze_gates_claim_seal_and_publication_but_preserves_abort(self, ledger: _Ledger) -> None:
+        from elspeth.contracts.payload_identity import PayloadLedgerError
+        from elspeth.core.landscape.schema import payload_members_table, payload_work_table
+
+        pending = ledger.claim(X)
+        sealed = ledger.seal(ledger.claim(X))
+        with ledger.db.write_connection() as conn:
+            now = read_landscape_decision_time(conn)
+            conn.execute(
+                payload_work_table.insert().values(
+                    work_id="test",
+                    namespace=ledger.binding.namespace,
+                    kind="PURGE",
+                    seed_sha256=X,
+                    seed_incarnation=1,
+                    revision=1,
+                    topology_revision=0,
+                    state="FROZEN",
+                    planner_id="owner",
+                    created_at=now,
+                    cutoff=now,
+                    member_count=1,
+                )
+            )
+            conn.execute(
+                payload_members_table.insert().values(
+                    work_id="test",
+                    sha256=X,
+                    namespace=ledger.binding.namespace,
+                    incarnation=1,
+                    discovery_ordinal=0,
+                    state="FROZEN",
+                )
+            )
+        with pytest.raises(PayloadLedgerError, match="frozen"):
+            ledger.claim(X)
+        with pytest.raises(PayloadLedgerError, match="frozen"):
+            ledger.seal(pending)
+        with ledger.db.write_connection() as conn:
+            with pytest.raises(PayloadLedgerError, match="frozen"):
+                require_seal_on(conn, ledger.binding, sealed)
+            abort_on(conn, ledger.binding, pending, disposition_id="abort")
+            conn.execute(payload_members_table.update().values(state="RELEASED"))
+        with ledger.db.write_connection() as conn:
+            require_seal_on(conn, ledger.binding, sealed)
+        ledger.claim(X)
+
     def test_current_digest_rechecked_against_pending_and_sealed_members(self, ledger: _Ledger) -> None:
         pending = ledger.claim(X)
         sealed = ledger.seal(ledger.claim(X))
@@ -458,8 +684,9 @@ class AttemptCases:
             require_seal_on(conn, ledger.binding, sealed)
             # Plant the later incarnation directly. It has the same digest,
             # protective hint and receipt as the old one.
-            conn.execute(digests.update().values(state="DELETING"))
-            conn.execute(digests.update().values(state="DELETED", byte_receipt=None))
+            conn.execute(_EPOCH.values(namespace=ledger.binding.namespace))
+            conn.execute(digests.update().values(state="DELETING", purge_epoch="epoch"))
+            conn.execute(digests.update().values(state="DELETED", byte_receipt=None, purge_epoch=None))
             conn.execute(digests.update().values(state="ACTIVE", incarnation=2))
             conn.execute(digests.update().values(byte_receipt="verified"))
         with pytest.raises(PayloadAttemptError):
@@ -562,12 +789,13 @@ class AttemptCases:
         with ledger.db.write_connection() as conn:
             # Plant contradictory history. The hint alone is no proof that
             # the independent pending or sealed acquisition was disposed.
-            conn.execute(digests.update().values(state="DELETING", protection_hint=0))
-            conn.execute(digests.update().values(state="DELETED", byte_receipt=None))
+            conn.execute(_EPOCH.values(namespace=ledger.binding.namespace))
+            conn.execute(digests.update().values(state="DELETING", protection_hint=0, purge_epoch="epoch"))
+            conn.execute(digests.update().values(state="DELETED", byte_receipt=None, purge_epoch=None))
             if older_incarnation:
                 conn.execute(digests.update().values(state="ACTIVE", incarnation=2))
-                conn.execute(digests.update().values(state="DELETING"))
-                conn.execute(digests.update().values(state="DELETED"))
+                conn.execute(digests.update().values(state="DELETING", purge_epoch="epoch"))
+                conn.execute(digests.update().values(state="DELETED", purge_epoch=None))
         with pytest.raises(PayloadAttemptError, match="live acquisition"):
             ledger.claim(X)
         with ledger.db.connection() as conn:
@@ -608,14 +836,16 @@ class AttemptCases:
 
         monkeypatch.setattr(authority_module, "read_landscape_decision_time", observe)
         first = ledger.claim(X)
-        ledger.seal(first)
+        sealed = ledger.seal(first)
         other = ledger.claim(Z)
         with ledger.db.write_connection() as conn:
             abort_on(conn, ledger.binding, other, disposition_id="abort")
-        admitted, sealed, admitted_other, aborted = samples
+            required_at = require_seal_on(conn, ledger.binding, sealed)
+        admitted, sealed_at, admitted_other, aborted, authorized_at = samples
+        assert required_at == authorized_at
         with ledger.db.connection() as conn:
             assert (
-                conn.scalar(select(attempts.c.attempt_id).where(attempts.c.admitted_at == admitted, attempts.c.sealed_at == sealed))
+                conn.scalar(select(attempts.c.attempt_id).where(attempts.c.admitted_at == admitted, attempts.c.sealed_at == sealed_at))
                 == first.attempt_id
             )
             assert (

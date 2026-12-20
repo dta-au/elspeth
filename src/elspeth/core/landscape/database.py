@@ -8,7 +8,7 @@ import os
 import re
 import threading
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
@@ -132,6 +132,15 @@ _SQLITE_PRAGMA_INVARIANTS_MEMORY: tuple[tuple[str, str], ...] = (
     ("foreign_keys", "1"),
     ("busy_timeout", "5000"),
 )
+
+
+def _install_commit_guards(engine: Engine) -> None:
+    # Ledger operations import the Landscape write boundary. Install after
+    # journal setup, with the payload COMMIT exemption strictly last.
+    from elspeth.core.payload_ledger.durability import install_durability_guard
+
+    install_deadline_guard(engine)
+    install_durability_guard(engine)
 
 
 def verify_sqlite_tier1_pragmas(engine: Engine, *, owner: str) -> None:
@@ -378,6 +387,11 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     # serialized as canonical JSON on the runs row.
     ("runs", "runtime_val_manifest_json"),
     ("runs", "rate_limit_policy_json"),
+    ("runs", "payload_holder_kind"),
+    ("runs", "payload_generation"),
+    ("runs", "payload_mode"),
+    ("runs", "payload_admission_hash"),
+    ("runs", "payloads_purged_at"),
     # Quarantine lineage exactness - links validation errors to persisted rows
     ("validation_errors", "row_id"),
     # Batch membership run ownership - enables composite FK enforcement to both
@@ -589,6 +603,24 @@ _PAYLOAD_LEDGER_TABLES = (
     "payload_store_identity",
     "payload_namespaces",
     "payload_digests",
+    "payload_adjacency",
+    "payload_associations",
+    "payload_declarations",
+    "payload_edges",
+    "payload_obligations",
+    "payload_publications",
+    "payload_retirements",
+    "payload_topology",
+    "payload_work",
+    "payload_members",
+    "payload_reservations",
+    "payload_permits",
+    "payload_grants",
+    "payload_pins",
+    "payload_pin_members",
+    "payload_imports",
+    "payload_reconciliation",
+    "payload_epochs",
     "payload_purge_intents",
     "payload_audit_events",
     "payload_quarantine",
@@ -598,6 +630,7 @@ _PAYLOAD_LEDGER_TABLES = (
     "payload_acquisitions",
     "payload_acquisition_quarantines",
     "payload_claims",
+    "sidecar_journal_receipts",
 )
 _REQUIRED_COLUMNS += tuple((name, column.name) for name in _PAYLOAD_LEDGER_TABLES for column in metadata.tables[name].columns)
 
@@ -608,6 +641,17 @@ _REQUIRED_COLUMNS += tuple((name, column.name) for name in _PAYLOAD_LEDGER_TABLE
 _REQUIRED_FOREIGN_KEYS: tuple[tuple[str, str, str], ...] = (
     ("payload_namespaces", "store_id", "payload_store_identity"),
     ("payload_digests", "namespace", "payload_namespaces"),
+    ("payload_adjacency", "namespace", "payload_namespaces"),
+    ("payload_adjacency", "retired_by", "payload_work"),
+    ("payload_retirements", "work_id", "payload_work"),
+    ("payload_obligations", "settled_by", "payload_work"),
+    ("payload_edges", "settled_by", "payload_work"),
+    ("payload_edges", "retirement_id", "payload_retirements"),
+    ("payload_topology", "namespace", "payload_namespaces"),
+    ("payload_work", "namespace", "payload_namespaces"),
+    ("payload_imports", "pin_id", "payload_pins"),
+    ("payload_reconciliation", "reconciled_by", "payload_work"),
+    ("payload_epochs", "namespace", "payload_namespaces"),
     ("payload_purge_intents", "namespace", "payload_namespaces"),
     ("payload_audit_events", "namespace", "payload_namespaces"),
     ("payload_holders", "namespace", "payload_namespaces"),
@@ -632,6 +676,109 @@ _REQUIRED_FOREIGN_KEYS: tuple[tuple[str, str, str], ...] = (
 # Required composite foreign keys for run-scoped audit integrity.
 # Format: (table_name, constrained_columns, referenced_table, referenced_columns)
 _REQUIRED_COMPOSITE_FOREIGN_KEYS: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...]], ...] = (
+    ("runs", ("payload_holder_kind", "run_id", "payload_generation"), "payload_holders", ("kind", "holder_id", "generation")),
+    (
+        "payload_associations",
+        ("publication_id", "namespace", "sha256", "incarnation"),
+        "payload_obligations",
+        ("publication_id", "namespace", "sha256", "incarnation"),
+    ),
+    (
+        "payload_associations",
+        ("retirement_id", "namespace", "sha256", "incarnation"),
+        "payload_retirements",
+        ("retirement_id", "namespace", "sha256", "incarnation"),
+    ),
+    ("payload_declarations", ("publication_id", "metadata_sha256"), "payload_obligations", ("publication_id", "sha256")),
+    ("payload_declarations", ("publication_id", "snapshot_child_sha256"), "payload_obligations", ("publication_id", "sha256")),
+    ("payload_declarations", ("publication_id", "classification_input_sha256"), "payload_obligations", ("publication_id", "sha256")),
+    ("payload_declarations", ("publication_id", "operation_id"), "payload_publications", ("publication_id", "operation_id")),
+    ("payload_edges", ("publication_id", "left_sha256"), "payload_declarations", ("publication_id", "metadata_sha256")),
+    (
+        "payload_edges",
+        ("publication_id", "namespace", "left_sha256", "left_incarnation"),
+        "payload_obligations",
+        ("publication_id", "namespace", "sha256", "incarnation"),
+    ),
+    (
+        "payload_edges",
+        ("publication_id", "namespace", "right_sha256", "right_incarnation"),
+        "payload_obligations",
+        ("publication_id", "namespace", "sha256", "incarnation"),
+    ),
+    (
+        "payload_obligations",
+        ("namespace", "sha256", "kind", "holder_id", "generation", "attempt_id", "incarnation"),
+        "payload_claims",
+        ("namespace", "sha256", "kind", "holder_id", "generation", "attempt_id", "incarnation"),
+    ),
+    (
+        "payload_obligations",
+        ("publication_id", "namespace", "kind", "holder_id", "generation"),
+        "payload_publications",
+        ("publication_id", "namespace", "kind", "holder_id", "generation"),
+    ),
+    (
+        "payload_obligations",
+        ("retirement_id", "kind", "holder_id", "generation"),
+        "payload_retirements",
+        ("retirement_id", "kind", "holder_id", "generation"),
+    ),
+    (
+        "payload_obligations",
+        ("retirement_id", "namespace", "sha256", "incarnation"),
+        "payload_retirements",
+        ("retirement_id", "namespace", "sha256", "incarnation"),
+    ),
+    (
+        "payload_publications",
+        ("namespace", "kind", "holder_id", "generation"),
+        "payload_holders",
+        ("namespace", "kind", "holder_id", "generation"),
+    ),
+    (
+        "payload_retirements",
+        ("namespace", "kind", "holder_id", "generation"),
+        "payload_holders",
+        ("namespace", "kind", "holder_id", "generation"),
+    ),
+    ("payload_members", ("namespace", "work_id"), "payload_work", ("namespace", "work_id")),
+    ("payload_members", ("work_id", "parent_sha256"), "payload_members", ("work_id", "sha256")),
+    ("payload_reservations", ("namespace", "epoch_id"), "payload_epochs", ("namespace", "epoch_id")),
+    (
+        "payload_reservations",
+        ("namespace", "work_id", "sha256", "incarnation"),
+        "payload_members",
+        ("namespace", "work_id", "sha256", "incarnation"),
+    ),
+    ("payload_permits", ("namespace", "epoch_id", "executor_id"), "payload_epochs", ("namespace", "epoch_id", "executor_id")),
+    (
+        "payload_permits",
+        ("namespace", "work_id", "sha256", "incarnation"),
+        "payload_reservations",
+        ("namespace", "work_id", "sha256", "incarnation"),
+    ),
+    (
+        "payload_grants",
+        ("namespace", "kind", "holder_id", "generation"),
+        "payload_holders",
+        ("namespace", "kind", "holder_id", "generation"),
+    ),
+    ("payload_pins", ("namespace", "kind", "holder_id", "generation"), "payload_holders", ("namespace", "kind", "holder_id", "generation")),
+    (
+        "payload_pin_members",
+        ("namespace", "sha256", "incarnation", "attempt_id"),
+        "payload_acquisitions",
+        ("namespace", "sha256", "incarnation", "attempt_id"),
+    ),
+    ("payload_pin_members", ("pin_id", "namespace"), "payload_pins", ("pin_id", "namespace")),
+    (
+        "payload_reconciliation",
+        ("issuance_id", "namespace", "sha256", "incarnation"),
+        "payload_permits",
+        ("issuance_id", "namespace", "sha256", "incarnation"),
+    ),
+    ("payload_digests", ("namespace", "purge_epoch"), "payload_epochs", ("namespace", "epoch_id")),
     (
         "payload_attempts",
         ("namespace", "kind", "holder_id", "generation"),
@@ -648,6 +795,18 @@ _REQUIRED_COMPOSITE_FOREIGN_KEYS: tuple[tuple[str, tuple[str, ...], str, tuple[s
         ("namespace", "sha256", "original_event_id"),
         "payload_quarantine",
         ("namespace", "sha256", "original_event_id"),
+    ),
+    (
+        "payload_claims",
+        ("retirement_id", "namespace", "sha256", "incarnation"),
+        "payload_retirements",
+        ("retirement_id", "namespace", "sha256", "incarnation"),
+    ),
+    (
+        "payload_claims",
+        ("retirement_id", "kind", "holder_id", "generation"),
+        "payload_retirements",
+        ("retirement_id", "kind", "holder_id", "generation"),
     ),
     (
         "payload_claims",
@@ -785,6 +944,72 @@ _FORBIDDEN_FOREIGN_KEYS: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...],
 # Format: (table_name, constraint_name)
 _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("payload_store_identity", "ck_payload_store_singleton"),
+    ("runs", "ck_runs_payload_kind"),
+    ("runs", "ck_runs_payload_mode"),
+    ("runs", "ck_runs_payload_admission"),
+    ("runs", "ck_runs_payload_hash"),
+    ("payload_adjacency", "ck_payload_adjacency_left_sha256_hex"),
+    ("payload_adjacency", "ck_payload_adjacency_order"),
+    ("payload_adjacency", "ck_payload_adjacency_right_sha256_hex"),
+    ("payload_adjacency", "ck_payload_adjacency_version"),
+    ("payload_associations", "ck_payload_associations_sha256_hex"),
+    ("payload_declarations", "ck_payload_declaration_edges"),
+    ("payload_declarations", "ck_payload_declaration_roles"),
+    ("payload_declarations", "ck_payload_declarations_snapshot_child_sha256_hex"),
+    ("payload_declarations", "ck_payload_declarations_classification_input_sha256_hex"),
+    ("payload_obligations", "ck_payload_obligation_settlement"),
+    ("payload_declarations", "ck_payload_declaration_kind"),
+    ("payload_declarations", "ck_payload_declaration_metadata"),
+    ("payload_declarations", "ck_payload_declarations_metadata_sha256_hex"),
+    ("payload_edges", "ck_payload_edge_role"),
+    ("payload_edges", "ck_payload_edge_settlement"),
+    ("payload_edges", "ck_payload_edges_left_sha256_hex"),
+    ("payload_edges", "ck_payload_edges_right_sha256_hex"),
+    ("payload_obligations", "ck_payload_obligations_sha256_hex"),
+    ("payload_publications", "ck_payload_publication_size"),
+    ("payload_publications", "ck_payload_publications_manifest_hash_hex"),
+    ("payload_retirements", "ck_payload_retirement_result"),
+    ("payload_retirements", "ck_payload_retirement_state"),
+    ("payload_retirements", "ck_payload_retirement_version"),
+    ("payload_retirements", "ck_payload_retirements_decision_hash_hex"),
+    ("payload_retirements", "ck_payload_retirements_sha256_hex"),
+    ("payload_topology", "ck_payload_topology_revision"),
+    ("payload_work", "ck_payload_work_completion"),
+    ("payload_work", "ck_payload_work_kind"),
+    ("payload_work", "ck_payload_work_seed_sha256_hex"),
+    ("payload_work", "ck_payload_work_state"),
+    ("payload_work", "ck_payload_work_version"),
+    ("payload_members", "ck_payload_member_settlement"),
+    ("payload_members", "ck_payload_member_parent"),
+    ("payload_work", "ck_payload_work_verified"),
+    ("payload_epochs", "ck_payload_epoch_storage"),
+    ("payload_reservations", "ck_payload_reservation_origin_kind"),
+    ("payload_members", "ck_payload_member_state"),
+    ("payload_members", "ck_payload_member_version"),
+    ("payload_members", "ck_payload_members_cursor_sha256_hex"),
+    ("payload_members", "ck_payload_members_sha256_hex"),
+    ("payload_reservations", "ck_payload_reservation_disposition"),
+    ("payload_reservations", "ck_payload_reservation_hint"),
+    ("payload_reservations", "ck_payload_reservation_origin"),
+    ("payload_reservations", "ck_payload_reservation_state"),
+    ("payload_reservations", "ck_payload_reservations_sha256_hex"),
+    ("payload_permits", "ck_payload_permit_outcome"),
+    ("payload_permits", "ck_payload_permit_proof"),
+    ("payload_permits", "ck_payload_permit_state"),
+    ("payload_permits", "ck_payload_permits_sha256_hex"),
+    ("payload_grants", "ck_payload_grant_kind"),
+    ("payload_grants", "ck_payload_grant_window"),
+    ("payload_grants", "ck_payload_grants_grant_hash_hex"),
+    ("payload_pins", "ck_payload_pin_size"),
+    ("payload_pins", "ck_payload_pin_window"),
+    ("payload_pins", "ck_payload_pins_manifest_hash_hex"),
+    ("payload_pin_members", "ck_payload_pin_members_sha256_hex"),
+    ("payload_imports", "ck_payload_imports_manifest_hash_hex"),
+    ("payload_reconciliation", "ck_payload_reconciliation_result"),
+    ("payload_reconciliation", "ck_payload_reconciliation_sha256_hex"),
+    ("payload_epochs", "ck_payload_epoch_state"),
+    ("payload_epochs", "ck_payload_epoch_close"),
+    ("payload_digests", "ck_payload_digest_epoch"),
     ("payload_namespaces", "ck_payload_namespace_state"),
     ("payload_namespaces", "ck_payload_namespace_epoch"),
     ("payload_digests", "ck_payload_digest_sha256"),
@@ -818,6 +1043,10 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("payload_acquisitions", "ck_payload_acquisition_receipt"),
     ("payload_claims", "ck_payload_claim_state"),
     ("payload_claims", "ck_payload_claim_digest"),
+    ("sidecar_journal_receipts", "ck_sidecar_receipt_sequence"),
+    ("sidecar_journal_receipts", "ck_sidecar_receipt_offsets"),
+    ("sidecar_journal_receipts", "ck_sidecar_receipt_owner"),
+    ("sidecar_journal_receipts", "ck_sidecar_receipt_digest"),
     ("auth_events", "ck_auth_events_event_type"),
     ("auth_events", "ck_auth_events_outcome"),
     ("auth_events", "ck_auth_events_provider"),
@@ -913,9 +1142,45 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
 _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("payload_quarantine", "ix_payload_quarantine_unresolved"),
     ("payload_holders", "uq_payload_holder_live"),
+    ("payload_adjacency", "ix_payload_adjacency_forward"),
+    ("payload_adjacency", "ix_payload_adjacency_reverse"),
+    ("payload_associations", "ix_payload_association_current"),
+    ("payload_edges", "ix_payload_edges_forward"),
+    ("payload_edges", "ix_payload_edges_reverse"),
+    ("payload_obligations", "ix_payload_obligation_current"),
+    ("payload_obligations", "ix_payload_obligation_provenance"),
+    ("payload_retirements", "ix_payload_retirement_work"),
+    ("payload_members", "ix_payload_member_settled"),
+    ("payload_obligations", "ix_payload_obligation_owner"),
+    ("payload_publications", "uq_payload_share_publication"),
+    ("payload_retirements", "ix_payload_retirement_due"),
+    ("payload_retirements", "ix_payload_retirement_key"),
+    ("payload_work", "ix_payload_work_pending"),
+    ("payload_work", "uq_payload_work_seed"),
+    ("payload_members", "ix_payload_members_frontier"),
+    ("payload_members", "ix_payload_members_ordinal"),
+    ("payload_members", "uq_payload_member_frozen"),
+    ("payload_reservations", "ix_payload_reservation_epoch"),
+    ("payload_reservations", "uq_payload_reservation_live"),
+    ("payload_permits", "ix_payload_permit_history"),
+    ("payload_permits", "uq_payload_permit_digest"),
+    ("payload_permits", "uq_payload_permit_executor"),
+    ("payload_permits", "uq_payload_permit_member"),
+    ("payload_grants", "ix_payload_grant_expiry"),
+    ("payload_holders", "ix_payload_holder_staging"),
+    ("payload_pins", "ix_payload_pin_expiry"),
+    ("payload_pins", "ix_payload_pin_holder"),
+    ("payload_pin_members", "ix_payload_pin_member_open"),
+    ("payload_claims", "ix_payload_claim_open"),
+    ("payload_acquisitions", "ix_payload_acquisition_open"),
+    ("payload_reconciliation", "ix_payload_reconciliation_pending"),
+    ("payload_epochs", "uq_payload_epoch_open"),
     ("payload_attempts", "ix_payload_attempts_holder_state"),
     ("payload_attempts", "ix_payload_attempts_live"),
     ("payload_claims", "ix_payload_claims_attempt"),
+    ("payload_claims", "ix_payload_claim_current"),
+    ("payload_claims", "ix_payload_claim_owner"),
+    ("payload_associations", "ix_payload_association_evidence"),
     ("auth_events", "ix_auth_events_occurred_at"),
     ("auth_events", "ix_auth_events_type_outcome"),
     ("auth_events", "ix_auth_events_user"),
@@ -967,6 +1232,11 @@ _REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyTy
         "trg_audit_export_chunk_immutable": ("audit_export_snapshot_chunks", "fn_audit_export_chunk_immutable", 19),
         "trg_audit_export_chunk_immutable_delete": ("audit_export_snapshot_chunks", "fn_audit_export_chunk_immutable", 11),
         "trg_run_prompt_inputs_no_update": ("run_prompt_inputs", "elspeth_run_prompt_inputs_no_update", 19),
+        "trg_run_payload_update": ("runs", "fn_run_payload_guard", 19),
+        **{
+            f"trg_{table}_open": (table, f"fn_{table}_guard", 7)
+            for table in ("payload_claims", "payload_acquisitions", "payload_pin_members")
+        },
         **{
             f"trg_{table}_{action}": (table, f"fn_{table}_guard", bits)
             for table in _PAYLOAD_LEDGER_TABLES
@@ -975,7 +1245,7 @@ _REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyTy
     }
 )
 _REQUIRED_TRIGGERS: tuple[str, ...] = tuple(_REQUIRED_POSTGRES_TRIGGERS)
-_REQUIRED_SQLITE_TRIGGERS = (*_REQUIRED_TRIGGERS, *(f"trg_{table}_insert" for table in _PAYLOAD_LEDGER_TABLES))
+_REQUIRED_SQLITE_TRIGGERS = (*_REQUIRED_TRIGGERS, "trg_run_payload_insert", *(f"trg_{table}_insert" for table in _PAYLOAD_LEDGER_TABLES))
 
 _POSTGRES_TRIGGER_CATALOG_SQL = (
     "SELECT trigger.tgname, relation.relname, function.proname, trigger.tgtype "
@@ -1369,7 +1639,7 @@ class LandscapeDB:
             LandscapeDB._configure_sqlite(self._engine)
         if self._journal is not None:
             self._journal.attach(self._engine)
-        install_deadline_guard(self._engine)
+        _install_commit_guards(self._engine)
         # Tier-1: probe the SQLite PRAGMAs we just configured — if any
         # didn't take effect, the audit DB does not meet the durability /
         # concurrency contract and we MUST refuse to open it.  Skipped for
@@ -2109,6 +2379,11 @@ class LandscapeDB:
             )
 
     @property
+    def journal(self) -> LandscapeJournal | None:
+        """Return the configured journal for pre-transaction payload preparation."""
+        return self._journal
+
+    @property
     def engine(self) -> "Tier1Engine":
         """Return the SQLAlchemy engine, branded as Tier1Engine.
 
@@ -2189,6 +2464,7 @@ class LandscapeDB:
         try:
             install_transaction_ownership(engine)
             cls._configure_sqlite(engine)
+            _install_commit_guards(engine)
             cls._verify_sqlite_pragmas(engine, "sqlite:///:memory:")
             instance = cls._from_parts("sqlite:///:memory:", engine)
             instance._sync_sqlite_schema_epoch()
@@ -2303,6 +2579,36 @@ class LandscapeDB:
             ) from exc
 
     @classmethod
+    @contextmanager
+    def checked_existing_or_empty(cls, url: str, *, passphrase: str | None = None) -> Iterator[Self | None]:
+        """Inspect a proposed writer target before live dependency preflight.
+
+        A missing SQLite file or an object-free target needs a fresh binding.
+        Inspection must not create that file, bootstrap tables, or attach a
+        journal. Ordinary read-only callers still require a current schema.
+        """
+        parsed = parse_database_url(url)
+        with ExitStack() as stack:
+            if parsed.get_backend_name() == "sqlite":
+                cls._admit_sqlite_target(url, passphrase=passphrase)
+                if parsed.database is None or parsed.database == ":memory:" or not Path(parsed.database).exists():
+                    yield None
+                    return
+                engine = stack.enter_context(cls.sqlite_inspection_engine(url, passphrase=passphrase))
+            elif parsed.get_backend_name() == "postgresql" and passphrase is None:
+                engine = create_engine(parsed, echo=False, hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS)
+                stack.callback(engine.dispose)
+            else:
+                raise ValueError("Expected a SQLite or PostgreSQL Landscape. SQLCipher requires SQLite.")
+            if database_target_is_empty(engine):
+                yield None
+                return
+            install_transaction_ownership(engine)
+            instance = cls._from_parts(url, engine, passphrase=passphrase, require_existing_schema=True, read_only=True)
+            instance._validate_schema()
+            yield instance
+
+    @classmethod
     def from_url(
         cls,
         url: str,
@@ -2388,7 +2694,7 @@ class LandscapeDB:
                 )
                 journal.attach(engine)
 
-            install_deadline_guard(engine)
+            _install_commit_guards(engine)
 
             instance = cls._from_parts(
                 url,

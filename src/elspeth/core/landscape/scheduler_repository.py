@@ -59,16 +59,19 @@ from elspeth.core.landscape.scheduler import (
     token_from_journal_item,
 )
 from elspeth.core.landscape.scheduler.payload_codec import deserialize_row_payload, serialize_row_payload
+from elspeth.core.landscape.scheduler.payloads import SchedulerPayloads
 from elspeth.core.landscape.scheduler.work_items import ready_work_item_values
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from datetime import datetime
 
-    from elspeth.contracts.audit import RoutingEvent, Row, Token
+    from elspeth.contracts.audit import Row, Token
     from elspeth.contracts.errors import ExecutionError
+    from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.schema_contract import PipelineRow
     from elspeth.core.landscape.data_flow_repository import DataFlowRepository
+    from elspeth.core.landscape.execution.node_payloads import PreparedRoutingEvent
     from elspeth.core.landscape.execution_repository import ExecutionRepository
 
 __all__ = [
@@ -97,7 +100,7 @@ class TokenSchedulerRepository:
     seam. Construction runs the Tier-1 PRAGMA probe once, here.
     """
 
-    def __init__(self, engine: Tier1Engine) -> None:
+    def __init__(self, engine: Tier1Engine, *, payload_store: PayloadStore | None = None) -> None:
         # Runtime SQLite PRAGMA probe — defence in depth against a caller that
         # slips a bare SQLite engine past the type checker. Non-SQLite Tier-1
         # engines skip this SQLite-only syntax. Probed ONCE at the composition
@@ -105,10 +108,11 @@ class TokenSchedulerRepository:
         verify_sqlite_tier1_pragmas(engine, owner="TokenSchedulerRepository")
         self._engine = engine
         self.events = SchedulerEventStore()
-        self.leases = SchedulerLeaseRepository(engine, events=self.events)
-        self.queue = SchedulerQueueRepository(engine, events=self.events, leases=self.leases)
-        self.dispositions = SchedulerDispositionRepository(engine, events=self.events)
-        self.barriers = BarrierJournalRepository(engine, events=self.events)
+        payloads = SchedulerPayloads(payload_store)
+        self.leases = SchedulerLeaseRepository(engine, events=self.events, payloads=payloads)
+        self.queue = SchedulerQueueRepository(engine, events=self.events, leases=self.leases, payloads=payloads)
+        self.dispositions = SchedulerDispositionRepository(engine, events=self.events, payloads=payloads)
+        self.barriers = BarrierJournalRepository(engine, events=self.events, payloads=payloads)
         self.group_losses = GroupLossRepository(engine)
         self.reads = SchedulerReadModel(engine)
 
@@ -258,7 +262,7 @@ class TokenSchedulerRepository:
         validation_error_id: str | None,
         source_state_id: str,
         failure: ExecutionError,
-        divert_event: RoutingEvent,
+        divert_event: PreparedRoutingEvent,
         pending_sink: BarrierEmission,
     ) -> tuple[Row, Token, TokenWorkItem]:
         """Fenced leader QUARANTINE INGEST (see :meth:`SchedulerQueueRepository.ingest_quarantine_row_with_pending_sink`)."""

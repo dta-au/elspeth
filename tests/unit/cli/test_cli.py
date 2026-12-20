@@ -1204,9 +1204,12 @@ sinks:
         from elspeth.cli import app
         from elspeth.contracts.checkpoint import ResumeCheck, ResumePoint
         from elspeth.contracts.errors import IncompleteSourceResumeError
+        from elspeth.core.landscape import LandscapeDB
+        from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
-        settings_file, _db_path = self._make_settings_with_landscape_db(tmp_path)
-        (tmp_path / "payloads").mkdir(mode=0o700)
+        settings_file, db_path = self._make_settings_with_landscape_db(tmp_path)
+        with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db:
+            provision_payload_root(db, tmp_path / "payloads")
 
         run_id = "run-source-not-exhausted-50cec0a02a"
         mock_resume_point = MagicMock(spec=ResumePoint)

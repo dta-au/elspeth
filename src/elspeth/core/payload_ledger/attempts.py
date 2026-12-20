@@ -7,24 +7,34 @@ returned seal is current authority without the corresponding locked recheck.
 
 from __future__ import annotations
 
-import re
 from bisect import bisect_left
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import replace
 from datetime import datetime
 from itertools import batched
 from typing import TypedDict
 from uuid import uuid4
 
-from sqlalchemy import Connection, RowMapping, and_, case, func, select
+from sqlalchemy import ColumnElement, Connection, RowMapping, Select, and_, case, func, literal, or_, select, tuple_
 
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.payload_admission import AcquiredMember, ClaimRequest, PendingAttempt, SealedAttempt, VerifiedMember
+from elspeth.contracts.payload_identity import (
+    HolderKey,
+    PayloadAttemptError,
+    PayloadAuthority,
+    PayloadBinding,
+    PayloadHolderKind,
+    _check_id,
+    _check_text,
+)
 from elspeth.core.landscape.schema import (
+    SQLITE_SCHEMA_EPOCH,
     PayloadAttemptState,
     PayloadClaimState,
     PayloadDigestState,
-    PayloadHolderKind,
     PayloadHolderState,
+    PayloadProvisioningState,
 )
 from elspeth.core.landscape.schema import payload_acquisition_quarantines_table as quarantine_links
 from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
@@ -33,154 +43,15 @@ from elspeth.core.landscape.schema import payload_claims_table as claims
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.schema import payload_manifest_members_table as manifest
+from elspeth.core.landscape.schema import payload_namespaces_table as namespaces
 from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
-from elspeth.core.payload_ledger.authority import HolderKey, PayloadAuthority, require_authority_on
-from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadLedgerError, recheck_payload_binding
+from elspeth.core.payload_ledger.authority import _require_writer, require_authority_on
+from elspeth.core.payload_ledger.binding import recheck_payload_binding
+from elspeth.core.payload_ledger.protection import has_live_sources_on, refresh_hints_on, require_unfrozen_on
 from elspeth.core.payload_ledger.transitions import DigestVersion, transition_digest
 
-# The widest member insert has eight bind parameters per row.
+# The widest member insert has nine bind parameters per row.
 _PAGE = 100
-
-
-class PayloadAttemptError(PayloadLedgerError):
-    """An attempted transition does not cover the exact current acquisition."""
-
-
-def _check_id(value: str) -> None:
-    if type(value) is not str or re.fullmatch(r"[0-9a-f]{32}", value) is None:
-        raise PayloadAttemptError("Invalid payload attempt or temp UUID")
-
-
-def _check_text(value: str) -> None:
-    if type(value) is not str or not 1 <= len(value) <= 64 or "\x00" in value:
-        raise PayloadAttemptError("Invalid payload receipt or disposition")
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise PayloadAttemptError("Invalid payload receipt or disposition") from exc
-
-
-def _check_digest(sha256: str) -> None:
-    if type(sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", sha256) is None:
-        raise PayloadAttemptError("Invalid payload digest")
-
-
-def _check_version(sha256: str, incarnation: int) -> None:
-    _check_digest(sha256)
-    if type(incarnation) is not int or not 1 <= incarnation < 2**63:
-        raise PayloadAttemptError("Invalid payload incarnation")
-
-
-def _check_quarantine_ids(ids: tuple[str, ...]) -> None:
-    if type(ids) is not tuple:
-        raise PayloadAttemptError("Expected immutable payload quarantine evidence")
-    for event_id in ids:
-        _check_text(event_id)
-    if ids and tuple(sorted(set(ids))) != ids:
-        raise PayloadAttemptError("Expected distinct ordered payload quarantine IDs")
-
-
-@dataclass(frozen=True, slots=True)
-class ClaimRequest:
-    sha256: str
-    supplied: bool
-
-    def __post_init__(self) -> None:
-        _check_digest(self.sha256)
-        if type(self.supplied) is not bool:
-            raise PayloadAttemptError("Expected a boolean payload supply declaration")
-
-
-@dataclass(frozen=True, slots=True)
-class AcquiredMember:
-    sha256: str
-    incarnation: int
-    byte_receipt: str | None
-    temp_id: str | None
-    quarantine_ids: tuple[str, ...] = field(kw_only=True)
-
-    def __post_init__(self) -> None:
-        _check_version(self.sha256, self.incarnation)
-        _check_quarantine_ids(self.quarantine_ids)
-        if self.byte_receipt is not None:
-            _check_text(self.byte_receipt)
-        if self.temp_id is not None:
-            _check_id(self.temp_id)
-        elif self.byte_receipt is None:
-            raise PayloadAttemptError("Payload adoption requires a current receipt")
-
-
-@dataclass(frozen=True, slots=True)
-class VerifiedMember:
-    """Freshly observed bytes for one admitted attempt and discrepancy version."""
-
-    sha256: str
-    incarnation: int
-    byte_receipt: str
-    attempt_id: str = field(kw_only=True)
-    quarantine_ids: tuple[str, ...] = field(kw_only=True)
-
-    def __post_init__(self) -> None:
-        _check_version(self.sha256, self.incarnation)
-        _check_text(self.byte_receipt)
-        _check_id(self.attempt_id)
-        _check_quarantine_ids(self.quarantine_ids)
-
-    @classmethod
-    def for_attempt(cls, pending: PendingAttempt, member: AcquiredMember, *, byte_receipt: str) -> VerifiedMember:
-        """Bind the outcome of byte verification to the exact acquired member."""
-        if not isinstance(pending, PendingAttempt):
-            raise PayloadAttemptError("Expected a pending payload attempt")
-        pending.require_member(member)
-        return cls(
-            member.sha256,
-            member.incarnation,
-            byte_receipt,
-            attempt_id=pending.attempt_id,
-            quarantine_ids=member.quarantine_ids,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class PendingAttempt:
-    authority: PayloadAuthority
-    attempt_id: str
-    members: tuple[AcquiredMember, ...]
-
-    def __post_init__(self) -> None:
-        _check_id(self.attempt_id)
-        if (
-            not isinstance(self.authority, PayloadAuthority)
-            or type(self.members) is not tuple
-            or not self.members
-            or any(not isinstance(m, AcquiredMember) for m in self.members)
-        ):
-            raise PayloadAttemptError("Expected a pending payload acquisition")
-
-    def require_member(self, member: AcquiredMember) -> None:
-        """Require an exact member of this ordered acquisition before byte I/O."""
-        if not isinstance(member, AcquiredMember):
-            raise PayloadAttemptError("Expected an acquired payload member")
-        position = bisect_left(self.members, member.sha256, key=lambda m: m.sha256)
-        if position == len(self.members) or self.members[position] != member:
-            raise PayloadAttemptError("Payload verification has no matching acquisition")
-
-
-@dataclass(frozen=True, slots=True)
-class SealedAttempt:
-    authority: PayloadAuthority
-    attempt_id: str
-    members: tuple[VerifiedMember, ...]
-
-    def __post_init__(self) -> None:
-        _check_id(self.attempt_id)
-        if (
-            not isinstance(self.authority, PayloadAuthority)
-            or type(self.members) is not tuple
-            or not self.members
-            or any(not isinstance(m, VerifiedMember) for m in self.members)
-        ):
-            raise PayloadAttemptError("Expected verified payload members")
 
 
 def _ordered[T: (ClaimRequest, VerifiedMember)](members: tuple[T, ...], expected: type[T]) -> tuple[T, ...]:
@@ -220,16 +91,48 @@ class _ClaimRow(TypedDict):
     holder_id: str
     generation: int
     state: PayloadClaimState
+    retirement_id: None
 
 
 def _require_returned_members(
     returned: Sequence[RowMapping],
     rows: Sequence[_ManifestRow | _AcquisitionRow | _QuarantineLinkRow | _ClaimRow],
+    *,
+    expect_open_marker: bool = False,
 ) -> None:
     # RETURNING has no portable ordering. Match every stored row, including
-    # evidence and ownership. The primary keys make duplicates impossible.
-    if len(returned) != len(rows) or {frozenset(r.items()) for r in returned} != {frozenset(r.items()) for r in rows}:
+    # evidence and ownership. Check the initial NULL without binding another
+    # parameter per claim or acquisition. Primary keys prevent duplicates.
+    marker = frozenset({("protection_ended_by", None)}) if expect_open_marker else frozenset()
+    if len(returned) != len(rows) or {frozenset(r.items()) for r in returned} != {frozenset(r.items()) | marker for r in rows}:
         raise PayloadAttemptError("Payload member insert did not preserve exact coverage")
+
+
+def _link_quarantines(conn: Connection, binding: PayloadBinding, attempt_id: str, keys: tuple[str, ...]) -> dict[str, list[str]]:
+    """Persist each page before fetching the next, retaining just the IDs the handle needs."""
+    q = quarantine.c
+    ordered = (
+        select(q.sha256, q.original_event_id)
+        .where(q.namespace == binding.namespace, q.sha256.in_(keys), q.clearance_event_id.is_(None))
+        .order_by(q.sha256, q.original_event_id)
+        .limit(_PAGE)
+    )
+    query = ordered
+    quarantined: dict[str, list[str]] = {}
+    while links := conn.execute(query).all():
+        evidence: list[_QuarantineLinkRow] = [
+            {"attempt_id": attempt_id, "namespace": binding.namespace, "sha256": key, "original_event_id": event_id}
+            for key, event_id in links
+        ]
+        _require_returned_members(conn.execute(quarantine_links.insert().returning(quarantine_links), evidence).mappings().all(), evidence)
+        for key, event_id in links:
+            quarantined.setdefault(key, []).append(event_id)
+        if len(links) < _PAGE:
+            break
+        # One digest can have several pages of open reports.
+        last = links[-1]
+        query = ordered.where(tuple_(q.sha256, q.original_event_id) > tuple_(literal(last.sha256), literal(last.original_event_id)))
+    return quarantined
 
 
 def _acquire_page(
@@ -249,35 +152,20 @@ def _acquire_page(
             .with_for_update()
         )
     }
-    # A live acquisition contradicts DELETED even if its recorded incarnation
-    # differs or its claim disappeared. Only revival pays for this extra check.
-    deleted = [row.sha256 for row in current.values() if row.state == PayloadDigestState.DELETED]
-    if (
-        deleted
-        and conn.scalar(
-            select(acquisitions.c.attempt_id)
-            .join(attempts, attempts.c.attempt_id == acquisitions.c.attempt_id)
-            .where(
-                acquisitions.c.namespace == binding.namespace,
-                acquisitions.c.sha256.in_(deleted),
-                attempts.c.namespace == binding.namespace,
-                attempts.c.state.in_((PayloadAttemptState.PENDING, PayloadAttemptState.SEALED)),
-            )
-            .limit(1)
+    require_unfrozen_on(conn, binding, ((key, current[key].incarnation if key in current else 1) for key in keys))
+    # No incarnation may be created over a surviving source. Check the
+    # complete protected union, including a partially retired publication.
+    fresh = tuple(key for key in keys if key not in current or current[key].state == PayloadDigestState.DELETED)
+    if has_live_sources_on(conn, binding, fresh):
+        raise PayloadAttemptError("Cannot install or revive a payload with a live acquisition or outstanding obligation")
+    if fresh and conn.scalar(
+        select(
+            select(quarantine.c.original_event_id)
+            .where(quarantine.c.namespace == binding.namespace, quarantine.c.sha256.in_(fresh), quarantine.c.clearance_event_id.is_(None))
+            .exists()
         )
-        is not None
     ):
-        raise PayloadAttemptError("Cannot revive a payload with a live acquisition")
-    links = conn.execute(
-        select(quarantine.c.sha256, quarantine.c.original_event_id).where(
-            quarantine.c.namespace == binding.namespace,
-            quarantine.c.sha256.in_(keys),
-            quarantine.c.clearance_event_id.is_(None),
-        )
-    ).all()
-    quarantined: dict[str, list[str]] = {}
-    for link in links:
-        quarantined.setdefault(link.sha256, []).append(link.original_event_id)
+        raise PayloadAttemptError("Cannot install or revive a quarantined payload")
 
     acquired: list[AcquiredMember] = []
     for member in page:
@@ -286,8 +174,6 @@ def _acquire_page(
         prior = DigestVersion(PayloadDigestState(row.state), row.incarnation) if row is not None else None
         if prior is not None and prior.state is PayloadDigestState.DELETING:
             raise PayloadAttemptError("Cannot acquire a deleting payload")
-        if key in quarantined and (prior is None or prior.state is not PayloadDigestState.ACTIVE):
-            raise PayloadAttemptError("Cannot install or revive a quarantined payload")
         receipt = row.byte_receipt if row is not None else None
         if not member.supplied and receipt is None:
             raise PayloadAttemptError("Payload adoption requires a current receipt")
@@ -309,7 +195,7 @@ def _acquire_page(
                 prior.incarnation,
                 receipt,
                 uuid4().hex if member.supplied else None,
-                quarantine_ids=tuple(sorted(quarantined[key])) if key in quarantined else (),
+                quarantine_ids=(),
             )
         )
 
@@ -327,13 +213,15 @@ def _acquire_page(
         }
         for m in acquired
     ]
-    _require_returned_members(conn.execute(acquisitions.insert().returning(acquisitions), admitted).mappings().all(), admitted)
-    for batch in batched(links, _PAGE, strict=False):
-        evidence: list[_QuarantineLinkRow] = [
-            {"attempt_id": attempt_id, "namespace": binding.namespace, "sha256": row.sha256, "original_event_id": row.original_event_id}
-            for row in batch
-        ]
-        _require_returned_members(conn.execute(quarantine_links.insert().returning(quarantine_links), evidence).mappings().all(), evidence)
+    _require_returned_members(
+        conn.execute(acquisitions.insert().returning(acquisitions), admitted).mappings().all(), admitted, expect_open_marker=True
+    )
+    active = tuple(key for key in keys if key in current and current[key].state == PayloadDigestState.ACTIVE)
+    if active:
+        quarantined = _link_quarantines(conn, binding, attempt_id, active)
+        for position, acquisition in enumerate(acquired):
+            if acquisition.sha256 in quarantined:
+                acquired[position] = replace(acquisition, quarantine_ids=tuple(sorted(quarantined.pop(acquisition.sha256))))
     holder = authority.holder
     protected: list[_ClaimRow] = [
         {
@@ -345,10 +233,13 @@ def _acquire_page(
             "holder_id": holder.holder_id,
             "generation": holder.generation,
             "state": PayloadClaimState.PENDING,
+            "retirement_id": None,
         }
         for m in acquired
     ]
-    _require_returned_members(conn.execute(claims.insert().returning(claims), protected).mappings().all(), protected)
+    _require_returned_members(
+        conn.execute(claims.insert().returning(claims), protected).mappings().all(), protected, expect_open_marker=True
+    )
     return acquired
 
 
@@ -366,6 +257,19 @@ def claim_on(
     fingerprint = stable_hash([(m.sha256, m.supplied) for m in ordered])
     now = require_authority_on(conn, binding, authority)
     holder = authority.holder
+    if (
+        holder.kind is PayloadHolderKind.SHARE
+        and conn.scalar(
+            select(holders.c.state).where(
+                holders.c.kind == holder.kind,
+                holders.c.holder_id == holder.holder_id,
+                holders.c.generation == holder.generation,
+                holders.c.reservation_id == authority.reservation_id,
+            )
+        )
+        != PayloadHolderState.STAGING
+    ):
+        raise PayloadAttemptError("Only a staging SHARE may acquire members")
     with conn.begin_nested():
         if conn.scalar(select(attempts.c.attempt_id).where(attempts.c.attempt_id == attempt_id)) is not None:
             raise PayloadAttemptError("Cannot reuse a payload attempt")
@@ -431,8 +335,45 @@ def _coverage_on(
     or claim is missing. A competitor may have installed a first receipt
     since admission. Return the decision time and current receipts in digest order.
     """
+    now = require_authority_on(conn, binding, handle.authority)
+    return now, _member_evidence_on(conn, binding, handle, lock=True, check_publication=not aborting)
+
+
+def matches_attempt_on(conn: Connection, binding: PayloadBinding, handle: PendingAttempt | SealedAttempt) -> bool:
+    """Read back an exact commit without granting fresh permission to use it."""
+    if not isinstance(handle, (PendingAttempt, SealedAttempt)) or not isinstance(binding, PayloadBinding):
+        raise PayloadAttemptError("Expected an attempt and its payload binding")
+    key = handle.authority.holder
+    h, n = holders.c, namespaces.c
+    bound = (
+        select(h.reservation_id)
+        .join_from(holders, namespaces, h.namespace == n.namespace)
+        .where(
+            n.store_id == binding.store_id,
+            n.root_id == binding.root_id,
+            n.namespace == binding.namespace,
+            n.state == PayloadProvisioningState.READY,
+            n.schema_epoch == SQLITE_SCHEMA_EPOCH,
+            h.kind == key.kind,
+            h.holder_id == key.holder_id,
+            h.generation == key.generation,
+            h.reservation_id == handle.authority.reservation_id,
+        )
+    )
+    if not conn.scalar(select(bound.exists())):
+        return False
+    try:
+        _member_evidence_on(conn, binding, handle, lock=False, check_publication=False)
+    except PayloadAttemptError:
+        return False
+    return True
+
+
+def _member_evidence_on(
+    conn: Connection, binding: PayloadBinding, handle: PendingAttempt | SealedAttempt, *, lock: bool, check_publication: bool
+) -> tuple[str | None, ...]:
+    """Use the same manifest, claim, receipt and discrepancy evidence on readback."""
     authority = handle.authority
-    now = require_authority_on(conn, binding, authority)
     holder = authority.holder
     pending = isinstance(handle, PendingAttempt)
     attempt = attempts.c
@@ -469,31 +410,49 @@ def _coverage_on(
             attempt.member_count == len(handle.members),
             acquired.namespace == attempt.namespace,
             acquired.supplied == expected.supplied,
+            acquired.protection_ended_by.is_(None),
             claim.kind == attempt.kind,
             claim.holder_id == attempt.holder_id,
             claim.generation == attempt.generation,
             claim.namespace == attempt.namespace,
             claim.incarnation == acquired.incarnation,
+            claim.protection_ended_by.is_(None),
+            claim.retirement_id.is_(None),
             claim.state == (PayloadClaimState.PENDING if pending else PayloadClaimState.SEALED),
             digest.incarnation == acquired.incarnation,
             digest.state == PayloadDigestState.ACTIVE,
             digest.protection_hint == 1,
         )
         .order_by(digest.sha256)
-        .with_for_update(of=digests)
     )
+    if lock:
+        coverage = coverage.with_for_update(of=digests)
     recorded = select(quarantine_links.c.sha256, quarantine_links.c.original_event_id).where(
         quarantine_links.c.attempt_id == handle.attempt_id, quarantine_links.c.namespace == binding.namespace
     )
-    versions: dict[str, list[str]] = {}
-    if any(member.quarantine_ids for member in handle.members):
-        for key, event_id in conn.execute(recorded):
-            versions.setdefault(key, []).append(event_id)
+    versions = {member.sha256: member.quarantine_ids for member in handle.members if member.quarantine_ids}
+    if versions:
+        # The primary key makes each (digest, event) unique. Check membership
+        # against the immutable handle and the exact count without retaining
+        # another manifest of every link, regardless of database collation.
+        seen = 0
+        with conn.execute(recorded.execution_options(yield_per=_PAGE)) as rows:
+            for key, event_id in rows:
+                if key not in versions:
+                    raise PayloadAttemptError("Unexpected payload quarantine link")
+                ids = versions[key]
+                index = bisect_left(ids, event_id)
+                if index == len(ids) or ids[index] != event_id:
+                    raise PayloadAttemptError("Unexpected payload quarantine event")
+                seen += 1
+        if seen != sum(len(ids) for ids in versions.values()):
+            raise PayloadAttemptError("Incomplete payload quarantine evidence")
     else:
         # Keep the common case on a single coverage query. A handle with
         # omitted evidence must still fail against the independent links.
         coverage = coverage.where(~recorded.exists())
-    if not aborting:
+    if check_publication:
+        require_unfrozen_on(conn, binding, ((m.sha256, m.incarnation) for m in handle.members))
         # Each currently open discrepancy must have been linked at admission.
         # A later clearance never erases the earlier acquisition evidence.
         linked = (
@@ -520,14 +479,14 @@ def _coverage_on(
     fingerprint: str | None = None
     observed: list[tuple[str, bool]] = []
     receipts: list[str | None] = []
-    with conn.execute(coverage).yield_per(_PAGE) as rows:
+    with conn.execute(coverage.execution_options(yield_per=_PAGE)) as rows:
         for position, row in enumerate(rows):
             if position >= len(handle.members):
                 raise PayloadAttemptError("Unexpected payload attempt member")
             member = handle.members[position]
             if row.supplied != (row.temp_id is not None) or (row.byte_receipt is not None and row.current_receipt != row.byte_receipt):
                 raise PayloadAttemptError("Payload acquisition no longer matches its digest")
-            ids = tuple(sorted(versions[row.sha256])) if row.sha256 in versions else ()
+            ids = member.quarantine_ids
             if pending:
                 if AcquiredMember(row.sha256, row.incarnation, row.byte_receipt, row.temp_id, quarantine_ids=ids) != member:
                     raise PayloadAttemptError("Payload pending member does not match acquisition")
@@ -540,7 +499,7 @@ def _coverage_on(
         raise PayloadAttemptError("No complete current payload attempt")
     if stable_hash(observed) != fingerprint:
         raise PayloadAttemptError("Payload manifest changed after admission")
-    return now, tuple(receipts)
+    return tuple(receipts)
 
 
 def seal_on(
@@ -598,22 +557,27 @@ def seal_on(
                     acquisitions.c.attempt_id == pending.attempt_id,
                     acquisitions.c.sha256.in_(page),
                     acquisitions.c.byte_receipt.is_(None),
+                    acquisitions.c.protection_ended_by.is_(None),
                 )
                 .values(byte_receipt=case({key: installs[key] for key in page}, value=acquisitions.c.sha256))
             )
             if updated.rowcount != len(page):
                 raise PayloadAttemptError("Missing payload acquisition receipts")
-        updated = conn.execute(
-            claims.update()
-            .where(
-                claims.c.namespace == binding.namespace,
-                claims.c.attempt_id == pending.attempt_id,
-                claims.c.state == PayloadClaimState.PENDING,
+        for page in batched((member.sha256 for member in sealed), _PAGE, strict=False):
+            updated = conn.execute(
+                claims.update()
+                .where(
+                    claims.c.namespace == binding.namespace,
+                    claims.c.attempt_id == pending.attempt_id,
+                    claims.c.sha256.in_(page),
+                    claims.c.retirement_id.is_(None),
+                    claims.c.protection_ended_by.is_(None),
+                    claims.c.state == PayloadClaimState.PENDING,
+                )
+                .values(state=PayloadClaimState.SEALED)
             )
-            .values(state=PayloadClaimState.SEALED)
-        )
-        if updated.rowcount != len(sealed):
-            raise PayloadAttemptError("Missing pending payload claims")
+            if updated.rowcount != len(page):
+                raise PayloadAttemptError("Missing pending payload claims")
         updated = conn.execute(
             attempts.update()
             .where(
@@ -628,62 +592,166 @@ def seal_on(
         return SealedAttempt(pending.authority, pending.attempt_id, tuple(sealed))
 
 
-def require_seal_on(conn: Connection, binding: PayloadBinding, sealed: SealedAttempt) -> None:
-    """Require exact current coverage inside the caller's publication transaction."""
+def require_seal_on(conn: Connection, binding: PayloadBinding, sealed: SealedAttempt) -> datetime:
+    """Require exact current coverage and return the locked publication decision time."""
     if not isinstance(sealed, SealedAttempt):
         raise PayloadAttemptError("Expected a sealed payload attempt")
-    _coverage_on(conn, binding, sealed)
+    now, _ = _coverage_on(conn, binding, sealed)
+    return now
 
 
-def _refresh_hints(
-    conn: Connection,
-    binding: PayloadBinding,
-    keys: tuple[str, ...],
-    *,
-    operation_id: str,
-    actor_id: str,
-) -> None:
-    """Release a hint only after the last live acquisition loses protection.
+def _claim_pair() -> ColumnElement[bool]:
+    c, a = claims.c, acquisitions.c
+    return and_(
+        c.namespace == a.namespace,
+        c.attempt_id == a.attempt_id,
+        c.sha256 == a.sha256,
+        c.incarnation == a.incarnation,
+    )
 
-    Ignore wall time. Even if its claim is missing, a live acquisition
-    remains evidence of work in progress until a recorded disposition.
-    """
-    protected = (
-        select(acquisitions.c.attempt_id)
-        .join(attempts, attempts.c.attempt_id == acquisitions.c.attempt_id)
+
+def _disposition_pairs() -> Select[tuple[str, str, int]]:
+    """The exact member keys of a terminal attempt, also usable as a correlated readback."""
+    t, m, a, c = attempts.c, manifest.c, acquisitions.c, claims.c
+    return (
+        select(a.attempt_id, a.sha256, a.incarnation)
+        .join_from(acquisitions, manifest, and_(m.attempt_id == a.attempt_id, m.sha256 == a.sha256, m.supplied == a.supplied))
+        .join(claims, _claim_pair())
         .where(
-            acquisitions.c.namespace == digests.c.namespace,
-            acquisitions.c.sha256 == digests.c.sha256,
-            acquisitions.c.incarnation == digests.c.incarnation,
-            attempts.c.namespace == digests.c.namespace,
-            attempts.c.state.in_((PayloadAttemptState.PENDING, PayloadAttemptState.SEALED)),
+            a.attempt_id == t.attempt_id,
+            a.namespace == t.namespace,
+            c.kind == t.kind,
+            c.holder_id == t.holder_id,
+            c.generation == t.generation,
+            or_(
+                and_(t.state.in_((PayloadAttemptState.INVALIDATED, PayloadAttemptState.REAPED)), c.state == PayloadClaimState.PENDING),
+                and_(t.state == PayloadAttemptState.RETIRED, c.state == PayloadClaimState.SEALED, a.byte_receipt.is_not(None)),
+            ),
         )
+        .correlate(attempts)
+    )
+
+
+def attempt_disposition_complete() -> ColumnElement[bool]:
+    """Correlate with attempts. Later member retirement must retain this earlier disposition."""
+    t, h = attempts.c, holders.c
+    retired_holder = (
+        select(h.generation)
+        .where(
+            h.namespace == t.namespace,
+            h.kind == t.kind,
+            h.holder_id == t.holder_id,
+            h.generation == t.generation,
+            h.state == PayloadHolderState.RETIRED,
+            h.retirement_id == t.disposition_id,
+        )
+        .correlate(attempts)
         .exists()
     )
-    released = conn.execute(
-        select(digests)
-        .where(
-            digests.c.namespace == binding.namespace,
-            digests.c.sha256.in_(keys),
-            digests.c.state == PayloadDigestState.ACTIVE,
-            digests.c.protection_hint == 1,
-            ~protected,
+    expected = select(func.count()).select_from(manifest).where(manifest.c.attempt_id == t.attempt_id).correlate(attempts)
+    ended = (
+        _disposition_pairs()
+        .where(claims.c.protection_ended_by == t.disposition_id, acquisitions.c.protection_ended_by == t.disposition_id)
+        .with_only_columns(func.count())
+    )
+    return and_(
+        t.disposition_id.is_not(None),
+        or_(
+            t.state.in_((PayloadAttemptState.INVALIDATED, PayloadAttemptState.REAPED)),
+            and_(t.state == PayloadAttemptState.RETIRED, retired_holder),
+        ),
+        expected.scalar_subquery() == t.member_count,
+        ended.scalar_subquery() == t.member_count,
+    )
+
+
+def end_attempt_protection_on(
+    conn: Connection, binding: PayloadBinding, *, holder: HolderKey, attempt_ids: tuple[str, ...], disposition_id: str
+) -> None:
+    """After the locked parent update, end both witnesses in the caller's savepoint.
+
+    One page of attempts may cover arbitrarily many members. Select by the
+    complete member key and check both writes before proceeding to the next page.
+    """
+    _require_writer(conn, binding)
+    _check_text(disposition_id)
+    if not isinstance(holder, HolderKey) or type(attempt_ids) is not tuple or not 1 <= len(attempt_ids) <= _PAGE:
+        raise PayloadAttemptError("Expected a bounded page of disposed attempts")
+    t, c, a = attempts.c, claims.c, acquisitions.c
+    identity = (
+        t.namespace == binding.namespace,
+        t.kind == holder.kind,
+        t.holder_id == holder.holder_id,
+        t.generation == holder.generation,
+        t.attempt_id.in_(attempt_ids),
+        t.disposition_id == disposition_id,
+    )
+    count, total = conn.execute(
+        select(func.count(), func.sum(t.member_count)).where(
+            *identity, t.state.in_((PayloadAttemptState.INVALIDATED, PayloadAttemptState.RETIRED))
         )
-        .order_by(digests.c.sha256)
-        .with_for_update()
-    ).all()
-    for row in released:
-        transition_digest(
-            conn,
-            binding,
-            sha256=row.sha256,
-            expected=DigestVersion(PayloadDigestState.ACTIVE, row.incarnation),
-            state=PayloadDigestState.ACTIVE,
-            byte_receipt=row.byte_receipt,
-            protection_hint=0,
-            operation_id=operation_id,
-            actor_id=actor_id,
+    ).one()
+    if count != len(attempt_ids):
+        raise PayloadAttemptError("Missing exact parent disposition")
+    candidates = (
+        _disposition_pairs()
+        .where(*identity, c.retirement_id.is_(None), c.protection_ended_by.is_(None), a.protection_ended_by.is_(None))
+        .order_by(a.attempt_id, a.sha256)
+        .limit(_PAGE)
+    )
+    page = candidates
+    remaining = total
+    while remaining:
+        keys = [tuple(row) for row in conn.execute(page)]
+        if len(keys) != min(remaining, _PAGE):
+            raise PayloadAttemptError("Missing payload disposition members")
+        ended = conn.execute(
+            claims.update()
+            .where(
+                c.namespace == binding.namespace,
+                c.kind == holder.kind,
+                c.holder_id == holder.holder_id,
+                c.generation == holder.generation,
+                c.retirement_id.is_(None),
+                c.protection_ended_by.is_(None),
+                tuple_(c.attempt_id, c.sha256, c.incarnation).in_(keys),
+            )
+            .values(protection_ended_by=disposition_id)
         )
+        if ended.rowcount != len(keys):
+            raise PayloadAttemptError("Incomplete payload claim disposition")
+        matched = select(c.attempt_id).where(_claim_pair(), c.protection_ended_by == disposition_id).exists()
+        ended = conn.execute(
+            acquisitions.update()
+            .where(
+                a.namespace == binding.namespace,
+                a.protection_ended_by.is_(None),
+                tuple_(a.attempt_id, a.sha256, a.incarnation).in_(keys),
+                matched,
+            )
+            .values(protection_ended_by=disposition_id)
+        )
+        if ended.rowcount != len(keys):
+            raise PayloadAttemptError("Incomplete payload acquisition disposition")
+        remaining -= len(keys)
+        last_attempt, last_digest, _ = keys[-1]
+        page = candidates.where(tuple_(a.attempt_id, a.sha256) > tuple_(literal(last_attempt), literal(last_digest)))
+    if conn.scalar(select(func.count()).select_from(attempts).where(*identity, attempt_disposition_complete())) != count:
+        raise PayloadAttemptError("Incomplete payload attempt disposition")
+
+
+def require_holder_attempt_dispositions_on(conn: Connection, binding: PayloadBinding, *, holder: HolderKey) -> None:
+    """Check all attempts, including previously aborted and reaped members, on retirement and retry."""
+    t = attempts.c
+    missing = select(t.attempt_id).where(
+        t.namespace == binding.namespace,
+        t.kind == holder.kind,
+        t.holder_id == holder.holder_id,
+        t.generation == holder.generation,
+        ~attempt_disposition_complete(),
+    )
+    if conn.scalar(select(missing.exists())):
+        raise PayloadAttemptError("Incomplete staging attempt dispositions")
 
 
 def abort_on(conn: Connection, binding: PayloadBinding, pending: PendingAttempt, *, disposition_id: str) -> None:
@@ -708,8 +776,11 @@ def abort_on(conn: Connection, binding: PayloadBinding, pending: PendingAttempt,
         )
         if changed.rowcount != 1:
             raise PayloadAttemptError("Expected one pending payload attempt")
+        end_attempt_protection_on(
+            conn, binding, holder=pending.authority.holder, attempt_ids=(pending.attempt_id,), disposition_id=disposition_id
+        )
         for keys in batched((m.sha256 for m in pending.members), _PAGE, strict=False):
-            _refresh_hints(conn, binding, keys, operation_id=disposition_id, actor_id=pending.authority.worker_id)
+            refresh_hints_on(conn, binding, keys, operation_id=disposition_id, actor_id=pending.authority.worker_id)
 
 
 def retire_holder_attempts_on(
@@ -766,8 +837,10 @@ def retire_holder_attempts_on(
                     raise PayloadAttemptError("Missing payload retirement candidates")
                 if conn.execute(update.where(attempts.c.attempt_id.in_(ids))).rowcount != len(ids):
                     raise PayloadAttemptError("Incomplete payload attempt retirement")
+                end_attempt_protection_on(conn, binding, holder=holder, attempt_ids=ids, disposition_id=disposition_id)
                 remaining -= len(ids)
                 batch = attempt_ids.where(attempts.c.attempt_id > ids[-1])
+        require_holder_attempt_dispositions_on(conn, binding, holder=holder)
         if not live:
             return
         affected = (
@@ -780,7 +853,7 @@ def retire_holder_attempts_on(
         )
         page = affected
         while keys := tuple(conn.scalars(page)):
-            _refresh_hints(conn, binding, keys, operation_id=disposition_id, actor_id=owner)
+            refresh_hints_on(conn, binding, keys, operation_id=disposition_id, actor_id=owner)
             if len(keys) < _PAGE:
                 break
             page = affected.where(acquisitions.c.sha256 > keys[-1])
@@ -804,6 +877,7 @@ def reap_on(conn: Connection, binding: PayloadBinding, *, attempt_id: str) -> No
                 attempts.c.state == PayloadAttemptState.INVALIDATED,
                 attempts.c.disposition_id.is_not(None),
                 attempts.c.invalidated_at.is_not(None),
+                attempt_disposition_complete(),
             )
             .values(state=PayloadAttemptState.REAPED)
         )

@@ -42,8 +42,8 @@ from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipTo
 from elspeth.contracts.engine import CoalesceParentCompletion, CommittedCollect
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.identity import LineageFrame
-from elspeth.contracts.scheduler import TokenWorkItem
-from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.scheduler import SourceIngestSpec, TokenWorkItem
+from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.data_flow import (
     ErrorAuditRepository,
@@ -58,6 +58,7 @@ from elspeth.core.landscape.data_flow.serialization import (
     canonical_or_recorded_json,
     canonical_or_recorded_repr_payload,
 )
+from elspeth.core.landscape.data_flow.tokens import PreparedSourceRow
 from elspeth.core.landscape.model_loaders import (
     EdgeLoader,
     NodeLoader,
@@ -170,29 +171,20 @@ class DataFlowRepository:
 
     # ── Token recording (RowTokenRepository) ───────────────────────────────
 
-    def _prepare_source_row_record(
-        self,
-        run_id: str,
-        source_node_id: str,
-        row_index: int,
-        data: Mapping[str, object],
-        *,
-        source_row_index: int | None,
-        ingest_sequence: int | None,
-        row_id: str | None,
-        quarantined: bool,
-        source_contract_json: str | None = None,
-    ) -> Row:
-        return self.tokens._prepare_source_row_record(
-            run_id=run_id,
-            source_node_id=source_node_id,
-            row_index=row_index,
-            data=data,
-            source_row_index=source_row_index,
-            ingest_sequence=ingest_sequence,
-            row_id=row_id,
+    def prepare_source_row(
+        self, *, coordination_token: CoordinationToken, source: SourceIngestSpec, quarantined: bool = False
+    ) -> PreparedSourceRow:
+        return self.tokens.prepare_source_row(
+            coordination_token=coordination_token,
+            source_node_id=source.source_node_id,
+            row_index=source.row_index,
+            data=source.data,
+            source_row_index=source.source_row_index,
+            ingest_sequence=source.ingest_sequence,
+            row_id=source.row_id,
+            token_id=source.token_id,
             quarantined=quarantined,
-            source_contract_json=source_contract_json,
+            source_contract_json=source.source_contract_json,
         )
 
     @staticmethod
@@ -232,30 +224,10 @@ class DataFlowRepository:
         conn: Connection,
         *,
         coordination_token: CoordinationToken,
-        source_node_id: str,
-        row_index: int,
-        data: Mapping[str, object],
-        source_row_index: int | None = None,
-        ingest_sequence: int | None = None,
-        row_id: str | None = None,
-        token_id: str | None = None,
-        quarantined: bool = False,
-        source_contract_json: str | None = None,
+        prepared: PreparedSourceRow,
     ) -> tuple[Row, Token]:
         """Connection-accepting rows+tokens insert: composes into the caller's transaction."""
-        return self.tokens.insert_row_with_token_on(
-            conn,
-            coordination_token=coordination_token,
-            source_node_id=source_node_id,
-            row_index=row_index,
-            data=data,
-            source_row_index=source_row_index,
-            ingest_sequence=ingest_sequence,
-            row_id=row_id,
-            token_id=token_id,
-            quarantined=quarantined,
-            source_contract_json=source_contract_json,
-        )
+        return self.tokens.insert_row_with_token_on(conn, coordination_token=coordination_token, prepared=prepared)
 
     def create_token(
         self,
@@ -283,6 +255,8 @@ class DataFlowRepository:
         *,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
+        node_id: str | None = None,
+        row_data: PipelineRow | None = None,
         step_in_pipeline: int | None = None,
         parent_lineage_path: tuple[LineageFrame, ...] | None = None,
     ) -> tuple[list[Token], str]:
@@ -293,6 +267,8 @@ class DataFlowRepository:
             branches,
             member_token=member_token,
             work_item=work_item,
+            node_id=node_id,
+            row_data=row_data,
             step_in_pipeline=step_in_pipeline,
             parent_lineage_path=parent_lineage_path,
         )
@@ -351,6 +327,7 @@ class DataFlowRepository:
         *,
         member_token: WorkerMembershipToken,
         output_contract: SchemaContract,
+        node_id: str | None = None,
         step_in_pipeline: int | None = None,
         parent_path: TerminalPath = TerminalPath.EXPAND_PARENT,
         parent_batch_id: str | None = None,
@@ -364,6 +341,7 @@ class DataFlowRepository:
             child_payloads,
             member_token=member_token,
             output_contract=output_contract,
+            node_id=node_id,
             step_in_pipeline=step_in_pipeline,
             parent_path=parent_path,
             parent_batch_id=parent_batch_id,

@@ -1084,7 +1084,7 @@ def test_worker_settles_terminal_saga_only_after_output_finalization(
         patch("elspeth.web.execution.preflight.instantiate_plugins_from_config") as instantiate,
         patch("elspeth.web.execution.preflight.ExecutionGraph") as graph,
         patch("elspeth.web.execution.service.open_landscape_db"),
-        patch("elspeth.web.execution.service.FilesystemPayloadStore"),
+        patch("elspeth.web.execution.service._stage_web_payloads"),
         patch(
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(terminal_status),
@@ -1377,7 +1377,7 @@ sinks:
         with (
             patch("elspeth.plugins.infrastructure.manager.get_shared_plugin_manager", return_value=manager),
             patch("elspeth.web.execution.service.open_landscape_db") as open_database,
-            patch("elspeth.web.execution.service.FilesystemPayloadStore") as make_payload_store,
+            patch("elspeth.web.execution.service._stage_web_payloads") as make_payload_store,
             pytest.raises(SinkEffectCapabilityError, match="effect protocol"),
         ):
             service._run_pipeline(str(uuid4()), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
@@ -1767,7 +1767,7 @@ sinks:
 
 @pytest.mark.usefixtures("mock_pipeline_config_assembly")
 class TestB3Construction:
-    """B3 fix: Construct LandscapeDB and FilesystemPayloadStore from WebSettings.
+    """B3 fix: Open Landscape and stage run payloads from WebSettings.
 
     _run_pipeline() does NOT use hardcoded paths. It calls
     self._settings.get_landscape_url() and self._settings.get_payload_store_path().
@@ -1778,7 +1778,7 @@ class TestB3Construction:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_landscape_db_constructed_from_settings(
         self,
         mock_payload_cls: MagicMock,
@@ -1805,15 +1805,17 @@ class TestB3Construction:
 
         # B3: LandscapeDB opened through the deployment-gated factory.
         mock_open_landscape.assert_called_once_with(service._settings)
-        # B3: PayloadStore constructed from settings path
-        mock_payload_cls.assert_called_once_with(base_path=Path("/tmp/test_payloads"))
+        mock_payload_cls.assert_called_once()
+        assert mock_payload_cls.call_args.args == (mock_open_landscape.return_value,)
+        assert mock_payload_cls.call_args.kwargs["root"] == mock_settings.get_payload_store_path()
+        assert mock_payload_cls.call_args.kwargs["run_id"] == mock_orch_cls.return_value.run.call_args.kwargs["run_id"]
 
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_rate_limit_config_uses_web_data_dir(
         self,
         mock_payload_cls: MagicMock,
@@ -1893,7 +1895,7 @@ class TestInlineBlobRuntimePreflight:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_run_pipeline_resolves_inline_content_and_records_audit_before_settings_load(
         self,
         mock_payload_cls: MagicMock,
@@ -2020,7 +2022,7 @@ sinks:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_fresh_run_carries_admitted_prompt_evidence_into_orchestrator_run(
         self,
         mock_payload_cls: MagicMock,
@@ -2128,7 +2130,7 @@ sinks:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_audit_write_failure_prevents_settings_load(
         self,
         mock_payload_cls: MagicMock,
@@ -2193,7 +2195,7 @@ sinks:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_oversized_inline_content_metadata_fails_before_blob_read(
         self,
         mock_payload_cls: MagicMock,
@@ -2261,7 +2263,7 @@ sinks:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_aggregate_inline_content_metadata_fails_before_blob_read(
         self,
         mock_payload_cls: MagicMock,
@@ -2346,7 +2348,7 @@ sinks:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_prompt_marker_hash_mismatch_is_stale_review_without_integrity_alert(
         self,
         mock_payload_cls: MagicMock,
@@ -2416,7 +2418,7 @@ sinks:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_hash_mismatch_increments_zero_threshold_counter_without_run_id_label(
         self,
         mock_payload_cls: MagicMock,
@@ -2561,7 +2563,7 @@ sinks:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_prompt_save_racing_admission_is_stale_review_without_integrity_alert(
         self,
         mock_payload_cls: MagicMock,
@@ -2592,7 +2594,7 @@ sinks:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_prompt_custody_corruption_with_unchanged_record_fires_integrity_alert(
         self,
         mock_payload_cls: MagicMock,
@@ -2622,7 +2624,7 @@ sinks:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_prompt_custody_failure_with_failed_record_reread_fires_integrity_alert(
         self,
         mock_payload_cls: MagicMock,
@@ -2653,7 +2655,7 @@ sinks:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_prompt_custody_reread_fence_loss_propagates_unchanged_without_integrity_alert(
         self,
         mock_payload_cls: MagicMock,
@@ -2702,7 +2704,7 @@ sinks:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_run_pipeline_rejects_cross_session_inline_blob_uniformly(
         self,
         mock_payload_cls: MagicMock,
@@ -2918,7 +2920,7 @@ class TestBlobRowsRuntimeAdmission:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_admits_links_and_stages_blob_rows_in_order(
         self,
         mock_payload_cls: MagicMock,
@@ -2963,13 +2965,15 @@ class TestBlobRowsRuntimeAdmission:
         cast(Any, service)._blob_service = blob_service
 
         stored_contents: list[bytes] = []
+        stored_roles: list[tuple[str, bool]] = []
 
-        def store(content: bytes) -> str:
+        def store(content: bytes, *, field_name: str, critical: bool) -> str:
             order.append("store")
             stored_contents.append(content)
+            stored_roles.append((field_name, critical))
             return hashlib.sha256(content).hexdigest()
 
-        mock_payload_cls.return_value.store.side_effect = store
+        mock_payload_cls.return_value.store.store_as.side_effect = store
 
         def load_settings(_config_dict: dict[str, Any], *, expand_env_vars: bool = True) -> SimpleNamespace:
             del expand_env_vars
@@ -2998,6 +3002,10 @@ class TestBlobRowsRuntimeAdmission:
         assert all(call.kwargs["direction"] == "input" for call in blob_service.link_blob_to_run.await_args_list)
         assert all(call.kwargs["run_id"] == run_id for call in blob_service.link_blob_to_run.await_args_list)
         assert stored_contents == contents
+        assert stored_roles == [(f"web_blob:{blob_id}", True) for blob_id in blob_ids]
+        execution = mock_orch_cls.return_value.run.call_args.kwargs
+        assert execution["payload_context"] is mock_payload_cls.return_value
+        assert execution["payload_store"] is execution["payload_context"].store
         # Admission (metadata + link) precedes settings/plugin construction;
         # staging (read + store) happens after, against the run's own store.
         assert max(i for i, step in enumerate(order) if step == "link") < order.index("load")
@@ -3008,7 +3016,7 @@ class TestBlobRowsRuntimeAdmission:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_cross_session_blob_rows_entry_reads_as_missing(
         self,
         mock_payload_cls: MagicMock,
@@ -3052,7 +3060,7 @@ class TestBlobRowsRuntimeAdmission:
 
         blob_service.link_blob_to_run.assert_not_awaited()
         blob_service.read_blob_content.assert_not_awaited()
-        mock_payload_cls.return_value.store.assert_not_called()
+        mock_payload_cls.return_value.store.store_as.assert_not_called()
 
     @pytest.mark.parametrize(
         ("overrides", "expected_error", "match"),
@@ -3074,7 +3082,7 @@ class TestBlobRowsRuntimeAdmission:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_divergent_blob_rows_entry_fails_admission_before_link(
         self,
         mock_payload_cls: MagicMock,
@@ -3106,13 +3114,13 @@ class TestBlobRowsRuntimeAdmission:
 
         blob_service.link_blob_to_run.assert_not_awaited()
         blob_service.read_blob_content.assert_not_awaited()
-        mock_payload_cls.return_value.store.assert_not_called()
+        mock_payload_cls.return_value.store.store_as.assert_not_called()
 
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_malformed_blob_rows_entry_fails_before_any_blob_access(
         self,
         mock_payload_cls: MagicMock,
@@ -3140,13 +3148,13 @@ class TestBlobRowsRuntimeAdmission:
 
         blob_service.get_blob.assert_not_awaited()
         blob_service.link_blob_to_run.assert_not_awaited()
-        mock_payload_cls.return_value.store.assert_not_called()
+        mock_payload_cls.return_value.store.store_as.assert_not_called()
 
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_singular_source_form_is_admitted(
         self,
         mock_payload_cls: MagicMock,
@@ -3171,7 +3179,7 @@ class TestBlobRowsRuntimeAdmission:
         blob_service.read_blob_content.return_value = content
         blob_service.finalize_run_output_blobs.return_value = BlobFinalizationResult(finalized=(), errors=())
         cast(Any, service)._blob_service = blob_service
-        mock_payload_cls.return_value.store.return_value = hashlib.sha256(content).hexdigest()
+        mock_payload_cls.return_value.store.store_as.return_value = hashlib.sha256(content).hexdigest()
         mock_load.return_value = _mock_pipeline_settings()
         mock_runtime_graph.return_value = SimpleNamespace(
             plugin_bundle=_plugin_bundle_stub(),
@@ -3190,13 +3198,13 @@ class TestBlobRowsRuntimeAdmission:
         blob_service.link_blob_to_run.assert_awaited_once_with(
             blob_id=blob_id, run_id=run_id, direction="input", session_operation_context=_execute_lease().context
         )
-        mock_payload_cls.return_value.store.assert_called_once_with(content)
+        mock_payload_cls.return_value.store.store_as.assert_called_once_with(content, field_name=f"web_blob:{blob_id}", critical=True)
 
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_store_hash_divergence_fails_the_run(
         self,
         mock_payload_cls: MagicMock,
@@ -3221,7 +3229,7 @@ class TestBlobRowsRuntimeAdmission:
         blob_service.read_blob_content.return_value = content
         blob_service.finalize_run_output_blobs.return_value = BlobFinalizationResult(finalized=(), errors=())
         cast(Any, service)._blob_service = blob_service
-        mock_payload_cls.return_value.store.return_value = "c" * 64
+        mock_payload_cls.return_value.store.store_as.return_value = "c" * 64
         mock_load.return_value = _mock_pipeline_settings()
         mock_runtime_graph.return_value = SimpleNamespace(
             plugin_bundle=_plugin_bundle_stub(),
@@ -3243,7 +3251,7 @@ class TestWebRuntimeConfigLoading:
 
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_file_backed_template_options_fail_before_runtime_graph(
         self,
         mock_payload_cls: MagicMock,
@@ -3297,7 +3305,7 @@ class TestB7ExceptionHandling:
     """
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_keyboard_interrupt_skips_failed_status_update(
         self,
         mock_payload: MagicMock,
@@ -3321,7 +3329,7 @@ class TestB7ExceptionHandling:
         assert calls[0][1].get("status") == "running"
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_system_exit_skips_failed_status_update(
         self,
         mock_payload: MagicMock,
@@ -3456,7 +3464,7 @@ class TestB7ExceptionHandling:
             mock_slog.error.assert_not_called()
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_pydantic_validation_error_emits_schema_contract_diagnostic(
         self,
         mock_payload: MagicMock,
@@ -3757,7 +3765,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_runs_error_carries_class_message_and_structural_frames(
         self,
         mock_payload: MagicMock,
@@ -3810,7 +3818,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_failed_node_id_reaches_event_and_runs_error(
         self,
         mock_payload: MagicMock,
@@ -3856,7 +3864,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_absent_failed_node_state_yields_none_not_a_guess(
         self,
         mock_payload: MagicMock,
@@ -3901,7 +3909,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_secret_shaped_message_is_scrubbed_before_persist_and_log(
         self,
         mock_payload: MagicMock,
@@ -3945,7 +3953,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_pydantic_input_values_never_reach_runs_error(
         self,
         mock_payload: MagicMock,
@@ -4021,7 +4029,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_slog_record_carries_chain_message_node_and_frames(
         self,
         mock_payload: MagicMock,
@@ -4069,7 +4077,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_diagnostic_log_fires_even_when_audit_row_is_already_terminal(
         self,
         mock_payload: MagicMock,
@@ -4119,7 +4127,7 @@ class TestOperatorFailureDiagnostic:
         assert failure_logs[0].kwargs["traceback_frames"]
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_signal_failure_skips_landscape_read_and_diagnostic_log(
         self,
         mock_payload: MagicMock,
@@ -6685,7 +6693,7 @@ class TestEdgeCompatibility:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_validate_edge_compatibility_called(
         self,
         mock_payload: MagicMock,
@@ -6720,7 +6728,7 @@ class TestEdgeCompatibility:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_edge_compatibility_failure_crashes_pipeline(
         self,
         mock_payload: MagicMock,
@@ -7444,7 +7452,7 @@ class TestFailureSampleClientEgress:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_failed_run_egresses_category_and_node_but_never_row_text(
         self,
         mock_payload: MagicMock,
@@ -7521,7 +7529,7 @@ class TestFailureSampleClientEgress:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_completed_with_failures_run_never_egresses_row_text(
         self,
         mock_payload: MagicMock,
@@ -7648,7 +7656,7 @@ class TestInlineBlobPromptSurfaceModalityAdmission:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_file_in_model_or_whole_queries_is_refused_before_link(
         self,
         mock_payload_cls: MagicMock,
@@ -7693,7 +7701,7 @@ class TestInlineBlobPromptSurfaceModalityAdmission:
         mock_session_service.record_blob_inline_resolutions.assert_not_awaited()
         mock_load.assert_not_called()
         mock_orch_cls.assert_not_called()
-        mock_payload_cls.return_value.store.assert_not_called()
+        mock_payload_cls.return_value.store.store_as.assert_not_called()
 
     @pytest.mark.parametrize("modality", [CreationModality.VERBATIM, CreationModality.LLM_GENERATED])
     @pytest.mark.parametrize("field_path", ["prompt_template", "system_prompt", "queries.q1.template"])
@@ -7701,7 +7709,7 @@ class TestInlineBlobPromptSurfaceModalityAdmission:
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_scalar_prompt_file_reaches_mandatory_review_after_read(
         self,
         mock_payload_cls: MagicMock,

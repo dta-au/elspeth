@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.audit import Run, SinkEffect
     from elspeth.contracts.audit_export import AuditExportContentStore, AuditExportContentStoreResolver
     from elspeth.contracts.coordination import CoordinationToken
+    from elspeth.contracts.payload_identity import PayloadBinding
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.sink_effects import SinkEffectRuntimeBinding
     from elspeth.core.config import ElspethSettings
@@ -153,6 +154,7 @@ def export_landscape(
     coordination_token: CoordinationToken,
     prepared_binding: SinkEffectRuntimeBinding | None = None,
     sink_effect_admission: object | None = None,
+    check_export_authority: Callable[[], None] | None = None,
 ) -> None:
     """Export audit trail to configured sink after run completion.
 
@@ -229,6 +231,8 @@ def export_landscape(
             required_input_kind=SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT,
             admission=sink_effect_admission,
         )
+        if check_export_authority is not None:
+            check_export_authority()
         _probe_audit_export_publication(settings, binding=prepared_binding)
 
         # Get signing key from environment if signing enabled
@@ -252,6 +256,7 @@ def export_landscape(
             signing_key=signing_key,
             content_store=audit_export_content_store,
             content_store_resolver=audit_export_content_store_resolver,
+            check_export_authority=check_export_authority,
         )
 
         sink.node_id = f"export:{sink_name}"
@@ -274,6 +279,8 @@ def export_landscape(
         # under stale audit attribution.
         existing_node = factory.data_flow.get_node(sink.node_id, run_id)
         if existing_node is None:
+            if check_export_authority is not None:
+                check_export_authority()
             factory.data_flow.register_node(
                 coordination_token=coordination_token,
                 node_id=sink.node_id,
@@ -313,6 +320,7 @@ def export_landscape(
             target_config=dict(settings.sinks[sink_name].options),
             worker_id=worker_id,
             coordination_token=coordination_token,
+            check_export_authority=check_export_authority,
         )
     except BaseException:
         _close_failed_export_binding(prepared_binding)
@@ -388,6 +396,7 @@ def resume_audit_export(
     audit_export_content_store: AuditExportContentStore,
     audit_export_content_store_resolver: AuditExportContentStoreResolver,
     worker_id: str,
+    payload_binding: PayloadBinding | None = None,
 ) -> None:
     """Resume audit-export recovery for a finalized run (elspeth-8fd1f415b9).
 
@@ -442,25 +451,37 @@ def resume_audit_export(
     # ADR-048 §4: an operator action that cannot take the seat must not write
     # the row. The export seat is a leader seat on a finalized run — no status
     # flip, refused while a live leader holds it — vacated after the export.
-    coordination_token = factory.run_coordination.acquire_export_leadership(
-        run_id=run_id,
-        worker_id=worker_id,
-        window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-    )
+    from elspeth.contracts.errors import RunLeadershipLostError
+    from elspeth.engine.orchestrator.export_renewal import ExportAuthorityLost, ExportRenewal
+
+    renewal = ExportRenewal(db, factory.run_coordination)
+    coordination_token = None
     try:
-        _resume_audit_export_led(
-            db,
-            factory,
-            settings,
-            sink_factory,
-            payload_store=payload_store,
-            audit_export_content_store=audit_export_content_store,
-            audit_export_content_store_resolver=audit_export_content_store_resolver,
-            coordination_token=coordination_token,
-        )
+        with renewal.reserve():
+            coordination_token = factory.run_coordination.acquire_export_leadership(
+                run_id=run_id,
+                worker_id=worker_id,
+                window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                payload_binding=payload_binding,
+            )
+            renewal.activate(coordination_token)
+            _resume_audit_export_led(
+                db,
+                factory,
+                settings,
+                sink_factory,
+                payload_store=payload_store,
+                audit_export_content_store=audit_export_content_store,
+                audit_export_content_store_resolver=audit_export_content_store_resolver,
+                coordination_token=coordination_token,
+                check_export_authority=renewal.check,
+            )
+    except RunLeadershipLostError as exc:
+        raise ExportAuthorityLost() from exc
     finally:
-        with best_effort("Export seat release", run_id=run_id):
-            factory.run_coordination.release_seat(token=coordination_token)
+        if coordination_token is not None:
+            with best_effort("Export seat release", run_id=run_id):
+                factory.run_coordination.release_seat(token=coordination_token)
 
 
 def _resume_audit_export_led(
@@ -473,10 +494,14 @@ def _resume_audit_export_led(
     audit_export_content_store: AuditExportContentStore,
     audit_export_content_store_resolver: AuditExportContentStoreResolver,
     coordination_token: CoordinationToken,
+    check_export_authority: Callable[[], None],
 ) -> None:
     """The export-resume body, under the seat ``coordination_token`` proves."""
+    import elspeth.contracts.errors as contract_errors
     from elspeth.contracts import ExportStatus
+    from elspeth.contracts.errors import RunLeadershipLostError
     from elspeth.engine._best_effort import best_effort
+    from elspeth.engine.orchestrator.export_renewal import ExportAuthorityLost
 
     export_config = settings.landscape.export
     run_id = coordination_token.run_id
@@ -498,11 +523,18 @@ def _resume_audit_export_led(
             audit_export_content_store_resolver=audit_export_content_store_resolver,
             worker_id=coordination_token.worker_id,
             coordination_token=coordination_token,
+            check_export_authority=check_export_authority,
         )
+    except (RunLeadershipLostError, ExportAuthorityLost):
+        # The next checked leader reconciles a potentially partial publication.
+        raise
+    except contract_errors.TIER_1_ERRORS:
+        raise
     except Exception as export_error:
         from elspeth.engine.executors.sink_effects import SinkEffectLeaseHeld
 
         failure_recorded: bool | None = None
+        check_export_authority()
         with best_effort(
             "Export status FAILED recording on resume",
             run_id=run_id,
@@ -515,4 +547,5 @@ def _resume_audit_export_led(
         if failure_recorded is False and isinstance(export_error, SinkEffectLeaseHeld):
             return
         raise
+    check_export_authority()
     factory.run_lifecycle.set_export_status(ExportStatus.COMPLETED, coordination_token=coordination_token)

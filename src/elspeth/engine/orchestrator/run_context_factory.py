@@ -18,7 +18,7 @@ Dependencies held by the factory:
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, cast
 
 from elspeth.contracts import (
@@ -27,6 +27,7 @@ from elspeth.contracts import (
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.enums import RunMode
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.types import NodeID
 from elspeth.core.replay_payload_store import SourceBoundPayloadStore, collect_source_payload_refs
@@ -75,34 +76,6 @@ def build_agg_transform_lookup(config: PipelineConfig) -> dict[str, AggNodeEntry
             if t.is_batch_aware and t.node_id is not None and t.node_id in config.aggregation_settings:
                 agg_transform_lookup[t.node_id] = AggNodeEntry(transform=t, node_id=NodeID(t.node_id))
     return agg_transform_lookup
-
-
-def _configured_replay_blob_fields(transforms: Sequence[TransformProtocol]) -> tuple[set[str], set[str], set[str]]:
-    """Resolve admitted scalar, image-list, and multipart payload columns."""
-    scalar_fields: set[str] = set()
-    image_fields: set[str] = set()
-    multipart_fields: set[str] = set()
-    for transform in transforms:
-        if transform.name == "web_scrape" and "request_multipart_field" in transform.config:
-            field_name = transform.config["request_multipart_field"]
-            if type(field_name) is not str or not field_name:
-                raise RuntimeError("Invalid request_multipart_field for web_scrape")
-            multipart_fields.add(field_name)
-        if transform.name in {"blob_csv_expand", "blob_json_expand", "blob_text_expand", "pdf_rasterize", "aws_textract_inline_analysis"}:
-            source = transform.config["source"] if "source" in transform.config else None
-            if transform.name == "blob_csv_expand" and source == "field":
-                continue
-            field_name = transform.config["blob_ref_field"] if "blob_ref_field" in transform.config else "blob_ref"
-            if type(field_name) is not str or not field_name:
-                raise RuntimeError(f"Invalid blob_ref_field for {transform.name}")
-            scalar_fields.add(field_name)
-        if transform.name == "llm":
-            image_inputs = transform.config["image_inputs"] if "image_inputs" in transform.config else None
-            for spec in image_inputs or ():
-                if type(spec) is not dict or "field" not in spec or type(spec["field"]) is not str or not spec["field"]:
-                    raise RuntimeError("Invalid image_inputs field for llm")
-                image_fields.add(spec["field"])
-    return scalar_fields, image_fields, multipart_fields
 
 
 class RunContextFactory:
@@ -198,14 +171,20 @@ class RunContextFactory:
             if factory.audited_sources is None:
                 raise RuntimeError("Replay/verify source snapshot was not admitted before plugin startup")
             admit_registered_graph(factory, source_run_id=source_run_id, current_run_id=run_id)
-            blob_ref_fields, image_ref_fields, multipart_ref_fields = _configured_replay_blob_fields(config.transforms)
+            audited = cast("Mapping[str, AuditedSource]", factory.audited_sources)
+            quarantined: set[tuple[str, int]] = set()
+            for audited_source in audited.values():
+                for row in audited_source.rows:
+                    if row.is_quarantined:
+                        if row.source_row_index is None:
+                            raise AuditIntegrityError("Quarantined source row has no recorded position")
+                        quarantined.add((audited_source.source_run_node_id, row.source_row_index))
             refs = collect_source_payload_refs(
                 factory,
                 source_run_id,
                 source_store=payload_store,
-                blob_ref_fields=blob_ref_fields,
-                image_ref_fields=image_ref_fields,
-                multipart_ref_fields=multipart_ref_fields,
+                graph=graph,
+                quarantined_rows=frozenset(quarantined),
             )
             plugin_payload_store = SourceBoundPayloadStore(
                 mode=runtime_mode.mode,
@@ -213,6 +192,7 @@ class RunContextFactory:
                 current_store=payload_store,
                 source_refs=refs.input_refs,
                 output_refs=refs.output_refs,
+                existence_refs=refs.existence_refs,
             )
             if self._call_mode_session_factory is None:
                 if coordination_token is None:
