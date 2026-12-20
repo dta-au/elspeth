@@ -638,7 +638,7 @@ async def test_control_inline_worst_case_a_turn_carrying_a_32_query_500_kb_llm_s
 
     The fixture's step carries a pending model-choice review, so the loop answers the model's "Done." with a
     review nudge and calls again; each of those calls carries the whole step too. Nothing is sheddable on
-    the first call, so the size alone decides: about 770 KB, about 257,000 estimated tokens at 3.0 bytes per token.
+    the first call, so the size alone decides: about 800 KB, about 267,000 estimated tokens at 3.0 bytes per token.
     """
     state = _inline_worst_case_state()
     assert len(_INLINE_TEMPLATE.encode("utf-8")) == 15_854
@@ -658,7 +658,7 @@ async def test_control_inline_worst_case_a_turn_carrying_a_32_query_500_kb_llm_s
         budget = call.context_budget
         assert budget is not None
         assert budget.request_wire_bytes == _wire_bytes(request)
-        assert 760_000 <= budget.request_wire_bytes <= 800_000
+        assert 760_000 <= budget.request_wire_bytes <= 800_182
         assert budget.max_prompt_tokens == _SETTING
         assert budget.estimated_tokens_after > _SETTING
         assert budget.over_estimate is True

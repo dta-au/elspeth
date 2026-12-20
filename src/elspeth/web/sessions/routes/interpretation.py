@@ -255,7 +255,7 @@ def register_interpretation_routes(router: APIRouter) -> None:
         except (PromptFileApprovalStale, PromptFileReviewStale) as exc:
             raise HTTPException(
                 status_code=409,
-                detail={"code": "prompt_file_review_stale", "message": str(exc)},
+                detail={"code": PromptFileReviewStale.error_code, "message": str(exc)},
             ) from exc
         except AuditIntegrityError as exc:
             raise HTTPException(

@@ -1110,6 +1110,48 @@ class TestComposerDiscoveryAuditPreservesResult:
     cache-miss and cache-hit code paths.
     """
 
+    @pytest.mark.asyncio
+    async def test_loop_schema_result_has_every_promised_field(self, tmp_path: Path) -> None:
+        """Parity guard. The full Composer result already carries these fields on base."""
+        from elspeth.web.composer.pipeline_planner import planner_tool_definitions
+        from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS
+        from elspeth.web.dependencies import create_catalog_service
+        from tests.unit.web.composer.test_pipeline_planner import _TUTORIAL_SCHEMA_IDS
+
+        service, session_id = _composer_service_with_session(
+            catalog=create_catalog_service(),
+            settings=_make_settings(data_dir=tmp_path, composer_max_tool_calls_per_turn=len(_TUTORIAL_SCHEMA_IDS)),
+        )
+        read_batch = _make_llm_response(
+            tool_calls=[
+                {"id": f"read-{kind}-{name}", "name": "get_plugin_schema", "arguments": {"plugin_type": kind, "name": name}}
+                for kind, name in _TUTORIAL_SCHEMA_IDS
+            ]
+        )
+        with (
+            patch.object(
+                service._provider_gateway,
+                "_call_llm",
+                new_callable=AsyncMock,
+                side_effect=[read_batch, _make_llm_response(content="Done.")],
+            ) as mock_llm,
+            patch.object(service._preflight, "runtime_preflight", return_value=_passing_preflight()),
+        ):
+            await service.compose("Inspect these plugin schemas.", [], _empty_state(), session_id=session_id)
+
+        request_messages, loop_tools = mock_llm.call_args_list[1].args[:2]
+        delivered = {message["tool_call_id"]: json.loads(message["content"]) for message in request_messages if message["role"] == "tool"}
+        for kind, name in _TUTORIAL_SCHEMA_IDS:
+            result = delivered[f"read-{kind}-{name}"]
+            assert result["success"] is True
+            assert set(PLUGIN_SCHEMA_PROMISED_FIELDS) <= result["data"].keys()
+
+        (loop_entry,) = [tool for tool in loop_tools if tool["function"]["name"] == "get_plugin_schema"]
+        (planner_entry,) = [
+            tool for tool in planner_tool_definitions(dialect=service._planner_dialect) if tool["function"]["name"] == "get_plugin_schema"
+        ]
+        assert json.dumps(loop_entry) == json.dumps(planner_entry)
+
     @pytest.mark.parametrize(
         ("tool_name", "tool_args"),
         [

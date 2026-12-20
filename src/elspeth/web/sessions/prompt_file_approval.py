@@ -30,6 +30,7 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.prompt_file_review import (
     PromptFileBinding,
+    PromptFileReviewHttpCode,
     PromptFileReviewStale,
     PromptReviewSnapshot,
     _surface_slots,
@@ -75,7 +76,7 @@ class PromptFileApprovalRecord:
 class PromptFileApprovalStale(PromptFileReviewStale):
     """A binding, byte version, event or snapshot changed before approval."""
 
-    error_code = "prompt_file_approval_stale"
+    error_code: PromptFileReviewHttpCode = "prompt_file_approval_stale"
 
 
 class PromptFileUnreadable(PromptFileApprovalStale):

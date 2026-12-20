@@ -871,34 +871,10 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
 
 
 @pytest.mark.asyncio
-# 40,000: the byte arm at 3.0 is below the anchored arm (57,407 measured 2026-11-20: the 40,000 anchor tokens
-# plus 17,407 unshared bytes, a difference that request growth leaves unchanged), so it is the estimate.
-# P3 (2026-11-20): +23 tokens = the +69 B list_transforms/get_plugin_assistance description change / 3.0;
-# +37 tokens = the +111 B get_plugin_schema description (usage_when_not_to_use) / 3.0.
-# Combined tree (2026-11-20): 54,107 measured with the P1 and P2/P3 changes together, not summed.
-# Re-measured on the combined tree with the inline prompt limit: 54,186 (+79 = +237 B set_pipeline description / 3.0).
-# get_pipeline_state description names the wrapped document: 54,195 measured (+9 = +29 B / 3.0, rounded down).
-# upsert_node routing_only (0.8.16): 54,396 measured on 9cdfacaa9 + the change (+201 tokens; the planner
-# scaffold grew +601 B).
-# get_pipeline_state says when the authoring document is refused (0.8.16): 54,455 measured (+59 = +178 B / 3.0,
-# rounded down).
-# get_pipeline_state says a page under large diagnostics carries a validation summary (0.8.16): 54,518 measured
-# (+63 = +190 B / 3.0, rounded down).
-# Bytes priced at 0.9 of the previous call's measured density instead of 3.0 (0.8.18): 49,730 measured. The
-# previous call measured a density above 3.0, so the same request costs fewer tokens; still above the count.
-# Credential-scan teaching and tool descriptions (0.8.18): 49,731 measured. Both requests are 38 B smaller
-# (163,516 decision bytes), and the first call's lower density lowers the rate to 3.2880375, so the estimate
-# rounds up one token higher.
-# Chroma removal (0.8.18): 49,765 measured. A tool description no longer names RAG retrieval or Chroma sinks,
-# so the request shrinks slightly and the repriced estimate rises 34 tokens; the parent commit measures 49,731.
-# Required-control teaching (0.8.21): 49,777 measured. Both requests are 325 B smaller (the skill text 38 B and the
-# authoring aids 290 B, less the removed auto-wired-control wording; 162,248 decision bytes), and the first call's
-# lower density lowers the rate to 3.2595075, so the repriced estimate rises 12 tokens; the parent measures 49,765.
-# Plain-text hint delivery (0.8.21): 49,775 measured. The tool descriptions match the parent, so the first call is
-# unchanged (3.621675 B/token, rate 3.2595075). The offer projection writes the two em dashes in the web_scrape
-# result as UTF-8, saving 8 wire B in the second call (162,240 decision bytes), so the estimate falls 2 tokens; the
-# parent measures 49,777.
-@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_775)])
+# The anchor request measures 145,049 bytes and the decision request 162,711 bytes.
+# The 40,000-token anchor yields an estimate of 49,857 tokens and the 100,000-token anchor yields 117,688.
+# At 40,000 tokens the byte arm is cheaper, so its estimate applies even though it exceeds the anchor.
+@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_857)])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
     tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, minimum: int
 ) -> None:

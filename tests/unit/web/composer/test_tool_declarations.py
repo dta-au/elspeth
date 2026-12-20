@@ -373,10 +373,13 @@ class TestStep3DiscoveryTierMigration:
         assert self._get("get_plugin_schema") == {
             "name": "get_plugin_schema",
             "description": (
-                "Get the full configuration schema for a plugin. Result `data` carries `name`, `plugin_type`, "
-                "`description`, `json_schema`, `knob_schema`, `usage_when_not_to_use` (the plugin's own stated "
-                "prohibition, binding on selection; null when it states none), `composer_hints`, `secret_requirements`, and "
-                "`web_config_authority` (`user_configurable` — author raw `options` directly; "
+                "Get a plugin's configuration schema. Both `data` shapes share "
+                "`json_schema`, `knob_schema`, `composer_hints`, `aggregation_output_modes`, `usage_when_not_to_use`, "
+                "`web_config_authority`, `secret_requirements`. Compact results add `plugin_id` and `schema_hash`. "
+                "Full results add `name`, `plugin_type` and `description`. "
+                "`usage_when_not_to_use` is the plugin's own stated "
+                "prohibition, binding on selection, and is null when it states none. "
+                "`web_config_authority` tells you how to configure the plugin (`user_configurable` — author raw `options` directly; "
                 "`user_configurable_with_policy` — author raw `options` the same way; `operator_profiled` — do not "
                 "author raw options, author `options.profile` instead)."
             ),

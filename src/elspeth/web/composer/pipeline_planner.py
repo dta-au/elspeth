@@ -251,7 +251,7 @@ from elspeth.web.credential_guard import (
     require_no_credential_material_for_tool,
     require_no_credential_material_in_tool_wire,
 )
-from elspeth.web.interpretation_state import server_staged_review_preservation_error
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError, server_staged_review_preservation_error
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.required_work import required_failure_leaves
 from elspeth.web.resource_identity import canonical_resource_uuid
@@ -828,10 +828,29 @@ def _planner_error(
 def _carries_hatch_passthrough_failure(exc: BaseException) -> bool:
     """Preserve the failure type through the escape-hatch fallback on every turn.
 
-    This covers integrity failures, lost ownership, and committed admission refusals.
+    This covers integrity failures, stored data from an earlier release, lost
+    ownership, and committed admission refusals.
     """
-    return isinstance(exc, (AuditIntegrityError, ComposerAdmissionRefused, SessionOperationFenceLost, ComposerOperationFenceLost)) or any(
-        isinstance(leaf, (AuditIntegrityError, ComposerAdmissionRefused, SessionOperationFenceLost, ComposerOperationFenceLost))
+    return isinstance(
+        exc,
+        (
+            AuditIntegrityError,
+            EarlierReleaseStoredDataError,
+            ComposerAdmissionRefused,
+            SessionOperationFenceLost,
+            ComposerOperationFenceLost,
+        ),
+    ) or any(
+        isinstance(
+            leaf,
+            (
+                AuditIntegrityError,
+                EarlierReleaseStoredDataError,
+                ComposerAdmissionRefused,
+                SessionOperationFenceLost,
+                ComposerOperationFenceLost,
+            ),
+        )
         for leaf in required_failure_leaves(exc)
     )
 
@@ -1997,11 +2016,8 @@ def _terminal_call_not_alone_feedback() -> dict[str, object]:
 # Candidate rejection and truncation use the separate repair budget.
 _RESPONSE_REREQUEST_BUDGET = 2
 
-# Aggregate ceiling on every plugin contract this request hands the planner —
-# the ones it asked for through get_plugin_schema AND the ones a rejection
-# attaches for a violated plugin. One budget because the planner request is
-# append-only: every selected contract is re-sent on every later turn, so what
-# matters is the total the conversation carries, not any single payload.
+# Aggregate ceiling for repair attachments. Charge compact reads that fit and
+# attachments for violated plugins; every targeted read is answered independently.
 _SELECTED_SCHEMA_CONTRACTS_BUDGET_BYTES: Final[int] = 48 * 1024
 
 # The terminal instruction rides every planner request.
@@ -2879,7 +2895,6 @@ def _serialize_provider_discovery_result(
     *,
     call: _ParsedToolCall,
     result: ToolResult | AdmittedDiscoveryResult | _PlannerArgumentRejection,
-    schema_contract_budget_remaining: int | None = None,
     variant_sink: list[ToolResultVariant] | None = None,
 ) -> str:
     """Serialize admitted discovery data for the ordinary planner."""
@@ -2902,18 +2917,9 @@ def _serialize_provider_discovery_result(
         if not projection_available:
             return serialize_admitted_discovery_result(admitted)
         assert contract is not None
-        contract_payload = contract.to_dict()
-        if (
-            schema_contract_budget_remaining is not None
-            and len(canonical_json(contract_payload).encode("utf-8")) > schema_contract_budget_remaining
-        ):
-            # This is a targeted read, not the optional aggregate repair
-            # attachment. Supply the admitted canonical contract; the exact
-            # whole-request physical bound still applies before the next call.
-            return serialize_admitted_discovery_result(admitted)
         if variant_sink is not None:
             variant_sink[-1] = ToolResultVariant.PLANNER_SCHEMA
-        return serialize_tool_result(replace(result, data=contract_payload))
+        return serialize_tool_result(replace(result, data=contract.to_dict()))
     return serialize_admitted_discovery_result(admitted)
 
 
@@ -3815,10 +3821,11 @@ async def _plan_pipeline_inner(
     last_argument_failure: tuple[str, str] | None = None
     consecutive_argument_failures = 0
     # Account for selected plugin contracts as the exact canonical aggregate
-    # supplied to the planner, including the enclosing list and separators.
+    # charged to repair, including the enclosing list and separators.
     # Summing each contract independently creates a small but real gap at the
     # 48 KiB boundary.
     selected_schema_contracts: list[dict[str, Any]] = []
+    delivered_schema_contracts: set[tuple[str, str]] = set()
     pending_schema_loaded: list[tuple[str, str]] = []
     # Pair recurrence informs feedback, but does not measure semantic progress.
     seen_rejection_fingerprints: set[tuple[tuple[str, str], ...]] = set()
@@ -3828,17 +3835,14 @@ async def _plan_pipeline_inner(
     def _violated_plugin_contract(kind: PluginKind, plugin_name: str) -> Mapping[str, Any] | None:
         """Rehydrate and charge one violated plugin's planner contract.
 
-        Defined beside the ledger it charges rather than at the rejection
-        site, so the aggregate contract budget has exactly one mutator.
-
         ``get_schema`` raising here is a Tier-1 anomaly, not a miss: the
         candidate reached option prevalidation only because
         ``_validate_plugin_name`` already resolved this identity through this
         same request-scoped policy view, so a failure means the view changed
         under the request. That propagates, exactly as
         ``build_plugin_schemas_for_failure`` documents for the freeform twin.
-        A schema the compact projection cannot represent goes unattached here;
-        targeted ``get_plugin_schema`` can still supply its admitted full form.
+        Repair only attaches a compact contract that fits the ledger and has
+        yet to be delivered. Targeted compact reads do not depend on ledger space.
         """
         contract, projection_available = _project_planner_plugin_contract(
             policy_catalog.get_schema(kind, plugin_name),
@@ -3846,11 +3850,15 @@ async def _plan_pipeline_inner(
         if not projection_available:
             return None
         assert contract is not None
+        identity = (contract.plugin_id, contract.schema_hash)
+        if identity in delivered_schema_contracts:
+            return None
         contract_payload = contract.to_dict()
         candidate_contracts = [*selected_schema_contracts, contract_payload]
         if len(canonical_json(candidate_contracts).encode("utf-8")) > _SELECTED_SCHEMA_CONTRACTS_BUDGET_BYTES:
             return None
         selected_schema_contracts.append(contract_payload)
+        delivered_schema_contracts.add(identity)
         return contract_payload
 
     async def call_model_body(
@@ -4811,7 +4819,7 @@ async def _plan_pipeline_inner(
             # it is not the hatch's ordinary failure-to-propose fallback.
             raise
         except Exception as exc:
-            # Preserve integrity failures, lost ownership, and admission refusals for turn settlement.
+            # Preserve integrity, stored-data, ownership and admission failures for turn settlement.
             if _carries_hatch_passthrough_failure(exc):
                 raise
             if is_hatch_turn:
@@ -5492,13 +5500,10 @@ async def _plan_pipeline_inner(
             result = discovery_result.result
             if result_call is not call:
                 raise AuditIntegrityError("planner discovery result order diverged from admitted calls")
-            encoded_contracts = len(canonical_json(selected_schema_contracts).encode("utf-8"))
-            budget_remaining = _SELECTED_SCHEMA_CONTRACTS_BUDGET_BYTES - encoded_contracts - (1 if selected_schema_contracts else 0)
             result_variants: list[ToolResultVariant] = []
             serialized_result = _serialize_provider_discovery_result(
                 call=call,
                 result=discovery_result,
-                schema_contract_budget_remaining=budget_remaining,
                 variant_sink=result_variants,
             )
             if custody_config.session_operation_context is not None:
@@ -5564,6 +5569,7 @@ async def _plan_pipeline_inner(
                 contract, projection_available = _project_discovery_plugin_contract(discovery_result)
                 if projection_available:
                     assert contract is not None
+                    delivered_schema_contracts.add((contract.plugin_id, contract.schema_hash))
                     contract_payload = contract.to_dict()
                     candidate_contracts = [*selected_schema_contracts, contract_payload]
                     if len(canonical_json(candidate_contracts).encode("utf-8")) <= _SELECTED_SCHEMA_CONTRACTS_BUDGET_BYTES:

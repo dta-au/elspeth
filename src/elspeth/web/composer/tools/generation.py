@@ -43,7 +43,7 @@ from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.composer._producer_resolver import ProducerEntry, ProducerResolver, is_source_producer_id, source_producer_id
 from elspeth.web.composer._validation_probe import prepare_validation_probe_options
-from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS
+from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS as EXACT_VALIDATION_EXPLANATION_FACTS
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.source_inspection import (
@@ -100,7 +100,7 @@ from elspeth.web.composer.tools._generation_responses import (
     PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
     PREVIEW_PIPELINE_RESPONSE_CONTRACT,
 )
-from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
+from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS, PLUGIN_SCHEMA_RESPONSE_CONTRACT
 from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     BlobToolRecord,
@@ -332,10 +332,11 @@ _GET_PLUGIN_SCHEMA_DECLARATION = ToolDeclaration(
     binding=bind_arguments(GetPluginSchemaArgumentsModel, _handle_get_plugin_schema, label="get_plugin_schema arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
-        "Get the full configuration schema for a plugin. Result `data` carries `name`, `plugin_type`, "
-        "`description`, `json_schema`, `knob_schema`, `usage_when_not_to_use` (the plugin's own stated "
-        "prohibition, binding on selection; null when it states none), `composer_hints`, `secret_requirements`, and "
-        "`web_config_authority` (`user_configurable` — author raw `options` directly; "
+        "Get a plugin's configuration schema. Both `data` shapes share "
+        + ", ".join(f"`{field}`" for field in PLUGIN_SCHEMA_PROMISED_FIELDS)
+        + ". Compact results add `plugin_id` and `schema_hash`. Full results add `name`, `plugin_type` and `description`. "
+        "`usage_when_not_to_use` is the plugin's own stated prohibition, binding on selection, and is null when it states none. "
+        "`web_config_authority` tells you how to configure the plugin (`user_configurable` — author raw `options` directly; "
         "`user_configurable_with_policy` — author raw `options` the same way; `operator_profiled` — do not "
         "author raw options, author `options.profile` instead)."
     ),
@@ -1558,6 +1559,16 @@ def _direct_plugin_policy_guidance() -> tuple[DirectValidationGuidance, ...]:
 
 
 _DIRECT_VALIDATION_GUIDANCE: Final = (
+    DirectValidationGuidance(
+        "connection_label_invalid",
+        "A routing label is missing, blank, or invalid for its field.",
+        "Use a valid label for the field. Name the intended connection or sink, or omit the field where allowed.",
+    ),
+    DirectValidationGuidance(
+        "contract_probe_failed",
+        "Preview could not construct a pass-through transform to verify which input fields reach its output.",
+        "Inspect the named transform and check its plugin options. Run execution validation to verify the downstream field requirements.",
+    ),
     DirectValidationGuidance(
         "inline_prompt_too_long",
         "New or changed inline LLM prompt text exceeds 100 words or 1,000 prose characters.",

@@ -52,6 +52,7 @@ from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.credential_scan import CredentialScanSurface
+from elspeth.web.interpretation_state import EarlierReleasePlannerContractError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.routes._helpers import freeform_planner_progress_reason
 from tests.helpers.session_fences import fenced_operation_context
@@ -505,11 +506,19 @@ async def test_hatch_admission_refusal_keeps_its_type(tmp_path: Path, tool_conte
 
 @pytest.mark.asyncio
 async def test_hatch_exception_group_with_admission_leaf_keeps_its_type(tmp_path: Path, tool_context: ToolContext) -> None:
+    await _assert_hatch_group_propagates(tmp_path, tool_context, ComposerAdmissionRefused("Hatch reply admission refused"))
+
+
+@pytest.mark.asyncio
+async def test_hatch_exception_group_with_earlier_release_leaf_propagates(tmp_path: Path, tool_context: ToolContext) -> None:
+    await _assert_hatch_group_propagates(tmp_path, tool_context, EarlierReleasePlannerContractError())
+
+
+async def _assert_hatch_group_propagates(tmp_path: Path, tool_context: ToolContext, refusal: Exception) -> None:
     completion = _ScriptedCompletion(
         _terminal_with_sibling(tmp_path),
         _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
     )
-    refusal = ComposerAdmissionRefused("Hatch reply admission refused")
     settlement = ComposerOwnedSettlementFailure()
     settlement.__cause__ = RequiredGenerationUnavailable("Required executor generation unavailable")
     group = ExceptionGroup("Provider body and required settlement outcomes", [refusal, settlement])
@@ -541,17 +550,25 @@ async def test_hatch_exception_group_with_admission_leaf_keeps_its_type(tmp_path
 @pytest.mark.asyncio
 @pytest.mark.parametrize("credential", [True, False], ids=["credential", "direct"])
 async def test_hatch_candidate_admission_refusal_keeps_its_type(tmp_path: Path, tool_context: ToolContext, credential: bool) -> None:
+    refusal = (
+        _credential_refusal("composer_planner_response") if credential else ComposerAdmissionRefused("Hatch candidate admission refused")
+    )
+    await _assert_hatch_candidate_failure_propagates(tmp_path, tool_context, refusal)
+
+
+@pytest.mark.asyncio
+async def test_hatch_candidate_earlier_release_error_propagates(tmp_path: Path, tool_context: ToolContext) -> None:
+    await _assert_hatch_candidate_failure_propagates(tmp_path, tool_context, EarlierReleasePlannerContractError())
+
+
+async def _assert_hatch_candidate_failure_propagates(tmp_path: Path, tool_context: ToolContext, refusal: Exception) -> None:
     completion = _ScriptedCompletion(
         _terminal_with_sibling(tmp_path),
         _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
     )
-    refusal = (
-        _credential_refusal("composer_planner_response") if credential else ComposerAdmissionRefused("Hatch candidate admission refused")
-    )
-
     with (
         patch.object(pipeline_planner, "_build_valid_pipeline_plan", autospec=True, side_effect=refusal) as build_plan,
-        pytest.raises((ComposerAdmissionRefused, PipelinePlannerError)) as caught,
+        pytest.raises((type(refusal), PipelinePlannerError)) as caught,
     ):
         await _plan(
             tmp_path=tmp_path,

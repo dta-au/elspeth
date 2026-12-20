@@ -16,6 +16,7 @@ from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY
 from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
 from elspeth.web.composer.discovery_response import HINT_DISCOVERY_RESPONSE_CONTRACTS
+from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError as CorruptDiscoveryResultError
 from elspeth.web.composer.hint_requirements import COMPOSER_TOOL_NAMES
 from elspeth.web.composer.inventory_response_contracts import parse_plugin_inventory
 from elspeth.web.composer.planner_authoring_aids import read_planner_plugin_contract_wire
@@ -31,10 +32,6 @@ from elspeth.web.composer.tools._generation_responses import PLUGIN_ASSISTANCE_R
 from elspeth.web.composer.tools._generation_schema_response import read_plugin_schema_wire
 from elspeth.web.composer.tools._registry import response_contract_for, should_augment_with_plugin_schemas
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
-
-
-class CorruptDiscoveryResultError(AuditIntegrityError):
-    """A server-attributed discovery result does not match its result contract."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +102,7 @@ def _project_planner_contract(card: JsonValue, select_hints: _SelectHints, recor
         raise CorruptDiscoveryResultError(f"{record} has an invalid planner plugin contract card")
     try:
         contract = read_planner_plugin_contract_wire(card)
-    except (TypeError, ValueError):
+    except CorruptDiscoveryResultError:
         raise CorruptDiscoveryResultError(f"{record} has a planner plugin contract card outside its owned wire contract") from None
     return _project_hints(card, contract.composer_hints, select_hints)
 

@@ -100,7 +100,7 @@ def test_changed_arguments_hint_does_not_invent_measured_nonprogress() -> None:
 
 @pytest.mark.parametrize("compact_supported", [False, True])
 @pytest.mark.asyncio
-async def test_schema_fallback_delivers_full_admitted_contract_and_can_be_reread(
+async def test_schema_read_can_be_repeated_with_or_without_compact_projection(
     tmp_path: Path, tool_context: ToolContext, monkeypatch: pytest.MonkeyPatch, compact_supported: bool
 ) -> None:
     original = pipeline_planner.execute_discovery_tool_with_context
@@ -141,10 +141,13 @@ async def test_schema_fallback_delivers_full_admitted_contract_and_can_be_reread
     )
     payloads = [json.loads(message["content"]) for message in completion.requests[-1]["messages"] if message["role"] == "tool"]
     assert len(payloads) == 2
-    assert all(payload["success"] and payload["data"]["name"] == "csv" for payload in payloads)
+    assert all(payload["success"] is True for payload in payloads)
     assert all(payload["data"]["json_schema"]["type"] == "object" for payload in payloads)
     if not compact_supported:
+        assert all(payload["data"]["name"] == "csv" for payload in payloads)
         assert all(payload["data"]["json_schema"]["description"].endswith(sentinel) for payload in payloads)
+    else:
+        assert all(payload["data"]["plugin_id"] == "source/csv" and "schema_hash" in payload["data"] for payload in payloads)
     assert loaded == [("source", "csv"), ("source", "csv")]
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -14,6 +14,7 @@ from sqlalchemy import Connection, desc, select
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.literal_values import literal_values
 from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES, template_size_refusal
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.middleware import require_pipeline_user
@@ -62,6 +63,23 @@ from elspeth.web.sessions.protocol import CompositionStateData, SessionCompositi
 _MAX_PROMPT_FILE_BYTES = 256 * 1024
 _EDITOR_SAVE_ENCODINGS: frozenset[str] = frozenset({"utf-8"})
 
+type PromptSaveRefusalCode = Literal[
+    "prompt_file_binding_changed",
+    "prompt_file_encoding_unsupported",
+    "prompt_file_mixed_use",
+    "prompt_file_not_found",
+    "prompt_file_not_ready",
+    "prompt_file_not_text",
+    "prompt_file_retained",
+    "prompt_file_review_pending",
+    "prompt_file_review_pending_inline",
+    "prompt_file_shared_binding",
+    "prompt_file_stale",
+    "prompt_file_too_large",
+    "prompt_file_unbound",
+]
+PROMPT_SAVE_REFUSAL_CODES = frozenset(literal_values(PromptSaveRefusalCode))
+
 # One refusal code, ``prompt_file_stale``, for four states the user gets out of
 # in different ways. A message promises only a recovery a test performs: an
 # agent edit reopens a prompt review only when it changes the prompt surface,
@@ -102,7 +120,7 @@ class SavePromptFileResponse(BaseModel):
     content_sha256: str
 
 
-def _prompt_save_refusal(status: int, code: str, message: str) -> HTTPException:
+def _prompt_save_refusal(status: int, code: PromptSaveRefusalCode, message: str) -> HTTPException:
     return HTTPException(status_code=status, detail={"error_code": code, "message": message})
 
 

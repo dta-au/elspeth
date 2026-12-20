@@ -414,6 +414,13 @@ _GET_PIPELINE_STATE_DOCUMENT_REFUSAL_CANONICAL_BYTES = 178
 # get_pipeline_state description says a page under large diagnostics carries a validation summary and where
 # the full diagnostics come from (0.8.16, +190 B); measured at 146,203 vs 146,013.
 _GET_PIPELINE_STATE_VALIDATION_SUMMARY_CANONICAL_BYTES = 190
+# The shared-field rewrite used existing headroom. The get_plugin_schema description at 577aa51a54
+# measured at 607 vs 531 canonical bytes at 2eec05b4fd.
+_GET_PLUGIN_SCHEMA_SHARED_FIELDS_WITHIN_HEADROOM_BYTES = 76
+# Compact and full results bring cumulative growth to 182 bytes over 2eec05b4fd (713 vs 531).
+# With only the description varied, both scaffolds measured at 145,079 vs 144,897 bytes.
+# Charge only the additional 106 bytes measured at 145,079 vs 144,973 with the shared-field rewrite.
+_GET_PLUGIN_SCHEMA_RESULT_SHAPES_CANONICAL_BYTES = 182 - _GET_PLUGIN_SCHEMA_SHARED_FIELDS_WITHIN_HEADROOM_BYTES
 _FIXED_SCAFFOLDING_MAX_CANONICAL_BYTES = (
     int(_FIXED_SCAFFOLDING_BASELINE_BYTES * 1.10)
     + _POWER_AUTOMATE_CATALOG_CANONICAL_BYTES
@@ -444,6 +451,7 @@ _FIXED_SCAFFOLDING_MAX_CANONICAL_BYTES = (
     + _UPSERT_NODE_ROUTING_ONLY_CANONICAL_BYTES
     + _GET_PIPELINE_STATE_DOCUMENT_REFUSAL_CANONICAL_BYTES
     + _GET_PIPELINE_STATE_VALIDATION_SUMMARY_CANONICAL_BYTES
+    + _GET_PLUGIN_SCHEMA_RESULT_SHAPES_CANONICAL_BYTES
 )
 
 
@@ -2592,28 +2600,141 @@ async def test_unsupported_compact_schema_delivers_the_full_admitted_contract(
     )
 
 
+_TUTORIAL_SCHEMA_IDS: tuple[tuple[str, str], ...] = (
+    ("source", "csv"),
+    ("transform", "web_scrape"),
+    ("transform", "llm"),
+    ("transform", "field_mapper"),
+    ("sink", "json"),
+)
+
+
+def _schema_read_results(request: dict[str, Any]) -> list[dict[str, Any]]:
+    return [json.loads(message["content"]) for message in request["messages"] if message["role"] == "tool"]
+
+
+def _schema_read(kind: str, name: str) -> tuple[str, dict[str, str]]:
+    return ("get_plugin_schema", {"plugin_type": kind, "name": name})
+
+
+def _options_feedback_entry(feedback: dict[str, Any]) -> dict[str, Any]:
+    errors = cast(list[dict[str, Any]], feedback["validation"]["errors"])
+    (entry,) = [entry for entry in errors if entry["error_code"] == "plugin_options_invalid"]
+    return entry
+
+
+def test_schema_tool_description_lists_the_owned_promised_fields() -> None:
+    from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS
+
+    name, arguments = _schema_read("source", "csv")
+    call = _ParsedToolCall("read", name, canonical_json(arguments), arguments)
+    tools = planner_tool_definitions(dialect=ToolContractDialect.NONE)
+    description = next(tool["function"]["description"] for tool in tools if tool["function"]["name"] == name)
+    state = _empty_state()
+    schema = create_catalog_service().get_schema("source", "csv")
+    # The oversized description makes projection unavailable without changing admission.
+    full = schema.model_copy(update={"json_schema": {"type": "object", "description": "x" * (49 * 1024)}})
+    for payload, extra, untaught in (
+        (schema, {"plugin_id", "schema_hash"}, set()),
+        (full, {"name", "plugin_type", "description", "policy_capabilities"}, {"policy_capabilities"}),
+    ):
+        result = ToolResult(success=True, updated_state=state, validation=state.validate(), affected_nodes=(), data=payload)
+        admitted = admit_discovery_result(name, result)
+        data = json.loads(_serialize_provider_discovery_result(call=call, result=admitted))["data"]
+        assert set(data) == set(PLUGIN_SCHEMA_PROMISED_FIELDS) | extra
+        assert {key for key in data if f"`{key}`" not in description} == untaught
+
+
 @pytest.mark.asyncio
-async def test_selected_schema_contracts_share_one_48kib_request_budget(
+@pytest.mark.parametrize(("kind", "name"), _TUTORIAL_SCHEMA_IDS)
+async def test_planner_schema_result_has_every_promised_field(tmp_path: Path, tool_context: ToolContext, kind: str, name: str) -> None:
+    from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS
+
+    completion = _ScriptedCompletion(_response(_schema_read(kind, name)), _text_response("Schema inspected."))
+    with pytest.raises(PlannerDeclined):
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
+    (result,) = _schema_read_results(completion.requests[1])
+    assert result["success"] is True
+    assert set(PLUGIN_SCHEMA_PROMISED_FIELDS) <= result["data"].keys()
+
+
+@pytest.mark.asyncio
+async def test_planner_schema_result_delivers_declared_secret_reference_names(tmp_path: Path, tool_context: ToolContext) -> None:
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    view = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    declared = view.get_schema("transform", "azure_content_safety").secret_requirements
+    assert declared
+    completion = _ScriptedCompletion(_response(_schema_read("transform", "azure_content_safety")), _text_response("Schema inspected."))
+    with pytest.raises(PlannerDeclined):
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, policy_override=(view, snapshot))
+    (result,) = _schema_read_results(completion.requests[1])
+    assert result["success"] is True
+    assert result["data"].get("secret_requirements") == [
+        {"field": requirement.field, "candidates": list(requirement.candidates)} for requirement in declared
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("above_budget", [False, True], ids=["under-budget", "above-budget"])
+async def test_selected_schema_contracts_share_one_48kib_repair_budget(
+    tmp_path: Path, tool_context: ToolContext, record_property: Callable[[str, object], None], above_budget: bool
+) -> None:
+    from elspeth.web.composer.context_budget_apply import detached_request_wire_bytes
+
+    reads = (*_TUTORIAL_SCHEMA_IDS, ("transform", "reference_join")) if above_budget else _TUTORIAL_SCHEMA_IDS[:1]
+    # The LLM source stays unread. Its source contract is distinct from transform/llm.
+    rejected = _pipeline(tmp_path)
+    rejected["source"].update(plugin="llm", options={"on_validation_failure": "elsewhere"})
+    completion = _ScriptedCompletion(
+        _response(*(_schema_read(kind, name) for kind, name in reads)),
+        _response_with_call_id("candidate", "emit_pipeline_proposal", {"pipeline": rejected}),
+        _text_response("The candidate needs valid source options."),
+    )
+    with pytest.raises(PlannerDeclined):
+        await _plan(
+            tmp_path=tmp_path, tool_context=tool_context, completion=completion, model_overrides={"max_tool_calls_per_turn": len(reads)}
+        )
+    candidate_request = completion.requests[-2]
+    results = _schema_read_results(candidate_request)
+    assert all(result["success"] is True for result in results)
+    contracts = [result["data"] for result in results]
+    assert [contract["plugin_id"] for contract in contracts] == [f"{kind}/{name}" for kind, name in reads]
+    assert all("schema_hash" in contract for contract in contracts)
+    assert (len(canonical_json(contracts).encode("utf-8")) > 48 * 1024) is above_budget
+    record_property("candidate_request_wire_bytes", detached_request_wire_bytes(candidate_request["messages"], candidate_request["tools"]))
+    entry = _options_feedback_entry(json.loads(completion.requests[-1]["messages"][-1]["content"]))
+    if above_budget:
+        assert "plugin_contracts" not in entry
+    else:
+        assert [contract["plugin_id"] for contract in entry["plugin_contracts"]] == ["source/llm"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("envelope_fits", [False, True], ids=["cards-only-fit", "whole-envelope-fits"])
+async def test_selected_schema_contract_budget_includes_aggregate_envelope_bytes(
     tmp_path: Path,
     tool_context: ToolContext,
     monkeypatch: pytest.MonkeyPatch,
+    envelope_fits: bool,
 ) -> None:
     import elspeth.web.composer.pipeline_planner as planner_module
 
-    def large_schema(
+    schema = PluginSchemaInfo(
+        name="one",
+        plugin_type="transform",
+        description="Envelope-boundary contract.",
+        json_schema={"type": "object", "default": "x" * 24_343},
+        knob_schema={"fields": []},
+    )
+
+    def boundary_schema(
         name: str,
         arguments: Mapping[str, Any],
         state: CompositionState,
         context: ToolContext,
     ) -> ToolResult:
-        del name, context
-        schema = PluginSchemaInfo(
-            name=cast(str, arguments["name"]),
-            plugin_type=cast(str, arguments["plugin_type"]),
-            description="Large but individually admissible contract.",
-            json_schema={"type": "object", "default": "x" * 19_500},
-            knob_schema={"fields": []},
-        )
+        del name, arguments, context
         return ToolResult(
             success=True,
             updated_state=state,
@@ -2622,85 +2743,27 @@ async def test_selected_schema_contracts_share_one_48kib_request_budget(
             data=schema,
         )
 
-    monkeypatch.setattr(planner_module, "execute_discovery_tool_with_context", large_schema)
-    completion = _ScriptedCompletion(
-        _response(
-            ("get_plugin_schema", {"plugin_type": "transform", "name": "one"}),
-            ("get_plugin_schema", {"plugin_type": "transform", "name": "two"}),
-            ("get_plugin_schema", {"plugin_type": "transform", "name": "three"}),
-        ),
-        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
-    )
-
-    await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, information_aware=True)
-
-    payloads = [json.loads(message["content"]) for message in completion.requests[1]["messages"] if message["role"] == "tool"]
-    assert [payload["success"] for payload in payloads] == [True, True, True]
-    assert payloads[2]["data"]["name"] == "three"
-    assert payloads[2]["data"]["json_schema"]["default"] == "x" * 19_500
-    admitted_contracts = [payload["data"] for payload in payloads if "plugin_id" in payload["data"]]
-    assert len(admitted_contracts) == 2
-    admitted_bytes = len(canonical_json(admitted_contracts).encode("utf-8"))
-    assert admitted_bytes <= 48 * 1024
-
-
-@pytest.mark.asyncio
-async def test_selected_schema_contract_budget_includes_aggregate_envelope_bytes(
-    tmp_path: Path,
-    tool_context: ToolContext,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import elspeth.web.composer.pipeline_planner as planner_module
-
-    def boundary_schema(
-        name: str,
-        arguments: Mapping[str, Any],
-        state: CompositionState,
-        context: ToolContext,
-    ) -> ToolResult:
-        del name, context
-        return ToolResult(
-            success=True,
-            updated_state=state,
-            validation=state.validate(),
-            affected_nodes=(),
-            data=PluginSchemaInfo(
-                name=cast(str, arguments["name"]),
-                plugin_type=cast(str, arguments["plugin_type"]),
-                description="Envelope-boundary contract.",
-                json_schema={"type": "object", "default": "x" * 24_343},
-                knob_schema={"fields": []},
-            ),
-        )
-
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    view = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    cards = [planner_plugin_contract(schema).to_dict(), planner_plugin_contract(view.get_schema("source", "csv")).to_dict()]
+    cards_bytes = sum(len(canonical_json(card).encode("utf-8")) for card in cards)
+    envelope_bytes = len(canonical_json(cards).encode("utf-8"))
+    assert envelope_bytes > cards_bytes
+    monkeypatch.setattr(planner_module, "_SELECTED_SCHEMA_CONTRACTS_BUDGET_BYTES", envelope_bytes if envelope_fits else cards_bytes)
     monkeypatch.setattr(planner_module, "execute_discovery_tool_with_context", boundary_schema)
     completion = _ScriptedCompletion(
-        _response(
-            ("get_plugin_schema", {"plugin_type": "transform", "name": "one"}),
-            ("get_plugin_schema", {"plugin_type": "transform", "name": "two"}),
-        ),
-        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+        _response(_schema_read("transform", "one")),
+        _response_with_call_id("invalid-csv", "emit_pipeline_proposal", {"pipeline": _pipeline_with_bogus_source_option(tmp_path)}),
+        _text_response("The candidate needs valid source options."),
     )
-
-    await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, information_aware=True)
-
-    payloads = [json.loads(message["content"]) for message in completion.requests[1]["messages"] if message["role"] == "tool"]
-    assert [payload["success"] for payload in payloads] == [True, True]
-    assert "plugin_id" in payloads[0]["data"]
-    assert payloads[1]["data"]["name"] == "two"
-    assert payloads[1]["data"]["json_schema"]["default"] == "x" * 24_343
-    second_contract = planner_plugin_contract(
-        PluginSchemaInfo(
-            name="two",
-            plugin_type="transform",
-            description="Envelope-boundary contract.",
-            json_schema={"type": "object", "default": "x" * 24_343},
-            knob_schema={"fields": []},
-        )
-    ).to_dict()
-    compact_contracts = [payloads[0]["data"], second_contract]
-    assert sum(len(canonical_json(contract).encode("utf-8")) for contract in compact_contracts) <= 48 * 1024
-    assert len(canonical_json(compact_contracts).encode("utf-8")) > 48 * 1024
+    with pytest.raises(PlannerDeclined):
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, information_aware=True)
+    (result,) = _schema_read_results(completion.requests[1])
+    assert result["success"] is True
+    assert result["data"]["plugin_id"] == "transform/one"
+    entry = _options_feedback_entry(json.loads(completion.requests[-1]["messages"][-1]["content"]))
+    assert ("plugin_contracts" in entry) is envelope_fits
 
 
 @pytest.mark.asyncio
@@ -8753,6 +8816,69 @@ async def test_plugin_options_rejection_carries_the_violated_plugin_contract(
     )
     # Entries whose code is not the option-shape class stay contract-free.
     assert all("plugin_contracts" not in e for e in feedback["validation"]["errors"] if e is not options_entry)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", [False, True], ids=["unread-control", "read-then-repair"])
+async def test_repair_only_attaches_an_unread_plugin_contract(tmp_path: Path, tool_context: ToolContext, read: bool) -> None:
+    discoveries = [_response_with_call_id("csv-read", *_schema_read("source", "csv"))] if read else []
+    completion = _ScriptedCompletion(
+        *discoveries,
+        _response_with_call_id("invalid-csv", "emit_pipeline_proposal", {"pipeline": _pipeline_with_bogus_source_option(tmp_path)}),
+        _text_response("The candidate needs valid source options."),
+    )
+    with pytest.raises(PlannerDeclined):
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
+    if read:
+        (result,) = _schema_read_results(completion.requests[1])
+        assert result["success"] is True and result["data"]["plugin_id"] == "source/csv"
+    entry = _options_feedback_entry(json.loads(completion.requests[-1]["messages"][-1]["content"]))
+    if read:
+        assert "plugin_contracts" not in entry
+    else:
+        assert [contract["plugin_id"] for contract in entry["plugin_contracts"]] == ["source/csv"]
+
+
+@pytest.mark.asyncio
+async def test_repair_does_not_reattach_a_contract_from_an_earlier_repair(tmp_path: Path, tool_context: ToolContext) -> None:
+    first = _pipeline_with_bogus_source_option(tmp_path)
+    second = _pipeline(tmp_path)
+    second["source"]["options"]["another_bogus_option"] = True
+    completion = _ScriptedCompletion(
+        _response_with_call_id("first-rejection", "emit_pipeline_proposal", {"pipeline": first}),
+        _response_with_call_id("second-rejection", "emit_pipeline_proposal", {"pipeline": second}),
+        _text_response("The candidate needs valid source options."),
+    )
+    with pytest.raises(PlannerDeclined):
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, repair_budget=2)
+    first_entry = _options_feedback_entry(json.loads(completion.requests[1]["messages"][-1]["content"]))
+    second_entry = _options_feedback_entry(json.loads(completion.requests[2]["messages"][-1]["content"]))
+    assert [contract["plugin_id"] for contract in first_entry["plugin_contracts"]] == ["source/csv"]
+    assert "plugin_contracts" not in second_entry
+
+
+@pytest.mark.asyncio
+async def test_hatch_handoff_retains_the_read_without_a_duplicate_repair_attachment(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(
+        _response_with_call_id("csv-read", *_schema_read("source", "csv")),
+        _response_with_call_id("rejected-csv", "emit_pipeline_proposal", {"pipeline": _pipeline_with_bogus_source_option(tmp_path)}),
+        _text_response("The candidate needs valid source options."),
+    )
+    with pytest.raises(PlannerDeclined):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides={"escape_hatch_model": "openrouter/advisor-under-test", "escape_hatch_provider": "openrouter"},
+        )
+    request = completion.requests[-1]
+    assert request["model"] == "openrouter/advisor-under-test"
+    tool_results = {
+        event["tool_call_id"]: json.loads(event["content"]) for event in _hatch_visible_events(request) if event["role"] == "tool"
+    }
+    assert tool_results["csv-read"]["data"]["plugin_id"] == "source/csv"
+    assert "plugin_contracts" not in _options_feedback_entry(tool_results["rejected-csv"])
 
 
 def test_an_entry_without_a_carried_identity_attaches_nothing() -> None:

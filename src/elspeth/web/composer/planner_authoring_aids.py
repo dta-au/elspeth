@@ -39,10 +39,10 @@ from typing import Any, Final, NotRequired, Required, TypedDict, cast, get_args
 from pydantic import JsonValue
 from rfc8785 import CanonicalizationError
 
-from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields
+from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
-from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
+from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability, WebConfigAuthority
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.value_source import get_catalog_values
 from elspeth.plugins.infrastructure.manager import untrusted_content_transform_names
@@ -68,9 +68,18 @@ from elspeth.web.composer._schema_response_grammar import (
     SchemaKeywordInvalid,
     validate_json_schema_scalar,
 )
+from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError
 from elspeth.web.composer.error_codes import REQUIRED_CONTROL_MODE_FACT, required_control_repair
 from elspeth.web.composer.plugin_policy_disclosure import ProhibitedPluginDisclosure, prohibited_plugin_section
-from elspeth.web.composer.tools._generation_schema_response import PluginSchemaSnapshot
+from elspeth.web.composer.tools._generation_schema_response import (
+    PLUGIN_SCHEMA_PROMISED_FIELDS,
+    MalformedSchemaSecretRequirementsError,
+    PluginSchemaSnapshot,
+    SchemaSecretRequirement,
+    SchemaSecretRequirementWire,
+    read_schema_secret_requirements_wire,
+    valid_aggregation_output_modes,
+)
 from elspeth.web.composer.tools.generation import get_expression_grammar
 
 # The registered shield-review constants are the contract's single source of
@@ -83,6 +92,7 @@ from elspeth.web.interpretation_state import (
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
     REGISTERED_PIPELINE_DECISION_USER_TERMS,
+    EarlierReleasePlannerContractError,
 )
 from elspeth.web.provider_config_policy import WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS
 
@@ -156,6 +166,9 @@ class _SchemaContractEvidenceEntry(TypedDict):
     json_schema: dict[str, object]
     knob_schema: dict[str, object]
     aggregation_output_modes: list[str]
+    usage_when_not_to_use: str | None
+    web_config_authority: str
+    secret_requirements: list[SchemaSecretRequirementWire]
 
 
 class _SchemaContractEvidenceOmission(TypedDict):
@@ -1220,11 +1233,22 @@ class PlannerPluginContract:
     knob_schema: Mapping[str, object]
     composer_hints: tuple[ComposerHint, ...]
     aggregation_output_modes: tuple[str, ...] = ()
+    usage_when_not_to_use: str | None = None
+    web_config_authority: WebConfigAuthority = WebConfigAuthority.USER_CONFIGURABLE
+    secret_requirements: tuple[SchemaSecretRequirement, ...] = ()
 
     def __post_init__(self) -> None:
         if any(type(hint) is not ComposerHint for hint in self.composer_hints):
             raise TypeError("composer_hints must contain ComposerHint instances")
-        freeze_fields(self, "json_schema", "knob_schema", "composer_hints")
+        if type(self.aggregation_output_modes) is not tuple or any(type(mode) is not str for mode in self.aggregation_output_modes):
+            raise TypeError("aggregation_output_modes must be a tuple of strings")
+        if self.usage_when_not_to_use is not None and type(self.usage_when_not_to_use) is not str:
+            raise TypeError("usage_when_not_to_use must be a string or None")
+        if type(self.web_config_authority) is not WebConfigAuthority:
+            raise TypeError("web_config_authority must be a WebConfigAuthority")
+        if any(type(requirement) is not SchemaSecretRequirement for requirement in self.secret_requirements):
+            raise TypeError("secret_requirements must contain SchemaSecretRequirement instances")
+        freeze_fields(self, "json_schema", "knob_schema", "composer_hints", "secret_requirements")
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1234,42 +1258,84 @@ class PlannerPluginContract:
             "knob_schema": deep_thaw(self.knob_schema),
             "composer_hints": [hint.to_wire() for hint in self.composer_hints],
             "aggregation_output_modes": list(self.aggregation_output_modes),
+            "usage_when_not_to_use": self.usage_when_not_to_use,
+            "web_config_authority": self.web_config_authority.value,
+            "secret_requirements": [item.to_wire() for item in self.secret_requirements],
         }
+
+
+_PREVIOUS_PLANNER_PLUGIN_CONTRACT_FIELDS: Final = frozenset(
+    {"plugin_id", "schema_hash", "json_schema", "knob_schema", "composer_hints", "aggregation_output_modes"}
+)
+_PLANNER_PLUGIN_CONTRACT_FIELDS: Final = frozenset(("plugin_id", "schema_hash", *PLUGIN_SCHEMA_PROMISED_FIELDS))
+
+
+def _read_shared_planner_contract_fields(
+    value: dict[str, JsonValue],
+) -> tuple[str, str, dict[str, JsonValue], dict[str, JsonValue], tuple[ComposerHint, ...], tuple[str, ...]]:
+    plugin_id = value["plugin_id"]
+    schema_hash = value["schema_hash"]
+    json_schema = value["json_schema"]
+    knob_schema = value["knob_schema"]
+    raw_hints = value["composer_hints"]
+    raw_modes = value["aggregation_output_modes"]
+    if (
+        type(plugin_id) is not str
+        or type(schema_hash) is not str
+        or type(json_schema) is not dict
+        or type(knob_schema) is not dict
+        or type(raw_hints) is not list
+        or type(raw_modes) is not list
+    ):
+        raise CorruptDiscoveryResultError("planner plugin contract has invalid fields")
+    mode_names: list[str] = []
+    for mode in raw_modes:
+        if type(mode) is not str:
+            raise CorruptDiscoveryResultError("planner plugin contract has invalid fields")
+        mode_names.append(mode)
+    modes = tuple(mode_names)
+    if not valid_aggregation_output_modes(plugin_id.partition("/")[0], modes):
+        raise CorruptDiscoveryResultError("planner plugin contract has invalid aggregation output modes")
+    try:
+        hints = tuple(admit_composer_hint(hint) for hint in raw_hints)
+    except (TypeError, ValueError) as exc:
+        raise CorruptDiscoveryResultError("planner plugin contract has invalid fields") from exc
+    return plugin_id, schema_hash, json_schema, knob_schema, hints, modes
 
 
 def read_planner_plugin_contract_wire(value: JsonValue) -> PlannerPluginContract:
     """Read exactly the JSON form emitted by PlannerPluginContract."""
-    if type(value) is not dict or set(value) != {
-        "plugin_id",
-        "schema_hash",
-        "json_schema",
-        "knob_schema",
-        "composer_hints",
-        "aggregation_output_modes",
-    }:
-        raise ValueError("planner plugin contract has an invalid wire shape")
-    if (
-        type(value["plugin_id"]) is not str
-        or type(value["schema_hash"]) is not str
-        or type(value["json_schema"]) is not dict
-        or type(value["knob_schema"]) is not dict
-        or type(value["composer_hints"]) is not list
-        or type(value["aggregation_output_modes"]) is not list
-    ):
-        raise ValueError("planner plugin contract has invalid fields")
-    modes: list[str] = []
-    for mode in value["aggregation_output_modes"]:
-        if type(mode) is not str:
-            raise ValueError("planner plugin contract has invalid fields")
-        modes.append(mode)
-    hints = tuple(admit_composer_hint(hint) for hint in value["composer_hints"])
+    if type(value) is not dict:
+        raise CorruptDiscoveryResultError("planner plugin contract has an invalid wire shape")
+    keys = set(value)
+    if keys == _PREVIOUS_PLANNER_PLUGIN_CONTRACT_FIELDS:
+        _read_shared_planner_contract_fields(value)
+        raise EarlierReleasePlannerContractError("Stored planner plugin contract uses the earlier release's wire shape")
+    if keys != _PLANNER_PLUGIN_CONTRACT_FIELDS:
+        raise CorruptDiscoveryResultError("planner plugin contract has an invalid wire shape")
+    usage = value["usage_when_not_to_use"]
+    authority = value["web_config_authority"]
+    if (usage is not None and type(usage) is not str) or type(authority) is not str:
+        raise CorruptDiscoveryResultError("planner plugin contract has invalid fields")
+    plugin_id, schema_hash, json_schema, knob_schema, hints, modes = _read_shared_planner_contract_fields(value)
+    try:
+        web_config_authority = WebConfigAuthority(authority)
+    except ValueError as exc:
+        raise CorruptDiscoveryResultError("planner plugin contract has invalid fields") from exc
+    try:
+        secret_requirements = read_schema_secret_requirements_wire(value["secret_requirements"])
+    except MalformedSchemaSecretRequirementsError as exc:
+        raise CorruptDiscoveryResultError("planner plugin contract has invalid fields") from exc
     return PlannerPluginContract(
-        plugin_id=value["plugin_id"],
-        schema_hash=value["schema_hash"],
-        json_schema=value["json_schema"],
-        knob_schema=value["knob_schema"],
+        plugin_id=plugin_id,
+        schema_hash=schema_hash,
+        json_schema=json_schema,
+        knob_schema=knob_schema,
         composer_hints=hints,
-        aggregation_output_modes=tuple(modes),
+        aggregation_output_modes=modes,
+        usage_when_not_to_use=usage,
+        web_config_authority=web_config_authority,
+        secret_requirements=secret_requirements,
     )
 
 
@@ -1278,7 +1344,15 @@ def planner_plugin_contract(schema: PluginSchemaInfo) -> PlannerPluginContract:
     if type(schema) is not PluginSchemaInfo:
         raise TypeError("schema must be an admitted PluginSchemaInfo")
     return _planner_plugin_contract(
-        schema.plugin_type, schema.name, schema.json_schema, schema.knob_schema, schema.composer_hints, schema.aggregation_output_modes
+        schema.plugin_type,
+        schema.name,
+        schema.json_schema,
+        schema.knob_schema,
+        schema.composer_hints,
+        schema.aggregation_output_modes,
+        schema.usage_when_not_to_use,
+        schema.web_config_authority,
+        tuple(SchemaSecretRequirement(item.field, item.candidates) for item in schema.secret_requirements),
     )
 
 
@@ -1293,6 +1367,9 @@ def planner_plugin_contract_from_snapshot(schema: PluginSchemaSnapshot) -> Plann
         schema.knob_schema.to_wire(),
         schema.composer_hints,
         schema.aggregation_output_modes,
+        schema.usage_when_not_to_use,
+        schema.web_config_authority,
+        schema.secret_requirements,
     )
 
 
@@ -1302,7 +1379,10 @@ def _planner_plugin_contract(
     raw_json_schema: Mapping[str, object],
     raw_knob_schema: Mapping[str, object],
     composer_hints: tuple[ComposerHint, ...],
-    aggregation_output_modes: tuple[str, ...] = (),
+    aggregation_output_modes: tuple[str, ...],
+    usage_when_not_to_use: str | None,
+    web_config_authority: WebConfigAuthority,
+    secret_requirements: tuple[SchemaSecretRequirement, ...],
 ) -> PlannerPluginContract:
     _assert_projection_input_bounds(raw_json_schema)
     _assert_projection_input_bounds(raw_knob_schema)
@@ -1312,28 +1392,33 @@ def _planner_plugin_contract(
     knob_schema = _contract_knob_schema(raw_knob_schema)
     if type(json_schema) is bool:
         raise _SchemaContractProjectionUnsupported
-    projected = {
-        "plugin_id": f"{plugin_type}/{name}",
-        "json_schema": json_schema,
-        "knob_schema": knob_schema,
-        "composer_hints": [hint.to_wire() for hint in composer_hints],
-        "aggregation_output_modes": list(aggregation_output_modes),
-    }
+    contract_shape = {"json_schema": json_schema, "knob_schema": knob_schema, "aggregation_output_modes": list(aggregation_output_modes)}
+    try:
+        schema_hash = stable_hash(contract_shape)
+    except (CanonicalizationError, TypeError, ValueError) as exc:
+        raise _SchemaContractProjectionUnsupported from exc
+    # Construction checks owned types; a failure there is a code defect and
+    # must propagate, not read as an unsupported projection.
+    contract = PlannerPluginContract(
+        plugin_id=f"{plugin_type}/{name}",
+        schema_hash=schema_hash,
+        json_schema=json_schema,
+        knob_schema=knob_schema,
+        composer_hints=composer_hints,
+        aggregation_output_modes=aggregation_output_modes,
+        usage_when_not_to_use=usage_when_not_to_use,
+        web_config_authority=web_config_authority,
+        secret_requirements=secret_requirements,
+    )
+    projected = contract.to_dict()
+    del projected["schema_hash"]
     try:
         projected_size = len(canonical_json(projected).encode("utf-8"))
     except (CanonicalizationError, TypeError, ValueError) as exc:
         raise _SchemaContractProjectionUnsupported from exc
     if projected_size > _PLANNER_CONTRACT_MAX_CANONICAL_BYTES:
         raise _SchemaContractProjectionUnsupported
-    contract_shape = {"json_schema": json_schema, "knob_schema": knob_schema, "aggregation_output_modes": list(aggregation_output_modes)}
-    return PlannerPluginContract(
-        plugin_id=f"{plugin_type}/{name}",
-        schema_hash=stable_hash(contract_shape),
-        json_schema=deep_freeze(json_schema),
-        knob_schema=deep_freeze(knob_schema),
-        composer_hints=tuple(composer_hints),
-        aggregation_output_modes=tuple(aggregation_output_modes),
-    )
+    return contract
 
 
 @trust_boundary(
@@ -1718,6 +1803,9 @@ def build_schema_contract_evidence(
             "json_schema": json_schema,
             "knob_schema": knob_schema,
             "aggregation_output_modes": list(projected_contract.aggregation_output_modes),
+            "usage_when_not_to_use": projected_contract.usage_when_not_to_use,
+            "web_config_authority": projected_contract.web_config_authority.value,
+            "secret_requirements": [item.to_wire() for item in projected_contract.secret_requirements],
         }
         prospective = _schema_evidence_envelope(
             policy_hash=snapshot.policy_hash,
