@@ -2,12 +2,14 @@
 
 import json
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from sqlalchemy import Connection, Insert, Table, Update, event, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH
@@ -24,6 +26,28 @@ from tests.unit.core.payload_ledger.provisioning_cases import DIGEST, NAMESPACE,
 def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
     with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}") as db:
         yield db
+
+
+@pytest.fixture
+def ignore_decision_insert(ledger_db: LandscapeDB) -> None:
+    with ledger_db.write_connection() as conn:
+        conn.exec_driver_sql(
+            "CREATE TRIGGER ignore_decision BEFORE INSERT ON payload_audit_events "
+            "WHEN NEW.event_kind = 'DECISION' BEGIN SELECT RAISE(IGNORE); END"
+        )
+
+
+class _Text(str):
+    """A string subclass with the same character content as a valid scalar."""
+
+
+@dataclass(frozen=True)
+class _Scalars:
+    byte_receipt: str = "receipt"
+    protection_hint: int = 1
+    sha256: str = DIGEST
+    operation_id: str = "operation"
+    actor_id: str = "writer"
 
 
 def _writes(conn: Connection) -> list[str]:
@@ -69,7 +93,7 @@ def _apply(
         sha256=sha256,
         expected=None if prior is None else DigestVersion(prior, incarnation),
         state=state,
-        byte_receipt="receipt-23" if prior is State.ACTIVE else None,
+        byte_receipt="receipt-23" if prior is State.ACTIVE and state is State.ACTIVE else None,
         protection_hint=1,
         operation_id="operation-57",
         actor_id=actor_id,
@@ -102,6 +126,107 @@ def _assert_decision(conn: Connection, prior: State | None, incarnation: int, re
 
 
 class TransitionCases:
+    @pytest.mark.parametrize(
+        "invalid",
+        [
+            pytest.param(_Scalars(byte_receipt=cast(str, 123)), id="receipt-int"),
+            pytest.param(_Scalars(byte_receipt=_Text("receipt")), id="receipt-subclass"),
+            pytest.param(_Scalars(byte_receipt=""), id="receipt-empty"),
+            pytest.param(_Scalars(byte_receipt="r" * 65), id="receipt-long"),
+            pytest.param(_Scalars(protection_hint=True), id="hint-bool"),
+            pytest.param(_Scalars(protection_hint=2), id="hint-two"),
+            pytest.param(_Scalars(sha256=_Text(DIGEST)), id="sha-subclass"),
+            pytest.param(_Scalars(sha256=DIGEST.upper()), id="sha-uppercase"),
+            pytest.param(_Scalars(sha256="g" * 64), id="sha-nonhex"),
+            pytest.param(_Scalars(sha256="a" * 63), id="sha-short"),
+            pytest.param(_Scalars(sha256="a" * 65), id="sha-long"),
+            pytest.param(_Scalars(operation_id=_Text("operation")), id="operation-subclass"),
+            pytest.param(_Scalars(operation_id=""), id="operation-empty"),
+            pytest.param(_Scalars(operation_id="o" * 129), id="operation-long"),
+            pytest.param(_Scalars(actor_id=_Text("writer")), id="actor-subclass"),
+            pytest.param(_Scalars(actor_id=""), id="actor-empty"),
+            pytest.param(_Scalars(actor_id="w" * 129), id="actor-long"),
+        ],
+    )
+    def test_invalid_scalar(self, ledger_db: LandscapeDB, tmp_path: Path, invalid: _Scalars) -> None:
+        """Prove typed refusal before DML for each input independently, without relying on database coercion."""
+        from elspeth.core.payload_ledger.transitions import DigestVersion, PayloadTransitionError, transition_digest
+
+        binding = _prepare(ledger_db, tmp_path / "payloads", State.ACTIVE)
+        with ledger_db.write_connection() as conn:
+            writes = _writes(conn)
+            refusal = None
+            try:
+                transition_digest(
+                    conn,
+                    binding,
+                    sha256=invalid.sha256,
+                    expected=DigestVersion(State.ACTIVE, 7),
+                    state=State.ACTIVE,
+                    byte_receipt=invalid.byte_receipt,
+                    protection_hint=invalid.protection_hint,
+                    operation_id=invalid.operation_id,
+                    actor_id=invalid.actor_id,
+                )
+            except (PayloadTransitionError, DBAPIError) as exc:
+                refusal = exc
+            assert writes == []
+            assert type(refusal) is PayloadTransitionError
+        _assert_unchanged(ledger_db, binding, State.ACTIVE)
+
+    def test_matching_fields_require_payload_binding(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """Prove matching READY fields alone are refused before DML, without testing a change of registration."""
+        from elspeth.core.payload_ledger.transitions import PayloadTransitionError
+
+        binding = _prepare(ledger_db, tmp_path / "payloads", State.ACTIVE)
+        other = SimpleNamespace(namespace=binding.namespace, store_id=binding.store_id, root_id=binding.root_id)
+        with ledger_db.write_connection() as conn:
+            writes = _writes(conn)
+            with pytest.raises(PayloadTransitionError) as error:
+                _apply(conn, cast(PayloadBinding, other), State.ACTIVE)
+            assert type(error.value) is PayloadTransitionError
+            assert writes == []
+        _assert_unchanged(ledger_db, binding, State.ACTIVE)
+
+    @pytest.mark.parametrize("hint", [0, 1])
+    def test_stored_decision_scalars(self, ledger_db: LandscapeDB, tmp_path: Path, hint: int) -> None:
+        """POSITIVE CONTROL for stored values and JSON scalar types at the text limits, without proving byte durability."""
+        from elspeth.core.payload_ledger.transitions import DigestVersion, transition_digest
+
+        binding = _prepare(ledger_db, tmp_path / "payloads", State.ACTIVE)
+        receipt, operation, actor = "é" * 64, "o" * 128, "w" * 128
+        with ledger_db.write_connection() as conn:
+            transition_digest(
+                conn,
+                binding,
+                sha256=DIGEST,
+                expected=DigestVersion(State.ACTIVE, 7),
+                state=State.ACTIVE,
+                byte_receipt=receipt,
+                protection_hint=hint,
+                operation_id=operation,
+                actor_id=actor,
+            )
+        with ledger_db.connection() as conn:
+            row = conn.execute(select(digests)).one()
+            decision = conn.execute(select(events)).one()
+        assert row == (NAMESPACE, DIGEST, "ACTIVE", 7, receipt, hint)
+        assert (decision.namespace, decision.sha256) == (row.namespace, row.sha256)
+        assert (decision.event_kind, decision.operation_id, decision.actor_id) == ("DECISION", operation, actor)
+        evidence = json.loads(decision.evidence_json)
+        assert evidence == {
+            "prior_state": "ACTIVE",
+            "prior_incarnation": 7,
+            "state": row.state,
+            "incarnation": row.incarnation,
+            "byte_receipt": row.byte_receipt,
+            "protection_hint": row.protection_hint,
+        }
+        assert type(evidence["prior_state"]) is type(evidence["state"]) is type(row.state) is str
+        assert type(evidence["prior_incarnation"]) is type(evidence["incarnation"]) is type(row.incarnation) is int
+        assert type(evidence["byte_receipt"]) is type(row.byte_receipt) is str
+        assert type(evidence["protection_hint"]) is type(row.protection_hint) is int
+
     @pytest.mark.parametrize(
         ("prior", "incarnation", "receipt"),
         [
@@ -234,14 +359,59 @@ class TransitionCases:
         _assert_unchanged(ledger_db, binding, None)
 
     def test_decision_refusal(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        """Prove a handled decision failure rolls back the digest, without simulating a lost commit acknowledgement."""
+        """Prove a handled decision failure preserves surrounding caller writes, without simulating a lost commit acknowledgement."""
+        binding = _prepare(ledger_db, tmp_path / "payloads", State.ACTIVE)
+        before, after = "b" * 64, "c" * 64
+        with ledger_db.write_connection() as conn:
+            # A test-local constraint makes only the middle decision conflict.
+            conn.exec_driver_sql("CREATE UNIQUE INDEX one_decision_per_actor ON payload_audit_events (actor_id)")
+            _apply(conn, binding, None, sha256=before)
+            writes = _writes(conn)
+            with pytest.raises(IntegrityError) as error:
+                _apply(conn, binding, State.ACTIVE)
+            assert type(error.value) is IntegrityError
+            assert writes == ["update payload_digests", "insert payload_audit_events"]
+            assert conn.in_transaction()
+            _apply(conn, binding, None, sha256=after, actor_id="writer-24")
+        with ledger_db.connection() as conn:
+            assert set(conn.execute(select(digests)).tuples()) == {
+                (NAMESPACE, before, "ACTIVE", 1, None, 1),
+                (NAMESPACE, DIGEST, "ACTIVE", 7, None, 0),
+                (NAMESPACE, after, "ACTIVE", 1, None, 1),
+            }
+            assert conn.execute(select(events.c.sha256, events.c.actor_id).order_by(events.c.sha256)).tuples().all() == [
+                (before, "writer-23"),
+                (after, "writer-24"),
+            ]
+        assert_ready(ledger_db, binding.root, binding)
+
+    @pytest.mark.usefixtures("ignore_decision_insert")
+    def test_zero_decisions(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """NEGATIVE CONTROL for rollback on a zero-row decision insert, without a database exception."""
+        from elspeth.core.payload_ledger.transitions import PayloadTransitionError
+
         binding = _prepare(ledger_db, tmp_path / "payloads", State.ACTIVE)
         with ledger_db.write_connection() as conn:
             writes = _writes(conn)
-            with pytest.raises(IntegrityError) as error:
-                _apply(conn, binding, State.ACTIVE, actor_id="")
-            assert type(error.value) is IntegrityError
+            with pytest.raises(PayloadTransitionError) as error:
+                _apply(conn, binding, State.ACTIVE)
+            assert type(error.value) is PayloadTransitionError
             assert writes == ["update payload_digests", "insert payload_audit_events"]
+        _assert_unchanged(ledger_db, binding, State.ACTIVE)
+
+    def test_guard_refusal_through_transition(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """Prove a refused ACTIVE to DELETED update attempts no decision, without testing reservation authority."""
+        binding = _prepare(ledger_db, tmp_path / "payloads", State.ACTIVE)
+        with ledger_db.write_connection() as conn:
+            writes = _writes(conn)
+            refusal = None
+            try:
+                _apply(conn, binding, State.ACTIVE, state=State.DELETED)
+            except IntegrityError as exc:
+                refusal = exc
+            assert writes == ["update payload_digests"]
+            assert type(refusal) is IntegrityError
+            assert str(refusal.orig).splitlines()[0] == "payload_digests transition refused"
         _assert_unchanged(ledger_db, binding, State.ACTIVE)
 
     def test_caller_rollback(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:

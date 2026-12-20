@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -14,7 +15,7 @@ from elspeth.core.payload_ledger.binding import PayloadBinding, PayloadLedgerErr
 
 
 class PayloadTransitionError(PayloadLedgerError):
-    """The requested transition did not match exactly one digest version."""
+    """The transition inputs, digest write or decision did not meet the ledger contract."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,19 @@ def transition_digest(
     The caller supplies authority and owns commit. A savepoint keeps the pair
     atomic even if the caller handles an audit failure inside the transaction.
     """
+    if not isinstance(binding, PayloadBinding):
+        raise PayloadTransitionError("expected a payload binding")
+    # SQL and JSON must record the same scalar values and types.
+    if byte_receipt is not None and (type(byte_receipt) is not str or not 1 <= len(byte_receipt) <= 64):
+        raise PayloadTransitionError("invalid payload byte receipt")
+    if type(protection_hint) is not int or protection_hint not in (0, 1):
+        raise PayloadTransitionError("invalid payload protection hint")
+    if type(sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", sha256) is None:
+        raise PayloadTransitionError("invalid payload digest")
+    for field, value in (("operation_id", operation_id), ("actor_id", actor_id)):
+        if type(value) is not str or not 1 <= len(value) <= 128:
+            raise PayloadTransitionError(f"invalid payload {field}")
+
     recheck_payload_binding(conn, binding)
     if expected is not None and not isinstance(expected, DigestVersion):
         raise PayloadTransitionError("expected a payload digest version")

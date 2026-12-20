@@ -93,6 +93,7 @@ class DigestStateGraphCases:
             pytest.param(_HELD, _ACTIVE, id="return-clear"),
             pytest.param(_RESERVED, _RECEIPTED, id="return-add"),
             pytest.param(_HELD, Row("DELETED", byte_receipt="original"), id="settle-retain"),
+            pytest.param(_RECEIPTED, Row("DELETING", byte_receipt="new"), id="reserve-change"),
             pytest.param(_RECEIPTED, _RESERVED, id="reserve-clear"),
             pytest.param(_ACTIVE, _HELD, id="reserve-add"),
             pytest.param(_DELETED, _HELD, id="reserve-deleted-add"),

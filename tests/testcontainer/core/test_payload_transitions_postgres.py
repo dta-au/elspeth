@@ -34,6 +34,16 @@ def ledger_db(postgres_url: str) -> Iterator[LandscapeDB]:
         yield db
 
 
+@pytest.fixture
+def ignore_decision_insert(ledger_db: LandscapeDB) -> None:
+    with ledger_db.write_connection() as conn:
+        conn.exec_driver_sql("CREATE FUNCTION skip_decision() RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql")
+        conn.exec_driver_sql(
+            "CREATE TRIGGER ignore_decision BEFORE INSERT ON payload_audit_events "
+            "FOR EACH ROW WHEN (NEW.event_kind = 'DECISION') EXECUTE FUNCTION skip_decision()"
+        )
+
+
 class TestPostgresDigestStateGraph(DigestStateGraphCases):
     """Exercise the digest guard on PostgreSQL."""
 
