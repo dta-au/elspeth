@@ -17,7 +17,8 @@ nothing about its subject. It pins four facts:
    ``getattr(..., "delete")``), except a route decorator such as
    ``@router.delete(...)``, is pinned as an exact set. A new site anywhere goes
    red and must be reviewed; only database-table and session-manager deletes
-   join the set.
+   join the set. A companion inventory pins store capabilities, callbacks,
+   path operations, publication writers and Landscape text classifications.
 3. The private body's only reference in src is the call in
    ``PurgeManager.purge_payloads``, whose whole body is the refusal and then
    ``return self._purge_payloads_body(...)``. No other caller, alias or
@@ -38,7 +39,18 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
+from sqlalchemy import String
 from tests.helpers.tree_gate import iter_gate_sources
+from tests.unit.architecture.payload_purge_inventory import payload_sites
+from tests.unit.architecture.payload_purge_sites import (
+    EXPECTED_SITES,
+    EXPORT_REFERENCES,
+    OTHER_TEXT,
+    PARENT_REFERENCES,
+    RECOVERY_AND_MEMBER_DIGESTS,
+)
+
+from elspeth.core.landscape.schema import metadata
 
 SRC_ROOT = Path(__file__).resolve().parents[3] / "src"
 PACKAGE_ROOT = SRC_ROOT / "elspeth"
@@ -225,9 +237,9 @@ def cli_entry_is_only_the_refusal_and_its_report(function: ast.FunctionDef | ast
 def names_bind_only_to_the_availability_module(tree: ast.Module, names: frozenset[str]) -> bool:
     """Each name is imported once from the availability module at module level and bound nowhere else in the module."""
     imported: list[str] = []
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == ALLOWED_MODULE:
-            imported.extend(alias.name for alias in node.names if alias.name in names and alias.asname is None)
+    for statement in tree.body:
+        if isinstance(statement, ast.ImportFrom) and statement.level == 0 and statement.module == ALLOWED_MODULE:
+            imported.extend(alias.name for alias in statement.names if alias.name in names and alias.asname is None)
     if sorted(imported) != sorted(names):
         return False
     for node in ast.walk(tree):
@@ -396,13 +408,25 @@ def delete_sites(tree: ast.AST, module: str) -> Counter[tuple[str, str, str]]:
     return sites
 
 
+def _checked_delete_sites(tree: ast.Module, module: str) -> Counter[tuple[str, str, str]]:
+    expected = Counter(EXPECTED_SITES.get(module.removeprefix("elspeth/"), ()))
+    observed = payload_sites(tree)
+    assert observed == expected, (
+        f"Payload inventory changed in {module}. Review the capability and its operands. "
+        f"Added {dict(observed - expected)}, removed {dict(expected - observed)}"
+    )
+    return delete_sites(tree, module)
+
+
 def test_the_only_payload_store_delete_is_inside_the_private_purge_body() -> None:
+    """Pin the static deletion and payload inventory, without claiming dynamic dispatch coverage."""
     found: Counter[tuple[str, str, str]] = Counter()
-    scanned = 0
+    scanned: set[str] = set()
     for parsed in iter_gate_sources(PACKAGE_ROOT):
-        scanned += 1
-        found += delete_sites(parsed.tree, str(parsed.path.relative_to(SRC_ROOT)))
-    assert scanned > 500, f"the gate scanned only {scanned} modules; it is not measuring the tree"
+        scanned.add(parsed.path.relative_to(PACKAGE_ROOT).as_posix())
+        found += _checked_delete_sites(parsed.tree, parsed.path.relative_to(SRC_ROOT).as_posix())
+    assert len(scanned) > 500, f"the gate scanned only {len(scanned)} modules; it is not measuring the tree"
+    assert not EXPECTED_SITES.keys() - scanned, f"Missing payload inventory modules: {EXPECTED_SITES.keys() - scanned}"
     assert found[PAYLOAD_STORE_DELETE] == 1, "positive control: the purge manager's payload-store delete is seen"
     assert found == EXPECTED_DELETE_SITES, (
         "the set of .delete sites in src changed. Added: "
@@ -431,6 +455,154 @@ def test_the_delete_scan_sees_each_form(source: str, expected: tuple[str, str, s
 def test_the_delete_scan_ignores_route_decorators() -> None:
     source = "@router.delete('/x')\nasync def remove():\n    return None\n"
     assert delete_sites(ast.parse(source), "m.py") == Counter()
+
+
+def test_landscape_text_classification() -> None:
+    """Check live text-column membership and reference widths, without interpreting nested content."""
+    live = {
+        f"{table.name}.{column.name}": str(column.type)
+        for table in metadata.tables.values()
+        for column in table.columns
+        if isinstance(column.type, String)
+    }
+    classified = Counter(f"{table}.{name}" for table, names in OTHER_TEXT.items() for name in names)
+    for references in (PARENT_REFERENCES, RECOVERY_AND_MEMBER_DIGESTS, EXPORT_REFERENCES):
+        classified.update(references.keys())
+        assert {name: live[name] for name in references} == references
+    assert classified == Counter(live.keys())
+
+
+# Each snippet can also be appended verbatim to its named production module
+# in a disposable tree for a comparison with the original deletion gate.
+_PLANTS = (
+    ("core/payload_store.py", "def drop(root, name):\n    (root / name).unlink()", "filesystem", "(root / name).unlink()"),
+    (
+        "core/payload_store.py",
+        "from os import replace as install\ndef publish(source, target):\n    install(source, target)",
+        "filesystem",
+        "install(source, target)",
+    ),
+    (
+        "web/app.py",
+        "from elspeth.core.payload_store import FilesystemPayloadStore as Raw\ndef make(root):\n    return Raw(root)",
+        "construct",
+        "Raw(root)",
+    ),
+    (
+        "web/readiness.py",
+        "def check(directory):\n    (directory / '.another-probe').touch()",
+        "filesystem",
+        "(directory / '.another-probe').touch()",
+    ),
+    (
+        "web/execution/service.py",
+        "def defer(factory, submit):\n    submit(factory.payload_store.store)",
+        "store value",
+        "submit(factory.payload_store.store)",
+    ),
+    ("core/payload_store.py", "def create(path):\n    return path.open('xb')", "filesystem", "path.open('xb')"),
+    ("core/payload_store.py", "def move(path, other):\n    path.rename(other)", "filesystem", "path.rename(other)"),
+    ("core/payload_store.py", "def bind(path, other):\n    path.hardlink_to(other)", "filesystem", "path.hardlink_to(other)"),
+    ("core/payload_store.py", "import shutil as files\ndef clear(path):\n    files.rmtree(path)", "filesystem", "files.rmtree(path)"),
+    (
+        "web/blobs/service.py",
+        "def stage(payload_root):\n    return inline_custody_storage_path(payload_root, session_id='a', blob_id='b', filename='c')",
+        "argument",
+        "inline_custody_storage_path[0] = payload_root",
+    ),
+)
+
+
+@pytest.mark.parametrize(("path", "source", "kind", "expression"), _PLANTS)
+def test_payload_inventory_plant(path: str, source: str, kind: str, expression: str) -> None:
+    """Compare both source checks on an added site, without executing the planted operation."""
+    module = f"elspeth/{path}"
+    text = (PACKAGE_ROOT / path).read_text(encoding="utf-8")
+    original = ast.parse(text)
+    planted = ast.parse(f"{text}\n{source}\n")
+    assert delete_sites(planted, module) == _checked_delete_sites(original, module)
+    additions = payload_sites(planted) - payload_sites(original)
+    assert (kind, expression) in {(role, value) for _, role, value in additions}
+    with pytest.raises(AssertionError, match="Payload inventory changed"):
+        _checked_delete_sites(planted, module)
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after"),
+    [
+        ("web/readiness.py", '".readiness-probe-"', '".another-probe-"'),
+        ("core/payload_store.py", "os.unlink(path.name, dir_fd=dir_fd)", "os.unlink(path.name)"),
+        ("web/app.py", "payload_store=share_payload_store,", "payload_store=payload_store,"),
+        ("web/blobs/replacement.py", "os.unlink(path.name, dir_fd=directory_fd.session_fd)", "os.unlink(path.name, dir_fd=root_fd)"),
+    ],
+)
+def test_payload_operand_change(path: str, before: str, after: str) -> None:
+    """Require a change in operands to register even at constant site count, without resolving actual paths."""
+    text = (PACKAGE_ROOT / path).read_text(encoding="utf-8")
+    assert text.count(before) == 1
+    original = ast.parse(text)
+    changed = ast.parse(text.replace(before, after))
+    module = f"elspeth/{path}"
+    assert delete_sites(changed, module) == _checked_delete_sites(original, module)
+    assert payload_sites(original).total() == payload_sites(changed).total()
+    with pytest.raises(AssertionError, match="Payload inventory changed"):
+        _checked_delete_sites(changed, module)
+
+
+@pytest.mark.parametrize(
+    ("path", "scope", "kind", "expression"),
+    [
+        ("core/payload_store.py", "FilesystemPayloadStore.delete", "filesystem", "os.unlink(path.name, dir_fd=dir_fd)"),
+        ("web/readiness.py", "_probe_directory", "filesystem", "tempfile.mkstemp(prefix='.readiness-probe-', dir=directory)"),
+        (
+            "web/shareable_reviews/service.py",
+            "ShareableReviewService.mark_ready_for_review",
+            "store value",
+            "run_sync_in_worker(self._payload_store.store, frozen.content)",
+        ),
+        ("web/blobs/service.py", "_unlink_custody_file", "filesystem", "os.unlink(path.name, dir_fd=directory_fd)"),
+        (
+            "web/blobs/replacement.py",
+            "BlobReplacementCoordinator._remove",
+            "filesystem",
+            "os.unlink(path.name, dir_fd=directory_fd.session_fd)",
+        ),
+        (
+            "web/execution/outputs.py",
+            "load_run_outputs_from_db",
+            "route",
+            "_classify_storage_kind(fs_paths, data_dir, payload_root=payload_root)",
+        ),
+    ],
+)
+def test_payload_inventory_control(path: str, scope: str, kind: str, expression: str) -> None:
+    """Require a specific live expression to be seen and admitted, without asserting runtime authority."""
+    tree = ast.parse((PACKAGE_ROOT / path).read_text(encoding="utf-8"))
+    assert payload_sites(tree)[scope, kind, expression] == 1
+    assert _checked_delete_sites(tree, f"elspeth/{path}") == delete_sites(tree, f"elspeth/{path}")
+
+
+@pytest.mark.parametrize(
+    ("module", "method"),
+    [
+        ("blob_csv_expand", "retrieve_bounded"),
+        ("blob_json_expand", "retrieve_bounded"),
+        ("blob_text_expand", "retrieve_bounded"),
+        ("aws/textract_inline_analysis", "store"),
+        ("blob_fetch", "store"),
+        ("pdf_rasterize", "store"),
+        ("web_scrape", "store"),
+    ],
+)
+def test_payload_probe_control(module: str, method: str) -> None:
+    """Check the in-memory store methods and their direct effects, without running the surrounding probes."""
+    path = f"plugins/transforms/{module}.py"
+    tree = ast.parse((PACKAGE_ROOT / path).read_text(encoding="utf-8"))
+    sites = payload_sites(tree)
+    owners = [scope for scope, kind, value in sites.elements() if kind == "fake" and value.startswith(f"def {method}(")]
+    assert len(owners) == 1
+    assert not [key for key in sites if key[0].startswith(f"{owners[0]}.") and key[1].startswith("filesystem")]
+    assert _checked_delete_sites(tree, f"elspeth/{path}") == delete_sites(tree, f"elspeth/{path}")
 
 
 # -- fact 3: the private body is reached only from purge_payloads, after the refusal --
