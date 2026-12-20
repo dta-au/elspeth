@@ -48,6 +48,7 @@ from elspeth.core.payload_ledger.liveness import AdvisoryFallback
 from elspeth.core.payload_ledger.protection import PayloadProtectionError, quarantine_on
 from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
 from elspeth.core.payload_ledger.retirement import PayloadRetirementContradiction, retire_on, retirement_page_on
+from elspeth.core.retention.purge import _POLICY
 from tests.fixtures.landscape import make_factory, register_test_node
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.unit.core.payload_ledger.test_arbitration import limits, purge
@@ -226,8 +227,8 @@ def _recover(qualification: executor.PurgeQualification, *, reconcile: bool = Fa
     )
 
 
-def _connected(db: LandscapeDB, tmp_path: Path) -> tuple[PayloadBinding, tuple[str, ...], datetime]:
-    """Two actual source outputs depend on the same classification input."""
+def _connected(db: LandscapeDB, tmp_path: Path, *, outputs: int = 2) -> tuple[PayloadBinding, tuple[str, ...], datetime]:
+    """All source outputs depend on the same classification input."""
     store = active_run_payload(db, tmp_path / "payload", "run")
     token = store.authority.token
     assert token is not None
@@ -235,7 +236,7 @@ def _connected(db: LandscapeDB, tmp_path: Path) -> tuple[PayloadBinding, tuple[s
     register_test_node(factory.data_flow, store.run_id, "source", node_type=NodeType.SOURCE, plugin_name="loader")
     source = {"source_plugin": "loader"}
     refs = [stable_hash(source)]
-    for count in (2, 4):
+    for count in range(2, 2 * outputs + 1, 2):
         output = {"count": count}
         op = factory.execution.begin_operation("source", "source_load", coordination_token=token, input_data=source)
         factory.execution.complete_operation(op.operation_id, "completed", coordination_token=token, output_data=output, duration_ms=1)
@@ -582,24 +583,23 @@ class ExecutorCases:
     @pytest.mark.parametrize("when", ["before", "after"])
     def test_crossing_cutoff_reopens_only_for_disposition(self, ledger_db: LandscapeDB, tmp_path: Path, when: str) -> None:
         binding, (key,) = _retired(ledger_db, tmp_path, b"delayed")
-        policy = _policy()
         issue = effects.PayloadIssuer.issue
         dispatch = effects.PayloadIssuer.dispatch
         with patch.object(arbitration, "monotonic", return_value=100.0) as clock, patch.object(executor, "monotonic", clock):
 
             def issue_once(owner: effects.PayloadIssuer, row: issuance.Reservation, *, issuance_id: str) -> issuance.Issuance:
                 permit = issue(owner, row, issuance_id=issuance_id)
-                if when == "before":
-                    clock.return_value += policy.batch_seconds + 1
+                # Dispatch is permitted just inside the ten-second batch, never at expiry.
+                clock.return_value = 110.0 if when == "before" else 109.99
                 return permit
 
             def dispatch_once(owner: effects.PayloadIssuer, permit: issuance.Issuance) -> effects.DefinitiveOutcome:
                 outcome = dispatch(owner, permit)
-                clock.return_value += policy.batch_seconds + 1
+                clock.return_value = 110.0
                 return outcome
 
             with patch.object(effects.PayloadIssuer, "issue", issue_once), patch.object(effects.PayloadIssuer, "dispatch", dispatch_once):
-                result = _execute(ledger_db, binding, policy=policy)
+                result = _execute(ledger_db, binding, policy=_POLICY)
         assert result.stopped and result.closed
         assert result.dispositions[0].state == ("UNSENT" if when == "before" else "REMOVED")
         assert _file(binding, key).exists() is (when == "before")

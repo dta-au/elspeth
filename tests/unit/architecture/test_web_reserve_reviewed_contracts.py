@@ -1095,6 +1095,27 @@ def test_recovery_registration_admits_exactly_the_web_owner_and_guarded_standalo
 
 
 @pytest.mark.parametrize(
+    ("before", "after"),
+    (
+        ("from elspeth.web.managed_launch import admitted_web_settings", "from other import admitted_web_settings"),
+        ("admitted = admitted_web_settings(settings)", "admitted = settings"),
+        ("admitted = admitted_web_settings(settings)", "admitted = admitted_web_settings(None)"),
+        ("admitted = admitted_web_settings(settings)", "settings_from_env()\n    admitted = admitted_web_settings(settings)"),
+        ("admitted = admitted_web_settings(settings)", "threading.Event()\n    admitted = admitted_web_settings(settings)"),
+        ("settings_from_env() if admitted is None else admitted", "settings_from_env() if settings is None else settings"),
+        ("drain_seconds=resolved_settings.composer_async_drain_seconds", "drain_seconds=settings.composer_async_drain_seconds"),
+    ),
+)
+def test_recovery_registration_requires_managed_admission_before_settings_and_watchdog(before: str, after: str) -> None:
+    sources = _recovery_registration_sources()
+    app = "src/elspeth/web/app.py"
+    assert _recovery_contract_failures(sources) == []
+    assert sources[app].count(before) == 1
+    sources[app] = sources[app].replace(before, after)
+    assert _recovery_contract_failures(sources) == ["recovery caller complete executed producer/dominance/transfer contract changed"]
+
+
+@pytest.mark.parametrize(
     ("module", "body", "expected"),
     (
         pytest.param(

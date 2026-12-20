@@ -33,6 +33,11 @@ allowed_external_types:
   # The deployment service acquires the control directory lock, drives
   # enrollment and restore, and holds a service lease across shutdown.
   - "core/payload_ledger/activation:ActivationTarget"
+  - "core/payload_ledger/activation:ActiveDeployment"
+  # CLI display reads the ledger's in-process work queue and receipts.
+  # The ledger owns grouping, settlement and progress interpretation.
+  - "core/payload_ledger/discovery:PurgeProjection"
+  - "core/payload_ledger/executor:PurgePass"
   # Plugin bundle type shared between runtime construction, CLI, and web preflight
   - "plugins/infrastructure/runtime_factory:PluginBundle"
   # Application loading carries plugin-owned archived operational models into

@@ -28,6 +28,7 @@ from elspeth.core.payload_ledger.arbitration import PayloadDeadlineError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.liveness import AdvisoryFallback
 from elspeth.core.payload_ledger.protection import PayloadProtectionError
+from elspeth.core.retention.purge import _POLICY
 from tests.unit.core.payload_ledger.test_executor import _approval, _connected, _file, _policy
 from tests.unit.core.payload_ledger.test_store import _store
 from tests.unit.core.payload_ledger.test_store import sqlite_ledger as sqlite_ledger
@@ -76,27 +77,28 @@ def test_interrupted_disposition_requires_exact_readback(ledger_db: LandscapeDB,
         assert completed.complete and completed.physical_removals == len(keys) - 1 and not completed.absent
 
 
-@pytest.mark.parametrize("fallback", [False, True], ids=["exclusive", "db-only"])
-def test_closed_group_defers_only_unsettled_members_until_followup(ledger_db: LandscapeDB, tmp_path: Path, fallback: bool) -> None:
+@pytest.mark.parametrize(("fallback", "cap"), [(False, 10), (True, 2)], ids=["exclusive", "db-only"])
+def test_closed_group_defers_only_unsettled_members_until_followup(
+    ledger_db: LandscapeDB, tmp_path: Path, fallback: bool, cap: int
+) -> None:
     db = ledger_db
-    binding, keys, cutoff = _connected(db, tmp_path)
+    # One more member than the production batch allows, including the shared input.
+    binding, keys, cutoff = _connected(db, tmp_path, outputs=cap)
     content = {key: _file(binding, key).read_bytes() for key in keys}
     qualification = _approval(db, binding)
     limits = RunPayloadPolicy.for_storage(shared=False).limits
     writer = replace(_store(db, tmp_path), limits=limits)
-    cap = len(keys) - 1
-    policy = replace(_policy(), arbitration=replace(limits, batch_limit=len(keys) if fallback else cap, fallback_batch_limit=cap))
 
     def invoke() -> executor.PurgePass:
         unavailable = patch.object(fcntl, "flock", side_effect=OSError(errno.ENOSYS, "fixture unavailable"))
         with unavailable if fallback else nullcontext():
             result = executor.execute_purge_pass(
-                db, binding, max_batches=1, cutoff=cutoff, actor_id="operator", policy=policy, qualification=qualification
+                db, binding, max_batches=1, cutoff=cutoff, actor_id="operator", policy=_POLICY, qualification=qualification
             )
         (batch,) = result.batches
         assert batch.fallback is (AdvisoryFallback.FLOCK if fallback else None)
         assert not batch.unresolved and not batch.contention
-        assert batch.physical_removals <= cap
+        assert len(batch.dispositions) <= cap
         return result
 
     for _ in range(6):

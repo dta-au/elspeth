@@ -52,7 +52,6 @@ from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
 from elspeth.core.ids import generate_id
 from elspeth.core.logging import route_elspeth_logs_to_stderr
-from elspeth.core.retention.availability import PurgeUnavailableError, refuse_payload_purge
 from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
 from elspeth.core.template_materialization import TemplateFileError
@@ -547,7 +546,7 @@ def main(
     managed: bool = typer.Option(
         False,
         "--managed",
-        help="Use the enrolled deployment and operator environment for a single-process Web service.",
+        help="Use the enrolled deployment and operator environment.",
     ),
     env_file: Path | None = typer.Option(
         None,
@@ -576,8 +575,8 @@ def main(
     configure_logging(json_output=json_logs, level=log_level)
 
     if managed:
-        if ctx.invoked_subcommand != "web" or env_file is not None:
-            raise click.ClickException("Managed activation requires the web command without an environment file.")
+        if ctx.invoked_subcommand not in ("web", "purge") or env_file is not None:
+            raise click.ClickException("Managed activation requires web or purge without an environment file.")
     elif activation_configured():
         raise click.ClickException("Deployment activation requires --managed.")
 
@@ -2994,18 +2993,77 @@ def composer_users_bootstrap_admin(
     typer.echo(f"Bootstrapped admin {activated.record.username} ({activated.record.identity_id}) for {provider}:{subject}")
 
 
-@app.command(cls=ElspethCommand, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
-def purge() -> None:
-    """Payload purge is not available in this release.
+@app.command(cls=ElspethCommand)
+def purge(
+    ctx: typer.Context,
+    settings: Path = typer.Option(
+        ..., "--settings", exists=True, dir_okay=False, readable=True, help="Pipeline settings for this deployment."
+    ),
+    retention_days: int | None = typer.Option(None, "--retention-days", min=1, help="Override payload_store.retention_days."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview one page of eligible work without making changes."),
+    yes: bool = typer.Option(False, "--yes", help="Confirm removal without prompting."),
+) -> None:
+    """Retire expired payloads on an enrolled local deployment. Requires --managed before purge.
 
-    The command exits non-zero without reading settings or opening any store.
-    Stored payloads are kept, and payload_store.retention_days has no effect.
+    Pending work from earlier invocations keeps its original cutoff. Review the
+    audit before retrying an incomplete pass. Purged runs can lose replayability.
     """
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from elspeth.cli_helpers import resolve_audit_passphrase
+    from elspeth.cli_purge import report_preview, report_purge, stop_after_disposition
+    from elspeth.core.landscape import LandscapeDB
+    from elspeth.core.payload_store import FilesystemPayloadStore
+    from elspeth.core.retention.purge import PurgeManager
+    from elspeth.managed import activation_target
+
+    options = ctx.find_root().obj
+    if type(options) is not _LaunchOptions or not options.managed:
+        raise click.ClickException("Use elspeth --managed purge on the enrolled host.")
+    if yes and dry_run:
+        raise click.UsageError("Choose either --dry-run or --yes.")
     try:
-        refuse_payload_purge()
-    except PurgeUnavailableError as refusal:
-        typer.echo(f"Error: {refusal}", err=True)
-        raise typer.Exit(1) from refusal
+        target = activation_target()
+        with target.launch() as active:
+            config = load_settings(settings)
+            store = config.payload_store
+            if store.shared or store.backend != "filesystem":
+                raise click.ClickException("Managed purge requires local filesystem storage.")
+            days = store.retention_days if retention_days is None else retention_days
+            active.require_payload_root(store.base_path.expanduser())
+            url = config.landscape.url
+            passphrase = resolve_audit_passphrase(config.landscape)
+            active.verify_existing(landscape_url=url, passphrase=passphrase)
+            if active.has_web_stores:
+                from elspeth.web.managed_launch import admit_managed_web
+
+                admit_managed_web(active)
+            if not (dry_run or yes):
+                typer.confirm(
+                    f"Retire payloads older than {days} days and resume pending cleanup on {active.activation_id}? "
+                    "This can permanently prevent replay.",
+                    default=False,
+                    abort=True,
+                )
+            with LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=dry_run) as db:
+                binding = ready_binding(db, store)
+                manager = PurgeManager(db, FilesystemPayloadStore.open_existing(binding))
+                if dry_run:
+                    report_preview(manager.preview(target=target, retention_days=days))
+                    return
+                with stop_after_disposition() as stop:
+                    result = manager.purge_payloads(target=target, retention_days=days, actor_id="purge-" + generate_id(), stop=stop)
+                    report_purge(binding.root_id, result)
+                    if result.exit_code:
+                        raise typer.Exit(result.exit_code)
+    except PayloadLedgerError as exc:
+        _emit_payload_error(exc, "text")
+        raise typer.Exit(1) from exc
+    except (ValueError, OSError, SQLAlchemyError, yaml.YAMLError, YamlParserError, YamlScannerError) as exc:
+        # Settings and driver messages may contain database credentials.
+        raise click.ClickException(
+            f"Purge stopped ({type(exc).__name__}). Check the activation record, settings, stores and audit before retrying."
+        ) from exc
 
 
 def _execute_resume_with_instances(

@@ -1260,17 +1260,12 @@ _EXPECTED_SUBORDINATE_EDGE_SHA256 = "af7ec460a0ad37aa33bd9f8b914d45f3df4b3dbea40
 # each departing the follower: depart_worker ordinals 2 and 3 in join_run arrive.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # 398655945: 44/a980dd0f… -> 46/d7f7be08…; arrived 2, departed 0, moved 0.
-# Payload purge refusal: PurgeManager.purge_payloads now refuses and then calls the
-# private PurgeManager._purge_payloads_body, which holds the deletion logic unchanged
-# and is reached only after the refusal. Its two release_seat(coordination) calls,
-# ordinals 1 and 2, move from symbol purge_payloads to _purge_payloads_body; method,
-# receiver and ordinals are unchanged. 30/20ced1bf… -> 30/1c27e480…; nothing arrived
-# or departed. Measured by the gate's scanner against git archives of 7ae29fc119
-# (which reproduced the old pin) and the change.
 # Both startup failure routes now use the same release helper. Pin the
 # direct exception call and the ExitStack registration independently.
-_EXPECTED_COORDINATION_CALL_COUNT = 31
-_EXPECTED_COORDINATION_CALL_SHA256 = "26837cb56aa0cfbd4acacef3d1ead8817b8c16dee9815b33794f023d4270e057"
+# Retirement is now ledger-owned. The former manager's two release_seat
+# calls departed together with its export seat. No new callers arrived.
+_EXPECTED_COORDINATION_CALL_COUNT = 29
+_EXPECTED_COORDINATION_CALL_SHA256 = "635716512f8a3bec4151db0974e9cfd857be059bbf031f4615b64428baff1e30"
 _EXPECTED_INTERNAL_EDGE_COUNT = 93
 # QR (lane 5887): d1af3e66… -> the value below, 92 -> 93: the internal
 # insert_row_with_token_on edge moves from DataFlowRepository.create_quarantine_row_with_token
@@ -5841,8 +5836,8 @@ _PURGE_DRIVER = "src/elspeth/core/retention/purge.py"
 def _export_seat_routes_are_proven(units: tuple[SourceUnit, ...]) -> bool:
     """The renewal worker is reserved before the grant and joined before release.
 
-    A second, distinct caller currently owns the retention grade update.
-    Track that older route without granting any payload removal authority.
+    Only audit export can take an export seat. Retirement uses a qualified
+    ledger pass and must never acquire or renew that seat.
     """
     paths = {_EXPORT_DRIVER, _EXPORT_RENEWAL, _PURGE_DRIVER}
     watched = {"acquire_export_leadership", "renew_export_leadership"}
@@ -5856,7 +5851,6 @@ def _export_seat_routes_are_proven(units: tuple[SourceUnit, ...]) -> bool:
         [
             (_EXPORT_DRIVER, "resume_audit_export", "acquire_export_leadership", "factory.run_coordination"),
             (_EXPORT_RENEWAL, "ExportRenewal._run", "renew_export_leadership", "self._repository"),
-            (_PURGE_DRIVER, "PurgeManager._purge_payloads_body", "acquire_export_leadership", "coordination"),
         ]
     ):
         return False
@@ -5873,18 +5867,22 @@ def _export_seat_routes_are_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     for path, symbol, digest in (
         (_EXPORT_DRIVER, "resume_audit_export", "8d68f75beafee66e920a3ca57310845664e8e4255c141dc5856b9ce6a67c66aa"),
-        (_PURGE_DRIVER, "PurgeManager._purge_payloads_body", "d00105d69bb771d4ec5e4722675e682b3396b578860dd7000abf8100dec0c4e9"),
+        (_PURGE_DRIVER, "PurgeManager.purge_payloads", "c74273cee3403bd99a7c5db7ede5010f2b215bb11c47d6f207052a5363c2f154"),
     ):
         unit = next(unit for unit in selected if unit.path == path)
         owners = [node for node in ast.walk(unit.tree) if isinstance(node, ast.FunctionDef) and _symbol(node) == symbol]
         if len(owners) != 1 or hashlib.sha256(_finalization_recipe_dump(owners[0]).encode()).hexdigest() != digest:
             return False
-        dependencies = {"DEFAULT_RUN_LIVENESS_WINDOW_SECONDS": "elspeth.contracts.coordination.DEFAULT_RUN_LIVENESS_WINDOW_SECONDS"}
         if path == _EXPORT_DRIVER:
-            dependencies["ExportRenewal"] = "elspeth.engine.orchestrator.export_renewal.ExportRenewal"
-        if path == _PURGE_DRIVER:
-            dependencies["RunCoordinationRepository"] = "elspeth.core.landscape.run_coordination_repository.RunCoordinationRepository"
-            dependencies["mint_worker_id"] = "elspeth.contracts.coordination.mint_worker_id"
+            dependencies = {
+                "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS": "elspeth.contracts.coordination.DEFAULT_RUN_LIVENESS_WINDOW_SECONDS",
+                "ExportRenewal": "elspeth.engine.orchestrator.export_renewal.ExportRenewal",
+            }
+        else:
+            dependencies = {
+                "PurgeQualification": "elspeth.core.payload_ledger.executor.PurgeQualification",
+                "execute_purge_pass": "elspeth.core.payload_ledger.executor.execute_purge_pass",
+            }
         resolver = _resolver_for_unit(unit)
         for name, qualified in dependencies.items():
             reads = [
@@ -5943,8 +5941,9 @@ def test_export_seat_requires_exact_registration_renewal_and_join_before_release
         (_EXPORT_RENEWAL, "reserved=reserved", "reserved=None"),
         (_EXPORT_RENEWAL, "if reserved.connection.driver_connection is snapshot_driver:", "if False:"),
         (_EXPORT_RENEWAL, "self._confirmed = request", "self._confirmed = self._requested"),
-        (_PURGE_DRIVER, "worker_id=mint_worker_id(run_id)", "worker_id=mint_worker_id(other)"),
-        (_PURGE_DRIVER, "coordination.release_seat(token=authority)", "coordination.release_seat(token=other)"),
+        (_PURGE_DRIVER, "qualification=qualification", "qualification=None"),
+        (_PURGE_DRIVER, "return execute_purge_pass(", "return coordination.acquire_export_leadership("),
+        (_PURGE_DRIVER, "from elspeth.core.payload_ledger.executor import", "from foreign import"),
     ):
         assert not _export_seat_routes_are_proven(_finalization_mutate(units, path, before, after)), before
     for name in ("acquire_export_leadership", "renew_export_leadership"):
@@ -18817,6 +18816,7 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
         # class in a runtime container. Defaults and ordinary values still do.
         if reference not in {
             "elspeth.contracts.payload_identity.PayloadAssociation",
+            "elspeth.contracts.payload_identity.PayloadBinding",
             "elspeth.contracts.payload_identity.PayloadRunMode",
             "elspeth.contracts.payload_identity.PinMember",
             "elspeth.contracts.payload_admission.ClaimRequest",
@@ -18829,6 +18829,11 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
         if not isinstance(parent, ast.Subscript) or parent.slice is not node:
             return False
         declaration = next(_ancestors(parent), None)
+        # An iterator can yield the annotated tuple. Follow only enclosing
+        # type arguments, then require the same deferred declaration below.
+        while isinstance(declaration, ast.Subscript) and declaration.slice is parent:
+            parent = declaration
+            declaration = next(_ancestors(parent), None)
         if (
             isinstance(declaration, ast.BinOp)
             and declaration.left is parent
@@ -20308,14 +20313,20 @@ def test_finalization_binds_the_portable_contracts_at_their_definitions(finaliza
         (False, "x: tuple[PayloadObligation, ...]", False),
         (True, "x = tuple[PayloadObligation, ...]", False),
         (True, "x = (PayloadObligation, ...)", False),
+        (True, "def f() -> Iterator[tuple[PayloadBinding, str, datetime]]: pass", True),
+        (False, "def f() -> Iterator[tuple[PayloadBinding, str, datetime]]: pass", False),
+        (True, "def f(x=Iterator[tuple[PayloadBinding, str, datetime]]): pass", False),
+        (True, "x = Iterator[tuple[PayloadBinding, str, datetime]]", False),
+        (True, "x = (PayloadBinding, str, datetime)", False),
     ],
 )
 def test_only_postponed_payload_association_annotations_are_inert(future, statement, allowed):
     source = "from __future__ import annotations\n" if future else ""
-    source += "from elspeth.contracts.payload_identity import PayloadAssociation\n"
+    source += "from collections.abc import Iterator\n"
+    source += "from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding\n"
     source += "from elspeth.core.payload_ledger.publication import PayloadObligation\n" + statement
     unit = _parse_source("src/elspeth/consumer.py", source)
-    identity = _parse_source("src/elspeth/contracts/payload_identity.py", "class PayloadAssociation: pass")
+    identity = _parse_source("src/elspeth/contracts/payload_identity.py", "class PayloadAssociation: pass\nclass PayloadBinding: pass")
     publication = _parse_source(f"{_PAYLOAD_LEDGER_PREFIX}publication.py", "class PayloadObligation: pass")
     problems = _deadline_dependency_mutation_violations((unit, identity, publication), _DEADLINE_FINALIZATION_DEPENDENCIES)
     assert (not problems) is allowed, problems
@@ -28676,7 +28687,7 @@ def _payload_retirement_mark_is_proven(sources: Mapping[str, str]) -> bool:
     authority = f"{_PAYLOAD_LEDGER_PREFIX}authority.py"
     reviewed = {
         authority: _FINALIZATION_PAYLOAD_MODULES[authority],
-        retirement: "c2b25ad741c949f2c5ee7ea2ae16cf60dd52e703c1dfa4f9356309fb339dbda5",
+        retirement: "decc11eb555b8c8430ca8592f35c2620e3eb4b816989981fc6c1d7f54d18ae56",
     }
     if not reviewed.keys() <= sources.keys():
         return False
@@ -28709,7 +28720,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "7b50af66e5e69c4ec78c35aa9ab939c1661a832ba4702e5f2b88b571fbc4cffb"
+        "2469086b202d567eec90777c18d4c49fd61cf9f589e9c3e8f6c95124c7ee9177"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):
@@ -28758,6 +28769,12 @@ def test_payload_retirement_mark_requires_all_local_authority_checks() -> None:
         (retirement, "g.closed_at == h.retired_at", "g.closed_at != h.retired_at"),
         (retirement, "r.completed_at < cutoff", "r.completed_at <= cutoff"),
         (retirement, "_verify_current(conn, binding, candidate)", "_verify_current(other, binding, candidate)"),
+        (retirement, "except ValueError as exc:", "except Exception as exc:"),
+        (
+            retirement,
+            'raise AuditIntegrityError(f"Invalid reproducibility grade for run {candidate.holder.holder_id}") from exc',
+            "grade = None",
+        ),
         (retirement, "if changes or deadline is not None:", "if False:"),
         (retirement, "deadline is None or _utc(deadline) <= now", "deadline is None"),
         (retirement, "r.payloads_purged_at == run.payloads_purged_at", "True"),
@@ -28828,6 +28845,12 @@ def test_purge_executor_acquires_and_releases_its_terminal_seat_and_rechecks_the
         ("if not self._confirm_transfer(successor, proof):", "if False:"),
         ("issuance.confirm_reservation_on(conn, item) for item in reserved", "True for item in reserved"),
         ("r.disposition_id == close_id", "True"),
+        ("interrupted = self.request_id", "interrupted = other"),
+        ("isinstance(primary.__cause__, PayloadDeadlineError)", "True"),
+        ("and self.close is CloseState.CLOSED", "and True"),
+        ("self.settled[-1].issuance.issuance_id == interrupted", "True"),
+        ("self.settled[-1].disposition_id == self.disposition_id", "True"),
+        ("recorded = issuance.confirm_disposition_on(conn, permit,", "recorded = issuance.confirm_disposition_on(conn, other,"),
         ("self.qualification.qualify(scope)", "other"),
         ("LockMode.EXCLUSIVE", "LockMode.SHARED"),
         ("from functools import partial", "from foreign import partial"),

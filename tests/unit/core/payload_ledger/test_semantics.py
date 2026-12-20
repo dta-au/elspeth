@@ -15,6 +15,7 @@ from sqlalchemy import Column, Connection, MetaData, String, Table, Text, select
 
 from elspeth.contracts import CallStatus, CallType, Determinism, NodeStateStatus, NodeType
 from elspeth.contracts.call_data import RawCallPayload
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_admission import AuditOnlyAdmission
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadHolderKind, PayloadLedgerError
@@ -199,6 +200,19 @@ def _sources(writer: _Writer, *, hashed: bool) -> None:
 
 
 class SemanticCases:
+    @pytest.mark.parametrize("status", ["unknown-run-state", "running", "completed"])
+    def test_corrupt_lifecycle_stops_retirement_even_for_an_empty_run(self, ledger_db: LandscapeDB, tmp_path: Path, status: str) -> None:
+        context = staged(ledger_db, tmp_path, run_id="primary")
+        promoted(context)
+        binding = context.admission.binding
+        with _snapshot(ledger_db) as conn:
+            require_complete_on(conn, binding)
+        with ledger_db.write_connection() as conn:
+            completed = read_landscape_decision_time(conn) if status == "running" else None
+            conn.execute(runs.update().where(runs.c.run_id == "primary").values(status=status, completed_at=completed))
+        with _snapshot(ledger_db) as conn, pytest.raises(AuditIntegrityError, match=r"Invalid run status|completed_at"):
+            require_complete_on(conn, binding)
+
     def test_pre_group_contradiction_rechecks_owner_and_preserves_witness(
         self,
         ledger_db: LandscapeDB,

@@ -17,6 +17,7 @@ from sqlalchemy import ColumnElement, Connection, Row, Select, and_, or_, select
 from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stable_hash
 from elspeth.contracts.payload_identity import (
     HolderKey,
@@ -654,7 +655,10 @@ def _mark(
         if candidate.status is not None:
             raise PayloadRetirementError("Terminal RUN eligibility changed")
         return None, None
-    grade = None if run.reproducibility_grade is None else Grade(run.reproducibility_grade)
+    try:
+        grade = None if run.reproducibility_grade is None else Grade(run.reproducibility_grade)
+    except ValueError as exc:
+        raise AuditIntegrityError(f"Invalid reproducibility grade for run {candidate.holder.holder_id}") from exc
     after = _clamp(grade, critical)
     mark = now if run.payloads_purged_at is None else _utc(run.payloads_purged_at)
     changes = run.payloads_purged_at is None or grade != after

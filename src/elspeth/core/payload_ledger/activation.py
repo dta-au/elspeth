@@ -34,6 +34,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.core.payload_ledger import effects
 from elspeth.core.payload_ledger.binding import PayloadBindingError
+from elspeth.core.payload_ledger.durability import _require_local
 from elspeth.core.payload_ledger.provisioning import (
     PARENT_NAMESPACE,
     SHARE_NAMESPACE,
@@ -111,8 +112,10 @@ def _require_fresh_database(url: str) -> None:
         try:
             engine = create_engine(parse_database_url(url), hide_parameters=True)
             try:
-                if not database_target_is_empty(engine):
-                    raise ActivationError("Cold enrollment requires an empty PostgreSQL target")
+                with engine.connect() as conn:
+                    _require_local(conn)
+                    if not database_target_is_empty(conn):
+                        raise ActivationError("Cold enrollment requires an empty PostgreSQL target")
             finally:
                 engine.dispose()
         except SQLAlchemyError as exc:
@@ -467,6 +470,10 @@ class ActiveDeployment:
     def cold(self) -> bool:
         return self._record.state == "COLD"
 
+    @property
+    def has_web_stores(self) -> bool:
+        return self._record.stores.sessions is not None
+
     def require_current(self) -> None:
         if self.cold:
             if self._control is None or not self._control.provisioning or self._control.read() != self._record:
@@ -495,6 +502,15 @@ class ActiveDeployment:
     def require_payload_root(self, root: Path) -> None:
         if self._record.stores.payloads != str(root.resolve()):
             raise ActivationError("Wrong payload root for this deployment")
+
+    def require_open_database(self, db: LandscapeDB) -> None:
+        """Match the actual open handle, including its dedicated Web registration."""
+        self.require_current()
+        if self.cold:
+            raise ActivationError("Cold enrollment is incomplete")
+        self.require_landscape(db.connection_string)
+        if _existing_identity(db, self._record.stores) != self._record.identity:
+            raise ActivationError("Open Landscape does not belong to this deployment")
 
     def require_web(self, session_url: str, data_dir: Path, *, local_auth: bool) -> None:
         stores = self._record.stores

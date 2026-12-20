@@ -31,6 +31,7 @@ from sqlalchemy import (
 )
 
 from elspeth.contracts import NodeType, RoutingMode, RunStatus
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex
 from elspeth.contracts.payload_identity import (
     HolderKey,
@@ -42,6 +43,7 @@ from elspeth.contracts.payload_identity import (
     _check_version,
 )
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION
+from elspeth.core.landscape.model_loaders import validate_run_lifecycle_row
 from elspeth.core.landscape.schema import PayloadAttemptState, PayloadDigestState, PayloadHolderState, metadata
 from elspeth.core.landscape.schema import calls_table as calls
 from elspeth.core.landscape.schema import edges_table as edges
@@ -245,6 +247,11 @@ def _headers_on(conn: Connection) -> None:
     )
     with conn.execute(headers.execution_options(yield_per=_PAGE)) as records:
         for row in records:
+            try:
+                status = RunStatus(row.status)
+            except ValueError as exc:
+                raise AuditIntegrityError(f"Invalid run status {row.status!r} for run {row.run_id}") from exc
+            validate_run_lifecycle_row(row.run_id, status, row.completed_at)
             if row.payload_mode == PayloadRunMode.AUDIT_ONLY and row.payload_generation is None and row.payloads_purged_at is None:
                 continue
             if row.namespace != PARENT_NAMESPACE or row.reservation_id is None:

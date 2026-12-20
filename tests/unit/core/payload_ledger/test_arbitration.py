@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from contextvars import copy_context
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, timedelta
 from pathlib import Path
 from time import monotonic
 from unittest.mock import patch
@@ -19,7 +19,7 @@ from sqlalchemy import Connection, event, select
 from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
-from elspeth.contracts.payload_policy import ArbitrationLimits
+from elspeth.contracts.payload_policy import ArbitrationLimits, RunPayloadPolicy
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import payload_purge_intents_table as intents
@@ -191,15 +191,26 @@ class ArbitrationCases:
                 assert conn.scalar(select(intents.c.owner_id)) == "purger"
             original_flock(fd, operation)
 
-        with patch.object(fcntl, "flock", side_effect=check_ticket) as locked, purge(ledger_db, binding) as first:
+        policy = RunPayloadPolicy.for_storage(shared=False)
+        with ledger_db.connection() as conn:
+            start = read_landscape_decision_time(conn)
+        with (
+            patch.object(fcntl, "flock", side_effect=check_ticket) as locked,
+            patch.object(arbitration, "read_landscape_decision_time", return_value=start),
+            patch.object(arbitration, "monotonic", return_value=monotonic()),
+            patch.object(arbitration, "liveness_lock", wraps=liveness_lock) as lock,
+            arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=policy.limits, deadline=policy.deadline(), owner_id="purger") as first,
+        ):
             assert locked.called
+            assert lock.call_args.kwargs["budget_seconds"] == pytest.approx(0.3)
             assert first.ticket is not None
             assert first.ticket.ticket == 1
             assert first.batch_limit == limits().batch_limit
             with ledger_db.connection() as conn:
                 row = conn.execute(select(intents)).one()
                 assert row.owner_id == "purger"
-                assert row.expires_at < row.cooldown_until
+                assert row.expires_at.replace(tzinfo=UTC) == start + timedelta(seconds=10)
+                assert row.cooldown_until - row.expires_at == timedelta(seconds=5)
         with ledger_db.connection() as conn:
             now = read_landscape_decision_time(conn)
             assert conn.scalar(select(intents.c.ticket).where(intents.c.expires_at <= now)) == 1
@@ -258,15 +269,16 @@ class ArbitrationCases:
         def advance(seconds: float) -> None:
             clock[0] += seconds
 
+        policy = RunPayloadPolicy.for_storage(shared=False)
         with (
             patch.object(arbitration, "monotonic", side_effect=lambda: clock[0]),
             patch.object(arbitration, "sleep", side_effect=advance) as delay,
             patch.object(arbitration, "liveness_lock", wraps=liveness_lock) as lock,
-            writer(ledger_db, binding) as scope,
+            arbitrate(ledger_db, binding, LockMode.SHARED, limits=policy.limits, deadline=policy.deadline()) as scope,
         ):
             assert delay.called is active
-            assert lock.call_args.kwargs["budget_seconds"] == pytest.approx(0 if active else limits().writer_advisory_seconds, abs=1e-6)
-            assert scope.advisory_seconds == pytest.approx(limits().writer_advisory_seconds if active else 0)
+            assert lock.call_args.kwargs["budget_seconds"] == pytest.approx(0 if active else 0.12, abs=1e-6)
+            assert scope.advisory_seconds == pytest.approx(0.12 if active else 0)
             with scope.transaction() as conn:
                 assert conn.in_transaction()
 

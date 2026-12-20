@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from elspeth.core.payload_ledger.activation import ActivationError
+from elspeth.core.payload_ledger.activation import ActivationError, ActiveDeployment
 from elspeth.managed import activation_configured, activation_target
 from elspeth.web.config import WebSettings, settings_from_env
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
@@ -17,24 +17,29 @@ from elspeth.web.local_store_admission import admit_local_stores
 _launch: ContextVar[WebSettings | None] = ContextVar("web_launch", default=None)
 
 
+def admit_managed_web(active: ActiveDeployment) -> WebSettings:
+    """Check all current Web stores together, including for offline maintenance."""
+    settings = settings_from_env()
+    if (
+        settings.deployment_target != "linux-systemd"
+        or settings.deployment_state_mode != "sqlite-single"
+        or resolve_deployment_state_mode(settings) != "sqlite-single"
+    ):
+        raise ActivationError("Managed Web requires a local SQLite deployment")
+    active.require_web(settings.get_session_db_url(), settings.data_dir, local_auth=settings.auth_provider == "local")
+    active.require_payload_root(settings.get_payload_store_path())
+    active.verify_existing(landscape_url=settings.get_landscape_url(), passphrase=settings.landscape_passphrase)
+    admit_local_stores(settings, require_current=True)
+    return settings
+
+
 @contextmanager
 def managed_web_launch() -> Iterator[None]:
     """The server and factory run in this interpreter under the same shared lease."""
     if sys.platform != "linux" or os.environ.get("WEB_CONCURRENCY", "1") != "1":
         raise ActivationError("Managed Web requires one Linux process")
     with activation_target().launch() as active:
-        settings = settings_from_env()
-        if (
-            settings.deployment_target != "linux-systemd"
-            or settings.deployment_state_mode != "sqlite-single"
-            or resolve_deployment_state_mode(settings) != "sqlite-single"
-        ):
-            raise ActivationError("Managed Web requires a local SQLite deployment")
-        active.require_web(settings.get_session_db_url(), settings.data_dir, local_auth=settings.auth_provider == "local")
-        active.require_payload_root(settings.get_payload_store_path())
-        active.verify_existing(landscape_url=settings.get_landscape_url(), passphrase=settings.landscape_passphrase)
-        admit_local_stores(settings, require_current=True)
-        token = _launch.set(settings)
+        token = _launch.set(admit_managed_web(active))
         try:
             yield
         finally:

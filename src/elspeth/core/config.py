@@ -2009,10 +2009,7 @@ class PayloadStoreSettings(BaseModel):
     retention_days: int = Field(
         default=90,
         gt=0,
-        description=(
-            "Payload retention in days. Accepted, but has no effect in this release: "
-            "payload purge is not available, so stored payloads are kept."
-        ),
+        description="Default age in days for explicit managed payload purge. No automatic cleanup is scheduled.",
     )
 
 
