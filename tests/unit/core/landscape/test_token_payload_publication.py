@@ -15,7 +15,7 @@ from sqlalchemy.engine import ExecutionContext
 from elspeth.contracts import Determinism, NodeType, RoutingMode, Row, Token
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.errors import AuditIntegrityError, SchedulerLeaseLostError
+from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.payload_dependencies import PayloadDependencyError
 from elspeth.contracts.scheduler import SourceIngestSpec, TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
@@ -23,6 +23,8 @@ from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.payload_fencing import leader_payload_preparation
+from elspeth.core.landscape.run_coordination_repository import SeatReleaseOutcome
 from elspeth.core.landscape.schema import (
     PayloadAuditEventKind,
     payload_acquisitions_table,
@@ -33,6 +35,7 @@ from elspeth.core.landscape.schema import (
     payload_declarations_table,
     payload_publications_table,
     rows_table,
+    run_coordination_events_table,
     token_work_items_table,
     tokens_table,
 )
@@ -156,6 +159,26 @@ class SourcePublicationCases:
             ("row", "source_data_ref", _KEY, critical, 0),
             ("row", '["scalar","read","blob_ref",null]', _REF, True, 0),
         }
+
+    @pytest.mark.parametrize(
+        "scheduled,ref,verb",
+        [(False, _REF, "create_row_with_token"), (True, "noncanonical-ref-test", "ingest_row_with_initial_claim")],
+    )
+    def test_released_leader_records_only_the_refused_outer_operation(
+        self, ledger_db: LandscapeDB, tmp_path: Path, scheduled: bool, ref: str, verb: str
+    ) -> None:
+        factory, _, leader = _factory(ledger_db, tmp_path)
+        assert factory.run_coordination.release_seat(token=leader) is SeatReleaseOutcome.RELEASED
+        with pytest.raises(RunLeadershipLostError) as refused:
+            _source(factory, leader, ref, scheduled=scheduled)
+        assert refused.value.verb == verb
+        events = run_coordination_events_table.c
+        with ledger_db.read_only_connection() as conn:
+            refusal = conn.execute(select(run_coordination_events_table).where(events.event_type == "fence_refusal")).one()
+            assert (refusal.run_id, refusal.worker_id, refusal.leader_epoch) == (leader.run_id, leader.worker_id, leader.leader_epoch)
+            assert json.loads(refusal.context_json) == {"verb": verb}
+            for table in (rows_table, tokens_table, token_work_items_table, payload_attempts_table, payload_audit_events_table):
+                assert conn.execute(select(table)).all() == []
 
     def test_ingest_failure_rolls_back_publication_and_owner(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path)
@@ -374,3 +397,22 @@ class SourcePublicationCases:
 
 class TestSQLiteSourcePublications(SourcePublicationCases):
     """Use a disposable local database backed by a real payload directory."""
+
+    def test_unrelated_leadership_loss_is_never_reattributed(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _, _, leader = _factory(ledger_db, tmp_path)
+        for other, verb in (
+            (replace(leader, run_id="other"), "payload_acquisition"),
+            (replace(leader, worker_id="other"), "payload_acquisition"),
+            (replace(leader, leader_epoch=leader.leader_epoch + 1), "payload_acquisition"),
+            (leader, "create_row_with_token"),
+        ):
+            loss = RunLeadershipLostError(run_id=other.run_id, worker_id=other.worker_id, leader_epoch=other.leader_epoch, verb=verb)
+            with (
+                pytest.raises(RunLeadershipLostError) as raised,
+                leader_payload_preparation(ledger_db.engine, coordination_token=leader, verb="ingest_row_with_initial_claim"),
+            ):
+                raise loss
+            assert raised.value is loss
+        with ledger_db.read_only_connection() as conn:
+            events = run_coordination_events_table.c
+            assert conn.execute(select(events.event_id).where(events.event_type == "fence_refusal")).all() == []

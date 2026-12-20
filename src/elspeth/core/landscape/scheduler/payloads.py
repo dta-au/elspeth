@@ -242,29 +242,35 @@ class SchedulerPayloads:
         """Passthrough retains the held item ID. Generated rows start at their own cursor."""
         if not isinstance(self.store, RunPayloadStore):
             return {}
-        held: dict[str, _Envelope] = {}
+        held: dict[str, RowMapping] = {}
         items = token_work_items_table.c
         if pending:
             with self.store.db.read_only_connection() as conn:
                 for chunk in bind_budget_chunks(tuple(e.token_id for e in pending)):
                     for row in conn.execute(
-                        select(token_work_items_table).where(
+                        select(items.token_id, items.row_id, items.node_id, items.step_index, items.attempt, items.on_success_sink).where(
                             items.run_id == run_id,
                             items.status == TokenWorkStatus.BLOCKED.value,
                             items.barrier_key == barrier_key,
                             items.token_id.in_(chunk),
                         )
                     ).mappings():
-                        held[row["token_id"]] = _Envelope.from_row(row)
+                        held[row["token_id"]] = row
         prepared: dict[str, RunPayloadPublication] = {}
         for emission in (*ready, *pending):
             if emission.sink_name is not None and emission.token_id in held:
-                image = replace(
-                    held[emission.token_id],
-                    row_payload_json=emission.row_payload_json,
-                    pending_sink_name=emission.sink_name,
-                    held_queue=None,
-                    held_barrier=None,
+                # Passthrough replaces the held bytes. Fetch only the cursor above.
+                cursor = held[emission.token_id]
+                image = _Envelope(
+                    run_id,
+                    emission.token_id,
+                    cursor["row_id"],
+                    cursor["node_id"],
+                    cursor["step_index"],
+                    emission.row_payload_json,
+                    cursor["attempt"],
+                    cursor["on_success_sink"],
+                    emission.sink_name,
                 )
             else:
                 image = _Envelope.from_emission(run_id, emission)

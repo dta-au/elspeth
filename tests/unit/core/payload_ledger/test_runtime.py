@@ -38,7 +38,8 @@ from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_source_pin
 from elspeth.core.payload_ledger.liveness import NestedAcquisitionError
-from elspeth.core.payload_ledger.pins import issue_source_pin_on, release_pin_on
+from elspeth.core.payload_ledger.permit import stage_for_permit
+from elspeth.core.payload_ledger.pins import issue_source_pin_on, release_pin_on, require_source_pin_on
 from elspeth.core.payload_ledger.publication import publish_staging_on
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadRequest, RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
@@ -56,7 +57,10 @@ def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
         yield db
 
 
-def staged(db: LandscapeDB, tmp_path: Path, *, run_id: str = _RUN) -> RunPayloadContext:
+def staged(db: LandscapeDB, tmp_path: Path, *, run_id: str = _RUN, permit: RunStartPermitBinding | None = None) -> RunPayloadContext:
+    if permit is not None:
+        assert run_id == permit.run_id
+        return stage_for_permit(db, root=tmp_path / "payload", permit=permit)
     return RunPayloadContext.stage(db, root=tmp_path / "payload", run_id=run_id)
 
 
@@ -163,7 +167,7 @@ class RuntimeCases:
             store.exists(_KEY)
 
     def test_prepared_and_executing_mint_distinct_capabilities(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        stage = staged(ledger_db, tmp_path)
+        stage = staged(ledger_db, tmp_path, permit=_PERMIT)
         assert stage.store.store(_DATA) == _KEY
         assert stage.associations == (PayloadAssociation("preflight", _KEY, True),)
         token = promoted(stage, permit=_PERMIT)
@@ -176,7 +180,7 @@ class RuntimeCases:
         assert prepared.authority.reservation_id == stage.store.authority.reservation_id
         assert prepared.retrieve(_KEY) == _DATA
         with pytest.raises(FrozenInstanceError):
-            prepared._ledger = stage.store._ledger
+            prepared.__setattr__("_ledger", stage.store._ledger)
         with pytest.raises(PayloadLedgerError):
             stage.store.store(_DATA)
         with pytest.raises(PayloadLedgerError):
@@ -213,7 +217,7 @@ class RuntimeCases:
             verify.assert_not_called()
 
     def test_prepared_receipt_rechecks_permit_and_exact_seals(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        context = staged(ledger_db, tmp_path)
+        context = staged(ledger_db, tmp_path, permit=_PERMIT)
         token = promoted(context, permit=_PERMIT)
         active = context.activate(token=token, prepared_permit=_PERMIT)
         assert active.store(_DATA) == _KEY
@@ -284,7 +288,7 @@ class RuntimeCases:
         assert independent.retrieve(_KEY) == _DATA
 
     def test_committed_context_requires_exact_header_and_remains_staged(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        context = staged(ledger_db, tmp_path)
+        context = staged(ledger_db, tmp_path, permit=_PERMIT)
         context.store.store(_DATA)
         token = promoted(context, permit=_PERMIT)
         for permit in (None, replace(_PERMIT, permit_id="wrong")):
@@ -323,7 +327,7 @@ class RuntimeCases:
                 owner_id=target.store.authority.reservation_id,
                 duration=timedelta(minutes=1),
             )
-        with patch.object(runtime, "require_source_pin_on", wraps=runtime.require_source_pin_on) as full_check:
+        with patch.object(runtime, "require_source_pin_on", wraps=require_source_pin_on) as full_check:
             copy = target.inherit(pin)
             assert copy.store.retrieve(_KEY) == _DATA
             full_check.assert_called_once()
@@ -457,7 +461,15 @@ class RuntimeCases:
         lifecycle = make_factory(ledger_db).run_lifecycle
         source = staged(ledger_db, tmp_path, run_id="origin")
         source.store.store_as(_DATA, field_name="source-input", critical=True)
-        lifecycle.begin_run({}, "v1", run_id=source.run_id, payload_admission=source.admission, payload_associations=source.associations)
+        lifecycle.begin_run(
+            {},
+            "v1",
+            run_id=source.run_id,
+            payload_admission=source.admission,
+            payload_associations=source.associations,
+            openrouter_catalog_sha256="e" * 64,
+            openrouter_catalog_source="bundled",
+        )
         lifecycle.finalize_run(RunStatus.COMPLETED, coordination_token=leader_token_for(ledger_db, source.run_id))
         target = staged(ledger_db, tmp_path, run_id="copy")
         pin = prepare_source_pin(ledger_db, admission=target.admission, source_run_id=source.run_id, mode=RunMode.REPLAY)
@@ -477,6 +489,8 @@ class RuntimeCases:
             replay_from_run_id="origin",
             payload_admission=inherited.admission,
             payload_associations=inherited.associations,
+            openrouter_catalog_sha256="e" * 64,
+            openrouter_catalog_source="bundled",
         )
         token = leader_token_for(ledger_db, target.run_id)
         active = inherited.activate(token=token)

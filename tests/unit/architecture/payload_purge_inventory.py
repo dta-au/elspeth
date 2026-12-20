@@ -54,7 +54,20 @@ _FILES = frozenset(
 )
 _STORES = frozenset(["store", "store_as", "retrieve", "retrieve_bounded", "read_held", "read_output", "restore_output"])
 _FACTORIES = frozenset(
-    ["FilesystemPayloadStore", "SourceBoundPayloadStore", "PayloadStoreReadRepository", "LedgerStore", "PayloadIssuer", "RunPayloadStore"]
+    [
+        "FilesystemPayloadStore",
+        "SourceBoundPayloadStore",
+        "PayloadStoreReadRepository",
+        "LedgerStore",
+        "PayloadIssuer",
+        "PurgeQualification",
+        "LocalSupervisor",
+        "RunPayloadStore",
+        "RunPayloadContext",
+        "DiagnosticPayloadStore",
+        "ShareGrants",
+        "HeldShare",
+    ]
 )
 _ROUTES = frozenset(
     [
@@ -91,6 +104,22 @@ _ROUTES = frozenset(
         "BlobReplacementCoordinator",
         "retrieve_share_payload",
         "provision_payload_root",
+        "provision_share_root",
+        "preflight_payload_root",
+        "require_ready_payload_root",
+        "require_ready_registration_on",
+        "open_existing",
+        "stage_for_permit",
+        "cancellation_for_permit",
+        "member_payload_store",
+        "for_member",
+        "for_claim",
+        "execute_purge_batch",
+        "execute_purge_pass",
+        "execute_reconcile_batch",
+        "activate_share_on",
+        "accept_import_on",
+        "require_read_authority_on",
         "acquire_many",
         "claim_on",
         "seal_on",
@@ -103,6 +132,8 @@ _ROUTES = frozenset(
         "open_epoch_on",
         "issue_on",
         "confirm_issuance_on",
+        "transfer_on",
+        "confirm_transfer_on",
         "_confirm_active",
         "settle_on",
         "retry_on",
@@ -127,7 +158,7 @@ _TABLE_NAMES = {
 }
 _OPERATIONS = _FILES | _STORES | _FACTORIES | _ROUTES
 _FILE_MODULES = {"os", "posix", "pathlib", "io", "shutil", "tempfile", "builtins"}
-_BINDINGS = _ROOTS | {"payload_store", "_payload_store"}
+_BINDINGS = _ROOTS | {"payload_store", "_payload_store", "share_grants"}
 _PATH_INPUTS = {
     "FilesystemPayloadStore.__init__": {"base_path", "raw_base_path"},
     "FilesystemPayloadStore._open_validated_directory": {"flags"},
@@ -224,6 +255,19 @@ def _sites(node: ast.AST, scope: str, parent: ast.AST, aliases: dict[str, str]) 
     if isinstance(node, (ast.Attribute, ast.Name)) and isinstance(node.ctx, ast.Load):
         name = aliases.get(node.id, node.id) if isinstance(node, ast.Name) else node.attr
         called = isinstance(parent, ast.Call) and parent.func is node
+        if (
+            isinstance(node, ast.Attribute)
+            and _leaf(node.value) in {"grants", "share_grants"}
+            and name
+            in {
+                "create",
+                "hold",
+                "remint",
+                "close",
+                "cleanup",
+            }
+        ):
+            yield scope, "grant" if called else "grant value", ast.unparse(parent)
         # FieldNameResolution.renames is a data field. Keep calls and module references.
         field_map = name == "renames" and not called and isinstance(node, ast.Attribute) and _leaf(node.value) not in aliases
         if (

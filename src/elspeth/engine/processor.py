@@ -166,6 +166,7 @@ from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindi
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.execution.result_payloads import hold_barrier_output
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler.restore_read_model import collector_scoped_completion_conflict
@@ -173,6 +174,7 @@ from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import (
     TokenSchedulerRepository,
 )
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.admission import OwedWork, WorkAdmissionRefused, WorkPrevented, shutdown_requested
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors import (
@@ -4300,6 +4302,7 @@ class RowProcessor:
                     row_data=self._load_committed_barrier_payload(
                         token_id=child.token_id,
                         token_data_ref=child.token_data_ref,
+                        node_id=residual.aggregation_node_id,
                         receipt_name=f"aggregation batch {residual.batch_id!r}",
                     ),
                     lineage_path=(
@@ -4382,6 +4385,8 @@ class RowProcessor:
             self._load_committed_barrier_payload(
                 token_id=f"aggregation-output:{receipt.batch_id}:{ordinal}",
                 token_data_ref=token_data_ref,
+                node_id=receipt.aggregation_node_id,
+                aggregation_slot=(receipt.batch_id, ordinal),
                 receipt_name=f"aggregation output {receipt.batch_id!r}",
             )
             for ordinal, token_data_ref in enumerate(receipt.output_refs)
@@ -4555,12 +4560,27 @@ class RowProcessor:
         *,
         token_id: str,
         token_data_ref: str,
+        node_id: str,
         receipt_name: str,
+        aggregation_slot: tuple[str, int] | None = None,
+        coalesce_effect_id: str | None = None,
     ) -> PipelineRow:
         """Load and validate a self-contained barrier-result payload."""
         if self._payload_store is None:
             raise OrchestrationInvariantError(f"Committed {receipt_name} requires a configured payload store")
         try:
+            proof = None
+            if isinstance(self._payload_store, RunPayloadStore):
+                if self._payload_store.authority.token != self._require_coordination_token():
+                    raise AuditIntegrityError("Barrier recovery requires the current leader's payload store")
+                proof = hold_barrier_output(
+                    self._payload_store,
+                    node_id=node_id,
+                    digest=token_data_ref,
+                    token_id=token_id if aggregation_slot is None else None,
+                    aggregation_slot=aggregation_slot,
+                    coalesce_effect_id=coalesce_effect_id,
+                )
             payload_bytes = self._payload_store.retrieve(token_data_ref)
         except PayloadNotFoundError as exc:
             raise AuditIntegrityError(f"Committed {receipt_name} token {token_id!r} payload {token_data_ref!r} is unavailable") from exc
@@ -4575,7 +4595,10 @@ class RowProcessor:
         contract_data = envelope["contract"]
         if type(data) is not dict or type(contract_data) is not dict:
             raise AuditIntegrityError(f"Committed {receipt_name} token {token_id!r} payload envelope has invalid data or contract fields")
-        return PipelineRow(data, SchemaContract.from_checkpoint(contract_data))
+        row = PipelineRow(data, SchemaContract.from_checkpoint(contract_data))
+        if proof is not None:
+            proof.require_dependencies(row)
+        return row
 
     def _complete_committed_coalesce_residual(
         self,
@@ -4592,6 +4615,8 @@ class RowProcessor:
             row_data=self._load_committed_barrier_payload(
                 token_id=residual.result_token_id,
                 token_data_ref=residual.token_data_ref,
+                node_id=residual.coalesce_node_id,
+                coalesce_effect_id=residual.effect_id,
                 receipt_name=f"coalesce effect {residual.effect_id!r}",
             ),
         )

@@ -32,6 +32,7 @@ from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.lease_deadlines import DeadlineKey, DeadlineKind, record_issued_deadline
+from elspeth.core.landscape.payload_fencing import leader_payload_preparation
 from elspeth.core.landscape.run_coordination_repository import (
     CoordinationEventRow,
     fenced_member_transaction,
@@ -559,7 +560,8 @@ class SchedulerLeaseRepository:
         archived issue elspeth-941f1508f5.
         """
         require_coordination_token(coordination_token, verb="recover_expired_leases")
-        prepared = self._payloads.prepare_rotations(run_id=coordination_token.run_id, expired_peer_of=coordination_token.worker_id)
+        with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="recover_expired_leases"):
+            prepared = self._payloads.prepare_rotations(run_id=coordination_token.run_id, expired_peer_of=coordination_token.worker_id)
         with fenced_write(self._engine, coordination_token=coordination_token, verb="recover_expired_leases") as conn:
             return self._rotate_expired_leases(
                 conn,
@@ -915,7 +917,8 @@ class SchedulerLeaseRepository:
         """
         require_coordination_token(coordination_token, verb="requeue_undecided_failed_work")
         run_id = coordination_token.run_id
-        prepared = self._payloads.prepare_rotations(run_id=run_id)
+        with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="requeue_undecided_failed_work"):
+            prepared = self._payloads.prepare_rotations(run_id=run_id)
         with fenced_write(self._engine, coordination_token=coordination_token, verb="requeue_undecided_failed_work") as conn:
             undecided = (
                 conn.execute(

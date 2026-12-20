@@ -15,6 +15,7 @@ database's timestamp may cross the adapter boundary into the other.
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import importlib
 import inspect
@@ -1600,6 +1601,15 @@ def _connection_context_identities(records: tuple[_FunctionRecord, ...], sources
         ):
             continue
         connection_name = yields[0].value.id
+        # The scoped opener is the one conditional context admitted here.
+        # Its complete recipe verifies the identical engine on both arms,
+        # the first seat CAS, yielded connection and recheck after yield.
+        scoped = (
+            record.path == _COORDINATION_SOURCE
+            and record.symbol == "fenced_leader_transaction"
+            and imports.get("begin_write") == "elspeth.core.landscape.database.begin_write"
+            and not _first_fence_contract_violations(sources[record.path])
+        )
         contexts = [
             node
             for node in nodes
@@ -1607,9 +1617,14 @@ def _connection_context_identities(records: tuple[_FunctionRecord, ...], sources
             and any(
                 isinstance(item.optional_vars, ast.Name)
                 and item.optional_vars.id == connection_name
-                and isinstance(item.context_expr, ast.Call)
-                and isinstance(item.context_expr.func, ast.Name)
-                and imports.get(item.context_expr.func.id) == "elspeth.core.landscape.database.begin_write"
+                and (
+                    (
+                        isinstance(item.context_expr, ast.Call)
+                        and isinstance(item.context_expr.func, ast.Name)
+                        and imports.get(item.context_expr.func.id) == "elspeth.core.landscape.database.begin_write"
+                    )
+                    or (scoped and isinstance(item.context_expr, ast.IfExp))
+                )
                 for item in node.items
             )
             and yields[0] in tuple(ast.walk(node))
@@ -3496,7 +3511,7 @@ def _reviewed_source_row_transfers(sources: dict[str, str]) -> set[ClockViolatio
     reviewed = {
         "RowTokenRepository.prepare_source_row": "d64f349180baa1c4127905e8c210466040b352965f2d8d34a8ce740abf17bd01",
         "RowTokenRepository._row_insert_values": "5f87f1a5bf1d49d2a5757d4650c63c9bceaa1797b164f08463deb4e7af788d0a",
-        "RowTokenRepository.create_row_with_token": "320a3ab946cb1c7da3155cc5f5d4af8e9f24111b58e7e4ca9c08c3a2f6674bfd",
+        "RowTokenRepository.create_row_with_token": "2b2ac79012c174e392c67a261c86d520709f65ee9adfb42e1534a769b9da8a1b",
         "RowTokenRepository.insert_row_with_token_on": "20bdfb5c99fa9bff2d0f6dc030cf446c2f9de1455ac43be37ad790dfae899e7a",
     }
     records = [row for row in _function_records({path: sources[path]}) if row.symbol in reviewed]
@@ -4048,6 +4063,67 @@ def _is_owned_token_refusal_before_fence(statement: ast.stmt, tree: ast.Module, 
     return True
 
 
+_SCOPED_LEADER_TRANSACTION = """
+@contextmanager
+def fenced_leader_transaction(engine: Tier1Engine, *, token: CoordinationToken, window_seconds: float, verb: str, arbitration: ArbitrationScope | None = None) -> Iterator[Connection]:
+    if not isinstance(token, CoordinationToken):
+        raise TypeError("leader fencing requires a CoordinationToken")
+    if arbitration is not None and type(arbitration) is not ArbitrationScope:
+        raise PayloadBindingError("Expected a coordination arbitration scope")
+    try:
+        with begin_write(engine) if arbitration is None else arbitration.coordination_transaction(engine) as conn:
+            verify_and_extend_leader_fence(conn, token=token, window_seconds=window_seconds, verb=verb)
+            yield conn
+            if arbitration is not None:
+                arbitration.recheck_on(conn)
+            if has_issued_deadline(conn, key=_leader_deadline_key(token)):
+                _renew_leader_deadline_on(conn, token=token, window_seconds=window_seconds, verb=verb)
+    except RunLeadershipLostError:
+        _record_best_effort_event(engine, run_id=token.run_id, event_type="fence_refusal", worker_id=token.worker_id, leader_epoch=token.leader_epoch, recorded_at=datetime.now(UTC), context={"verb": verb}, arbitration=arbitration)
+        raise
+"""
+
+
+def _scoped_leader_owner(tree: ast.Module, owner: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Allow the optional opener only with the same CAS, yield, recheck and renewal sequence."""
+    if not isinstance(owner, ast.FunctionDef) or owner not in tree.body:
+        return False
+    expected = ast.parse(_SCOPED_LEADER_TRANSACTION).body[0]
+    actual = copy.copy(owner)
+    actual.body = list(_executable_statements(owner))
+    if stable_ast_dump(actual) != stable_ast_dump(expected):
+        return False
+    bindings = _lexical_binding_sites(tree)
+    required = {
+        "ArbitrationScope": "elspeth.core.payload_ledger.arbitration",
+        "PayloadBindingError": "elspeth.core.payload_ledger.binding",
+    }
+    for name, module in required.items():
+        imports = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == module
+            for alias in node.names
+            if alias.name == name and alias.asname is None
+        ]
+        if len(imports) != 1 or bindings.get(name) != imports:
+            return False
+    return not bindings.get("type") and not _clock_captured_alias_is_mutated(tree, {*required, "type"})
+
+
+def _leader_fence_contexts(owner: ast.FunctionDef | ast.AsyncFunctionDef, *, scoped: bool) -> list[ast.With]:
+    return [
+        node
+        for node in ast.walk(owner)
+        if isinstance(node, ast.With)
+        and any(
+            (isinstance(item.context_expr, ast.Call) and _terminal_name(item.context_expr.func) == "begin_write")
+            or (scoped and isinstance(item.context_expr, ast.IfExp))
+            for item in node.items
+        )
+    ]
+
+
 def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
     tree = ast.parse(source)
     problems: list[str] = []
@@ -4079,6 +4155,7 @@ def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
         return tuple(problems)
     verify = verify_matches[0]
     owner = owner_matches[0]
+    scoped = _scoped_leader_owner(tree, owner)
     parameter_names = {parameter.arg for parameter in (*verify.args.posonlyargs, *verify.args.args, *verify.args.kwonlyargs)}
     if any(_name_has_clock_marker(parameter) for parameter in parameter_names):
         problems.append("caller-time-parameter")
@@ -4086,7 +4163,12 @@ def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
         problems.append("decorated-verifier")
     if isinstance(verify, ast.AsyncFunctionDef) or any(isinstance(node, (ast.Yield, ast.YieldFrom)) for node in ast.walk(verify)):
         problems.append("async-or-generator-verifier")
-    if any(default is not None for function in (verify, owner) for default in (*function.args.defaults, *function.args.kw_defaults)):
+    if any(
+        default is not None
+        for function in (verify, owner)
+        for default in (*function.args.defaults, *function.args.kw_defaults)
+        if not (scoped and function is owner and default is owner.args.kw_defaults[-1])
+    ):
         problems.append("effectful-fence-default")
     if owner.decorator_list and not (
         len(owner.decorator_list) == 1
@@ -4153,12 +4235,7 @@ def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
         if origin is not None and origin != expected_origin:
             problems.append(f"untrusted-first-fence-dependency:{dependency}")
 
-    transactions = [
-        node
-        for node in ast.walk(owner)
-        if isinstance(node, ast.With)
-        and any(isinstance(item.context_expr, ast.Call) and _terminal_name(item.context_expr.func) == "begin_write" for item in node.items)
-    ]
+    transactions = _leader_fence_contexts(owner, scoped=scoped)
     if len(transactions) != 1:
         problems.append("transaction-owner-cardinality")
     else:
@@ -4198,6 +4275,7 @@ def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
                 if any(
                     isinstance(statement, (ast.Return, ast.Raise, ast.If, ast.For, ast.AsyncFor, ast.While, ast.Match))
                     and not _is_owned_token_refusal_before_fence(statement, tree, owner)
+                    and not (scoped and statement is _executable_statements(owner)[1])
                     for statement in preceding
                 ):
                     unreachable_or_conditional = True
@@ -4229,7 +4307,7 @@ def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
         item = transaction.items[0]
         transaction_connection = item.optional_vars.id if isinstance(item.optional_vars, ast.Name) else None
         context = item.context_expr
-        exact_context = (
+        exact_context = scoped or (
             isinstance(context, ast.Call)
             and isinstance(context.func, ast.Name)
             and context.func.id == "begin_write"
@@ -4649,15 +4727,11 @@ def _split_leader_issuance_violations(
         "if has_issued_deadline(conn, key=_leader_deadline_key(token)):\n"
         "    _renew_leader_deadline_on(conn, token=token, window_seconds=window_seconds, verb=verb)\n"
     ).body[0]
-    transactions = [
-        node
-        for node in ast.walk(owner)
-        if isinstance(node, ast.With)
-        and any(isinstance(item.context_expr, ast.Call) and _terminal_name(item.context_expr.func) == "begin_write" for item in node.items)
-    ]
+    scoped = _scoped_leader_owner(tree, owner)
+    transactions = _leader_fence_contexts(owner, scoped=scoped)
     if (
         len(transactions) != 1
-        or len(transactions[0].body) != 3
+        or len(transactions[0].body) != (4 if scoped else 3)
         or ast.dump(transactions[0].body[-1], include_attributes=False) != ast.dump(expected_tail, include_attributes=False)
     ):
         problems.append("missing-or-unconditional-leader-tail-renewal")
@@ -8115,6 +8189,28 @@ def test_connection_context_provenance_does_not_become_an_unresolved_clock() -> 
     assert _scan_sources(_connection_context_clock_sources()) == ()
 
 
+def test_connection_context_provenance_requires_the_exact_scoped_fence_and_scheduler_relay() -> None:
+    scheduler = "src/elspeth/core/landscape/scheduler/fencing.py"
+    sources = {path: (_ROOT / path).read_text(encoding="utf-8") for path in (_COORDINATION_SOURCE, scheduler)}
+    owner = (_COORDINATION_SOURCE, "fenced_leader_transaction")
+    relay = (scheduler, "fenced_write")
+
+    def admitted(selected: dict[str, str]) -> set[tuple[str, str]]:
+        return _connection_context_identities(_function_records(selected), selected) & {owner, relay}
+
+    assert admitted(sources) == {owner, relay}
+    for before, after in (
+        ("arbitration.coordination_transaction(engine)", "arbitration.coordination_transaction(other)"),
+        ("from elspeth.core.payload_ledger.arbitration import", "from foreign import"),
+        ("yield conn\n            if arbitration", "yield other\n            if arbitration"),
+        ("arbitration.recheck_on(conn)", "arbitration.recheck_on(other)"),
+        ("verify_and_extend_leader_fence(conn, token=token", "verify_and_extend_leader_fence(other, token=token"),
+    ):
+        assert before in sources[_COORDINATION_SOURCE]
+        assert not admitted(sources | {_COORDINATION_SOURCE: sources[_COORDINATION_SOURCE].replace(before, after)}), before
+    assert admitted(sources | {scheduler: sources[scheduler].replace("return fenced_leader_transaction(", "return other(")}) == {owner}
+
+
 @pytest.mark.parametrize(
     "old,new",
     [
@@ -8374,6 +8470,7 @@ def test_prepared_source_row_created_at_is_only_for_audit() -> None:
 
     assert not forwards(source)
     for before, after in (
+        ("leader_payload_preparation(self._db.engine,", "leader_payload_preparation(other,"),
         ("created_at=timestamp,", "created_at=now(),"),
         ("prepared=prepared)", "prepared=prepared.row.created_at)"),
         ('verb="insert_row_with_token_on"', "verb=prepared.row.created_at"),

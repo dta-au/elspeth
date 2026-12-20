@@ -43,6 +43,7 @@ from elspeth.core.landscape.schema import (
 from elspeth.core.landscape.schema import (
     payload_store_identity_table as stores,
 )
+from elspeth.core.schema_shape import collect_metadata_shape_issues
 from tests.fixtures.schema_mutations import copy_metadata_for_mutation
 
 _SHA256 = "0123456789abcdef" * 4
@@ -155,6 +156,7 @@ _HOLDER = holders.insert().values(
     owner_id="owner",
     request_id="request",
     reservation_id="d" * 32,
+    expire_unadmitted=True,
     created_at=_NOW,
     reserved_until=_DEADLINE,
     expires_at=_DEADLINE,
@@ -194,6 +196,20 @@ _CLAIM = claims.insert().values(
 
 class PayloadLedgerSchemaCases:
     """Each case receives a fresh, independently reopenable Landscape."""
+
+    def test_only_run_holders_can_opt_into_unadmitted_expiry(self, ledger_db: LandscapeDB) -> None:
+        _register(ledger_db)
+        _reject(ledger_db, _HOLDER.values(kind="SHARE", expire_unadmitted=True), "ck_payload_holder_expiry_scope")
+        with ledger_db.write_connection() as conn:
+            conn.execute(_HOLDER.values(expire_unadmitted=True))
+        _reject(
+            ledger_db,
+            holders.update().values(state="ACTIVE", expires_at=None, expire_unadmitted=False),
+            "payload_holders transition refused",
+        )
+        with ledger_db.write_connection() as conn:
+            assert conn.execute(holders.update().values(state="ACTIVE", expires_at=None)).rowcount == 1
+            assert conn.scalar(select(holders.c.expire_unadmitted)) is True
 
     def test_only_exact_committed_dispositions_can_end_attempt_protection(self, ledger_db: LandscapeDB) -> None:
         db = ledger_db
@@ -395,7 +411,7 @@ class PayloadLedgerSchemaCases:
             accepted_at=_NOW,
         )
         with db.write_connection() as conn:
-            conn.execute(_HOLDER.values(kind="SHARE", state="ACTIVE"))
+            conn.execute(_HOLDER.values(kind="SHARE", state="ACTIVE", expire_unadmitted=False))
         _reject(db, grant.values(expires_at=_NOW), "ck_payload_grant_window")
         _reject(db, pin.values(member_count=0), "ck_payload_pin_size")
         _reject(db, pin.values(expires_at=_NOW), "ck_payload_pin_window")
@@ -453,6 +469,8 @@ class PayloadLedgerSchemaCases:
         ("table", "name", "columns", "predicate"),
         [
             ("payload_holders", "ix_payload_holder_staging", "namespace kind expires_at holder_id generation", "STAGING"),
+            ("payload_holders", "ix_payload_holder_direct_expiry", "namespace expires_at holder_id generation", "expire_unadmitted"),
+            ("payload_attempts", "ix_payload_attempts_invalidated", "namespace attempt_id", "INVALIDATED"),
             ("payload_acquisitions", "ix_payload_acquisition_open", "namespace sha256 incarnation", "protection_ended_by IS NULL"),
             ("payload_claims", "ix_payload_claim_open", "namespace sha256 incarnation", "protection_ended_by IS NULL"),
             ("payload_associations", "ix_payload_association_current", "namespace sha256 incarnation", "retirement_id IS NULL"),
@@ -465,6 +483,32 @@ class PayloadLedgerSchemaCases:
         assert index["column_names"] == columns.split()
         assert not index["unique"]
         assert predicate in str(index["dialect_options"][f"{engine.dialect.name}_where"])
+
+    @pytest.mark.parametrize(
+        ("table", "ref", "sparse"),
+        [
+            ("rows", "source_data_ref", True),
+            ("tokens", "token_data_ref", True),
+            ("operations", "input_data_ref", True),
+            ("operations", "output_data_ref", True),
+            ("calls", "request_ref", True),
+            ("calls", "response_ref", True),
+            ("routing_events", "reason_ref", True),
+            ("coalesce_effects", "expected_token_data_ref", False),
+            ("sink_effect_members", "payload_hash", False),
+        ],
+    )
+    def test_payload_evidence_lookup_uses_digest_first(self, ledger_db: LandscapeDB, table: str, ref: str, sparse: bool) -> None:
+        engine = ledger_db.engine
+        (index,) = [entry for entry in inspect(engine).get_indexes(table) if entry["name"] == f"ix_{table}_{ref}"]
+        # Calls acquire their run identity through the state or operation parent.
+        assert index["column_names"] == ([ref] if table == "calls" else [ref, "run_id"])
+        assert not index["unique"]
+        where = f"{engine.dialect.name}_where"
+        if sparse:
+            assert f"{ref} IS NOT NULL" in str(index["dialect_options"][where])
+        else:
+            assert "dialect_options" not in index or where not in index["dialect_options"]
 
     def test_holder_identity_is_stable_across_promotion_and_retirement(self, ledger_db: LandscapeDB) -> None:
         db = ledger_db
@@ -584,7 +628,9 @@ class PayloadLedgerSchemaCases:
     @pytest.mark.parametrize("offset", [-1, 1], ids=["older", "newer"])
     def test_supported_schema_wall_on_both_dialects(self, ledger_db: LandscapeDB, offset: int) -> None:
         db = ledger_db
-        assert probe_schema_shape(db.engine) is LandscapeSchemaShape.MATCHES
+        assert probe_schema_shape(db.engine) is LandscapeSchemaShape.MATCHES, collect_metadata_shape_issues(
+            inspect(db.engine), metadata, dialect=db.engine.dialect, present_tables=set(metadata.tables)
+        )
         with LandscapeDB.from_url(db.connection_string, create_tables=False) as reopened, reopened.connection() as conn:
             assert conn.scalar(select(schema_identity_table.c.schema_epoch)) == SQLITE_SCHEMA_EPOCH
         epoch = SQLITE_SCHEMA_EPOCH + offset

@@ -36,6 +36,7 @@ from elspeth.core.landscape.schema import (
     payload_audit_events_table,
     payload_obligations_table,
     payload_publications_table,
+    run_coordination_events_table,
     token_work_items_table,
 )
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
@@ -451,16 +452,76 @@ def test_blocked_journal_requires_authority_before_hydration(run: _Run) -> None:
         unbound.list_blocked_barrier_items(run_id=run.store.run_id)
 
 
-@pytest.mark.parametrize("barrier", ["batch", "plain-batch"])
-def test_takeover_restores_only_with_current_authority_and_fresh_coverage(run: _Run, barrier: str) -> None:
-    item = _block(run, barrier)
-    prior = _records(run)
+def _takeover(run: _Run) -> CoordinationToken:
     db, run_id = run.store.db, run.store.run_id
     expire_leader_seat(db, run_id)
     leader = RunCoordinationRepository(db.engine).acquire_run_leadership(
         run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=80, entry_point="resume"
     )
     assert leader.leader_epoch == run.leader.leader_epoch + 1
+    return leader
+
+
+@pytest.mark.parametrize(
+    "verb", ["recover_expired_leases", "requeue_undecided_failed_work", "adopt_blocked_barrier_item", "complete_barrier"]
+)
+def test_stale_payload_acquisition_preserves_scheduler_refusal(run: _Run, verb: str) -> None:
+    if verb in ("recover_expired_leases", "requeue_undecided_failed_work"):
+        item = _enqueue(run.scheduler, run.member, claimed=True)
+        if verb == "recover_expired_leases":
+            with run.store.db.write_connection() as conn:
+                conn.execute(
+                    token_work_items_table.update()
+                    .where(token_work_items_table.c.work_item_id == item.work_item_id)
+                    .values(lease_owner="departed", lease_expires_at=item.created_at - timedelta(minutes=5))
+                )
+        else:
+            run.scheduler.mark_failed(member_token=run.member, work_item_id=item.work_item_id, expected_lease_owner=run.member.worker_id)
+    else:
+        item = _block(run)
+    before = _records(run)
+    _takeover(run)
+    with pytest.raises(RunLeadershipLostError) as caught:
+        if verb == "recover_expired_leases":
+            run.scheduler.recover_expired_leases(coordination_token=run.leader)
+        elif verb == "requeue_undecided_failed_work":
+            run.scheduler.leases.requeue_undecided_failed_work(coordination_token=run.leader)
+        elif verb == "adopt_blocked_barrier_item":
+            run.scheduler.adopt_blocked_barrier_item(
+                work_item_id=item.work_item_id,
+                token_id=item.token_id,
+                barrier_key="batch",
+                membership=None,
+                buffered_outcome=None,
+                coordination_token=run.leader,
+            )
+        else:
+            run.scheduler.complete_barrier(
+                coordination_token=run.leader,
+                barrier_key="batch",
+                consumed_token_ids=(item.token_id,),
+                emitted_ready=(_child(),),
+                emitted_pending_sink=(),
+            )
+    assert _records(run) == before
+    assert caught.value.verb == verb
+    events = run_coordination_events_table.c
+    with run.store.db.read_only_connection() as conn:
+        refusal = conn.execute(
+            select(events.worker_id, events.leader_epoch, events.context_json).where(
+                events.run_id == run.store.run_id, events.event_type == "fence_refusal"
+            )
+        ).one()
+    assert (refusal.worker_id, refusal.leader_epoch) == (run.leader.worker_id, run.leader.leader_epoch)
+    assert json.loads(refusal.context_json)["verb"] == verb
+
+
+@pytest.mark.parametrize("barrier", ["batch", "plain-batch"])
+def test_takeover_restores_only_with_current_authority_and_fresh_coverage(run: _Run, barrier: str) -> None:
+    item = _block(run, barrier)
+    prior = _records(run)
+    db, run_id = run.store.db, run.store.run_id
+    leader = _takeover(run)
     with pytest.raises(RunLeadershipLostError if barrier == "batch" else PayloadAuthorityError):
         run.scheduler.list_blocked_barrier_items(run_id=run_id)
     active = RunPayloadStore.resume(db, binding=run.store.binding, token=leader, dependencies=run.store.dependencies)

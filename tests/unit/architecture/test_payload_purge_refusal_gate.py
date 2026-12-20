@@ -51,6 +51,7 @@ from tests.unit.architecture.payload_purge_sites import (
 )
 
 from elspeth.core.landscape.schema import metadata
+from elspeth.core.payload_ledger.semantics import FieldRole, classify_landscape_fields
 
 SRC_ROOT = Path(__file__).resolve().parents[3] / "src"
 PACKAGE_ROOT = SRC_ROOT / "elspeth"
@@ -71,6 +72,9 @@ EXPECTED_DELETE_SITES: Counter[tuple[str, str, str]] = Counter(
         ("elspeth/web/blobs/service.py", "BlobServiceImpl._finalize_registered_fork_blob_deletion", "blob_deletion_cleanups_table"): 1,
         ("elspeth/web/blobs/service.py", "_discard_nonidempotent_reservation", "blobs_table"): 1,
         ("elspeth/web/secrets/user_store.py", "RepositoryUserSecretAuthority.delete_secret", "user_secrets_table"): 1,
+        # Private Sessions import copies and attempts, both SQLAlchemy tables.
+        ("elspeth/web/sessions/shared_imports.py", "_delete_files_on", "files"): 1,
+        ("elspeth/web/sessions/shared_imports.py", "publish_import_on", "attempts"): 1,
     }
 )
 ENTRIES = (
@@ -470,11 +474,63 @@ def test_landscape_text_classification() -> None:
         classified.update(references.keys())
         assert {name: live[name] for name in references} == references
     assert classified == Counter(live.keys())
+    roles = classify_landscape_fields(metadata, other_text=OTHER_TEXT)
+    assert roles.keys() == live.keys()
+    assert {key for key, field in roles.items() if field.role is FieldRole.EXPORT} == EXPORT_REFERENCES.keys()
+    assert {
+        key for key, field in roles.items() if field.role in {FieldRole.COALESCE, FieldRole.SINK_MEMBER}
+    } == RECOVERY_AND_MEMBER_DIGESTS.keys()
+    assert {key: roles[key].role for key in PARENT_REFERENCES} == {
+        "rows.source_data_ref": FieldRole.SOURCE,
+        "tokens.token_data_ref": FieldRole.TOKEN,
+        "operations.input_data_ref": FieldRole.INPUT,
+        "operations.output_data_ref": FieldRole.OUTPUT,
+        "calls.request_ref": FieldRole.REQUEST,
+        "calls.response_ref": FieldRole.RESPONSE,
+        "routing_events.reason_ref": FieldRole.ROUTING,
+        "aggregation_result_outputs.token_data_ref": FieldRole.AGGREGATION,
+    }
 
 
 # Each snippet can also be appended verbatim to its named production module
 # in a disposable tree for a comparison with the original deletion gate.
 _PLANTS = (
+    (
+        "web/execution/service.py",
+        "def claim(db, permit):\n    return stage_for_permit(db, permit=permit)",
+        "route",
+        "stage_for_permit(db, permit=permit)",
+    ),
+    (
+        "web/execution/service.py",
+        "def open_run(binding):\n    return FilesystemPayloadStore.open_existing(binding)",
+        "route",
+        "FilesystemPayloadStore.open_existing(binding)",
+    ),
+    ("web/app.py", "def bind(db, root):\n    return provision_share_root(db, root)", "route", "provision_share_root(db, root)"),
+    (
+        "web/shareable_reviews/service.py",
+        "def mint(service, write):\n    write(service.grants.create, snapshot=blob)",
+        "grant value",
+        "write(service.grants.create, snapshot=blob)",
+    ),
+    ("core/payload_store.py", "def purge(db, binding):\n    execute_purge_batch(db, binding)", "route", "execute_purge_batch(db, binding)"),
+    ("core/payload_store.py", "def purge(db, binding):\n    execute_purge_pass(db, binding)", "route", "execute_purge_pass(db, binding)"),
+    ("core/payload_store.py", "def qualify(db):\n    return PurgeQualification(db=db)", "construct", "PurgeQualification(db=db)"),
+    ("core/payload_store.py", "def oversee():\n    return LocalSupervisor()", "construct", "LocalSupervisor()"),
+    ("core/payload_store.py", "def take(conn):\n    issuance.transfer_on(conn)", "route", "issuance.transfer_on(conn)"),
+    (
+        "core/payload_store.py",
+        "def admit(conn):\n    issuance.confirm_transfer_on(conn)",
+        "route",
+        "issuance.confirm_transfer_on(conn)",
+    ),
+    (
+        "core/payload_store.py",
+        "from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore as View\ndef probe(db, root):\n    return View(db, root)",
+        "construct",
+        "View(db, root)",
+    ),
     ("core/payload_store.py", "def run(issuer, permit):\n    issuer.dispatch(permit)", "route", "issuer.dispatch(permit)"),
     (
         "core/payload_store.py",
@@ -553,11 +609,18 @@ def test_payload_inventory_plant(path: str, source: str, kind: str, expression: 
             "self._confirm_active(self._scope, permit, for_dispatch=False)",
         ),
         ("core/payload_ledger/files.py", "src_dir_fd=shard_fd, dst_dir_fd=shard_fd", "src_dir_fd=shard_fd, dst_dir_fd=root_fd"),
-        ("web/app.py", "payload_store=share_payload_store,", "payload_store=payload_store,"),
+        ("web/app.py", "provision_share_root(db, parent)", "provision_share_root(db, other)"),
+        ("web/app.py", "grants=share_grants,", "grants=other.share_grants,"),
+        ("web/execution/service.py", "FilesystemPayloadStore.open_existing(binding)", "FilesystemPayloadStore.open_existing(other)"),
+        ("web/shareable_reviews/service.py", "snapshot=snapshot.canonical_bytes,", "snapshot=other.canonical_bytes,"),
         ("plugins/transforms/llm/transform.py", "execute = self._execute_parallel if", "execute = self._execute_sequential if"),
         ("plugins/transforms/llm/transform.py", '"payload_store": payload_store,', '"other_store": payload_store,'),
         ("plugins/transforms/llm/transform.py", 'work["payload_store"],', 'other["payload_store"],'),
-        ("core/payload_ledger/provisioning.py", "LOCK_NAME, identity.lock_bytes()", "IDENTITY_RECORD_NAME, identity.lock_bytes()"),
+        (
+            "core/payload_ledger/provisioning.py",
+            "_publish_file(root_fd, _provisioning_temp_name(identity), LOCK_NAME, identity.lock_bytes())",
+            "_publish_file(root_fd, _provisioning_temp_name(identity), IDENTITY_RECORD_NAME, identity.lock_bytes())",
+        ),
         ("core/payload_ledger/provisioning.py", "flags = os.O_NOFOLLOW | os.O_NONBLOCK", "flags = os.O_NONBLOCK"),
         ("core/payload_ledger/provisioning.py", "linked_lock=record if has_lock else None", "linked_lock=None"),
         ("web/blobs/replacement.py", "os.unlink(path.name, dir_fd=directory_fd.session_fd)", "os.unlink(path.name, dir_fd=root_fd)"),
@@ -586,8 +649,9 @@ def test_payload_operand_change(path: str, before: str, after: str) -> None:
         (
             "web/shareable_reviews/service.py",
             "ShareableReviewService.mark_ready_for_review",
-            "store value",
-            "run_sync_in_worker(self._payload_store.store, frozen.content)",
+            "grant value",
+            "run_sync_in_worker(self.grants.create, grant_id=str(event_id), scope=scope, expires_at=expires_at, "
+            "snapshot=snapshot.canonical_bytes, files=tuple((frozen.content for frozen in frozen_files)))",
         ),
         ("web/blobs/service.py", "_unlink_custody_file", "filesystem", "os.unlink(path.name, dir_fd=directory_fd)"),
         (

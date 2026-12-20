@@ -5,8 +5,10 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
+from elspeth.core.landscape.journal_payloads import JOURNAL_CALLS, JournalBinding, PreparedJournalCall
 from tests.helpers.tree_gate import iter_gate_sources
 from tests.unit.core.payload_ledger.provisioning_cases import BindingRecheckCases
 
@@ -21,7 +23,7 @@ class TestSQLitePayloadBindingRecheck(BindingRecheckCases):
     """Apply the binding recheck cases under SQLite."""
 
 
-def _write_intent_setters(tree: ast.Module) -> list[ast.Call]:
+def _write_intent_setters(tree: ast.AST) -> list[ast.Call]:
     """Recognize explicit option keywords and unpacked marker dictionaries."""
     names = {"WRITE_INTENT_OPTION"}
     names.update(
@@ -54,6 +56,9 @@ def _write_intent_setters(tree: ast.Module) -> list[ast.Call]:
     ]
 
 
+_FRESH_BEGIN = "conn.begin() if sqlite_busy_timeout_ms is None else _begin_sqlite_write(conn, sqlite_busy_timeout_ms)"
+
+
 def _ordered_write_marker(tree: ast.Module) -> ast.Call | None:
     """On a fresh connection, require the marker as the first action and begin as the next."""
     writers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "begin_write"]
@@ -71,14 +76,87 @@ def _ordered_write_marker(tree: ast.Module) -> ast.Call | None:
             if (
                 ast.compare(connect, ast.parse("engine.connect()", mode="eval").body)
                 and ast.compare(setter, ast.parse("conn.execution_options(**{WRITE_INTENT_OPTION: True})", mode="eval").body)
-                and ast.compare(begin, ast.parse("conn.begin()", mode="eval").body)
+                and ast.compare(begin, ast.parse(_FRESH_BEGIN, mode="eval").body)
             ):
                 return setter
     return None
 
 
-def _valid_write_intent(tree: ast.Module, *, database: bool) -> bool:
+_RESERVED_TRANSACTION = """\
+@contextmanager
+def _reserved_transaction(engine: Engine, reserved: Connection, *, writing: bool) -> Iterator[Connection]:
+    _require_idle(engine, reserved)
+    options = reserved.get_execution_options()
+    previous = WRITE_INTENT_OPTION in options and options[WRITE_INTENT_OPTION] is True
+    reserved.execution_options(**{WRITE_INTENT_OPTION: writing})
+    try:
+        with reserved.begin():
+            yield reserved
+    finally:
+        if not reserved.closed and not reserved.invalidated:
+            if _driver_busy(reserved):
+                rollback_failed_commit(reserved)
+            reserved.execution_options(**{WRITE_INTENT_OPTION: previous, _OPTION: _IDLE})
+            _require_idle(engine, reserved)
+"""
+
+
+def _journal_binding_has_one_known_key(tree: ast.Module) -> bool:
+    methods = [
+        method
+        for owner in tree.body
+        if isinstance(owner, ast.ClassDef) and owner.name == "PreparedJournalCall"
+        for method in owner.body
+        if isinstance(method, ast.FunctionDef) and method.name == "bind"
+    ]
+    if len(methods) != 1:
+        return False
+    method = methods[0]
+    body = method.body[1:] if ast.get_docstring(method) is not None else method.body
+    match body:
+        case [ast.Return(value=ast.Dict(keys=[ast.Name(id="JOURNAL_CALLS")]))]:
+            return JOURNAL_CALLS == "elspeth_journal_calls" and JOURNAL_CALLS != WRITE_INTENT_OPTION
+    return False
+
+
+def _only_statement_journal_options(tree: ast.Module, setters: list[ast.Call]) -> bool:
+    """The two prepared journal bindings are statement options on Connection.execute."""
+    owners = {"_insert_allocated_call", "_update_call_refs_on"}
+    expected = ast.parse("journal_call.bind(call_id) if journal_call is not None else {}", mode="eval").body
+    seen: set[str] = set()
+    for repo in tree.body:
+        if not isinstance(repo, ast.ClassDef) or repo.name != "CallAuditRepository":
+            continue
+        for method in repo.body:
+            if not isinstance(method, ast.FunctionDef) or method.name not in owners:
+                continue
+            for call in setters:
+                if call not in ast.walk(method):
+                    continue
+                if (
+                    not ast.compare(call.func, ast.parse("conn.execute", mode="eval").body)
+                    or len(call.keywords) != 1
+                    or call.keywords[0].arg != "execution_options"
+                    or not ast.compare(call.keywords[0].value, expected)
+                ):
+                    return False
+                seen.add(method.name)
+    return seen == owners and len(setters) == len(owners)
+
+
+def _valid_write_intent(tree: ast.Module, *, database: bool, durability: bool = False, journal_calls: bool = False) -> bool:
     setters = _write_intent_setters(tree)
+    if journal_calls:
+        return _only_statement_journal_options(tree, setters)
+    if durability:
+        # The dedicated reserved handle never checks out another connection.
+        # Both the write and its fresh readback must leave this handle idle.
+        owners = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_reserved_transaction"]
+        return (
+            len(owners) == 1
+            and ast.compare(owners[0], ast.parse(_RESERVED_TRANSACTION).body[0])
+            and setters == _write_intent_setters(owners[0])
+        )
     if not database:
         return not setters
     marker = _ordered_write_marker(tree)
@@ -86,13 +164,82 @@ def _valid_write_intent(tree: ast.Module, *, database: bool) -> bool:
 
 
 def test_begin_write_alone_sets_write_intent_before_begin() -> None:
+    """Fresh connections go through begin_write. The reserved seat has an exact separate lifetime."""
     source = Path(__file__).resolve().parents[4] / "src" / "elspeth"
     database = source / "core/landscape/database.py"
-    saw_database = False
+    durability = source / "core/payload_ledger/durability.py"
+    journal_calls = source / "core/landscape/execution/calls.py"
+    journal_binding = source / "core/landscape/journal_payloads.py"
+    required = {database, durability, journal_calls, journal_binding}
     for unit in iter_gate_sources(source):
-        saw_database |= unit.path == database
-        assert _valid_write_intent(unit.tree, database=unit.path == database), unit.path
-    assert saw_database
+        required.discard(unit.path)
+        if unit.path == journal_binding:
+            assert _journal_binding_has_one_known_key(unit.tree)
+        assert _valid_write_intent(
+            unit.tree, database=unit.path == database, durability=unit.path == durability, journal_calls=unit.path == journal_calls
+        ), unit.path
+    assert not required
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("_require_idle(engine, reserved)", "pass"),
+        ("WRITE_INTENT_OPTION: writing", "WRITE_INTENT_OPTION: True"),
+        ("reserved.begin()", "engine.begin()"),
+        ("rollback_failed_commit(reserved)", "pass"),
+        ("WRITE_INTENT_OPTION: previous", "WRITE_INTENT_OPTION: False"),
+        ("yield reserved", "yield other"),
+    ],
+)
+def test_reserved_write_intent_requires_the_exact_lifetime(before: str, after: str) -> None:
+    original = ast.parse(_RESERVED_TRANSACTION)
+    assert _valid_write_intent(original, database=False, durability=True)
+    assert not _valid_write_intent(original, database=False)
+    changed = ast.parse(_RESERVED_TRANSACTION.replace(before, after))
+    assert not _valid_write_intent(changed, database=False, durability=True)
+    extra = ast.parse(_RESERVED_TRANSACTION + "\nother.execution_options(**{WRITE_INTENT_OPTION: True})")
+    assert not _valid_write_intent(extra, database=False, durability=True)
+
+
+def test_only_exact_journal_options_are_statement_local(ledger_db: LandscapeDB) -> None:
+    prepared = PreparedJournalCall(owner=object(), request=None, response=None)
+    assert JOURNAL_CALLS != WRITE_INTENT_OPTION
+    assert prepared.bind("call") == {JOURNAL_CALLS: (JournalBinding("call", prepared),)}
+    with ledger_db.connection() as conn:
+        assert conn.execute(select(1), execution_options=prepared.bind("call")).scalar_one() == 1
+        assert WRITE_INTENT_OPTION not in conn.get_execution_options()
+        assert JOURNAL_CALLS not in conn.get_execution_options()
+
+    source = """\
+class CallAuditRepository:
+    def _insert_allocated_call(self):
+        conn.execute(stmt, execution_options=journal_call.bind(call_id) if journal_call is not None else {})
+    def _update_call_refs_on(self):
+        conn.execute(stmt, execution_options=journal_call.bind(call_id) if journal_call is not None else {})
+"""
+    assert _valid_write_intent(ast.parse(source), database=False, journal_calls=True)
+    assert not _valid_write_intent(ast.parse(source), database=False)
+    for changed in (
+        source.replace("journal_call.bind(call_id)", "opaque", 1),
+        source.replace("{}", "{WRITE_INTENT_OPTION: True}", 1),
+        source.replace("conn.execute", "conn.execution_options", 1),
+        source.replace("_insert_allocated_call", "_other"),
+        source + "\nconn.execution_options(**options)",
+    ):
+        assert not _valid_write_intent(ast.parse(changed), database=False, journal_calls=True)
+
+
+def test_journal_binding_cannot_supply_an_opaque_or_additional_option() -> None:
+    source = "class PreparedJournalCall:\n    def bind(self, call_id):\n        return {JOURNAL_CALLS: (self,)}"
+    assert _journal_binding_has_one_known_key(ast.parse(source))
+    for changed in (
+        source.replace("JOURNAL_CALLS", "WRITE_INTENT_OPTION"),
+        source.replace("{JOURNAL_CALLS:", "{WRITE_INTENT_OPTION: True, JOURNAL_CALLS:"),
+        source.replace("{JOURNAL_CALLS: (self,)}", "other_options"),
+        source.replace("return", "if call_id: return"),
+    ):
+        assert not _journal_binding_has_one_known_key(ast.parse(changed))
 
 
 @pytest.mark.parametrize(
@@ -115,7 +262,7 @@ def test_write_intent_scan_rejects_another_setter(statement: str) -> None:
         "def begin_write(engine):\n"
         "    with engine.connect() as conn:\n"
         "        conn.execution_options(**{WRITE_INTENT_OPTION: True})\n"
-        "        with conn.begin():\n"
+        f"        with {_FRESH_BEGIN}:\n"
         "            yield conn\n"
     )
     assert _valid_write_intent(tree, database=True)
@@ -128,8 +275,17 @@ def test_write_intent_scan_rejects_another_setter(statement: str) -> None:
 @pytest.mark.parametrize(
     ("setter", "begin"),
     [
-        pytest.param("conn.execution_options(**{WRITE_INTENT_OPTION: False})", "conn.begin()", id="false-marker"),
-        pytest.param("conn.execution_options(**{WRITE_INTENT_OPTION: True})", "engine.begin()", id="other-transaction"),
+        pytest.param("conn.execution_options(**{WRITE_INTENT_OPTION: False})", _FRESH_BEGIN, id="false-marker"),
+        pytest.param(
+            "conn.execution_options(**{WRITE_INTENT_OPTION: True})",
+            _FRESH_BEGIN.replace("conn.begin()", "engine.begin()"),
+            id="other-transaction",
+        ),
+        pytest.param(
+            "conn.execution_options(**{WRITE_INTENT_OPTION: True})",
+            _FRESH_BEGIN.replace("_begin_sqlite_write(conn,", "_begin_sqlite_write(other,"),
+            id="other-timeout-connection",
+        ),
     ],
 )
 def test_write_intent_scan_requires_exact_marker_and_transaction(setter: str, begin: str) -> None:
@@ -150,7 +306,7 @@ def test_write_intent_scan_rejects_marker_after_begin() -> None:
     tree = ast.parse(
         "def begin_write(engine):\n"
         "    with engine.connect() as conn:\n"
-        "        with conn.begin():\n"
+        f"        with {_FRESH_BEGIN}:\n"
         "            conn.execution_options(**{WRITE_INTENT_OPTION: True})\n"
         "            yield conn\n"
     )

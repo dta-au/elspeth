@@ -34,6 +34,7 @@ from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.admission import _permit_state, matches_admission_on, run_header_publication_keys
 from elspeth.core.payload_ledger.arbitration import _transaction
 from elspeth.core.payload_ledger.attempts import matches_attempt_on, require_holder_attempt_dispositions_on
+from elspeth.core.payload_ledger.authority import permit_stage_identity
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.publication import matches_publication_on, prepare_receipt
@@ -127,8 +128,7 @@ def _recover(db: LandscapeDB, root: Path, permit: RunStartPermitBinding, *, canc
         raise PayloadAdmissionError("Web payload staging requires an exact start permit")
     run_id = permit.run_id
     _validate_id(run_id, 64)
-    request_id = stable_hash(("web-stage", run_id, permit.permit_id, str(permit.permit_epoch), permit.subject_hash))
-    owner_id = stable_hash(("web-owner", request_id))
+    request_id, owner_id = permit_stage_identity(permit)
     h, r = holders.c, runs.c
     latest = select(holders).where(h.kind == PayloadHolderKind.RUN, h.holder_id == run_id).order_by(h.generation.desc()).limit(1)
     header = select(r.payload_mode, r.status, r.completed_at, r.payloads_purged_at).where(r.run_id == run_id)
@@ -140,7 +140,7 @@ def _recover(db: LandscapeDB, root: Path, permit: RunStartPermitBinding, *, canc
     if not known:
         # Only a genuinely new request can provision or propose a deadline.
         request = replace(RunPayloadRequest.create(db, run_id=run_id, policy=policy), owner_id=owner_id, request_id=request_id)
-        fresh = RunPayloadContext.stage(db, root=root, run_id=run_id, request=request, policy=policy)
+        fresh = RunPayloadContext.stage(db, root=root, run_id=run_id, request=request, policy=policy, permit=permit)
         if cancelling:
             return _Recovered(_cancelled(fresh.store.binding, fresh.store.authority, request_id))
         return _Recovered(fresh.admission)
@@ -148,11 +148,21 @@ def _recover(db: LandscapeDB, root: Path, permit: RunStartPermitBinding, *, canc
     binding = require_ready_payload_root(db, root)
     with _transaction(db, policy.limits, policy.deadline()) as conn:
         row = conn.execute(latest.with_for_update()).one_or_none()
-        if row is None or row.namespace != binding.namespace or row.request_id != request_id or row.owner_id != owner_id:
+        if (
+            row is None
+            or row.namespace != binding.namespace
+            or row.request_id != request_id
+            or row.owner_id != owner_id
+            or row.expire_unadmitted
+        ):
             raise PayloadAdmissionError("Web payload reservation does not match the issued permit")
         recheck_payload_binding(conn, binding)
         stage = PayloadAuthority(
-            HolderKey(PayloadHolderKind.RUN, run_id, row.generation), owner_id, None, reservation_id=row.reservation_id
+            HolderKey(PayloadHolderKind.RUN, run_id, row.generation),
+            owner_id,
+            None,
+            reservation_id=row.reservation_id,
+            staging_permit=permit,
         )
         run = conn.execute(header).one_or_none()
         if run is None:

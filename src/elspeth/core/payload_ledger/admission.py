@@ -238,6 +238,7 @@ def _promote(conn: Connection, admission: RunPayloadAdmission) -> None:
             h.reservation_id == stage.reservation_id,
             h.request_id == admission.request_id,
             h.owner_id == stage.worker_id,
+            h.expire_unadmitted.is_(stage.expire_unadmitted),
             h.state == PayloadHolderState.STAGING,
             h.expires_at > now,
         )
@@ -271,7 +272,11 @@ def admit_run_on(
 
     if isinstance(admission, RunPayloadAdmission):
         stage = admission.staging
-        if stage.holder.holder_id != run_id or (admission.mode is PayloadRunMode.CANCELLED and permit is None):
+        if (
+            stage.holder.holder_id != run_id
+            or stage.staging_permit != permit
+            or (admission.mode is PayloadRunMode.CANCELLED and permit is None)
+        ):
             raise PayloadAdmissionError("Expected the exact RUN and cancellation permit")
         if admission.source_pin is not None:
             from elspeth.core.payload_ledger.pins import lock_source_and_target_on
@@ -289,6 +294,7 @@ def admit_run_on(
             or row.request_id != admission.request_id
             or row.reservation_id != stage.reservation_id
             or row.owner_id != stage.worker_id
+            or row.expire_unadmitted is not stage.expire_unadmitted
         ):
             raise PayloadAdmissionError("Staging request does not match the reserved RUN")
         recheck_payload_binding(conn, admission.binding)
@@ -337,7 +343,9 @@ def admit_run_on(
         _check_header(conn, run_id, result, permit, admission)
         if isinstance(admission, RunPayloadAdmission):
             if admission.cancellation_id is not None:
-                retire_staging_on(conn, admission.binding, admission.staging, retirement_id=admission.cancellation_id)
+                retire_staging_on(
+                    conn, admission.binding, admission.staging, retirement_id=admission.cancellation_id, cancellation_permit=permit
+                )
             else:
                 _promote(conn, admission)
     except BaseException:
@@ -364,7 +372,7 @@ def matches_admission_on(
         binding = admission.binding
         h, n = holders.c, namespaces.c
         cancelled = admission.mode is PayloadRunMode.CANCELLED
-        if stage.holder.holder_id != run_id or (cancelled and permit is None):
+        if stage.holder.holder_id != run_id or stage.staging_permit != permit or (cancelled and permit is None):
             return False
         generation = conn.scalar(
             select(h.generation)
@@ -381,6 +389,7 @@ def matches_admission_on(
                 h.owner_id == stage.worker_id,
                 h.request_id == admission.request_id,
                 h.reservation_id == stage.reservation_id,
+                h.expire_unadmitted.is_(stage.expire_unadmitted),
                 h.state == (PayloadHolderState.RETIRED if cancelled else PayloadHolderState.ACTIVE),
                 h.retirement_id == admission.cancellation_id,
             )

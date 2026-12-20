@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import sqlite3
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import local
@@ -20,7 +20,7 @@ from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.contracts.payload_policy import ArbitrationLimits
-from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB, _shared_connection_lock
+from elspeth.core.landscape.database import LandscapeDB, SQLiteBeginBusy, _shared_connection_lock, sqlite_busy_timeout
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.journal import defer_journal_delivery
 from elspeth.core.landscape.schema import payload_purge_intents_table as intents
@@ -84,47 +84,6 @@ def _set_local(conn: Connection, limits: ArbitrationLimits, deadline: float) -> 
         raise PayloadLedgerError("PostgreSQL arbitration budgets did not take effect")
 
 
-@contextmanager
-def _sqlite_write(db: LandscapeDB, limits: ArbitrationLimits, deadline: float) -> Iterator[Connection]:
-    # begin_write normally sets this option immediately before begin(). Its
-    # BEGIN IMMEDIATE is itself the contested operation. Use the checked-out
-    # driver only for busy_timeout so SQLAlchemy cannot autobegin too early.
-    with db.engine.connect() as conn:
-        raw = conn.connection.driver_connection
-        if raw is None:
-            raise PayloadLedgerError("missing SQLite connection during arbitration")
-        # SQLAlchemy's pysqlite dialect wraps sqlite3 errors. The optional
-        # SQLCipher creator supplies a different DBAPI, whose errors escape
-        # unchanged. Classify its busy BEGIN only, never its COMMIT.
-        if isinstance(raw, sqlite3.Connection):
-            driver_error = sqlite3.OperationalError
-        else:
-            import sqlcipher3
-
-            driver_error = sqlcipher3.OperationalError
-        previous = raw.execute("PRAGMA busy_timeout").fetchone()[0]
-        wait = min(limits.lock_timeout_ms, _remaining_ms(deadline))
-        try:
-            raw.execute(f"PRAGMA busy_timeout={wait}")
-            conn.execution_options(**{WRITE_INTENT_OPTION: True})
-            try:
-                transaction = conn.begin()
-            except driver_error as exc:
-                if exc.args not in (("database is locked",), ("database table is locked",)):
-                    raise
-                raise PayloadContentionError("payload SQLite lock contention") from exc
-            with transaction:
-                yield conn
-        finally:
-            if not conn.invalidated:
-                try:
-                    raw.execute(f"PRAGMA busy_timeout={previous}")
-                except BaseException:
-                    # Never return a handle with a changed policy to the pool.
-                    conn.invalidate()
-                    raise
-
-
 def _contention(exc: OperationalError, db: LandscapeDB) -> bool:
     if db.engine.dialect.name == "sqlite":
         if isinstance(exc.orig, sqlite3.Error):
@@ -133,6 +92,32 @@ def _contention(exc: OperationalError, db: LandscapeDB) -> bool:
     # Both supported PostgreSQL dialects expose these driver exception types.
     errors = db.engine.dialect.loaded_dbapi.errors
     return isinstance(exc.orig, (errors.LockNotAvailable, errors.DeadlockDetected))
+
+
+_CONFIRMATION = "elspeth_payload_confirmation_budget"
+
+
+@dataclass(frozen=True, slots=True)
+class _ConfirmationBudget:
+    db: LandscapeDB
+    limits: ArbitrationLimits
+    deadline: float
+
+    def reader(self) -> AbstractContextManager[Connection]:
+        return _transaction(self.db, self.limits, self.deadline, read_only=True)
+
+
+def confirmation_reader(
+    writer: Connection, ordinary: Callable[[], AbstractContextManager[Connection]]
+) -> Callable[[], AbstractContextManager[Connection]]:
+    """Capture the actual writer's budget before the connection is returned."""
+    options = writer.get_execution_options()
+    if _CONFIRMATION not in options:
+        return ordinary
+    budget = options[_CONFIRMATION]
+    if type(budget) is not _ConfirmationBudget or budget.db.engine is not writer.engine:
+        raise PayloadBindingError("Invalid arbitration confirmation budget")
+    return budget.reader
 
 
 @contextmanager
@@ -147,15 +132,26 @@ def _transaction(db: LandscapeDB, limits: ArbitrationLimits, deadline: float, *,
         if read_only:
             context = db.read_only_connection()
         elif db.engine.dialect.name == "sqlite":
-            context = _sqlite_write(db, limits, deadline)
+            context = db.write_connection(sqlite_busy_timeout_ms=lambda: min(limits.lock_timeout_ms, _remaining_ms(deadline)))
         else:
             context = db.write_connection()
-        with context as conn:
+        with (
+            context as conn,
+            sqlite_busy_timeout(conn, lambda: min(limits.lock_timeout_ms, _remaining_ms(deadline)))
+            if read_only and conn.dialect.name == "sqlite"
+            else nullcontext(),
+        ):
             if conn.dialect.name == "postgresql":
                 _set_local(conn, limits, deadline)
+            if not read_only:
+                conn.execution_options(**{_CONFIRMATION: _ConfirmationBudget(db, limits, deadline)})
             _remaining_ms(deadline)
             yield conn
+            if read_only:
+                _remaining_ms(deadline)
             body_done = True
+    except SQLiteBeginBusy as exc:
+        raise PayloadContentionError("payload SQLite lock contention") from exc
     except OperationalError as exc:
         # Never turn an error at COMMIT into a retryable refusal.
         if body_done or not _contention(exc, db):

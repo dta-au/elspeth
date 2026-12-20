@@ -11,6 +11,10 @@ ROOT = Path(__file__).parents[3]
 COORDINATOR = "src/elspeth/engine/executors/sink_effects.py"
 READ_HELPER = "src/elspeth/engine/executors/sink_disposition_reason.py"
 READ_ORIGIN = "elspeth.engine.executors.sink_disposition_reason.resolve_sink_disposition_reason"
+WEB = "src/elspeth/web/execution/service.py"
+INITIAL = "src/elspeth/engine/orchestrator/run_lifecycle.py"
+RESUME = "src/elspeth/engine/orchestrator/resume.py"
+EXPORT = "src/elspeth/engine/orchestrator/audit_export_effects.py"
 SOURCE_PATHS = (
     "src/elspeth/core/landscape/factory.py",
     "src/elspeth/core/landscape/execution_repository.py",
@@ -19,7 +23,7 @@ SOURCE_PATHS = (
     "src/elspeth/core/landscape/execution/sink_effect_reservation.py",
     COORDINATOR,
     "src/elspeth/engine/executors/sink.py",
-    "src/elspeth/engine/orchestrator/audit_export_effects.py",
+    EXPORT,
     "src/elspeth/contracts/sink_effects.py",
     "src/elspeth/web/required_work.py",
     "src/elspeth/engine/orchestrator/sink_flush.py",
@@ -28,9 +32,13 @@ SOURCE_PATHS = (
     "src/elspeth/engine/orchestrator/authority_guard.py",
     "src/elspeth/web/coordination/lifecycle.py",
     "src/elspeth/web/coordination/repository.py",
-    "src/elspeth/web/execution/service.py",
-    "src/elspeth/engine/orchestrator/run_lifecycle.py",
-    "src/elspeth/engine/orchestrator/resume.py",
+    WEB,
+    INITIAL,
+    RESUME,
+    "src/elspeth/core/payload_ledger/runtime.py",
+    "src/elspeth/core/payload_ledger/permit.py",
+    "src/elspeth/core/landscape/execution/result_payloads.py",
+    "src/elspeth/engine/orchestrator/export_renewal.py",
     READ_HELPER,
 )
 
@@ -61,6 +69,36 @@ def test_actual_sink_receipt_retains_only_its_three_non_web_reserve_calls(sink_u
         ("src/elspeth/core/landscape/execution/sink_effects.py", "self._reservation"): 2,
     }
     assert receipt["read_dependency_origins"] == frozenset({READ_ORIGIN})
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after"),
+    (
+        (WEB, "payload_store = FilesystemPayloadStore.open_existing(binding)", "payload_store = FilesystemPayloadStore(root)"),
+        (WEB, "payload_store = payload_context.store", "payload_store = payload_context.store\n                payload_store = other"),
+        (WEB, "return stage_for_permit(db, root=root", "return stage_for_permit(db, root=other"),
+        (WEB, "from elspeth.core.payload_ledger.permit import", "from foreign.permit import"),
+        (WEB, "binding = require_ready_payload_root(landscape_db, root)", "binding = other"),
+        (WEB, "payload_context=payload_context,", "payload_context=None,"),
+        (WEB, "payload_policy=payload_policy,", "payload_policy=other,"),
+        (INITIAL, "factory = RecorderFactory(self._db, payload_store=active)", "factory = header_factory"),
+        (INITIAL, "factory = header_factory", "factory = other"),
+        (
+            INITIAL,
+            "payload_store = payload_context.activate(token=coordination_token,",
+            "payload_store = payload_context.activate(token=other,",
+        ),
+        (RESUME, "payload_store = RunPayloadStore.resume(", "payload_store = other.resume("),
+        (RESUME, "active.authority.token != coordination_token", "False"),
+        (EXPORT, "check_coordination_latch=check_export_authority", "check_coordination_latch=None"),
+        (COORDINATOR, "hold_sink_member(store, durable)", "hold_sink_member(store, other)"),
+    ),
+)
+def test_sink_receipt_requires_exact_staged_or_resumed_store_and_authority(
+    sink_units: tuple[fencing.SourceUnit, ...], path: str, before: str, after: str
+) -> None:
+    failures, receipt = fencing._reserve_sink_effect_disjoint_receipts(_changed_unit(sink_units, path, before, after))
+    assert failures and not receipt
 
 
 @pytest.mark.parametrize("fault", ["conditional-import", "late-import", "foreign-import", "call-in-handler"])
@@ -206,6 +244,23 @@ def test_common_origin_proof_refuses_read_helper_replacement(sink_units: tuple[f
     assert failures == []
     sibling = fencing._parse_source("src/elspeth/sink_read_adversary.py", mutation)
     failures = fencing._reserve_selected_origin_effect_failures((*sink_units, sibling), receipt["read_dependency_origins"])
+    assert any(sibling.path in failure for failure in failures), failures
+
+
+@pytest.mark.parametrize(
+    "source",
+    (
+        "from elspeth.core.payload_ledger import permit as p\np.stage_for_permit = other",
+        "from elspeth.core.landscape.execution import result_payloads as records\nrecords.hold_sink_member = other",
+        "from elspeth.core.payload_ledger.runtime import RunPayloadContext as context\ncontext.activate = other",
+        "from elspeth.engine.orchestrator.export_renewal import ExportRenewal as renewal\nrenewal.reserve = other",
+    ),
+)
+def test_common_origin_proof_refuses_payload_issuer_replacement(sink_units: tuple[fencing.SourceUnit, ...], source: str) -> None:
+    failures, receipt = fencing._reserve_sink_effect_disjoint_receipts(sink_units)
+    assert failures == []
+    sibling = fencing._parse_source("src/elspeth/sink_payload_replacement.py", source)
+    failures = fencing._reserve_selected_origin_effect_failures((*sink_units, sibling), receipt["store_origins"])
     assert any(sibling.path in failure for failure in failures), failures
 
 

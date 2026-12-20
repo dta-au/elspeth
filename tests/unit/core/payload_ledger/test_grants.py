@@ -39,7 +39,7 @@ from elspeth.core.landscape.schema import payload_imports_table as imports
 from elspeth.core.landscape.schema import payload_pin_members_table as members
 from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
-from elspeth.core.payload_ledger import files
+from elspeth.core.payload_ledger import discrepancy, files
 from elspeth.core.payload_ledger import grants as module
 from elspeth.core.payload_ledger import pins as custody
 from elspeth.core.payload_ledger.arbitration import arbitrate
@@ -162,6 +162,26 @@ class GrantCases:
             assert conn.scalar(select(pins.c.pin_id).where(pins.c.released_at.is_(None))) is None
         with pytest.raises(PayloadLedgerError):
             _issue(parent_service)
+
+    def test_open_visibility_report_is_not_proof_of_a_missing_snapshot(self, service: ShareGrants) -> None:
+        grant = _issue(service)
+        with service.hold(grant, owner_id="viewer") as held:
+            with service._transaction() as conn:
+                held._require_on(conn)
+                seal, member = module._seal_for_read_on(conn, service.binding, held._pin, held.snapshot_sha256)
+                observed = files.PayloadObservation(
+                    binding=service.binding,
+                    sha256=member.sha256,
+                    incarnation=member.incarnation,
+                    byte_receipt=member.byte_receipt,
+                    attempt_id=member.attempt_id,
+                    temp_id=None,
+                    quarantine_ids=member.quarantine_ids,
+                    kind=files.MissKind.VISIBILITY,
+                )
+                discrepancy.observe_on(conn, service.binding, seal, observed)
+            with pytest.raises(PayloadAttemptError):
+                held.retrieve(held.snapshot_sha256)
 
     def test_remint_reads_under_fresh_pin_and_never_extends_or_reuses_grant(self, service: ShareGrants) -> None:
         grant = _issue(service)

@@ -23,7 +23,7 @@ from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB, _maybe_serialize_shared_connection, begin_write
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard, rollback_failed_commit
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger.arbitration import ArbitrationScope
+from elspeth.core.payload_ledger.arbitration import ArbitrationScope, confirmation_reader
 
 
 class PayloadDurabilityError(PayloadLedgerError):
@@ -210,7 +210,7 @@ def durable_transaction(
     Never replay the body or turn a later journal failure into success.
     """
     opener = db.write_connection if transaction is None else transaction
-    with _stable_write(db.engine, opener, db.read_only_connection, confirm) as conn:
+    with _stable_write(db.engine, opener, db.read_only_connection, confirm, pair_budget=True) as conn:
         yield conn
 
 
@@ -220,11 +220,15 @@ def _stable_write(
     opener: Callable[[], AbstractContextManager[Connection]],
     reader: Callable[[], AbstractContextManager[Connection]],
     confirm: Callable[[Connection], bool],
+    *,
+    pair_budget: bool = False,
 ) -> Iterator[Connection]:
     require_no_active_transaction(engine)
     guard = None
     try:
         with opener() as conn:
+            if pair_budget:
+                reader = confirmation_reader(conn, reader)
             guard = _arm(engine, conn)
             yield conn
             if conn.get_transaction() is not guard.transaction or conn.in_nested_transaction():

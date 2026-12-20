@@ -324,6 +324,13 @@ class ImportCustodyCases:
     def test_expired_acceptance_or_unrecognized_recipient_is_rejected(self, sessions: Engine) -> None:
         repo = SessionImportRepository(sessions, private_file_limit=2048)
         copy = _copy(sessions)
+
+        class DerivedProvider(str):
+            pass
+
+        for provider in ("service", "unregistered", DerivedProvider("local")):
+            with pytest.raises(AuditIntegrityError):
+                replace(copy.manifest.request, auth_provider_type=provider)
         mismatch = replace(copy.manifest, request=replace(copy.manifest.request, auth_provider_type="oidc"))
         with pytest.raises(AuditIntegrityError):
             repo.prepare(replace(copy, manifest=mismatch))

@@ -18,6 +18,7 @@ from elspeth.core.landscape.run_coordination_repository import RunCoordinationRe
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping
 from elspeth.core.landscape.schema import (
     payload_attempts_table,
+    payload_publications_table,
     rows_table,
     run_coordination_table,
     run_workers_table,
@@ -27,7 +28,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.core.payload_ledger.member import for_claim, for_member, member_payload_store
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
-from tests.fixtures.landscape import make_factory, register_test_node
+from tests.fixtures.landscape import expire_leader_seat, make_factory, register_test_node
 from tests.unit.core.payload_ledger import test_runtime as runtime_cases
 from tests.unit.core.payload_ledger.test_admission import _PERMIT, _RUN
 from tests.unit.core.payload_ledger.test_runtime import promoted, staged
@@ -102,8 +103,9 @@ class MemberCases:
 
     @pytest.mark.parametrize("fault", ["foreign_root", "prepared", "marked"])
     def test_refused_binding_leaves_no_worker(self, ledger_db: LandscapeDB, tmp_path: Path, fault: str) -> None:
-        context = staged(ledger_db, tmp_path)
-        leader = promoted(context, permit=_PERMIT if fault == "prepared" else None)
+        permit = _PERMIT if fault == "prepared" else None
+        context = staged(ledger_db, tmp_path, permit=permit)
+        leader = promoted(context, permit=permit)
         binding = context.store.binding
         if fault == "foreign_root":
             binding = replace(binding, root_id="a" * 32)
@@ -158,10 +160,41 @@ class MemberCases:
         )
         substitute = writer.adopt(ref)
         assert publication.seals != (substitute,)
+        swapped = replace(publication, seals=(substitute,))
         with fenced_member_transaction(ledger_db.engine, member_token=member, verb="payload_test") as conn:
             publication.validate_on(conn)
             with pytest.raises(PayloadPublicationError):
-                replace(publication, seals=(substitute,)).validate_on(conn)
+                swapped.validate_on(conn)
+            with pytest.raises(PayloadPublicationError):
+                swapped.publish_on(conn)
+            key = payload_publications_table.c.publication_id
+            assert conn.scalar(select(key).where(key == "pub")) is None
+            assert publication.publish_on(conn) == publication.receipt
+
+    def test_existing_member_must_rebind_after_takeover(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _, writer, member = _writers(ledger_db, tmp_path)
+        ref = writer.store(b"prior epoch")
+        publication = writer.prepare(
+            (PayloadAssociation("response", ref, False),), operation_id="op", publication_id="pub", owner_table="calls", owner_key="call"
+        )
+        expire_leader_seat(ledger_db, _RUN)
+        successor = RunCoordinationRepository(ledger_db.engine).acquire_run_leadership(
+            run_id=_RUN, worker_id=mint_worker_id(_RUN), window_seconds=80, entry_point="resume", payload_binding=writer.binding
+        )
+        with pytest.raises(PayloadAuthorityError):
+            writer.store(b"stale")
+        with pytest.raises(PayloadLedgerError):
+            writer.retrieve(ref)
+        with (
+            fenced_member_transaction(ledger_db.engine, member_token=member, verb="payload_test") as conn,
+            pytest.raises(PayloadAuthorityError),
+        ):
+            publication.publish_on(conn)
+        current = member_payload_store(ledger_db, binding=writer.binding, member_token=member)
+        assert current.authority.token is None
+        assert current.authority.seat_epoch == successor.leader_epoch
+        current.adopt(ref)
+        assert current.retrieve(ref) == b"prior epoch"
 
     def test_departure_refuses_reads_writes_and_publication(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         _, writer, member = _writers(ledger_db, tmp_path)

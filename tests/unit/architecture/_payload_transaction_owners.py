@@ -1,0 +1,638 @@
+"""Closed transaction routes for the payload ledger's own tables.
+
+The Landscape gate retains its table, raw SQL, provisioning, business fence,
+and retirement-mark checks. Ledger operations also have a different class
+of callers. An acquisition uses a bounded transaction factory with an
+authority callback. Purge, grant and staging decisions supply their own
+durable openers. Verify each incoming route and every connection transfer,
+including module-qualified calls and plain function imports.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
+from functools import lru_cache
+
+from tests.unit.architecture import test_web_landscape_mutation_fencing as fence
+
+type _Key = tuple[str, str]
+type _Function = ast.FunctionDef | ast.AsyncFunctionDef
+
+_PREFIX = "elspeth.core.payload_ledger."
+_BUSINESS = "elspeth.core.landscape."
+_BRIDGE = "runtime.RunPayloadPublication.publish_on"
+
+# Each named operation accepts the existing transaction's conn. All its
+# callees that may perform ledger writes are listed in lexical order. The
+# leaves write directly. Keep the forwarding functions in the same graph.
+_OPERATIONS: dict[str, tuple[str, ...]] = {
+    "admission._promote": (),
+    "admission.admit_run_on": ("authority.retire_staging_on", "admission._promote"),
+    "arbitration._clear_on": (),
+    "arbitration._reserve_on": (),
+    "attempts._acquire_page": ("transitions.transition_digest", "attempts._link_quarantines"),
+    "attempts._link_quarantines": (),
+    "attempts.abort_on": ("attempts.end_attempt_protection_on", "protection.refresh_hints_on"),
+    "attempts.claim_on": ("attempts._acquire_page",),
+    "attempts.end_attempt_protection_on": (),
+    "attempts.reap_on": (),
+    "attempts.retire_holder_attempts_on": ("attempts.end_attempt_protection_on", "protection.refresh_hints_on"),
+    "attempts.seal_on": ("transitions.transition_digest",),
+    "authority.reserve_holder_on": (),
+    "authority.retire_staging_on": ("attempts.retire_holder_attempts_on",),
+    "closure._add_member": (),
+    "closure._begin": ("closure._add_member",),
+    "closure._discover": ("closure._discrepancy",) * 5
+    + (
+        "closure._add_member",
+        "closure._move",
+        "closure._move",
+        "closure._gate",
+        "closure._move",
+        "closure._discrepancy",
+    ),
+    "closure._discrepancy": ("protection.quarantine_on",),
+    "closure._gate": ("closure._discrepancy", "closure._inspect"),
+    "closure._inspect": ("closure._discrepancy",),
+    "closure._move": (),
+    "closure._release": ("closure._move",),
+    "closure._save": (),
+    "closure._settle_edge": (),
+    "closure._settle_edges": ("closure._settle_edge",),
+    "closure._settle_obligations": (),
+    "closure._settle_receipts": (),
+    "closure._verify": ("closure._discrepancy",) * 4 + ("closure._move", "closure._inspect", "closure._move"),
+    "closure.admit_closure_on": ("closure.admit_page_on",),
+    "closure.admit_page_on": (
+        "closure._discrepancy",
+        "closure._discrepancy",
+        "closure._inspect",
+        "closure._save",
+        "issuance.reserve_on",
+        "closure._save",
+    ),
+    "closure.advance_closure_on": ("closure._discover", "closure._verify", "closure._release", "closure._save"),
+    "closure.begin_closure_on": ("closure._begin",),
+    "closure.begin_reconcile_on": ("closure._begin",),
+    "closure.finish_closure_on": (
+        "closure._settle_edges",
+        "closure._settle_obligations",
+        "closure._settle_receipts",
+        "closure._move",
+        "closure._save",
+        "closure._discrepancy",
+        "closure._save",
+    ),
+    "closure.recover_closure_on": ("closure._save",),
+    "discrepancy._insert_event_on": (),
+    "discrepancy._link_on": ("discrepancy._insert_event_on",),
+    "discrepancy._original_on": ("discrepancy._insert_event_on",),
+    "discrepancy.clear_quarantine_on": ("discrepancy._link_on",),
+    "discrepancy.observe_on": ("discrepancy._original_on",),
+    "discrepancy.record_discrepancy_on": ("discrepancy._original_on",),
+    "discrepancy.record_repair_on": ("discrepancy._link_on",),
+    "issuance._decision": (),
+    "issuance._dispose": ("issuance._decision",),
+    "issuance._new_permit": ("issuance._decision",),
+    "issuance._record_outcome": ("issuance._dispose",),
+    "issuance._return_unissued": ("issuance._decision",),
+    "issuance.certify_unsent_on": ("issuance._dispose",),
+    "issuance.close_epoch_on": ("issuance._return_unissued",),
+    "issuance.issue_on": ("issuance._new_permit",),
+    "issuance.open_epoch_on": (),
+    "issuance.reserve_on": ("issuance._decision",),
+    "issuance.retry_on": ("issuance._record_outcome", "issuance._new_permit"),
+    "issuance.settle_on": ("issuance._record_outcome",),
+    "issuance.transfer_on": ("issuance._dispose", "issuance._decision"),
+    "pins._close": (),
+    "pins._issue": (),
+    "pins._release": (),
+    "pins.accept_import_on": (),
+    "pins.activate_share_on": ("publication.publish_on",),
+    "pins.close_grant_on": ("pins._close",),
+    "pins.expire_grant_on": ("pins._close",),
+    "pins.expire_pin_on": ("pins._release",),
+    "pins.issue_share_pin_on": ("pins._issue",),
+    "pins.issue_source_pin_on": ("pins._issue",),
+    "pins.release_pin_on": ("pins._release",),
+    "protection.quarantine_on": ("discrepancy.record_discrepancy_on",),
+    "protection.refresh_hints_on": ("transitions.transition_digest",),
+    "publication._connect_on": (),
+    "publication._publish_on": ("publication._write_on",),
+    "publication._write_on": ("publication._connect_on",),
+    "publication.publish_on": ("publication._publish_on",),
+    "publication.publish_staging_on": ("publication._publish_on",),
+    "retirement._record_ownership": ("retirement._retire_claims",),
+    "retirement._retire_claims": (),
+    "retirement.retire_on": ("retirement._record_ownership", "protection.refresh_hints_on"),
+    _BRIDGE: ("publication.publish_on",),
+    "seat.invalidate_displaced_on": ("attempts.end_attempt_protection_on", "protection.refresh_hints_on"),
+    "transitions.transition_digest": (),
+}
+
+# Each reviewed owner binds its opener, callback, connection, operation and
+# confirmation in the same function. Pin only that executable function and
+# check the resolved imports and transferred connection separately.
+_OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "arbitration._window": ("97c23850c0a8d4a9e0eb3b0b", ("arbitration._reserve_on", "arbitration._clear_on")),
+    "cleanup.expire_staging": ("eda95c3341f1ae72d7e66d8d", ("authority.retire_staging_on",)),
+    "cleanup.reap_invalidated": ("ed4471ed8f49b685390c8a20", ("attempts.reap_on",)),
+    "effects.PayloadIssuer.__init__": ("059e0363736498e932c3a3d4", ("issuance.open_epoch_on",)),
+    "effects.PayloadIssuer._record": ("640c3ee27ddcd03a0cdceb7a", ("issuance.issue_on", "issuance.retry_on")),
+    # A page retains admitted members. Close confirms their bounded return
+    # on the fresh reader or leaves the corresponding authority unresolved.
+    "executor._Batch._close": ("34d0aa20784c1a43eb7bce72", ("issuance.close_epoch_on",)),
+    "executor._Batch._nominate_orphan": ("84a380a24d9ba832082738bf", ("closure.begin_reconcile_on",)),
+    "executor._Batch._nominated": ("39df00a0a617abc76960e16f", ("closure.begin_closure_on",)),
+    "executor._Batch._page": (
+        "94f1a92bf621dfe8add6f085",
+        ("closure.admit_page_on", "closure.finish_closure_on", "closure.advance_closure_on"),
+    ),
+    "executor._Batch._recover": ("6c11896c7408c77fd44ec20a", ("closure.recover_closure_on",)),
+    "executor._Batch._retire_member": ("1dcbe3e6f4b92539fc240f2e", ("retirement.retire_on", "discrepancy.record_discrepancy_on")),
+    "executor._Batch._settle": ("44448700a9ab4cdf5d82d369", ("issuance.settle_on", "issuance.certify_unsent_on")),
+    # Unissued reservations move in the original decision. A prior issue
+    # needs fresh supervision outside SQL followed by its own decision.
+    "executor._Batch._transfer": ("89d6f28dc0817c0a28859320", ("issuance.transfer_on",)),
+    "executor._Batch._takeover": ("d8e47c35605427a820ab6146", ("issuance.transfer_on",)),
+    "grants.HeldShare.accept_import": ("f277000fb1c9e150176a193a", ("pins.accept_import_on",)),
+    "grants.HeldShare.retrieve": ("0e93c3eb53b62e6162779e4a", ("discrepancy.observe_on",)),
+    "grants.ShareGrants._release": ("aed951bf3ac485ae9dd2a6e6", ("pins.expire_pin_on", "pins.release_pin_on")),
+    "grants.ShareGrants._retire": ("45c2d6687ef596058f1594e4", ("authority.retire_staging_on",)),
+    "grants.ShareGrants.close": ("60e9e3aadfdf5ab13c8b4295", ("pins.expire_grant_on", "pins.close_grant_on")),
+    "grants.ShareGrants.create": ("08ce8244a5a03d616f160033", ("authority.reserve_holder_on", "pins.activate_share_on")),
+    "grants.ShareGrants.hold": ("37be7b5f33f36d2c2d0fe2dd", ("pins.issue_share_pin_on",)),
+    "inheritance.prepare_source_pin": ("1092cdd822720b50a3311e05", ("pins.issue_source_pin_on",)),
+    "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
+    "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
+    "runtime.RunPayloadContext.retire_staging": ("0ada05fdbae1317741619f27", ("authority.retire_staging_on",)),
+    "runtime.RunPayloadContext.stage": ("919038bfcf5e8aaaa0d8e68a", ("authority.reserve_holder_on",)),
+    "store.LedgerStore._abort": ("50771541d9727e6ba52ecc19", ("discrepancy.observe_on", "attempts.abort_on")),
+    "store.LedgerStore._claim": ("ea7b20541dec6f2da29db342", ("attempts.claim_on",)),
+    "store.LedgerStore._record_miss": ("11876e4a37c74131cb81e5d8", ("discrepancy.observe_on",)),
+    "store.LedgerStore._seal": ("523fd27d88fe1b2a8a050270", ("attempts.seal_on", "discrepancy.record_repair_on")),
+}
+
+# For these owners the statement binding depends on page order, repeated
+# writes, an insert/update choice, or a helper called from a bounded loop.
+# Bind the limit, input selection, same-connection savepoint, progress and
+# row-count checks together. An extra loop elsewhere is still refused.
+_PAGED = {
+    "arbitration._reserve_on": "1104a905cb4ee0d65cdc89d3",
+    "attempts._acquire_page": "e00b6c5afafe01754d49e76c",
+    "attempts._link_quarantines": "b5778bafa35b738092731f6a",
+    "attempts.abort_on": "3ce277821e9dfc9d4d744656",
+    "attempts.claim_on": "f256e891f6c7ca90ea0244b5",
+    "attempts.end_attempt_protection_on": "12784606c4d1ee56c4c92cc2",
+    "attempts.retire_holder_attempts_on": "8b117a913a4adb10063548bd",
+    "attempts.seal_on": "369abdee90037913da556a74",
+    "authority.reserve_holder_on": "780b75dcc5afd679a442fc8b",
+    "closure._discover": "ed98a65f629b50ea84b5b050",
+    "closure._release": "b5058d31bbba5d0489ed8271",
+    "closure._settle_edge": "374588c95ad89409cb1f1fb1",
+    "closure._settle_edges": "fc0c291223e7ff7fb4c6ef3f",
+    "closure._settle_obligations": "ef03d66d8338b728f08b97b5",
+    "closure._settle_receipts": "4d67b8b4d5075e67a5e1c1a4",
+    "closure.admit_page_on": "e0219f6c02547c06d22454d8",
+    "closure.advance_closure_on": "217bc0d5b323d5cc9efd9f00",
+    "closure.finish_closure_on": "ccfbb3e91abc02af51d4cdbb",
+    "issuance.close_epoch_on": "66be4e91744f59b8a6c6644e",
+    "pins._issue": "c989bf818f25ed6d05d74358",
+    "pins._release": "97216101c3ff263ccf7cc17e",
+    "protection.refresh_hints_on": "24089a9a929765e013b25f78",
+    "publication._connect_on": "f534e01f8fab85627db10a5c",
+    "publication._publish_on": "7658c3867cca4084bb968f2b",
+    "publication._write_on": "a35f612c5aa7a3f9b7f85f48",
+    "retirement._record_ownership": "3144db6e14d9dcc99eaac4d9",
+    "retirement._retire_claims": "8baa616b7b4f1958c77c57cf",
+    "seat.invalidate_displaced_on": "7073ff348a519535583bcb94",
+}
+
+# These two connection-taking operations have no production caller.
+# Their first caller requires an explicit incoming edge and its own proof.
+_UNCALLED = {
+    "closure.admit_closure_on": "d42fd65a2deb8edad69bc8b1",
+    "discrepancy.clear_quarantine_on": "4c45fcd85c9104db822c32ca",
+}
+
+# Higher-order factories, before-binding callbacks, and authorization on
+# the existing business transaction are part of the same decision.
+_CALLBACKS = {
+    "admission.admit_run_on": "961f26b42e0a8782f04ebabd",
+    _BRIDGE: "6c8468ae1e57c45040701238",
+    "cleanup._limit": "2b53083e3694407092d52fc0",
+    "cleanup._Stage.lock_on": "44b7f5597191660a68500f36",
+    "cleanup._Stage.confirmed_on": "7059d61ffb625fd3501d5c84",
+    "executor._Batch._confirm_transfer": "9cd7938ccee8705f67a6ea62",
+    "executor._Batch._quarantine_on": "c54506118a6881ceb8f96a55",
+    "grants.HeldShare._require_on": "5e6c4d8469a10109b4cacbc0",
+    "grants.ShareGrants._decision": "354c3e3641b4093f4db1501e",
+    "grants.ShareGrants._transaction": "3b0471cb674c6d924071f9aa",
+    "runtime.RunPayloadPublication._require_active_on": "8936d10ec0691b795d191723",
+    "store.LedgerStore._authorize": "adfd265cd7667569f98ec172",
+}
+
+# Business callers remain subject to the Landscape gate. A method of the
+# same name is not enough to confer a new route to a publication.
+_FORWARD = {
+    "data_flow.tokens._PreparedChild.publish_child_on": ("self.publication.publish_on",),
+    "data_flow.tokens.RowTokenRepository.insert_row_with_token_on": ("publication.publish_on",),
+    "execution.calls._CallPublication.publish_on": ("publication.publish_on", "self.pages.publish_on"),
+    "execution.calls.CallAuditRepository._insert_allocated_call": ("publication.publish_on",),
+    "execution.calls.CallAuditRepository._update_call_refs_on": ("materialized.publication.publish_on",),
+    "execution.node_payloads.RoutingPayload.publish_on": ("prepared.publish_on",),
+    "execution.node_payloads.publish_fetch_on": ("prepared.publication.publish_on",),
+    "execution.node_states.NodeStateRepository._completion_readback": ("publish_fetch_on",),
+    "execution.node_states.NodeStateRepository._insert_or_load_routing_decision": ("payload.publish_on",) * 2,
+    "execution.operation_payloads.OperationPayload.publish_on": ("self.publication.publish_on",),
+    "execution.result_payloads.SinkPayloads.publish_on": ("evidence.publish_on",),
+    "execution.sink_effect_reservation.SinkEffectReservation._reserve_pipeline_locked": ("payloads.publish_on",) * 3,
+    "scheduler.leases.SchedulerLeaseRepository._rotate_expired_leases": ("self._payloads.publish_rotations_on",),
+    "scheduler.payloads.SchedulerPayloads.publish_batch_on": ("self.publish_on",),
+    "scheduler.payloads.SchedulerPayloads.publish_rotations_on": ("self.publish_on", "self.publish_batch_on"),
+    "scheduler.payloads.SchedulerPayloads.publish_on": ("prepared.publish_on",),
+    "scheduler.queue.SchedulerQueueRepository.enqueue_ready_claimed_on": ("self._payloads.publish_on",),
+}
+_FENCED = {
+    "data_flow.tokens.RowTokenRepository.coalesce_tokens": ("proposed.publish_child_on", "effect_publication.publish_on"),
+    "data_flow.tokens.RowTokenRepository.fork_token": ("proposed.publish_child_on",),
+    "data_flow.tokens.RowTokenRepository.expand_token": ("proposed.publish_child_on",),
+    "data_flow.tokens.RowTokenRepository.collect_tokens": ("proposed.publish_child_on",),
+    "execution.operations.OperationRepository.begin_operation": ("prepared.publish_on",),
+    "execution.operations.OperationRepository.complete_operation": ("prepared.publish_on",),
+    "execution_repository.ExecutionRepository.complete_aggregation_result": ("publication.publish_on",),
+    "scheduler.barrier.BarrierJournalRepository.complete_barrier": ("self._payloads.publish_batch_on",),
+    "scheduler.barrier.BarrierJournalRepository.adopt_blocked_barrier_item": ("self._payloads.publish_on",),
+    "scheduler.dispositions.SchedulerDispositionRepository._transition": ("prepared.publish_on",),
+    "scheduler.dispositions.SchedulerDispositionRepository._transition_with_ready_children": ("scoped.publish_on", "parent.publish_on"),
+    "scheduler.leases.SchedulerLeaseRepository.claim_pending_sink": ("self._payloads.publish_on",),
+    "scheduler.leases.SchedulerLeaseRepository.claim_ready": ("scoped.publish_on",),
+    "scheduler.leases.SchedulerLeaseRepository.requeue_undecided_failed_work": ("self._payloads.publish_rotations_on",),
+    "scheduler.queue.SchedulerQueueRepository.enqueue_ready": ("self._payloads.publish_on",),
+    "scheduler.queue.SchedulerQueueRepository.ingest_quarantine_row_with_pending_sink": ("self._payloads.publish_on",),
+}
+_ESTABLISHMENT = {
+    "run_lifecycle_repository.RunLifecycleRepository.begin_run": ("admission.admit_run_on", "publication.publish_staging_on"),
+    "run_coordination_repository.RunCoordinationRepository.acquire_export_leadership": ("seat.invalidate_displaced_on",),
+    "run_coordination_repository.RunCoordinationRepository.acquire_reconciliation_leadership": ("seat.invalidate_displaced_on",),
+    "run_coordination_repository.RunCoordinationRepository.acquire_run_leadership": ("seat.invalidate_displaced_on",),
+}
+
+
+_BRIDGE_METHODS = {"publish_on", "publish_batch_on", "publish_child_on", "publish_rotations_on", "publish_fetch_on"}
+_EXTERNAL = _FORWARD | _FENCED | _ESTABLISHMENT
+_CALLS = _OPERATIONS | {name: calls for name, (_, calls) in _OWNERS.items()}
+_ROUTES = _CALLS | _EXTERNAL
+_SHAPES = _PAGED | _UNCALLED | _CALLBACKS | {name: digest for name, (digest, _) in _OWNERS.items()}
+_REVIEWED = _CALLS.keys() | _CALLBACKS.keys()
+_REFERENCES = {_PREFIX + symbol: symbol for symbol in _OPERATIONS}
+_TERMINALS = {name.rsplit(".", 1)[-1] for name in _OPERATIONS} | _BRIDGE_METHODS
+_FACTORIES = {
+    "partial": "functools.partial",
+    "batched": "itertools.batched",
+    "verify_membership_fence": _BUSINESS + "run_coordination_repository.verify_membership_fence",
+    "verify_and_extend_leader_fence": _BUSINESS + "run_coordination_repository.verify_and_extend_leader_fence",
+    "require_no_active_transaction": _BUSINESS + "transaction_ownership.require_no_active_transaction",
+    "resolve_run_authority_on": _PREFIX + "admission.resolve_run_authority_on",
+    "require_authority_on": _PREFIX + "authority.require_authority_on",
+    "require_seal_on": _PREFIX + "attempts.require_seal_on",
+    "lock_run_admission_on": _PREFIX + "authority.lock_run_admission_on",
+    "recheck_payload_binding": _PREFIX + "binding.recheck_payload_binding",
+    "durable_transaction": _PREFIX + "durability.durable_transaction",
+    "durable_engine_transaction": _PREFIX + "durability.durable_engine_transaction",
+    "_transaction": _PREFIX + "arbitration._transaction",
+    "ArbitrationScope": _PREFIX + "arbitration.ArbitrationScope",
+    "fenced_leader_transaction": _BUSINESS + "run_coordination_repository.fenced_leader_transaction",
+}
+_ENDS_TRANSACTION = {
+    "begin",
+    "begin_write",
+    "commit",
+    "close",
+    "dispose",
+    "invalidate",
+    "rollback",
+    "transaction",
+    "_transaction",
+    "durable_transaction",
+    "write_connection",
+    "read_only_connection",
+}
+
+
+def _ledger_key(symbol: str) -> _Key:
+    module, _, name = symbol.partition(".")
+    return (f"{fence._PAYLOAD_LEDGER_PREFIX}{module}.py", name)
+
+
+def _canonical(path: str, symbol: str) -> str:
+    module = path.removeprefix(fence._PAYLOAD_LEDGER_PREFIX).removeprefix(fence._LANDSCAPE_PREFIX)
+    return f"{module.removesuffix('.py').replace('/', '.')}.{symbol}"
+
+
+def _fingerprint(node: ast.AST) -> str:
+    return hashlib.sha256(fence.stable_ast_dump(node).encode()).hexdigest()[:24]
+
+
+def _is_connection(value: ast.AST) -> bool:
+    return isinstance(value, ast.Name) and value.id == "conn"
+
+
+def _forwards(call: ast.Call) -> bool:
+    return (
+        bool(call.args)
+        and _is_connection(call.args[0])
+        and not any(isinstance(arg, ast.Starred) for arg in call.args)
+        and all(kw.arg not in (None, "conn") for kw in call.keywords)
+    )
+
+
+def _connection_parameter(function: _Function, resolver: fence._Resolver) -> bool:
+    params = [arg for arg in (*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs) if arg.arg == "conn"]
+    return (
+        len(params) == 1
+        and params[0].annotation is not None
+        and resolver.qualified_name(params[0].annotation, use=params[0]) in {"sqlalchemy.Connection", "sqlalchemy.engine.Connection"}
+        and not fence._parameter_rebound(function, "conn")
+    )
+
+
+def _operation_problem(symbol: str, function: _Function, resolver: fence._Resolver) -> str | None:
+    if not _connection_parameter(function, resolver):
+        return "missing or rebound Connection parameter"
+    for part in fence._walk_same_scope(function):
+        if isinstance(part, (ast.With, ast.AsyncWith)):
+            for item in part.items:
+                if not (
+                    isinstance(item.context_expr, ast.Call)
+                    and isinstance(item.context_expr.func, ast.Attribute)
+                    and item.context_expr.func.attr in {"begin_nested", "execute"}
+                    and _is_connection(item.context_expr.func.value)
+                ):
+                    return "unexpected nested transaction or context"
+        if not isinstance(part, ast.Call):
+            continue
+        # The two exact reviewed bodies can unwind only the failed header
+        # admission or the holder retry's own savepoint.
+        if (symbol, fence._dotted_name(part.func)) in {
+            ("admission.admit_run_on", "tx.rollback"),
+            ("authority.reserve_holder_on", "savepoint.rollback"),
+        }:
+            continue
+        if fence._call_name(part) in _ENDS_TRANSACTION:
+            return "helper takes ownership of its caller's transaction"
+        if fence._call_name(part) in {"scalar", "scalars"} and not part.args and not part.keywords:
+            # A zero-argument Result projection executes no statement.
+            continue
+        if (
+            isinstance(part.func, ast.Attribute)
+            and part.func.attr in {"execute", "scalar", "scalars", "begin_nested"}
+            and (not _is_connection(part.func.value) or fence._is_statically_dead(part, stop=function))
+        ):
+            return "statement or savepoint outside the helper connection"
+    # Paged/branching owners are checked against their exact decision above.
+    if symbol not in _PAGED:
+        return fence._dml_execution_binding_violation(function, "conn")
+    return None
+
+
+def _factory_problem(function: _Function, resolver: fence._Resolver) -> str | None:
+    for node in ast.walk(function):
+        if isinstance(node, ast.Name) and node.id in _FACTORIES and isinstance(node.ctx, ast.Load):
+            expected = _FACTORIES[node.id]
+            if resolver.qualified_name(node, use=node) != expected or fence._trusted_qualified_name_is_mutated(
+                expected, resolver=resolver, use=node
+            ):
+                return f"unexpected binding of {node.id}"
+    return None
+
+
+def _within_owner(symbol: str, function: _Function, call: ast.Call, resolver: fence._Resolver) -> bool:
+    if symbol in _FENCED:
+        contexts = fence._fenced_contexts(function)
+        return (
+            len(contexts) == 1
+            and contexts[0].connection == "conn"
+            and fence._is_descendant(call, contexts[0].owner)
+            and not any(
+                isinstance(node, ast.Name) and node.id == "conn" and isinstance(node.ctx, (ast.Store, ast.Del))
+                for statement in contexts[0].owner.body
+                for node in ast.walk(statement)
+            )
+            and contexts[0].fence in fence._FENCE_QUALIFIED_BY_SCOPE[fence._verb_authority_scope(resolver.unit.path, function.name)]
+        )
+    if symbol in _FORWARD or symbol in _OPERATIONS:
+        return True
+    owners = [
+        item.context_expr
+        for ancestor in fence._ancestors(call)
+        if isinstance(ancestor, ast.With)
+        for item in ancestor.items
+        if isinstance(item.context_expr, ast.Call)
+        and isinstance(item.optional_vars, ast.Name)
+        and item.optional_vars.id == "conn"
+        and any(fence._is_descendant(call, statement) or statement is call for statement in ancestor.body)
+    ]
+    if len(owners) != 1:
+        return False
+    if symbol.startswith("grants."):
+        return fence._dotted_name(owners[0].func) in {"self._decision", "self._service._decision"}
+    expected = "_transaction" if symbol == "arbitration._window" else "durable_transaction"
+    if symbol.startswith("run_coordination_repository."):
+        expected = "durable_engine_transaction"
+    return resolver.qualified_name(owners[0].func, use=owners[0]) == _FACTORIES[expected]
+
+
+def _caller_target(node: ast.Name | ast.Attribute, resolver: fence._Resolver) -> str | None:
+    qualified = resolver.qualified_name(node, use=node)
+    if qualified in _REFERENCES:
+        return _REFERENCES[qualified]
+    if isinstance(node, ast.Attribute) and node.attr in _BRIDGE_METHODS:
+        return fence._dotted_name(node) or "<unresolved publication>"
+    if isinstance(node, ast.Name) and node.id == "publish_fetch_on":
+        if qualified != _BUSINESS + "execution.node_payloads.publish_fetch_on":
+            return "<unresolved fetch publication>"
+        return node.id
+    return None
+
+
+def _shape_issue(symbol: str, fn: _Function, resolver: fence._Resolver, calls: list[tuple[ast.Call, str]]) -> str | None:
+    expected = _ROUTES.get(symbol, ())
+    actual = tuple(target for _, target in sorted(calls, key=lambda pair: (pair[0].lineno, pair[0].col_offset)))
+    if actual != expected:
+        return f"caller graph changed: {actual!r}, expected {expected!r}"
+    if symbol in _SHAPES:
+        if _fingerprint(fn) != _SHAPES[symbol]:
+            return "reviewed transaction, callback or page changed"
+        if problem := _factory_problem(fn, resolver):
+            return problem
+    if symbol in _OPERATIONS and (problem := _operation_problem(symbol, fn, resolver)):
+        return problem
+    if symbol in _FORWARD and not _connection_parameter(fn, resolver):
+        return "business relay requires a fixed Connection parameter"
+    for call, _ in calls:
+        if fence._lexical_scope(call) is not fn or not _forwards(call) or fence._is_statically_dead(call, stop=fn):
+            return f"unproven direct connection argument at {call.lineno}"
+        if symbol in _OPERATIONS and symbol not in _PAGED and fence._has_repeating_ancestor(call, stop=fn):
+            return f"unreviewed loop at {call.lineno}"
+        if not _within_owner(symbol, fn, call, resolver):
+            return f"not inside the owning transaction at {call.lineno}"
+    return None
+
+
+def _local_names(unit: fence.SourceUnit) -> frozenset[str]:
+    if unit.path.startswith(fence._PAYLOAD_LEDGER_PREFIX):
+        module = unit.path.removeprefix(fence._PAYLOAD_LEDGER_PREFIX).removesuffix(".py")
+        return frozenset(name for name in _REVIEWED if name.partition(".")[0] == module)
+    if unit.path.startswith(fence._LANDSCAPE_PREFIX):
+        module = unit.path.removeprefix(fence._LANDSCAPE_PREFIX).removesuffix(".py").replace("/", ".")
+        return frozenset(name for name in _EXTERNAL if name.startswith(module + "."))
+    return frozenset()
+
+
+def _page_problem(unit: fence.SourceUnit) -> str | None:
+    module = unit.path.removeprefix(fence._PAYLOAD_LEDGER_PREFIX).removesuffix(".py")
+    if module in {"attempts", "pins", "publication", "retirement", "seat"}:
+        assignments = [
+            node
+            for node in ast.walk(unit.tree)
+            if isinstance(node, ast.Name) and node.id == "_PAGE" and isinstance(node.ctx, (ast.Store, ast.Del))
+        ]
+        if len(assignments) != 1 or not any(
+            isinstance(node, ast.Assign)
+            and node.targets == assignments
+            and isinstance(node.value, ast.Constant)
+            and type(node.value.value) is int
+            and node.value.value == 100
+            for node in unit.tree.body
+        ):
+            return "ledger page bound changed"
+    if module == "cleanup":
+        resolver = fence._resolver_for_unit(unit)
+        if any(
+            isinstance(node, ast.Name) and node.id == "_PAGE" and resolver.qualified_name(node, use=node) != _PREFIX + "attempts._PAGE"
+            for node in ast.walk(unit.tree)
+        ):
+            return "cleanup uses another page bound"
+    if module == "closure":
+        checks = [fn for fn in unit.tree.body if isinstance(fn, ast.FunctionDef) and fn.name == "_page"]
+        if len(checks) != 1 or ast.unparse(checks[0]) != (
+            "def _page(limit: int) -> None:\n"
+            "    if type(limit) is not int or not 1 <= limit <= 100:\n"
+            "        raise PayloadClosureError('Closure page size must be between 1 and 100')"
+        ):
+            return "closure page guard changed"
+    return None
+
+
+@lru_cache(maxsize=4096)
+def _unit_problems(unit: fence.SourceUnit) -> tuple[str, ...]:
+    """Resolve the whole production surface, including non-owners and callable escapes."""
+    required = _local_names(unit)
+    ledger = unit.path.startswith(fence._PAYLOAD_LEDGER_PREFIX)
+    if ledger and (issue := _page_problem(unit)):
+        return (issue,)
+    if unit.path in {fence._PAYLOAD_ARBITRATION_PATH, fence._PAYLOAD_DURABILITY_PATH} and not fence._payload_transaction_calls(unit):
+        return ("transaction factory or guarded settings changed",)
+    definitions: dict[str, list[_Function]] = defaultdict(list)
+    edges: dict[str, list[tuple[ast.Call, str]]] = defaultdict(list)
+    problems: list[str] = []
+    imports = {
+        alias.asname
+        for node in ast.walk(unit.tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.name in _TERMINALS and alias.asname is not None
+    }
+    names = _TERMINALS | imports
+    resolver = fence._resolver_for_unit(unit)
+    permitted = {target for name in required for target in _ROUTES.get(name, ())}
+    for node in ast.walk(unit.tree):
+        if isinstance(node, ast.ImportFrom):
+            module = resolver._absolute_import_module(node)
+            if module.startswith(_PREFIX):
+                for alias in node.names:
+                    qualified = f"{module}.{alias.name}"
+                    if alias.name == "*" or (qualified in _REFERENCES and _REFERENCES[qualified] not in permitted):
+                        problems.append(f"unreviewed ledger import at {node.lineno}")
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            symbol = _canonical(unit.path, fence._symbol(node))
+            if symbol in required:
+                parents = fence._ancestors(node)
+                parent = next(parents, None)
+                if isinstance(parent, ast.ClassDef):
+                    parent = next(parents, None)
+                if not isinstance(parent, ast.Module):
+                    problems.append(f"expected unconditional definition for {symbol}")
+                definitions[symbol].append(node)
+            continue
+        if isinstance(node, ast.Name):
+            if node.id not in names or not isinstance(node.ctx, ast.Load):
+                continue
+        elif not isinstance(node, ast.Attribute) or node.attr not in _TERMINALS:
+            continue
+        target = _caller_target(node, resolver)
+        if target is None:
+            continue
+        parent = next(fence._ancestors(node), None)
+        if not isinstance(parent, ast.Call) or parent.func is not node:
+            problems.append(f"ledger callable escapes at {node.lineno}")
+            continue
+        symbol = _canonical(unit.path, fence._symbol(parent))
+        if symbol not in required:
+            problems.append(f"unreviewed caller {symbol} of {target}")
+            continue
+        edges[symbol].append((parent, target))
+    for symbol in sorted(required):
+        owners = definitions[symbol]
+        if len(owners) != 1:
+            problems.append(f"expected one definition for {symbol}")
+        elif issue := _shape_issue(symbol, owners[0], resolver, edges[symbol]):
+            problems.append(f"{symbol} {issue}")
+    if ledger and required and fence.stable_ast_dump(unit.tree) != fence.stable_ast_dump(ast.parse(unit.source)):
+        problems.append("source and parsed ledger differ")
+    return tuple(problems)
+
+
+def _site_key(site: fence.DmlIdentity) -> tuple[str, str, str, str, str, int, str, int]:
+    # scripts.fencing_inventory can load the host gate as a second module.
+    # Compare its complete identity fields, independent of dataclass identity.
+    return site.path, site.symbol, site.table, site.operation, site.fingerprint, site.ordinal, site.authority, site.line
+
+
+@lru_cache(maxsize=128)
+def _writes(unit: fence.SourceUnit) -> tuple[fence.DmlIdentity, ...]:
+    return fence.scan_dml_identities((unit,))
+
+
+def ledger_ownership_problems(units: Sequence[fence.SourceUnit], dml: Sequence[fence.DmlIdentity]) -> tuple[str, ...]:
+    """Report the failed witnesses independently from the inventory and business gates."""
+    paths = Counter(unit.path for unit in units)
+    if any(count != 1 for count in paths.values()):
+        return ("duplicate source unit",)
+    if any(_ledger_key(name)[0] not in paths for name in _REVIEWED):
+        return ("incomplete ledger sources",)
+    external = {name for unit in units if unit.path.startswith(fence._LANDSCAPE_PREFIX) for name in _local_names(unit)}
+    if external != _EXTERNAL.keys():
+        return ("incomplete business transaction sources",)
+    writes = tuple(site for unit in units if unit.path.startswith(fence._PAYLOAD_LEDGER_PREFIX) for site in _writes(unit))
+    if Counter(_site_key(site) for site in writes) != Counter(
+        _site_key(site) for site in dml if site.path.startswith(fence._PAYLOAD_LEDGER_PREFIX)
+    ):
+        return ("ledger DML does not match source",)
+    reviewed = {_ledger_key(name) for name in _OPERATIONS}
+    actual = {(s.path, s.symbol) for s in writes if s.table in fence._PAYLOAD_LEDGER_TABLES} - fence._PAYLOAD_PROVISIONING_WRITERS
+    if not actual or not actual <= reviewed or not {_ledger_key(name) for name, targets in _OPERATIONS.items() if not targets} <= actual:
+        return ("unexpected or missing ledger writer",)
+    return tuple(f"{unit.path} {error}" for unit in units for error in _unit_problems(unit))
+
+
+def proven_ledger_writers(units: Iterable[fence.SourceUnit], dml: Sequence[fence.DmlIdentity]) -> frozenset[_Key]:
+    """Return only the ledger's connection-taking writers and their exact proven relays."""
+    if ledger_ownership_problems(tuple(units), dml):
+        return frozenset()
+    return frozenset(_ledger_key(name) for name in _OPERATIONS)

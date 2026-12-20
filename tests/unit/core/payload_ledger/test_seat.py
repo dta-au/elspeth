@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,7 +20,7 @@ from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
 from elspeth.contracts.payload_admission import ClaimRequest, PendingAttempt, RunPayloadAdmission, VerifiedMember
 from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadLedgerError, PayloadRunMode
-from elspeth.core.checkpoint.recovery import NonResumableRunError
+from elspeth.core.checkpoint.recovery import NonResumableRunError, check_run_status_resumable
 from elspeth.core.landscape import run_coordination_repository as coordination
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -39,10 +40,11 @@ from elspeth.core.landscape.schema import (
     run_workers_table,
     runs_table,
 )
-from elspeth.core.payload_ledger import durability
+from elspeth.core.payload_ledger import arbitration, durability
 from elspeth.core.payload_ledger.admission import admit_run_on, resolve_run_authority_on
-from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError
+from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError
 from elspeth.core.payload_ledger.attempts import claim_on, reap_on, require_seal_on, seal_on
+from elspeth.core.payload_ledger.binding import PayloadBindingError
 from tests.fixtures.landscape import expire_leader_seat, expire_worker, insert_crashed_leader_seat, leader_token_for, reseat_crashed_leader
 from tests.unit.core.payload_ledger.test_admission import _PERMIT, _RUN, _header, _reserve, _seat
 from tests.unit.core.payload_ledger.test_arbitration import purge, writer
@@ -102,8 +104,30 @@ def _pending(db: LandscapeDB, request: RunPayloadAdmission, leader: Coordination
         return claim_on(conn, request.binding, active, attempt_id=uuid4().hex, members=(ClaimRequest(key * 64, True),))
 
 
+@contextmanager
+def _held_seat(db: LandscapeDB) -> Iterator[None]:
+    locked, done = Event(), Event()
+
+    def hold() -> None:
+        with db.write_connection() as conn:
+            conn.execute(select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == _RUN).with_for_update()).one()
+            locked.set()
+            assert done.wait(5)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        holder = pool.submit(hold)
+        try:
+            assert locked.wait(5)
+            yield
+        finally:
+            done.set()
+            holder.result(timeout=5)
+
+
 class SeatCases:
-    def test_scoped_reconciliation_requires_matching_active_exclusive_scope(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    def test_scoped_reconciliation_requires_matching_active_exclusive_scope(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         request, leader = _admit(ledger_db, tmp_path)
         _terminal(ledger_db, leader, marked=False)
         before = _image(ledger_db)
@@ -136,6 +160,12 @@ class SeatCases:
         assert _image(ledger_db) == before
         with purge(ledger_db, binding) as current:
             token = acquire(current)
+            with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'other.db'}") as other, pytest.raises(PayloadBindingError):
+                RunCoordinationRepository(other.engine).release_seat(token=token, arbitration=current)
+            with monkeypatch.context() as clock:
+                clock.setattr(arbitration, "monotonic", lambda: current.deadline + 1)
+                with pytest.raises(PayloadDeadlineError):
+                    repo.release_seat(token=token, arbitration=current)
         with pytest.raises(PayloadLedgerError):
             repo.release_seat(token=token, arbitration=current)
         with purge(ledger_db, binding) as fresh:
@@ -146,15 +176,7 @@ class SeatCases:
         request, leader = _admit(ledger_db, tmp_path)
         _terminal(ledger_db, leader, marked=False)
         repo = RunCoordinationRepository(ledger_db.engine)
-        locked, done = Event(), Event()
-
-        def hold_seat() -> None:
-            with ledger_db.write_connection() as conn:
-                conn.execute(select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == _RUN).with_for_update()).one()
-                locked.set()
-                assert done.wait(5)
-
-        with purge(ledger_db, request.binding) as scope, ThreadPoolExecutor(max_workers=1) as pool:
+        with purge(ledger_db, request.binding) as scope:
 
             def acquire() -> CoordinationToken:
                 return repo.acquire_reconciliation_leadership(
@@ -166,25 +188,11 @@ class SeatCases:
                     arbitration=scope,
                 )
 
-            holder = pool.submit(hold_seat)
-            try:
-                assert locked.wait(5)
-                with pytest.raises(PayloadContentionError):
-                    acquire()
-            finally:
-                done.set()
-            holder.result(timeout=5)
+            with _held_seat(ledger_db), pytest.raises(PayloadContentionError):
+                acquire()
             token = acquire()
-            locked.clear()
-            done.clear()
-            holder = pool.submit(hold_seat)
-            try:
-                assert locked.wait(5)
-                with pytest.raises(PayloadContentionError):
-                    repo.release_seat(token=token, arbitration=scope)
-            finally:
-                done.set()
-            holder.result(timeout=5)
+            with _held_seat(ledger_db), pytest.raises(PayloadContentionError):
+                repo.release_seat(token=token, arbitration=scope)
             assert repo.release_seat(token=token, arbitration=scope) is SeatReleaseOutcome.RELEASED
 
     def test_crashed_seat_fixtures_leave_an_active_leader_with_paired_expiry(self, ledger_db: LandscapeDB) -> None:
@@ -341,6 +349,17 @@ class SeatCases:
             assert lost and not reserved.in_transaction()
             with reserved.begin():
                 assert confirm(reserved) is committed
+
+    @pytest.mark.parametrize("marked", [False, True])
+    def test_failed_run_preflight_observes_the_purge_mark(self, ledger_db: LandscapeDB, tmp_path: Path, marked: bool) -> None:
+        _, leader = _admit(ledger_db, tmp_path)
+        _terminal(ledger_db, leader, marked=marked)
+        before = _image(ledger_db)
+        status, check = check_run_status_resumable(ledger_db, _RUN)
+        assert status is RunStatus.FAILED
+        assert check.can_resume is not marked
+        assert check.cause is (ResumeRefusalCause.PAYLOADS_PURGED if marked else None)
+        assert _image(ledger_db) == before
 
     @pytest.mark.parametrize("entry", ["resume", "prepared-restart", "export"])
     def test_marked_refusal_precedes_mutation_and_reconciliation_remains_available(
@@ -580,7 +599,7 @@ class SeatCases:
             assert conn.scalar(select(runs_table.c.export_status)) is None
 
     def test_cancelled_run_begins_vacant_without_minting_a_worker(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        request = replace(_reserve(ledger_db, tmp_path), mode=PayloadRunMode.CANCELLED, cancellation_id="cancel")
+        request = replace(_reserve(ledger_db, tmp_path, permit=_PERMIT), mode=PayloadRunMode.CANCELLED, cancellation_id="cancel")
         repo = RunCoordinationRepository(ledger_db.engine)
         with ledger_db.write_connection() as conn, admit_run_on(conn, run_id=_RUN, admission=request, permit=_PERMIT) as created:
             _header(conn, created)

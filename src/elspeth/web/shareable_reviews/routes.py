@@ -287,6 +287,25 @@ def create_shareable_reviews_router() -> APIRouter:
         "/api/sessions/shared/{token}/import",
         status_code=201,
         response_model=SharedImportResponse,
+        openapi_extra={
+            "parameters": [
+                {
+                    "name": "Idempotency-Key",
+                    "in": "header",
+                    "required": False,
+                    "description": (
+                        "Use one canonical UUID on the first request and the same UUID, recipient and exact link on retries. "
+                        "Omit this header to start a distinct import on every request."
+                    ),
+                    "schema": {"type": "string", "format": "uuid"},
+                }
+            ]
+        },
+        responses={
+            409: {"description": "The import decision is pending or the key already identifies a different link."},
+            410: {"description": "The original destination was deleted or the transfer was discarded."},
+            422: {"description": "The key is invalid or the shared composition failed validation."},
+        },
     )
     async def import_shared_pipeline(
         token: str,
@@ -302,10 +321,11 @@ def create_shareable_reviews_router() -> APIRouter:
         ownership check applies. Nothing is created unless the token, the
         snapshot and every frozen file read cleanly.
 
-        ``InvalidToken`` → 401; a view-only link → 403; a snapshot or frozen
-        file no longer stored → 404 (ask the sender for a fresh link). Quota
-        refusals and seeding refusals surface as their own errors, and the
-        half-built session is archived.
+        A new import needs a valid link (401), permission to import (403)
+        and all frozen files (404 if missing). The recipient can finish an
+        accepted keyed import after the grant expires. A retry returns the
+        original session and state. Quota and seeding refusals retain their
+        own errors and withdraw any unpublished session.
         """
         await rate_limiter.check(user.user_id)
         try:

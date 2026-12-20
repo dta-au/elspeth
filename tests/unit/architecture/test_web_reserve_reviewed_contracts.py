@@ -522,12 +522,23 @@ def test_provider_turn_contract_binds_private_transcript_filter(fault: str) -> N
     assert provider._shape(actual) != provider._shape(expected)
 
 
-def test_reviewed_terminal_namespace_matches_live_source_and_refuses_new_descriptor() -> None:
+@pytest.mark.parametrize("change", ("descriptor", "shared-import-default", "shared-import-type"))
+def test_reviewed_terminal_namespace_matches_live_source_and_refuses_new_descriptor(change: str) -> None:
     units = _source_units((SERVICE, terminal.REQUIRED, terminal.WORKERS, terminal.AUTHORITY))
     failures, _ = terminal.terminal_sql_local_contracts(units)
     assert failures == []
     owner, _ = terminal.find(units[0].tree, terminal.CLASS)
-    owner.body.append(ast.parse("def reserve(self, request):\n    return request\n").body[0])
+    if change == "descriptor":
+        owner.body.append(ast.parse("def reserve(self, request):\n    return request\n").body[0])
+    else:
+        create, _ = terminal.find(units[0].tree, terminal.CLASS + ".create_session")
+        assert [param.arg for param in create.args.kwonlyargs] == ["shared_import"]
+        assert ast.unparse(create.args.kwonlyargs[0].annotation) == "ImportRecord | None"
+        assert ast.unparse(create.args.kw_defaults[0]) == "None"
+        if change == "shared-import-default":
+            create.args.kw_defaults[0] = ast.Name("other", ast.Load())
+        else:
+            create.args.kwonlyargs[0].annotation = ast.Name("object", ast.Load())
     ast.fix_missing_locations(units[0].tree)
     failures, _ = terminal.terminal_sql_local_contracts(units)
     assert "terminal SQL transfer: finite current service declaration namespace changed" in failures

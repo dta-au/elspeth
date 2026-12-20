@@ -20,7 +20,7 @@ import pytest
 
 from elspeth.contracts.payload_admission import AcquiredMember, ClaimRequest, PendingAttempt, VerifiedMember
 from elspeth.contracts.payload_identity import PayloadAttemptError, PayloadAuthority, PayloadBinding, PayloadHolderKind
-from elspeth.contracts.payload_policy import ReopenPolicy
+from elspeth.contracts.payload_policy import ReopenPolicy, RunPayloadPolicy
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -420,8 +420,12 @@ def test_exhausted_lookups_distinguish_visibility_from_confirmed_missing(
 
     monkeypatch.setattr(os, "open", miss)
     confirmed = not policy.shared and number == errno.ENOENT
-    with pytest.raises(files.MissingPayloadError if confirmed else files.PayloadUnavailableError) as failure:
+    with pytest.raises((files.MissingPayloadError, files.PayloadUnavailableError)) as failure:
         files.read_held(root.binding, proof, policy=policy)
+    if confirmed:
+        assert isinstance(failure.value, files.MissingPayloadError)
+    else:
+        assert isinstance(failure.value, files.PayloadUnavailableError)
     event = failure.value.observation
     assert event is not None
     assert event.kind is (files.MissKind.MISSING if confirmed else files.MissKind.VISIBILITY)
@@ -478,9 +482,12 @@ def test_repair_requires_new_committed_discrepancy_and_fresh_attempt(root: _Root
         seal_on(conn, root.binding, first, verified=(proof,))
     reader = root.claim()
     root.path.rename(root.path.with_name("unavailable"))
-    failure_type = files.PayloadUnavailableError if policy.shared else files.MissingPayloadError
-    with pytest.raises(failure_type) as refused:
+    with pytest.raises((files.MissingPayloadError, files.PayloadUnavailableError)) as refused:
         files.verify_member(root.binding, reader, reader.members[0], content=DATA, policy=policy)
+    if policy.shared:
+        assert isinstance(refused.value, files.PayloadUnavailableError)
+    else:
+        assert isinstance(refused.value, files.MissingPayloadError)
     observed = refused.value.observation
     assert observed is not None
     assert observed.kind is (files.MissKind.VISIBILITY if policy.shared else files.MissKind.MISSING)
@@ -767,6 +774,180 @@ def test_competing_replacement_during_sync_requires_fresh_readback(root: _Root, 
             _verify(root, root.pending())
         assert len(synced) == 1
     assert not os.path.samestat(synced[0], root.path.stat())
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_four_writers_reverify_each_replacement_within_runtime_budget(
+    root: _Root, monkeypatch: pytest.MonkeyPatch, exhausted: bool
+) -> None:
+    policy = RunPayloadPolicy().reopen_policy
+    pending = root.claim()
+    competing = policy.max_reopens + 1 if exhausted else 3
+    sync = os.fsync
+    synced: list[os.stat_result] = []
+
+    def install_peer(fd: int) -> None:
+        sync(fd)
+        if root.path.exists() and os.path.samestat(os.fstat(fd), root.path.stat()):
+            synced.append(os.fstat(fd))
+            if len(synced) <= competing:
+                other = root.path.with_name("peer")
+                other.write_bytes(DATA)
+                other.replace(root.path)
+
+    monkeypatch.setattr(os, "fsync", install_peer)
+    if exhausted:
+        with pytest.raises(files.PayloadUnavailableError, match="Cannot verify the installed payload") as refusal:
+            files.verify_member(root.binding, pending, pending.members[0], content=DATA, policy=policy)
+        assert refusal.value.observation is None
+        assert len(synced) == competing
+        assert not os.path.samestat(synced[-1], root.path.stat())
+    else:
+        proof = files.verify_member(root.binding, pending, pending.members[0], content=DATA, policy=policy)
+        assert len(synced) == competing + 1
+        assert os.path.samestat(synced[-1], root.path.stat())
+        with root.db.write_connection() as conn:
+            seal_on(conn, root.binding, pending, verified=(proof,))
+
+
+@pytest.mark.parametrize("where", ["orphan", "postinstall", "held", "bounded"])
+@pytest.mark.parametrize("competing", [DATA, b"other"])
+def test_concurrent_rename_requires_verified_replacement(
+    root: _Root, monkeypatch: pytest.MonkeyPatch, where: str, competing: bytes
+) -> None:
+    pending = root.pending()
+    if where != "postinstall":
+        root.plant()
+    original_open, original_read = os.open, os.read
+    replaced: list[os.stat_result] = []
+    consumed: list[bytes] = []
+
+    def install_peer(fd: int) -> None:
+        replaced.append(os.fstat(fd))
+        other = root.path.with_name("peer")
+        other.write_bytes(competing)
+        other.replace(root.path)
+
+    def race_open(name: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        fd = original_open(name, flags, mode, dir_fd=dir_fd)
+        if where == "postinstall" and name == KEY and not replaced:
+            install_peer(fd)
+        return fd
+
+    def race_read(fd: int, count: int) -> bytes:
+        chunk = original_read(fd, count)
+        if where != "postinstall" and root.path.exists() and os.path.samestat(os.fstat(fd), root.path.stat()):
+            consumed.append(chunk)
+            if chunk and not replaced:
+                install_peer(fd)
+        return chunk
+
+    monkeypatch.setattr(os, "open", race_open)
+    monkeypatch.setattr(os, "read", race_read)
+    if where == "bounded":
+        with pytest.raises(files.PayloadUnavailableError, match="replaced during held read"):
+            files.read_held(root.binding, _held(), policy=LOCAL, max_bytes=len(DATA) - 1)
+        assert consumed == [DATA]
+    elif where == "held":
+        if competing == DATA:
+            assert files.read_held(root.binding, _held(), policy=LOCAL) == DATA
+            assert b"".join(consumed) == DATA * 2
+        else:
+            with pytest.raises(IntegrityError, match="differs from the acquired digest"):
+                files.read_held(root.binding, _held(), policy=LOCAL)
+    elif competing == DATA:
+        assert _verify(root, pending).sha256 == KEY
+    else:
+        with pytest.raises(IntegrityError, match="differs from the acquired digest"):
+            _verify(root, pending)
+        assert root.path.read_bytes() == competing
+    assert len(replaced) == 1
+
+
+def test_replaced_open_descriptor_must_still_match_before_retry(root: _Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    root.plant(b"corrupt")
+    pending = root.pending()
+    original_open = os.open
+    replaced: list[os.stat_result] = []
+
+    def replace_at_open(name: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        fd = original_open(name, flags, mode, dir_fd=dir_fd)
+        if name == KEY and not replaced:
+            other = root.path.with_name("peer")
+            other.write_bytes(DATA)
+            other.replace(root.path)
+            replaced.append(os.fstat(fd))
+        return fd
+
+    monkeypatch.setattr(os, "open", replace_at_open)
+    with pytest.raises(IntegrityError, match="differs from the acquired digest"):
+        _verify(root, pending)
+    assert len(replaced) == 1 and replaced[0].st_nlink == 0
+    assert root.path.read_bytes() == DATA and _temp(root, pending).read_bytes() == DATA
+
+
+def test_preinstall_descriptor_error_cannot_be_treated_as_an_absent_name(root: _Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    root.plant(b"corrupt")
+    original = root.path.stat()
+    fstat = os.fstat
+    failures: list[int] = []
+
+    def fail_once(fd: int) -> os.stat_result:
+        info = fstat(fd)
+        if not failures and os.path.samestat(original, info):
+            failures.append(fd)
+            raise FileNotFoundError(errno.ENOENT, "descriptor unavailable")
+        return info
+
+    monkeypatch.setattr(os, "fstat", fail_once)
+    with pytest.raises(IntegrityError, match="differs from the acquired digest"):
+        _verify(root, root.pending())
+    assert len(failures) == 1
+    assert os.path.samestat(original, root.path.stat())
+    assert root.path.read_bytes() == b"corrupt"
+
+
+@pytest.mark.parametrize("limit", ["count", "deadline"])
+def test_rename_retries_share_one_budget_across_precheck_and_install(root: _Root, monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
+    pending = root.pending()
+    root.plant()
+    read, sync = os.read, os.fsync
+    now = 0.0
+    waits: list[float] = []
+    swaps: list[str] = []
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        waits.append(seconds)
+        now += seconds
+
+    def install_peer(stage: str) -> None:
+        other = root.path.with_name("peer")
+        other.write_bytes(DATA)
+        other.replace(root.path)
+        swaps.append(stage)
+
+    def swap_precheck(fd: int, count: int) -> bytes:
+        chunk = read(fd, count)
+        if not chunk and not swaps and os.path.samestat(os.fstat(fd), root.path.stat()):
+            install_peer("precheck")
+        return chunk
+
+    def swap_installed(fd: int) -> None:
+        sync(fd)
+        if swaps == ["precheck"] and os.path.samestat(os.fstat(fd), root.path.stat()):
+            install_peer("installed")
+
+    monkeypatch.setattr(files, "monotonic", lambda: now)
+    monkeypatch.setattr(files, "sleep", advance)
+    monkeypatch.setattr(os, "read", swap_precheck)
+    monkeypatch.setattr(os, "fsync", swap_installed)
+    policy = replace(LOCAL, max_reopens=1) if limit == "count" else replace(LOCAL, retry_seconds=0.25, budget_seconds=0.375)
+    with pytest.raises(files.PayloadUnavailableError, match="Cannot verify the installed payload") as failure:
+        files.verify_member(root.binding, pending, pending.members[0], content=DATA, policy=policy)
+    assert swaps == ["precheck", "installed"]
+    assert failure.value.observation is None
+    assert waits == ([] if limit == "count" else [0.25, 0.125])
 
 
 def test_replaced_temp_inode_refuses_even_matching_content(root: _Root, monkeypatch: pytest.MonkeyPatch) -> None:

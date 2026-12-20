@@ -14,6 +14,7 @@ from pathlib import Path
 
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
 
 
@@ -76,6 +77,7 @@ class PayloadAuthority:
     seat_epoch: int | None
     # A rollback can free the same generation even for the same request.
     reservation_id: str = field(kw_only=True)
+    staging_permit: RunStartPermitBinding | None = field(default=None, kw_only=True, repr=False)
     token: CoordinationToken | None = field(default=None, kw_only=True)
     member_token: WorkerMembershipToken | None = field(default=None, kw_only=True)
     item: TokenWorkItem | None = field(default=None, kw_only=True, repr=False)
@@ -85,10 +87,22 @@ class PayloadAuthority:
         """Distinguish the two worker scopes from a staging or share reservation."""
         return self.token is not None or self.member_token is not None
 
+    @property
+    def expire_unadmitted(self) -> bool:
+        """A direct preflight can expire without a permit cancellation."""
+        return self.holder.kind is PayloadHolderKind.RUN and not self.active_run and self.staging_permit is None
+
     def __post_init__(self) -> None:
         if not isinstance(self.holder, HolderKey):
             raise PayloadAuthorityError("Expected a payload holder key")
         _validate_id(self.worker_id, 128)
+        if self.staging_permit is not None and (
+            type(self.staging_permit) is not RunStartPermitBinding
+            or self.holder.kind is not PayloadHolderKind.RUN
+            or self.active_run
+            or self.staging_permit.run_id != self.holder.holder_id
+        ):
+            raise PayloadAuthorityError("Expected the exact permit of a staged RUN")
         if type(self.reservation_id) is not str or re.fullmatch(r"[0-9a-f]{32}", self.reservation_id) is None:
             raise PayloadAuthorityError("Invalid payload reservation identifier")
         if self.member_token is not None:

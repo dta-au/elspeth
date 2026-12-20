@@ -137,6 +137,7 @@ class LedgerStore:
             live = identity.where(
                 h.state == PayloadHolderState.STAGING,
                 h.owner_id == self.authority.worker_id,
+                h.expire_unadmitted.is_(self.authority.expire_unadmitted),
                 h.expires_at > read_landscape_decision_time(conn),
             )
             if key.kind is PayloadHolderKind.RUN:

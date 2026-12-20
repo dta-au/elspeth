@@ -106,7 +106,7 @@ def _retire(writer: _Writer, candidate: RetirementCandidate, *, retirement_id: s
 
 
 def _retired_stage(db: LandscapeDB, tmp_path: Path, *, cancelled: bool = False) -> RunPayloadAdmission:
-    stage = _reserve(db, tmp_path)
+    stage = _reserve(db, tmp_path, permit=_PERMIT if cancelled else None)
     _seal(db, stage, "1")
     if cancelled:
         request = replace(stage, mode=PayloadRunMode.CANCELLED, cancellation_id="cancel")

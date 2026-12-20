@@ -30,6 +30,9 @@ allowed_external_types:
   - "core/payload_ledger/runtime:RunPayloadContext"
   - "core/payload_ledger/grants:ShareGrants"
   - "core/payload_ledger/grants:HeldShare"
+  # The deployment service acquires the control directory lock, drives
+  # enrollment and restore, and holds a service lease across shutdown.
+  - "core/payload_ledger/activation:ActivationTarget"
   # Plugin bundle type shared between runtime construction, CLI, and web preflight
   - "plugins/infrastructure/runtime_factory:PluginBundle"
   # Application loading carries plugin-owned archived operational models into

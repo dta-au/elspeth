@@ -56,7 +56,7 @@ from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, IncompleteSourceResumeError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
-from elspeth.contracts.payload_identity import PayloadAssociation
+from elspeth.contracts.payload_identity import PayloadAssociation, PayloadLedgerError, PayloadRunMode
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.plugin_capabilities import PluginCapability
@@ -82,6 +82,7 @@ from elspeth.core.events import EventBus
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.permit import cancellation_for_permit, stage_for_permit
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
@@ -738,6 +739,45 @@ def _stage_web_payloads(
     if permit.run_id != run_id:
         raise AuditIntegrityError("Web payload reservation and start permit identify different runs")
     return stage_for_permit(db, root=root, permit=permit, expected_blobs=expected_blobs, policy=policy)
+
+
+def _dispose_failed_web_stage(
+    stage: RunPayloadContext,
+    *,
+    permit: RunStartPermitBinding | None,
+    envelope: RestoredExecutionEnvelope | None,
+    user_id: str | None,
+    auth_provider_type: str | None,
+    admission_decision: ChargeableAdmissionDecision | None,
+    pre_effect_guard: Callable[[], None],
+) -> bool:
+    """Consume an unstarted permit after a durable session failure. Never take over a prepared RUN."""
+    pre_effect_guard()
+    if permit is None:
+        stage.retire_staging()
+        return True
+    if envelope is None or envelope.openrouter_catalog_sha256 is None or envelope.openrouter_catalog_source is None:
+        raise AuditIntegrityError("A failed start permit requires its admitted catalog evidence")
+    decision = cancellation_for_permit(stage.db, root=stage.store.binding.root, permit=permit, policy=stage.store.policy)
+    if decision.staging != stage.store.authority or decision.binding != stage.store.binding:
+        raise AuditIntegrityError("Failed start disposition does not match its original payload reservation")
+    if decision.mode is not PayloadRunMode.CANCELLED:
+        # Another worker promoted the stage after our initial admission read.
+        return False
+    evidence = envelope.web_plugin_policy_evidence
+    RecorderFactory(stage.db).run_lifecycle.materialize_cancelled_permit(
+        permit,
+        deep_thaw(envelope.settings.audit_safe_config),
+        hashing.CANONICAL_VERSION,
+        payload_admission=decision,
+        openrouter_catalog_sha256=envelope.openrouter_catalog_sha256,
+        openrouter_catalog_source=envelope.openrouter_catalog_source,
+        initiated_by_user_id=user_id,
+        auth_provider_type=auth_provider_type,
+        web_plugin_policy_evidence=replace(evidence, admission_decision=admission_decision) if evidence is not None else None,
+        pre_effect_guard=pre_effect_guard,
+    )
+    return True
 
 
 @observation_boundary(
@@ -5614,6 +5654,7 @@ class ExecutionServiceImpl:
             # narrower fix for that asymmetry is tracked separately if
             # observed in the wild.
             run_already_terminal = False
+            failure_confirmed = False
             if not exc_is_signal:
                 probe_outcome = self._probe_run_already_terminal(
                     run_uuid,
@@ -5723,6 +5764,7 @@ class ExecutionServiceImpl:
                         # The helper returns an explicit degradation result for
                         # DB/filesystem persistence failure instead of raising
                         # that transient over the original pipeline exception.
+                        failure_confirmed = status_update_exc_class is None
                         if status_update_exc_class is not None:
                             # Class names only: ``str(status_err)`` can surface
                             # SQL + bound parameters + ``__cause__`` credentials.
@@ -5768,12 +5810,26 @@ class ExecutionServiceImpl:
                     ),
                     session_operation_lease=session_operation_lease,
                 )
-                terminal_event_persisted = True
                 if payload_context is not None and not prepared_start and not handed_to_engine:
-                    # A terminal failure before admission cannot have promoted
-                    # this generation. Preserve uncertain commits for recovery.
-                    session_operation_lease.guard_external_effect()
-                    payload_context.retire_staging()
+                    # A failed event alone cannot settle an unconfirmed start.
+                    # Leave the session open for recovery until disposition.
+                    if not failure_confirmed or isinstance(exc, PayloadCommitUnknown):
+                        raise
+                    try:
+                        disposed = _dispose_failed_web_stage(
+                            payload_context,
+                            permit=run_start_permit,
+                            envelope=restored_envelope,
+                            user_id=user_id,
+                            auth_provider_type=auth_provider_type,
+                            admission_decision=admission_decision,
+                            pre_effect_guard=session_operation_lease.guard_external_effect,
+                        )
+                    except (AuditIntegrityError, PayloadLedgerError, SessionOperationFenceLost, SQLAlchemyError, OSError) as cleanup_error:
+                        raise exc from cleanup_error
+                    if not disposed:
+                        raise
+                terminal_event_persisted = True
             raise
         finally:
             # Always clean up, regardless of success or failure

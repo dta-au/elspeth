@@ -70,6 +70,18 @@ class PayloadEvidenceError(PayloadLedgerError):
     """A retained record has incomplete or inconsistent payload evidence."""
 
 
+class FieldAssociationError(PayloadEvidenceError):
+    """One exact field failed the current owner's replay predicate."""
+
+    def __init__(self, owner_table: str, owner_key: str, field_name: str, expected: bool, observed: bool | None) -> None:
+        super().__init__("Missing or inconsistent replay-critical field association")
+        self.owner_table = owner_table
+        self.owner_key = owner_key
+        self.field_name = field_name
+        self.expected = expected
+        self.observed = observed
+
+
 class FieldRole(StrEnum):
     SOURCE = "source"
     TOKEN = "token"
@@ -441,7 +453,7 @@ def require_grade_fields_on(
     )
     expected_flag = or_(qualified.owner_key.is_not(None), and_(actual.owner_table == routes.name, route.exists()))
     mismatch = (
-        select(actual.owner_key)
+        select(actual.owner_table, actual.owner_key, actual.field_name, expected_flag, recorded.critical)
         .outerjoin_from(
             expected,
             evidence,
@@ -462,9 +474,11 @@ def require_grade_fields_on(
             ),
         )
         .where(or_(recorded.owner_key.is_(None), recorded.critical.is_distinct_from(expected_flag)))
+        .order_by(actual.owner_table, actual.owner_key, actual.field_name)
     )
-    if conn.scalar(mismatch.limit(1)) is not None:
-        raise PayloadEvidenceError("Missing or inconsistent replay-critical field association")
+    problem = conn.execute(mismatch.limit(1)).one_or_none()
+    if problem is not None:
+        raise FieldAssociationError(*problem)
 
 
 @dataclass(frozen=True, slots=True)
@@ -489,6 +503,8 @@ def iter_attributions_on(
     Historical rows are opt-in for audit. They use the frozen retirement
     decision even after the digest has been reinstalled at another incarnation.
     """
+    from elspeth.core.payload_ledger.retirement import matches_retirement_decision_on
+
     _check_digest(sha256)
     _snapshot(conn, binding)
     c, a, d, o, f, t = claims.c, attempts.c, digests.c, obligations.c, fields.c, receipts.c
@@ -549,5 +565,7 @@ def iter_attributions_on(
     query = select(evidence).order_by(evidence.c.kind, evidence.c.holder_id, evidence.c.generation, evidence.c.incarnation)
     with conn.execute(query.execution_options(yield_per=_PAGE)) as records:
         for row in records:
+            if row.retirement_id is not None and not matches_retirement_decision_on(conn, binding, retirement_id=row.retirement_id):
+                raise PayloadEvidenceError("Historical attribution lacks its exact retirement decision")
             holder = HolderKey(PayloadHolderKind(row.kind), row.holder_id, row.generation)
             yield PayloadAttribution(binding.namespace, holder, sha256, row.incarnation, row.critical, row.retirement_id)

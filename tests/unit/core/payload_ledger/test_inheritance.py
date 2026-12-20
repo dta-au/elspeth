@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 from elspeth.contracts import payload_identity
 from elspeth.contracts.enums import RunMode, RunStatus
-from elspeth.contracts.payload_admission import RunPayloadAdmission
+from elspeth.contracts.payload_admission import AuditOnlyAdmission, RunPayloadAdmission
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadLedgerError, PinMember, UsePin
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -408,6 +408,22 @@ class InheritanceCases:
         release_source_pin(ledger_db, admission=target, pin=pin)
         with ledger_db.read_only_connection() as conn:
             assert matches_release_on(conn, pin)
+
+    def test_ephemeral_source_requires_a_completed_unmarked_audit_only_header(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _finish(_source(ledger_db, tmp_path, name="durable", empty=True))
+        factory = make_factory(ledger_db)
+        factory.run_lifecycle.begin_run({}, "v1", run_id="origin", payload_admission=AuditOnlyAdmission())
+        token = leader_token_for(ledger_db, "origin")
+        for source in ("origin", "durable", "absent"):
+            with pytest.raises(PayloadLedgerError):
+                inheritance.check_ephemeral_source(ledger_db, source_run_id=source)
+        factory.run_lifecycle.finalize_run(RunStatus.EMPTY, coordination_token=token)
+        inheritance.check_ephemeral_source(ledger_db, source_run_id="origin")
+        with ledger_db.write_connection() as conn:
+            assert conn.scalar(select(pins.c.pin_id)) is None
+            _mark(conn)
+        with pytest.raises(PayloadLedgerError):
+            inheritance.check_ephemeral_source(ledger_db, source_run_id="origin")
 
 
 class TestSourceInheritance(InheritanceCases):

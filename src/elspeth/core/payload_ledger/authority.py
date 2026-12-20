@@ -12,6 +12,7 @@ from elspeth.contracts.advisory_locks import ELSPETH_PAYLOAD_RUN_LOCK_CLASSID
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import SchedulerLeaseLostError
+from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_identity import (
     HolderKey,
     PayloadAuthority,
@@ -21,6 +22,7 @@ from elspeth.contracts.payload_identity import (
     PayloadRunMode,
     _validate_id,
 )
+from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -34,6 +36,12 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
 )
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
+
+
+def permit_stage_identity(permit: RunStartPermitBinding) -> tuple[str, str]:
+    """Return the request and owner committed for this exact Web permit."""
+    request = stable_hash(("web-stage", permit.run_id, permit.permit_id, str(permit.permit_epoch), permit.subject_hash))
+    return request, stable_hash(("web-owner", request))
 
 
 def _require_write_transaction(conn: Connection) -> None:
@@ -69,10 +77,13 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def _staging_authority(row: Row[Any], key: HolderKey, *, owner_id: str, request_id: str, expires_at: datetime) -> PayloadAuthority:
+def _staging_authority(
+    row: Row[Any], key: HolderKey, *, owner_id: str, request_id: str, expires_at: datetime, permit: RunStartPermitBinding | None
+) -> PayloadAuthority:
     """Apply the same identity checks to a returned insert and a lost-reply recovery."""
     if (
         row.state != PayloadHolderState.STAGING
+        or row.expire_unadmitted is not (key.kind is PayloadHolderKind.RUN and permit is None)
         or row.owner_id != owner_id
         or row.request_id != request_id
         or _utc(row.reserved_until) != expires_at
@@ -80,7 +91,7 @@ def _staging_authority(row: Row[Any], key: HolderKey, *, owner_id: str, request_
         or _utc(row.expires_at) != expires_at
     ):
         raise PayloadAuthorityError("Payload reservation does not match the staging request")
-    return PayloadAuthority(key, owner_id, None, reservation_id=row.reservation_id)
+    return PayloadAuthority(key, owner_id, None, reservation_id=row.reservation_id, staging_permit=permit)
 
 
 def reserve_holder_on(
@@ -92,6 +103,7 @@ def reserve_holder_on(
     owner_id: str,
     request_id: str,
     expires_at: datetime,
+    permit: RunStartPermitBinding | None = None,
 ) -> PayloadAuthority:
     """Reserve a new staging generation or recover the exact live reservation."""
     _require_writer(conn, binding)
@@ -100,6 +112,13 @@ def reserve_holder_on(
     _validate_id(holder_id, 64)
     _validate_id(owner_id, 128)
     _validate_id(request_id, 128)
+    if permit is not None and (
+        type(permit) is not RunStartPermitBinding
+        or kind is not PayloadHolderKind.RUN
+        or permit.run_id != holder_id
+        or (request_id, owner_id) != permit_stage_identity(permit)
+    ):
+        raise PayloadAuthorityError("Staging requires the original RUN permit and reservation identity")
     if type(expires_at) is not datetime or expires_at.utcoffset() != timedelta(0):
         raise PayloadAuthorityError("Expected a UTC staging deadline")
 
@@ -134,7 +153,7 @@ def reserve_holder_on(
                     raise PayloadAuthorityError("Payload holder belongs to another namespace")
                 if previous.state != PayloadHolderState.RETIRED:
                     key = HolderKey(kind, holder_id, previous.generation)
-                    return _staging_authority(previous, key, owner_id=owner_id, request_id=request_id, expires_at=expires_at)
+                    return _staging_authority(previous, key, owner_id=owner_id, request_id=request_id, expires_at=expires_at, permit=permit)
                 if conn.scalar(select(holders.c.generation).where(*identity, holders.c.request_id == request_id)) is not None:
                     raise PayloadAuthorityError("Cannot reuse a retired payload reservation")
             key = HolderKey(kind, holder_id, 1 if previous is None else previous.generation + 1)
@@ -152,6 +171,7 @@ def reserve_holder_on(
                     reserved_until=expires_at,
                     request_id=request_id,
                     reservation_id=reservation_id,
+                    expire_unadmitted=kind is PayloadHolderKind.RUN and permit is None,
                     created_at=now,
                 )
                 .returning(holders)
@@ -166,7 +186,7 @@ def reserve_holder_on(
                 or _utc(row.created_at) != now
             ):
                 raise PayloadAuthorityError("Inserted payload holder identity changed")
-            return _staging_authority(row, key, owner_id=owner_id, request_id=request_id, expires_at=expires_at)
+            return _staging_authority(row, key, owner_id=owner_id, request_id=request_id, expires_at=expires_at, permit=permit)
     raise PayloadAuthorityError("Payload generation changed during reservation")
 
 
@@ -330,6 +350,11 @@ def _lock_holder(conn: Connection, binding: PayloadBinding, authority: PayloadAu
     ).one_or_none()
     if row is None or row.namespace != binding.namespace or row.reservation_id != authority.reservation_id:
         raise PayloadAuthorityError("No matching payload holder")
+    if not authority.active_run and (
+        row.expire_unadmitted is not authority.expire_unadmitted
+        or (authority.staging_permit is not None and (row.request_id, row.owner_id) != permit_stage_identity(authority.staging_permit))
+    ):
+        raise PayloadAuthorityError("Staging authority differs from the reserved admission path")
     # A member cannot take the seat lock after the worker lock. A takeover
     # locks this holder to invalidate the preceding epoch's pending attempts.
     # Read the observed epoch after that serialization point.
@@ -364,6 +389,8 @@ def retire_staging_on(
     authority: PayloadAuthority,
     *,
     retirement_id: str,
+    cancellation_permit: RunStartPermitBinding | None = None,
+    require_expired: bool = False,
 ) -> None:
     """Cancel or expire one staging generation and its attempts atomically.
 
@@ -376,6 +403,27 @@ def retire_staging_on(
     row = _lock_holder(conn, binding, authority)
     if authority.active_run or row.owner_id != authority.worker_id:
         raise PayloadAuthorityError("Only the staging owner may retire this reservation")
+    if cancellation_permit != authority.staging_permit:
+        raise PayloadAuthorityError("A Web reservation requires its exact cancellation permit")
+    if cancellation_permit is not None:
+        from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
+
+        r, p = runs_table.c, run_start_admissions_table.c
+        cancelled = conn.scalar(
+            select(r.run_id)
+            .join(run_start_admissions_table, p.run_id == r.run_id)
+            .where(
+                r.run_id == cancellation_permit.run_id,
+                r.payload_mode == PayloadRunMode.CANCELLED,
+                r.payload_generation == authority.holder.generation,
+                p.permit_id == cancellation_permit.permit_id,
+                p.permit_epoch == cancellation_permit.permit_epoch,
+                p.subject_hash == cancellation_permit.subject_hash,
+                p.state == RunStartAdmissionState.PREPARED,
+            )
+        )
+        if cancelled is None:
+            raise PayloadAuthorityError("Web staging retirement requires its cancellation header")
     if row.state == PayloadHolderState.RETIRED and row.retirement_id == retirement_id:
         require_holder_attempt_dispositions_on(conn, binding, holder=authority.holder)
         return
@@ -385,6 +433,8 @@ def retire_staging_on(
     key = authority.holder
     holder = payload_holders_table.c
     now = read_landscape_decision_time(conn)
+    if require_expired and (not authority.expire_unadmitted or row.expires_at is None or _utc(row.expires_at) > now):
+        raise PayloadAuthorityError("Expected an expired direct RUN reservation")
     with conn.begin_nested():
         result = conn.execute(
             payload_holders_table.update()
@@ -395,6 +445,7 @@ def retire_staging_on(
                 holder.namespace == binding.namespace,
                 holder.owner_id == authority.worker_id,
                 holder.reservation_id == authority.reservation_id,
+                holder.expire_unadmitted.is_(authority.expire_unadmitted),
                 holder.state == PayloadHolderState.STAGING,
             )
             .values(state=PayloadHolderState.RETIRED, retired_at=now, retirement_id=retirement_id)

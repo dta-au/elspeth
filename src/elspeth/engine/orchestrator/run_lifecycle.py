@@ -64,7 +64,7 @@ from elspeth.core.landscape.run_start_admission import RunStartAdmissionReposito
 from elspeth.core.payload_ledger.admission import matches_admission_on
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
-from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_source_pin
+from elspeth.core.payload_ledger.inheritance import check_ephemeral_source, prepare_source_pin, release_source_pin
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine._best_effort import best_effort
@@ -273,6 +273,10 @@ class RunLifecycleCoordinator:
     ) -> Iterator[tuple[RunPayloadContext | None, bool]]:
         """Keep pins through activation. A committed retry hydrates under its new seat."""
         if context is None:
+            if mode is not RunMode.LIVE:
+                if source_run_id is None:
+                    raise OrchestrationInvariantError("Replay/verify source run ID is missing")
+                check_ephemeral_source(self._db, source_run_id=source_run_id)
             yield None, False
             return
         admission = context.admission

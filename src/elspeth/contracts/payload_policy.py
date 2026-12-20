@@ -77,8 +77,6 @@ _LIMITS = ArbitrationLimits(
 )
 
 
-# A peer can replace the same digest once per writer while a local file
-# is being verified. Charge each reopen against one absolute time budget.
 _REOPEN = ReopenPolicy(shared=False, max_reopens=8, retry_seconds=0, budget_seconds=1)
 
 

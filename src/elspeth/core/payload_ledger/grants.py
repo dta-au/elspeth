@@ -37,6 +37,7 @@ from elspeth.contracts.payload_identity import (
     _validate_id,
 )
 from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import PayloadHolderState
@@ -48,7 +49,6 @@ from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.schema import payload_imports_table as imports
 from elspeth.core.landscape.schema import payload_pin_members_table as pin_members
 from elspeth.core.landscape.schema import payload_pins_table as pin_rows
-from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger import discrepancy, files, liveness, pins
 from elspeth.core.payload_ledger.arbitration import _transaction
@@ -146,26 +146,10 @@ def _require_read_seal_on(conn: Connection, binding: PayloadBinding, sealed: Sea
     try:
         require_seal_on(conn, binding, sealed)
     except PayloadAttemptError as exc:
-        a, q, link = acquisitions.c, quarantine.c, links.c
-        linked = (
-            select(link.original_event_id)
-            .where(
-                link.attempt_id == sealed.attempt_id,
-                link.namespace == q.namespace,
-                link.sha256 == q.sha256,
-                link.original_event_id == q.original_event_id,
-            )
-            .exists()
-        )
-        unseen = (
-            select(q.original_event_id)
-            .join_from(acquisitions, quarantine, (a.namespace == q.namespace) & (a.sha256 == q.sha256))
-            .where(a.namespace == binding.namespace, a.attempt_id == sealed.attempt_id, q.clearance_event_id.is_(None), ~linked)
-            .limit(1)
-        )
-        if conn.scalar(unseen) is None:
+        missing = discrepancy.recorded_missing_on(conn, binding, sealed)
+        if missing is None:
             raise
-        raise PayloadPinError("Share payload was quarantined after its grant was sealed") from exc
+        raise PayloadNotFoundError(missing) from exc
 
 
 def _seal_for_read_on(conn: Connection, binding: PayloadBinding, pin: UsePin, key: str) -> tuple[SealedAttempt, VerifiedMember]:
@@ -233,22 +217,22 @@ class HeldShare:
         pins.require_share_pin_on(conn, self._service.binding, self.grant, self._pin, owner_id=self._pin.owner_id)
 
     def retrieve(self, sha256: str) -> bytes:
-        service = self._service
-        with service._transaction() as conn:
+        binding = self._service.binding
+        with self._service._transaction() as conn:
             self._require_on(conn)
-            sealed, member = _seal_for_read_on(conn, service.binding, self._pin, sha256)
+            sealed, member = _seal_for_read_on(conn, binding, self._pin, sha256)
         try:
-            data = files.read_held(service.binding, member, policy=service.policy.reopen_policy)
+            data = files.read_held(binding, member, policy=self._service.policy.reopen_policy)
         except (files.MissingPayloadError, files.PayloadUnavailableError) as exc:
             if exc.observation is not None:
-                confirm = partial(discrepancy.matches_observation_on, binding=service.binding, observation=exc.observation)
-                with service._decision(confirm) as conn:
+                confirm = partial(discrepancy.matches_observation_on, binding=binding, observation=exc.observation)
+                with self._service._decision(confirm) as conn:
                     self._require_on(conn)
-                    discrepancy.observe_on(conn, service.binding, sealed, exc.observation)
+                    discrepancy.observe_on(conn, binding, sealed, exc.observation)
             raise
-        with service._transaction() as conn:
+        with self._service._transaction() as conn:
             self._require_on(conn)
-            _require_read_seal_on(conn, service.binding, sealed)
+            _require_read_seal_on(conn, binding, sealed)
         if data is None:
             raise PayloadPinError("Unbounded share read returned no bytes")
         return data
@@ -387,7 +371,10 @@ class ShareGrants:
             if grant.grant_hash != snapshot_sha256 or grant.expires_at != expires_at:
                 raise PayloadPinError("Share no longer matches the original completion event")
         with self.hold(grant, owner_id=uuid4().hex) as held:
-            held.retrieve(snapshot_sha256)
+            try:
+                held.retrieve(snapshot_sha256)
+            except PayloadNotFoundError as exc:
+                raise PayloadPinError("Share payload was quarantined after its grant was sealed") from exc
         with self._transaction() as conn:
             pins.require_grant_on(conn, self.binding, grant)
         return grant
@@ -408,17 +395,21 @@ class ShareGrants:
             self._release(pin, expired=False)
 
     def _release(self, pin: UsePin, *, expired: bool) -> None:
-        settle = pins.expire_pin_on if expired else pins.release_pin_on
         with self._decision(partial(pins.matches_release_on, pin=pin)) as conn:
-            settle(conn, self.binding, pin)
+            if expired:
+                pins.expire_pin_on(conn, self.binding, pin)
+            else:
+                pins.release_pin_on(conn, self.binding, pin)
 
     def close(self, grant: ShareGrant, *, expired: bool = False) -> None:
         """Stop new use. Existing pins and D19 retirement remain separate decisions."""
         self._require_identity(grant)
         disposition = stable_hash(("share-close", grant.namespace, grant.holder.holder_id, str(grant.holder.generation)))
-        settle = pins.expire_grant_on if expired else pins.close_grant_on
         with self._decision(partial(pins.matches_close_on, grant=grant, retirement_id=disposition)) as conn:
-            settle(conn, self.binding, grant, retirement_id=disposition)
+            if expired:
+                pins.expire_grant_on(conn, self.binding, grant, retirement_id=disposition)
+            else:
+                pins.close_grant_on(conn, self.binding, grant, retirement_id=disposition)
 
     def resolve_import(self, grant: ShareGrant, *, import_id: str, destination_id: str, manifest_hash: str) -> ImportAcceptance | None:
         """Resolve an exact handoff, or prove that the original pin has settled without one.

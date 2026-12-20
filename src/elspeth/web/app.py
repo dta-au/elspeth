@@ -1743,8 +1743,11 @@ _FAILED_BOOTSTRAP_RECOVERY: ProcessRecovery | None = None
 def create_app(settings: WebSettings | None = None, *, process_watchdog_factory: ProcessWatchdogFactory | None = None) -> FastAPI:
     """Create the application and synchronously clean up failed engine ownership."""
     global _FAILED_BOOTSTRAP_RECOVERY
+    from elspeth.web.managed_launch import admitted_web_settings
+
     configure_process_logging = settings is None
-    resolved_settings = settings_from_env() if settings is None else settings
+    admitted = admitted_web_settings(settings)
+    resolved_settings = settings_from_env() if admitted is None else admitted
     instance_draining = threading.Event()
     watchdog_factory = create_process_watchdog if process_watchdog_factory is None else process_watchdog_factory
     watchdog = watchdog_factory(instance_draining)

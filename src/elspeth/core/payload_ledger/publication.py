@@ -690,6 +690,7 @@ def publish_on(
     seals: tuple[SealedAttempt, ...],
     associations: tuple[PayloadAssociation, ...],
     source_load: SourceLoadDeclaration | None,
+    expected_receipt: PublicationReceipt | None = None,
 ) -> PublicationReceipt:
     """Publish one exact active RUN or SHARE dependency set beside its owning DML."""
     receipt = prepare_receipt(
@@ -703,6 +704,8 @@ def publish_on(
         associations=associations,
         source_load=source_load,
     )
+    if expected_receipt is not None and receipt != expected_receipt:
+        raise PayloadPublicationError("Unexpected RUN publication receipt")
     return _publish_on(conn, binding, authority, receipt, seals, admission=None)
 
 

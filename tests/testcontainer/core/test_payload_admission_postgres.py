@@ -109,7 +109,7 @@ def test_initial_reservation_and_audit_only_header_exclude_each_other(ledger_db:
 
 
 def test_reservation_sees_the_cancellation_that_released_its_holder(ledger_db: LandscapeDB, tmp_path: Path) -> None:
-    request = replace(_reserve(ledger_db, tmp_path), mode=PayloadRunMode.CANCELLED, cancellation_id="cancel")
+    request = replace(_reserve(ledger_db, tmp_path, permit=_PERMIT), mode=PayloadRunMode.CANCELLED, cancellation_id="cancel")
     waiting = Event()
 
     def reserve_again() -> None:
@@ -168,7 +168,7 @@ def test_rebind_rechecks_run_after_contended_leader_fence(ledger_db: LandscapeDB
 
 
 def test_concurrent_retry_observes_the_exact_committed_header(ledger_db: LandscapeDB, tmp_path: Path) -> None:
-    request = _reserve(ledger_db, tmp_path)
+    request = _reserve(ledger_db, tmp_path, permit=_PERMIT)
     coordinator = RunCoordinationRepository(ledger_db.engine)
     waiting = Event()
 

@@ -6,8 +6,9 @@ with appropriate settings for each.
 
 import os
 import re
+import sqlite3
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from enum import Enum
 from pathlib import Path
@@ -64,10 +65,9 @@ Tier1Engine = NewType("Tier1Engine", Engine)
 # reader and later upgrades to a writer aborts with the non-retryable
 # ``SQLITE_BUSY_SNAPSHOT`` (ADR-030 §D5; option-c design F10).
 #
-# Only engine-side write verbs set this option (via
-# :func:`begin_write` / :meth:`LandscapeDB.write_connection`); read and
-# dashboard connections never carry it, so they never contend for the write
-# lock at BEGIN.
+# Fresh writers declare intent in begin_write. A reserved coordination
+# connection also sets and restores it around each transaction on that handle.
+# Read and dashboard transactions never take the write lock at BEGIN.
 WRITE_INTENT_OPTION = "elspeth_write_intent"
 
 # Every Landscape engine withholds bound parameters from SQLAlchemy's error
@@ -284,8 +284,59 @@ def _maybe_serialize_shared_connection(engine: Engine) -> Iterator[None]:
         yield
 
 
+class SQLiteBeginBusy(RuntimeError):
+    """A bounded SQLite BEGIN failed to acquire the write lock."""
+
+
 @contextmanager
-def begin_write(engine: Engine) -> Iterator[Connection]:
+def sqlite_busy_timeout(conn: Connection, timeout_ms: Callable[[], int]) -> Iterator[None]:
+    """Temporarily bound a SQLite lock wait on this one checkout, without autobegin."""
+    if conn.dialect.name != "sqlite":
+        raise ValueError("busy_timeout requires a SQLite connection")
+    raw = conn.connection.driver_connection
+    if raw is None:
+        raise RuntimeError("Missing SQLite driver connection")
+    previous = raw.execute("PRAGMA busy_timeout").fetchone()[0]
+    wait = timeout_ms()
+    if type(wait) is not int or not 1 <= wait <= 2**31 - 1:
+        raise ValueError("busy_timeout must be a positive 32-bit integer")
+    try:
+        raw.execute(f"PRAGMA busy_timeout={wait}")
+        yield
+    finally:
+        if not conn.invalidated:
+            try:
+                raw.execute(f"PRAGMA busy_timeout={previous}")
+            except BaseException:
+                # A changed connection policy must never reach the next borrower.
+                conn.invalidate()
+                raise
+
+
+@contextmanager
+def _begin_sqlite_write(conn: Connection, timeout_ms: Callable[[], int]) -> Iterator[None]:
+    """Bound BEGIN IMMEDIATE itself. Only a busy BEGIN is safe to defer here."""
+    with sqlite_busy_timeout(conn, timeout_ms):
+        # The optional SQLCipher creator supplies a different DBAPI whose
+        # exceptions pass through the pysqlite dialect without wrapping.
+        if isinstance(conn.connection.driver_connection, sqlite3.Connection):
+            driver_error = sqlite3.OperationalError
+        else:
+            import sqlcipher3
+
+            driver_error = sqlcipher3.OperationalError
+        try:
+            transaction = conn.begin()
+        except driver_error as exc:
+            if exc.args not in (("database is locked",), ("database table is locked",)):
+                raise
+            raise SQLiteBeginBusy("SQLite write lock contention") from exc
+        with transaction:
+            yield
+
+
+@contextmanager
+def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | None = None) -> Iterator[Connection]:
     """Drop-in replacement for ``engine.begin()`` that carries write intent.
 
     On writable Landscape SQLite engines the transaction begins with
@@ -294,7 +345,9 @@ def begin_write(engine: Engine) -> Iterator[Connection]:
     ``SQLITE_BUSY_SNAPSHOT`` (the lock is held from transaction start, so the
     snapshot can never go stale under a concurrent writer).  Under contention
     the BEGIN itself polls for up to ``busy_timeout`` (5000 ms) before raising
-    a retryable ``OperationalError`` ("database is locked").
+    a retryable ``OperationalError`` ("database is locked"). A bounded SQLite
+    writer can supply its remaining lock budget after checkout. The driver
+    timeout is restored after commit, rollback or a failed BEGIN.
 
     Commit/rollback semantics are identical to ``engine.begin()``: commit on
     successful block exit, rollback on exception.  On non-SQLite engines the
@@ -307,7 +360,7 @@ def begin_write(engine: Engine) -> Iterator[Connection]:
     """
     with _maybe_serialize_shared_connection(engine), engine.connect() as conn:
         conn.execution_options(**{WRITE_INTENT_OPTION: True})
-        with conn.begin():
+        with conn.begin() if sqlite_busy_timeout_ms is None else _begin_sqlite_write(conn, sqlite_busy_timeout_ms):
             yield conn
 
 
@@ -1023,6 +1076,7 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("payload_quarantine", "ck_payload_quarantine_repair"),
     ("payload_holders", "ck_payload_holder_kind"),
     ("payload_holders", "ck_payload_holder_state"),
+    ("payload_holders", "ck_payload_holder_expiry_scope"),
     ("payload_holders", "ck_payload_holder_generation"),
     ("payload_holders", "ck_payload_holder_reservation"),
     ("payload_holders", "ck_payload_holder_deadline"),
@@ -1168,6 +1222,7 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("payload_permits", "uq_payload_permit_member"),
     ("payload_grants", "ix_payload_grant_expiry"),
     ("payload_holders", "ix_payload_holder_staging"),
+    ("payload_holders", "ix_payload_holder_direct_expiry"),
     ("payload_pins", "ix_payload_pin_expiry"),
     ("payload_pins", "ix_payload_pin_holder"),
     ("payload_pin_members", "ix_payload_pin_member_open"),
@@ -1177,6 +1232,7 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("payload_epochs", "uq_payload_epoch_open"),
     ("payload_attempts", "ix_payload_attempts_holder_state"),
     ("payload_attempts", "ix_payload_attempts_live"),
+    ("payload_attempts", "ix_payload_attempts_invalidated"),
     ("payload_claims", "ix_payload_claims_attempt"),
     ("payload_claims", "ix_payload_claim_current"),
     ("payload_claims", "ix_payload_claim_owner"),
@@ -1220,6 +1276,15 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("audit_export_snapshot_chunks", "uq_audit_export_snapshot_chunks_terminal"),
     ("aggregation_results", "ix_aggregation_results_run"),
     ("aggregation_result_outputs", "ix_aggregation_result_outputs_ref"),
+    ("rows", "ix_rows_source_data_ref"),
+    ("tokens", "ix_tokens_token_data_ref"),
+    ("operations", "ix_operations_input_data_ref"),
+    ("operations", "ix_operations_output_data_ref"),
+    ("calls", "ix_calls_request_ref"),
+    ("calls", "ix_calls_response_ref"),
+    ("routing_events", "ix_routing_events_reason_ref"),
+    ("coalesce_effects", "ix_coalesce_effects_expected_token_data_ref"),
+    ("sink_effect_members", "ix_sink_effect_members_payload_hash"),
 )
 
 # PostgreSQL tgtype bits: ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16.
@@ -2830,7 +2895,7 @@ class LandscapeDB:
             yield conn
 
     @contextmanager
-    def write_connection(self) -> Iterator[Connection]:
+    def write_connection(self, *, sqlite_busy_timeout_ms: Callable[[], int] | None = None) -> Iterator[Connection]:
         """Transaction-scoped connection carrying WRITE INTENT.
 
         Sibling of :meth:`connection` for write transactions.  On SQLite the
@@ -2848,7 +2913,7 @@ class LandscapeDB:
         if self._read_only:
             raise RuntimeError("write_connection() is not available on a read-only LandscapeDB handle")
 
-        with begin_write(self.engine) as conn:
+        with begin_write(self.engine, sqlite_busy_timeout_ms=sqlite_busy_timeout_ms) as conn:
             yield conn
 
     @contextmanager

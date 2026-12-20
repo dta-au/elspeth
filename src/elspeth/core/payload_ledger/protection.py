@@ -10,7 +10,7 @@ from typing import Any
 
 from sqlalchemy import ColumnElement, Connection, Select, String, and_, column, literal, or_, select, tuple_, values
 
-from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
+from elspeth.contracts.payload_identity import HolderKey, PayloadBinding, PayloadLedgerError
 from elspeth.core.landscape.schema import (
     FROZEN_MEMBER_STATES,
     PayloadAttemptState,
@@ -112,6 +112,8 @@ class ProtectionSource(StrEnum):
 
 
 class MismatchKind(StrEnum):
+    PROVENANCE = "provenance"
+    RETIREMENT_PROJECTION = "retirement_projection"
     FALSE_ZERO = "false_zero"
     FALSE_POSITIVE = "false_positive"
     MISSING_DIGEST = "missing_digest"
@@ -202,6 +204,43 @@ class ProtectionDiagnostic:
         if self.witness.kind is MismatchKind.INCARNATION_SKEW:
             return ProtectionReason.INCARNATION_SKEW.value
         return ProtectionReason.INCONSISTENT.value
+
+
+RETIREMENT_CONTRADICTION = "retirement_protection_inconsistent"
+
+
+@dataclass(frozen=True, slots=True)
+class RetirementDiagnostic:
+    """A selected holder before any closure or deletion work exists."""
+
+    namespace: str
+    sha256: str
+    incarnation: int
+    operation_id: str
+    holder: HolderKey
+    reservation_id: str
+    witness: ProtectionMismatch
+    owner_table: str | None = None
+    owner_key: str | None = None
+
+    def __post_init__(self) -> None:
+        from elspeth.contracts.payload_identity import _check_version, _validate_id
+
+        _validate_id(self.namespace, 64)
+        _check_version(self.sha256, self.incarnation)
+        _validate_id(self.operation_id, 64)
+        _validate_id(self.reservation_id, 32)
+        if not isinstance(self.holder, HolderKey) or not isinstance(self.witness, ProtectionMismatch):
+            raise PayloadProtectionError("Expected a holder and protection mismatch")
+        if self.owner_table is not None or self.owner_key is not None:
+            if self.owner_table is None or self.owner_key is None or self.witness.field_name is None:
+                raise PayloadProtectionError("Expected the complete physical field identity")
+            _validate_id(self.owner_table, 64)
+            _validate_id(self.owner_key, 512)
+
+    @property
+    def reason(self) -> str:
+        return RETIREMENT_CONTRADICTION
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,6 +517,27 @@ def inspect_protection_on(conn: Connection, binding: PayloadBinding, *, sha256: 
     """Inspect this member under namespace arbitration, without holder locks or clocks."""
     state, _ = _inspect_on(conn, binding, sha256, incarnation, diagnose=False)
     return state
+
+
+def inspect_retirement_on(
+    conn: Connection,
+    binding: PayloadBinding,
+    *,
+    sha256: str,
+    incarnation: int,
+) -> tuple[ProtectionState, ProtectionMismatch | None]:
+    """Retain the exact mismatch unless a prior quarantine already blocks retirement."""
+    state, witness = _inspect_on(conn, binding, sha256, incarnation, diagnose=True)
+    if state is ProtectionState.INCONSISTENT:
+        q = quarantine.c
+        blocked = select(q.original_event_id).where(
+            q.namespace == binding.namespace,
+            q.sha256 == sha256,
+            q.clearance_event_id.is_(None),
+        )
+        if conn.scalar(blocked.limit(1)) is not None:
+            return ProtectionState.QUARANTINED, None
+    return state, witness
 
 
 def _inspect_on(

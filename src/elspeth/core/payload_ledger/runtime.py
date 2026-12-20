@@ -76,6 +76,9 @@ from elspeth.core.payload_ledger.publication import (
 )
 from elspeth.core.payload_ledger.store import LedgerStore
 
+# A peer can replace the same digest once per writer while a local file
+# is being verified. Charge each reopen against one absolute time budget.
+
 
 def _policy(db: LandscapeDB, policy: RunPayloadPolicy | None) -> RunPayloadPolicy:
     if not isinstance(db, LandscapeDB) or (policy is not None and not isinstance(policy, RunPayloadPolicy)):
@@ -120,6 +123,7 @@ class RunPayloadRequest:
                 h.state == PayloadHolderState.STAGING,
                 h.reserved_until == self.expires_at,
                 h.expires_at == self.expires_at,
+                h.expire_unadmitted.is_(ledger.authority.expire_unadmitted),
             )
         )
         return reservation == ledger.authority.reservation_id and _registered_on(conn, ledger.binding) and ledger._current_on(conn)
@@ -227,7 +231,7 @@ class RunPayloadPublication:
         self._require_active_on(conn)
         ledger = self._ledger
         receipt = self.receipt
-        result = publish_on(
+        return publish_on(
             conn,
             ledger.binding,
             ledger.authority,
@@ -238,10 +242,8 @@ class RunPayloadPublication:
             seals=self.seals,
             associations=receipt.associations,
             source_load=receipt.source_load,
+            expected_receipt=receipt,
         )
-        if result != receipt:
-            raise PayloadPublicationError("Unexpected RUN publication receipt")
-        return result
 
     def matches_on(self, conn: Connection) -> bool:
         return conn.engine is self._ledger.db.engine and matches_publication_on(conn, self.receipt)
@@ -634,6 +636,7 @@ class RunPayloadContext:
         request: RunPayloadRequest | None = None,
         policy: RunPayloadPolicy | None = None,
         source_pin: UsePin | None = None,
+        permit: RunStartPermitBinding | None = None,
     ) -> RunPayloadContext:
         """Bind a new request or recover its still-empty staging reservation."""
         effective = _policy(db, policy)
@@ -658,6 +661,7 @@ class RunPayloadContext:
                 owner_id=reservation.owner_id,
                 request_id=reservation.request_id,
                 expires_at=reservation.expires_at,
+                permit=permit,
             )
             ledger = _ledger(db, binding, authority, effective)
             a = attempts.c
@@ -687,6 +691,8 @@ class RunPayloadContext:
         effective = _policy(db, policy)
         if not isinstance(admission, RunPayloadAdmission) or admission.mode is not PayloadRunMode.RUNNABLE:
             raise PayloadAdmissionError("Expected a runnable staging admission")
+        if admission.staging.staging_permit != permit:
+            raise PayloadAdmissionError("Staging requires its original admission permit")
         _verify_root(admission.binding)
         ledger = _ledger(db, admission.binding, admission.staging, effective)
         owner = admission.staging.holder.holder_id
@@ -711,6 +717,7 @@ class RunPayloadContext:
                         h.holder_id == owner,
                         h.generation == admission.staging.holder.generation,
                         h.request_id == admission.request_id,
+                        h.expire_unadmitted.is_(admission.staging.expire_unadmitted),
                     )
                 ):
                     raise PayloadAdmissionError("Unexpected staging request")
@@ -737,6 +744,8 @@ class RunPayloadContext:
         require_no_active_transaction(self.db.engine)
         store = self.store
         authority, binding = store.authority, store.binding
+        if not authority.expire_unadmitted:
+            raise PayloadAuthorityError("Only direct staging may be abandoned without a permit cancellation")
         holder = authority.holder
         retirement_id = authority.reservation_id
 
@@ -751,6 +760,7 @@ class RunPayloadContext:
                     h.owner_id == authority.worker_id,
                     h.request_id == self._request_id,
                     h.reservation_id == authority.reservation_id,
+                    h.expire_unadmitted.is_(True),
                     h.state == PayloadHolderState.RETIRED,
                 )
             )
@@ -773,6 +783,7 @@ class RunPayloadContext:
                     h.holder_id == holder.holder_id,
                     h.generation == holder.generation,
                     h.reservation_id == authority.reservation_id,
+                    h.expire_unadmitted.is_(True),
                 )
                 .with_for_update()
             )

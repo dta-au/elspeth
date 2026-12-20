@@ -274,6 +274,7 @@ class AuthorityCases:
                     owner_id="owner",
                     request_id="create",
                     reservation_id=reservation_id,
+                    expire_unadmitted=False,
                     created_at=past - timedelta(minutes=1),
                     reserved_until=past,
                     expires_at=past,

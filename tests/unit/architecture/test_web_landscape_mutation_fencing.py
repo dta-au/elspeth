@@ -196,6 +196,8 @@ _LANDSCAPE_PREFIX = "src/elspeth/core/landscape/"
 _PAYLOAD_LEDGER_PREFIX = "src/elspeth/core/payload_ledger/"
 _PAYLOAD_DURABILITY_PATH = f"{_PAYLOAD_LEDGER_PREFIX}durability.py"
 _PAYLOAD_ARBITRATION_PATH = f"{_PAYLOAD_LEDGER_PREFIX}arbitration.py"
+_PAYLOAD_EXECUTOR_PATH = f"{_PAYLOAD_LEDGER_PREFIX}executor.py"
+_PAYLOAD_RETIREMENT_PATH = f"{_PAYLOAD_LEDGER_PREFIX}retirement.py"
 _DML_OWNER_PREFIXES = (_LANDSCAPE_PREFIX, _PAYLOAD_LEDGER_PREFIX)
 # Sharing an append-only schema guard gives the ledger no authority to write
 # the journal's acknowledgement. The DBAPI receipt has its own exact proof.
@@ -708,7 +710,9 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # one write shape; no existing identity changes.
 # Payload provisioning adds three bootstrap DML identities.
 # Digest transitions add insert and update, plus the audit decision insert.
-_EXPECTED_DML_COUNT = 172
+# The ledger's remaining writes, cancellation seat and paired renewal add
+# 85 net sites. The two operation completion paths share a single CAS.
+_EXPECTED_DML_COUNT = 257
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -847,7 +851,8 @@ _EXPECTED_DML_COUNT = 172
 # the policy, sink results distinguish refusals, and sink calls store limiter wait.
 # Payload provisioning and digest transitions add six identities. Digest and
 # decision inserts return the written rows for verification.
-_EXPECTED_DML_INVENTORY_SHA256 = "bc7478fd88b088a0b871d75b0e149d85e147aeb1ef5e6aa06d3d93de2d4703b5"
+# Include each ledger writer and its callers' receipt-bound mutations.
+_EXPECTED_DML_INVENTORY_SHA256 = "a7c78b318493542cf4afe27f0e368d2b8b93d060d4710f02ad48e682f1c5850f"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -916,6 +921,7 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
         ("payload_permits", "insert"),
         ("payload_permits", "update"),
         ("payload_pin_members", "insert"),
+        ("payload_pin_members", "update"),
         ("payload_pins", "insert"),
         ("payload_pins", "update"),
         ("payload_publications", "insert"),
@@ -1125,7 +1131,9 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # Two member loss handlers converge in _member_dispatch. Its refusal path and
 # _build_returned_record each record a result. The latter also owns the former
 # _record_result_refused loss handler. Four arrivals and three departures.
-_EXPECTED_CALL_COUNT = 274
+# A confirmed Web failure before engine handoff now consumes the matching
+# unstarted permit through a freshly constructed recorder.
+_EXPECTED_CALL_COUNT = 275
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1168,7 +1176,7 @@ _EXPECTED_CALL_COUNT = 274
 # Sink member dispatch raised the caller count to 274 as detailed above.
 # Creation and initial seat observation use the same header factory. The
 # activated store is installed on a separate factory only after acquisition.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "8367fd429a9ec3541db5594bce65397b08257db3d36f37bf65b9d984880ce486"
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "1640cce62117637f039953cf551a001b895a0c8942cc5cc4e517156bd2dcf46d"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1222,7 +1230,10 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "8367fd429a9ec3541db5594bce65397b08257db3d3
 # --baseline against a git archive of a375d7f13.
 # Coalesce completes failed holds on its fenced connection. Quarantine
 # forwards the source contract to the existing row/token insertion helper.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 155
+# Ledger decision helpers, caller-owned publication and cancelled-run
+# registration move 19 edges out and 101 in, counted with multiplicity.
+# Staging expiry and invalidated-attempt cleanup add two more.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 239
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1241,7 +1252,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 155
 # 47ce88025: two moved, no arrivals/departures.
 # SinkEffectLifecycle.record_attempt_result and mark_response_lost pass both
 # timing fields to _insert_call on the same leader-fenced connection.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "7b93e61d99b207140cd2bd995255ae8bbc5c50823749539f665905e61e0b4255"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "af7ec460a0ad37aa33bd9f8b914d45f3df4b3dbea40d2a549d592c768606432f"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -1258,15 +1269,15 @@ _EXPECTED_SUBORDINATE_EDGE_SHA256 = "7b93e61d99b207140cd2bd995255ae8bbc5c5082374
 # (which reproduced the old pin) and the change.
 # Both startup failure routes now use the same release helper. Pin the
 # direct exception call and the ExitStack registration independently.
-_EXPECTED_COORDINATION_CALL_COUNT = 29
-_EXPECTED_COORDINATION_CALL_SHA256 = "473b19959adeb57bf622d6ec1053f71f088d55cd5c18385cca6e9e2a85d80577"
+_EXPECTED_COORDINATION_CALL_COUNT = 31
+_EXPECTED_COORDINATION_CALL_SHA256 = "26837cb56aa0cfbd4acacef3d1ead8817b8c16dee9815b33794f023d4270e057"
 _EXPECTED_INTERNAL_EDGE_COUNT = 93
 # QR (lane 5887): d1af3e66… -> the value below, 92 -> 93: the internal
 # insert_row_with_token_on edge moves from DataFlowRepository.create_quarantine_row_with_token
 # (deleted) to SchedulerQueueRepository.ingest_quarantine_row_with_pending_sink, and the
 # facade edge TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink -> self.queue
 # arrives (commit 1 pinned an intermediate tree without it; measured on 874fdb7c7).
-_EXPECTED_INTERNAL_EDGE_SHA256 = "e2535cc472ce543ad83042f4628377de3a003fc661e2233451fe83d4549fc4b8"
+_EXPECTED_INTERNAL_EDGE_SHA256 = "b8de17b877a81648f74537a86b1f119e5f49684d9f6d8ec29ad92e4890ca0b68"
 
 
 def _repo_root() -> Path:
@@ -2864,12 +2875,18 @@ def _looks_like_landscape_receiver(
         return _looks_like_landscape_receiver(node.func, method, resolver=resolver, use=node)
     if resolver is not None and _exact_annotated_receiver(node, method, resolver, use=use or node):
         return True
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Call) and node.attr == "run_lifecycle":
+        # Include the receiver on a freshly constructed factory as well
+        # as a stored factory. The caller proof verifies its provenance.
+        return True
     dotted = _dotted_name(node)
     if dotted is None:
         return False
     segments = {re.sub(r"(?<!^)(?=[A-Z])", "_", segment.removeprefix("_")).lower() for segment in dotted.split(".")}
     categories = {api.category for api in _MUTATION_APIS if api.method == method}
     if method in _COORDINATION_MUTATION_METHOD_NAMES:
+        if resolver is not None and resolver.unit.path == _PAYLOAD_EXECUTOR_PATH and dotted == "self.coordinator":
+            return True
         categories.add("coordination")
     expected_markers = frozenset().union(*(_CATEGORY_RECEIVER_MARKERS[category] for category in categories))
     if expected_markers & segments:
@@ -3228,7 +3245,7 @@ def _fresh_epoch_one_creation_authority(
     admissions = [kw.value for kw in creation.keywords if kw.arg == "payload_admission"]
     if not admissions:
         return True  # The exact default is bound by the lifecycle finalization gate.
-    expected = "elspeth.core.payload_ledger.admission.AuditOnlyAdmission"
+    expected = "elspeth.contracts.payload_admission.AuditOnlyAdmission"
     return (
         len(admissions) == 1
         and isinstance(admissions[0], ast.Call)
@@ -3658,7 +3675,7 @@ def _startup_payload_scope(owner, resolver):
         return None
     methods = _function_index((resolver.unit,))
     for symbol, digest in (
-        ("_source_payloads", "83cd8d98e1c52cfc5c8f06f42712c23226fab0b511425840671a8930f00481ad"),
+        ("_source_payloads", "901189d8aea19d3f193b62bb63f38b1374087797bace62afbbffbf8e16753b1b"),
         ("_release_startup_seat", "4960e43aebe48c836755bc8c61f85591891735407fcbfdb7f3b9bbf3e2c45338"),
         ("run.begin_plugin_effects", "3e8ddfb1d907b221af7ca63a9581db356a81fce1ba1066906c503924b2f0e756"),
     ):
@@ -5368,6 +5385,7 @@ _EXACT_ESTABLISHMENT_CALLERS = {
     "acquire_reconciliation_leadership": frozenset(
         {
             ("src/elspeth/web/execution/recovery.py", "RunRecoveryCoordinator._reconcile_resumable_terminal"),
+            (_PAYLOAD_EXECUTOR_PATH, "_Batch._retire"),
             _ADMISSION_REFUSAL_CALLER,
         }
     ),
@@ -5862,6 +5880,8 @@ def _export_seat_routes_are_proven(units: tuple[SourceUnit, ...]) -> bool:
         if len(owners) != 1 or hashlib.sha256(_finalization_recipe_dump(owners[0]).encode()).hexdigest() != digest:
             return False
         dependencies = {"DEFAULT_RUN_LIVENESS_WINDOW_SECONDS": "elspeth.contracts.coordination.DEFAULT_RUN_LIVENESS_WINDOW_SECONDS"}
+        if path == _EXPORT_DRIVER:
+            dependencies["ExportRenewal"] = "elspeth.engine.orchestrator.export_renewal.ExportRenewal"
         if path == _PURGE_DRIVER:
             dependencies["RunCoordinationRepository"] = "elspeth.core.landscape.run_coordination_repository.RunCoordinationRepository"
             dependencies["mint_worker_id"] = "elspeth.contracts.coordination.mint_worker_id"
@@ -5881,6 +5901,22 @@ def _export_seat_routes_are_proven(units: tuple[SourceUnit, ...]) -> bool:
 
 def test_production_export_seat_caller_set_is_closed():
     assert _export_seat_routes_are_proven(_production_units())
+
+
+def test_export_reservation_is_bound_to_the_owned_renewal_worker():
+    root = _repo_root()
+    units = tuple(_read_source(root / path, anchor=root) for path in (_EXPORT_DRIVER, _EXPORT_RENEWAL, _PURGE_DRIVER))
+    for before, after in (
+        ("renewal = ExportRenewal(db, factory.run_coordination)", "renewal = unrelated"),
+        (
+            "from elspeth.engine.orchestrator.export_renewal import ExportAuthorityLost, ExportRenewal",
+            "from other import ExportAuthorityLost, ExportRenewal",
+        ),
+        ("with renewal.reserve():", "with renewal.reserve(other):"),
+    ):
+        changed = _finalization_mutate(units, _EXPORT_DRIVER, before, after)
+        assert any("unknown mutation receiver .reserve" in finding for finding in _mutation_callable_escapes(changed))
+    assert not _mutation_callable_escapes(units)
 
 
 def test_export_seat_requires_exact_registration_renewal_and_join_before_release():
@@ -5942,6 +5978,17 @@ def _coordination_caller_authority_violations(units: Iterable[SourceUnit]) -> tu
                 continue
             identity = (unit.path, _symbol(call))
             expected_establishment = _EXACT_ESTABLISHMENT_CALLERS.get(call.func.attr)
+            if (identity, call.func.attr) in {
+                ((_PAYLOAD_EXECUTOR_PATH, "_Batch._retire"), "acquire_reconciliation_leadership"),
+                ((_PAYLOAD_EXECUTOR_PATH, "_Batch._release"), "release_seat"),
+            }:
+                # One grant per discovered terminal holder, reused only for
+                # that group's members, and released before the next group.
+                if expected_establishment is not None:
+                    establishment_calls[call.func.attr].append((unit, call))
+                if not _retirement_writer_is_proven(unit_list):
+                    violations.append(f"{unit.path}:{call.lineno} {_symbol(call)} lacks the exact retirement scope and seat proof")
+                continue
             if (
                 identity == (_EXPORT_DRIVER, "resume_audit_export")
                 and call.func.attr == "release_seat"
@@ -6038,6 +6085,12 @@ def _internal_coordination_authority_violations(units: Iterable[SourceUnit]) -> 
             if _cancelled_permit_internal_coordination_call_is_proven(unit, call, unit_list):
                 continue
             if identity == (
+                f"{_LANDSCAPE_PREFIX}payload_fencing.py",
+                "leader_payload_preparation",
+                "record_fence_refusal",
+            ) and _payload_refusal_is_proven(unit_list):
+                continue
+            if identity == (
                 _FRESH_EPOCH_ONE_EXCEPTION.caller_path,
                 _FRESH_EPOCH_ONE_EXCEPTION.caller_symbol,
                 "register_run_leader_on",
@@ -6056,6 +6109,52 @@ def _internal_coordination_authority_violations(units: Iterable[SourceUnit]) -> 
             if subject_violation is not None:
                 violations.append(f"{unit.path}:{call.lineno} {_symbol(call)} internal {subject_violation}")
     return tuple(violations)
+
+
+def _refusal_opener_is_proven(units: tuple[SourceUnit, ...]) -> bool:
+    """The only alternative to the plain opener is the same engine under exclusive arbitration."""
+    owners = [u for u in units if u.path == _RUN_COORDINATION_PATH]
+    scopes = [u for u in units if u.path == _PAYLOAD_ARBITRATION_PATH]
+    if len(owners) != 1 or len(scopes) != 1 or not _payload_transaction_calls(scopes[0]):
+        return False
+    owner = owners[0]
+    index = _function_index((owner,))
+    definition = index.get((_RUN_COORDINATION_PATH, "_record_best_effort_event"))
+    if definition is None or hashlib.sha256(_finalization_recipe_dump(definition).encode()).hexdigest() != (
+        "d7be729495c4fd388da0d5b5fb908dcf7427db1985fb52a53ffae2e08500a3c0"
+    ):
+        return False
+    resolver = _resolver_for_unit(owner)
+    dependencies = {
+        "begin_write": _BEGIN_WRITE_QUALIFIED,
+        "ArbitrationScope": "elspeth.core.payload_ledger.arbitration.ArbitrationScope",
+        "record_coordination_event": "elspeth.core.landscape.run_coordination_repository.record_coordination_event",
+    }
+    return all(
+        resolver.qualified_name(ast.Name(id=name, ctx=ast.Load()), use=definition) == qualified
+        and not _trusted_qualified_name_is_mutated(qualified, resolver=resolver, use=definition)
+        for name, qualified in dependencies.items()
+    )
+
+
+def _payload_refusal_is_proven(units: tuple[SourceUnit, ...]) -> bool:
+    """A failed preflight may only report the matching acquisition refusal after rollback."""
+    path = f"{_LANDSCAPE_PREFIX}payload_fencing.py"
+    helpers = [u for u in units if u.path == path]
+    if len(helpers) != 1 or not _refusal_opener_is_proven(units):
+        return False
+    helper = helpers[0]
+    if (
+        stable_ast_dump(helper.tree) != stable_ast_dump(ast.parse(helper.source))
+        or hashlib.sha256(_registry_executable_ast(helper.source).encode()).hexdigest()
+        != "62755df3e34dc2e3724fac44c1bdfaad6c4dab3c1c3fdf834084a8bd9224004a"
+    ):
+        return False
+    index = _function_index(tuple(u for u in units if u.path == _RUN_COORDINATION_PATH))
+    refusal = index.get((_RUN_COORDINATION_PATH, "RunCoordinationRepository.record_fence_refusal"))
+    return refusal is not None and hashlib.sha256(_finalization_recipe_dump(refusal).encode()).hexdigest() == (
+        "878531f046fff2a9f7ca610d51bf8ad4f92a2d370f68d897f7e58c38021b7d42"
+    )
 
 
 def _scan_exact_attribute_calls(
@@ -10343,6 +10442,7 @@ def _reserve_current_call_inventory(units):
     expected_other = {
         "src/elspeth/engine/executors/sink_effects.py": ("self._effects",),
         "src/elspeth/core/landscape/execution/sink_effects.py": ("self._reservation", "self._reservation"),
+        _EXPORT_DRIVER: ("renewal",),
     }
     actual = {}
     other = {}
@@ -10356,6 +10456,8 @@ def _reserve_current_call_inventory(units):
             if unit.path in actual or unit.path in other:
                 return ["selected Web reserve source is duplicated"], {}
             if unit.path in expected_other:
+                if unit.path == _EXPORT_DRIVER and not _export_seat_routes_are_proven(units):
+                    return ["non-Web export reservation owner changed"], {}
                 if tuple(ast.unparse(node.func.value) for node in calls) != expected_other[unit.path]:
                     return ["non-Web sink effect reserve receiver changed"], {}
                 other[unit.path] = calls
@@ -10405,26 +10507,26 @@ def _reserve_sink_effect_disjoint_receipts(units):
     this receipt can establish disjointness from Web required work.
     """
     classes = (
-        ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "883ec1082207dc8a433355633053f294ea8882ffb5342f871e16279612359c4e"),
+        ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9"),
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "7ffeef94596a46d57e8faef75736f30190fb3c80f8815c514d26cde7a3912d72",
+            "88f55f8d2833fc40142126b16371171b0f8a482f92156c1f90f8e48cb35d8882",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",
             "SinkEffectRepository",
-            "04ba29b8174d20b8406e279b7db6fe4a64e570903a5bc8a5a77468b5eb2baec9",
+            "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effect_reservation.py",
             "SinkEffectReservation",
-            "e07a4a33cba5e345462d5f07a9c01731beb2379f43075dab6613f60b7ca1dc62",
+            "23147e906e2d92b873262a1ed72e7fe34b4cda750865f4b028e19a633f4279f9",
         ),
         (
             "src/elspeth/engine/executors/sink_effects.py",
             "SinkEffectCoordinator",
-            "3f1fda23048aa73581d0eee70362f518983f61f1715c5828007d347852d8744c",
+            "e2fc36308cfdaff18cef0f7e40d36819ab54da0706a5e134303558fa9de2e396",
         ),
     )
     indexed = {unit.path: unit for unit in units}
@@ -10436,6 +10538,10 @@ def _reserve_sink_effect_disjoint_receipts(units):
         "src/elspeth/core/landscape/execution/__init__.py": False,
         "src/elspeth/core/landscape/execution/sink_effects.py": True,
         "src/elspeth/core/landscape/execution/sink_effect_reservation.py": True,
+        "src/elspeth/core/landscape/execution/result_payloads.py": True,
+        "src/elspeth/core/payload_ledger/permit.py": True,
+        "src/elspeth/core/payload_ledger/runtime.py": True,
+        "src/elspeth/engine/orchestrator/export_renewal.py": True,
         "src/elspeth/engine/executors/sink_effects.py": True,
         "src/elspeth/engine/executors/sink.py": True,
         "src/elspeth/engine/orchestrator/audit_export_effects.py": True,
@@ -10593,6 +10699,22 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "SinkEffectReservation",
         ),
         ("src/elspeth/engine/executors/sink_effects.py", "elspeth.core.landscape.factory", "RecorderFactory"),
+        ("src/elspeth/engine/executors/sink_effects.py", "elspeth.core.landscape.execution.result_payloads", "hold_sink_member"),
+        ("src/elspeth/engine/executors/sink_effects.py", "elspeth.core.payload_ledger.runtime", "RunPayloadStore"),
+        (
+            "src/elspeth/core/landscape/execution/sink_effect_reservation.py",
+            "elspeth.core.landscape.execution.result_payloads",
+            "SinkPayloads",
+        ),
+        ("src/elspeth/web/execution/service.py", "elspeth.core.payload_ledger.permit", "stage_for_permit"),
+        ("src/elspeth/web/execution/service.py", "elspeth.core.payload_ledger.provisioning", "require_ready_payload_root"),
+        ("src/elspeth/web/execution/service.py", "elspeth.core.payload_ledger.runtime", "RunPayloadContext"),
+        ("src/elspeth/web/execution/service.py", "elspeth.core.payload_store", "FilesystemPayloadStore"),
+        ("src/elspeth/engine/orchestrator/run_lifecycle.py", "elspeth.core.landscape.factory", "RecorderFactory"),
+        ("src/elspeth/engine/orchestrator/run_lifecycle.py", "elspeth.core.payload_ledger.runtime", "RunPayloadContext"),
+        ("src/elspeth/engine/orchestrator/resume.py", "elspeth.core.landscape.factory", "RecorderFactory"),
+        ("src/elspeth/engine/orchestrator/resume.py", "elspeth.core.payload_ledger.runtime", "RunPayloadStore"),
+        ("src/elspeth/engine/orchestrator/resume.py", "elspeth.core.payload_store", "FilesystemPayloadStore"),
     )
     for path, source, name in imports:
         unit = indexed.get(path)
@@ -10646,20 +10768,22 @@ def _reserve_sink_effect_disjoint_receipts(units):
             return ["sink-effect reserve receiver changed " + owner_name], frozenset()
         receipts.update((path, id(call)) for call in calls)
     execute_body = _reserve_node_at(indexed["src/elspeth/engine/executors/sink_effects.py"], "SinkEffectCoordinator._execute").body
-    pre_reservation = tuple(ast.unparse(statement) for statement in execute_body[:4])
+    pre_reservation = tuple(ast.unparse(statement) for statement in execute_body[:5])
     if (
-        len(execute_body) < 4
+        len(execute_body) < 5
         or not isinstance(execute_body[0], ast.If)
         or not isinstance(execute_body[0].body[0], ast.Raise)
         or ast.unparse(execute_body[0].test) != "type(request) is not SinkEffectExecutionRequest"
-        or pre_reservation[1] != "self._persist_pipeline_member_payloads(request.effect_input)"
-        or pre_reservation[2] != "self._fault(SinkEffectExecutionSeam.BEFORE_RESERVATION)"
-        or not pre_reservation[3].startswith("reservation = self._effects.reserve(request.reservation, coordination_token=")
+        or not isinstance(execute_body[1], ast.If)
+        or ast.unparse(execute_body[1].test) != "type(request.effect_input) is SinkEffectPipelineMembersInput"
+        or pre_reservation[2] != "self._persist_pipeline_member_payloads(request.effect_input)"
+        or pre_reservation[3] != "self._fault(SinkEffectExecutionSeam.BEFORE_RESERVATION)"
+        or pre_reservation[4] != "reservation = self._effects.reserve(request.reservation, coordination_token=coordination_token)"
     ):
         return ["sink-effect pre-reservation callback or request transfer changed"], frozenset()
     constructor_sites = (
         ("src/elspeth/engine/executors/sink.py", 2, "self._factory", "self._sink_effect_fault_hook", "self._check_coordination_latch"),
-        ("src/elspeth/engine/orchestrator/audit_export_effects.py", 1, "factory", "fault_hook", None),
+        ("src/elspeth/engine/orchestrator/audit_export_effects.py", 1, "factory", "fault_hook", "check_export_authority"),
     )
     sink_executor_unit = indexed.get("src/elspeth/engine/executors/sink.py")
     sink_executor = _reserve_node_at(sink_executor_unit, "SinkExecutor") if sink_executor_unit is not None else None
@@ -10825,6 +10949,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
             or any(keyword.arg in {parameter, None} for keyword in calls[0].keywords)
         ):
             return ["sink-effect normal callback transfer changed " + callable_name], frozenset()
+        if callable_name == "execute_audit_export_effect" and (
+            "check_export_authority" not in _reserve_parameter_names(caller)
+            or _reserve_named_stores(caller, "check_export_authority")
+            or [ast.unparse(k.value) for k in calls[0].keywords if k.arg == "check_export_authority"] != ["check_export_authority"]
+        ):
+            return ["sink-effect audit export authority transfer changed"], {}
         no_fault_hook_callers.add((caller_path, id(calls[0])))
     inline_requests = set()
     sink_unit = indexed.get("src/elspeth/engine/executors/sink.py")
@@ -10863,9 +10993,15 @@ def _reserve_sink_effect_disjoint_receipts(units):
     export_path = "src/elspeth/engine/orchestrator/audit_export_effects.py"
     export_unit = indexed.get(export_path)
     export_method = _reserve_node_at(export_unit, "execute_audit_export_effect") if export_unit is not None else None
-    if not isinstance(export_method, ast.FunctionDef) or len(export_method.body) < 3:
+    if not isinstance(export_method, ast.FunctionDef) or len(export_method.body) < 4:
         return ["sink-effect audit export request transfer is missing"], {}
-    request_store, coordinator_store, result_return = export_method.body[-3:]
+    request_store, coordinator_store, guard, result_return = export_method.body[-4:]
+    if (
+        ast.unparse(guard) != "if check_export_authority is not None:\n    check_export_authority()"
+        or "check_export_authority" not in _reserve_parameter_names(export_method)
+        or _reserve_named_stores(export_method, "check_export_authority")
+    ):
+        return ["sink-effect audit export authority transfer changed"], {}
     reservation_values = (
         [keyword.value for keyword in request_store.value.keywords if keyword.arg == "reservation"]
         if isinstance(request_store, ast.Assign) and isinstance(request_store.value, ast.Call)
@@ -10894,9 +11030,54 @@ def _reserve_sink_effect_disjoint_receipts(units):
     inline_requests.add((export_path, id(request_store.value)))
     callback_sources = (
         (
+            "src/elspeth/core/payload_ledger/runtime.py",
+            "RunPayloadStore",
+            "dfb0d694e6588a7bab842bea971d1c4e9e74d5cf6a49c4cd79b02598b066ed20",
+        ),
+        (
+            "src/elspeth/core/payload_ledger/runtime.py",
+            "RunPayloadContext",
+            "8693bb290495f3793894b61d5f7f9018e1f811930deb801402d14d3e323a637e",
+        ),
+        (
+            "src/elspeth/core/payload_ledger/permit.py",
+            "stage_for_permit",
+            "0ee29ea64996738ad73db0a7765d8c32e466876d4c295b569aa2d0cb36b3a8f9",
+        ),
+        (
+            "src/elspeth/web/execution/service.py",
+            "_stage_web_payloads",
+            "b3e3c88245ccaebced412555eeab212e15f61eb764936a805e8cc17e4c0a0a28",
+        ),
+        (
+            "src/elspeth/core/landscape/execution/result_payloads.py",
+            "SinkPayloads",
+            "7302734b623766e53a2077ed753f833c41d43a1d2d76778c88ff1c6f96617633",
+        ),
+        (
+            "src/elspeth/core/landscape/execution/result_payloads.py",
+            "hold_sink_member",
+            "89fdc22c6d704490c8a50e1d13dc15ccfce8305f8304269ac9c2ef72ce224aed",
+        ),
+        (
+            "src/elspeth/engine/orchestrator/export_renewal.py",
+            "ExportRenewal",
+            "39ebe185efbf6e3d34db274a89cf0562135a288dc6d516d3dfb210ded3d889b0",
+        ),
+        (
+            "src/elspeth/engine/orchestrator/resume.py",
+            "ResumeCoordinator.reconstruct_resume_state",
+            "67a558d373270cfd1ff06999934d419d7841d740ad8fb18819bda91697b41a4b",
+        ),
+        (
+            "src/elspeth/engine/orchestrator/resume.py",
+            "ResumeCoordinator._resume_payload_binding",
+            "a0fa4331ca62145f4d3c39269a70a2917d6d2f73a2b43cbec3c4d700ff255221",
+        ),
+        (
             "src/elspeth/core/payload_store.py",
             "FilesystemPayloadStore",
-            "e02ffa5f4afb0c594f02cca43ca2afd659e2af193f6e73688a2288fd6ef02fdc",
+            "3c2f3e7fd1dbeadfa993ae5f41b43520635bdc03f12543f365e50f5970c482ab",
         ),
         (
             "src/elspeth/engine/orchestrator/authority_guard.py",
@@ -10921,7 +11102,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/repository.py",
             "_SessionOperationAuthorityRepository",
-            "dee6404027648b2123880e0fad4eda5db86ec6cfc73079f62ba2fb2e058e0c2c",
+            "698d5cb20876b56cdcbbc5915914b5effbaaa5a9cc593647651d64625d1ca61d",
         ),
         (
             "src/elspeth/web/coordination/repository.py",
@@ -10946,20 +11127,38 @@ def _reserve_sink_effect_disjoint_receipts(units):
     web_run = _reserve_node_at(web_unit, "ExecutionServiceImpl._run_pipeline") if web_unit is not None else None
     if not isinstance(web_run, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return ["sink-effect Web store producer is missing"], {}
-    store_bindings = [
-        node
-        for node in ast.walk(web_run)
-        if isinstance(node, ast.Name) and node.id == "payload_store" and isinstance(node.ctx, (ast.Store, ast.Del))
+    # Resume opens an existing, checked root. Fresh work hands the staged
+    # store and its context to the same dispatch. Neither may be rebound.
+    declaration = [
+        node for node in ast.walk(web_run) if isinstance(node, ast.AnnAssign) and ast.unparse(node) == "payload_store: PayloadStore"
     ]
     producer = [
         statement
         for statement in ast.walk(web_run)
-        if isinstance(statement, ast.Assign)
-        and statement.targets == store_bindings
-        and isinstance(statement.value, ast.Call)
-        and ast.unparse(statement.value.func) == "FilesystemPayloadStore"
+        if isinstance(statement, ast.If)
+        and isinstance(statement.test, ast.Name)
+        and statement.test.id == "resume_existing"
+        and len(statement.body) == len(statement.orelse) == 2
+        and ast.unparse(statement)
+        == (
+            "if resume_existing:\n"
+            "    binding = require_ready_payload_root(landscape_db, root)\n"
+            "    payload_store = FilesystemPayloadStore.open_existing(binding)\n"
+            "else:\n"
+            "    payload_context = _stage_web_payloads(landscape_db, root=root, run_id=run_id, permit=run_start_permit, "
+            "expected_blobs=blob_roles, policy=payload_policy)\n"
+            "    payload_store = payload_context.store"
+        )
     ]
-    if len(store_bindings) != 1 or len(producer) != 1 or not isinstance(store_bindings[0].ctx, ast.Store):
+    if (
+        len(declaration) != 1
+        or len(producer) != 1
+        or _reserve_named_stores(web_run, "payload_store")
+        != [declaration[0].target, producer[0].body[1].targets[0], producer[0].orelse[1].targets[0]]
+        or len(_reserve_named_stores(web_run, "payload_context")) != 2
+        or _reserve_named_stores(web_run, "_stage_web_payloads")
+        or any(isinstance(n, (ast.Global, ast.Nonlocal)) and {"payload_store", "payload_context"} & set(n.names) for n in ast.walk(web_run))
+    ):
         return ["sink-effect Web payload store producer changed"], {}
     dispatches = [
         node
@@ -10969,22 +11168,29 @@ def _reserve_sink_effect_disjoint_receipts(units):
     if len(dispatches) != 2 or {ast.unparse(call.func) for call in dispatches} != {"orchestrator.run", "orchestrator.resume"}:
         return ["sink-effect Web runtime dispatch changed"], {}
     for call in dispatches:
+        route = "payload_context" if ast.unparse(call.func) == "orchestrator.run" else "payload_policy"
         if any(
             len([keyword for keyword in call.keywords if keyword.arg == name]) != 1
             or ast.unparse(next(keyword.value for keyword in call.keywords if keyword.arg == name)) != value
             for name, value in (
                 ("payload_store", "payload_store"),
+                (route, route),
+                ("pre_effect_guard", "session_operation_lease.guard_external_effect"),
                 ("check_coordination_latch", "session_operation_lease.guard_external_effect"),
             )
         ):
             return ["sink-effect Web store or latch dispatch changed"], {}
         callback_nodes.add((web_path, id(call)))
-    callback_nodes.add((web_path, id(producer[0])))
+    callback_nodes.update((web_path, id(node)) for node in (producer[0].body[1], *producer[0].orelse))
     factory_producers = (
-        ("src/elspeth/engine/orchestrator/run_lifecycle.py", "RunLifecycleCoordinator.initialize_database_phase"),
-        ("src/elspeth/engine/orchestrator/resume.py", "ResumeCoordinator._load_resume_audit_snapshot"),
+        (
+            "src/elspeth/engine/orchestrator/run_lifecycle.py",
+            "RunLifecycleCoordinator.initialize_database_phase",
+            ("payload_store", "active"),
+        ),
+        ("src/elspeth/engine/orchestrator/resume.py", "ResumeCoordinator._load_resume_audit_snapshot", ("payload_store",)),
     )
-    for path, symbol in factory_producers:
+    for path, symbol, stores in factory_producers:
         unit = indexed.get(path)
         method = _reserve_node_at(unit, symbol) if unit is not None else None
         factory_calls = (
@@ -10996,32 +11202,40 @@ def _reserve_sink_effect_disjoint_receipts(units):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "RecorderFactory"
             ]
         )
-        if (
-            len(factory_calls) != 1
-            or len([keyword for keyword in factory_calls[0].keywords if keyword.arg == "payload_store"]) != 1
-            or ast.unparse(next(keyword.value for keyword in factory_calls[0].keywords if keyword.arg == "payload_store"))
-            != "payload_store"
-        ):
+        if [ast.unparse(call) for call in factory_calls] != [f"RecorderFactory(self._db, payload_store={store})" for store in stores]:
             return ["sink-effect fresh factory payload store producer changed " + symbol], {}
-        callback_nodes.add((path, id(factory_calls[0])))
+        callback_nodes.update((path, id(call)) for call in factory_calls)
     run_path = "src/elspeth/engine/orchestrator/run_lifecycle.py"
     run_method = _reserve_node_at(indexed[run_path], "RunLifecycleCoordinator.run")
     init_method = _reserve_node_at(indexed[run_path], "RunLifecycleCoordinator.initialize_database_phase")
     if not isinstance(run_method, ast.FunctionDef) or not isinstance(init_method, ast.FunctionDef):
         return ["sink-effect fresh factory return path is missing"], {}
     init_returns = [node for node in ast.walk(init_method) if isinstance(node, ast.Return)]
-    factory_producers = [
+    headers = [
         node
         for node in ast.walk(init_method)
-        if isinstance(node, ast.Assign)
-        and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Name)
-        and node.targets[0].id == "factory"
-        and isinstance(node.value, ast.Call)
-        and isinstance(node.value.func, ast.Name)
-        and node.value.func.id == "RecorderFactory"
+        if isinstance(node, ast.Assign) and ast.unparse(node) == "header_factory = RecorderFactory(self._db, payload_store=payload_store)"
     ]
-    if len(factory_producers) != 1 or _reserve_named_stores(init_method, "factory") != [factory_producers[0].targets[0]]:
+    activations = [
+        node
+        for node in ast.walk(init_method)
+        if isinstance(node, ast.If)
+        and ast.unparse(node)
+        == (
+            "if payload_context is not None:\n"
+            "    active = payload_context.activate(token=coordination_token, prepared_permit=run_start_permit, dependencies=payload_dependencies)\n"
+            "    factory = RecorderFactory(self._db, payload_store=active)\n"
+            "else:\n"
+            "    factory = header_factory"
+        )
+    ]
+    if (
+        len(headers) != 1
+        or len(activations) != 1
+        or _reserve_named_stores(init_method, "header_factory") != [headers[0].targets[0]]
+        or _reserve_named_stores(init_method, "active") != [activations[0].body[0].targets[0]]
+        or _reserve_named_stores(init_method, "factory") != [activations[0].body[1].targets[0], activations[0].orelse[0].targets[0]]
+    ):
         return ["sink-effect fresh factory producer binding changed"], {}
     run_initializers = [
         node
@@ -11036,9 +11250,19 @@ def _reserve_sink_effect_disjoint_receipts(units):
         or ast.unparse(run_initializers[0].targets[0]) != "(factory, run, coordination_token)"
         or len(run_initializers[0].value.args) < 2
         or ast.unparse(run_initializers[0].value.args[1]) != "payload_store"
+        or [ast.unparse(k.value) for k in run_initializers[0].value.keywords if k.arg == "payload_context"] != ["payload_context"]
     ):
         return ["sink-effect fresh factory return transfer changed"], {}
     callback_nodes.update({(run_path, id(init_returns[0])), (run_path, id(run_initializers[0]))})
+    handoff = _reserve_named_stores(run_method, "begin_plugin_effects")
+    if (
+        len(handoff) != 1
+        or not isinstance(handoff[0], ast.FunctionDef)
+        or hashlib.sha256(stable_ast_dump(handoff[0]).encode("utf-8")).hexdigest()
+        != "3e8ddfb1d907b221af7ca63a9581db356a81fce1ba1066906c503924b2f0e756"
+    ):
+        return ["sink-effect prepared payload handoff changed"], {}
+    callback_nodes.add((run_path, id(handoff[0])))
     resume_path = "src/elspeth/engine/orchestrator/resume.py"
     resume_unit = indexed[resume_path]
     reconstruction = _reserve_node_at(resume_unit, "ResumeCoordinator.reconstruct_resume_state")
@@ -11046,6 +11270,27 @@ def _reserve_sink_effect_disjoint_receipts(units):
     snapshot_method = _reserve_node_at(resume_unit, "ResumeCoordinator._load_resume_audit_snapshot")
     if not all(isinstance(node, ast.FunctionDef) for node in (reconstruction, resume_method, snapshot_method)):
         return ["sink-effect resume factory transfer source is missing"], {}
+    restored = [
+        node
+        for node in ast.walk(resume_method)
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "isinstance(payload_store, FilesystemPayloadStore)"
+        and ast.unparse(node)
+        == (
+            "if isinstance(payload_store, FilesystemPayloadStore):\n"
+            "    active = factory.payload_store\n"
+            "    if not isinstance(active, RunPayloadStore) or active.authority.token != coordination_token:\n"
+            '        raise OrchestrationInvariantError("Checkpoint resume requires the winning leader\'s payload store")\n'
+            "    payload_store = active"
+        )
+    ]
+    if (
+        len(restored) != 1
+        or _reserve_named_stores(resume_method, "active") != [restored[0].body[0].targets[0]]
+        or _reserve_named_stores(resume_method, "payload_store") != [restored[0].body[2].targets[0]]
+    ):
+        return ["sink-effect resumed store does not bind the winning leader"], {}
+    callback_nodes.add((resume_path, id(restored[0])))
     snapshot_returns = [
         node
         for node in ast.walk(snapshot_method)
@@ -11174,6 +11419,19 @@ def _reserve_sink_effect_disjoint_receipts(units):
             len(latches) != 1
             or "\n".join(ast.unparse(statement) for statement in latch_body) != body
             or len(consumers) != 1
+            or [ast.unparse(k.value) for k in consumers[0].keywords if k.arg == "payload_store"] != ["payload_store"]
+            or (
+                consumer_name == "execute_run"
+                and (
+                    not consumers[0].args
+                    or ast.unparse(consumers[0].args[0]) != "factory"
+                    or [ast.unparse(k.value) for k in consumers[0].keywords if k.arg == "before_plugin_effects"] != ["begin_plugin_effects"]
+                )
+            )
+            or (
+                consumer_name == "self.process_resumed_rows"
+                and [ast.unparse(k.value) for k in consumers[0].keywords if k.arg == "factory"] != ["factory"]
+            )
             or len([keyword for keyword in consumers[0].keywords if keyword.arg == "check_coordination_latch"]) != 1
             or ast.unparse(next(keyword.value for keyword in consumers[0].keywords if keyword.arg == "check_coordination_latch"))
             != latch_name
@@ -11189,6 +11447,18 @@ def _reserve_sink_effect_disjoint_receipts(units):
         "normal_no_fault_hook_callers": frozenset(no_fault_hook_callers),
         "request_constructors": frozenset(inline_requests),
         "normal_callback_sources": frozenset(callback_nodes),
+        "store_origins": frozenset(
+            {
+                "elspeth.web.execution.service._stage_web_payloads",
+                "elspeth.core.payload_ledger.provisioning.require_ready_payload_root",
+                "elspeth.core.payload_ledger.permit.stage_for_permit",
+                "elspeth.core.payload_ledger.runtime.RunPayloadContext",
+                "elspeth.core.payload_ledger.runtime.RunPayloadStore",
+                "elspeth.core.landscape.execution.result_payloads.SinkPayloads",
+                "elspeth.core.landscape.execution.result_payloads.hold_sink_member",
+                "elspeth.engine.orchestrator.export_renewal.ExportRenewal",
+            }
+        ),
         "read_dependency_origins": frozenset({"elspeth.engine.executors.sink_disposition_reason.resolve_sink_disposition_reason"}),
     }
 
@@ -11778,7 +12048,7 @@ def _reserve_supported_boundary(units):
         or not sink_request_constructors <= actual_nodes
         or len(sink_no_fault_hook_callers) != 2
         or not sink_no_fault_hook_callers <= actual_nodes
-        or len(sink_receipt["normal_callback_sources"]) != 24
+        or len(sink_receipt["normal_callback_sources"]) != 38
         or not sink_receipt["normal_callback_sources"] <= actual_nodes
         or len(route_calls) != 3
         or len(six_calls) != 6
@@ -11916,6 +12186,7 @@ def _reserve_supported_boundary(units):
     # protection as every other selected supplier, not only local body pins.
     origins.update(_reserve_RETAINED_FAILURE_ORIGINS)
     origins.update(sink_receipt["read_dependency_origins"])
+    origins.update(sink_receipt["store_origins"])
     guarded_classes = set()
     guarded_functions = set(sink_receipt["read_dependency_origins"])
     for path, guard in _reserve_full_source_guards().items():
@@ -11953,7 +12224,11 @@ def _reserve_supported_boundary(units):
     receivers.setdefault("elspeth.core.landscape.execution.sink_effect_reservation.SinkEffectReservation", set()).add("reserve")
     receivers.setdefault("elspeth.engine.executors.sink_effects.SinkEffectCoordinator", set()).update({"_effects", "_execute"})
     receivers.setdefault("elspeth.engine.executors.sink_effects.SinkEffectExecutionRequest", set()).add("reservation")
-    receivers.setdefault("elspeth.core.payload_store.FilesystemPayloadStore", set()).add("store")
+    receivers.setdefault("elspeth.core.payload_store.FilesystemPayloadStore", set()).update({"store", "open_existing"})
+    receivers.setdefault("elspeth.core.payload_ledger.runtime.RunPayloadContext", set()).update({"stage", "activate", "store"})
+    receivers.setdefault("elspeth.core.payload_ledger.runtime.RunPayloadStore", set()).update({"resume", "store", "retrieve"})
+    receivers.setdefault("elspeth.core.landscape.execution.result_payloads.SinkPayloads", set()).update({"acquire", "publish_on"})
+    receivers.setdefault("elspeth.engine.orchestrator.export_renewal.ExportRenewal", set()).add("reserve")
     receivers.setdefault("elspeth.web.coordination.lifecycle.SessionOperationLease", set()).update(
         {"guard_external_effect", "raise_if_lost"}
     )
@@ -14365,6 +14640,16 @@ def _mutation_callable_escapes(units: Iterable[SourceUnit]) -> tuple[str, ...]:
                 and reserve_proof.prove(unit, parent) is not None
             ):
                 continue
+            if (
+                not proven_receiver
+                and unit.path == _EXPORT_DRIVER
+                and _symbol(node) == "resume_audit_export"
+                and _dotted_name(node) == "renewal.reserve"
+                and isinstance(parent, ast.Call)
+                and parent.func is node
+                and _export_seat_routes_are_proven(units)
+            ):
+                continue
             if not proven_receiver:
                 call = next(_ancestors(node), None)
                 if (
@@ -14795,7 +15080,7 @@ def _payload_mismatch_read(node: ast.Call, resolver: _Resolver) -> bool:
     if (
         ast.unparse(node) != "conn.execute(self.query.add_columns(*columns).limit(1))"
         or hashlib.sha256(_registry_executable_ast(unit.source).encode()).hexdigest()
-        != "59891ee8475bc62a78892cabf3553bbd07f5101e2f339ee340c33001036b253d"
+        != "f8f38389a49fe53f243f5f2662031fac642a6298bf4a839b86a7350230a816d7"
         or stable_ast_dump(unit.tree) != stable_ast_dump(ast.parse(unit.source))
     ):
         return False
@@ -15182,7 +15467,9 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Payload ownership, retirement and sidecar receipts have required identities.
     # Commit hooks install before bootstrap. The locked empty-store check is unchanged.
     # checked_existing_or_empty is read-only and never calls the schema stamper.
-    "src/elspeth/core/landscape/database.py": "f52e33754557f94f380468479421c7262c813a1a4da3c9dceef51ae2be22cff0",
+    # The bounded SQLite writer supplies an optional busy wait before BEGIN.
+    # Staging permit checks leave the EMPTY-only stamp unchanged.
+    "src/elspeth/core/landscape/database.py": "fec96915f6b477798d33395dc8e47d8f5592c4953ce39c3e56f695d674717ee5",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -15246,9 +15533,10 @@ def _payload_transaction_calls(unit: SourceUnit) -> frozenset[ast.Call]:
     if unit.path == _PAYLOAD_ARBITRATION_PATH:
         # Integer budgets and readback, SQLite write intent before BEGIN,
         # and the active scope and binding before yield.
-        digest = "1b09d4d55b9fa11035a0858edbf74ce54b85a46169afdc77482187da8fcfc9dd"
+        digest = _REVIEWED_REGISTRY_MODULES[unit.path]
         sites: tuple[tuple[str, str], ...] = (
             ("_transaction", "db.write_connection()"),
+            ("_transaction", "db.write_connection(sqlite_busy_timeout_ms=lambda: min(limits.lock_timeout_ms, _remaining_ms(deadline)))"),
             ("_set_local", "conn.exec_driver_sql(f\"SET LOCAL lock_timeout = '{lock}ms'\")"),
             ("_set_local", "conn.exec_driver_sql(f\"SET LOCAL statement_timeout = '{statement}ms'\")"),
             ("_set_local", "conn.exec_driver_sql(f\"SET LOCAL idle_in_transaction_session_timeout = '{idle}ms'\")"),
@@ -15279,9 +15567,18 @@ def _payload_transaction_calls(unit: SourceUnit) -> frozenset[ast.Call]:
 def _payload_ledger_authority_violations(units: Iterable[SourceUnit], dml: Iterable[DmlIdentity]) -> tuple[str, ...]:
     """Assign ledger DML to its schema owner and check transaction openers separately."""
     violations = []
+    units = tuple(units)
+    dml = tuple(dml)
+    marks = [s for s in dml if (s.path, s.symbol) == (_PAYLOAD_RETIREMENT_PATH, "_mark")]
     for site in dml:
         ledger_table = site.table in _PAYLOAD_LEDGER_TABLES
         if ledger_table != site.path.startswith(_PAYLOAD_LEDGER_PREFIX):
+            if (
+                marks == [site]
+                and (site.table, site.operation, site.fingerprint, site.ordinal) == ("runs", "update", "da0772ba46763527", 1)
+                and _retirement_writer_is_proven(units)
+            ):
+                continue
             violations.append(f"{site.path}:{site.line} {site.symbol} {site.operation} {site.table} outside its DML owner")
     for unit in units:
         if not unit.path.startswith(_PAYLOAD_LEDGER_PREFIX):
@@ -15408,6 +15705,12 @@ def _raw_write_surface_violations(units: Iterable[SourceUnit]) -> tuple[str, ...
                 and (not unit.path.startswith("src/elspeth/web/sessions/") or "landscape" in shape[0])
             )
             if shape is not None and (shape[0] in landscape_tables or landscape_schema_target or raw_outside_sessions):
+                if (
+                    (unit.path, _symbol(node)) == (_PAYLOAD_RETIREMENT_PATH, "_mark")
+                    and shape[:2] == ("runs", "update")
+                    and _retirement_writer_is_proven(units)
+                ):
+                    continue
                 violations.append(f"{unit.path}:{node.lineno} {_symbol(node)} outside Landscape DML {shape[1]} {shape[0]}")
     return tuple(violations)
 
@@ -15798,8 +16101,8 @@ def _durable_operation_fence(node, resolver):
     if resolver.unit.path != "src/elspeth/core/landscape/execution/operations.py":
         return None
     owners = {
-        "OperationRepository.begin_operation": "9e06571bb5da2b2f819dbaf902abd5a36f449b2498df6310122b93e6e03dc984",
-        "OperationRepository.complete_operation": "10339adb9cce73e762a0e5ff558212a8de449308875eb8db1eeda6efc635d3a0",
+        "OperationRepository.begin_operation": "1f8b3d8d31bd89e6b27d317df6444d4af5c971ff6f67f61bab9d33274b2910fb",
+        "OperationRepository.complete_operation": "1c1de0035b4ffa514ef936d10f7a6f90a038f3ffec1a668be1d4afb411618275",
     }
     if _symbol(node) not in owners or hashlib.sha256(_finalization_recipe_dump(node).encode()).hexdigest() != owners[_symbol(node)]:
         return None
@@ -15978,6 +16281,70 @@ def _owned_dml_constructions(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tu
     )
 
 
+def test_completion_stamp_preserves_one_runs_update_on_the_locked_subject():
+    path = _RUN_LIFECYCLE_PATH
+    source = (_repo_root() / path).read_text()
+
+    def exact(candidate):
+        unit = _parse_source(path, candidate)
+        fn = _function_index((unit,))[path, "RunLifecycleRepository._complete_run_in"]
+        roots = [root for stmt, root in _dml_subject_roots(fn) if ast.unparse(stmt) == "runs_table.update()"]
+        return (
+            _dml_execution_binding_violation(fn, "conn") is None
+            and len(roots) == 1
+            and "runs_table.c.run_id == run_id" in ast.unparse(roots[0])
+        )
+
+    assert exact(source)
+    for before, after in (
+        ("stamp = stamp.values(", "stamp = other.values("),
+        ("stamp.where(runs_table.c.run_id == run_id)", "stamp.where(runs_table.c.run_id == other)"),
+        ("stamp = runs_table.update()", "stamp = other.update()"),
+        ("result = conn.execute(\n            stamp.where", "result = other.execute(\n            stamp.where"),
+        ("result = conn.execute(\n            stamp.where", "stamp = foreign\n        result = conn.execute(\n            stamp.where"),
+    ):
+        assert source.count(before) == 1
+        assert not exact(source.replace(before, after)), before
+
+
+def _graded_run_stamp(expression: ast.expr, construction: ast.Call, resolver: _Resolver) -> bool:
+    """Only a grade may be added to the same conditional run UPDATE before its single execution."""
+    if (
+        resolver.unit.path != _RUN_LIFECYCLE_PATH
+        or _symbol(construction) != "RunLifecycleRepository._complete_run_in"
+        or ast.unparse(construction) != "runs_table.update()"
+        or ast.unparse(expression)
+        != (
+            "stamp.where(runs_table.c.run_id == run_id).where(runs_table.c.status.notin_(terminal_values))"
+            ".where(grade_allowed).where(*quiescence_clauses).values(llm_call_count=state_llm_calls + operation_llm_calls)"
+        )
+    ):
+        return False
+    owner = _owner_function(construction)
+    if owner is None or _owner_function(expression) is not owner:
+        return False
+    uses = [n for n in ast.walk(owner) if isinstance(n, ast.Name) and n.id == "stamp"]
+    statements = [statement for statement in owner.body if any(_is_descendant(n, statement) for n in uses)]
+    if len(uses) != 4 or len(statements) != 3:
+        return False
+    initial, conditional, executed = statements
+    return (
+        _is_descendant(construction, initial)
+        and _is_descendant(expression, executed)
+        and ast.unparse(initial) == "stamp = runs_table.update().values(status=status.value, completed_at=timestamp)"
+        and ast.unparse(conditional)
+        == (
+            "if reproducibility_grade is not None:\n"
+            "    stamp = stamp.values(reproducibility_grade=reproducibility_grade)\n"
+            "    grade_allowed = _grade_write_allowed(reproducibility_grade)"
+        )
+        and isinstance(executed, ast.Assign)
+        and isinstance(executed.value, ast.Call)
+        and executed.value.args == [expression]
+        and _dotted_name(executed.value.func) == "conn.execute"
+    )
+
+
 def _expression_contains_target(
     expression: ast.expr,
     target: ast.Call,
@@ -15986,7 +16353,7 @@ def _expression_contains_target(
     use: ast.AST,
     seen: frozenset[str] = frozenset(),
 ) -> bool:
-    if expression is target:
+    if expression is target or _graded_run_stamp(expression, target, resolver):
         return True
     if isinstance(expression, ast.Name) and expression.id not in seen:
         binding = resolver.binding(expression.id, use)
@@ -16006,7 +16373,7 @@ def _expression_guarantees_target(
     use: ast.AST,
     seen: frozenset[str] = frozenset(),
 ) -> bool:
-    if expression is target:
+    if expression is target or _graded_run_stamp(expression, target, resolver):
         return True
     if isinstance(expression, ast.Name) and expression.id not in seen:
         binding = resolver.binding(expression.id, use)
@@ -16768,6 +17135,20 @@ def _subordinate_helper_edges(
     return tuple(result)
 
 
+def _local_session_lock_release(unit: SourceUnit, call: ast.Call) -> bool:
+    """The local SQLite session mutex cleanup shares a name with two ledger writers."""
+    if unit.path != "src/elspeth/web/sessions/locking.py" or not isinstance(call.func, ast.Name) or call.func.id != "_release":
+        return False
+    owners = _lexical_binding_sites(unit.tree).get("sqlite_transaction_session_lock", ())
+    return (
+        len(owners) == 1
+        and isinstance(owners[0], ast.FunctionDef)
+        and owners[0] in _ancestors(call)
+        and hashlib.sha256(_finalization_recipe_dump(owners[0]).encode()).hexdigest()
+        == "29d71c05aaae36cba48515917dbaf59bd70c6037e95bc9994e380bc1dcfbae33"
+    )
+
+
 def _subordinate_helper_resolution_violations(
     units: Iterable[SourceUnit],
     dml: Sequence[DmlIdentity],
@@ -16827,6 +17208,8 @@ def _subordinate_helper_resolution_violations(
             ):
                 # A caller-supplied callable is not a reference to an imported
                 # or owned Landscape function merely because names coincide.
+                continue
+            if not candidates and _local_session_lock_release(unit, call):
                 continue
             if (
                 not candidates
@@ -17045,8 +17428,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # All three engine constructors install the deadline guard before the
     # payload guard. Bind the latter as well, including its exact outer
     # transaction, final durability check and PostgreSQL commit exemption.
-    "src/elspeth/core/landscape/database.py": "d8fd3aaacc5c9e4de4bd34aef0ae669ca09f5e1c2f5ef7670912d96bba63c31b",
-    _PAYLOAD_DURABILITY_PATH: "5996a3d0bf6502a853791be9bd7c05eda3f9054c93476dd0ee34f22eb81b3808",
+    "src/elspeth/core/landscape/database.py": "6b1ee19467fb4113d836fa556823168226ef04b8deaf75c3ecd98074af297b49",
+    _PAYLOAD_DURABILITY_PATH: "ed3327b4eec3af3ccbcf85d5712ed55ab72ffb483e6135c27bd4b4fe3de30fd7",
+    _PAYLOAD_ARBITRATION_PATH: "ed8416e47e13490dc54cd17373693b1eef7982a923300c5a7805145a5e8c459c",
 }
 
 
@@ -17682,6 +18066,20 @@ def _deadline_lock_term(node, resolver, use, parameters, seen=frozenset()):
         base, field = node.value, node.attr
     elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
         base, field = node.value, node.slice.value
+        # Advisory discovery can come from either of two SELECTs. The
+        # pending-sink verb captures the candidate key once before locking.
+        # Use that single evaluation as identity, never the spelling of a
+        # second subscript or the row variable rebound after the lock.
+        assignment = next(_ancestors(node), None)
+        if (
+            field == "work_item_id"
+            and resolver.unit.path == f"{_LANDSCAPE_PREFIX}scheduler/leases.py"
+            and _symbol(node) == "SchedulerLeaseRepository.claim_pending_sink"
+            and isinstance(assignment, ast.Assign)
+            and assignment.value is node
+            and ast.unparse(assignment) == "candidate_id = row['work_item_id']"
+        ):
+            return ("captured-work-item", id(assignment))
     else:
         return None
     # An exact key projected from a locked row is the key the SELECT matched,
@@ -18098,6 +18496,44 @@ def _target_lock_precedes_fresh_sample(sample, *, function, resolver, proof, con
     )
 
 
+def test_pending_sink_uses_one_captured_candidate_for_lock_and_issuance() -> None:
+    path = f"{_LANDSCAPE_PREFIX}scheduler/leases.py"
+    source = (_repo_root() / path).read_text()
+
+    def proven(text: str) -> bool:
+        unit = _parse_source(path, text)
+        resolver = _resolver_for_unit(unit)
+        owner = _function_index((unit,))[path, "SchedulerLeaseRepository.claim_pending_sink"]
+        calls = [n for n in _walk_same_scope(owner) if isinstance(n, ast.Call)]
+        (sample,) = [n for n in calls if _call_name(n) == "read_landscape_decision_time"]
+        (deadline,) = [n for n in calls if _call_name(n) == "DeadlineKey"]
+        (token,) = [
+            n.value for n in _walk_same_scope(owner) if isinstance(n, ast.Assign) and ast.unparse(n) == "run_id = coordination_token.run_id"
+        ]
+        return _target_lock_precedes_fresh_sample(
+            sample,
+            function=owner,
+            resolver=resolver,
+            proof=_AuthorityProof((unit,)),
+            connection=sample.args[0],
+            table=("elspeth.core.landscape.schema", "token_work_items"),
+            key_values={"work_item_id": deadline.args[1].elts[0], "run_id": token},
+        )
+
+    assert proven(source)
+    for before, after in (
+        ('candidate_id = row["work_item_id"]', 'candidate_id = row["run_id"]'),
+        ('candidate_id = row["work_item_id"]', 'if flag:\n                candidate_id = row["work_item_id"]'),
+        ("== candidate_id, token_work_items_table.c.run_id", "== other, token_work_items_table.c.run_id"),
+        ("(candidate_id,)", "(other,)"),
+        ("            row = locked_row", "            row = locked_row\n            candidate_id = other"),
+        (".with_for_update(of=token_work_items_table)", ".with_for_update(read=True)"),
+        (".one_or_none()", ".mappings()"),
+    ):
+        assert before in source, before
+        assert not proven(source.replace(before, after)), before
+
+
 def _deadline_executed_writes(function, resolver):
     """Enumerate execution payloads as well as fluent values; never skip bulk parameters."""
     for call in _walk_same_scope(function):
@@ -18205,19 +18641,29 @@ _DEADLINE_REGISTRY_NAMESPACES = frozenset(
         "elspeth.core.landscape.journal",
         "elspeth.core.landscape.database",
         "elspeth.core.payload_ledger.durability",
+        "elspeth.core.payload_ledger.arbitration",
     }
 )
 
 
+_PAYLOAD_CONTRACTS = {
+    "src/elspeth/contracts/payload_identity.py": "6b1ae3751fdb02783992e37d2541ef859271b85411616a8aa78518eb1dee9bee",
+    "src/elspeth/contracts/payload_admission.py": "8550b50cae7381369fecd312479f7a513bc07c299ce9f8191cbba90c4a161fff",
+    "src/elspeth/contracts/payload_policy.py": "506712bb14002c3aa011ae5e5c81a8de1082b91cb03c3cf92ea871addb82f042",
+    "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
+}
+
+
 _FINALIZATION_PAYLOAD_MODULES = {
+    **_PAYLOAD_CONTRACTS,
     # Exact active-owner promotion (or fully retired, cancelled staging),
     # verified publication seals, and same-seat prior-epoch invalidation.
-    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "6fbd803abca8b9e8d63bffd4d193130629e2b6f0439323d8fbc24ae7471cabf9",
-    f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "44f85a106f8082072d34a844c945222464ec260eac6a2a33433e614c2991ceb4",
-    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "5131488c0bf0a8f057150d56315b78950c2676cac5e85731d0e562e737b8f9e4",
-    f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "fefc7bdd9dbf264226a31abd096d711c493a44c332467f4728510a360744e7ee",
+    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "a83f53853ec25e2b4fd8301a014371b670f5be02a4ad820590ae4e2ca36f6efa",
+    f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "865bc9e56ddbfd414d0ddf36166c4c1a62bf508362d83983903eb6f2e9d9c79d",
+    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "934d80cae291939cfb27626de11443c2a92930130cf0358971db1b644a69f361",
+    f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
-_FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, *_FINALIZATION_PAYLOAD_MODULES})
+_FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
 
 _DEADLINE_FINALIZATION_DEPENDENCIES = frozenset(
     {
@@ -18229,8 +18675,95 @@ _DEADLINE_FINALIZATION_DEPENDENCIES = frozenset(
         "elspeth.core.payload_ledger.authority",
         "elspeth.core.payload_ledger.publication",
         "elspeth.core.payload_ledger.seat",
+        "elspeth.contracts.payload_identity",
+        "elspeth.contracts.payload_admission",
+        "elspeth.contracts.payload_policy",
+        "elspeth.contracts.row_data",
     }
 )
+
+
+def _payload_value_consumer(unit: SourceUnit, name: str, digest: str) -> bool:
+    bindings = _lexical_binding_sites(unit.tree).get(name, ())
+    return (
+        len(bindings) == 1
+        and isinstance(bindings[0], ast.FunctionDef)
+        and bindings[0] in unit.tree.body
+        and hashlib.sha256(_finalization_recipe_dump(bindings[0]).encode()).hexdigest() == digest
+    )
+
+
+_MANIFEST_ORDER = "590f4c7ba04c7bbbbe228ec84663f8fa01298d7f8ecfda1876f5fb031ae10d1f"
+
+
+def _payload_manifest_constraint(unit: SourceUnit, node: ast.AST) -> bool:
+    # The bound on _ordered's type variable is lazy. Its two classes are
+    # also checked by the same implementation at run time.
+    if unit.path != f"{_PAYLOAD_LEDGER_PREFIX}attempts.py" or not isinstance(node, ast.Tuple):
+        return False
+    parameter = next(_ancestors(node), None)
+    owner = _owner_function(node)
+    if not (
+        isinstance(parameter, ast.TypeVar)
+        and parameter.bound is node
+        and isinstance(owner, ast.FunctionDef)
+        and owner.name == "_ordered"
+        and owner in unit.tree.body
+        and _payload_value_consumer(unit, "_ordered", _MANIFEST_ORDER)
+    ):
+        return False
+    resolver = _resolver_for_unit(unit)
+    return [resolver.qualified_name(element, use=node) for element in node.elts] == [
+        "elspeth.contracts.payload_admission.ClaimRequest",
+        "elspeth.contracts.payload_admission.VerifiedMember",
+    ]
+
+
+def _payload_contract_argument(unit, resolver, node, argument_name):
+    """Bind each class passed as a value to the reviewed consumer of that exact argument."""
+    callee = resolver.qualified_name(node.func, use=node)
+    if unit.path == f"{_PAYLOAD_LEDGER_PREFIX}attempts.py":
+        return (
+            callee == "elspeth.core.payload_ledger.attempts._ordered"
+            and (_symbol(node), ast.unparse(node), argument_name)
+            in {
+                ("claim_on", "_ordered(members, ClaimRequest)", "elspeth.contracts.payload_admission.ClaimRequest"),
+                ("seal_on", "_ordered(verified, VerifiedMember)", "elspeth.contracts.payload_admission.VerifiedMember"),
+            }
+            and _payload_value_consumer(unit, "_ordered", _MANIFEST_ORDER)
+        )
+    if unit.path == f"{_LANDSCAPE_PREFIX}schema.py":
+        return (
+            callee == "elspeth.core.landscape.schema._enum_in_check"
+            and _symbol(node) == "<module>"
+            and (ast.unparse(node), argument_name)
+            in {
+                ("_enum_in_check('payload_mode', PayloadRunMode)", "elspeth.contracts.payload_identity.PayloadRunMode"),
+                ("_enum_in_check('kind', PayloadHolderKind)", "elspeth.contracts.payload_identity.PayloadHolderKind"),
+            }
+            and _payload_value_consumer(unit, "_enum_in_check", "cad514785a184a0132725b9f18c1a0a2435f888b051e9a31f518bcaef79c3c49")
+            and _payload_value_consumer(unit, "_enum_value_list", "c45ddc242566d6c2be660994d396f0158ea3ef2343a75e3e5b325df1bc719016")
+        )
+    if unit.path == f"{_PAYLOAD_LEDGER_PREFIX}closure.py":
+        kind = {"due_page_on": "RUN", "due_share_page_on": "SHARE"}.get(_symbol(node))
+        return (
+            kind is not None
+            and argument_name == f"elspeth.contracts.payload_identity.PayloadHolderKind.{kind}"
+            and callee == "elspeth.core.payload_ledger.closure._due_page"
+            and ast.unparse(node) == f"_due_page(conn, binding, PayloadHolderKind.{kind}, cutoff, after, limit, snapshot=snapshot)"
+            and _payload_value_consumer(unit, "_due_page", "fa0e7aea81431e60ca404125f4ea68a1e273006da65a505075265dff6252fa94")
+        )
+    if unit.path == f"{_PAYLOAD_LEDGER_PREFIX}grants.py":
+        parent = next(_ancestors(node), None)
+        return (
+            callee == "dataclasses.field"
+            and not _trusted_qualified_name_is_mutated(callee, resolver=resolver, use=node)
+            and argument_name == "elspeth.contracts.payload_policy.RunPayloadPolicy"
+            and _symbol(node) == "ShareGrants"
+            and isinstance(parent, ast.AnnAssign)
+            and ast.unparse(parent) == "policy: RunPayloadPolicy = field(default_factory=RunPayloadPolicy, kw_only=True)"
+        )
+    return False
 
 
 def _deadline_dependency_mutation_violations(units, protected_names: frozenset[str]) -> tuple[str, ...]:
@@ -18282,12 +18815,29 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
     def postponed_annotation(node, reference, unit):
         # A tuple slice in an unevaluated generic annotation never stores a
         # class in a runtime container. Defaults and ordinary values still do.
-        if reference != "elspeth.core.payload_ledger.publication.PayloadAssociation" or not isinstance(node, ast.Tuple):
+        if reference not in {
+            "elspeth.contracts.payload_identity.PayloadAssociation",
+            "elspeth.contracts.payload_identity.PayloadRunMode",
+            "elspeth.contracts.payload_identity.PinMember",
+            "elspeth.contracts.payload_admission.ClaimRequest",
+            "elspeth.contracts.payload_admission.VerifiedMember",
+            "elspeth.contracts.payload_admission.SealedAttempt",
+            "elspeth.core.payload_ledger.publication.PayloadObligation",
+        } or not isinstance(node, ast.Tuple):
             return False
         parent = next(_ancestors(node), None)
         if not isinstance(parent, ast.Subscript) or parent.slice is not node:
             return False
         declaration = next(_ancestors(parent), None)
+        if (
+            isinstance(declaration, ast.BinOp)
+            and declaration.left is parent
+            and isinstance(declaration.op, ast.BitOr)
+            and isinstance(declaration.right, ast.Constant)
+            and declaration.right.value is None
+        ):
+            parent = declaration
+            declaration = next(_ancestors(parent), None)
         if not (
             (isinstance(declaration, (ast.AnnAssign, ast.arg)) and declaration.annotation is parent)
             or (isinstance(declaration, (ast.FunctionDef, ast.AsyncFunctionDef)) and declaration.returns is parent)
@@ -18339,7 +18889,7 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
                         child = pending.pop()
                         child_name = resolver.qualified_name(child, use=child) if isinstance(child, (ast.Name, ast.Attribute)) else None
                         if namespace(child_name) or child_name in reviewed_callables:
-                            if postponed_annotation(node, child_name, unit):
+                            if postponed_annotation(node, child_name, unit) or _payload_manifest_constraint(unit, node):
                                 continue
                             if not builtin_class_info(parent, node, resolver):
                                 problems.add(f"deadline-dependency container/choice escape: {unit.path}:{node.lineno}")
@@ -18374,6 +18924,12 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
                 argument_name = resolver.qualified_name(argument, use=node)
                 if protected(argument_name) or namespace(argument_name):
                     if builtin_class_info(node, argument, resolver):
+                        continue
+                    if argument_name == "elspeth.core.payload_ledger.arbitration._transaction" and _preparation_callback(
+                        node, argument, resolver
+                    ):
+                        continue
+                    if _payload_contract_argument(unit, resolver, node, argument_name):
                         continue
                     problems.add(f"deadline-dependency opaque callback escape: {unit.path}:{node.lineno}")
     return tuple(sorted(problems))
@@ -18657,7 +19213,7 @@ def begin_run(self, config: Mapping[str, Any], canonical_version: str, *, run_id
 
 _SEAT_GRANT_DEPENDENCIES = {
     "Connection": "sqlalchemy.engine.Connection",
-    "PayloadBinding": "elspeth.core.payload_ledger.binding.PayloadBinding",
+    "PayloadBinding": "elspeth.contracts.payload_identity.PayloadBinding",
     "durable_engine_transaction": "elspeth.core.payload_ledger.durability.durable_engine_transaction",
     "invalidate_displaced_on": "elspeth.core.payload_ledger.seat.invalidate_displaced_on",
     "_confirmed_seat": "elspeth.core.landscape.run_coordination_repository._confirmed_seat",
@@ -18691,7 +19247,7 @@ _COORDINATION_FINALIZATION_DEPENDENCIES = {
         "_is_database_locked": "elspeth.core.landscape.run_coordination_repository._is_database_locked",
     },
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._acquire_run_leadership_on"): {
-        "PayloadRunMode": "elspeth.core.landscape.schema.PayloadRunMode",
+        "PayloadRunMode": "elspeth.contracts.payload_identity.PayloadRunMode",
         "_refuse_purged_run": "elspeth.core.landscape.run_coordination_repository._refuse_purged_run",
         "CoordinationToken": "elspeth.contracts.coordination.CoordinationToken",
         "Connection": "sqlalchemy.engine.Connection",
@@ -18739,11 +19295,11 @@ _COORDINATION_FINALIZATION_DEPENDENCIES = {
         "run_workers_table": "elspeth.core.landscape.schema.run_workers_table",
     },
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.admit_follower"): {
-        "PayloadRunMode": "elspeth.core.landscape.schema.PayloadRunMode",
+        "PayloadRunMode": "elspeth.contracts.payload_identity.PayloadRunMode",
         "require_joinable_run_on": "elspeth.core.payload_ledger.authority.require_joinable_run_on",
-        "PayloadAuthorityError": "elspeth.core.payload_ledger.authority.PayloadAuthorityError",
+        "PayloadAuthorityError": "elspeth.contracts.payload_identity.PayloadAuthorityError",
         "PayloadBindingError": "elspeth.core.payload_ledger.binding.PayloadBindingError",
-        "PayloadBinding": "elspeth.core.payload_ledger.binding.PayloadBinding",
+        "PayloadBinding": "elspeth.contracts.payload_identity.PayloadBinding",
         "WorkerMembershipToken": "elspeth.contracts.coordination.WorkerMembershipToken",
         "RateLimitPolicy": "elspeth.contracts.rate_limit.RateLimitPolicy",
         "NO_RATE_LIMIT_REGISTRY": "elspeth.contracts.rate_limit.NO_RATE_LIMIT_REGISTRY",
@@ -18762,14 +19318,14 @@ _COORDINATION_FINALIZATION_DEPENDENCIES = {
     },
     ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.begin_run"): {
         "Connection": "sqlalchemy.engine.Connection",
-        "AuditOnlyAdmission": "elspeth.core.payload_ledger.admission.AuditOnlyAdmission",
-        "RunPayloadAdmission": "elspeth.core.payload_ledger.admission.RunPayloadAdmission",
-        "PayloadAdmissionError": "elspeth.core.payload_ledger.admission.PayloadAdmissionError",
-        "PayloadRunMode": "elspeth.core.landscape.schema.PayloadRunMode",
+        "AuditOnlyAdmission": "elspeth.contracts.payload_admission.AuditOnlyAdmission",
+        "RunPayloadAdmission": "elspeth.contracts.payload_admission.RunPayloadAdmission",
+        "PayloadAdmissionError": "elspeth.contracts.payload_admission.PayloadAdmissionError",
+        "PayloadRunMode": "elspeth.contracts.payload_identity.PayloadRunMode",
         "admit_run_on": "elspeth.core.payload_ledger.admission.admit_run_on",
         "matches_admission_on": "elspeth.core.payload_ledger.admission.matches_admission_on",
         "run_header_publication_keys": "elspeth.core.payload_ledger.admission.run_header_publication_keys",
-        "PayloadAssociation": "elspeth.core.payload_ledger.publication.PayloadAssociation",
+        "PayloadAssociation": "elspeth.contracts.payload_identity.PayloadAssociation",
         "matches_publication_on": "elspeth.core.payload_ledger.publication.matches_publication_on",
         "prepare_receipt": "elspeth.core.payload_ledger.publication.prepare_receipt",
         "publish_staging_on": "elspeth.core.payload_ledger.publication.publish_staging_on",
@@ -18815,16 +19371,20 @@ _COORDINATION_FINALIZATION_DEPENDENCIES[("src/elspeth/core/landscape/run_lifecyc
 _COORDINATION_FINALIZATION_RECIPES[
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_reconciliation_leadership")
 ] = """
-def acquire_reconciliation_leadership(self, *, run_id: str, worker_id: str, window_seconds: float, expected_status: RunStatus, payload_binding: PayloadBinding | None=None) -> CoordinationToken:
+def acquire_reconciliation_leadership(self, *, run_id: str, worker_id: str, window_seconds: float, expected_status: RunStatus, payload_binding: PayloadBinding | None=None, arbitration: ArbitrationScope | None=None) -> CoordinationToken:
     if type(expected_status) is not RunStatus or expected_status.value not in _EXPORT_SEAT_RUN_STATUSES:
         raise ValueError('Reconciliation requires an exact terminal RunStatus')
+    if arbitration is not None and (type(arbitration) is not ArbitrationScope or arbitration.binding != payload_binding):
+        raise PayloadBindingError('Reconciliation requires the exact arbitration binding')
 
     def confirm(conn: Connection) -> bool:
         return _confirmed_seat(conn, token, expires, export=False) and (invalidated is None or invalidated.matches_on(conn))
     try:
-        with durable_engine_transaction(self._engine, confirm=confirm) as conn:
+        with durable_engine_transaction(self._engine, confirm=confirm, arbitration=arbitration) as conn:
             token = self._acquire_terminal_leadership_on(conn, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, purpose='reconciliation', expected_status=expected_status)
             invalidated = invalidate_displaced_on(conn, token=token, binding=payload_binding)
+            if arbitration is not None:
+                arbitration.recheck_on(conn)
             expires = self._finalize_leader_registration_on(conn, token=token, window_seconds=window_seconds)
         return token
     except OperationalError as exc:
@@ -18889,6 +19449,8 @@ def observe_on(conn: Connection, binding: RunStartPermitBinding) -> RunStartAdmi
 _COORDINATION_FINALIZATION_DEPENDENCIES[
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_reconciliation_leadership")
 ] = {
+    "ArbitrationScope": "elspeth.core.payload_ledger.arbitration.ArbitrationScope",
+    "PayloadBindingError": "elspeth.core.payload_ledger.binding.PayloadBindingError",
     "CoordinationToken": "elspeth.contracts.coordination.CoordinationToken",
     "RunStatus": "elspeth.contracts.enums.RunStatus",
     "OperationalError": "sqlalchemy.exc.OperationalError",
@@ -19014,8 +19576,8 @@ _COORDINATION_FINALIZATION_DEPENDENCIES[
     "RunStartPermitBinding": "elspeth.contracts.run_start.RunStartPermitBinding",
     "RunStartAdmissionRepository": "elspeth.core.landscape.run_start_admission.RunStartAdmissionRepository",
     "RunStartAdmissionState": "elspeth.core.landscape.run_start_admission.RunStartAdmissionState",
-    "RunPayloadAdmission": "elspeth.core.payload_ledger.admission.RunPayloadAdmission",
-    "PayloadRunMode": "elspeth.core.landscape.schema.PayloadRunMode",
+    "RunPayloadAdmission": "elspeth.contracts.payload_admission.RunPayloadAdmission",
+    "PayloadRunMode": "elspeth.contracts.payload_identity.PayloadRunMode",
     "matches_admission_on": "elspeth.core.payload_ledger.admission.matches_admission_on",
     "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS": "elspeth.contracts.coordination.DEFAULT_RUN_LIVENESS_WINDOW_SECONDS",
     "AuditIntegrityError": "elspeth.contracts.errors.AuditIntegrityError",
@@ -19097,7 +19659,7 @@ def _cancelled_caller_payload_is_proven(unit: SourceUnit, outer: ast.AsyncFuncti
         "require_ready_payload_root": "elspeth.core.payload_ledger.provisioning.require_ready_payload_root",
         "cancellation_for_permit": "elspeth.core.payload_ledger.permit.cancellation_for_permit",
         "resolve_deployment_state_mode": "elspeth.web.deployment_contract.resolve_deployment_state_mode",
-        "RunPayloadPolicy": "elspeth.core.payload_ledger.runtime.RunPayloadPolicy",
+        "RunPayloadPolicy": "elspeth.contracts.payload_policy.RunPayloadPolicy",
         "hashing": "elspeth.contracts.hashing",
         "replace": "dataclasses.replace",
     }
@@ -19108,21 +19670,69 @@ def _cancelled_caller_payload_is_proven(unit: SourceUnit, outer: ast.AsyncFuncti
     )
 
 
-def _cancelled_permit_caller_is_proven(unit: SourceUnit, call: ast.Call, proof: _AuthorityProof) -> bool:
-    if (unit.path, _symbol(call)) != (
-        "src/elspeth/web/execution/service.py",
-        "ExecutionServiceImpl._materialize_durable_cancellation.materialize",
+def _failed_web_stage_is_proven(unit: SourceUnit) -> bool:
+    """Follow the same lease guard and exact stage through a confirmed pre-handoff failure."""
+    if unit.path != "src/elspeth/web/execution/service.py" or not _payload_value_consumer(
+        unit, "_dispose_failed_web_stage", "a113b053b4edc6e8dd28b14629c554eee11f9fa8cd4c57cb495e2e695ac77520"
     ):
         return False
-    outer = next(
-        (
-            node
-            for node in ast.walk(unit.tree)
-            if isinstance(node, ast.AsyncFunctionDef) and _symbol(node) == "ExecutionServiceImpl._materialize_durable_cancellation"
-        ),
-        None,
+    resolver = _resolver_for_unit(unit)
+    supplier = _lexical_binding_sites(unit.tree)["_dispose_failed_web_stage"][0]
+    reads = [node for node in ast.walk(unit.tree) if isinstance(node, ast.Name) and node.id == "_dispose_failed_web_stage"]
+    if len(reads) != 1 or _symbol(reads[0]) != "ExecutionServiceImpl._run_pipeline":
+        return False
+    call = next(_ancestors(reads[0]))
+    if (
+        not isinstance(call, ast.Call)
+        or resolver.qualified_name(call.func, use=call) != "elspeth.web.execution.service._dispose_failed_web_stage"
+    ):
+        return False
+    # The enclosing terminal branch contains the persisted event, failure
+    # confirmation, unknown-commit refusal, handoff split and callback argument.
+    branches = [node for node in _ancestors(call) if isinstance(node, ast.If)]
+    if len(branches) != 2 or hashlib.sha256(stable_ast_dump(branches[-1]).encode()).hexdigest() != (
+        "f949bea97e1d727c5c2cc63372d979dc10881961f4d17949b09b0f0b6512d6bf"
+    ):
+        return False
+    dependencies = {
+        "RunPayloadContext": "elspeth.core.payload_ledger.runtime.RunPayloadContext",
+        "RunStartPermitBinding": "elspeth.contracts.run_start.RunStartPermitBinding",
+        "RestoredExecutionEnvelope": "elspeth.web.execution.envelope.RestoredExecutionEnvelope",
+        "ChargeableAdmissionDecision": "elspeth.contracts.chargeable_admission.ChargeableAdmissionDecision",
+        "AuditIntegrityError": "elspeth.contracts.errors.AuditIntegrityError",
+        "cancellation_for_permit": "elspeth.core.payload_ledger.permit.cancellation_for_permit",
+        "PayloadRunMode": "elspeth.contracts.payload_identity.PayloadRunMode",
+        "RecorderFactory": "elspeth.core.landscape.factory.RecorderFactory",
+        "deep_thaw": "elspeth.contracts.freeze.deep_thaw",
+        "hashing": "elspeth.contracts.hashing",
+        "replace": "dataclasses.replace",
+    }
+    return all(
+        resolver.qualified_name(ast.Name(id=name, ctx=ast.Load()), use=supplier) == expected
+        and not _trusted_qualified_name_is_mutated(expected, resolver=resolver, use=supplier)
+        for name, expected in dependencies.items()
     )
-    if outer is None or not _cancelled_caller_payload_is_proven(unit, outer):
+
+
+def _cancelled_permit_caller_is_proven(unit: SourceUnit, call: ast.Call, proof: _AuthorityProof) -> bool:
+    if unit.path != "src/elspeth/web/execution/service.py":
+        return False
+    if _symbol(call) == "_dispose_failed_web_stage":
+        outer = _owner_function(call)
+        if outer is None or not _failed_web_stage_is_proven(unit):
+            return False
+    elif _symbol(call) == "ExecutionServiceImpl._materialize_durable_cancellation.materialize":
+        outer = next(
+            (
+                node
+                for node in _ancestors(call)
+                if isinstance(node, ast.AsyncFunctionDef) and _symbol(node) == "ExecutionServiceImpl._materialize_durable_cancellation"
+            ),
+            None,
+        )
+        if outer is None or not _cancelled_caller_payload_is_proven(unit, outer):
+            return False
+    else:
         return False
     resolver = _resolver_for_unit(unit)
     target = proof.called_function(call, resolver, call)
@@ -19209,7 +19819,7 @@ _COORDINATION_FINALIZATION_DEPENDENCIES[(_RUN_COORDINATION_PATH, "RunCoordinatio
     "Connection": "sqlalchemy.engine.Connection",
     "AuditIntegrityError": "elspeth.contracts.errors.AuditIntegrityError",
     "RunStatus": "elspeth.contracts.enums.RunStatus",
-    "PayloadRunMode": "elspeth.core.landscape.schema.PayloadRunMode",
+    "PayloadRunMode": "elspeth.contracts.payload_identity.PayloadRunMode",
     "runs_table": "elspeth.core.landscape.schema.runs_table",
     "run_start_admissions_table": "elspeth.core.landscape.schema.run_start_admissions_table",
     "run_coordination_table": "elspeth.core.landscape.schema.run_coordination_table",
@@ -19454,7 +20064,7 @@ def _deadline_finalization_caller_violations_for_units(units: tuple[SourceUnit, 
                 binding not in unit.tree.body
                 or stable_ast_dump(binding) != stable_ast_dump(expected)
                 or _resolver_for_unit(unit).qualified_name(binding.value.func, use=binding)
-                != "elspeth.core.payload_ledger.admission.AuditOnlyAdmission"
+                != "elspeth.contracts.payload_admission.AuditOnlyAdmission"
             ):
                 problems.append("deadline-finalization default admission is not the owned audit-only constructor")
         for node in ast.walk(unit.tree):
@@ -19639,10 +20249,13 @@ def test_finalization_binds_admission_publication_and_displaced_epoch(finalizati
         ("admission", "or (not result.existing and row.leader_epoch != 1)", "or False"),
         ("admission", "state is not RunStartAdmissionState.PREPARED", "False"),
         ("admission", "workers.c.worker_id == row.leader_worker_id", "True"),
+        ("admission", "row.expire_unadmitted is not stage.expire_unadmitted", "False"),
+        ("admission", "stage.staging_permit != permit", "False"),
         ("admission", "h.expires_at > now,", "True,"),
         ("admission", 'stable_hash(("run-header", reservation_id))', 'stable_hash(("run-header", ""))'),
         ("authority", "h.namespace == binding.namespace,", "True,"),
         ("authority", "_executing(run_id),", "True,"),
+        ("authority", "expire_unadmitted=kind is PayloadHolderKind.RUN and permit is None,", "expire_unadmitted=True,"),
         ("publication", "admission.require_staging_on(conn, binding, authority, seals)", "pass"),
         ("publication", "not matches_publication_on(conn, receipt)", "False"),
         ("seat", "a.seat_epoch == receipt.epoch", "True"),
@@ -19659,6 +20272,27 @@ def test_finalization_binds_admission_publication_and_displaced_epoch(finalizati
         assert not _proven_coordination_deadline_writers(changed)
 
 
+def test_finalization_binds_the_portable_contracts_at_their_definitions(finalization_source_units):
+    assert _proven_coordination_deadline_writers(finalization_source_units)
+    for module, before, after in (
+        ("payload_identity", "self.staging_permit.run_id != self.holder.holder_id", "False"),
+        ("payload_identity", "not self.active_run and self.staging_permit is None", "not self.active_run"),
+        ("payload_admission", "self.source_pin.namespace != self.binding.namespace", "False"),
+        (
+            "payload_admission",
+            "permit.permit_id, str(permit.permit_epoch), permit.subject_hash",
+            "permit.permit_id, '1', permit.subject_hash",
+        ),
+        ("payload_policy", "replace(_REOPEN, shared=True, retry_seconds=0.25)", "_REOPEN"),
+        ("payload_policy", "if type(value) is not int", "if False"),
+        ("row_data", 'freeze_fields(self, "data")', "pass"),
+    ):
+        path = f"src/elspeth/contracts/{module}.py"
+        changed = _finalization_mutate(finalization_source_units, path, before, after)
+        assert _deadline_finalization_caller_violations(changed) == (f"deadline-finalization payload authority changed: {path}",)
+        assert not _proven_coordination_deadline_writers(changed)
+
+
 @pytest.mark.parametrize(
     ("future", "statement", "allowed"),
     [
@@ -19669,15 +20303,74 @@ def test_finalization_binds_admission_publication_and_displaced_epoch(finalizati
         (True, "x = tuple[PayloadAssociation, ...]", False),
         (True, "def f(x=tuple[PayloadAssociation, ...]): pass", False),
         (True, "x = (PayloadAssociation, ...)", False),
+        (True, "def f() -> tuple[PayloadObligation, ...]: pass", True),
+        (True, "x: tuple[PayloadObligation, ...]", True),
+        (False, "x: tuple[PayloadObligation, ...]", False),
+        (True, "x = tuple[PayloadObligation, ...]", False),
+        (True, "x = (PayloadObligation, ...)", False),
     ],
 )
 def test_only_postponed_payload_association_annotations_are_inert(future, statement, allowed):
     source = "from __future__ import annotations\n" if future else ""
-    source += "from elspeth.core.payload_ledger.publication import PayloadAssociation\n" + statement
+    source += "from elspeth.contracts.payload_identity import PayloadAssociation\n"
+    source += "from elspeth.core.payload_ledger.publication import PayloadObligation\n" + statement
     unit = _parse_source("src/elspeth/consumer.py", source)
-    publication = _parse_source(f"{_PAYLOAD_LEDGER_PREFIX}publication.py", "class PayloadAssociation: pass")
-    problems = _deadline_dependency_mutation_violations((unit, publication), _DEADLINE_FINALIZATION_DEPENDENCIES)
+    identity = _parse_source("src/elspeth/contracts/payload_identity.py", "class PayloadAssociation: pass")
+    publication = _parse_source(f"{_PAYLOAD_LEDGER_PREFIX}publication.py", "class PayloadObligation: pass")
+    problems = _deadline_dependency_mutation_violations((unit, identity, publication), _DEADLINE_FINALIZATION_DEPENDENCIES)
     assert (not problems) is allowed, problems
+
+
+def test_portable_payload_classes_require_the_reviewed_consumers() -> None:
+    """A class as a value is admissible only in its exact slot and function body."""
+    root = _repo_root()
+    contracts = tuple(_read_source(root / path, anchor=root) for path in _FINALIZATION_PAYLOAD_MODULES)
+    cases = {
+        f"{_PAYLOAD_LEDGER_PREFIX}attempts.py": (
+            ("_ordered(members, ClaimRequest)", "_ordered(members, VerifiedMember)"),
+            ("_ordered(verified, VerifiedMember)", "other(verified, VerifiedMember)"),
+            ("isinstance(member, expected)", "isinstance(member, object)"),
+            ("T: (ClaimRequest, VerifiedMember)", "T: (VerifiedMember, ClaimRequest)"),
+        ),
+        f"{_LANDSCAPE_PREFIX}schema.py": (
+            ('_enum_in_check("kind", PayloadHolderKind)', '_enum_in_check("state", PayloadHolderKind)'),
+            ('_enum_in_check("payload_mode", PayloadRunMode)', 'other("payload_mode", PayloadRunMode)'),
+            ("_enum_value_list(enum_type)", "other(enum_type)"),
+            ("member.value) for member in enum_type", "member.name) for member in enum_type"),
+        ),
+        f"{_PAYLOAD_LEDGER_PREFIX}closure.py": (
+            ("_due_page(conn, binding, PayloadHolderKind.RUN", "_due_page(other, binding, PayloadHolderKind.RUN"),
+            ("_due_page(conn, binding, PayloadHolderKind.SHARE", "other(conn, binding, PayloadHolderKind.SHARE"),
+            ("r.kind == kind,", "True,"),
+        ),
+        f"{_PAYLOAD_LEDGER_PREFIX}grants.py": (
+            ("default_factory=RunPayloadPolicy, kw_only=True", "default=RunPayloadPolicy, kw_only=True"),
+            ("from dataclasses import dataclass, field", "from other import dataclass, field"),
+        ),
+    }
+    for path, edits in cases.items():
+        unit = _read_source(root / path, anchor=root)
+        baseline = _deadline_dependency_mutation_violations((*contracts, unit), _DEADLINE_FINALIZATION_DEPENDENCIES)
+        assert not baseline, (path, baseline)
+        for before, after in edits:
+            assert before in unit.source, before
+            changed = _parse_source(path, unit.source.replace(before, after, 1))
+            findings = _deadline_dependency_mutation_violations((*contracts, changed), _DEADLINE_FINALIZATION_DEPENDENCIES)
+            assert any(path in issue and "escape" in issue for issue in findings), before
+
+
+@pytest.mark.parametrize("future", [True, False])
+def test_optional_pin_page_is_inert_only_in_deferred_annotations(future: bool):
+    identity = _parse_source("src/elspeth/contracts/payload_identity.py", "class PinMember: pass")
+    imports = ("from __future__ import annotations\n" if future else "") + "from elspeth.contracts.payload_identity import PinMember\n"
+    for statement, admitted in (
+        ("def f(page: tuple[PinMember, ...] | None = None): pass", future),
+        ("def f(page = tuple[PinMember, ...] | None): pass", False),
+        ("page = tuple[PinMember, ...] | None", False),
+        ("consume((PinMember,))", False),
+    ):
+        unit = _parse_source("src/elspeth/consumer.py", imports + statement)
+        assert bool(_deadline_dependency_mutation_violations((identity, unit), _DEADLINE_FINALIZATION_DEPENDENCIES)) is not admitted
 
 
 @pytest.mark.parametrize(
@@ -19725,6 +20418,10 @@ def test_only_postponed_payload_association_annotations_are_inert(future, statem
             "from foreign.database import (",
         ),
         ("from elspeth.core.payload_ledger.durability import durable_engine_transaction", "from foreign import durable_engine_transaction"),
+        ("arbitration.binding != payload_binding", "False"),
+        ("self._engine, confirm=confirm, arbitration=arbitration", "self._engine, confirm=confirm"),
+        ("                    arbitration.recheck_on(conn)", "                    arbitration.recheck_on(other)"),
+        ("from elspeth.core.payload_ledger.arbitration import ArbitrationScope", "from foreign import ArbitrationScope"),
         ("from elspeth.core.payload_ledger.seat import invalidate_displaced_on", "from foreign import invalidate_displaced_on"),
         ("invalidated.matches_on(conn)", "True"),
         ("invalidate_displaced_on(conn, token=token, binding=payload_binding)", "invalidate_displaced_on(conn, token=token, binding=None)"),
@@ -19739,6 +20436,7 @@ def test_only_postponed_payload_association_annotations_are_inert(future, statem
         ("if run.payload_mode != PayloadRunMode.AUDIT_ONLY:", "if False:"),
         ("require_joinable_run_on(conn, payload_binding, run_id=run_id)", "require_joinable_run_on(other, payload_binding, run_id=run_id)"),
         ("from elspeth.core.payload_ledger.authority import", "from foreign import"),
+        ("from elspeth.contracts.payload_identity import", "from foreign import"),
         (
             "from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_rate_limit_policy",
             "from elspeth.contracts.checkpoint import ResumeRefusalCause\nfrom foreign.policy import check_stored_rate_limit_policy",
@@ -19772,7 +20470,9 @@ def test_finalization_refuses_coordination_graph_mutants(finalization_source_uni
         ("if admitted.existing:", "if False:"),
         ("publish_staging_on(\n                            conn,", "publish_staging_on(\n                            foreign,"),
         ("matches_publication_on(conn, publication)", "True"),
-        ("from elspeth.core.payload_ledger.admission import (", "from foreign import ("),
+        ("from elspeth.core.payload_ledger.admission import", "from foreign import"),
+        ("from elspeth.contracts.payload_admission import", "from foreign import"),
+        ("from elspeth.contracts.payload_identity import", "from foreign import"),
         ("rate_limit_policy_json=run.rate_limit_policy_json", "rate_limit_policy_json=other_policy"),
         ("if row.rate_limit_policy_json != rate_limit_policy_json:", "if False:"),
         (
@@ -19993,41 +20693,78 @@ def test_resume_uses_the_same_snapshot_for_payload_binding_and_coordination():
         assert shape(source.replace(target, replacement)) is not None
 
 
+def _web_permit_calls(unit: SourceUnit) -> dict[str, ast.Call]:
+    calls = [
+        node
+        for node in ast.walk(unit.tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "materialize_cancelled_permit"
+    ]
+    assert Counter(_symbol(call) for call in calls) == {
+        "_dispose_failed_web_stage": 1,
+        "ExecutionServiceImpl._materialize_durable_cancellation.materialize": 1,
+    }
+    return {_symbol(call): call for call in calls}
+
+
 def test_cancelled_permit_facade_refuses_removed_external_authority_guard():
     units = _production_units()
     path = "src/elspeth/web/execution/service.py"
     unit = next(unit for unit in units if unit.path == path)
-    mutated = _parse_source(path, unit.source.replace("pre_effect_guard=lease.guard_external_effect", "pre_effect_guard=None", 1))
+    source = unit.source
+    for before in ("pre_effect_guard=lease.guard_external_effect", "pre_effect_guard=pre_effect_guard"):
+        assert before in source
+        source = source.replace(before, "pre_effect_guard=None")
+    mutated = _parse_source(path, source)
     proof = _AuthorityProof(tuple(mutated if original.path == path else original for original in units))
-    call = next(
-        node
-        for node in ast.walk(mutated.tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "materialize_cancelled_permit"
-    )
-    assert not _cancelled_permit_caller_is_proven(mutated, call, proof)
+    for call in _web_permit_calls(mutated).values():
+        assert not _cancelled_permit_caller_is_proven(mutated, call, proof)
 
 
 def test_cancelled_permit_caller_requires_current_hashing_module():
     units = _production_units()
     path = "src/elspeth/web/execution/service.py"
     unit = next(unit for unit in units if unit.path == path)
-    call = next(
-        node
-        for node in ast.walk(unit.tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "materialize_cancelled_permit"
-    )
-    assert _cancelled_permit_caller_is_proven(unit, call, _AuthorityProof(units))
+    proof = _AuthorityProof(units)
+    for name, call in _web_permit_calls(unit).items():
+        assert _cancelled_permit_caller_is_proven(unit, call, proof), name
 
     old = "from elspeth.contracts import hashing"
     assert unit.source.count(old) == 1
     mutated = _parse_source(path, unit.source.replace(old, "from elspeth.core import hashing", 1))
     mutated_units = tuple(mutated if original.path == path else original for original in units)
-    mutated_call = next(
-        node
-        for node in ast.walk(mutated.tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "materialize_cancelled_permit"
+    mutated_proof = _AuthorityProof(mutated_units)
+    for call in _web_permit_calls(mutated).values():
+        assert not _cancelled_permit_caller_is_proven(mutated, call, mutated_proof)
+
+
+def test_failed_web_stage_requires_exact_disposition_and_confirmed_pre_handoff_failure():
+    path = "src/elspeth/web/execution/service.py"
+    unit = _parse_source(path, (_repo_root() / path).read_text())
+    assert {site.symbol for site in scan_production_calls((unit,)) if site.method == "materialize_cancelled_permit"} == set(
+        _web_permit_calls(unit)
     )
-    assert not _cancelled_permit_caller_is_proven(mutated, mutated_call, _AuthorityProof(mutated_units))
+    for before, after in (
+        ("decision.staging != stage.store.authority", "False"),
+        ("decision.binding != stage.store.binding", "False"),
+        ("if decision.mode is not PayloadRunMode.CANCELLED:", "if False:"),
+        ("RecorderFactory(stage.db)", "RecorderFactory(other)"),
+        ("payload_admission=decision,", "payload_admission=other,"),
+        ("root=stage.store.binding.root, permit=permit", "root=stage.store.binding.root, permit=other"),
+        ("pre_effect_guard=session_operation_lease.guard_external_effect", "pre_effect_guard=other"),
+        ("pre_effect_guard=pre_effect_guard", "pre_effect_guard=other"),
+        ("not prepared_start and not handed_to_engine", "not prepared_start"),
+        ("if not failure_confirmed or isinstance(exc, PayloadCommitUnknown):", "if not failure_confirmed:"),
+        (
+            "disposed = _dispose_failed_web_stage(\n                            payload_context,",
+            "disposed = _dispose_failed_web_stage(other,",
+        ),
+        ("from elspeth.contracts.payload_identity import", "from other import"),
+        ("from elspeth.core.payload_ledger.permit import", "from other import"),
+    ):
+        assert before in unit.source, before
+        changed = _parse_source(path, unit.source.replace(before, after))
+        assert not _failed_web_stage_is_proven(changed), before
+    assert _failed_web_stage_is_proven(unit)
 
 
 @pytest.mark.parametrize(
@@ -20342,7 +21079,8 @@ def complete_barrier(self, *, barrier_key: str, consumed_token_ids: Sequence[str
     blocked_predicates = [token_work_items_table.c.run_id == coordination_token.run_id, token_work_items_table.c.barrier_key == barrier_key, token_work_items_table.c.status == TokenWorkStatus.BLOCKED.value]
     if scope_row_id is not None:
         blocked_predicates.append(token_work_items_table.c.row_id == scope_row_id)
-    prepared = self._payloads.prepare_barrier(run_id=run_id, barrier_key=barrier_key, ready=emitted_ready, pending=emitted_pending_sink)
+    with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb='complete_barrier'):
+        prepared = self._payloads.prepare_barrier(run_id=run_id, barrier_key=barrier_key, ready=emitted_ready, pending=emitted_pending_sink)
     with fenced_write(self._engine, coordination_token=coordination_token, verb='complete_barrier') as conn:
         database_now = read_landscape_transaction_time(conn)
         if terminal_outcome_token_ids:
@@ -20454,7 +21192,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='collections.abc', names=[alias(name='Mapping'), alias(name='Sequence')], level=0)",
         "ImportFrom(module='dataclasses', names=[alias(name='dataclass'), alias(name='replace')], level=0)",
         "ImportFrom(module='hashlib', names=[alias(name='sha256')], level=0)",
-        "ImportFrom(module='typing', names=[alias(name='Any'), alias(name='Final')], level=0)",
+        "ImportFrom(module='typing', names=[alias(name='TYPE_CHECKING'), alias(name='Any'), alias(name='Final')], level=0)",
         "ImportFrom(module='sqlalchemy', names=[alias(name='Row'), alias(name='select')], level=0)",
         "ImportFrom(module='sqlalchemy.dialects.postgresql', names=[alias(name='insert', asname='postgresql_insert')], level=0)",
         "ImportFrom(module='sqlalchemy.dialects.sqlite', names=[alias(name='insert', asname='sqlite_insert')], level=0)",
@@ -20464,12 +21202,14 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.contracts.audit_export', names=[alias(name='C'), alias(name='H'), alias(name='final_manifest_identity_payload'), alias(name='hash_final_manifest_identity_payload')], level=0)",
         "ImportFrom(module='elspeth.contracts.coordination', names=[alias(name='DEFAULT_RUN_LIVENESS_WINDOW_SECONDS'), alias(name='CoordinationToken')], level=0)",
         "ImportFrom(module='elspeth.contracts.enums', names=[alias(name='NodeStateStatus'), alias(name='RunStatus')], level=0)",
+        "ImportFrom(module='elspeth.contracts.errors', names=[alias(name='AuditIntegrityError')], level=0)",
         "ImportFrom(module='elspeth.contracts.freeze', names=[alias(name='freeze_fields')], level=0)",
         "ImportFrom(module='elspeth.contracts.hashing', names=[alias(name='canonical_json')], level=0)",
         "ImportFrom(module='elspeth.contracts.sink_effects', names=[alias(name='SINK_EFFECT_PROTOCOL_VERSION'), alias(name='AuditExportSignedManifestInput'), alias(name='AuditExportSigningMode'), alias(name='SinkEffectInputKind'), alias(name='SinkEffectMember'), alias(name='SinkEffectReservationRequest'), alias(name='SinkEffectState')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.bind_budget', names=[alias(name='bind_budget_chunks')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database', names=[alias(name='LandscapeDB')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database_clock', names=[alias(name='read_landscape_transaction_time')], level=0)",
+        "ImportFrom(module='elspeth.core.landscape.execution.result_payloads', names=[alias(name='SinkPayloads')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.model_loaders', names=[alias(name='SinkEffectLoader')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.run_coordination_repository', names=[alias(name='fenced_leader_transaction')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.schema', names=[alias(name='audit_export_snapshots_table'), alias(name='node_states_table'), alias(name='operations_table'), alias(name='rows_table'), alias(name='runs_table'), alias(name='sink_effect_export_snapshots_table'), alias(name='sink_effect_members_table'), alias(name='sink_effect_streams_table'), alias(name='sink_effects_table'), alias(name='tokens_table')], level=0)",
@@ -20506,6 +21246,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.contracts.scheduler', names=[alias(name='BarrierEmission'), alias(name='SchedulerEventType'), alias(name='SourceIngestSpec'), alias(name='TokenWorkItem'), alias(name='TokenWorkStatus')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database', names=[alias(name='Tier1Engine')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database_clock', names=[alias(name='read_landscape_transaction_time')], level=0)",
+        "ImportFrom(module='elspeth.core.landscape.payload_fencing', names=[alias(name='leader_payload_preparation')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.run_coordination_repository', names=[alias(name='fenced_leader_transaction'), alias(name='fenced_member_transaction')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.events', names=[alias(name='SchedulerEventStore')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.leases', names=[alias(name='SchedulerLeaseRepository')], level=0)",
@@ -20553,6 +21294,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.core.landscape.database_clock', names=[alias(name='read_landscape_transaction_time')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.errors', names=[alias(name='LandscapeRecordError')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.execution.batches', names=[alias(name='add_batch_member_guarded')], level=0)",
+        "ImportFrom(module='elspeth.core.landscape.payload_fencing', names=[alias(name='leader_payload_preparation')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.run_coordination_repository', names=[alias(name='fenced_leader_transaction')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.events', names=[alias(name='SchedulerEventRecord'), alias(name='SchedulerEventStore')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.fencing', names=[alias(name='fenced_write'), alias(name='require_coordination_token')], level=0)",
@@ -21297,6 +22039,157 @@ def _run_start_bound_subjects(node: ast.FunctionDef | ast.AsyncFunctionDef, unit
     return frozenset()
 
 
+_PREPARATION_TRANSACTIONS = {
+    # Only the body of the exact independent context. Continue following
+    # the rest of each function, including callbacks and returns after exit.
+    (f"{_LANDSCAPE_PREFIX}scheduler/leases.py", "SchedulerLeaseRepository._prepare_candidate"): (
+        "read_only_connection",
+        "06b9725a99c3f4d3262b1a90712b086bd0a6c676895a5e70fb331d7f59de8b3a",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._check_hold"): (
+        "read_only_connection",
+        "d05d48b08e105cc05e51869e14e86c292bd06fb9f14d5caeb2543c35d4ae8a1f",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._unheld"): (
+        "_transaction",
+        "51fa5c54f4ddd98889dc7ac904f3e08ea3e15aecbc27da7c9f8a35aa41824ac9",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check_pin"): (
+        "_transaction",
+        "987be93c6ec05c21784d2d252d5f812f8e6076dcd81c2d4363455767163f91ae",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._claim"): (
+        "durable_transaction",
+        "ea7b20541dec6f2da29db3424a326f1ef329c44a1a10ac0b7715393a2397123c",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._abort"): (
+        "durable_transaction",
+        "50771541d9727e6ba52ecc1902f1d5ff7f4e1bb5b174c1b8d441dba13b480ce3",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._seal"): (
+        "durable_transaction",
+        "523fd27d88fe1b2a8a0502709650039c18c9825e996ece98f4b56a0269091d25",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._record_miss"): (
+        "durable_transaction",
+        "11876e4a37c74131cb81e5d81ef668020654392e44472426b95944a84473f6ba",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}rejections.py", "record_rejection"): (
+        "durable_transaction",
+        "ab474e7ea03f50bbf8c2144cb0a8ea3a84991e70d2a549f8cb75933e0abae748",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadContext.stage"): (
+        "durable_transaction",
+        "d9221b86adca633834959bc3751c29a008715f4fb50985fa7c35f32e7633a132",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadContext.retire_staging"): (
+        "durable_transaction",
+        "a65f2b2d28ee47186181143613508070a057bac8aeee42c75ab8ca2676fdf6f7",
+    ),
+}
+
+
+def _owned_preparation_block(context: ast.With, resolver: _Resolver) -> bool:
+    recipe = _PREPARATION_TRANSACTIONS.get((resolver.unit.path, _symbol(context)))
+    if recipe is None:
+        return False
+    owner = _owner_function(context)
+    method, digest = recipe
+    item = context.items[-1]
+    call = item.context_expr
+    if (
+        owner is None
+        or not isinstance(call, ast.Call)
+        or _call_name(call) != method
+        or _dotted_name(item.optional_vars) != "conn"
+        or hashlib.sha256(_finalization_recipe_dump(owner).encode()).hexdigest() != digest
+    ):
+        return False
+    if method == "read_only_connection":
+        return ast.unparse(call) in {"self.db.read_only_connection()", "payloads.store.db.read_only_connection()"}
+    dependencies = {
+        "durable_transaction": "elspeth.core.payload_ledger.durability.durable_transaction",
+        "_transaction": "elspeth.core.payload_ledger.arbitration._transaction",
+        "partial": "functools.partial",
+    }
+    return all(
+        resolver.qualified_name(node, use=node) == dependencies[node.id]
+        for node in _walk_same_scope(owner)
+        if isinstance(node, ast.Name) and node.id in dependencies
+    )
+
+
+def _preparation_callback(node: ast.Call, argument: ast.expr, resolver: _Resolver) -> bool:
+    """Authorize only the exact partial consumed by the reviewed independent durable write."""
+    if not node.args or node.args[0] is not argument or resolver.qualified_name(node.func, use=node) != "functools.partial":
+        return False
+    owner = _owner_function(node)
+    return owner is not None and any(
+        isinstance(block, ast.With) and _owned_preparation_block(block, resolver) for block in _walk_same_scope(owner)
+    )
+
+
+def test_payload_preparation_proves_only_the_reviewed_private_transactions() -> None:
+    """Discovery and publication use their own transactions before the business verb enters its fence."""
+    paths = [f"{_PAYLOAD_LEDGER_PREFIX}{name}.py" for name in ("store", "runtime", "rejections")]
+    paths.append(f"{_LANDSCAPE_PREFIX}scheduler/leases.py")
+    observed = set()
+    for path in paths:
+        unit = _parse_source(path, (_repo_root() / path).read_text(encoding="utf-8"))
+        for (key, symbol), owner in _function_index((unit,)).items():
+            if (key, symbol) not in _PREPARATION_TRANSACTIONS:
+                continue
+            observed.add((key, symbol))
+            resolver = _resolver_for_unit(unit)
+            contexts = [node for node in _walk_same_scope(owner) if isinstance(node, ast.With) and _owned_preparation_block(node, resolver)]
+            assert contexts, symbol
+            opener = contexts[0].items[-1].context_expr
+            assert isinstance(opener, ast.Call)
+            old = _call_name(opener)
+            changed = _parse_source(path, unit.source.replace(f"{old}(", "other("))
+            assert not any(
+                _owned_preparation_block(node, _resolver_for_unit(changed))
+                for node in ast.walk(changed.tree)
+                if isinstance(node, ast.With) and _symbol(node) == symbol
+            ), symbol
+    assert observed == set(_PREPARATION_TRANSACTIONS)
+
+
+def test_arbitration_transaction_callback_requires_exact_local_partial_and_consumer() -> None:
+    measured = set()
+    # Resolve the nominal class checks in the callers as well as the
+    # transaction callback (ArbitrationLimits and LandscapeDB).
+    owners = tuple(
+        _parse_source(path, (_repo_root() / path).read_text(encoding="utf-8"))
+        for path in (_PAYLOAD_ARBITRATION_PATH, f"{_LANDSCAPE_PREFIX}database.py")
+    )
+    for name in ("store", "runtime", "rejections"):
+        path = f"{_PAYLOAD_LEDGER_PREFIX}{name}.py"
+        source = (_repo_root() / path).read_text(encoding="utf-8")
+        unit = _parse_source(path, source)
+        callbacks = [
+            node
+            for node in ast.walk(unit.tree)
+            if isinstance(node, ast.Call) and _call_name(node) == "partial" and node.args and _dotted_name(node.args[0]) == "_transaction"
+        ]
+        assert callbacks, name
+        assert not _deadline_dependency_mutation_violations((*owners, unit), _DEADLINE_REGISTRY_NAMESPACES)
+        measured.update(_symbol(node) for node in callbacks)
+        for before, after in (
+            ("partial(_transaction,", "partial(_transaction, other,"),
+            ("from functools import", "from foreign import"),
+            ("durable_transaction(", "other("),
+        ):
+            assert before in source
+            changed = _parse_source(path, source.replace(before, after))
+            findings = _deadline_dependency_mutation_violations((*owners, changed), _DEADLINE_REGISTRY_NAMESPACES)
+            assert all(f"deadline-dependency opaque callback escape: {path}:{node.lineno}" in findings for node in callbacks), (
+                name,
+                before,
+            )
+    assert measured == {"record_rejection", "LedgerStore._record_miss", "RunPayloadContext.stage", "RunPayloadContext.retire_staging"}
+
+
 def _pre_admission_helper_effect_violations(units: tuple[SourceUnit, ...]) -> tuple[str, ...]:
     """Do not hide clock reads before admission.
 
@@ -21308,8 +22201,18 @@ def _pre_admission_helper_effect_violations(units: tuple[SourceUnit, ...]) -> tu
     proof = _AuthorityProof(units)
     memo: dict[int, bool] = {}
     established = _proven_coordination_deadline_writers(units)
+    independent: dict[ast.With, bool] = {}
 
     def executes_database(call, resolver, seen):
+        if (resolver.unit.path, _symbol(call)) in _PREPARATION_TRANSACTIONS:
+            for block in _ancestors(call):
+                if isinstance(block, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    break
+                if isinstance(block, ast.With) and any(_is_descendant(call, stmt) for stmt in block.body):
+                    if block not in independent:
+                        independent[block] = _owned_preparation_block(block, resolver)
+                    if independent[block]:
+                        return False
         if resolver.qualified_name(call.func, use=call) in {
             _FRESH_CLOCK,
             "elspeth.core.landscape.database_clock.read_landscape_transaction_time",
@@ -21466,6 +22369,16 @@ def _transaction_order_violations(
     ) in _proven_coordination_deadline_writers(unit_list)
     index = _function_index(unit_list)
     dml_symbols = {(site.path, site.symbol) for site in dml}
+    ledger_writers: frozenset[tuple[str, str]] = frozenset()
+    if any(
+        site.path.startswith(_PAYLOAD_LEDGER_PREFIX)
+        and site.table in _PAYLOAD_LEDGER_TABLES
+        and (site.path, site.symbol) not in _PAYLOAD_PROVISIONING_WRITERS
+        for site in dml
+    ):
+        from tests.unit.architecture._payload_transaction_owners import proven_ledger_writers
+
+        ledger_writers = proven_ledger_writers(unit_list, dml)
     # Each fence's OWN first statement. These are the fence, not a payload
     # writer reached through one, so they cannot be required to run inside a
     # fence without demanding that a fence fence itself. One entry per fence,
@@ -21600,8 +22513,11 @@ def _transaction_order_violations(
             for child in _walk_same_scope(caller)
             if isinstance(child, (ast.With, ast.AsyncWith))
             for item in child.items
-            if isinstance(item.context_expr, ast.Call)
-            and caller_resolver.qualified_name(item.context_expr.func, use=item.context_expr) == _BEGIN_WRITE_QUALIFIED
+            if (
+                isinstance(item.context_expr, ast.Call)
+                and caller_resolver.qualified_name(item.context_expr.func, use=item.context_expr) == _BEGIN_WRITE_QUALIFIED
+            )
+            or (isinstance(item.context_expr, ast.IfExp) and _refusal_opener_is_proven(unit_list))
         ]
         if len(transactions) != 1 or not isinstance(transactions[0][1].optional_vars, ast.Name):
             return f"{edge.classification} caller must open exactly one begin_write transaction bound to a name"
@@ -21716,6 +22632,13 @@ def _transaction_order_violations(
             (_FENCE_REFUSAL_EVIDENCE_EDGE.helper_path, _FENCE_REFUSAL_EVIDENCE_EDGE.helper_symbol),
         ):
             return evidence_edge_violation(helper_key, caller_key)
+        if (caller_key, helper_key) == (
+            (_PAYLOAD_RETIREMENT_PATH, "retire_on"),
+            (_PAYLOAD_RETIREMENT_PATH, "_mark"),
+        ):
+            # retire_on calls _mark after the terminal-seat or non-RUN
+            # holder lock. The caller proof follows it out to the executor.
+            return None if _retirement_writer_is_proven(unit_list) else "lacks the exact retirement transaction"
         if caller_key in helper_keys:
             return helper_caller_edge_violation(helper_key, caller_key, stack)
         return fenced_owner_edge_violation(helper_key, caller_key)
@@ -21764,6 +22687,16 @@ def _transaction_order_violations(
             reason = _non_run_writer_connection_violation(node)
             if reason is not None:
                 violations.append(f"{path}:{symbol} {reason}")
+            continue
+        # The ledger graph proves private transaction owners and all
+        # forwarding routes. A business-table write still needs its own
+        # run authority, including the terminal retirement mark below.
+        if (
+            path.startswith(_PAYLOAD_LEDGER_PREFIX)
+            and (path, symbol) in ledger_writers
+            and (path, symbol) != (_PAYLOAD_RETIREMENT_PATH, "_mark")
+            and all(site.table in _PAYLOAD_LEDGER_TABLES for site in dml if (site.path, site.symbol) == (path, symbol))
+        ):
             continue
         if (path, symbol) in _NON_RUN_DML_WRITERS:
             reason = _non_run_writer_violation(node, dml)
@@ -25362,6 +26295,9 @@ def test_target_lock_refuses_connection_callable_alias_escape(action):
             "def _serialize_record(record: JournalRecord) -> str:\n        unknown_callback(record)",
         ),
         ("database", "_install_commit_guards(self._engine)", "pass"),
+        ("database", "WRITE_INTENT_OPTION: True", "WRITE_INTENT_OPTION: False"),
+        ("database", "sqlite_busy_timeout_ms=sqlite_busy_timeout_ms", "sqlite_busy_timeout_ms=None"),
+        ("database", "_begin_sqlite_write(conn, sqlite_busy_timeout_ms)", "_begin_sqlite_write(other, sqlite_busy_timeout_ms)"),
         (
             "database",
             "_install_commit_guards(engine)\n            cls._verify_sqlite_pragmas",
@@ -26454,6 +27390,24 @@ def test_subordinate_helper_must_use_and_receive_the_exact_guarded_connection() 
     assert any("subordinate run subject is not exact caller token.run_id" in item for item in wrong_run_violations)
 
 
+def test_subordinate_helper_resolution_separates_the_local_session_cleanup_from_ledger_release() -> None:
+    root = _repo_root()
+    session = _read_source(root / "src/elspeth/web/sessions/locking.py", anchor=root)
+    pins = _read_source(root / f"{_PAYLOAD_LEDGER_PREFIX}pins.py", anchor=root)
+    dml = scan_dml_identities((pins,))
+    assert any(s.symbol == "_release" for s in dml)
+    assert not _subordinate_helper_resolution_violations((session, pins), dml)
+    for before, after in (
+        ("def _release(_conn: Connection)", "def other(_conn: Connection)"),
+        ("        _release(_conn)", "        _release = other\n        _release(_conn)"),
+        ("            _release(conn)", "            _release(other)"),
+    ):
+        assert before in session.source
+        changed = _parse_source(session.path, session.source.replace(before, after))
+        violations = _subordinate_helper_resolution_violations((changed, pins), dml)
+        assert any("ambiguous subordinate helper ['_release']" in v for v in violations)
+
+
 def test_subordinate_helper_resolution_rejects_duplicates_without_conflating_unrelated_terminals() -> None:
     unit = _parse_source(
         "src/elspeth/core/landscape/helper_identity.py",
@@ -26715,7 +27669,7 @@ def test_authority_establishment_edges_require_exact_cardinality_and_subjects() 
         "    def _acquire_resume_leadership(self, snapshot, window_seconds):\n"
         "        snapshot.run_id = evil\n"
         "        snapshot.factory.run_coordination.acquire_run_leadership("
-        "run_id=snapshot.run_id, worker_id=snapshot.worker_id, window_seconds=window_seconds, entry_point='resume')\n",
+        "run_id=snapshot.run_id, worker_id=snapshot.worker_id, window_seconds=window_seconds, entry_point='resume', payload_binding=snapshot.payload_binding)\n",
     )
     rebound_config = _parse_source(
         "src/elspeth/engine/orchestrator/join_admission.py",
@@ -26734,7 +27688,7 @@ def test_authority_establishment_edges_require_exact_cardinality_and_subjects() 
         "    def _acquire_resume_leadership(self, snapshot, window_seconds):\n"
         "        object.__setattr__(snapshot, 'run_id', evil)\n"
         "        snapshot.factory.run_coordination.acquire_run_leadership("
-        "run_id=snapshot.run_id, worker_id=snapshot.worker_id, window_seconds=window_seconds, entry_point='resume')\n",
+        "run_id=snapshot.run_id, worker_id=snapshot.worker_id, window_seconds=window_seconds, entry_point='resume', payload_binding=snapshot.payload_binding)\n",
     )
     assert any(
         "authority-establishment subject is rebound" in item
@@ -26748,7 +27702,7 @@ def test_authority_establishment_edges_require_exact_cardinality_and_subjects() 
         "        alias = snapshot\n"
         "        alias.run_id = evil\n"
         "        snapshot.factory.run_coordination.acquire_run_leadership("
-        "run_id=snapshot.run_id, worker_id=snapshot.worker_id, window_seconds=window_seconds, entry_point='resume')\n",
+        "run_id=snapshot.run_id, worker_id=snapshot.worker_id, window_seconds=window_seconds, entry_point='resume', payload_binding=snapshot.payload_binding)\n",
     )
     assert any(
         "authority-establishment subject is rebound" in item for item in _coordination_caller_authority_violations([alias_rebound_snapshot])
@@ -26760,7 +27714,7 @@ def test_authority_establishment_edges_require_exact_cardinality_and_subjects() 
         "    def _acquire_resume_leadership(self, snapshot, window_seconds):\n"
         "        for _ in range(2):\n"
         "            snapshot.factory.run_coordination.acquire_run_leadership("
-        "run_id=snapshot.run_id, worker_id=snapshot.worker_id, window_seconds=window_seconds, entry_point='resume')\n",
+        "run_id=snapshot.run_id, worker_id=snapshot.worker_id, window_seconds=window_seconds, entry_point='resume', payload_binding=snapshot.payload_binding)\n",
     )
     assert any(
         "authority-establishment call is runtime-repeating" in item
@@ -26919,7 +27873,7 @@ def test_reopen_establishment_model_rejects_dead_and_mapping_rebound_subjects() 
         "    def _acquire_resume_leadership(self, snapshot, window_seconds):\n"
         "        if False:\n"
         "            snapshot.factory.run_coordination.acquire_run_leadership("
-        "run_id=snapshot.run_id, worker_id=snapshot.worker_id, window_seconds=window_seconds, entry_point='resume')\n",
+        "run_id=snapshot.run_id, worker_id=snapshot.worker_id, window_seconds=window_seconds, entry_point='resume', payload_binding=snapshot.payload_binding)\n",
     )
     assert any("statically unreachable" in item for item in _coordination_caller_authority_violations([dead]))
 
@@ -26929,7 +27883,7 @@ def test_reopen_establishment_model_rejects_dead_and_mapping_rebound_subjects() 
         "    def _acquire_resume_leadership(self, snapshot, window_seconds):\n"
         "        snapshot.__dict__['run_id'] = evil\n"
         "        snapshot.factory.run_coordination.acquire_run_leadership("
-        "run_id=snapshot.run_id, worker_id=snapshot.worker_id, window_seconds=window_seconds, entry_point='resume')\n",
+        "run_id=snapshot.run_id, worker_id=snapshot.worker_id, window_seconds=window_seconds, entry_point='resume', payload_binding=snapshot.payload_binding)\n",
     )
     assert any("subject is rebound" in item for item in _coordination_caller_authority_violations([mapping_rebound]))
 
@@ -27270,6 +28224,21 @@ def test_reserve_annotation_reference_keeps_runtime_expressions(deferred_annotat
     assert names == expected
 
 
+def test_required_work_reserve_checks_the_shared_import_consumers() -> None:
+    sources = {path: (_repo_root() / path).read_text(encoding="utf-8") for path in _reserve_FULL_SOURCE_PATHS}
+    assert not _reserve_full_source_failures(sources)
+    for name, before, after in (
+        ("protocol", "shared_import: ImportRecord | None = None", "shared_import: object | None = None"),
+        ("service", "shared_import=shared_import", "shared_import=None"),
+        ("service", "publish_import_on(conn, session_id=sid,", "publish_import_on(other, session_id=sid,"),
+        ("service", "visible_session()", "True"),
+    ):
+        path = f"src/elspeth/web/sessions/{name}.py"
+        assert before in sources[path]
+        changed = sources | {path: sources[path].replace(before, after, 1)}
+        assert _reserve_full_source_failures(changed) == ["full source changed " + path]
+
+
 @pytest.mark.landscape_long_run
 def test_required_work_reserve_admission_on_actual_sources() -> None:
     result = _reserve_run(_production_units())
@@ -27514,6 +28483,11 @@ def test_payload_engine_writer_requires_idle_handle_and_fresh_confirmation() -> 
     assert not _payload_transaction_calls(_parse_source(f"{_PAYLOAD_LEDGER_PREFIX}other.py", source))
     for before, after in (
         ("return begin_write(engine)", "return begin_write(other)"),
+        ("if reserved is not None or type(arbitration) is not ArbitrationScope:", "if False:"),
+        ("partial(arbitration.coordination_transaction, engine),", "partial(arbitration.coordination_transaction, other),"),
+        ("partial(arbitration.coordination_transaction, engine, read_only=True)", "partial(arbitration.coordination_transaction, engine)"),
+        ("db.read_only_connection, confirm, pair_budget=True", "db.read_only_connection, confirm, pair_budget=False"),
+        ("reader = confirmation_reader(conn, reader)", "pass"),
         ("or conn.engine is not engine", "or False"),
         ("or conn.get_transaction() is not None", "or False"),
         ("or _driver_busy(conn)", "or False"),
@@ -27547,22 +28521,30 @@ def test_payload_arbitration_opener_and_settings_require_the_guarded_transaction
     live = _parse_source(path, source)
     assert not _raw_write_surface_violations((live,))
     assert not _unknown_or_raw_execution_violations((live,))
-    assert len(_payload_transaction_calls(live)) == 4
+    assert len(_payload_transaction_calls(live)) == 5
     assert not _payload_transaction_calls(_parse_source(f"{_PAYLOAD_LEDGER_PREFIX}copy.py", source))
     for before, after in (
         ("context = db.write_connection()", "context = other.write_connection()"),
         ("context = db.write_connection()", "context = db.write_connection()\n            db.write_connection()"),
-        ("WRITE_INTENT_OPTION: True", "WRITE_INTENT_OPTION: False"),
+        ("sqlite_busy_timeout_ms=lambda: min(limits.lock_timeout_ms, _remaining_ms(deadline))", "sqlite_busy_timeout_ms=None"),
+        ("sqlite_busy_timeout(conn, lambda: min(limits.lock_timeout_ms, _remaining_ms(deadline)))", "nullcontext()"),
         ("_set_local(conn, limits, deadline)", "_set_local(other, limits, deadline)"),
         ("if actual !=", "if actual =="),
-        ("if type(value) is not int", "if False"),
+        ("from elspeth.contracts.payload_policy import ArbitrationLimits", "from foreign import ArbitrationLimits"),
         ("statement - 1", "statement + 1"),
         ("SET LOCAL lock_timeout", "SET lock_timeout"),
         ("'{statement}ms'", "'{lock}ms'"),
         ("'{idle}ms'", "'{request}ms'"),
         ("_owner.active is not self", "False"),
+        ("engine is not self.db.engine or self.lock_report.mode is not LockMode.EXCLUSIVE", "False"),
+        ("self.limits, self.deadline, read_only=read_only", "self.limits, self.deadline, read_only=True"),
+        ("self.recheck_on(conn)", "self.recheck_on(other)"),
+        ("if conn.engine is not self.db.engine:", "if False:"),
         ("recheck_payload_binding(conn, self.binding)", "recheck_payload_binding(other, self.binding)"),
-        ("yield conn\n            body_done", "yield other\n            body_done"),
+        ("yield conn\n            if read_only:", "yield other\n            if read_only:"),
+        ("budget.db.engine is not writer.engine", "False"),
+        ("_ConfirmationBudget(db, limits, deadline)", "_ConfirmationBudget(other, limits, deadline)"),
+        ("return budget.reader", "return ordinary"),
     ):
         assert source.count(before) == 1
         changed = _parse_source(path, source.replace(before, after))
@@ -27614,7 +28596,8 @@ def test_payload_member_read_requires_both_pages_to_be_the_same_select() -> None
 def test_payload_mismatch_witness_requires_six_closed_selects_and_the_same_consumer() -> None:
     path = f"{_PAYLOAD_LEDGER_PREFIX}protection.py"
     source = (_repo_root() / path).read_text(encoding="utf-8")
-    assert not _unknown_or_raw_execution_violations((_parse_source(path, source),))
+    violations = _unknown_or_raw_execution_violations((_parse_source(path, source),))
+    assert not violations, violations
     for before, after in (
         ("missing = (\n        select(a.attempt_id)", "missing = (\n        attempts.delete()"),
         ("orphan = (\n        select(c.attempt_id)", "orphan = (\n        claims.delete()"),
@@ -27623,6 +28606,9 @@ def test_payload_mismatch_witness_requires_six_closed_selects_and_the_same_consu
         ("pinned = (\n        select(m.pin_id)", "pinned = (\n        pins.update()"),
         ("granted = (\n        select(g.holder_id)", "granted = (\n        grants.delete()"),
         ("_Probe(ProtectionSource.CLAIM, orphan,", "_Probe(ProtectionSource.CLAIM, other,"),
+        ("_attempt_mismatch(ns, sha256, incarnation, receipt)", "_attempt_mismatch(ns, sha256, incarnation, None)"),
+        ("_projection_mismatch(ns, sha256, incarnation)", "_projection_mismatch(ns, sha256, other)"),
+        ("or_(*(probe.query.exists() for probe in probes))", "or_(*(probe.query.exists() for probe in supplied))"),
         ("for probe in probes:\n            witness", "for probe in supplied:\n            witness"),
         ("probe.first_on(conn)", "probe.first_on(other)"),
         ("self.query.add_columns(*columns)", "self.query.add_columns(grants.delete())"),
@@ -27666,11 +28652,15 @@ def test_payload_retirement_read_requires_the_resolved_compound_select_and_each_
         (path, "from elspeth.core.landscape.reproducibility import", "from another.module import"),
         (path, "critical.limit(1)", "supplied.limit(1)"),
         (path, "deleted_refs=(candidate.sha256,)", "deleted_refs=(runs.delete(),)"),
-        (helper, "select(rows_table.c.row_id)", "rows_table.delete()"),
+        (
+            helper,
+            "select(rows_table.c.row_id, literal(rows_table.name), literal(rows_table.c.source_data_ref.name), rows_table.c.source_data_ref)",
+            "rows_table.delete()",
+        ),
         (helper, "return state_call_query, operation_call_query", "return state_call_query, supplied"),
         (helper, "response_ref_condition=calls_table.c.response_ref.in_(deleted_refs)", "response_ref_condition=calls_table.delete()"),
         (helper, "source_rows_query,\n        token_payload_query,", "source_rows_query,\n        runs_table.update(),"),
-        (helper, "from sqlalchemy import ColumnElement, CompoundSelect, select, union", "from other import select, union"),
+        (helper, "from sqlalchemy import ColumnElement, CompoundSelect, literal, select, union", "from other import select, union"),
     ):
         assert sources[key].count(before) == 1
         changed = sources | {key: sources[key].replace(before, after)}
@@ -27680,13 +28670,13 @@ def test_payload_retirement_read_requires_the_resolved_compound_select_and_each_
 def _payload_retirement_mark_is_proven(sources: Mapping[str, str]) -> bool:
     """Bind the conditional seat, header and holder locks through the single same-transaction mark.
 
-    This is the local part of the proof. Keep the caller and transaction
-    gates independent until the durable retirement caller is present.
+    This local proof is a prerequisite for the executor and transaction checks.
     """
-    retirement = f"{_PAYLOAD_LEDGER_PREFIX}retirement.py"
+    retirement = _PAYLOAD_RETIREMENT_PATH
+    authority = f"{_PAYLOAD_LEDGER_PREFIX}authority.py"
     reviewed = {
-        f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "7f8a3689e366ec3d468e687daa0712037f83128da3c03acbd725d0f146fe321d",
-        retirement: "e909480a7ab88dfaf9e7e528a4ce5e49d006c1c594e3baac118d5fd291bb53b1",
+        authority: _FINALIZATION_PAYLOAD_MODULES[authority],
+        retirement: "c2b25ad741c949f2c5ee7ea2ae16cf60dd52e703c1dfa4f9356309fb339dbda5",
     }
     if not reviewed.keys() <= sources.keys():
         return False
@@ -27704,8 +28694,49 @@ def _payload_retirement_mark_is_proven(sources: Mapping[str, str]) -> bool:
     )
 
 
+@cache
+def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
+    """Bind the only cross-owner UPDATE to its terminal-seat and durable disposition graph.
+
+    The executor groups by holder, acquires the observed terminal subject,
+    binds the exact scoped fence, confirms on a fresh reader and releases on
+    both the success and failure paths. Its alternative opener takes the
+    holder lock before the namespace and cannot mark a RUN without a token.
+    """
+    required = {_PAYLOAD_EXECUTOR_PATH, _PAYLOAD_RETIREMENT_PATH, _RUN_COORDINATION_PATH}
+    selected = [unit for unit in units if unit.path in required]
+    if Counter(u.path for u in selected) != Counter(required):
+        return False
+    executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
+    if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
+        "7b50af66e5e69c4ec78c35aa9ab939c1661a832ba4702e5f2b88b571fbc4cffb"
+    ):
+        return False
+    if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):
+        return False
+    index = _function_index(tuple(selected))
+    release = index.get((_RUN_COORDINATION_PATH, "RunCoordinationRepository.release_seat"))
+    if release is None or hashlib.sha256(_finalization_recipe_dump(release).encode()).hexdigest() != (
+        "af6ba16b374640d07019d1f7587e02c6ecd4ec2544c9ce8656feaab7bbb52007"
+    ):
+        return False
+    calls = Counter(
+        (unit.path, _symbol(call), _resolved_callable_name(call.func, _resolver_for_unit(unit), use=call))
+        for unit in units
+        if "retire_on" in unit.source
+        for call in ast.walk(unit.tree)
+        if isinstance(call, ast.Call) and _resolved_callable_name(call.func, _resolver_for_unit(unit), use=call) == "retire_on"
+    )
+    if calls != Counter({(_PAYLOAD_EXECUTOR_PATH, "_Batch._retire_member", "retire_on"): 1}):
+        return False
+    return _payload_retirement_mark_is_proven({unit.path: unit.source for unit in units}) and (
+        _RUN_COORDINATION_PATH,
+        "RunCoordinationRepository.acquire_reconciliation_leadership",
+    ) in _proven_coordination_deadline_writers(units)
+
+
 def test_payload_retirement_mark_requires_all_local_authority_checks() -> None:
-    """Check the mark itself without giving an unwired caller transaction authority."""
+    """Check the local decision separately from the caller's transaction."""
     retirement = f"{_PAYLOAD_LEDGER_PREFIX}retirement.py"
     authority = f"{_PAYLOAD_LEDGER_PREFIX}authority.py"
     sources = {path: (_repo_root() / path).read_text(encoding="utf-8") for path in (retirement, authority)}
@@ -27716,7 +28747,7 @@ def test_payload_retirement_mark_requires_all_local_authority_checks() -> None:
         (authority, "seat.leader_worker_id == token.worker_id", "seat.leader_worker_id == other.worker_id"),
         (authority, "seat.leader_epoch == token.leader_epoch", "seat.leader_epoch == other.leader_epoch"),
         (authority, 'worker.role == "leader"', 'worker.role == "follower"'),
-        (authority, 'worker.status == "active"', 'worker.status == "departed"'),
+        (authority, 'worker.role == "leader", worker.status == "active"', 'worker.role == "leader", worker.status == "departed"'),
         (retirement, "or token.run_id != key.holder_id", "or False"),
         (retirement, "or not has_issued_deadline(conn, key=_leader_deadline_key(token))", "or False"),
         (retirement, "_lock_leader(conn, token)", "_lock_leader(other, token)"),
@@ -27739,6 +28770,89 @@ def test_payload_retirement_mark_requires_all_local_authority_checks() -> None:
         assert sources[path].count(before) == 1, before
         changed = sources | {path: sources[path].replace(before, after)}
         assert not _payload_retirement_mark_is_proven(changed), before
+
+
+def test_purge_executor_acquires_and_releases_its_terminal_seat_and_rechecks_the_exact_retirement(finalization_source_units):
+    executor = f"{_PAYLOAD_LEDGER_PREFIX}executor.py"
+    retirement = f"{_PAYLOAD_LEDGER_PREFIX}retirement.py"
+    units = (*finalization_source_units, *(_parse_source(path, (_repo_root() / path).read_text()) for path in (executor, retirement)))
+    unit = units[-2]
+    assert {(c.symbol, c.method) for c in scan_coordination_production_calls((unit,))} == {
+        ("_Batch._retire", "acquire_reconciliation_leadership"),
+        ("_Batch._release", "release_seat"),
+    }
+    assert _retirement_writer_is_proven(units)
+    (mark,) = [site for site in scan_dml_identities((units[-1],)) if site.symbol == "_mark"]
+    assert not _payload_ledger_authority_violations(units, (mark,))
+    assert _payload_ledger_authority_violations(units, (mark, mark))
+    assert _payload_ledger_authority_violations(units[:-1], (mark,))
+    assert not any("_mark outside Landscape DML" in row for row in _raw_write_surface_violations(units))
+    assert any("_mark outside Landscape DML" in row for row in _raw_write_surface_violations((units[-1],)))
+    assert not _retirement_writer_is_proven(units[:-1])
+    assert not _retirement_writer_is_proven((*units, unit))
+    assert not _retirement_writer_is_proven(tuple(u for u in units if u.path != _PAYLOAD_ARBITRATION_PATH))
+    assert not _retirement_writer_is_proven((*units, _parse_source("src/elspeth/engine/other.py", "retirement.retire_on(other)")))
+    for before, after in (
+        ("scope = self.scope", "scope = other"),
+        ("cutoff=self.cutoff, after=self.cursor.retirement", "cutoff=other, after=self.cursor.retirement"),
+        ("self.coordinator = RunCoordinationRepository(self.db.engine)", "self.coordinator = other"),
+        ("worker_id=mint_worker_id(run_id)", "worker_id=mint_worker_id(other)"),
+        ("expected_status=first.status", "expected_status=other"),
+        ("payload_binding=self.binding", "payload_binding=other"),
+        ("if first.status is not None:", "if False:"),
+        ("self._retire_member(candidate)", "self._retire_member(first)"),
+        ("self._release(scope)", "pass"),
+        ("self.coordinator.release_seat(token=self.seat, arbitration=scope)", "self.coordinator.release_seat(token=other)"),
+        ("self.seat = None", "pass"),
+        ("token = self.seat", "token = None"),
+        ("before_binding=lock_holder", "before_binding=None"),
+        ('verb="retire_payload"', 'verb="other"'),
+        ("arbitration=self.scope", "arbitration=None"),
+        ("transaction=opener", "transaction=other"),
+        ("retirement.matches_retirement_on(conn, receipt)", "True"),
+        ("retirement.retire_on(", "foreign("),
+        ("proof.drain.issuance != pending", "False"),
+        ("proof.exit.epoch != previous.epoch", "False"),
+        ("proof.drain.receipt_id == proof.exit.receipt_id", "False"),
+        ("proof.drain.exit_receipt_id != proof.exit.receipt_id", "False"),
+        ("supervisor.proof_for(pending)", "supervisor.proof_for(other)"),
+        ("issuance._permit_key(pending)", "issuance._permit_key(other)"),
+        ("if state != PayloadPermitState.ISSUING:", "if False:"),
+        ("self._quarantine_on(conn, previous.member.work_id)", "False"),
+        ("issuance.pending_issuance_on(conn, self.binding, previous) != pending", "False"),
+        (
+            "issuance.transfer_on(conn, self.binding, previous, issuer.epoch, proof=proof)",
+            "issuance.transfer_on(conn, self.binding, previous, issuer.epoch)",
+        ),
+        ("issuance.confirm_transfer_on(conn, successor, proof=proof)", "True"),
+        ("if not self._confirm_transfer(successor, proof):", "if False:"),
+        ("issuance.confirm_reservation_on(conn, item) for item in reserved", "True for item in reserved"),
+        ("r.disposition_id == close_id", "True"),
+        ("self.qualification.qualify(scope)", "other"),
+        ("LockMode.EXCLUSIVE", "LockMode.SHARED"),
+        ("from functools import partial", "from foreign import partial"),
+    ):
+        assert before in unit.source, before
+        changed = _parse_source(executor, unit.source.replace(before, after))
+        assert not _retirement_writer_is_proven((*units[:-2], changed, units[-1])), before
+
+
+def test_payload_acquisition_refusal_event_requires_the_exact_wrapped_leader():
+    path = f"{_LANDSCAPE_PREFIX}payload_fencing.py"
+    units = tuple(_parse_source(key, (_repo_root() / key).read_text()) for key in (path, _RUN_COORDINATION_PATH, _PAYLOAD_ARBITRATION_PATH))
+    assert not _internal_coordination_authority_violations(units)
+    for before, after in (
+        ('lost.verb != "payload_acquisition"', "False"),
+        ("lost.run_id != coordination_token.run_id", "False"),
+        ("lost.worker_id != coordination_token.worker_id", "False"),
+        ("lost.leader_epoch != coordination_token.leader_epoch", "False"),
+        ("RunCoordinationRepository(engine)", "RunCoordinationRepository(other)"),
+        ("leader_epoch=lost.leader_epoch", "leader_epoch=1"),
+        ("verb=verb, now=now()", "verb=other, now=now()"),
+    ):
+        assert before in units[0].source
+        changed = _parse_source(path, units[0].source.replace(before, after))
+        assert any("record_fence_refusal" in row for row in _internal_coordination_authority_violations((changed, *units[1:]))), before
 
 
 def test_payload_ledger_cannot_append_journal_receipts() -> None:
@@ -29207,8 +30321,7 @@ def test_actual_lifecycle_release_calls_have_proven_authority():
     units = _production_units()
     expected = {
         "src/elspeth/engine/orchestrator/run_lifecycle.py": {
-            "RunLifecycleCoordinator.initialize_database_phase": 1,
-            "RunLifecycleCoordinator.run": 1,
+            "RunLifecycleCoordinator._release_startup_seat": 1,
         },
         "src/elspeth/engine/orchestrator/resume.py": {"ResumeCoordinator.reconstruct_resume_state": 1},
         "src/elspeth/engine/orchestrator/run_finalization.py": {"RunFinalization.release": 1},
@@ -29231,6 +30344,28 @@ def test_actual_lifecycle_release_calls_have_proven_authority():
         ]
         assert Counter(_symbol(call) for call in calls) == owners
         resolver = _resolver_for_unit(unit)
+        if path == "src/elspeth/engine/orchestrator/run_lifecycle.py":
+            startup = [
+                node
+                for node in ast.walk(unit.tree)
+                if isinstance(node, ast.Call)
+                and (
+                    _dotted_name(node.func) == "self._release_startup_seat"
+                    or any(_dotted_name(arg) == "self._release_startup_seat" for arg in node.args)
+                )
+            ]
+            assert Counter((_symbol(call), ast.unparse(call)) for call in startup) == Counter(
+                {
+                    (
+                        "RunLifecycleCoordinator.initialize_database_phase",
+                        "self._release_startup_seat(header_factory, coordination_token)",
+                    ): 1,
+                    ("RunLifecycleCoordinator.run", "startup_failure.callback(self._release_startup_seat, factory, coordination_token)"): 1,
+                }
+            )
+            for call in startup:
+                owner = _owner_function(call)
+                assert owner is not None and proof.expression(call.args[-1], owner, resolver, call, _LEADER_SCOPE)
         for call in calls:
             arguments = _exact_keyword_arguments(call)
             assert arguments is not None and set(arguments) == {"token"}, f"{path}:{call.lineno}: release must bind only its exact token"
@@ -29733,7 +30868,7 @@ def _prepared_callback_fixture_units(before=None, after=None):
         source = (
             "from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState\n"
             "from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS\n"
-            "from elspeth.core.payload_ledger.admission import PayloadAdmissionError\n" + source
+            "from elspeth.contracts.payload_admission import PayloadAdmissionError\n" + source
         )
         source = source.replace(
             "def initialize_database_phase(self, db, run_id):", "def initialize_database_phase(self, db, run_id, run_start_permit=None):"
@@ -29972,10 +31107,10 @@ def test_fresh_epoch_one_accepts_explicit_no_permit_creation():
 @pytest.mark.parametrize(
     ("admission", "module", "admitted"),
     [
-        ("AuditOnlyAdmission()", "elspeth.core.payload_ledger.admission", True),
+        ("AuditOnlyAdmission()", "elspeth.contracts.payload_admission", True),
         ("AuditOnlyAdmission()", "foreign", False),
-        ("RunPayloadAdmission()", "elspeth.core.payload_ledger.admission", False),
-        ("prior_admission", "elspeth.core.payload_ledger.admission", False),
+        ("RunPayloadAdmission()", "elspeth.contracts.payload_admission", False),
+        ("prior_admission", "elspeth.contracts.payload_admission", False),
     ],
 )
 def test_fresh_epoch_one_rejects_blind_staged_retry_even_without_a_permit(admission, module, admitted):

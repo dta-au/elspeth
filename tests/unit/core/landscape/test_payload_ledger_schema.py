@@ -29,6 +29,14 @@ def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
 
 
 class TestSQLitePayloadLedger(PayloadLedgerSchemaCases):
+    def test_invalidated_page_does_not_walk_unrelated_attempts(self, ledger_db: LandscapeDB) -> None:
+        with ledger_db.connection() as conn:
+            steps = conn.exec_driver_sql(
+                "EXPLAIN QUERY PLAN SELECT * FROM payload_attempts WHERE namespace = ? AND state = ? ORDER BY attempt_id LIMIT ?",
+                ("ns", "INVALIDATED", 2),
+            ).all()
+        assert any("ix_payload_attempts_invalidated" in step.detail for step in steps), steps
+
     def test_retained_keys_on_replace(self, ledger_db: LandscapeDB) -> None:
         with ledger_db.write_connection() as conn:
             conn.execute(_STORE)

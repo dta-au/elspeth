@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -29,14 +31,27 @@ from elspeth.core.landscape.schema import calls_table as calls
 from elspeth.core.landscape.schema import metadata
 from elspeth.core.landscape.schema import node_states_table as states
 from elspeth.core.landscape.schema import operations_table as operations
+from elspeth.core.landscape.schema import payload_audit_events_table as events
+from elspeth.core.landscape.schema import payload_digests_table as digests
+from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
 from elspeth.core.landscape.schema import payload_retirements_table as receipts
 from elspeth.core.landscape.schema import rows_table as rows
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.schema import tokens_table as tokens
 from elspeth.core.payload_ledger.admission import admit_run_on
+from elspeth.core.payload_ledger.discrepancy import matches_discrepancy_on, record_discrepancy_on
 from elspeth.core.payload_ledger.grants import ShareGrants
+from elspeth.core.payload_ledger.protection import MismatchKind
 from elspeth.core.payload_ledger.provisioning import provision_share_root
-from elspeth.core.payload_ledger.retirement import retire_on, retirement_page_on
+from elspeth.core.payload_ledger.retirement import (
+    PayloadRetirementContradiction,
+    PayloadRetirementError,
+    PayloadRetirementQuarantined,
+    confirm_contradiction_on,
+    lock_retirement_on,
+    retire_on,
+    retirement_page_on,
+)
 from elspeth.core.payload_ledger.semantics import FieldRole, classify_landscape_fields, iter_attributions_on, require_complete_on
 from tests.fixtures.landscape import make_factory
 from tests.unit.architecture.payload_purge_sites import OTHER_TEXT
@@ -184,6 +199,70 @@ def _sources(writer: _Writer, *, hashed: bool) -> None:
 
 
 class SemanticCases:
+    def test_pre_group_contradiction_rechecks_owner_and_preserves_witness(
+        self,
+        ledger_db: LandscapeDB,
+        tmp_path: Path,
+    ) -> None:
+        stage = _retired_stage(ledger_db, tmp_path)
+        binding = stage.binding
+        with ledger_db.write_connection() as conn:
+            (candidate,) = retirement_page_on(conn, binding, cutoff=read_landscape_decision_time(conn))
+            assert conn.execute(digests.update().where(digests.c.sha256 == X).values(protection_hint=1)).rowcount == 1
+        with pytest.raises(PayloadRetirementError) as rejected, ledger_db.write_connection() as conn:
+            retire_on(conn, binding, candidate, retirement_id="blocked", actor_id="test")
+        refusal = rejected.value
+        assert isinstance(refusal, PayloadRetirementContradiction)
+        assert refusal.candidate == candidate
+        diagnostic = refusal.diagnostic
+        assert diagnostic.witness.kind is MismatchKind.FALSE_POSITIVE
+        with ledger_db.write_connection() as conn:
+            lock_retirement_on(conn, binding, candidate)
+            with conn.begin_nested() as temporary:
+                conn.execute(digests.update().values(protection_hint=0))
+                with pytest.raises(PayloadRetirementError):
+                    confirm_contradiction_on(conn, binding, refusal)
+                temporary.rollback()
+            assert confirm_contradiction_on(conn, binding, refusal) == diagnostic
+            record = partial(
+                record_discrepancy_on,
+                conn,
+                binding,
+                sha256=X,
+                incarnation=1,
+                operation_id="blocked",
+                reason=diagnostic.reason,
+                actor_id="test",
+            )
+            with pytest.raises(PayloadLedgerError):
+                record()
+            identity = record(diagnostic=diagnostic)
+        with ledger_db.read_only_connection() as conn:
+            assert matches_discrepancy_on(
+                conn,
+                binding,
+                original_event_id=identity,
+                sha256=X,
+                incarnation=1,
+                operation_id="blocked",
+                reason=diagnostic.reason,
+                actor_id="test",
+                diagnostic=diagnostic,
+            )
+            evidence = json.loads(conn.execute(select(events.c.evidence_json).where(events.c.event_id == identity)).scalar_one())
+            assert evidence["retirement"] == {
+                "kind": "RUN",
+                "holder_id": candidate.holder.holder_id,
+                "generation": candidate.holder.generation,
+                "reservation_id": candidate.reservation_id,
+            }
+            assert evidence["witness"] == {"kind": "false_positive", "source": "digest", "source_id": X, "expected": 0, "observed": 1}
+            assert conn.scalars(select(quarantine.c.original_event_id)).all() == [identity]
+            assert conn.scalar(select(receipts.c.retirement_id)) is None
+        with pytest.raises(PayloadRetirementError) as prior, ledger_db.write_connection() as conn:
+            retire_on(conn, binding, candidate, retirement_id="again", actor_id="test")
+        assert isinstance(prior.value, PayloadRetirementQuarantined)
+
     @pytest.mark.parametrize("determinism", [Determinism.DETERMINISTIC, Determinism.IO_READ])
     def test_real_operations_and_both_call_fields_survive_partial_retirement(
         self, ledger_db: LandscapeDB, tmp_path: Path, determinism: Determinism
@@ -319,6 +398,22 @@ class SemanticCases:
                 )
             } == {(1, "first"), (2, None)}
 
+    def test_attribution_requires_the_frozen_retirement_decision(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        stage = _retired_stage(ledger_db, tmp_path)
+        binding = stage.binding
+        with ledger_db.write_connection() as conn:
+            (candidate,) = retirement_page_on(conn, binding, cutoff=read_landscape_decision_time(conn))
+            with conn.begin_nested() as original:
+                retire_on(conn, binding, candidate, retirement_id="stage", actor_id="test")
+                decision = dict(conn.execute(select(receipts)).mappings().one())
+                original.rollback()
+            # A receipt without the matching audit event cannot prove the decision.
+            conn.execute(receipts.insert().values(decision))
+        with _snapshot(ledger_db) as conn:
+            assert not tuple(iter_attributions_on(conn, binding, sha256=X))
+            with pytest.raises(PayloadLedgerError, match="retirement decision"):
+                tuple(iter_attributions_on(conn, binding, sha256=X, include_history=True))
+
     def test_cancelled_stage_has_exact_disposition_without_a_runnable_header(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         stage = _retired_stage(ledger_db, tmp_path, cancelled=True)
         with _snapshot(ledger_db) as conn:
@@ -445,8 +540,13 @@ class SemanticCases:
         cutoff = _finish(writer)
         with ledger_db.write_connection() as conn:
             (candidate,) = retirement_page_on(conn, writer.binding, cutoff=cutoff)
-        with pytest.raises(PayloadLedgerError, match="replay-critical"):
+        with pytest.raises(PayloadRetirementError, match="replay-critical") as rejected:
             _retire(writer, candidate)
+        assert isinstance(rejected.value, PayloadRetirementContradiction)
+        assert rejected.value.diagnostic.witness.field_name == "source_data_ref"
+        assert rejected.value.diagnostic.witness.kind == (
+            MismatchKind.CRITICAL if mutant in {"wrong-flag", "deterministic"} else MismatchKind.MISSING_ASSOCIATION
+        )
         with ledger_db.read_only_connection() as conn:
             assert conn.scalar(select(receipts.c.retirement_id)) is None
             assert conn.scalar(select(runs.c.payloads_purged_at)) is None

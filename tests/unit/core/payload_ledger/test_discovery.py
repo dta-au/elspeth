@@ -13,7 +13,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import payload_retirements_table as retirements
 from elspeth.core.landscape.schema import payload_work_table as work
 from elspeth.core.payload_ledger.closure import DueCursor, WorkCursor, begin_closure_on
-from elspeth.core.payload_ledger.discovery import PurgeCursor, discover_on
+from elspeth.core.payload_ledger.discovery import PurgeCursor, discover_on, dry_run_on, preview_purge
 from elspeth.core.payload_ledger.pins import close_grant_on, release_pin_on
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
 from elspeth.core.payload_ledger.retirement import retire_on, retirement_page_on
@@ -56,8 +56,6 @@ class DiscoveryCases:
             assert not last.has_more
 
     def test_independent_share_budget_and_pin_barrier(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        from elspeth.core.payload_ledger.discovery import dry_run_on
-
         share = make_share(ledger_db, tmp_path)
         with ledger_db.write_connection() as conn:
             grant = share.activate(conn).grant
@@ -94,8 +92,6 @@ class DiscoveryCases:
             assert [item.sha256 for item in first.due_share + second.due_share] == [item.sha256 for item in candidates]
 
     def test_dry_run_filters_run_by_strict_completion_time(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        from elspeth.core.payload_ledger.discovery import dry_run_on
-
         writer = _writer(ledger_db, tmp_path)
         writer.seal(X)
         cutoff = _finish(writer)
@@ -114,7 +110,6 @@ class DiscoveryCases:
         self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from elspeth.core.payload_ledger import semantics
-        from elspeth.core.payload_ledger.discovery import preview_purge
 
         binding = provision_payload_root(ledger_db, tmp_path / "payload")
         with ledger_db.write_connection() as conn:
@@ -152,9 +147,31 @@ class DiscoveryCases:
         with pytest.raises(PayloadLedgerError):
             preview_purge(ledger_db, replace(binding, root_id="0" * 32), cutoff=cutoff, cursor=PurgeCursor(), limit=1)
 
-    def test_selection_rejects_invalid_bounds_and_wrong_registration(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        from elspeth.core.payload_ledger.discovery import dry_run_on
+    def test_preview_refuses_incomplete_retained_run_even_with_no_candidates(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        # This low-level fixture inserts the header but omits the empty
+        # publication normally written by RunLifecycleRepository.
+        writer = _writer(ledger_db, tmp_path)
+        with pytest.raises(PayloadLedgerError, match="exact admission publication"):
+            preview_purge(ledger_db, writer.binding, cutoff=_CUTOFF, cursor=PurgeCursor(), limit=1)
 
+    def test_maximum_page_looks_ahead_without_losing_the_next_member(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        from elspeth.core.payload_ledger.authority import retire_staging_on
+        from tests.unit.core.payload_ledger.test_admission import _reserve
+        from tests.unit.core.payload_ledger.test_attempts import _Ledger
+
+        stage = _reserve(ledger_db, tmp_path)
+        keys = tuple(f"{index:064x}" for index in range(101))
+        ledger = _Ledger(ledger_db, stage.binding, stage.staging)
+        ledger.seal(ledger.claim(*keys))
+        with ledger_db.write_connection() as conn:
+            retire_staging_on(conn, stage.binding, stage.staging, retirement_id="staging-closed")
+        first = preview_purge(ledger_db, stage.binding, cutoff=_CUTOFF, cursor=PurgeCursor(), limit=100)
+        assert first.has_more and len(first.retirements) == 100
+        second = preview_purge(ledger_db, stage.binding, cutoff=_CUTOFF, cursor=first.next_cursor, limit=100)
+        assert not second.has_more and len(second.retirements) == 1
+        assert tuple(item.sha256 for item in first.retirements + second.retirements) == keys
+
+    def test_selection_rejects_invalid_bounds_and_wrong_registration(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         binding = provision_payload_root(ledger_db, tmp_path / "payload")
         with ledger_db.read_only_connection() as conn:
             with pytest.raises(PayloadLedgerError):

@@ -36,6 +36,7 @@ from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.batches import add_batch_member_guarded
+from elspeth.core.landscape.payload_fencing import leader_payload_preparation
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord, SchedulerEventStore
 from elspeth.core.landscape.scheduler.fencing import fenced_write, require_coordination_token
@@ -291,7 +292,10 @@ class BarrierJournalRepository:
         if scope_row_id is not None:
             blocked_predicates.append(token_work_items_table.c.row_id == scope_row_id)
 
-        prepared = self._payloads.prepare_barrier(run_id=run_id, barrier_key=barrier_key, ready=emitted_ready, pending=emitted_pending_sink)
+        with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="complete_barrier"):
+            prepared = self._payloads.prepare_barrier(
+                run_id=run_id, barrier_key=barrier_key, ready=emitted_ready, pending=emitted_pending_sink
+            )
         with fenced_write(self._engine, coordination_token=coordination_token, verb="complete_barrier") as conn:
             # ADR-047: one database-time read stamps every row and event this
             # completion writes; the fence that admitted the transaction
@@ -934,7 +938,8 @@ class BarrierJournalRepository:
                 f"{buffered_outcome.batch_id!r}; one adoption belongs to exactly one batch."
             )
         epoch = coordination_token.leader_epoch
-        prepared = self._payloads.prepare_hold(run_id=run_id, item_id=work_item_id, token_id=token_id, barrier_key=barrier_key)
+        with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="adopt_blocked_barrier_item"):
+            prepared = self._payloads.prepare_hold(run_id=run_id, item_id=work_item_id, token_id=token_id, barrier_key=barrier_key)
         with fenced_leader_transaction(
             self._engine,
             token=coordination_token,

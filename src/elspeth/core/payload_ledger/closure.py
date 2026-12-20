@@ -61,6 +61,10 @@ class PayloadClosureError(PayloadLedgerError):
     """A stale planner, invalid nomination or incomplete database write."""
 
 
+class PayloadClosureOccupied(PayloadClosureError):
+    """The nominated member already belongs to unfinished work."""
+
+
 def _identifier(value: str, width: int = 64) -> None:
     if type(value) is not str or not 1 <= len(value) <= width or "\x00" in value:
         raise PayloadClosureError("Invalid closure identifier")
@@ -253,7 +257,13 @@ def _plan(row: RowMapping) -> ClosurePlan:
 
 
 def pending_closures_on(
-    conn: Connection, binding: PayloadBinding, *, after: WorkCursor | None = None, limit: int = 100, snapshot: bool = False
+    conn: Connection,
+    binding: PayloadBinding,
+    *,
+    after: WorkCursor | None = None,
+    limit: int = 100,
+    snapshot: bool = False,
+    kind: PayloadWorkKind | None = None,
 ) -> tuple[ClosurePlan, ...]:
     """Recovery has its own page budget, independent of new nominations."""
     _page(limit)
@@ -262,6 +272,10 @@ def pending_closures_on(
     else:
         recheck_payload_binding(conn, binding)
     query = select(work).where(work.c.namespace == binding.namespace, work.c.completed_at.is_(None))
+    if kind is not None:
+        if type(kind) is not PayloadWorkKind:
+            raise PayloadClosureError("Expected an exact recovery kind")
+        query = query.where(work.c.kind == kind)
     if after is not None:
         if type(after) is not WorkCursor:
             raise PayloadClosureError("Expected a closure work cursor")
@@ -401,22 +415,19 @@ def _begin(
     _identifier(work_id)
     _identifier(planner_id, 128)
     namespace = binding.namespace
+    if conn.scalar(select(work.c.work_id).where(work.c.work_id == work_id)) is not None:
+        raise PayloadClosureError("Closure work or seed is already assigned")
     if conn.scalar(select(_occupied(namespace, sha256, incarnation))) or conn.scalar(
         select(
             exists().where(
-                or_(
-                    work.c.work_id == work_id,
-                    and_(
-                        work.c.namespace == namespace,
-                        work.c.seed_sha256 == sha256,
-                        work.c.seed_incarnation == incarnation,
-                        work.c.completed_at.is_(None),
-                    ),
-                )
+                work.c.namespace == namespace,
+                work.c.seed_sha256 == sha256,
+                work.c.seed_incarnation == incarnation,
+                work.c.completed_at.is_(None),
             )
         )
     ):
-        raise PayloadClosureError("Closure work or seed is already assigned")
+        raise PayloadClosureOccupied("Closure work or seed is already assigned")
     now = read_landscape_decision_time(conn)
     plan = ClosurePlan(
         work_id,
@@ -521,7 +532,7 @@ def begin_reconcile_on(conn: Connection, binding: PayloadBinding, *, sha256: str
         .with_for_update()
     ).one_or_none()
     if digest is not None and digest.state == PayloadDigestState.DELETING:
-        raise PayloadClosureError("Digest already has a reservation")
+        raise PayloadClosureOccupied("Digest already has a reservation")
     with conn.begin_nested():
         return _begin(
             conn,

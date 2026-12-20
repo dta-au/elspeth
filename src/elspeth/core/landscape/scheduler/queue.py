@@ -20,6 +20,7 @@ from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import BarrierEmission, SchedulerEventType, SourceIngestSpec, TokenWorkItem, TokenWorkStatus
 from elspeth.core.landscape.database import Tier1Engine
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
+from elspeth.core.landscape.payload_fencing import leader_payload_preparation
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction, fenced_member_transaction
 from elspeth.core.landscape.scheduler.events import SchedulerEventStore
 from elspeth.core.landscape.scheduler.leases import SchedulerLeaseRepository
@@ -444,17 +445,18 @@ class SchedulerQueueRepository:
         if lease_owner != coordination_token.worker_id:
             raise ValueError("ingest lease owner must match coordination token")
         run_id = coordination_token.run_id
-        prepared = data_flow.prepare_source_row(coordination_token=coordination_token, source=source)
-        prepared_scheduler = self._payloads.prepare(
-            run_id=run_id,
-            token_id=source.token_id,
-            row_id=source.row_id,
-            node_id=node_id,
-            step_index=step_index,
-            row_payload_json=row_payload_json,
-            attempt=1,
-            on_success_sink=on_success_sink,
-        )
+        with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="ingest_row_with_initial_claim"):
+            prepared = data_flow.prepare_source_row(coordination_token=coordination_token, source=source)
+            prepared_scheduler = self._payloads.prepare(
+                run_id=run_id,
+                token_id=source.token_id,
+                row_id=source.row_id,
+                node_id=node_id,
+                step_index=step_index,
+                row_payload_json=row_payload_json,
+                attempt=1,
+                on_success_sink=on_success_sink,
+            )
         with fenced_leader_transaction(
             self._engine,
             token=coordination_token,
@@ -559,8 +561,11 @@ class SchedulerQueueRepository:
             raise AuditIntegrityError("Quarantine ingest DIVERT event does not belong to the source state it records")
         run_id = coordination_token.run_id
         # Rejected external data may need repr serialization and has no runnable consumers.
-        prepared = data_flow.prepare_source_row(coordination_token=coordination_token, source=source, quarantined=True)
-        prepared_scheduler = self._payloads.prepare_emission(run_id=run_id, emission=pending_sink)
+        with leader_payload_preparation(
+            self._engine, coordination_token=coordination_token, verb="ingest_quarantine_row_with_pending_sink"
+        ):
+            prepared = data_flow.prepare_source_row(coordination_token=coordination_token, source=source, quarantined=True)
+            prepared_scheduler = self._payloads.prepare_emission(run_id=run_id, emission=pending_sink)
         with fenced_leader_transaction(
             self._engine,
             token=coordination_token,

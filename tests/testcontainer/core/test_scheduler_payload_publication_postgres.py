@@ -1,15 +1,18 @@
 """Exercise the scheduler's payload and item fences together on PostgreSQL."""
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import RowMapping, select
 from tests.helpers.postgres_target import postgres_test_target
 from tests.unit.core.landscape.test_scheduler_payload_publication import _REF, _ROLE, _child, _enqueue, _payload, _records, scheduler_run
 
-from elspeth.contracts.scheduler import TokenWorkStatus
-from elspeth.core.landscape.schema import token_work_items_table
-from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
+from elspeth.core.landscape.scheduler.payloads import SchedulerPayloads
+from elspeth.core.landscape.schema import scheduler_events_table, token_work_items_table
+from elspeth.core.payload_ledger.runtime import RunPayloadPublication
 
 pytestmark = pytest.mark.testcontainer
 
@@ -51,10 +54,30 @@ def test_postgresql_scheduler_retry_rotation_and_barrier_handoff(tmp_path: Path)
         assert sum(r[:4] == (retry.work_item_id, _ROLE, _REF, True) for r in current) == 2
 
         items = token_work_items_table
-        with run.store.db.write_connection() as conn:
-            conn.execute(items.update().where(items.c.token_id == "token-1").values(row_payload_json=_payload() + " "))
-        with pytest.raises(PayloadPublicationDiscrepancy):
-            run.cold_scheduler().claim_ready(member_token=member, lease_owner=owner, lease_seconds=60)
+        scheduler = run.cold_scheduler()
+        prepare = scheduler.leases._prepare_candidate
+
+        def change_after_prepare(
+            payloads: SchedulerPayloads, *, run_id: str, status: TokenWorkStatus
+        ) -> tuple[RowMapping | None, RunPayloadPublication | None]:
+            candidate, proof = prepare(payloads, run_id=run_id, status=status)
+            assert candidate is not None and proof is not None
+            with run.store.db.write_connection() as conn:
+                conn.execute(items.update().where(items.c.token_id == "token-1").values(row_payload_json=_payload() + " "))
+            return candidate, proof
+
+        with (
+            patch.object(scheduler.leases, "_prepare_candidate", side_effect=change_after_prepare),
+            pytest.raises(AuditIntegrityError, match="Prepared scheduler payload"),
+        ):
+            scheduler.claim_ready(member_token=member, lease_owner=owner, lease_seconds=60)
         with run.store.db.read_only_connection() as conn:
             assert conn.execute(select(items.c.status).where(items.c.token_id == "token-1")).scalar_one() == TokenWorkStatus.READY.value
+            events = scheduler_events_table.c
+            assert (
+                conn.scalar(
+                    select(events.seq).where(events.token_id == "token-1", events.event_type == SchedulerEventType.CLAIM_READY.value)
+                )
+                is None
+            )
         assert _records(run) == current

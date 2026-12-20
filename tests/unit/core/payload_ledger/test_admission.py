@@ -2,14 +2,14 @@
 
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import Connection, select
-from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.pool import PoolProxiedConnection
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
 from elspeth.contracts.enums import RunStatus
@@ -41,7 +41,7 @@ from elspeth.core.landscape.schema import (
 from elspeth.core.payload_ledger import admission as admission_module
 from elspeth.core.payload_ledger.admission import RunAdmissionResult, admit_run_on, resolve_run_authority_on
 from elspeth.core.payload_ledger.attempts import claim_on, seal_on
-from elspeth.core.payload_ledger.authority import reserve_holder_on
+from elspeth.core.payload_ledger.authority import _utc, permit_stage_identity, reserve_holder_on
 from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
@@ -55,19 +55,21 @@ def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
         yield db
 
 
-def _reserve(db: LandscapeDB, path: Path, *, run_id: str = _RUN) -> RunPayloadAdmission:
+def _reserve(db: LandscapeDB, path: Path, *, run_id: str = _RUN, permit: RunStartPermitBinding | None = None) -> RunPayloadAdmission:
     binding = provision_payload_root(db, path / "payload")
+    request, owner = ("request", "stager") if permit is None else permit_stage_identity(permit)
     with db.write_connection() as conn:
         stage = reserve_holder_on(
             conn,
             binding,
             kind=PayloadHolderKind.RUN,
             holder_id=run_id,
-            owner_id="stager",
-            request_id="request",
+            owner_id=owner,
+            request_id=request,
+            permit=permit,
             expires_at=read_landscape_decision_time(conn) + timedelta(minutes=10),
         )
-    return RunPayloadAdmission(binding, stage, "request", (), PayloadRunMode.RUNNABLE)
+    return RunPayloadAdmission(binding, stage, request, (), PayloadRunMode.RUNNABLE)
 
 
 def _assert_reservation_refused(conn: Connection, binding: PayloadBinding) -> None:
@@ -182,7 +184,7 @@ class AdmissionCases:
     def test_exact_admission_confirmation_is_read_only(
         self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        request = _reserve(ledger_db, tmp_path)
+        request = _reserve(ledger_db, tmp_path, permit=_PERMIT)
         request = replace(request, sealed=(_seal(ledger_db, request, "e"),))
         coordinator = RunCoordinationRepository(ledger_db.engine)
         with ledger_db.read_only_connection() as observer:
@@ -190,7 +192,7 @@ class AdmissionCases:
         commit = ledger_db.engine.dialect.do_commit
         lost = False
 
-        def lose_reply_once(raw: DBAPIConnection) -> None:
+        def lose_reply_once(raw: PoolProxiedConnection) -> None:
             nonlocal lost
             commit(raw)
             if not lost:
@@ -222,14 +224,14 @@ class AdmissionCases:
     def test_requires_outer_writer_and_exact_staging_identity(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         request = _reserve(ledger_db, tmp_path)
         with ledger_db.engine.connect() as conn:
-            with pytest.raises(PayloadAdmissionError), admit_run_on(conn, run_id=_RUN, admission=request, permit=_PERMIT):
+            with pytest.raises(PayloadAdmissionError), admit_run_on(conn, run_id=_RUN, admission=request, permit=None):
                 pytest.fail("non-writer admitted")
             assert not conn.in_transaction()
         with ledger_db.write_connection() as conn:
             with (
                 conn.begin_nested(),
                 pytest.raises(PayloadAdmissionError),
-                admit_run_on(conn, run_id=_RUN, admission=request, permit=_PERMIT),
+                admit_run_on(conn, run_id=_RUN, admission=request, permit=None),
             ):
                 pytest.fail("nested admission")
             for wrong in (
@@ -379,10 +381,10 @@ class AdmissionCases:
     def test_caught_failure_aborts_the_entire_header_transaction(
         self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
     ) -> None:
-        request = _reserve(ledger_db, tmp_path)
+        request = _reserve(ledger_db, tmp_path, permit=_PERMIT)
         coordinator = RunCoordinationRepository(ledger_db.engine)
         with ledger_db.write_connection() as conn:
-            deadline = conn.execute(select(payload_holders_table.c.reserved_until)).scalar_one().replace(tzinfo=UTC)
+            deadline = _utc(conn.execute(select(payload_holders_table.c.reserved_until)).scalar_one())
             sampled: list[datetime] = []
 
             def expired(connection: Connection) -> datetime:
@@ -411,7 +413,7 @@ class AdmissionCases:
             assert observer.execute(select(payload_holders_table.c.state)).scalar_one() == PayloadHolderState.STAGING
 
     def test_retry_and_prepared_restart_retain_promoted_generation(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        request = _reserve(ledger_db, tmp_path)
+        request = _reserve(ledger_db, tmp_path, permit=_PERMIT)
         first, second = _seal(ledger_db, request, "a", "b"), _seal(ledger_db, request, "c")
         request = replace(request, sealed=(first, second))
         coordinator = RunCoordinationRepository(ledger_db.engine)
@@ -489,7 +491,7 @@ class AdmissionCases:
     def test_cancellation_requires_vacant_initial_seat_and_prepared_permit(
         self, ledger_db: LandscapeDB, tmp_path: Path, mismatch: str
     ) -> None:
-        request = replace(_reserve(ledger_db, tmp_path), mode=PayloadRunMode.CANCELLED, cancellation_id="cancel")
+        request = replace(_reserve(ledger_db, tmp_path, permit=_PERMIT), mode=PayloadRunMode.CANCELLED, cancellation_id="cancel")
         with (
             ledger_db.write_connection() as conn,
             pytest.raises(PayloadAdmissionError),
@@ -513,7 +515,7 @@ class AdmissionCases:
             assert observer.scalars(select(payload_holders_table.c.state)).all() == [PayloadHolderState.STAGING]
 
     def test_pre_promotion_cancellation_settles_all_staged_work(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        request = _reserve(ledger_db, tmp_path)
+        request = _reserve(ledger_db, tmp_path, permit=_PERMIT)
         sealed = _seal(ledger_db, request, "a")
         with ledger_db.write_connection() as conn:
             pending = claim_on(conn, request.binding, request.staging, attempt_id=uuid4().hex, members=(ClaimRequest("b" * 64, True),))

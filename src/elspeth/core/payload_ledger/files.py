@@ -111,12 +111,14 @@ def _open_entry(parent_fd: int, name: str, *, directory: bool = False) -> int:
         raise
 
 
-def _regular_file(fd: int) -> os.stat_result:
+def _regular_file(fd: int, *, canonical: bool = False) -> os.stat_result:
     info = os.fstat(fd)
-    if info.st_nlink == 0:
-        raise PayloadUnavailableError("Payload entry was replaced during open")
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
         raise IntegrityError("Expected a single regular payload file")
+    if info.st_nlink == 0 and not canonical:
+        raise PayloadUnavailableError("Payload entry was replaced during open")
+    # A canonical descriptor can lose its name between open and fstat.
+    # Verify its bytes anyway. Only a verified, still-named inode can win.
     return info
 
 
@@ -127,6 +129,8 @@ def _still_verified(parent: int, name: str, verified: os.stat_result) -> bool:
         raise IntegrityError("Payload file type changed during verification")
     if not os.path.samestat(verified, current):
         return False
+    if verified.st_nlink != 1:
+        raise IntegrityError("Payload link changed during verification")
     if (verified.st_size, verified.st_mtime_ns, verified.st_ctime_ns) != (current.st_size, current.st_mtime_ns, current.st_ctime_ns):
         raise IntegrityError("Payload file changed during verification")
     return True
@@ -162,33 +166,62 @@ class _LookupMiss(Exception):
         super().__init__("Payload name lookup exhausted")
 
 
+class _ReopenBudget:
+    """Share one count and one deadline across both sides of a replace."""
+
+    def __init__(self, policy: ReopenPolicy) -> None:
+        self.policy = policy
+        self.deadline = monotonic() + policy.budget_seconds
+        self.reopens = 0
+        self.visibility = policy.shared
+
+    def retry(self, failure: OSError | PayloadUnavailableError) -> None:
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise _LookupMiss(MissKind.VISIBILITY) from failure
+        if self.reopens == self.policy.max_reopens:
+            raise _LookupMiss(MissKind.VISIBILITY if self.visibility else MissKind.MISSING) from failure
+        if self.policy.retry_seconds:
+            sleep(min(remaining, self.policy.retry_seconds))
+        if monotonic() >= self.deadline:
+            raise _LookupMiss(MissKind.VISIBILITY) from failure
+        self.reopens += 1
+
+
 def _canonical(
     root_fd: int,
     key: str,
-    policy: ReopenPolicy,
+    budget: _ReopenBudget,
     *,
     collect: bool = False,
     max_bytes: int | None = None,
     durable: bool = False,
+    preinstall_shard: int | None = None,
 ) -> bytes | None:
     """Bound shard and file reopens together. Never restart a bounded read."""
-    deadline = monotonic() + policy.budget_seconds
-    visibility = policy.shared
-    reopens = 0
     failure: OSError | PayloadUnavailableError
     while True:
         with ExitStack() as stack:
             try:
-                shard_fd = _open_entry(root_fd, key[:2], directory=True)
-                stack.enter_context(_owned_fd(shard_fd))
-                _check_directory(shard_fd)
-                fd = _open_entry(shard_fd, key)
+                if preinstall_shard is None:
+                    shard_fd = _open_entry(root_fd, key[:2], directory=True)
+                    stack.enter_context(_owned_fd(shard_fd))
+                    _check_directory(shard_fd)
+                else:
+                    shard_fd = preinstall_shard
+                try:
+                    fd = _open_entry(shard_fd, key)
+                except FileNotFoundError:
+                    # Only the initial name lookup can establish no orphan.
+                    if preinstall_shard is not None and budget.reopens == 0:
+                        return None
+                    raise
                 stack.enter_context(_owned_fd(fd))
-                original = _regular_file(fd)
+                original = _regular_file(fd, canonical=True)
             except OSError as exc:
                 if exc.errno not in (errno.ENOENT, errno.ESTALE):
                     raise
-                visibility = visibility or exc.errno == errno.ESTALE
+                budget.visibility = budget.visibility or exc.errno == errno.ESTALE
                 failure = exc
             else:
                 result = _verify_bytes(fd, key, collect=collect, max_bytes=max_bytes)
@@ -199,22 +232,13 @@ def _canonical(
                 _check_shard(root_fd, key, shard_fd)
                 if _still_verified(shard_fd, key, original):
                     return result
-                if collect:
+                if max_bytes is not None:
                     raise PayloadUnavailableError("Payload replaced during held read")
-                # A peer can install identical bytes between open and sync.
-                # Verify its new inode under the remaining reopen budget.
-                visibility = True
+                # Discard the old bytes before collecting the replacement.
+                del result
+                budget.visibility = True
                 failure = PayloadUnavailableError("Concurrent payload installation")
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            raise _LookupMiss(MissKind.VISIBILITY) from failure
-        if reopens == policy.max_reopens:
-            raise _LookupMiss(MissKind.VISIBILITY if visibility else MissKind.MISSING) from failure
-        if policy.retry_seconds:
-            sleep(min(remaining, policy.retry_seconds))
-        if monotonic() >= deadline:
-            raise _LookupMiss(MissKind.VISIBILITY) from failure
-        reopens += 1
+        budget.retry(failure)
 
 
 def _read_receipted(
@@ -230,7 +254,7 @@ def _read_receipted(
     if member.byte_receipt is None:
         raise PayloadAttemptError("Payload lookup requires a current receipt")
     try:
-        return _canonical(root_fd, member.sha256, policy, collect=collect, max_bytes=max_bytes)
+        return _canonical(root_fd, member.sha256, _ReopenBudget(policy), collect=collect, max_bytes=max_bytes)
     except _LookupMiss as exc:
         observation = PayloadObservation(
             binding=binding,
@@ -281,19 +305,6 @@ def _write_temp(shard_fd: int, name: str, content: bytes) -> os.stat_result:
         return _regular_file(fd)
 
 
-def _verify_existing(shard_fd: int, key: str) -> None:
-    """Even an unreceipted orphan must not hide corruption."""
-    try:
-        fd = _open_entry(shard_fd, key)
-    except FileNotFoundError:
-        return
-    with _owned_fd(fd):
-        original = _regular_file(fd)
-        _verify_bytes(fd, key)
-        if not _still_verified(shard_fd, key, original):
-            raise PayloadUnavailableError("Payload replaced before installation")
-
-
 def _install(root_fd: int, binding: PayloadBinding, member: AcquiredMember, content: bytes, policy: ReopenPolicy) -> None:
     key = member.sha256
     with suppress(FileExistsError):
@@ -308,7 +319,11 @@ def _install(root_fd: int, binding: PayloadBinding, member: AcquiredMember, cont
             if not os.path.samestat(written, _regular_file(temp_fd)):
                 raise IntegrityError("Payload temp changed after writing")
             _verify_bytes(temp_fd, key)
-            _verify_existing(shard_fd, key)
+            budget = _ReopenBudget(policy)
+            try:
+                _canonical(root_fd, key, budget, preinstall_shard=shard_fd)
+            except _LookupMiss as exc:
+                raise PayloadUnavailableError("Cannot verify the existing payload") from exc
             _check_root(root_fd, binding)
             _check_shard(root_fd, key, shard_fd)
             if not _still_verified(shard_fd, temp_name, written):
@@ -316,7 +331,7 @@ def _install(root_fd: int, binding: PayloadBinding, member: AcquiredMember, cont
             os.replace(temp_name, key, src_dir_fd=shard_fd, dst_dir_fd=shard_fd)
     # A concurrent identical install can win. Verify and sync the current name.
     try:
-        _canonical(root_fd, key, policy, durable=True)
+        _canonical(root_fd, key, budget, durable=True)
     except _LookupMiss as exc:
         raise PayloadUnavailableError("Cannot verify the installed payload") from exc
 

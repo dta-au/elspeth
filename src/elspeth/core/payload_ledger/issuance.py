@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import InitVar, dataclass, replace
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 from uuid import uuid4
 
 from sqlalchemy import ColumnElement, Connection, RowMapping, Table, and_, or_, select
@@ -343,7 +343,36 @@ def _quarantined(conn: Connection, binding: PayloadBinding, key: PurgeMember) ->
     )
 
 
-def _decision(conn: Connection, reservation: Reservation, action: str, operation_id: str, recorded_at: datetime, **details: object) -> None:
+class _ReserveFields(TypedDict):
+    revision: int
+    planner_id: str
+
+
+class _TransferFields(TypedDict):
+    previous_epoch: str
+    resolved_issuance: str | None
+
+
+class _OutcomeFields(TypedDict):
+    physical_removals: int
+    removed_bytes: int | None
+    errno: int | None
+
+
+class _ResolvedFields(TypedDict):
+    successor_epoch: str
+
+
+def _decision(
+    conn: Connection,
+    reservation: Reservation,
+    action: str,
+    operation_id: str,
+    recorded_at: datetime,
+    *,
+    issuance_id: str | None = None,
+    details: _ReserveFields | _TransferFields | _OutcomeFields | _ResolvedFields | None = None,
+) -> None:
     key, epoch = reservation.member, reservation.epoch
     body = {
         "action": action,
@@ -354,8 +383,11 @@ def _decision(conn: Connection, reservation: Reservation, action: str, operation
         "origin": reservation.origin.value,
         "original_receipt": reservation.original_receipt,
         "original_hint": reservation.original_hint,
-        **details,
     }
+    if issuance_id is not None:
+        body["issuance_id"] = issuance_id
+    if details is not None:
+        body.update(details)
     evidence: dict[str, _InsertValue] = {
         "event_id": uuid4().hex,
         "namespace": epoch.binding.namespace,
@@ -446,7 +478,7 @@ def reserve_on(
                 .values(state=PayloadMemberState.RESERVED)
             ).rowcount
         )
-        _decision(conn, reservation, "reserve", member.work_id, now, revision=revision, planner_id=planner_id)
+        _decision(conn, reservation, "reserve", member.work_id, now, details={"revision": revision, "planner_id": planner_id})
     return reservation
 
 
@@ -637,7 +669,7 @@ def _dispose(
     now: datetime,
     *,
     proof_json: str | None = None,
-    **details: object,
+    details: _OutcomeFields | _ResolvedFields | None = None,
 ) -> None:
     _identifier(disposition_id)
     _require_change(
@@ -647,7 +679,7 @@ def _dispose(
             .values(state=state, disposition_id=disposition_id, disposed_at=now, proof_json=proof_json)
         ).rowcount
     )
-    _decision(conn, permit.reservation, state.value, disposition_id, now, issuance_id=permit.issuance_id, **details)
+    _decision(conn, permit.reservation, state.value, disposition_id, now, issuance_id=permit.issuance_id, details=details)
 
 
 def certify_unsent_on(conn: Connection, binding: PayloadBinding, unsent: CertifiedUnsent, *, disposition_id: str) -> None:
@@ -702,9 +734,7 @@ def _record_outcome(conn: Connection, outcome: DefinitiveOutcome, disposition_id
         outcome.state,
         disposition_id,
         now,
-        physical_removals=outcome.physical_removals,
-        removed_bytes=outcome.removed_bytes,
-        errno=outcome.errno,
+        details={"physical_removals": outcome.physical_removals, "removed_bytes": outcome.removed_bytes, "errno": outcome.errno},
     )
     if outcome.state is PayloadPermitState.FAILED:
         return
@@ -1044,7 +1074,7 @@ def transfer_on(
                 proof.disposition_id,
                 now,
                 proof_json=proof.evidence(successor),
-                successor_epoch=successor.epoch_id,
+                details={"successor_epoch": successor.epoch_id},
             )
         _require_change(conn.execute(digests.update().where(_reserved_digest(reservation)).values(purge_epoch=successor.epoch_id)).rowcount)
         _require_change(conn.execute(reservations.update().where(_held(reservation)).values(epoch_id=successor.epoch_id)).rowcount)
@@ -1054,8 +1084,10 @@ def transfer_on(
             "transfer",
             key.work_id,
             now,
-            previous_epoch=previous.epoch_id,
-            resolved_issuance=outstanding.issuance_id if outstanding is not None else None,
+            details={
+                "previous_epoch": previous.epoch_id,
+                "resolved_issuance": outstanding.issuance_id if outstanding is not None else None,
+            },
         )
     return transferred
 

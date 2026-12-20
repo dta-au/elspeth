@@ -49,6 +49,7 @@ from elspeth.core.payload_ledger.publication import PublicationReceipt, _matchin
 
 _PAGE = 100
 _MODES = (RunMode.REPLAY, RunMode.VERIFY)
+_SOURCE_STATUSES = (RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_FAILURES, RunStatus.EMPTY)
 
 
 def source_pin_id(
@@ -132,7 +133,7 @@ def _source_on(conn: Connection, run_id: str, *, lock: bool) -> HolderKey:
         r.payload_mode == PayloadRunMode.RUNNABLE,
         r.payloads_purged_at.is_(None),
         r.completed_at.is_not(None),
-        r.status.in_((RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_FAILURES, RunStatus.EMPTY)),
+        r.status.in_(_SOURCE_STATUSES),
     )
     generation = conn.scalar(header.with_for_update() if lock else header)
     if generation is None:
@@ -237,6 +238,24 @@ def check_source_payloads(db: LandscapeDB, *, binding: PayloadBinding, source_ru
     with db.read_only_connection() as conn:
         source = _source_on(conn, source_run_id, lock=False)
         _header_on(conn, binding, source)
+
+
+def check_ephemeral_source(db: LandscapeDB, *, source_run_id: str) -> None:
+    """Only a completed audit-only source may hydrate an entirely in-memory run."""
+    _validate_id(source_run_id, 64)
+    r = runs.c
+    header = select(r.run_id).where(
+        r.run_id == source_run_id,
+        r.payload_mode == PayloadRunMode.AUDIT_ONLY,
+        r.payload_generation.is_(None),
+        r.payload_admission_hash.is_(None),
+        r.payloads_purged_at.is_(None),
+        r.completed_at.is_not(None),
+        r.status.in_(_SOURCE_STATUSES),
+    )
+    with db.read_only_connection() as conn:
+        if conn.scalar(header) is None:
+            raise PayloadPinError("Expected a completed, unmarked audit-only source for in-memory replay or verification")
 
 
 def prepare_source_pin(db: LandscapeDB, *, admission: RunPayloadAdmission, source_run_id: str, mode: RunMode) -> UsePin | None:

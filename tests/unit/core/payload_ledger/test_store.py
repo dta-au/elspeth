@@ -241,7 +241,7 @@ class StoreCases:
 
     def test_active_run_requires_the_prepared_header_and_permit(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
 
-        reservation = _reserve(ledger_db, tmp_path)
+        reservation = _reserve(ledger_db, tmp_path, permit=_PERMIT)
         coordinator = RunCoordinationRepository(ledger_db.engine)
         with ledger_db.write_connection() as conn, admit_run_on(conn, run_id=_RUN, admission=reservation, permit=_PERMIT) as result:
             _header(conn, result)

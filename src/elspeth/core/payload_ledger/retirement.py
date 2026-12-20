@@ -61,10 +61,19 @@ from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.authority import _lock_leader, _require_writer, _utc
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
-from elspeth.core.payload_ledger.protection import ProtectionState, inspect_protection_on, refresh_hints_on, require_unfrozen_on
+from elspeth.core.payload_ledger.protection import (
+    MismatchKind,
+    ProtectionMismatch,
+    ProtectionSource,
+    ProtectionState,
+    RetirementDiagnostic,
+    inspect_retirement_on,
+    refresh_hints_on,
+    require_unfrozen_on,
+)
 from elspeth.core.payload_ledger.provisioning import require_ready_registration_on
 from elspeth.core.payload_ledger.publication import provenance_on
-from elspeth.core.payload_ledger.semantics import require_grade_fields_on
+from elspeth.core.payload_ledger.semantics import FieldAssociationError, require_grade_fields_on
 
 _PAGE = 100
 _TERMINAL = (RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_FAILURES, RunStatus.EMPTY, RunStatus.FAILED)
@@ -72,6 +81,10 @@ _TERMINAL = (RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_FAILURES, RunStatus.E
 
 class PayloadRetirementError(PayloadLedgerError):
     """The selected owner no longer qualifies or its evidence is inconsistent."""
+
+
+class PayloadRetirementQuarantined(PayloadRetirementError):
+    """An existing unresolved quarantine already blocks this digest."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +142,34 @@ class RetirementReceipt:
     retired_at: datetime
     critical: bool
     decision_hash: str
+
+
+class PayloadRetirementContradiction(PayloadRetirementError):
+    """The exact blocked owner and first mismatch, before closure discovery."""
+
+    def __init__(
+        self,
+        candidate: RetirementCandidate,
+        retirement_id: str,
+        witness: ProtectionMismatch,
+        message: str,
+        *,
+        owner_table: str | None = None,
+        owner_key: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.candidate = candidate
+        self.diagnostic = RetirementDiagnostic(
+            candidate.namespace,
+            candidate.sha256,
+            candidate.incarnation,
+            retirement_id,
+            candidate.holder,
+            candidate.reservation_id,
+            witness,
+            owner_table,
+            owner_key,
+        )
 
 
 def retired_holder_predicate() -> ColumnElement[bool]:
@@ -297,7 +338,7 @@ def _run(conn: Connection, candidate: RetirementCandidate) -> Row[Any] | None:
     ).one_or_none()
 
 
-def _verify_current(conn: Connection, binding: PayloadBinding, candidate: RetirementCandidate) -> None:
+def _verify_current(conn: Connection, binding: PayloadBinding, candidate: RetirementCandidate) -> ProtectionMismatch | None:
     key = candidate.holder
     c, d = claims.c, digests.c
     current = conn.scalar(
@@ -319,16 +360,20 @@ def _verify_current(conn: Connection, binding: PayloadBinding, candidate: Retire
     if eligible is None or _candidate(eligible, binding.namespace, candidate.cutoff) != candidate:
         raise PayloadRetirementError("Owner is no longer eligible for this retirement")
     require_unfrozen_on(conn, binding, ((candidate.sha256, candidate.incarnation),))
-    state = inspect_protection_on(conn, binding, sha256=candidate.sha256, incarnation=candidate.incarnation)
+    state, mismatch = inspect_retirement_on(conn, binding, sha256=candidate.sha256, incarnation=candidate.incarnation)
+    if state is ProtectionState.INCONSISTENT and mismatch is not None:
+        return mismatch
+    if state is ProtectionState.QUARANTINED:
+        raise PayloadRetirementQuarantined("Quarantined owner cannot retire")
     if state not in (ProtectionState.CLEAR, ProtectionState.PROTECTED):
-        raise PayloadRetirementError("Inconsistent or quarantined owner cannot retire")
+        raise PayloadRetirementError("Inconsistent owner cannot retire")
     cursor = None
     while True:
         page = provenance_on(conn, binding, sha256=candidate.sha256, incarnation=candidate.incarnation, after_publication_id=cursor)
         if page.discrepancy:
-            raise PayloadRetirementError("Incomplete retirement provenance")
+            return ProtectionMismatch(MismatchKind.PROVENANCE, ProtectionSource.DIGEST, candidate.sha256, True, False)
         if page.next_publication_id is None:
-            return
+            return None
         cursor = page.next_publication_id
 
 
@@ -531,6 +576,66 @@ def _physical_critical(conn: Connection, candidate: RetirementCandidate) -> bool
         critical=critical,
     )
     return conn.execute(critical.limit(1)).first() is not None
+
+
+def _current_evidence_on(
+    conn: Connection,
+    binding: PayloadBinding,
+    candidate: RetirementCandidate,
+    retirement_id: str,
+) -> tuple[_Projection, bool]:
+    mismatch = _verify_current(conn, binding, candidate)
+    if mismatch is not None:
+        message = "Incomplete retirement provenance" if mismatch.kind is MismatchKind.PROVENANCE else "Inconsistent retirement protection"
+        raise PayloadRetirementContradiction(candidate, retirement_id, mismatch, message)
+    try:
+        projection = _projection(conn, candidate, None)
+    except PayloadRetirementError as exc:
+        witness = ProtectionMismatch(
+            MismatchKind.RETIREMENT_PROJECTION, ProtectionSource.DIGEST, candidate.sha256, "complete projection", str(exc)
+        )
+        raise PayloadRetirementContradiction(candidate, retirement_id, witness, str(exc)) from exc
+    try:
+        physical = _physical_critical(conn, candidate)
+    except FieldAssociationError as exc:
+        witness = ProtectionMismatch(
+            MismatchKind.MISSING_ASSOCIATION if exc.observed is None else MismatchKind.CRITICAL,
+            ProtectionSource.ASSOCIATION,
+            stable_hash((exc.owner_table, exc.owner_key, exc.field_name)),
+            exc.expected,
+            exc.observed,
+            field_name=exc.field_name,
+        )
+        raise PayloadRetirementContradiction(
+            candidate, retirement_id, witness, str(exc), owner_table=exc.owner_table, owner_key=exc.owner_key
+        ) from exc
+    if physical and not projection.critical:
+        witness = ProtectionMismatch(MismatchKind.CRITICAL, ProtectionSource.DIGEST, candidate.sha256, True, False)
+        raise PayloadRetirementContradiction(
+            candidate, retirement_id, witness, "A replay-critical reference lacks its published classification"
+        )
+    return projection, physical
+
+
+def confirm_contradiction_on(
+    conn: Connection,
+    binding: PayloadBinding,
+    refusal: PayloadRetirementContradiction,
+) -> RetirementDiagnostic:
+    """Recheck under the caller's fresh holder and namespace arbitration before recording."""
+    if not isinstance(refusal, PayloadRetirementContradiction) or refusal.candidate.namespace != binding.namespace:
+        raise PayloadRetirementError("Expected a contradiction for this namespace")
+    recheck_payload_binding(conn, binding)
+    diagnostic = refusal.diagnostic
+    if conn.scalar(select(receipts.c.retirement_id).where(receipts.c.retirement_id == diagnostic.operation_id)) is not None:
+        raise PayloadRetirementError("Retirement was already decided")
+    try:
+        _current_evidence_on(conn, binding, refusal.candidate, diagnostic.operation_id)
+    except PayloadRetirementContradiction as current:
+        if current.diagnostic == diagnostic:
+            return current.diagnostic
+        raise PayloadRetirementError("Retirement discrepancy changed") from current
+    raise PayloadRetirementError("No current retirement discrepancy")
 
 
 def _clamp(prior: Grade | None, critical: bool) -> Grade | None:
@@ -868,11 +973,7 @@ def retire_on(
         if not matches_retirement_on(conn, previous):
             raise PayloadRetirementError("Retirement id does not match this decision")
         return previous
-    _verify_current(conn, binding, candidate)
-    projection = _projection(conn, candidate, None)
-    physical = _physical_critical(conn, candidate)
-    if physical and not projection.critical:
-        raise PayloadRetirementError("A replay-critical reference lacks its published classification")
+    projection, physical = _current_evidence_on(conn, binding, candidate, retirement_id)
     now = read_landscape_decision_time(conn)
     with conn.begin_nested():
         prior, mark = _mark(conn, candidate, token, now=now, critical=projection.critical)

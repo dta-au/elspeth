@@ -732,31 +732,25 @@ def test_expired_confirmation_releases_only_the_unsent_request(ledger_db: Landsc
             issuer = effects.PayloadIssuer(active, storage=effects.StorageProfile.LOCAL, epoch_id="epoch", local=_local(active))
             reservation = _prior_reservation(ledger_db, binding, issuer.epoch, sha256=_SHA)
             if phase.endswith("issue"):
-                with patch.object(issuance, "confirm_issuance_on", side_effect=expire):
-                    if phase == "issue":
-                        permit = issuer.issue(reservation, issuance_id="first")
-                    else:
-                        with pytest.raises(PayloadCommitUnknown):
-                            issuer.issue(reservation, issuance_id="first")
-                        assert issuer.unconfirmed is not None
-                        permit = issuer.unconfirmed
+                with patch.object(issuance, "confirm_issuance_on", side_effect=expire), pytest.raises(PayloadCommitUnknown) as refusal:
+                    issuer.issue(reservation, issuance_id="first")
+                assert issuer.unconfirmed is not None
+                permit = issuer.unconfirmed
             elif phase.endswith("retry"):
                 first = issuer.issue(reservation, issuance_id="first")
                 with patch.object(os, "unlink", side_effect=PermissionError(errno.EACCES, "denied")):
                     failed = issuer.dispatch(first)
-                with patch.object(issuance, "confirm_issuance_on", side_effect=expire):
-                    if phase == "retry":
-                        permit = issuer.retry(failed, disposition_id="failed", issuance_id="next")
-                    else:
-                        with pytest.raises(PayloadCommitUnknown):
-                            issuer.retry(failed, disposition_id="failed", issuance_id="next")
-                        assert issuer.unconfirmed is not None
-                        permit = issuer.unconfirmed
+                with patch.object(issuance, "confirm_issuance_on", side_effect=expire), pytest.raises(PayloadCommitUnknown) as refusal:
+                    issuer.retry(failed, disposition_id="failed", issuance_id="next")
+                assert issuer.unconfirmed is not None
+                permit = issuer.unconfirmed
                 assert _states(active, first) == (PayloadPermitState.FAILED, PayloadDigestState.DELETING)
             else:
                 permit = issuer.issue(reservation, issuance_id="first")
-                with patch.object(issuance, "confirm_issuance_on", side_effect=expire), pytest.raises(PayloadDeadlineError):
+                with patch.object(issuance, "confirm_issuance_on", side_effect=expire), pytest.raises(PayloadCommitUnknown) as refusal:
                     issuer.dispatch(permit)
+            # Even a matching read must complete inside the same budget.
+            assert isinstance(refusal.value.__cause__, PayloadDeadlineError)
             assert clock.return_value == 21
             with pytest.raises(PayloadDeadlineError):
                 issuer.dispatch(permit)
@@ -815,9 +809,10 @@ def test_pending_readback_can_expire_without_losing_unsent_evidence(ledger_db: L
         with (
             arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=limits(), deadline=20, owner_id="short") as first,
             patch.object(issuance, "confirm_pending_on", side_effect=expire),
-            pytest.raises(PayloadDeadlineError),
+            pytest.raises(PayloadCommitUnknown) as refusal,
         ):
             issuer.certify_unsent(permit, disposition_scope=first)
+        assert isinstance(refusal.value.__cause__, PayloadDeadlineError)
         with arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=limits(), deadline=30, owner_id="last") as recovery:
             assert _states(recovery, permit) == (PayloadPermitState.ISSUING, PayloadDigestState.DELETING)
             _settle_unsent(recovery, joined, issuer.certify_unsent(permit, disposition_scope=recovery))

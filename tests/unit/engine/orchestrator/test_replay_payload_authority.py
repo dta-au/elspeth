@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -13,6 +14,7 @@ from elspeth.contracts.payload_identity import PayloadAssociation, PayloadLedger
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.contracts.row_data import RowDataResult, RowDataState
 from elspeth.contracts.schema import SchemaConfig
+from elspeth.core.config import ElspethSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -30,9 +32,15 @@ from elspeth.core.replay_payload_store import (
     require_call_payload,
     require_published_ref,
 )
+from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.engine.orchestrator.source_replay import prepare_audited_sources
+from elspeth.plugins.sinks.csv_sink import CSVSink
+from elspeth.plugins.sources.csv_source import CSVSource
+from tests.fixtures.base_classes import as_sink, as_source
 from tests.fixtures.landscape import leader_token_for, make_factory
+from tests.fixtures.pipeline import build_production_graph
+from tests.fixtures.stores import MockPayloadStore
 from tests.unit.core.landscape.test_call_payload_publication import _run
 from tests.unit.core.payload_ledger.test_inheritance import _mark
 from tests.unit.core.payload_ledger.test_publication import _Writer
@@ -40,6 +48,7 @@ from tests.unit.core.payload_ledger.test_retirement import _retire
 from tests.unit.core.test_replay_local_io import _replay_graph
 from tests.unit.engine.orchestrator.test_call_mode_session import _CURRENT_TOKEN, _factory
 from tests.unit.engine.orchestrator.test_power_automate_source_verify import _session_fixture
+from tests.unit.engine.orchestrator.test_run_payload_admission import _completed_source
 from tests.unit.engine.orchestrator.test_source_replay import _source_audit
 
 
@@ -51,6 +60,73 @@ def test_staging_an_identical_row_locally_does_not_authorize_source_hydration(tm
         with pytest.raises(AuditIntegrityError):
             prepare_audited_sources(factory, "previous-run", {"primary": source}, source_store=context.store)
         factory.query.get_row_data.assert_not_called()
+
+
+def _csv_pipeline(tmp_path: Path, mode: RunMode) -> tuple[PipelineConfig, ExecutionGraph, ElspethSettings]:
+    settings = ElspethSettings(
+        sources={"primary": {"plugin": "csv", "on_success": "out"}},
+        sinks={"out": {"plugin": "csv", "on_write_failure": "discard"}},
+        run_mode=mode,
+        replay_from=None if mode is RunMode.LIVE else "origin",
+        concurrency={"max_workers": 1},
+    )
+    config = PipelineConfig(
+        sources={
+            "primary": as_source(
+                CSVSource({"path": str(tmp_path / "in.csv"), "schema": {"mode": "observed"}, "on_validation_failure": "discard"})
+            )
+        },
+        transforms=[],
+        sinks={"out": as_sink(CSVSink({"path": str(tmp_path / "out.csv"), "schema": {"mode": "observed"}}))},
+        config={} if mode is RunMode.LIVE else {"run_mode": mode.value, "replay_from": "origin"},
+    )
+    return config, build_production_graph(config), settings
+
+
+@pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+def test_ephemeral_target_never_hydrates_a_durable_source(tmp_path: Path, mode: RunMode) -> None:
+    config, graph, settings = _csv_pipeline(tmp_path, mode)
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'ledger.db'}") as db:
+        memory = MockPayloadStore()
+        key = memory.store(b"source input")
+        assert _completed_source(db, tmp_path / "payload") == key
+        with (
+            patch(
+                "elspeth.engine.orchestrator.run_lifecycle.prepare_audited_sources", side_effect=AssertionError("unexpected read")
+            ) as hydrate,
+            pytest.raises(PayloadLedgerError, match="audit-only source"),
+        ):
+            Orchestrator(db).run(
+                config,
+                graph,
+                settings,
+                payload_store=memory,
+                run_id="child",
+                openrouter_catalog_sha256="b" * 64,
+                openrouter_catalog_source="bundled",
+            )
+        hydrate.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+def test_ephemeral_payloads_allow_entirely_in_memory_replay_and_verify(tmp_path: Path, mode: RunMode) -> None:
+    (tmp_path / "in.csv").write_text("value\n7\n", encoding="utf-8")
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'ledger.db'}") as db:
+        memory = MockPayloadStore()
+        for current, name in ((RunMode.LIVE, "origin"), (mode, "child")):
+            config, graph, settings = _csv_pipeline(tmp_path, current)
+            result = Orchestrator(db).run(
+                config,
+                graph,
+                settings,
+                payload_store=memory,
+                run_id=name,
+                openrouter_catalog_sha256="b" * 64,
+                openrouter_catalog_source="bundled",
+            )
+            assert result.run_id == name
+            assert result.status is RunStatus.COMPLETED
+            assert result.rows_processed == 1
 
 
 @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
@@ -315,6 +391,14 @@ def exercise_replayed_descriptors(url: str, tmp_path: Path) -> None:
         assert pin is not None
         store = stage.inherit(pin).store
         factory = RecorderFactory.read_only(db, payload_store=store)
+        require_published_ref(
+            store,
+            source_run_id="origin",
+            owner_table="operations",
+            owner_key=op.operation_id,
+            field_name="input_data_ref",
+            ref=op.input_data_ref,
+        )
         refs = collect_source_payload_refs(factory, "origin", source_store=store, graph=graph)
         assert not refs.input_refs and not refs.output_refs
         bound = SourceBoundPayloadStore(

@@ -133,6 +133,83 @@ def _begin_statements(trace: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+class TestBoundedWrite:
+    def test_timeout_applies_before_begin_and_resets_after_rollback(self, tmp_path: Path) -> None:
+        with _open_file_db(tmp_path) as db:
+            with db.engine.connect() as idle:
+                raw = idle.connection.driver_connection
+                assert isinstance(raw, sqlite3.Connection)
+                raw.execute("PRAGMA busy_timeout=1273")
+            trace = _attach_trace(db.engine)
+            with pytest.raises(RuntimeError, match="body failure"), db.write_connection(sqlite_busy_timeout_ms=lambda: 29) as conn:
+                assert conn.connection.driver_connection is raw
+                assert conn.get_execution_options()[WRITE_INTENT_OPTION] is True
+                assert raw.execute("PRAGMA busy_timeout").fetchone() == (29,)
+                raise RuntimeError("body failure")
+            assert _begin_statements(trace) == ["BEGIN IMMEDIATE"]
+            assert trace.index("PRAGMA busy_timeout=29") < trace.index("BEGIN IMMEDIATE")
+            assert trace.index("ROLLBACK") < trace.index("PRAGMA busy_timeout=1273")
+            with db.engine.connect() as after:
+                assert after.connection.driver_connection is raw
+                assert WRITE_INTENT_OPTION not in after.get_execution_options()
+                assert raw.execute("PRAGMA busy_timeout").fetchone() == (1273,)
+            with db.write_connection() as ordinary:
+                assert ordinary.connection.driver_connection is raw
+                assert raw.execute("PRAGMA busy_timeout").fetchone() == (1273,)
+
+    def test_failed_checkout_does_not_consume_budget_or_reenter_pool(self, tmp_path: Path) -> None:
+        with _open_file_db(tmp_path) as db:
+            events: list[str] = []
+            error = sqlite3.OperationalError("database is locked")
+
+            def failed_checkout(*args: object) -> None:
+                events.append("checkout")
+                raise error
+
+            def budget() -> int:
+                events.append("budget")
+                return 39
+
+            event.listen(db.engine, "checkout", failed_checkout)
+            try:
+                with pytest.raises(OperationalError) as raised, db.write_connection(sqlite_busy_timeout_ms=budget):
+                    pytest.fail("failed checkout admitted a write")
+                assert raised.value.orig is error
+                assert events == ["checkout"]
+            finally:
+                event.remove(db.engine, "checkout", failed_checkout)
+            with db.write_connection(sqlite_busy_timeout_ms=budget) as conn:
+                assert events == ["checkout", "budget"]
+                assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == 39
+
+    def test_reset_failure_discards_the_driver(self, tmp_path: Path) -> None:
+        def deny_reset(action: int, name: str | None, value: str | None, database: str | None, source: str | None) -> int:
+            if action == sqlite3.SQLITE_PRAGMA and name == "busy_timeout" and value == "5000":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        with _open_file_db(tmp_path) as db:
+            with (
+                pytest.raises(sqlite3.DatabaseError, match="not authorized"),
+                db.write_connection(sqlite_busy_timeout_ms=lambda: 31) as conn,
+            ):
+                raw = conn.connection.driver_connection
+                assert isinstance(raw, sqlite3.Connection)
+                assert raw.execute("PRAGMA busy_timeout").fetchone() == (31,)
+                raw.set_authorizer(deny_reset)
+            with db.engine.connect() as after:
+                assert after.connection.driver_connection is not raw
+                assert after.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == 5000
+
+    @pytest.mark.parametrize("wait", [0, -1, True, 2**31])
+    def test_invalid_budget_never_begins(self, tmp_path: Path, wait: int) -> None:
+        with _open_file_db(tmp_path) as db:
+            trace = _attach_trace(db.engine)
+            with pytest.raises(ValueError, match="busy_timeout"), begin_write(db.engine, sqlite_busy_timeout_ms=lambda: wait):
+                pytest.fail("invalid wait admitted a write")
+            assert _begin_statements(trace) == []
+
+
 class TestBeginMode:
     def test_write_connection_begins_with_begin_immediate(self, tmp_path: Path) -> None:
         db = _open_file_db(tmp_path)

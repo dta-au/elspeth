@@ -189,10 +189,42 @@ def _quarantine(conn: Connection, binding: PayloadBinding, sha256: str) -> None:
     conn.execute(quarantine.insert().values(original_event_id="hold", namespace=binding.namespace, sha256=sha256))
 
 
+def _assert_decision(
+    conn: Connection,
+    reservation: issuance.Reservation,
+    operation_id: str,
+    action: str,
+    details: dict[str, int | str | None],
+) -> None:
+    """Pin the exact stored representation, including absent versus null evidence."""
+    expected = {
+        "action": action,
+        "work_id": reservation.member.work_id,
+        "incarnation": reservation.member.incarnation,
+        "epoch_id": reservation.epoch.epoch_id,
+        "storage": reservation.epoch.storage,
+        "origin": reservation.origin.value,
+        "original_receipt": reservation.original_receipt,
+        "original_hint": reservation.original_hint,
+        **details,
+    }
+    value = conn.execute(
+        select(events.c.evidence_json).where(
+            events.c.operation_id == operation_id,
+            events.c.actor_id == reservation.epoch.executor_id,
+            events.c.sha256 == reservation.member.sha256,
+            events.c.event_kind == "DECISION",
+        )
+    ).scalar_one()
+    assert value.encode() == json.dumps(expected, sort_keys=True).encode()
+
+
 def _outcome(
     owner: effects.PayloadIssuer,
     permit: issuance.Issuance,
     state: PayloadPermitState,
+    *,
+    removed_bytes: int | None = 31,
 ) -> effects.DefinitiveOutcome:
     """Supply only the dispatcher result. Keep owner checks, SQL and transactions real."""
     removed = state is PayloadPermitState.REMOVED
@@ -201,7 +233,7 @@ def _outcome(
         state,
         effects.StorageProfile(owner.epoch.storage),
         int(removed),
-        31 if removed else 0,
+        removed_bytes if removed else 0,
         None if removed else errno.EACCES if state is PayloadPermitState.FAILED else errno.ENOENT,
         owner,
     )
@@ -299,6 +331,8 @@ class IssuanceCases:
         with ledger_db.read_only_connection() as conn:
             assert not issuance.confirm_reservation_on(conn, old)
             assert issuance.confirm_reservation_on(conn, current)
+            _assert_decision(conn, old, "work", "reserve", {"revision": 1, "planner_id": "planner"})
+            _assert_decision(conn, current, "work", "transfer", {"previous_epoch": "first", "resolved_issuance": None})
             assert conn.execute(select(digests)).one() == (binding.namespace, X, "DELETING", incarnation, receipt, 0, "second")
             row = conn.execute(select(reservations)).one()
             assert (row.origin, row.original_hint, row.original_receipt, row.epoch_id) == (origin, 0, receipt, "second")
@@ -311,6 +345,7 @@ class IssuanceCases:
             assert issuance.confirm_issuance_on(conn, permit)
             assert not issuance.confirm_issuance_on(conn, replace(permit, issuance_id="late"))
             assert not issuance.confirm_issuance_on(conn, replace(permit, reservation=old))
+            _assert_decision(conn, current, "send", "issue", {})
         with ledger_db.write_connection() as conn:
             with pytest.raises(issuance.PayloadIssuanceError):
                 issuance.transfer_on(conn, binding, current, epoch)
@@ -325,7 +360,7 @@ class IssuanceCases:
         incarnation = 1 if origin is PayloadReservationOrigin.ABSENT else 7
         with purge(ledger_db, binding) as scope:
             owner = effects.PayloadIssuer(scope, storage=effects.StorageProfile.LOCAL, epoch_id="first")
-            reserve_for_test(ledger_db, binding, owner.epoch, sha256=X, receipt=receipt, incarnation=incarnation, origin=origin)
+            held = reserve_for_test(ledger_db, binding, owner.epoch, sha256=X, receipt=receipt, incarnation=incarnation, origin=origin)
             joined = owner.join()
             with scope.transaction() as conn:
                 with pytest.raises(PayloadLedgerError):
@@ -336,6 +371,7 @@ class IssuanceCases:
             assert issuance.confirm_close_on(conn, owner.epoch, close_id="yield")
             assert not issuance.confirm_close_on(conn, owner.epoch, close_id="late")
             assert not issuance.confirm_epoch_on(conn, owner.epoch)
+            _assert_decision(conn, held, "yield", "return", {})
             expected = "ACTIVE" if origin is PayloadReservationOrigin.ACTIVE else "DELETED"
             assert conn.execute(select(digests)).one() == (binding.namespace, X, expected, incarnation, receipt, 0, None)
             assert conn.scalar(select(reservations.c.state)) == "RETURNED"
@@ -362,19 +398,31 @@ class IssuanceCases:
                 issuance.close_epoch_on(conn, binding, joined, close_id="yield")
         with ledger_db.read_only_connection() as conn:
             assert issuance.confirm_disposition_on(conn, permit, state=PayloadPermitState.UNSENT, disposition_id="stopped")
+            _assert_decision(conn, reservation, "stopped", "UNSENT", {"issuance_id": "request"})
+            assert conn.execute(select(permits.c.proof_json)).scalar_one() is None
             assert not issuance.confirm_issuance_on(conn, permit)
             assert conn.execute(select(digests)).one() == (binding.namespace, Y, "DELETING", 5, "previous-bytes", 1, "first")
             assert conn.scalar(select(reservations.c.state)) == "HELD"
 
-    @pytest.mark.parametrize("state", [PayloadPermitState.REMOVED, PayloadPermitState.ABSENT, PayloadPermitState.LOGICAL])
-    def test_terminal_after_quarantine(self, ledger_db: LandscapeDB, tmp_path: Path, state: PayloadPermitState) -> None:
+    @pytest.mark.parametrize(
+        ("state", "removed_bytes"),
+        [
+            (PayloadPermitState.REMOVED, 31),
+            (PayloadPermitState.REMOVED, None),
+            (PayloadPermitState.ABSENT, 0),
+            (PayloadPermitState.LOGICAL, 0),
+        ],
+    )
+    def test_terminal_after_quarantine(
+        self, ledger_db: LandscapeDB, tmp_path: Path, state: PayloadPermitState, removed_bytes: int | None
+    ) -> None:
         binding = provision_payload_root(ledger_db, tmp_path / "payloads")
         storage = effects.StorageProfile.SHARED if state is PayloadPermitState.LOGICAL else effects.StorageProfile.LOCAL
         with purge(ledger_db, binding) as scope:
             owner = effects.PayloadIssuer(scope, storage=storage, epoch_id="first")
             reservation = _prior_reservation(ledger_db, binding, owner.epoch)
             permit = owner.issue(reservation, issuance_id="request")
-            outcome = _outcome(owner, permit, state)
+            outcome = _outcome(owner, permit, state, removed_bytes=removed_bytes)
             with scope.transaction() as conn:
                 _quarantine(conn, binding, Y)
             with ledger_db.read_only_connection() as conn:
@@ -396,9 +444,19 @@ class IssuanceCases:
             assert conn.execute(select(digests)).one() == (binding.namespace, Y, "DELETED", 5, None, 0, None)
             assert conn.execute(select(members.c.state, members.c.terminal_id)).one() == ("SETTLED", "decision")
             assert conn.execute(select(reservations.c.state, reservations.c.disposition_id)).one() == ("SETTLED", "decision")
-            evidence = json.loads(conn.scalar(select(events.c.evidence_json).where(events.c.operation_id == "decision")))
-            assert evidence["physical_removals"] == (1 if state is PayloadPermitState.REMOVED else 0)
-            assert evidence["removed_bytes"] == (31 if state is PayloadPermitState.REMOVED else 0)
+            _assert_decision(
+                conn,
+                reservation,
+                "decision",
+                state.value,
+                {
+                    "issuance_id": "request",
+                    "physical_removals": int(state is PayloadPermitState.REMOVED),
+                    "removed_bytes": removed_bytes,
+                    "errno": None if state is PayloadPermitState.REMOVED else errno.ENOENT,
+                },
+            )
+            assert conn.execute(select(permits.c.proof_json)).scalar_one() is None
             if state is PayloadPermitState.LOGICAL:
                 from elspeth.core.landscape.schema import payload_reconciliation_table as nominations
 
@@ -435,6 +493,15 @@ class IssuanceCases:
                 issuance.close_epoch_on(conn, binding, joined, close_id="yield")
         with ledger_db.read_only_connection() as conn:
             assert conn.execute(select(permits.c.state)).scalars().all() == ["FAILED", "FAILED"]
+            for operation, request in (("first-error", "request"), ("second-error", "replacement")):
+                _assert_decision(
+                    conn,
+                    reservation,
+                    operation,
+                    "FAILED",
+                    {"issuance_id": request, "physical_removals": 0, "removed_bytes": 0, "errno": errno.EACCES},
+                )
+            assert conn.execute(select(permits.c.proof_json)).scalars().all() == [None, None]
             assert conn.scalar(select(digests.c.state)) == "DELETING"
             assert conn.scalar(select(members.c.state)) == "RESERVED"
 
@@ -481,7 +548,23 @@ class IssuanceCases:
                 assert issuance.confirm_disposition_on(conn, permit, state=PayloadPermitState.RESOLVED, disposition_id="proof")
                 assert issuance.confirm_reservation_on(conn, recovered)
                 assert not issuance.confirm_issuance_on(conn, permit)
-                proof_record = json.loads(conn.scalar(select(permits.c.proof_json)))
+                _assert_decision(conn, original, "proof", "RESOLVED", {"issuance_id": "lost", "successor_epoch": "second"})
+                _assert_decision(conn, recovered, "previous", "transfer", {"previous_epoch": "first", "resolved_issuance": "lost"})
+                stored = conn.execute(select(permits.c.proof_json)).scalar_one()
+                expected = {
+                    "storage": "local",
+                    "executor_id": _local_identity(),
+                    "epoch_id": "first",
+                    "issuance_id": "lost",
+                    "successor_epoch": "second",
+                    "successor_executor": owner.epoch.executor_id,
+                    "exit_verifier_id": "host-verifier",
+                    "exit_receipt_id": "exit",
+                    "drain_verifier_id": "storage-verifier",
+                    "drain_receipt_id": "drain",
+                }
+                assert stored.encode() == json.dumps(expected, sort_keys=True).encode()
+                proof_record = json.loads(stored)
                 assert (proof_record["issuance_id"], proof_record["executor_id"]) == ("lost", _local_identity())
                 assert {"machine_id", "boot_id", "pid", "start_ticks", "pid_namespace", "nonce"}.isdisjoint(proof_record)
                 assert (proof_record["exit_receipt_id"], proof_record["drain_receipt_id"]) == ("exit", "drain")

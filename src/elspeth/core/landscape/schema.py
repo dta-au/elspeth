@@ -762,6 +762,7 @@ payload_holders_table = Table(
     Column("owner_id", String(128), nullable=False),
     Column("request_id", String(128), nullable=False),
     Column("reservation_id", String(32), nullable=False),
+    Column("expire_unadmitted", Boolean, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("reserved_until", DateTime(timezone=True), nullable=False),
     Column("expires_at", DateTime(timezone=True)),
@@ -772,6 +773,8 @@ payload_holders_table = Table(
     UniqueConstraint("namespace", "kind", "holder_id", "generation", name="uq_payload_holder_binding"),
     CheckConstraint(_enum_in_check("kind", PayloadHolderKind), name="ck_payload_holder_kind"),
     CheckConstraint(_enum_in_check("state", PayloadHolderState), name="ck_payload_holder_state"),
+    CheckConstraint("kind = 'RUN' OR NOT expire_unadmitted", name="ck_payload_holder_expiry_scope"),
+    CheckConstraint("expire_unadmitted IN (0, 1)", name="ck_payload_holder_expiry_flag").ddl_if(dialect="sqlite"),
     CheckConstraint("generation >= 1", name="ck_payload_holder_generation"),
     CheckConstraint("typeof(generation) = 'integer'", name="ck_payload_holder_generation_type").ddl_if(dialect="sqlite"),
     CheckConstraint("length(holder_id) > 0 AND length(owner_id) > 0 AND length(request_id) > 0", name="ck_payload_holder_identity"),
@@ -811,6 +814,15 @@ Index(
     payload_holders_table.c.generation,
     sqlite_where=payload_holders_table.c.state == PayloadHolderState.STAGING,
     postgresql_where=payload_holders_table.c.state == PayloadHolderState.STAGING,
+)
+Index(
+    "ix_payload_holder_direct_expiry",
+    payload_holders_table.c.namespace,
+    payload_holders_table.c.expires_at,
+    payload_holders_table.c.holder_id,
+    payload_holders_table.c.generation,
+    sqlite_where=(payload_holders_table.c.state == PayloadHolderState.STAGING) & payload_holders_table.c.expire_unadmitted.is_(True),
+    postgresql_where=(payload_holders_table.c.state == PayloadHolderState.STAGING) & payload_holders_table.c.expire_unadmitted.is_(True),
 )
 
 
@@ -876,6 +888,13 @@ Index(
     payload_attempts_table.c.attempt_id,
     sqlite_where=payload_attempts_table.c.state.in_((PayloadAttemptState.PENDING, PayloadAttemptState.SEALED)),
     postgresql_where=payload_attempts_table.c.state.in_((PayloadAttemptState.PENDING, PayloadAttemptState.SEALED)),
+)
+Index(
+    "ix_payload_attempts_invalidated",
+    payload_attempts_table.c.namespace,
+    payload_attempts_table.c.attempt_id,
+    sqlite_where=payload_attempts_table.c.state == PayloadAttemptState.INVALIDATED,
+    postgresql_where=payload_attempts_table.c.state == PayloadAttemptState.INVALIDATED,
 )
 
 # Expected members, acquisitions and claims are independently queryable.
@@ -4415,6 +4434,65 @@ Index("ix_batches_run_status", batches_table.c.run_id, batches_table.c.status)
 Index("ix_batch_members_batch", batch_members_table.c.batch_id)
 Index("ix_aggregation_results_run", aggregation_results_table.c.run_id)
 Index("ix_aggregation_result_outputs_ref", aggregation_result_outputs_table.c.token_data_ref)
+# The independent payload evidence check looks up the digest before it
+# compares ownership. Keep absent references out of both database indexes.
+Index(
+    "ix_rows_source_data_ref",
+    rows_table.c.source_data_ref,
+    rows_table.c.run_id,
+    sqlite_where=rows_table.c.source_data_ref.is_not(None),
+    postgresql_where=rows_table.c.source_data_ref.is_not(None),
+)
+Index(
+    "ix_tokens_token_data_ref",
+    tokens_table.c.token_data_ref,
+    tokens_table.c.run_id,
+    sqlite_where=tokens_table.c.token_data_ref.is_not(None),
+    postgresql_where=tokens_table.c.token_data_ref.is_not(None),
+)
+Index(
+    "ix_operations_input_data_ref",
+    operations_table.c.input_data_ref,
+    operations_table.c.run_id,
+    sqlite_where=operations_table.c.input_data_ref.is_not(None),
+    postgresql_where=operations_table.c.input_data_ref.is_not(None),
+)
+Index(
+    "ix_operations_output_data_ref",
+    operations_table.c.output_data_ref,
+    operations_table.c.run_id,
+    sqlite_where=operations_table.c.output_data_ref.is_not(None),
+    postgresql_where=operations_table.c.output_data_ref.is_not(None),
+)
+Index(
+    "ix_calls_request_ref",
+    calls_table.c.request_ref,
+    sqlite_where=calls_table.c.request_ref.is_not(None),
+    postgresql_where=calls_table.c.request_ref.is_not(None),
+)
+Index(
+    "ix_calls_response_ref",
+    calls_table.c.response_ref,
+    sqlite_where=calls_table.c.response_ref.is_not(None),
+    postgresql_where=calls_table.c.response_ref.is_not(None),
+)
+Index(
+    "ix_routing_events_reason_ref",
+    routing_events_table.c.reason_ref,
+    routing_events_table.c.run_id,
+    sqlite_where=routing_events_table.c.reason_ref.is_not(None),
+    postgresql_where=routing_events_table.c.reason_ref.is_not(None),
+)
+Index(
+    "ix_coalesce_effects_expected_token_data_ref",
+    coalesce_effects_table.c.expected_token_data_ref,
+    coalesce_effects_table.c.run_id,
+)
+Index(
+    "ix_sink_effect_members_payload_hash",
+    sink_effect_members_table.c.payload_hash,
+    sink_effect_members_table.c.run_id,
+)
 Index("ix_batch_outputs_batch", batch_outputs_table.c.batch_id)
 
 # Indexes for existing Phase 1 tables

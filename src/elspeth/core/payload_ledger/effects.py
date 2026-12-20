@@ -12,24 +12,25 @@ import hashlib
 import os
 import re
 import stat
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
-from threading import current_thread
+from threading import Event, current_thread
 from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, select
 
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError, _check_id, _check_text, _check_version
 from elspeth.contracts.payload_store import IntegrityError
-from elspeth.core.landscape.schema import PayloadAttemptState, PayloadPermitState
+from elspeth.core.landscape.schema import PayloadPermitState
 from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
 from elspeth.core.landscape.schema import payload_attempts_table as attempts
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger import arbitration, issuance, liveness
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope
+from elspeth.core.payload_ledger.attempts import attempt_disposition_complete
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.files import _check_directory, _check_root, _check_shard, _open_entry
@@ -104,7 +105,7 @@ class UnattributedName:
     name: str
 
 
-def nominate(binding: PayloadBinding) -> Iterator[CanonicalNomination | UnattributedName]:
+def nominate(binding: PayloadBinding) -> Generator[CanonicalNomination | UnattributedName]:
     """Stream strict direct children only. No receipt, claim or liveness inference."""
     with _root(binding) as root_fd, os.scandir(root_fd) as entries:
         for child in entries:
@@ -163,7 +164,7 @@ def _terminal_temp(conn: Connection, expected: TempCleanup) -> bool:
             acquisitions.c.temp_id == expected.temp_id,
             acquisitions.c.supplied.is_(True),
             attempts.c.disposition_id == expected.disposition_id,
-            attempts.c.state.in_((PayloadAttemptState.INVALIDATED, PayloadAttemptState.REAPED, PayloadAttemptState.RETIRED)),
+            attempt_disposition_complete(),
         )
     )
     return conn.execute(statement).scalar_one_or_none() == expected.temp_id
@@ -179,11 +180,15 @@ def _target_size(shard_fd: int, name: str) -> int | None:
     return info.st_size
 
 
-def cleanup_temp(scope: ArbitrationScope, expected: TempCleanup, *, local: LocalQualification | None = None) -> TempResult:
+def cleanup_temp(
+    scope: ArbitrationScope, expected: TempCleanup, *, local: LocalQualification | None = None, stop: Event | None = None
+) -> TempResult:
     """Recheck committed attribution, then unlink the exact private temp only."""
     _require_exclusive(scope)
     if not isinstance(expected, TempCleanup) or expected.namespace != scope.binding.namespace:
         raise PayloadLedgerError("Expected an exact bound temporary payload")
+    if stop is not None and not isinstance(stop, Event):
+        raise PayloadLedgerError("Expected a cooperative stop event")
     with durable_transaction(scope.db, transaction=scope.transaction, confirm=lambda conn: _terminal_temp(conn, expected)) as conn:
         if not _terminal_temp(conn, expected):
             raise PayloadLedgerError("Missing terminal payload attempt or temporary file binding")
@@ -202,6 +207,8 @@ def cleanup_temp(scope: ArbitrationScope, expected: TempCleanup, *, local: Local
             _check_root(root_fd, scope.binding)
             _check_shard(root_fd, key, shard_fd)
             _require_exclusive(scope)
+            if stop is not None and stop.is_set():
+                raise EffectStopped("Temporary payload cleanup stopped")
             try:
                 os.unlink(name, dir_fd=shard_fd)
             except FileNotFoundError:
@@ -214,6 +221,10 @@ def cleanup_temp(scope: ArbitrationScope, expected: TempCleanup, *, local: Local
 class StorageProfile(Enum):
     LOCAL = "local"
     SHARED = "shared"
+
+
+class EffectStopped(PayloadLedgerError):
+    """A cooperative stop was observed before a new effect could begin."""
 
 
 class EffectUnresolved(PayloadLedgerError):
@@ -428,11 +439,22 @@ class PayloadIssuer:
     to record disposition. No ledger row can recreate a right to dispatch.
     """
 
-    def __init__(self, scope: ArbitrationScope, *, storage: StorageProfile, epoch_id: str, local: LocalQualification | None = None) -> None:
+    def __init__(
+        self,
+        scope: ArbitrationScope,
+        *,
+        storage: StorageProfile,
+        epoch_id: str,
+        local: LocalQualification | None = None,
+        stop: Event | None = None,
+    ) -> None:
         _require_exclusive(scope)
+        if stop is not None and not isinstance(stop, Event):
+            raise PayloadLedgerError("Expected a cooperative stop event")
         if not isinstance(storage, StorageProfile) or (storage is StorageProfile.SHARED and local is not None):
             raise PayloadLedgerError("Expected a payload storage profile")
         self._local = local
+        self._stop = stop
         self._scope = scope
         self._original = self
         self._pid = os.getpid()
@@ -463,10 +485,15 @@ class PayloadIssuer:
         """Recovery identity only. This permit is never dispatchable."""
         return self._unconfirmed
 
+    def _allow_effect(self) -> None:
+        _require_exclusive(self._scope)
+        if self._stop is not None and self._stop.is_set():
+            raise EffectStopped("Payload dispatch stopped")
+
     @contextmanager
     def _exclusive(self) -> Iterator[None]:
         _require_owner(self)
-        _require_exclusive(self._scope)
+        self._allow_effect()
         if self._busy or self._joined is not None:
             raise PayloadLedgerError("Payload executor busy or already joined")
         self._busy = True
@@ -586,7 +613,7 @@ class PayloadIssuer:
                     except FileNotFoundError:
                         # An independent writer can create the same shard.
                         _check_root(root_fd, binding)
-                        _require_exclusive(self._scope)
+                        self._allow_effect()
                         with suppress(FileExistsError):
                             os.mkdir(key[:2], mode=0o700, dir_fd=root_fd)
                         os.fsync(root_fd)
@@ -595,7 +622,7 @@ class PayloadIssuer:
                         _check_root(root_fd, binding)
                         _check_shard(root_fd, key, shard_fd)
                         _require_owner(self)
-                        _require_exclusive(self._scope)
+                        self._allow_effect()
                         error = None
                         # From this point even interruption cannot certify
                         # the request unsent. Never retry this syscall here.

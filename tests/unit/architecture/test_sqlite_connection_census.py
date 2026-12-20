@@ -345,6 +345,10 @@ _PINNED: dict[SiteKey, tuple[Access, str]] = {
         "Only the PostgreSQL branch creates an engine directly. SQLite uses sqlite_inspection_engine.",
     ),
     ("core/landscape/database.py", "LandscapeDB.from_url", "create_engine", 1): _LANDSCAPE_FULL,
+    ("core/payload_ledger/activation.py", "_require_fresh_database", "create_engine", 1): (
+        "NOT-SQLITE",
+        "Only PostgreSQL locations reach create_engine. SQLite enrollment checks absence of the file and its sidecars.",
+    ),
     ("core/rate_limit/limiter.py", "RateLimiter.__init__", "sqlite3.connect", 1): (
         "WRITABLE-FULL",
         "Direct PRAGMA on the bucket connection",
@@ -395,6 +399,23 @@ def _assert_census(sites: list[Site], pinned: dict[SiteKey, tuple[Access, str]])
 def test_sqlite_connection_sites_are_classified() -> None:
     sites = [site for source in iter_gate_sources(_SRC) for site in scan_connections(source.path.relative_to(_SRC).as_posix(), source.tree)]
     _assert_census(sites, _PINNED)
+
+
+@pytest.mark.parametrize("driver", ["sqlite", "sqlite+pysqlite"])
+def test_activation_freshness_check_never_opens_sqlite(tmp_path: Path, driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.core.payload_ledger import activation
+
+    def unexpected_engine(*args: object, **kwargs: object) -> None:
+        pytest.fail("SQLite freshness checks must not construct an engine")
+
+    monkeypatch.setattr(activation, "create_engine", unexpected_engine)
+    path = tmp_path / "target.db"
+    url = f"{driver}:///{path}"
+    activation._require_fresh_database(url)
+    assert not path.exists()
+    path.touch()
+    with pytest.raises(activation.ActivationError):
+        activation._require_fresh_database(url)
 
 
 @pytest.mark.parametrize(

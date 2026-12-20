@@ -142,6 +142,48 @@ class PermitCases:
                 _stage(ledger_db, tmp_path, _FIRST)
             assert _cancel(ledger_db, tmp_path).staging == context.admission.staging
 
+    def test_unpromoted_permit_cannot_be_abandoned_as_a_direct_run(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        context = _stage(ledger_db, tmp_path)
+        admission = context.admission
+        with ledger_db.read_only_connection() as conn:
+            row = conn.execute(select(holders)).one()
+        assert row.expire_unadmitted is False
+        direct = RunPayloadRequest(row.holder_id, row.owner_id, row.request_id, authority._utc(row.expires_at))
+        with pytest.raises(PayloadAuthorityError):
+            RunPayloadContext.stage(ledger_db, root=tmp_path / "payload", run_id=context.run_id, request=direct)
+        with pytest.raises(PayloadAdmissionError):
+            RunPayloadContext.from_admission(ledger_db, admission=admission, associations=())
+        with pytest.raises(PayloadAuthorityError), ledger_db.write_connection() as conn:
+            authority.retire_staging_on(
+                conn, context.store.binding, admission.staging, retirement_id="without-header", cancellation_permit=_PERMIT
+            )
+        with pytest.raises(PayloadLedgerError):
+            context.retire_staging()
+        with (
+            pytest.raises(PayloadLedgerError),
+            ledger_db.write_connection() as conn,
+            admit_run_on(conn, run_id=context.run_id, admission=admission, permit=None),
+        ):
+            pytest.fail("A direct writer entered a Web permit admission")
+        assert _cancel(ledger_db, tmp_path).mode is PayloadRunMode.CANCELLED
+
+    def test_direct_reservation_cannot_be_recovered_as_a_permit_with_the_same_ids(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        request, owner = authority.permit_stage_identity(_PERMIT)
+        direct = replace(RunPayloadRequest.create(ledger_db, run_id=_PERMIT.run_id), request_id=request, owner_id=owner)
+        context = RunPayloadContext.stage(ledger_db, root=tmp_path / "payload", run_id=direct.run_id, request=direct)
+        admission = context.admission
+        with pytest.raises(PayloadAdmissionError):
+            _stage(ledger_db, tmp_path)
+        with pytest.raises(PayloadAdmissionError):
+            _cancel(ledger_db, tmp_path)
+        with (
+            pytest.raises(PayloadAdmissionError),
+            ledger_db.write_connection() as conn,
+            admit_run_on(conn, run_id=context.run_id, admission=admission, permit=_PERMIT),
+        ):
+            pytest.fail("A direct reservation was consumed by a Web permit")
+        context.retire_staging()
+
     def test_staging_recovery_refuses_missing_roles_and_rechecks_actual_sealed_bytes(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         stage = _stage(ledger_db, tmp_path, _FIRST)
         key = stage.store.store_as(_BODY, field_name=_FIRST.field_name, critical=True)

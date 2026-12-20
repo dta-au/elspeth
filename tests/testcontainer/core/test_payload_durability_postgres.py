@@ -3,16 +3,20 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import Connection, create_engine, event, make_url
 from tests.helpers.postgres_target import postgres_test_target
+from tests.unit.core.payload_ledger.test_arbitration import limits
 from tests.unit.core.payload_ledger.test_durability import _INSERT, DurabilityCases, create_cases, exact_readback
 
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
-from elspeth.core.payload_ledger import durability
+from elspeth.core.payload_ledger import arbitration, durability
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, PayloadDurabilityError, _CommitRoute, durable_transaction
+from elspeth.core.payload_ledger.liveness import LockMode
+from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
 pytestmark = pytest.mark.testcontainer
 
@@ -46,6 +50,30 @@ def ledger_db(postgres_url: str, tmp_path: Path) -> Iterator[LandscapeDB]:
 
 class TestPostgresDurability(DurabilityCases):
     """Check the shared readback and rollback contract."""
+
+
+def test_fresh_read_only_confirmation_uses_remaining_arbitration_time(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    binding = provision_payload_root(ledger_db, tmp_path / "root")
+
+    def confirm(reader: Connection) -> bool:
+        assert writer.closed and reader is not writer and reader.in_transaction()
+        assert reader.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "on"
+        assert reader.exec_driver_sql("SHOW lock_timeout").scalar_one() == "80ms"
+        assert reader.exec_driver_sql("SHOW statement_timeout").scalar_one() == "500ms"
+        assert reader.exec_driver_sql("SHOW idle_in_transaction_session_timeout").scalar_one() == "3s"
+        return exact_readback(reader)
+
+    with (
+        patch.object(arbitration, "monotonic", return_value=10.0) as clock,
+        arbitration.arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=limits(), deadline=20.0, owner_id="cleanup") as scope,
+        durable_transaction(ledger_db, transaction=scope.transaction, confirm=confirm) as writer,
+    ):
+        assert writer.exec_driver_sql("SHOW statement_timeout").scalar_one() == "2s"
+        writer.exec_driver_sql(_INSERT)
+        clock.return_value = 19.5
+    with ledger_db.connection() as check:
+        assert check.exec_driver_sql("SHOW statement_timeout").scalar_one() == "12s"
+        assert exact_readback(check)
 
 
 def test_only_final_commit_is_exempt_after_journal_and_deadline_work(ledger_db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:

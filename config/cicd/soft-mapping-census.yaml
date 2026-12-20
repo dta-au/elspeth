@@ -218,7 +218,6 @@ files:
   src/elspeth/core/landscape/run_lifecycle_repository.py:
     Mapping[str, Any]: 2
     dict[str, Any]: 2
-    dict[str, object]: 1
   src/elspeth/core/landscape/scheduler/barrier.py:
     Mapping[str, object]: 5
     dict[str, object]: 3
@@ -1081,5 +1080,5 @@ totals:
   MutableMapping[str, Any]: 9
   boundary: 67
   dict[str, Any]: 946
-  dict[str, object]: 396
-  soft: 2424
+  dict[str, object]: 395
+  soft: 2423

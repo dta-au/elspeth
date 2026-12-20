@@ -523,7 +523,7 @@ class ClosureCases:
         from elspeth.core.landscape.schema import run_coordination_table
         from tests.unit.core.payload_ledger.test_admission import _PERMIT, _seal
 
-        request = _reserve(ledger_db, tmp_path)
+        request = _reserve(ledger_db, tmp_path, permit=_PERMIT)
         _seal(ledger_db, request, "a")
         cancelled = replace(request, mode=PayloadRunMode.CANCELLED, cancellation_id="cancel")
         with ledger_db.write_connection() as conn, admit_run_on(conn, run_id=_RUN, admission=cancelled, permit=_PERMIT) as result:

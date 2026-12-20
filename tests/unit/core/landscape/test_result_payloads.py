@@ -27,6 +27,7 @@ from elspeth.contracts.enums import AggregationMemberAction
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.node_state_context import AggregationFlushContext
 from elspeth.contracts.payload_dependencies import PayloadDependencyError
+from elspeth.contracts.payload_identity import PayloadAuthorityError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.sink_effects import (
@@ -48,6 +49,7 @@ from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.data_flow.outcomes import record_buffered_outcome_guarded
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.execution import result_payloads
 from elspeth.core.landscape.execution.batches import add_batch_member_guarded
 from elspeth.core.landscape.execution.sink_effect_identity import resolve_sink_effect_members
 from elspeth.core.landscape.factory import RecorderFactory
@@ -55,6 +57,7 @@ from elspeth.core.landscape.run_coordination_repository import fenced_leader_tra
 from elspeth.core.landscape.schema import (
     aggregation_result_outputs_table,
     aggregation_results_table,
+    coalesce_effects_table,
     payload_acquisitions_table,
     payload_associations_table,
     payload_declarations_table,
@@ -62,6 +65,7 @@ from elspeth.core.landscape.schema import (
     sink_effect_attempts_table,
     sink_effect_members_table,
     sink_effects_table,
+    tokens_table,
 )
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
@@ -71,6 +75,7 @@ from tests.fixtures.landscape import make_factory
 from tests.unit.core.landscape.test_sink_effect_finalization import _descriptor, _request
 from tests.unit.core.landscape.test_sink_effect_lifecycle import _returned_member_attempt
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_request
+from tests.unit.core.landscape.test_token_payload_controls import _Path, _prepare
 from tests.unit.core.payload_ledger.test_runtime import promoted, staged
 from tests.unit.engine.test_sink_effect_executor import _CumulativeObservableSink, _CumulativeTarget, _execution_request
 
@@ -302,6 +307,55 @@ class ResultPayloadCases:
         _omit(writer.db, "aggregation_result_outputs", canonical_json((_BATCH, 1)))
         with pytest.raises(PayloadPublicationDiscrepancy):
             writer.complete(writer.resume(), ref)
+
+    def test_cold_aggregation_reads_only_current_exact_output_and_dependencies(self, writer: _Writer) -> None:
+        writer.start_batch()
+        routed = writer.store.store(b"newly routed")
+        receipt = writer.complete(writer.factory, routed)
+        ref = receipt.output_refs[1]
+        store = writer.resume().payload_store
+        assert isinstance(store, RunPayloadStore)
+        with pytest.raises(PayloadAuthorityError):
+            store.retrieve(ref)
+        with pytest.raises(PayloadPublicationDiscrepancy):
+            result_payloads.hold_barrier_output(store, node_id="aggregate", digest=ref, aggregation_slot=(_BATCH, 0))
+        proof = result_payloads.hold_barrier_output(store, node_id="aggregate", digest=ref, aggregation_slot=(_BATCH, 1))
+        assert store.retrieve(ref) == writer.store.retrieve(ref)
+        with pytest.raises(PayloadPublicationDiscrepancy):
+            proof.require_dependencies(PipelineRow({"ordinal": 1, "blob_ref": "a" * 64}, _CONTRACT))
+        proof.require_dependencies(PipelineRow({"ordinal": 1, "blob_ref": routed}, _CONTRACT))
+        assert store.retrieve(routed) == b"newly routed"
+        _omit(writer.db, "aggregation_result_outputs", canonical_json((_BATCH, 1)))
+        with pytest.raises(PayloadPublicationDiscrepancy):
+            result_payloads.hold_barrier_output(store, node_id="aggregate", digest=ref, aggregation_slot=(_BATCH, 1))
+
+    @pytest.mark.parametrize("omit", ["expanded", "coalesced", "effect"])
+    def test_cold_barrier_child_reads_require_token_and_any_coalesce_effect(
+        self, ledger_db: LandscapeDB, tmp_path: Path, omit: str
+    ) -> None:
+        path = _Path.EXPAND if omit == "expanded" else _Path.COALESCE
+        drive = _prepare(ledger_db, tmp_path, path)
+        child = drive.perform(drive.factory, drive.digest).token_ids[-1]
+        with ledger_db.read_only_connection() as conn:
+            token, effect = tokens_table.c, coalesce_effects_table.c
+            ref = conn.execute(select(token.token_data_ref).where(token.token_id == child)).scalar_one()
+            effect_id = conn.execute(select(effect.effect_id).where(effect.result_token_id == child)).scalar_one_or_none()
+        assert (effect_id is not None) == (path is _Path.COALESCE)
+        store = drive.resume().payload_store
+        assert isinstance(store, RunPayloadStore)
+        with pytest.raises(PayloadAuthorityError):
+            store.retrieve(ref)
+        proof = result_payloads.hold_barrier_output(store, node_id=path.value, digest=ref, token_id=child, coalesce_effect_id=effect_id)
+        assert store.retrieve(ref)
+        proof.require_dependencies(PipelineRow({"blob_ref": drive.digest}, _CONTRACT))
+        assert store.retrieve(drive.digest) == b"routed"
+        if omit == "effect":
+            assert effect_id is not None
+            _omit(ledger_db, "coalesce_effects", effect_id)
+        else:
+            _omit(ledger_db, "tokens", child)
+        with pytest.raises(PayloadPublicationDiscrepancy):
+            result_payloads.hold_barrier_output(store, node_id=path.value, digest=ref, token_id=child, coalesce_effect_id=effect_id)
 
     def test_aggregation_dependency_refusal_precedes_completion(self, writer: _Writer) -> None:
         writer.start_batch()

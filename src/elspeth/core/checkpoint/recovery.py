@@ -158,7 +158,7 @@ def _fetch_run(db: LandscapeDB, run_id: str) -> Row[Any] | None:
 def check_run_status_resumable(
     db: LandscapeDB, run_id: str, *, rate_limit_policy: RateLimitPolicy | None = None
 ) -> tuple[RunStatus | None, ResumeCheck]:
-    """Check existence, mode, run status and the operator policy when supplied.
+    """Check existence, run status, payload retention, mode and any supplied operator policy.
 
     Advisory callers may have no execution context. The enforcing resume
     path always supplies the injected policy, including a disabled registry.
@@ -192,6 +192,11 @@ def check_run_status_resumable(
     if run_status is not RunStatus.RUNNING and run_status not in _RESUMABLE_RUN_STATUSES:
         return run_status, ResumeCheck(
             can_resume=False, reason=f"Run status {run_status.value!r} is not resumable", cause=ResumeRefusalCause.RUN_TERMINAL
+        )
+
+    if run.payloads_purged_at is not None:
+        return run_status, ResumeCheck(
+            can_resume=False, reason="Run payloads were purged. Start a new run.", cause=ResumeRefusalCause.PAYLOADS_PURGED
         )
 
     mode_check = check_stored_run_mode_resumable(run_id, RunLoader().load(run).run_mode)

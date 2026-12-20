@@ -38,11 +38,13 @@ from elspeth.core.payload_ledger.authority import _utc, require_authority_on
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
 from elspeth.core.payload_ledger.files import MissKind, PayloadObservation, VerifiedRepair
 from elspeth.core.payload_ledger.protection import (
+    RETIREMENT_CONTRADICTION,
     MismatchKind,
     ProtectionDiagnostic,
     ProtectionReason,
     ProtectionSource,
     ProtectionState,
+    RetirementDiagnostic,
     inspect_protection_on,
     require_open_on,
 )
@@ -183,6 +185,21 @@ class _ClosureEvidence(_ContradictionEvidence):
     witness: _MismatchEvidence
 
 
+class _RetirementOwner(TypedDict):
+    kind: str
+    holder_id: str
+    generation: int
+    reservation_id: str
+    owner_table: NotRequired[str]
+    owner_key: NotRequired[str]
+
+
+class _RetirementEvidence(_ContradictionEvidence):
+    decision: Literal[ProtectionState.INCONSISTENT]
+    retirement: _RetirementOwner
+    witness: _MismatchEvidence
+
+
 def _contradiction(
     binding: PayloadBinding,
     sha256: str,
@@ -190,7 +207,7 @@ def _contradiction(
     operation_id: str,
     reason: str,
     actor_id: str,
-    diagnostic: ProtectionDiagnostic | None,
+    diagnostic: ProtectionDiagnostic | RetirementDiagnostic | None,
 ) -> _Event:
     _check_version(sha256, incarnation)
     if type(reason) is not str or not reason or "\x00" in reason:
@@ -204,12 +221,12 @@ def _contradiction(
         evidence = {"incarnation": incarnation, "reason": reason}
     else:
         if (
-            not isinstance(diagnostic, ProtectionDiagnostic)
+            not isinstance(diagnostic, ProtectionDiagnostic | RetirementDiagnostic)
             or not isinstance(binding, PayloadBinding)
             or diagnostic.namespace != binding.namespace
             or diagnostic.sha256 != sha256
             or diagnostic.incarnation != incarnation
-            or diagnostic.work_id != operation_id
+            or (diagnostic.work_id if isinstance(diagnostic, ProtectionDiagnostic) else diagnostic.operation_id) != operation_id
             or diagnostic.reason != reason
         ):
             raise PayloadDiscrepancyError("Expected the diagnostic for this exact work")
@@ -225,13 +242,35 @@ def _contradiction(
             detail["field_name"] = mismatch.field_name
         if mismatch.generation is not None:
             detail["generation"] = mismatch.generation
-        evidence = _ClosureEvidence(
-            incarnation=incarnation,
-            reason=reason,
-            decision=ProtectionState.INCONSISTENT,
-            group={"work_id": diagnostic.work_id, "seed_sha256": diagnostic.seed_sha256, "seed_incarnation": diagnostic.seed_incarnation},
-            witness=detail,
-        )
+        if isinstance(diagnostic, RetirementDiagnostic):
+            owner: _RetirementOwner = {
+                "kind": diagnostic.holder.kind.value,
+                "holder_id": diagnostic.holder.holder_id,
+                "generation": diagnostic.holder.generation,
+                "reservation_id": diagnostic.reservation_id,
+            }
+            if diagnostic.owner_table is not None and diagnostic.owner_key is not None:
+                owner["owner_table"] = diagnostic.owner_table
+                owner["owner_key"] = diagnostic.owner_key
+            evidence = _RetirementEvidence(
+                incarnation=incarnation,
+                reason=reason,
+                decision=ProtectionState.INCONSISTENT,
+                retirement=owner,
+                witness=detail,
+            )
+        else:
+            evidence = _ClosureEvidence(
+                incarnation=incarnation,
+                reason=reason,
+                decision=ProtectionState.INCONSISTENT,
+                group={
+                    "work_id": diagnostic.work_id,
+                    "seed_sha256": diagnostic.seed_sha256,
+                    "seed_incarnation": diagnostic.seed_incarnation,
+                },
+                witness=detail,
+            )
     return _Event(sha256, PayloadAuditEventKind.DISCREPANCY, operation_id, actor_id, json.dumps(evidence, sort_keys=True))
 
 
@@ -244,11 +283,11 @@ def record_discrepancy_on(
     operation_id: str,
     reason: str,
     actor_id: str,
-    diagnostic: ProtectionDiagnostic | None = None,
+    diagnostic: ProtectionDiagnostic | RetirementDiagnostic | None = None,
 ) -> str:
     """Record a locked inconsistency. A missing digest or skewed version can itself be the discrepancy."""
     event = _contradiction(binding, sha256, incarnation, operation_id, reason, actor_id, diagnostic)
-    if diagnostic is None and reason in ProtectionReason:
+    if diagnostic is None and (reason in ProtectionReason or reason == RETIREMENT_CONTRADICTION):
         raise PayloadDiscrepancyError("Expected a diagnostic for a protection discrepancy")
     recheck_payload_binding(conn, binding)
     return _original_on(conn, binding, uuid4().hex, event)
@@ -264,11 +303,11 @@ def matches_discrepancy_on(
     operation_id: str,
     reason: str,
     actor_id: str,
-    diagnostic: ProtectionDiagnostic | None = None,
+    diagnostic: ProtectionDiagnostic | RetirementDiagnostic | None = None,
 ) -> bool:
     _validate_id(original_event_id, 64)
     event = _contradiction(binding, sha256, incarnation, operation_id, reason, actor_id, diagnostic)
-    if diagnostic is None and reason in ProtectionReason:
+    if diagnostic is None and (reason in ProtectionReason or reason == RETIREMENT_CONTRADICTION):
         return False
     return _matches_on(conn, binding, original_event_id, event)
 
@@ -283,17 +322,56 @@ def _observation_event(observation: PayloadObservation, actor_id: str) -> _Event
     _check_quarantine_ids(observation.quarantine_ids)
     if observation.temp_id is not None:
         _check_id(observation.temp_id)
-    evidence = json.dumps(
+    evidence = _observation_evidence(observation, kind=observation.kind, temp_id=observation.temp_id)
+    return _Event(observation.sha256, PayloadAuditEventKind.DISCREPANCY, observation.attempt_id, actor_id, evidence)
+
+
+def _observation_evidence(member: PayloadObservation | VerifiedMember, *, kind: MissKind, temp_id: str | None) -> str:
+    return json.dumps(
         {
-            "kind": observation.kind.value,
-            "incarnation": observation.incarnation,
-            "byte_receipt": observation.byte_receipt,
-            "temp_id": observation.temp_id,
-            "quarantine_ids": observation.quarantine_ids,
+            "kind": kind.value,
+            "incarnation": member.incarnation,
+            "byte_receipt": member.byte_receipt,
+            "temp_id": temp_id,
+            "quarantine_ids": member.quarantine_ids,
         },
         sort_keys=True,
     )
-    return _Event(observation.sha256, PayloadAuditEventKind.DISCREPANCY, observation.attempt_id, actor_id, evidence)
+
+
+def recorded_missing_on(conn: Connection, binding: PayloadBinding, sealed: SealedAttempt) -> str | None:
+    """Identify an unrepaired local miss on this attempt after a failed seal check.
+
+    The caller has checked the live holder and namespace. Recheck the
+    acquisition independently of subsequent reports, without granting read
+    authority. Visibility delays and other contradictions are not absences.
+    """
+    _member_evidence_on(conn, binding, sealed, lock=True, check_publication=False)
+    a, q, e = acquisitions.c, quarantine.c, events.c
+    members = {member.sha256: member for member in sealed.members}
+    query = (
+        select(q.sha256, q.original_event_id, e.evidence_json)
+        .join_from(acquisitions, quarantine, (a.namespace == q.namespace) & (a.sha256 == q.sha256))
+        .join(events, q.original_event_id == e.event_id)
+        .where(
+            a.namespace == binding.namespace,
+            a.attempt_id == sealed.attempt_id,
+            q.clearance_event_id.is_(None),
+            q.repair_event_id.is_(None),
+            e.namespace == q.namespace,
+            e.sha256 == q.sha256,
+            e.event_kind == PayloadAuditEventKind.DISCREPANCY,
+            e.operation_id == sealed.attempt_id,
+            e.actor_id == sealed.authority.worker_id,
+        )
+        .order_by(q.sha256, q.original_event_id)
+    )
+    with conn.execute(query.execution_options(yield_per=100)) as rows:
+        for digest, event_id, evidence in rows:
+            member = members[digest]
+            if event_id not in member.quarantine_ids and evidence == _observation_evidence(member, kind=MissKind.MISSING, temp_id=None):
+                return member.sha256
+    return None
 
 
 def observe_on(conn: Connection, binding: PayloadBinding, attempt: PendingAttempt | SealedAttempt, observation: PayloadObservation) -> str:

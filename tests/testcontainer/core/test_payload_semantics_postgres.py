@@ -21,6 +21,7 @@ class TestPostgresSemantics(SemanticCases):
     def test_report_refuses_to_mix_statement_snapshots(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         stage = staged(ledger_db, tmp_path)
         promoted(stage)
+        binding = stage.admission.binding
         with ledger_db.read_only_connection() as conn, pytest.raises(PayloadEvidenceError, match="stable PostgreSQL snapshot"):
             assert conn.get_isolation_level() == "READ COMMITTED"
-            require_complete_on(conn, stage.admission.binding)
+            require_complete_on(conn, binding)

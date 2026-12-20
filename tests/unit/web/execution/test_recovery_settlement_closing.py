@@ -20,6 +20,7 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.repository import _RepositoryRunMutations
@@ -41,7 +42,6 @@ from elspeth.web.sessions.protocol import RunRecord, SessionOperationAuthority
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
-from tests.fixtures.run_payload_admission import reserve_run_payload
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_live_operation_context
@@ -1398,7 +1398,7 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
     binding = RunStartPermitBinding(run_id, "permit-1", 1, "e" * 64)
     with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
         factory = make_factory(db)
-        payload = reserve_run_payload(db, tmp_path / "payloads", run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payloads", permit=binding).admission
         factory.run_lifecycle.begin_run({}, "v1", run_id=run_id, run_start_permit=binding, payload_admission=payload)
         owner = leader_token_for(db, run_id)
         RunStartAdmissionRepository(db).mark_executing(binding, coordination_token=owner)
@@ -1512,7 +1512,7 @@ async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
     binding = RunStartPermitBinding(run_id, "permit-1", 1, "f" * 64)
     with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
         factory = make_factory(db)
-        payload = reserve_run_payload(db, tmp_path / "payloads", run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payloads", permit=binding).admission
         factory.run_lifecycle.begin_run({}, "v1", run_id=run_id, run_start_permit=binding, payload_admission=payload)
         owner = leader_token_for(db, run_id)
         RunStartAdmissionRepository(db).mark_executing(binding, coordination_token=owner)

@@ -5,9 +5,11 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -17,14 +19,20 @@ from sqlalchemy import Connection, select
 
 from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts import RunStatus
+from elspeth.contracts.coordination import mint_worker_id
 from elspeth.contracts.enums import NodeType
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+from elspeth.core.landscape.schema import payload_attempts_table as attempts
+from elspeth.core.landscape.schema import payload_claims_table as claims
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_epochs_table as epochs
 from elspeth.core.landscape.schema import payload_permits_table as permits
+from elspeth.core.landscape.schema import payload_publications_table as publications
+from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
 from elspeth.core.landscape.schema import payload_reservations_table as reservations
 from elspeth.core.landscape.schema import payload_retirements_table as retirements
 from elspeth.core.landscape.schema import payload_work_table as work
@@ -35,14 +43,18 @@ from elspeth.core.payload_ledger.arbitration import PayloadContentionError
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.discovery import PurgeCursor
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable_transaction
+from elspeth.core.payload_ledger.grants import ShareGrants
 from elspeth.core.payload_ledger.liveness import AdvisoryFallback
-from elspeth.core.payload_ledger.protection import quarantine_on
-from elspeth.core.payload_ledger.retirement import retire_on, retirement_page_on
+from elspeth.core.payload_ledger.protection import PayloadProtectionError, quarantine_on
+from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
+from elspeth.core.payload_ledger.retirement import PayloadRetirementContradiction, retire_on, retirement_page_on
 from tests.fixtures.landscape import make_factory, register_test_node
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.unit.core.payload_ledger.test_arbitration import limits, purge
 from tests.unit.core.payload_ledger.test_closure import _drive, _start
 from tests.unit.core.payload_ledger.test_effects import _local
+from tests.unit.core.payload_ledger.test_grants import _issue
+from tests.unit.core.payload_ledger.test_issuance import _death, _local_identity
 from tests.unit.core.payload_ledger.test_publication import _Writer
 from tests.unit.core.payload_ledger.test_retirement import _finish
 from tests.unit.core.payload_ledger.test_runtime import promoted, staged
@@ -111,6 +123,107 @@ def _execute(
 
 def _file(binding: PayloadBinding, digest: str) -> Path:
     return binding.root / digest[:2] / digest
+
+
+def _orphan(binding: PayloadBinding, data: bytes) -> str:
+    key = sha256(data).hexdigest()
+    path = _file(binding, key)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    path.write_bytes(data)
+    return key
+
+
+def _reconcile(
+    db: LandscapeDB,
+    binding: PayloadBinding,
+    candidates: tuple[str, ...],
+    *,
+    policy: executor.PurgePolicy | None = None,
+    cursor: PurgeCursor | None = None,
+) -> executor.PurgeProgress:
+    return executor.execute_reconcile_batch(
+        db,
+        binding,
+        cutoff=_cutoff(db),
+        actor_id="operator",
+        qualification=_approval(db, binding),
+        policy=_policy() if policy is None else policy,
+        candidates=candidates,
+        cursor=cursor,
+    )
+
+
+def _pass(db: LandscapeDB, binding: PayloadBinding, *, cutoff: datetime, max_batches: int = 10, page_size: int = 1) -> executor.PurgePass:
+    return executor.execute_purge_pass(
+        db,
+        binding,
+        actor_id="operator",
+        cutoff=cutoff,
+        qualification=_approval(db, binding),
+        max_batches=max_batches,
+        policy=replace(_policy(), page_size=page_size),
+    )
+
+
+def _outstanding(db: LandscapeDB, tmp_path: Path, *, reconcile: bool = False) -> tuple[executor.PurgeQualification, issuance.Issuance]:
+    """Leave an unresolved permit with a deterministic identity for synthetic attestations."""
+    if reconcile:
+        binding = provision_payload_root(db, tmp_path / "payload")
+        keys = (_orphan(binding, b"original"),)
+    else:
+        binding, keys = _retired(db, tmp_path, b"original")
+    with (
+        patch.object(effects, "_current_local_executor", return_value=_local_identity()),
+        patch.object(os, "unlink", side_effect=OSError(errno.EIO, "uncertain")),
+    ):
+        first = _reconcile(db, binding, keys) if reconcile else _execute(db, binding)
+    (pending,) = first.unresolved
+    assert pending.reservation.epoch.executor_id == _local_identity()
+    return _approval(db, binding), pending
+
+
+def _attestation(pending: issuance.Issuance) -> issuance.D17Proof:
+    return issuance.D17Proof(
+        _death(pending.reservation.epoch), issuance.VerifiedRequestDrain(pending, "storage", "exit", "drain"), "resolved"
+    )
+
+
+@contextmanager
+def _supervised(
+    approval: executor.PurgeQualification, verify: Callable[[issuance.Issuance], issuance.D17Proof | None]
+) -> Iterator[executor.PurgeQualification]:
+    assert approval.supervisor is None
+    from elspeth.core.payload_ledger.supervision import LocalSupervisor
+
+    with (
+        LocalSupervisor(binding=approval.binding, activation_id=approval.activation_id, mount=approval.mount) as supervisor,
+        patch.object(LocalSupervisor, "proof_for", side_effect=verify),
+    ):
+        yield replace(approval, supervisor=supervisor)
+
+
+def _recover(qualification: executor.PurgeQualification, *, reconcile: bool = False, stop: Event | None = None) -> executor.PurgeProgress:
+    db, binding = qualification.db, qualification.binding
+    if reconcile:
+        return executor.execute_reconcile_batch(
+            db,
+            binding,
+            candidates=(),
+            cutoff=_cutoff(db),
+            actor_id="operator",
+            qualification=qualification,
+            policy=_policy(),
+            stop=stop,
+        )
+    return executor.execute_purge_batch(
+        db,
+        binding,
+        cutoff=_cutoff(db),
+        actor_id="operator",
+        qualification=qualification,
+        policy=_policy(),
+        stop=stop,
+    )
 
 
 def _connected(db: LandscapeDB, tmp_path: Path) -> tuple[PayloadBinding, tuple[str, ...], datetime]:
@@ -194,6 +307,8 @@ class ExecutorCases:
             _file(binding, digest).unlink()
         result = _execute(ledger_db, binding)
         assert result.closed and result.epoch is not None
+        assert result.complete and result.exit_code == 0 and not result.pending_members
+        assert result.absent == int(absent) and not result.logical_completions
         assert result.physical_removals == (0 if absent else 1)
         assert result.removed_bytes == (0 if absent else 7)
         assert len(result.retirements) == 1
@@ -300,6 +415,8 @@ class ExecutorCases:
         with patch.object(os, "unlink", side_effect=PermissionError(errno.EACCES, "blocked")) as unlink:
             first = _execute(ledger_db, binding)
         assert first.closed and first.physical_removals == 0 and first.dispositions[0].state == "FAILED"
+        assert not first.complete and first.exit_code != 0
+        assert first.pending_members == (first.dispositions[0].issuance.reservation.member,)
         assert unlink.call_count == 1
         assert _file(binding, digest).exists()
         second = _execute(ledger_db, binding)
@@ -315,11 +432,66 @@ class ExecutorCases:
             second = _execute(ledger_db, binding)
         assert unlink.call_count == 1
         assert not first.closed and first.unresolved == second.unresolved
+        assert not second.complete and second.exit_code != 0 and not second.more
+        assert second.pending_members == (first.unresolved[0].reservation.member,)
         assert first.unresolved[0].reservation.member.sha256 == digest
         assert first.physical_removals == second.physical_removals == 0
         with ledger_db.connection() as conn:
             assert conn.execute(select(permits.c.state)).all() == [("ISSUING",)]
             assert conn.scalar(select(digests.c.state)) == "DELETING"
+
+    def test_uncertain_send_identity_survives_unavailable_cleanup(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, (digest,) = _retired(ledger_db, tmp_path, b"unknown")
+        with (
+            patch.object(os, "unlink", side_effect=OSError(errno.EIO, "uncertain")) as unlink,
+            patch.object(arbitration, "arbitrate", side_effect=[purge(ledger_db, binding), PayloadContentionError("blocked")]) as scope,
+        ):
+            result = _execute(ledger_db, binding, policy=replace(_policy(), disposition_attempts=1))
+        assert unlink.call_count == 1
+        assert result.close is executor.CloseState.UNRESOLVED and result.more
+        (unresolved,) = result.unresolved
+        assert unresolved.reservation.member.sha256 == digest
+        assert scope.call_count == 1
+        with ledger_db.connection() as conn:
+            assert issuance.confirm_pending_on(conn, unresolved)
+
+    def test_held_terminal_seat_defers_retirement(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        stage = staged(ledger_db, tmp_path)
+        digest = stage.store.store(b"still in use")
+        store = stage.activate(token=promoted(stage))
+        cutoff = _finish(_Writer(ledger_db, store.binding, store.authority))
+        coordinator = RunCoordinationRepository(ledger_db.engine)
+        seat = coordinator.acquire_export_leadership(
+            run_id=store.run_id, worker_id=mint_worker_id(store.run_id), window_seconds=60, payload_binding=store.binding
+        )
+        try:
+            result = _execute(ledger_db, store.binding, cutoff=cutoff)
+            (deferred,) = result.deferred
+            assert deferred.sha256 == digest and not result.retirements and result.epoch is None
+            assert _file(store.binding, digest).exists()
+            with ledger_db.connection() as conn:
+                assert conn.scalar(select(runs.c.payloads_purged_at)) is None
+        finally:
+            coordinator.release_seat(token=seat)
+        assert _execute(ledger_db, store.binding, cutoff=cutoff).physical_removals == 1
+
+    def test_settlement_budget_exhausted_retains_exact_request(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, (digest,) = _retired(ledger_db, tmp_path, b"sent")
+        policy = replace(_policy(), disposition_attempts=1)
+        with patch.object(issuance, "settle_on", side_effect=PayloadContentionError("blocked")):
+            progress = _execute(ledger_db, binding, policy=policy)
+        assert not _file(binding, digest).exists()
+        assert progress.close is executor.CloseState.UNRESOLVED and progress.contention
+        assert not progress.dispositions
+        (request,) = progress.unresolved
+        assert request.reservation.member.sha256 == digest
+        with ledger_db.connection() as conn:
+            assert issuance.confirm_pending_on(conn, request)
+            assert conn.scalar(select(epochs.c.state)) == "OPEN"
+        with patch.object(os, "unlink") as unlink:
+            again = _execute(ledger_db, binding)
+        unlink.assert_not_called()
+        assert again.unresolved == (request,)
 
     @pytest.mark.parametrize("fail", ["busy", "exhausted", "lost", "unconfirmed"])
     def test_close_budget_and_exact_readback(self, ledger_db: LandscapeDB, tmp_path: Path, fail: str) -> None:
@@ -347,9 +519,11 @@ class ExecutorCases:
         assert set(attempts) == {progress.close_id}
         if fail == "exhausted":
             assert progress.close is executor.CloseState.FAILED
+            assert not progress.complete and progress.exit_code != 0
             assert len(attempts) == _policy().disposition_attempts
         elif fail == "unconfirmed":
             assert progress.close is executor.CloseState.UNKNOWN
+            assert not progress.complete and progress.exit_code != 0
             assert len(attempts) == 1
         else:
             assert progress.closed
@@ -411,7 +585,7 @@ class ExecutorCases:
         policy = _policy()
         issue = effects.PayloadIssuer.issue
         dispatch = effects.PayloadIssuer.dispatch
-        with patch.object(arbitration, "monotonic", return_value=100.0) as clock:
+        with patch.object(arbitration, "monotonic", return_value=100.0) as clock, patch.object(executor, "monotonic", clock):
 
             def issue_once(owner: effects.PayloadIssuer, row: issuance.Reservation, *, issuance_id: str) -> issuance.Issuance:
                 permit = issue(owner, row, issuance_id=issuance_id)
@@ -470,6 +644,428 @@ class ExecutorCases:
                 keys[1]: "REMOVED",
                 keys[2]: "REMOVED",
             }
+
+    def test_bounded_pass_stops_once_issued_work_is_all_that_remains(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, keys, cutoff = _connected(ledger_db, tmp_path)
+        with patch.object(os, "unlink", side_effect=OSError(errno.EIO, "uncertain")):
+            partial = _execute(ledger_db, binding, cutoff=cutoff)
+        assert {item.sha256 for item in partial.pending_members} == set(keys)
+        (original,) = partial.unresolved
+        unrelated = staged(ledger_db, tmp_path, run_id="retired")
+        other = unrelated.store.store(b"unrelated")
+        unrelated.retire_staging()
+        result = _pass(ledger_db, binding, cutoff=cutoff)
+        assert len(result.batches) < 10 and not result.batches[-1].more
+        assert not result.complete and result.exit_code != 0
+        assert result.unresolved == (original,)
+        assert result.pending_members == (original.reservation.member,)
+        assert result.physical_removals == 3
+        assert _file(binding, keys[0]).exists()
+        assert all(not _file(binding, key).exists() for key in (other, *keys[1:]))
+        assert not _pass(ledger_db, binding, cutoff=cutoff).complete
+
+    def test_bounded_pass_honors_batch_budget_and_zeros_only_when_finished(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, keys = _retired(ledger_db, tmp_path, b"key 1", b"key 2", b"key 3")
+        cutoff = _cutoff(ledger_db)
+        with pytest.raises(PayloadLedgerError):
+            _pass(ledger_db, binding, cutoff=cutoff, max_batches=0)
+        first = _pass(ledger_db, binding, cutoff=cutoff, max_batches=1)
+        assert not first.complete and first.exit_code != 0 and first.physical_removals == 1
+        assert len(first.batches) == 1 and first.batches[-1].more
+        second = _pass(ledger_db, binding, cutoff=cutoff)
+        assert second.complete and second.exit_code == 0 and second.physical_removals == 2
+        assert not second.pending_members and not second.unresolved
+        assert all(not _file(binding, key).exists() for key in keys)
+
+    def test_bounded_pass_retains_each_outstanding_issuance(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, _ = _retired(ledger_db, tmp_path, b"one", b"two")
+        cutoff = _cutoff(ledger_db)
+        with patch.object(os, "unlink", side_effect=OSError(errno.EIO, "uncertain")):
+            first = _execute(ledger_db, binding, cutoff=cutoff)
+            second = _execute(ledger_db, binding, cutoff=cutoff)
+        assert len(first.unresolved) == 1 and len(second.unresolved) == 2
+        with patch.object(os, "unlink") as unlink:
+            result = _pass(ledger_db, binding, cutoff=cutoff)
+        unlink.assert_not_called()
+        assert len(result.batches) < 10 and not result.batches[-1].more
+        assert result.unresolved == second.unresolved
+        assert set(result.pending_members) == {request.reservation.member for request in second.unresolved}
+        assert result.exit_code != 0 and not result.complete and result.physical_removals == 0
+
+    def test_preexisting_quarantine_preserves_outstanding_request(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, (key,) = _retired(ledger_db, tmp_path, b"blocked")
+        with patch.object(os, "unlink", side_effect=OSError(errno.EIO, "uncertain")):
+            original = _execute(ledger_db, binding)
+        with ledger_db.write_connection() as conn:
+            event = quarantine_on(
+                conn, binding, sha256=key, incarnation=1, work_id="check", reason="closure_member_incarnation", actor_id="operator"
+            )
+        result = _execute(ledger_db, binding)
+        assert result.unresolved == original.unresolved
+        assert result.quarantine_ids == (event,) and result.exit_code != 0
+        assert not result.more and not result.complete and _file(binding, key).exists()
+
+    @pytest.mark.parametrize("active", [False, True])
+    def test_retirement_contradiction_rechecked_after_rollback(self, ledger_db: LandscapeDB, tmp_path: Path, active: bool) -> None:
+        if active:
+            stage = staged(ledger_db, tmp_path)
+            key = stage.store.store(b"contradiction")
+            store = stage.activate(token=promoted(stage))
+            binding = store.binding
+            cutoff = _finish(_Writer(ledger_db, binding, store.authority))
+        else:
+            binding, (key,) = _retired(ledger_db, tmp_path, b"contradiction")
+            cutoff = _cutoff(ledger_db)
+        with ledger_db.write_connection() as conn:
+            assert conn.scalar(select(digests.c.protection_hint)) == int(active)
+            conn.execute(digests.update().where(digests.c.sha256 == key).values(protection_hint=int(not active)))
+        with pytest.raises(PayloadRetirementContradiction) as refusal:
+            _execute(ledger_db, binding, cutoff=cutoff)
+        assert refusal.value.diagnostic.sha256 == key
+        with ledger_db.connection() as conn:
+            assert conn.scalar(select(quarantine.c.original_event_id).where(quarantine.c.sha256 == key)) is not None
+            assert conn.scalar(select(retirements.c.retirement_id)) is None
+            assert conn.scalar(select(runs.c.payloads_purged_at)) is None
+            assert conn.scalar(select(permits.c.state)) is None
+        assert _file(binding, key).is_file()
+
+    def test_stop_after_pre_dispatch_stat_preserves_bytes(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, (digest,) = _retired(ledger_db, tmp_path, b"content")
+        stop = Event()
+        measure = effects._target_size
+
+        def measure_then_stop(fd: int, key: str) -> int | None:
+            result = measure(fd, key)
+            stop.set()
+            return result
+
+        with patch.object(effects, "_target_size", measure_then_stop):
+            result = _execute(ledger_db, binding, stop=stop)
+        assert stop.is_set()
+        assert result.stopped and result.closed
+        assert _file(binding, digest).exists()
+        assert result.dispositions[0].state == "UNSENT"
+        assert _execute(ledger_db, binding).physical_removals == 1
+
+    def test_rejected_activation_precedes_preference_write(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, _ = _retired(ledger_db, tmp_path, b"fixture")
+        approval = replace(_approval(ledger_db, binding), activation_id="")
+        with patch.object(arbitration, "_reserve_on", wraps=arbitration._reserve_on) as hint, pytest.raises(PayloadBindingError):
+            executor.execute_purge_batch(
+                ledger_db, binding, cutoff=_cutoff(ledger_db), actor_id="operator", qualification=approval, policy=_policy()
+            )
+        hint.assert_not_called()
+
+    def test_one_page_window_eventually_settles_exact_member(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, (digest,) = _retired(ledger_db, tmp_path, b"one")
+        policy = replace(_policy(), page_size=1, max_pages=1)
+        cutoff = _cutoff(ledger_db)
+        cursor = None
+        deleted = 0
+        for _ in range(12):
+            progress = _execute(ledger_db, binding, policy=policy, cursor=cursor, cutoff=cutoff)
+            assert progress.pages <= 1
+            deleted += progress.physical_removals
+            cursor = progress.cursor
+            if not progress.more:
+                break
+        assert deleted == 1 and not _file(binding, digest).exists()
+        with ledger_db.connection() as conn:
+            assert conn.scalar(select(work.c.state)) == "COMPLETE"
+
+    def test_closed_grant_requires_release_before_retirement(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        parent = provision_payload_root(ledger_db, tmp_path / "payload")
+        service = ShareGrants(ledger_db, provision_share_root(ledger_db, parent))
+        grant = _issue(service)
+        with service.hold(grant, owner_id="reader") as reader:
+            service.close(grant)
+            assert not _execute(ledger_db, service.binding).retirements
+            assert _file(service.binding, reader.snapshot_sha256).exists()
+        result = _execute(ledger_db, service.binding)
+        assert result.closed and result.physical_removals == len(result.retirements)
+        assert not _file(service.binding, grant.grant_hash).exists()
+        assert all(item.candidate.holder.kind == "SHARE" for item in result.retirements)
+
+    def test_reconcile_disambiguates_unowned_names_without_retirement(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        stage = staged(ledger_db, tmp_path)
+        protected = stage.store.store(b"run")
+        store = stage.activate(token=promoted(stage))
+        _finish(_Writer(ledger_db, store.binding, store.authority))
+        orphan = _orphan(store.binding, b"unknown")
+        stale = sha256(b"missing").hexdigest()
+        keys = tuple(sorted((protected, orphan, stale)))
+        result = _reconcile(ledger_db, store.binding, keys)
+        assert result.closed and result.nominated == keys and not result.retirements
+        assert result.physical_removals == 1 and result.removed_bytes == len(b"unknown")
+        assert {d.issuance.reservation.member.sha256: d.state for d in result.dispositions} == {orphan: "REMOVED", stale: "ABSENT"}
+        assert _file(store.binding, protected).read_bytes() == b"run"
+        assert not _file(store.binding, orphan).exists()
+        with ledger_db.connection() as conn:
+            assert conn.scalar(select(runs.c.payloads_purged_at)) is None
+            assert conn.scalar(select(retirements.c.retirement_id)) is None
+            assert set(conn.scalars(select(work.c.kind))) == {"RECONCILE"}
+
+    def test_reconcile_occupied_member_does_not_block_unrelated_nomination(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, (occupied,) = _retired(ledger_db, tmp_path, b"frozen")
+        plan = _approved(ledger_db, binding, occupied)
+        unowned = _orphan(binding, b"other")
+        keys = tuple(sorted((unowned, occupied)))
+        result = _reconcile(ledger_db, binding, keys)
+        assert result.nominated == keys and result.occupied == (occupied,)
+        assert result.closed and result.physical_removals == 1
+        assert _file(binding, occupied).exists() and not _file(binding, unowned).exists()
+        with ledger_db.read_only_connection() as conn:
+            assert closure.matches_closure_on(conn, binding, plan)
+        assert _execute(ledger_db, binding).physical_removals == 1
+
+    def test_reconcile_consumes_prefix_and_recovers_without_new_candidates(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding = provision_payload_root(ledger_db, tmp_path / "payload")
+        keys = tuple(sorted((_orphan(binding, b"first"), _orphan(binding, b"next"))))
+        result = _reconcile(ledger_db, binding, keys, policy=replace(_policy(), max_pages=1))
+        assert result.nominated == keys[:1] and result.more and len(result.pending) == 1
+        assert not _execute(ledger_db, binding).dispositions
+        recovery = _reconcile(ledger_db, binding, (), cursor=result.cursor)
+        assert recovery.closed and recovery.physical_removals == 1 and not recovery.nominated
+        assert not _file(binding, keys[0]).exists() and _file(binding, keys[1]).exists()
+        final = _reconcile(ledger_db, binding, keys[len(result.nominated) :], cursor=recovery.cursor)
+        assert final.nominated == keys[1:] and final.physical_removals == 1
+
+    def test_reconcile_recovered_nomination_not_reissued(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding = provision_payload_root(ledger_db, tmp_path / "payload")
+        key = _orphan(binding, b"one")
+        with patch.object(os, "unlink", side_effect=PermissionError(errno.EACCES, "blocked")):
+            result = _reconcile(ledger_db, binding, (key,))
+        assert result.closed and not result.physical_removals
+        with patch.object(os, "unlink", wraps=os.unlink) as unlink:
+            again = _reconcile(ledger_db, binding, (key,))
+        assert again.physical_removals == 1 and again.nominated == (key,)
+        assert unlink.call_count == 1
+        assert len(again.dispositions) == 1
+
+    def test_reconcile_rejects_invalid_or_unbounded_pages(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding = provision_payload_root(ledger_db, tmp_path / "payload")
+        keys = tuple(sorted((_orphan(binding, b"a"), _orphan(binding, b"b"))))
+        for page, limit in ((keys * 2, 5), (keys[::-1], 5), (("invalid",), 5), (keys, 1)):
+            with pytest.raises(PayloadLedgerError):
+                _reconcile(ledger_db, binding, page, policy=replace(_policy(), page_size=limit))
+        with ledger_db.connection() as conn:
+            assert conn.scalar(select(work.c.work_id)) is None
+        assert all(_file(binding, key).exists() for key in keys)
+
+    @pytest.mark.parametrize("reconcile", [False, True])
+    def test_takeover_confirms_proof_and_new_issuance_before_successor_send(
+        self, ledger_db: LandscapeDB, tmp_path: Path, reconcile: bool
+    ) -> None:
+        approval, request = _outstanding(ledger_db, tmp_path, reconcile=reconcile)
+        proof = _attestation(request)
+        real_unlink = os.unlink
+        transferred = issuance.confirm_transfer_on
+        confirmations: list[issuance.Reservation] = []
+
+        def verify(pending: issuance.Issuance) -> issuance.D17Proof:
+            require_no_active_transaction(ledger_db.engine)
+            assert pending == request
+            with ledger_db.connection() as conn:
+                assert issuance.confirm_pending_on(conn, request)
+            return proof
+
+        def confirm(conn: Connection, row: issuance.Reservation, *, proof: issuance.D17Proof) -> bool:
+            assert transferred(conn, row, proof=proof)
+            confirmations.append(row)
+            return True
+
+        def send(path: str, *, dir_fd: int) -> None:
+            require_no_active_transaction(ledger_db.engine)
+            (new,) = confirmations
+            assert new.member == request.reservation.member and path == new.member.sha256
+            assert new.epoch != request.reservation.epoch
+            with ledger_db.connection() as conn:
+                old = conn.execute(select(permits).where(permits.c.issuance_id == request.issuance_id)).one()
+                assert old.state == "RESOLVED" and old.proof_json == proof.evidence(new.epoch)
+                fresh = conn.execute(select(permits).where(permits.c.state == "ISSUING")).one()
+                assert fresh.epoch_id == new.epoch.epoch_id and fresh.issuance_id != request.issuance_id
+            real_unlink(path, dir_fd=dir_fd)
+
+        with (
+            _supervised(approval, verify) as qualified,
+            patch.object(issuance, "confirm_transfer_on", side_effect=confirm),
+            patch.object(os, "unlink", side_effect=send) as unlink,
+        ):
+            result = _recover(qualified, reconcile=reconcile)
+        assert unlink.call_count == 1 and result.physical_removals == 1
+        assert result.closed and result.complete and result.exit_code == 0
+        assert result.resolved == (request,) and not result.unresolved and not result.pending_members
+
+    @pytest.mark.parametrize("fault", ["no_evidence", "owner", "request", "activation", "quarantine"])
+    def test_takeover_requires_current_bound_evidence(self, ledger_db: LandscapeDB, tmp_path: Path, fault: str) -> None:
+        approval, request = _outstanding(ledger_db, tmp_path)
+        key = request.reservation.member.sha256
+
+        def verify(pending: issuance.Issuance) -> issuance.D17Proof | None:
+            require_no_active_transaction(ledger_db.engine)
+            assert pending == request and fault != "activation"
+            if fault == "no_evidence":
+                return None
+            if fault == "owner":
+                wrong = replace(pending.reservation.epoch, epoch_id="other")
+                return _attestation(replace(pending, reservation=replace(pending.reservation, epoch=wrong)))
+            if fault == "request":
+                return _attestation(replace(pending, issuance_id="other"))
+            with ledger_db.write_connection() as conn:
+                quarantine_on(
+                    conn,
+                    approval.binding,
+                    sha256=key,
+                    incarnation=1,
+                    work_id="check",
+                    reason="closure_member_incarnation",
+                    actor_id="operator",
+                )
+            return _attestation(pending)
+
+        with _supervised(approval, verify) as qualified, patch.object(os, "unlink") as unlink:
+            result = _recover(replace(qualified, activation_id="other") if fault == "activation" else qualified)
+        unlink.assert_not_called()
+        assert not result.complete and result.exit_code != 0 and not result.more
+        assert result.unresolved == (request,) and not result.resolved
+        if fault == "quarantine":
+            assert result.quarantine_ids
+        with ledger_db.connection() as conn:
+            assert issuance.confirm_pending_on(conn, request)
+        assert _file(approval.binding, key).is_file()
+
+    @pytest.mark.parametrize("lost", [False, True])
+    def test_takeover_rechecks_unknown_transfer_without_reapplying(self, ledger_db: LandscapeDB, tmp_path: Path, lost: bool) -> None:
+        approval, request = _outstanding(ledger_db, tmp_path)
+        real_confirm = issuance.confirm_transfer_on
+        confirmed: list[issuance.Reservation] = []
+
+        def confirm(conn: Connection, reservation: issuance.Reservation, *, proof: issuance.D17Proof) -> bool:
+            assert real_confirm(conn, reservation, proof=proof)
+            confirmed.append(reservation)
+            return not lost and len(confirmed) > 1
+
+        with (
+            _supervised(approval, _attestation) as qualified,
+            patch.object(issuance, "confirm_transfer_on", side_effect=confirm),
+            patch.object(issuance, "transfer_on", wraps=issuance.transfer_on) as transfer,
+            patch.object(os, "unlink", wraps=os.unlink) as unlink,
+        ):
+            result = _recover(qualified)
+        assert transfer.call_count == 1
+        assert 2 <= len(confirmed) <= 1 + _policy().disposition_attempts and len(set(confirmed)) == 1
+        assert result.complete is (not lost)
+        assert result.physical_removals == unlink.call_count == int(not lost)
+        if lost:
+            assert result.exit_code != 0 and not result.resolved
+            assert result.unconfirmed_transfers == (request,)
+            with ledger_db.connection() as conn:
+                assert conn.scalar(select(permits.c.state)) == "RESOLVED"
+                assert conn.scalar(select(digests.c.state)) == "DELETING"
+        else:
+            assert result.resolved == (request,)
+
+    def test_takeover_stop_after_transfer_retains_history_and_deleting(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        approval, request = _outstanding(ledger_db, tmp_path)
+        member = request.reservation.member
+        _file(approval.binding, member.sha256).unlink()
+        stop = Event()
+        confirmed = issuance.confirm_transfer_on
+
+        def pause(conn: Connection, current: issuance.Reservation, *, proof: issuance.D17Proof) -> bool:
+            assert confirmed(conn, current, proof=proof)
+            stop.set()
+            return True
+
+        with (
+            _supervised(approval, _attestation) as qualified,
+            patch.object(issuance, "confirm_transfer_on", side_effect=pause),
+            patch.object(os, "unlink") as unlink,
+        ):
+            result = _recover(qualified, stop=stop)
+        unlink.assert_not_called()
+        assert result.stopped and result.closed and result.exit_code != 0
+        assert result.resolved == (request,) and result.pending_members == (member,) and not result.unresolved
+        with ledger_db.connection() as conn:
+            assert conn.execute(select(permits.c.issuance_id, permits.c.state)).all() == [(request.issuance_id, "RESOLVED")]
+            assert conn.scalar(select(digests.c.state)) == "DELETING"
+        borrower = staged(ledger_db, tmp_path, run_id="borrower")
+        with pytest.raises(PayloadProtectionError, match="frozen"):
+            borrower.store.store(b"original")
+        with ledger_db.connection() as conn:
+            for table in (attempts, claims, publications):
+                assert conn.scalar(select(table.c.holder_id).where(table.c.holder_id == "borrower")) is None
+        again = _execute(ledger_db, approval.binding)
+        assert again.closed and again.complete and again.absent == 1 and not again.physical_removals
+        assert again.dispositions[0].issuance.issuance_id != request.issuance_id
+
+    def test_exact_full_last_page_does_not_require_another_batch(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, _ = _retired(ledger_db, tmp_path, b"sole")
+        result = _pass(ledger_db, binding, cutoff=_cutoff(ledger_db), max_batches=1)
+        assert result.physical_removals == 1 and not result.batches[-1].more
+        assert result.complete and result.exit_code == 0
+
+    def test_reconcile_last_issued_page_is_blocked_without_busy_loop(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        approval, request = _outstanding(ledger_db, tmp_path, reconcile=True)
+        result = _reconcile(ledger_db, approval.binding, (), policy=replace(_policy(), page_size=1))
+        assert result.unresolved == (request,) and result.blocked
+        assert not result.complete and not result.more
+
+    def test_transfer_cannot_reapply_on_superseded_proof(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        approval, pending = _outstanding(ledger_db, tmp_path)
+        competing = _attestation(pending)
+
+        def supersede(request: issuance.Issuance) -> issuance.D17Proof:
+            require_no_active_transaction(ledger_db.engine)
+            assert pending == request
+            with ledger_db.write_connection() as conn:
+                successor = issuance.open_epoch_on(conn, approval.binding, epoch_id="peer", executor_id="peer-id", storage="local")
+                issuance.transfer_on(conn, approval.binding, request.reservation, successor, proof=competing)
+            return competing
+
+        with _supervised(approval, supersede) as qualified, patch.object(os, "unlink") as unlink:
+            result = _recover(qualified)
+        unlink.assert_not_called()
+        assert not result.complete and not result.resolved
+        assert result.superseded == (pending,) and not result.unresolved
+        with ledger_db.connection() as conn:
+            assert conn.scalar(select(permits.c.state)) == "RESOLVED"
+            assert conn.scalar(select(digests.c.purge_epoch)) == "peer"
+
+    @pytest.mark.parametrize("prior_failure", [True, False])
+    def test_bounded_pass_never_reissues_a_failed_member_before_unrelated_due_work(
+        self, ledger_db: LandscapeDB, tmp_path: Path, prior_failure: bool
+    ) -> None:
+        binding, keys = _retired(ledger_db, tmp_path, b"one", b"two")
+        policy = replace(_policy(), page_size=1, arbitration=replace(limits(), batch_limit=1, fallback_batch_limit=1))
+        seen: list[str] = []
+        original = os.unlink
+
+        def refuse_first(path: str, *, dir_fd: int) -> None:
+            seen.append(path)
+            if path == min(keys):
+                raise PermissionError(errno.EACCES, "retained for a later pass")
+            original(path, dir_fd=dir_fd)
+
+        with patch.object(os, "unlink", side_effect=refuse_first):
+            if prior_failure:
+                prior = _execute(ledger_db, binding, policy=policy)
+                assert seen == [min(keys)] and not prior.complete
+                seen.clear()
+            result = executor.execute_purge_pass(
+                ledger_db,
+                binding,
+                actor_id="operator",
+                cutoff=_cutoff(ledger_db),
+                qualification=_approval(ledger_db, binding),
+                max_batches=8,
+                policy=policy,
+            )
+        assert seen == sorted(keys)
+        assert len(result.batches) < 8 and not result.complete and result.exit_code != 0
+        assert result.physical_removals == 1 and len(result.pending_members) == 1
+        assert result.pending_members[0].sha256 == min(keys)
+        assert _pass(ledger_db, binding, cutoff=_cutoff(ledger_db)).complete
 
 
 class TestSQLiteExecutor(ExecutorCases):

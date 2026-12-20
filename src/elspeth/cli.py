@@ -57,6 +57,7 @@ from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
 from elspeth.core.template_materialization import TemplateFileError
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
+from elspeth.managed import activation_configured
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
@@ -87,9 +88,10 @@ __all__ = [
 
 
 @dataclass(frozen=True, slots=True)
-class _DotenvOptions:
+class _LaunchOptions:
     enabled: bool
     env_file: Path | None
+    managed: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,8 +125,10 @@ class ElspethCommand(TyperCommand):
         if mode is not None and ctx.params[mode.parameter] == mode.value:
             route_elspeth_logs_to_stderr()
         options = ctx.find_root().obj
-        if type(options) is _DotenvOptions and options.enabled:
+        if type(options) is _LaunchOptions and options.enabled:
             _load_dotenv(env_file=options.env_file)
+            if activation_configured():
+                raise click.ClickException("Deployment activation pins must come from the managed launch environment.")
         return super().invoke(ctx)
 
 
@@ -540,6 +544,11 @@ def main(
         "--no-dotenv",
         help="Skip loading .env file.",
     ),
+    managed: bool = typer.Option(
+        False,
+        "--managed",
+        help="Use the enrolled deployment and operator environment for a single-process Web service.",
+    ),
     env_file: Path | None = typer.Option(
         None,
         "--env-file",
@@ -566,6 +575,12 @@ def main(
     log_level = "DEBUG" if verbose else "INFO"
     configure_logging(json_output=json_logs, level=log_level)
 
+    if managed:
+        if ctx.invoked_subcommand != "web" or env_file is not None:
+            raise click.ClickException("Managed activation requires the web command without an environment file.")
+    elif activation_configured():
+        raise click.ClickException("Deployment activation requires --managed.")
+
     if env_file is not None:
         if no_dotenv:
             typer.secho(
@@ -580,7 +595,7 @@ def main(
                 err=True,
             )
             raise typer.Exit(1)
-    ctx.obj = _DotenvOptions(enabled=not no_dotenv, env_file=env_file)
+    ctx.obj = _LaunchOptions(enabled=not (no_dotenv or managed), env_file=env_file, managed=managed)
 
 
 def _ensure_output_directories(
@@ -5148,6 +5163,7 @@ def health(
 
 @app.command(cls=ElspethCommand)
 def web(
+    ctx: typer.Context,
     port: int = typer.Option(8451, help="Port to listen on"),
     host: str = typer.Option("127.0.0.1", help="Host to bind to"),
     auth: str | None = typer.Option(None, help="Auth provider: local, oidc, entra, vanguard, google"),
@@ -5208,6 +5224,24 @@ def web(
             err=True,
         )
         raise typer.Exit(1) from None
+
+    options = ctx.find_root().obj
+    if type(options) is _LaunchOptions and options.managed:
+        import sqlite3
+
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from elspeth.core.landscape.database import SchemaCompatibilityError
+        from elspeth.web.managed_launch import managed_web_launch
+
+        if reload or auth is not None:
+            raise click.ClickException("Managed activation requires a single process and the enrolled provider.")
+        try:
+            ctx.with_resource(managed_web_launch())
+        except (PayloadLedgerError, SchemaCompatibilityError, OSError, ValueError, RuntimeError, SQLAlchemyError, sqlite3.Error) as exc:
+            raise click.ClickException(
+                f"Deployment activation failed ({type(exc).__name__}). Verify the generation, profile and enrolled stores."
+            ) from None
 
     uvicorn.run(
         "elspeth.web.app:create_app",

@@ -44,6 +44,7 @@ from elspeth.core.landscape.data_flow.serialization import (
 )
 from elspeth.core.landscape.item_fencing import fenced_item_transaction
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
+from elspeth.core.landscape.payload_fencing import leader_payload_preparation
 from elspeth.core.landscape.ports import LandscapeConnectionProvider
 from elspeth.core.landscape.reproducibility import _REPLAY_ONLY_DETERMINISM, _validate_node_determinism_values
 from elspeth.core.landscape.run_coordination_repository import (
@@ -108,7 +109,7 @@ class _PreparedChild:
     token_id: str
     publication: RunPayloadPublication | None
 
-    def publish_on(self, conn: Connection) -> None:
+    def publish_child_on(self, conn: Connection) -> None:
         if self.publication is not None:
             self.publication.publish_on(conn)
 
@@ -618,18 +619,19 @@ class RowTokenRepository:
 
         The leader epoch fence and both inserts share one transaction.
         """
-        prepared = self.prepare_source_row(
-            coordination_token,
-            source_node_id,
-            row_index,
-            data,
-            source_row_index=source_row_index,
-            ingest_sequence=ingest_sequence,
-            row_id=row_id,
-            token_id=token_id,
-            quarantined=quarantined,
-            source_contract_json=source_contract_json,
-        )
+        with leader_payload_preparation(self._db.engine, coordination_token=coordination_token, verb="create_row_with_token"):
+            prepared = self.prepare_source_row(
+                coordination_token,
+                source_node_id,
+                row_index,
+                data,
+                source_row_index=source_row_index,
+                ingest_sequence=ingest_sequence,
+                row_id=row_id,
+                token_id=token_id,
+                quarantined=quarantined,
+                source_contract_json=source_contract_json,
+            )
         with fenced_leader_transaction(
             self._db.engine,
             token=coordination_token,
@@ -914,7 +916,7 @@ class RowTokenRepository:
                 conn, run_id=member_token.run_id, children=children, parent_token_id=parent_ref.token_id, verb="fork_token"
             )
             for proposed in prepared:
-                proposed.publish_on(conn)
+                proposed.publish_child_on(conn)
 
             # Mint the durable group record for the fork opener (spec §4.3
             # canon: group_records mints for BOTH FORK and EXPAND openers).
@@ -1186,22 +1188,23 @@ class RowTokenRepository:
         effect_id = generate_id()
         effect_publication = None
         if prior is None or prior.expected_token_data_ref == expected_token_data_ref:
-            (proposed,) = self._prepare_outputs(
-                store,
-                row_id=row_id,
-                parent_key=parent_set_hash,
-                node_id=coalesce_node_id,
-                verb="coalesce_tokens",
-                envelopes=(envelope,),
-                replay=prior is not None,
-            )
-            if store is not None:
-                effect_publication = _prepare_publication(
+            with leader_payload_preparation(self._db.engine, coordination_token=coordination_token, verb="coalesce_tokens"):
+                (proposed,) = self._prepare_outputs(
                     store,
-                    "coalesce_effects",
-                    effect_id,
-                    (PayloadAssociation("expected_token_data_ref", expected_token_data_ref, False),),
+                    row_id=row_id,
+                    parent_key=parent_set_hash,
+                    node_id=coalesce_node_id,
+                    verb="coalesce_tokens",
+                    envelopes=(envelope,),
+                    replay=prior is not None,
                 )
+                if store is not None:
+                    effect_publication = _prepare_publication(
+                        store,
+                        "coalesce_effects",
+                        effect_id,
+                        (PayloadAssociation("expected_token_data_ref", expected_token_data_ref, False),),
+                    )
         with fenced_leader_transaction(
             self._db.engine, token=coordination_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="coalesce_tokens"
         ) as conn:
@@ -1359,7 +1362,7 @@ class RowTokenRepository:
                 raise AuditIntegrityError(
                     f"coalesce_tokens: normalized effect member INSERT affected zero rows or an incomplete batch (effect_id={effect_id})"
                 )
-            proposed.publish_on(conn)
+            proposed.publish_child_on(conn)
             if effect_publication is not None:
                 effect_publication.publish_on(conn)
 
@@ -1940,7 +1943,7 @@ class RowTokenRepository:
                 conn, run_id=member_token.run_id, children=children, parent_token_id=parent_ref.token_id, verb="expand_token"
             )
             for proposed in prepared:
-                proposed.publish_on(conn)
+                proposed.publish_child_on(conn)
 
             # Mint the durable group record for the expand opener (spec §4.3
             # canon: BATCH_CONSUMED flushes included — one row per aggregation
@@ -2097,15 +2100,16 @@ class RowTokenRepository:
         replay = self._ops.execute_fetchone(release) is not None
         prepared = []
         if not replay or store is None or self._prior_outputs_match(representative, output_data_refs):
-            prepared = self._prepare_outputs(
-                store,
-                row_id=row_id,
-                parent_key=group_id,
-                node_id=collector_node_id,
-                verb="collect_tokens",
-                envelopes=output_envelopes,
-                replay=replay,
-            )
+            with leader_payload_preparation(self._db.engine, coordination_token=coordination_token, verb="collect_tokens"):
+                prepared = self._prepare_outputs(
+                    store,
+                    row_id=row_id,
+                    parent_key=group_id,
+                    node_id=collector_node_id,
+                    verb="collect_tokens",
+                    envelopes=output_envelopes,
+                    replay=replay,
+                )
         with fenced_leader_transaction(
             self._db.engine, token=coordination_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="collect_tokens"
         ) as conn:
@@ -2215,7 +2219,7 @@ class RowTokenRepository:
                 verb="collect_tokens",
             )
             for proposed in prepared:
-                proposed.publish_on(conn)
+                proposed.publish_child_on(conn)
 
             result = conn.execute(
                 group_records_table.insert().values(

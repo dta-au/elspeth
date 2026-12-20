@@ -1081,10 +1081,10 @@ class RunLifecycleRepository:
                 stored = None if header.reproducibility_grade is None else ReproducibilityGrade(header.reproducibility_grade)
                 reproducibility_grade = _clamp_marked_grade(stored, reproducibility_grade)
         # Omitting a grade preserves the stored value, including a marked NULL.
-        values: dict[str, object] = {"status": status.value, "completed_at": timestamp}
+        stamp = runs_table.update().values(status=status.value, completed_at=timestamp)
         grade_allowed: ColumnElement[bool] = true()
         if reproducibility_grade is not None:
-            values["reproducibility_grade"] = reproducibility_grade
+            stamp = stamp.values(reproducibility_grade=reproducibility_grade)
             grade_allowed = _grade_write_allowed(reproducibility_grade)
         # Every token of a successful run has exactly one completed outcome
         # (the partial unique index caps it at one, so NOT EXISTS of a decided
@@ -1109,12 +1109,11 @@ class RunLifecycleRepository:
             .scalar_subquery()
         )
         result = conn.execute(
-            runs_table.update()
-            .where(runs_table.c.run_id == run_id)
+            stamp.where(runs_table.c.run_id == run_id)
             .where(runs_table.c.status.notin_(terminal_values))
             .where(grade_allowed)
             .where(*quiescence_clauses)
-            .values(**values, llm_call_count=state_llm_calls + operation_llm_calls)
+            .values(llm_call_count=state_llm_calls + operation_llm_calls)
         )
         if result.rowcount == 0:
             existing = conn.execute(
