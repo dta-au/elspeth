@@ -1,9 +1,9 @@
-"""Check SHIPPED_NOTICES against uv.lock and the tracked licence texts.
+"""Check the dependency policy against uv.lock and the tracked licence texts.
 
 Some dependencies install no licence text, so the images ship the upstream
 text themselves from ``deploy/third-party-licences/<name>-<version>/LICENSE``.
-Every file in that tree must match a SHIPPED_NOTICES record by path and
-SHA-256, and uv.lock must resolve only the recorded version of each package.
+Every file in that tree must match an upstream_licence entry by path and
+SHA-256. The application lock must resolve only the recorded version.
 
 That each text reaches the built image intact is checked inside the image by
 scripts/cicd/check_shipped_licences.sh, which the release workflow runs on the
@@ -16,19 +16,16 @@ import hashlib
 import re
 import shutil
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 NOTICES_PATH = Path("deploy/third-party-licences")
-
-# name -> (version, sha256 of the upstream LICENSE at that release tag)
-SHIPPED_NOTICES: Mapping[str, tuple[str, str]] = {
-    # https://raw.githubusercontent.com/huggingface/tokenizers/v0.22.2/LICENSE
-    "tokenizers": ("0.22.2", "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"),
-}
+POLICY_PATH = Path("config/cicd/dependency_licences.yaml")
+DOCKERFILE_COPY = "COPY deploy/third-party-licences/ /runtime-root/usr/share/doc/elspeth/third-party/"
 
 
 def _normal_name(raw: str) -> str:
@@ -43,13 +40,22 @@ def _locked_versions(repo: Path) -> dict[str, set[str]]:
     return versions
 
 
-def notice_problems(repo: Path, notices: Mapping[str, tuple[str, str]]) -> list[str]:
+def notice_problems(repo: Path) -> list[str]:
     problems: list[str] = []
     locked = _locked_versions(repo)
     notices_root = repo / NOTICES_PATH
     expected_files: set[Path] = set()
-    for raw_name, (version, sha256) in notices.items():
-        name = _normal_name(raw_name)
+    policy = yaml.safe_load((repo / POLICY_PATH).read_text(encoding="utf-8"))
+    environments = policy["environments"]
+    for entry in environments["gateway"]["packages"]:
+        if "upstream_licence" in entry:
+            problems.append(f"{entry['name']}: gateway image does not ship separate upstream licence notices")
+    for entry in environments["root"]["packages"]:
+        if "upstream_licence" not in entry:
+            continue
+        name = _normal_name(entry["name"])
+        version = entry["version"]
+        sha256 = entry["upstream_licence"]["sha256"]
         versions = locked.get(name, set())
         if versions != {version}:
             problems.append(f"{name}: uv.lock resolves {sorted(versions)}, expected only {version}")
@@ -62,29 +68,44 @@ def notice_problems(repo: Path, notices: Mapping[str, tuple[str, str]]) -> list[
         digest = hashlib.sha256(text.read_bytes()).hexdigest()
         if digest != sha256:
             problems.append(f"{name}: {NOTICES_PATH / relative} has sha256 {digest}, the record says {sha256}")
+    dockerfile = (repo / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    if expected_files and DOCKERFILE_COPY not in dockerfile:
+        problems.append(f"Dockerfile does not contain {DOCKERFILE_COPY!r}")
     shipped = {path.relative_to(notices_root) for path in notices_root.rglob("*") if path.is_file()}
     problems.extend(f"{NOTICES_PATH / path} is not recorded" for path in sorted(shipped - expected_files))
     return problems
 
 
-def test_shipped_licence_notices_match_their_records() -> None:
-    assert SHIPPED_NOTICES
-    assert notice_problems(REPO_ROOT, SHIPPED_NOTICES) == []
+def test_shipped_licence_notices_match_the_policy() -> None:
+    assert any((REPO_ROOT / NOTICES_PATH).glob("*/LICENSE"))
+    assert notice_problems(REPO_ROOT) == []
 
 
 _TEXT = b"Synthetic upstream licence text\n"
-_SYNTHETIC = {"example": ("1.0", hashlib.sha256(_TEXT).hexdigest())}
 
 
 def _synthetic_repo(root: Path) -> Path:
     (root / NOTICES_PATH / "example-1.0").mkdir(parents=True)
     (root / NOTICES_PATH / "example-1.0" / "LICENSE").write_bytes(_TEXT)
+    (root / POLICY_PATH).parent.mkdir(parents=True)
+    entry = {
+        "name": "example",
+        "version": "1.0",
+        "upstream_licence": {"url": "https://example.invalid/v1.0/LICENSE", "sha256": hashlib.sha256(_TEXT).hexdigest()},
+    }
+    policy = {"environments": {"root": {"packages": [entry]}, "gateway": {"packages": []}}}
+    (root / POLICY_PATH).write_text(yaml.safe_dump(policy), encoding="utf-8")
+    (root / "Dockerfile").write_text("FROM scratch\nCOPY deploy/third-party-licences/ /runtime-root/usr/share/doc/elspeth/third-party/\n")
     (root / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "example"\nversion = "1.0"\n', encoding="utf-8")
     return root
 
 
 def _wrong_sha(repo: Path) -> None:
     (repo / NOTICES_PATH / "example-1.0" / "LICENSE").write_bytes(_TEXT + b"changed\n")
+
+
+def _missing_copy(repo: Path) -> None:
+    (repo / "Dockerfile").write_text("FROM scratch\n")
 
 
 def _lock_bumped(repo: Path) -> None:
@@ -113,25 +134,33 @@ def _unrecorded_licence(repo: Path) -> None:
     (repo / NOTICES_PATH / "other-2.0" / "LICENSE").write_bytes(_TEXT)
 
 
+def _gateway_notice(repo: Path) -> None:
+    policy = yaml.safe_load((repo / POLICY_PATH).read_text(encoding="utf-8"))
+    policy["environments"]["gateway"] = policy["environments"]["root"]
+    (repo / POLICY_PATH).write_text(yaml.safe_dump(policy), encoding="utf-8")
+
+
 def test_synthetic_repository_is_consistent(tmp_path: Path) -> None:
-    assert notice_problems(_synthetic_repo(tmp_path), _SYNTHETIC) == []
+    assert notice_problems(_synthetic_repo(tmp_path)) == []
 
 
 @pytest.mark.parametrize(
     ("mutate", "expected"),
     [
         pytest.param(_wrong_sha, "has sha256", id="wrong-sha"),
+        pytest.param(_missing_copy, "Dockerfile does not contain", id="no-copy"),
         pytest.param(_lock_bumped, "uv.lock resolves ['1.1'], expected only 1.0", id="lock-version-bumped"),
         pytest.param(_second_version, "uv.lock resolves ['1.0', '1.1'], expected only 1.0", id="multiple-versions"),
         pytest.param(_missing_file, "LICENSE is missing", id="missing-file"),
         pytest.param(_stray_file, "stray.txt is not recorded", id="stray-file"),
         pytest.param(_extra_notice, "example-1.0/NOTICE is not recorded", id="extra-notice"),
         pytest.param(_unrecorded_licence, "other-2.0/LICENSE is not recorded", id="unrecorded-licence"),
+        pytest.param(_gateway_notice, "gateway image does not ship", id="gateway-notice"),
     ],
 )
 def test_each_broken_tie_is_reported(tmp_path: Path, mutate: Callable[[Path], None], expected: str) -> None:
     repo = _synthetic_repo(tmp_path)
     mutate(repo)
-    problems = notice_problems(repo, _SYNTHETIC)
+    problems = notice_problems(repo)
     assert len(problems) == 1, problems
     assert expected in problems[0]

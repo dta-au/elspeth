@@ -532,6 +532,7 @@ _EXCLUDED_FROM_REAUDIT: frozenset[str] = frozenset(
         "audit_evidence.nominal_base",
         "meta.no-new-bespoke-cicd-enforcer",
         "masquerade.attribute-probes",
+        "supply_chain.dependency-licence-allowlist",  # Project-policy gate with distribution-level findings.
     }
 )
 

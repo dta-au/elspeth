@@ -710,6 +710,17 @@ def test_release_dockerfile_keeps_builder_os_packages_out_of_the_runtime() -> No
     assert "ln -s /busybox/sh /runtime-root/usr/bin/sh" in dockerfile
 
 
+def test_release_dockerfile_stages_system_xml_libraries_and_notices() -> None:
+    builder = _stage_instructions("builder")
+    packages = next(instruction for instruction in builder if "apt-get install" in instruction)
+    assert {"libxml2-dev", "libxslt1-dev", "zlib1g-dev"} <= set(packages.split())
+    stage = next(instruction for instruction in builder if "dpkg-query -L" in instruction)
+    assert "for pkg in libxml2 libxslt1.1 liblzma5 libgcrypt20 libgpg-error0;" in stage
+    assert "cp -a --parents -t /runtime-root" in stage
+    assert '"/usr/share/doc/$pkg/copyright"' in stage
+    assert '"/runtime-root/var/lib/dpkg/status.d/$pkg"' in stage
+
+
 def test_registry_smoke_checks_runtime_identity_and_web_directories() -> None:
     """Each independently published registry image must prove the same runtime contract."""
     workflow = BUILD_PUSH_WORKFLOW.read_text(encoding="utf-8")
@@ -814,7 +825,7 @@ def _canonical_extras_validation_block(install_mode: str) -> str:
         set -- "$@" --extra "$e"; \\
     done && \\
     test "$#" -gt 0 && \\
-    uv sync --frozen "$@" {install_mode} --active"""
+    uv sync --frozen "$@" {install_mode} --active --no-binary-package lxml"""
 
 
 def _assert_canonical_extras_validation_blocks(blocks: list[str]) -> None:
@@ -841,6 +852,7 @@ def test_release_dockerfile_defaults_to_all_extras_and_validates_both_sync_layer
         ('set -- "$@" --extra "$e"', 'set -- "$@" --group "$e"'),
         ('test "$#" -gt 0', 'test "$#" -ge 0'),
         ('uv sync --frozen "$@" --no-install-project --active', 'uv sync --frozen "$@" --active'),
+        (" --no-binary-package lxml", ""),
     ],
 )
 def test_extras_validator_canonical_comparison_rejects_behavior_mutations(original: str, replacement: str) -> None:
@@ -866,7 +878,7 @@ def test_extras_validator_canonical_comparison_rejects_guard_reordering() -> Non
 
 def test_extras_validator_extraction_preserves_trailing_behavior_for_canonical_rejection() -> None:
     dockerfile = DOCKERFILE.read_text(encoding="utf-8")
-    original = '    uv sync --frozen "$@" --no-install-project --active'
+    original = '    uv sync --frozen "$@" --no-install-project --active --no-binary-package lxml'
     mutated = original + " && \\\n    false"
 
     blocks = _extras_validation_blocks(dockerfile.replace(original, mutated, 1))

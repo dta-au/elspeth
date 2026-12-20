@@ -263,7 +263,7 @@ assert len(lineage.node_states) > 0
 | LLM | LiteLLM | 100+ LLM providers unified |
 | Azure | azure-storage-blob, azure-identity, azure-keyvault-secrets | Azure cloud integration |
 | Telemetry | ddtrace | Datadog APM integration |
-| Web | beautifulsoup4, html2text | Web scraping transforms |
+| Web | beautifulsoup4, lxml, markdownify | Web scraping transforms |
 | Security | sqlcipher3 | Audit database encryption at rest |
 | MCP | mcp | Landscape analysis server protocol |
 

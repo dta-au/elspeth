@@ -11,7 +11,6 @@ from typing import Literal
 
 import httpx
 import soupsieve
-from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field, model_validator
 
 from elspeth.contracts.errors import FrameworkBugError
@@ -30,6 +29,7 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
     is_sensitive_query_param,
 )
 from elspeth.plugins.infrastructure.clients.link_header import LinkGrammarError, LinkParseLimit
+from elspeth.plugins.transforms.web_scrape_html import parse_html
 from elspeth.plugins.transforms.web_scrape_links import parse_html_reference
 from elspeth.plugins.transforms.web_scrape_response import AdmittedResponseContent
 
@@ -91,7 +91,7 @@ class PaginationConfig(BaseModel):
             raise ValueError("next_link_selector is required only for next_link_css pagination")
         if self.next_link_selector is not None:
             try:
-                BeautifulSoup("<html></html>", "html.parser").select(self.next_link_selector)
+                soupsieve.compile(self.next_link_selector)
             # soupsieve.SelectorSyntaxError subclasses Exception, not
             # ValueError; it must become a ValueError so pydantic reports it.
             except (soupsieve.SelectorSyntaxError, ValueError, TypeError) as exc:
@@ -229,7 +229,7 @@ def discover_next_url(
         raise FrameworkBugError("CSS pagination requires the admitted response")
     if admitted.content_type not in {"text/html", "application/xhtml+xml"}:
         return Stop(ResponseRefusedReason.CONTENT_TYPE_NOT_ALLOWED, "CSS pagination requires an HTML response")
-    matches = BeautifulSoup(admitted.text, "html.parser").select(config.next_link_selector or "")
+    matches = parse_html(admitted.text).select(config.next_link_selector or "", limit=2)
     if len(matches) > 1:
         return Stop(ResponseRefusedReason.NOT_FOLLOWED_MULTIPLE_NEXT_TARGETS, "next_link_selector matched multiple elements")
     if not matches:

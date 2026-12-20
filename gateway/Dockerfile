@@ -35,6 +35,7 @@ RUN uv venv /build-venv && \
       --no-install-project \
       --active
 
+COPY LICENSE /build/LICENSE
 COPY src /build/src
 
 # Build with the backend already installed from the lock. Then create a clean

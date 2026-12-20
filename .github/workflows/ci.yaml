@@ -1385,21 +1385,37 @@ jobs:
           tests/e2e/external/test_blob_sink.py
           --require-azurite -n 0 -q -rA
 
-      - name: Check Python dependency licenses
+      - name: Report Python dependency licences
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           uv run --frozen --all-extras --group audit pip-licenses \
-            --fail-on "GPL;AGPL" \
             --format=markdown \
             --output-file=python-license-report.md
 
-      - name: Check standalone gateway dependency licenses
+      - name: Report standalone gateway dependency licences
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           uv run --project gateway --frozen --all-extras --all-groups pip-licenses \
-            --fail-on "GPL;AGPL" \
             --format=markdown \
             --output-file=gateway-python-license-report.md
+
+      - name: Locate Python dependency metadata
+        id: licence-paths
+        working-directory: ${{ env.CI_CHECKOUT_PATH }}
+        run: |
+          root_site=$(uv run --frozen --all-extras --group audit python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          gateway_site=$(uv run --project gateway --frozen --all-extras --all-groups python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          printf 'root=%s\ngateway=%s\n' "$root_site" "$gateway_site" >> "$GITHUB_OUTPUT"
+
+      - name: Enforce Python dependency licence policy
+        working-directory: ${{ env.CI_CHECKOUT_PATH }}
+        env:
+          ELSPETH_LICENCE_ENVIRONMENTS: |
+            root=${{ steps.licence-paths.outputs.root }}
+            gateway=${{ steps.licence-paths.outputs.gateway }}
+        run: >-
+          uv run --frozen --all-extras --group audit elspeth-lints check
+          --rules supply_chain.dependency-licence-allowlist --root .
 
       - name: Upload Python license report
         if: always()
