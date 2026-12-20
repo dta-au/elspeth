@@ -29,6 +29,7 @@ from elspeth.contracts.enums import CallType, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stable_hash
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.limiter_wait import LimiterWaitClock, cancel_limiter_waits_on, exclude_limiter_waits
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.schema_contract import SchemaContract
@@ -1049,7 +1050,7 @@ class SinkEffectCoordinator:
                 attempt_ctx, revoke = self._member_attempt_context(ctx, heartbeat, coordination_token=coordination_token)
                 yield attempt_ctx, waits, measurements
                 heartbeat.refresh_and_check(coordination_token=coordination_token)
-            except (LimiterWaitExceeded, LimiterWaitInterrupted) as exc:
+            except (InvalidHTTPHeaderValue, LimiterWaitExceeded, LimiterWaitInterrupted) as exc:
                 self._effects.record_attempt_result(
                     SinkEffectAttemptRefusal(attempt.attempt_id, exc, measurements.total), coordination_token=coordination_token
                 )

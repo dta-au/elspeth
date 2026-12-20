@@ -172,7 +172,7 @@ def _replay_client(error_data: dict[str, Any]) -> tuple[AuditedHTTPClient, Any]:
 
 
 def _replay_outcome(call: Callable[[AuditedHTTPClient], object], error_data: dict[str, Any]) -> tuple[BaseException | None, Any]:
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")):
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client, execution = _replay_client(error_data)
         try:
             call(client)

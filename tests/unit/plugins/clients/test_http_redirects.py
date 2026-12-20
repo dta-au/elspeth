@@ -155,7 +155,7 @@ def http_client(monkeypatch):
     shared_client = FakeHTTPXClient()
     ephemeral_client = FakeHTTPXClient()
     client_factory = FakeHTTPXClientFactory(shared_client=shared_client, ephemeral_client=ephemeral_client)
-    monkeypatch.setattr(http_client_module.httpx, "Client", client_factory)
+    monkeypatch.setattr("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", client_factory)
 
     client = AuditedHTTPClient(
         **mock_audit_authority(),

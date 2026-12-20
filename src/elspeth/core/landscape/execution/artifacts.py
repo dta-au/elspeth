@@ -78,7 +78,7 @@ class ArtifactRepository:
         if (state_id is None) == (sink_effect_id is None):
             raise ValueError("register_artifact requires exactly one producer link")
         artifact_id = artifact_id or generate_id()
-        require_no_artifact_uri_credentials(path)
+        require_no_artifact_uri_credentials(path, artifact_type=artifact_type)
         evidence_kind: ArtifactPublicationEvidenceKind = (
             ("legacy_returned" if state_id is not None else "returned") if publication_evidence_kind is None else publication_evidence_kind
         )

@@ -23,8 +23,9 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from sqlalchemy import select
-from sqlalchemy.engine.url import make_url
 
+from elspeth.contracts.database_url import database_url_location
+from elspeth.contracts.results import require_recorded_database_location
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.export_mappers import artifact_producer_kind, validate_artifact_publication_projection
 from elspeth.core.landscape.schema import artifacts_table
@@ -115,11 +116,7 @@ class RunOutputsAuditUnavailableError(RuntimeError):
     """Raised when the full output manifest cannot read its audit source."""
 
     def __init__(self, *, landscape_run_id: str, landscape_url: str) -> None:
-        parsed = make_url(landscape_url)
-        if parsed.drivername.startswith("sqlite"):
-            audit_location = parsed.database or landscape_url
-        else:
-            audit_location = parsed.render_as_string(hide_password=True)
+        audit_location = database_url_location(landscape_url, sqlite_path=True)
         self.landscape_run_id = landscape_run_id
         self.audit_location = audit_location
         super().__init__(f"Run outputs audit database is unavailable for landscape_run_id={landscape_run_id!r} at {audit_location!r}")
@@ -220,6 +217,7 @@ def load_run_outputs_from_db(
                 produced_by_state_id=row.produced_by_state_id,
                 sink_effect_id=row.sink_effect_id,
             )
+            require_recorded_database_location(row.artifact_type, row.path_or_uri)
             validate_artifact_publication_projection(
                 producer_kind=producer_kind,
                 publication_performed=row.publication_performed,

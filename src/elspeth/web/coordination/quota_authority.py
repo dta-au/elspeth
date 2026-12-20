@@ -45,8 +45,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.blobs import IdentityStorageQuotaExceededError, StorageAccountingUnavailableError
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionPolicy, ChargeableAdmissionRefused
+from elspeth.contracts.composer_llm_audit import PROVIDER_COST_SOURCE_NOT_AVAILABLE, ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.coordination.mutation_connection_registry import (
@@ -476,12 +478,50 @@ def token_usage_entry_from_llm_call_envelope(envelope: Mapping[str, Any]) -> Tok
     ELSPETH wrote the envelope (``composer/audit.py`` ``llm_call_audit_envelope``), so its
     keys are read directly. Failed calls may have consumed provider tokens
     before their response was lost, so missing usage remains unknown too.
+    The local header refusal is reserved for an admitted attempt whose SDK
+    never started. Its audit has no measurements and its quota charge is zero.
     """
     if envelope["_kind"] != "llm_call_audit":
         raise AuditIntegrityError("Token usage is derived only from an llm_call_audit envelope")
     call = envelope["call"]
     prompt_tokens = call["prompt_tokens"]
     completion_tokens = call["completion_tokens"]
+    if call["error_class"] == InvalidHTTPHeaderValue.__name__:
+        if (
+            call["call_id"] is None
+            or call["status"] != ComposerLLMCallStatus.API_ERROR.value
+            or call["error_message"] != InvalidHTTPHeaderValue.message
+            or call["provider_cost_source"] != PROVIDER_COST_SOURCE_NOT_AVAILABLE
+            or call["reasoning_withholds"] not in ([], ())
+            or any(
+                call[key] is not None
+                for key in (
+                    "model_returned",
+                    "provider_served",
+                    "provider_request_id",
+                    "finish_reason",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "total_tokens",
+                    "cached_prompt_tokens",
+                    "cache_creation_input_tokens",
+                    "cache_read_input_tokens",
+                    "reasoning_tokens",
+                    "provider_cost",
+                    "rejection_reason_source",
+                )
+            )
+        ):
+            raise AuditIntegrityError("Local header refusal contradicts the admitted provider attempt")
+        return TokenUsageEntry(
+            model=call["model_requested"],
+            prompt_tokens=0,
+            completion_tokens=0,
+            cached_prompt_tokens=0,
+            reasoning_tokens=0,
+            recorded_at=datetime.fromisoformat(call["finished_at"]),
+            call_id=call["call_id"],
+        )
     return TokenUsageEntry(
         model=call["model_requested"] if call["model_returned"] is None else call["model_returned"],
         prompt_tokens=prompt_tokens,

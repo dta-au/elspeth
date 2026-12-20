@@ -69,7 +69,9 @@ from scripts.cicd.runtime_rejection_parity import (
 # resolve_guaranteed_field_type and no structural source-type channel. Tracked as
 # elspeth-98b238bb3c (Stage-1 mirror; shares the probe-plumbing need with
 # elspeth-239500195b); ratchet back to 13 when it lands.
-UNMIRRORED_CEILING = 14  # 13->14: observed-producer declared types (elspeth-e6e552ce34); ratchet back with elspeth-98b238bb3c
+# The shared database URL parser replaced the malformed-DSN rejection
+# (e1794d62d3353207). The reviewed manifest went from 13 sites to 12.
+UNMIRRORED_CEILING = 12
 
 
 # --------------------------------------------------------------------------

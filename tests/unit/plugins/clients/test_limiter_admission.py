@@ -12,6 +12,7 @@ from elspeth.contracts.call_data import LLMCallError, RawCallPayload
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.contexts import LimiterProtocol
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.limiter_wait import exclude_limiter_waits
 from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, CallTiming
 from tests.fixtures.mock_audit import mock_audit_authority
@@ -54,7 +55,8 @@ def test_acquire_charges_only_local_wait_even_on_interruption(monkeypatch: pytes
 
 @pytest.mark.parametrize("operation", [False, True])
 @pytest.mark.parametrize("admitted", [False, True])
-def test_only_admitted_llm_attempts_are_settled(operation: bool, admitted: bool) -> None:
+@pytest.mark.parametrize("header,wait_ms", [(False, 2000.0), (True, None), (True, 125.0)])
+def test_only_admitted_llm_attempts_are_settled(operation: bool, admitted: bool, header: bool, wait_ms: float | None) -> None:
     recorder = Mock(spec=CallRecorder)
     record = recorder.record_operation_call if operation else recorder.record_call
     record.return_value.call_id = "outcome"
@@ -81,18 +83,18 @@ def test_only_admitted_llm_attempts_are_settled(operation: bool, admitted: bool)
         llm_call_governance=LLMCallGovernance(before, after, timestamp),
         **mock_audit_authority("run"),
     )
-    refusal = LLMCallError.from_limiter_refusal(LimiterWaitExceeded("local", 2.0))
+    refusal = LLMCallError.invalid_header() if header else LLMCallError.from_limiter_refusal(LimiterWaitExceeded("local", 2.0))
     client._record_call(
         call_index=0,
         call_type=CallType.LLM,
         status=CallStatus.ERROR,
         request_data=RawCallPayload({}),
         error=refusal,
-        limiter_wait_ms=2000.0,
+        limiter_wait_ms=wait_ms,
         llm_call_attempt=client._before_llm_call() if admitted else None,
     )
     record.assert_called_once()
-    assert record.call_args.kwargs["limiter_wait_ms"] == 2000.0
+    assert record.call_args.kwargs["limiter_wait_ms"] == wait_ms
     assert record.call_args.kwargs["latency_ms"] is None
     assert record.call_args.kwargs["call_id"] == ("attempt" if admitted else None)
     assert record.call_args.kwargs["created_at"] == (outcome_time if admitted else None)
@@ -105,4 +107,25 @@ def test_only_admitted_llm_attempts_are_settled(operation: bool, admitted: bool)
             request_data=RawCallPayload({}),
             error=LLMCallError(type="NetworkError", message="network", retryable=True),
         )
+    with pytest.raises(FrameworkBugError, match="no admitted attempt"):
+        client._record_call(
+            call_index=2,
+            call_type=CallType.LLM,
+            status=CallStatus.ERROR,
+            request_data=RawCallPayload({}),
+            error=refusal,
+            latency_ms=0.0 if header else None,
+        )
     record.assert_called_once()
+
+
+def test_pre_dispatch_refusal_preserves_previous_hop_latency(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1.0
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    first = CallTiming(latency_ms=250.0)
+    hop = CallTiming(limiter_wait_ms=50.0)
+    with pytest.raises(InvalidHTTPHeaderValue), hop.provider_call(parent=first):
+        now += 0.125
+        raise InvalidHTTPHeaderValue()
+    assert first == CallTiming(latency_ms=250.0)
+    assert hop == CallTiming(limiter_wait_ms=50.0)

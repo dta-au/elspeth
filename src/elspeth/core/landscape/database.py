@@ -17,16 +17,15 @@ from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
 from sqlalchemy import Connection, create_engine, event, text
-from sqlalchemy.engine import Dialect, Engine
+from sqlalchemy.engine import URL, Dialect, Engine
 from sqlalchemy.engine.reflection import Inspector
-from sqlalchemy.engine.url import make_url
-from sqlalchemy.exc import ArgumentError
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateIndex
 
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.trust_boundary import trust_boundary
-from elspeth.contracts.url import SENSITIVE_PARAMS, _scrub_odbc_connect_value
+from elspeth.contracts.url import SQLITE_CONNECT_PARAMS, SQLiteArguments, _scrub_database_query, require_sqlite_filename
 from elspeth.core.landscape.journal import LandscapeJournal
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table
@@ -185,11 +184,6 @@ _EPOCH_24_TOKEN_ROW_RUN_FK: tuple[str, tuple[str, ...], str, tuple[str, ...]] = 
 )
 
 
-def _query_base_param_name(key: str) -> str:
-    """Return the base query parameter name for diagnostic scrubbing."""
-    return key.split("[", 1)[0].split(".", 1)[0]
-
-
 @trust_boundary(
     tier=3,
     source=(
@@ -199,31 +193,28 @@ def _query_base_param_name(key: str) -> str:
     source_param="connection_string",
     suppresses=("R5",),
     invariant=(
-        "returns a credential-scrubbed diagnostic URL; an unparseable string returns the redacted "
-        "sentinel '<unparseable database URL redacted>'; never raises on malformed input"
+        "returns a credential-scrubbed diagnostic URL or '<unparseable database URL redacted (category)>' "
+        "with the parser's rejection category for malformed input"
     ),
     non_raising=True,
 )
 def _safe_database_descriptor(connection_string: str) -> str:
     """Return a diagnostic database URL with credentials removed."""
     try:
-        parsed = make_url(connection_string)
-    except (ArgumentError, TypeError, ValueError):
-        return "<unparseable database URL redacted>"
+        target, _ = _scrub_database_query(parse_database_url(connection_string))
+    except InvalidDatabaseURL as error:
+        return f"<unparseable database URL redacted ({error.reason.value})>"
 
-    safe_query: dict[str, str | tuple[str, ...]] = {}
-    for key, value in parsed.query.items():
-        base_key = _query_base_param_name(key).lower()
-        if base_key in SENSITIVE_PARAMS:
-            continue
-        if base_key == "odbc_connect":
-            values = value if isinstance(value, tuple) else (value,)
-            scrubbed_values = tuple(_scrub_odbc_connect_value(connect_value)[0] for connect_value in values)
-            safe_query[key] = scrubbed_values if isinstance(value, tuple) else scrubbed_values[0]
-            continue
-        safe_query[key] = value
+    return target.render_as_string()
 
-    return parsed.set(query=safe_query).render_as_string(hide_password=True)
+
+def _sqlcipher_numeric_option(name: str, value: str) -> int | float:
+    """Diagnose conversion by option name without retaining the input exception."""
+    try:
+        return float(value) if name == "timeout" else int(value)
+    except ValueError:
+        expected = "a number" if name == "timeout" else "an integer"
+    raise ValueError(f"SQLCipher URL query parameter {name!r} must be {expected}")
 
 
 # StaticPool engines (``LandscapeDB.in_memory()``, tests only) share ONE DBAPI
@@ -1253,7 +1244,7 @@ class LandscapeDB:
             LandscapeDB._configure_sqlite(self._engine)
         else:
             self._engine = create_engine(
-                self.connection_string,
+                parse_database_url(self.connection_string),
                 echo=False,  # Set True for SQL debugging
                 hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS,
                 **engine_kwargs,
@@ -1390,7 +1381,7 @@ class LandscapeDB:
                 operators can diagnose without needing to re-instrument.
         """
         # Resolve invariants once — :memory: is a single sanctioned deviation.
-        url = make_url(connection_string)
+        url = parse_database_url(connection_string)
         is_memory = url.database is None or url.database == ":memory:"
         invariants = _SQLITE_PRAGMA_INVARIANTS_MEMORY if is_memory else _SQLITE_PRAGMA_INVARIANTS_FILE
 
@@ -1467,12 +1458,40 @@ class LandscapeDB:
                 "Note: requires libsqlcipher-dev system package."
             ) from exc
 
-        parsed = make_url(url)
+        parsed = parse_database_url(url)
 
+        arguments = LandscapeDB.sqlcipher_arguments(parsed, read_only=read_only)
+        target, _ = _scrub_database_query(parsed, cipher=arguments)
+
+        def _creator() -> object:
+            conn = sqlcipher3.connect(arguments.filename, **arguments.kwargs)
+            try:
+                # PRAGMA key MUST be the first statement — SQLCipher contract.
+                # Escape double quotes in the passphrase (SQLite literal syntax:
+                # a literal " inside a double-quoted string is written as "").
+                # PRAGMA doesn't support parameter binding, so escaping is required.
+                escaped = passphrase.replace('"', '""')
+                conn.execute(f'PRAGMA key = "{escaped}"')
+            except BaseException:
+                conn.close()
+                raise
+            return conn
+
+        return create_engine(
+            parse_database_url("sqlite:///"),
+            creator=_creator,
+            echo=False,
+            hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS,
+            execution_options={"landscape_descriptor": target.render_as_string()},
+        )
+
+    @staticmethod
+    def sqlcipher_arguments(parsed: URL, *, read_only: bool = False) -> SQLiteArguments:
+        """Compile the SQLite filename and keyword arguments shared by audit and creator."""
         # SQLCipher only works with SQLite — reject other backends early
         # to prevent silently opening a local file when the URL points elsewhere
         # (e.g., postgresql://host/db with ELSPETH_AUDIT_KEY set in env).
-        driver = parsed.drivername.split("+")[0]  # "sqlite+aiosqlite" → "sqlite"
+        driver = parsed.get_backend_name()
         if driver != "sqlite":
             raise ValueError(
                 f"SQLCipher encryption requires a SQLite database URL, "
@@ -1494,7 +1513,6 @@ class LandscapeDB:
         #
         # SQLite URI-style params (mode, cache, immutable, vfs) are NOT valid
         # connect() kwargs — they must be embedded in a file: URI when uri=True.
-        _CONNECT_KWARGS = {"check_same_thread", "uri", "timeout", "detect_types", "cached_statements", "isolation_level", "factory"}
         # Match SQLAlchemy's pysqlite default: allow cross-thread usage so the
         # connection pool can hand connections to worker threads.  URL params
         # parsed below can still override this explicitly.
@@ -1507,16 +1525,14 @@ class LandscapeDB:
             if not isinstance(raw_value, str):
                 raise ValueError("SQLCipher URL query parameters must occur exactly once")
             value = raw_value
-            if key in _CONNECT_KWARGS:
+            if key in SQLITE_CONNECT_PARAMS or key == "factory":
                 if key in ("check_same_thread", "uri"):
                     normalized = value.strip().lower()
                     if normalized not in ("true", "1", "yes", "on", "y", "t", "false", "0", "no", "off", "n", "f"):
                         raise ValueError(f"SQLCipher URL query parameter {key!r} must be a boolean")
                     connect_kwargs[key] = normalized in ("true", "1", "yes", "on", "y", "t")
-                elif key == "timeout":
-                    connect_kwargs[key] = float(value)
-                elif key in ("detect_types", "cached_statements"):
-                    connect_kwargs[key] = int(value)
+                elif key in ("timeout", "detect_types", "cached_statements"):
+                    connect_kwargs[key] = _sqlcipher_numeric_option(key, value)
                 else:
                     connect_kwargs[key] = value
             else:
@@ -1537,22 +1553,13 @@ class LandscapeDB:
         else:
             file_uri = None
 
-        def _creator() -> object:
-            db = file_uri if file_uri is not None else resolved_path
-            conn = sqlcipher3.connect(db, **connect_kwargs)
-            try:
-                # PRAGMA key MUST be the first statement — SQLCipher contract.
-                # Escape double quotes in the passphrase (SQLite literal syntax:
-                # a literal " inside a double-quoted string is written as "").
-                # PRAGMA doesn't support parameter binding, so escaping is required.
-                escaped = passphrase.replace('"', '""')
-                conn.execute(f'PRAGMA key = "{escaped}"')
-            except BaseException:
-                conn.close()
-                raise
-            return conn
+        return SQLiteArguments(file_uri if file_uri is not None else resolved_path, connect_kwargs)
 
-        return create_engine("sqlite:///", creator=_creator, echo=False, hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS)
+    def _database_descriptor(self) -> str:
+        if self._passphrase is not None:
+            return str(self.engine.get_execution_options()["landscape_descriptor"])
+        target, _ = _scrub_database_query(self.engine.url)
+        return target.render_as_string()
 
     def _create_tables(self) -> None:
         """Create all tables if they don't exist."""
@@ -1641,7 +1648,7 @@ class LandscapeDB:
                 f"Current epoch: {SQLITE_SCHEMA_EPOCH}\n\n"
                 "This database was created or stamped by a newer ELSPETH version. "
                 "Upgrade ELSPETH to open this database.\n\n"
-                f"Database: {_safe_database_descriptor(self.connection_string)}"
+                f"Database: {self._database_descriptor()}"
             )
         if 0 < current_epoch < SQLITE_SCHEMA_EPOCH:
             from sqlalchemy import inspect
@@ -1654,7 +1661,7 @@ class LandscapeDB:
                     f"Database epoch: {current_epoch}\n"
                     f"Current epoch: {SQLITE_SCHEMA_EPOCH}\n\n"
                     "Preserve this store unchanged and configure an explicitly new Landscape database.\n\n"
-                    f"Database: {_safe_database_descriptor(self.connection_string)}"
+                    f"Database: {self._database_descriptor()}"
                 )
 
         if current_epoch == 0:
@@ -1700,7 +1707,7 @@ class LandscapeDB:
                     "  1. The correct passphrase is set in the configured environment variable\n"
                     "     (landscape.encryption_key_env in settings.yaml, default: ELSPETH_AUDIT_KEY)\n"
                     "  2. backend: sqlcipher is set in settings.yaml\n\n"
-                    f"Database: {_safe_database_descriptor(self.connection_string)}"
+                    f"Database: {self._database_descriptor()}"
                 ) from e
             raise
         validation_metadata = metadata
@@ -1729,7 +1736,7 @@ class LandscapeDB:
             raise SchemaCompatibilityError(
                 "Landscape database schema is outdated.\n\n"
                 f"schema epoch is incompatible:\nDatabase epoch: {schema_epoch}\nCurrent epoch: {SQLITE_SCHEMA_EPOCH}\n\n"
-                f"Database: {_safe_database_descriptor(self.connection_string)}"
+                f"Database: {self._database_descriptor()}"
             )
 
         foreign_tables = sorted(existing_tables - expected_tables)
@@ -1737,7 +1744,7 @@ class LandscapeDB:
             raise SchemaCompatibilityError(
                 "Landscape database contains foreign tables and cannot be opened as an ELSPETH audit database.\n\n"
                 f"Unexpected tables: {', '.join(foreign_tables)}\n\n"
-                f"Database: {_safe_database_descriptor(self.connection_string)}"
+                f"Database: {self._database_descriptor()}"
             )
 
         # If this looks like an existing Landscape database, all known tables must exist.
@@ -1751,7 +1758,7 @@ class LandscapeDB:
                 "Database does not contain any Landscape tables.\n\n"
                 "This does not appear to be an ELSPETH audit database. "
                 "Verify the database path is correct.\n\n"
-                f"Database: {_safe_database_descriptor(self.connection_string)}"
+                f"Database: {self._database_descriptor()}"
             )
         missing_tables = sorted(expected_tables - existing_tables) if present_landscape_tables else []
 
@@ -1919,9 +1926,7 @@ class LandscapeDB:
                         dialect=dialect,
                     )
         if guidance is not None:
-            raise SchemaCompatibilityError(
-                f"{guidance}\n\nDatabase: {_safe_database_descriptor(self.connection_string)}", additive_index_upgrade=True
-            )
+            raise SchemaCompatibilityError(f"{guidance}\n\nDatabase: {self._database_descriptor()}", additive_index_upgrade=True)
 
         if shape_issues or has_named_schema_issues or missing_triggers:
             error_parts = []
@@ -1995,7 +2000,7 @@ class LandscapeDB:
                 "Landscape database schema is outdated.\n\n" + "\n".join(error_parts) + "\n\n"
                 "Pre-1.0 schemas are not migrated in place. Preserve this store unchanged\n"
                 "and configure an explicitly new Landscape database.\n\n"
-                f"Database: {_safe_database_descriptor(self.connection_string)}"
+                f"Database: {self._database_descriptor()}"
             )
 
     @property
@@ -2070,7 +2075,7 @@ class LandscapeDB:
             LandscapeDB instance with in-memory SQLite
         """
         engine = create_engine(
-            "sqlite:///:memory:",
+            parse_database_url("sqlite:///:memory:"),
             connect_args={"check_same_thread": False},
             poolclass=StaticPool,
             echo=False,
@@ -2098,7 +2103,7 @@ class LandscapeDB:
         committed schema or rows in the ``-wal`` file that immutable
         connections intentionally ignore.
         """
-        parsed = make_url(url)
+        parsed = parse_database_url(url)
         if not parsed.drivername.startswith("sqlite"):
             return url
 
@@ -2119,7 +2124,9 @@ class LandscapeDB:
 
     @classmethod
     def _admit_sqlite_target(cls, url: str, *, passphrase: str | None) -> None:
-        parsed = make_url(url)
+        parsed = parse_database_url(url)
+        if passphrase is None:
+            require_sqlite_filename(parsed)
         if parsed.get_backend_name() != "sqlite" or parsed.database in (None, ":memory:"):
             return
         assert parsed.database is not None
@@ -2139,36 +2146,48 @@ class LandscapeDB:
             cls.admit_existing_sqlite_store(url, passphrase=passphrase)
 
     @classmethod
+    @contextmanager
+    def sqlite_inspection_engine(cls, url: str, *, passphrase: str | None = None) -> Iterator[Engine]:
+        """Open an existing SQLite file for admission or readiness without bootstrapping its schema."""
+        if parse_database_url(url).get_backend_name() != "sqlite":
+            raise ValueError("SQLite inspection requires a SQLite database")
+        engine = (
+            cls._create_sqlcipher_engine(url, passphrase, read_only=True)
+            if passphrase is not None
+            else create_engine(parse_database_url(cls._sqlite_read_only_url(url)))
+        )
+        try:
+            cls._configure_sqlite(engine, read_only=True)
+            yield engine
+        finally:
+            engine.dispose()
+
+    @classmethod
     def admit_existing_sqlite_store(cls, url: str, *, passphrase: str | None = None) -> None:
         """Admit a current store or pristine allocation without bootstrap writes."""
         from sqlalchemy import inspect
 
-        engine = (
-            cls._create_sqlcipher_engine(url, passphrase, read_only=True)
-            if passphrase is not None
-            else create_engine(cls._sqlite_read_only_url(url))
-        )
         try:
-            cls._configure_sqlite(engine, read_only=True)
-            with engine.connect() as connection:
-                objects = connection.exec_driver_sql("SELECT name FROM sqlite_master").all()
-                application_id = connection.exec_driver_sql("PRAGMA application_id").scalar_one()
-                epoch = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
-                if not objects:
-                    if application_id != 0 or epoch != 0:
+            with cls.sqlite_inspection_engine(url, passphrase=passphrase) as engine:
+                with engine.connect() as connection:
+                    objects = connection.exec_driver_sql("SELECT name FROM sqlite_master").all()
+                    application_id = connection.exec_driver_sql("PRAGMA application_id").scalar_one()
+                    epoch = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
+                    if not objects:
+                        if application_id != 0 or epoch != 0:
+                            raise SchemaCompatibilityError(
+                                "Landscape creation requires an unstamped, object-free target. "
+                                "Preserve this store unchanged and configure an explicitly new Landscape database."
+                            )
+                        return
+                    inspector = inspect(connection)
+                    if inspector.get_view_names():
                         raise SchemaCompatibilityError(
-                            "Landscape creation requires an unstamped, object-free target. "
-                            "Preserve this store unchanged and configure an explicitly new Landscape database."
+                            "Landscape database contains unsupported views. Preserve this store unchanged "
+                            "and configure an explicitly new Landscape database."
                         )
-                    return
-                inspector = inspect(connection)
-                if inspector.get_view_names():
-                    raise SchemaCompatibilityError(
-                        "Landscape database contains unsupported views. Preserve this store unchanged "
-                        "and configure an explicitly new Landscape database."
-                    )
-            instance = cls._from_parts(url, engine, passphrase=passphrase, require_existing_schema=True, read_only=True)
-            instance._validate_schema()
+                instance = cls._from_parts(url, engine, passphrase=passphrase, require_existing_schema=True, read_only=True)
+                instance._validate_schema()
         except SchemaCompatibilityError as exc:
             if exc.additive_index_upgrade:
                 raise
@@ -2176,8 +2195,6 @@ class LandscapeDB:
                 "Landscape database is unsupported. Preserve this store unchanged and configure an explicitly new "
                 f"Landscape database. Detail: {exc}"
             ) from exc
-        finally:
-            engine.dispose()
 
     @classmethod
     def from_url(
@@ -2230,6 +2247,7 @@ class LandscapeDB:
         if read_only and dump_to_jsonl:
             raise ValueError("read_only=True cannot enable dump_to_jsonl")
 
+        parsed = parse_database_url(cls._sqlite_read_only_url(url) if read_only and passphrase is None else url)
         if not read_only:
             cls._admit_sqlite_target(url, passphrase=passphrase)
 
@@ -2238,12 +2256,11 @@ class LandscapeDB:
                 raise ValueError("SQLCipher construction does not accept SQLAlchemy engine kwargs")
             engine = cls._create_sqlcipher_engine(url, passphrase, read_only=read_only)
         else:
-            engine_url = cls._sqlite_read_only_url(url) if read_only and url.startswith("sqlite") else url
-            engine = create_engine(engine_url, echo=False, hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS, **engine_kwargs)
+            engine = create_engine(parsed, echo=False, hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS, **engine_kwargs)
 
         try:
             # SQLite-specific configuration
-            if passphrase is not None or url.startswith("sqlite"):
+            if passphrase is not None or parsed.get_backend_name() == "sqlite":
                 cls._configure_sqlite(engine, read_only=read_only)
                 if not read_only:
                     # Tier-1 PRAGMA probe — see _verify_sqlite_pragmas docstring.
@@ -2305,7 +2322,7 @@ class LandscapeDB:
         worker_suffix: str | None = None,
     ) -> str:
         """Resolve the JSONL journal path at the database boundary."""
-        url = make_url(connection_string)
+        url = parse_database_url(connection_string)
         explicit_path = explicit_path or None
         if not url.drivername.startswith("sqlite"):
             if explicit_path is None:
@@ -2368,7 +2385,7 @@ class LandscapeDB:
             in-transaction ``journal_seq`` total order is deferred to a
             future release.
         """
-        url = make_url(connection_string)
+        url = parse_database_url(connection_string)
         db_path = LandscapeDB._journal_sqlite_db_path(url)
         if worker_suffix is None:
             # N=1 leader path: byte-for-byte unchanged.

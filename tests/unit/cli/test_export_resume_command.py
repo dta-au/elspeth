@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 from elspeth.cli import app
@@ -121,6 +122,31 @@ def _make_landscape_db_with_run(
             )
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("command", ["resume", "export-resume", "abandon", "join"])
+@pytest.mark.parametrize("output_format", ["console", "json"])
+def test_recovery_rejects_invalid_driver_options_before_opening_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, output_format: str
+) -> None:
+    """The driver requires a matching port list for a multi-host PostgreSQL URL."""
+    monkeypatch.chdir(tmp_path)
+    settings_path = _write_settings(tmp_path, tmp_path / "landscape.db", export_enabled=command == "export-resume")
+    config = yaml.safe_load(settings_path.read_text())
+    if command != "export-resume":
+        del config["sinks"]["output"]
+    config["landscape"]["backend"] = "postgresql"
+    config["landscape"]["url"] = "postgresql:///private_target?host=a,b&port=5432"
+    settings_path.write_text(yaml.safe_dump(config))
+    with patch("sqlalchemy.engine.Engine.connect", side_effect=AssertionError("Unexpected connection")) as connect:
+        result = runner.invoke(app, [command, "run-1", "--settings", str(settings_path), "--format", output_format])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "invalid database URL format: malformed" in result.stderr
+    assert "private_target" not in result.output
+    assert "Using database" not in result.stdout
+    connect.assert_not_called()
 
 
 class TestExportResumeCommand:

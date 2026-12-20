@@ -337,13 +337,15 @@ both Azure roots (facts §4.4). Never print a secret value.
 ACA startup and doctor reject URLs without a single explicit `sslmode=verify-full`
 and `sslrootcert=system` or an absolute CA-file path. Existing ACA configurations
 that omitted these settings must be corrected before using this version.
-Repeated TLS parameters and the legacy `requiressl` option are rejected. If
-`gssencmode` is supplied, it must be a single `disable` value. The supported
-configuration uses TCP/TLS, without competing GSS transport. An explicit CA
-file must exist and contain the trusted server roots in the runtime image;
-static URL validation does not establish that the file is usable.
-Store URL-escaped role passwords in those URLs; never put raw passwords into
-the shell command line. Clear `PGPASSWORD`, `ELSPETH_SCHEMA_OWNER_PASSWORD`
+Blank query values are ignored. Supply each TLS setting once and omit
+`dsn`, `conninfo` and `requiressl`. If supplied, `gssencmode` must have a
+single nonblank value of `disable`. The supported configuration uses TCP/TLS
+without competing GSS transport. An explicit CA file must exist and contain
+the trusted server roots in the runtime image. Static URL validation does
+not establish that the file is usable.
+Percent-encode delimiters in usernames and passwords. Keep literal tabs
+and line breaks out of URLs. Never put raw passwords into the shell
+command line. Clear `PGPASSWORD`, `ELSPETH_SCHEMA_OWNER_PASSWORD`
 and `ELSPETH_RUNTIME_PASSWORD` after storing their Key Vault versions.
 
 One executable handoff is a mode-0700 operator-local `SECRET_VALUE_DIR` with

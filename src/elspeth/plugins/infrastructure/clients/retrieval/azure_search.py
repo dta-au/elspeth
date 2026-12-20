@@ -15,6 +15,7 @@ from elspeth.contracts.call_data import HTTPCallRequest, RawCallPayload
 from elspeth.contracts.call_mode import CallModeSession, ReplaySSRFRequest
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallType, RunMode
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_http_header_value
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
 from elspeth.contracts.probes import CollectionReadinessResult
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -180,8 +181,7 @@ class AzureSearchProviderConfig(BaseModel):
     @classmethod
     def validate_api_key_format(cls, v: str | None) -> str | None:
         if v is not None:
-            if any(c in v for c in "\r\n\x00"):
-                raise ValueError("api_key must not contain newlines or null bytes")
+            require_http_header_value(v, "api-key", config_field="api_key")
             if len(v) > 256:
                 raise ValueError(f"api_key exceeds maximum length of 256, got {len(v)}")
         return v
@@ -324,7 +324,14 @@ class AzureSearchProvider:
                     f"Azure managed identity token acquisition failed for {self._config.endpoint} index {self._config.index!r}: {exc}",
                     retryable=False,
                 ) from exc
-            return {"Authorization": f"Bearer {token.token}"}
+            bearer = token.token
+            if type(bearer) is not str or not bearer:
+                raise RetrievalError(InvalidHTTPHeaderValue.message, retryable=False)
+            try:
+                require_bearer_token(bearer)
+            except InvalidHTTPHeaderValue:
+                raise RetrievalError(InvalidHTTPHeaderValue.message, retryable=False) from None
+            return {"Authorization": f"Bearer {bearer}"}
         return {}
 
     def _get_managed_identity_credential(self) -> _ManagedIdentityCredential:

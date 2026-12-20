@@ -64,7 +64,7 @@ def _transport(monkeypatch: pytest.MonkeyPatch, response: httpx.Response | tuple
         kwargs["transport"] = httpx.MockTransport(handle)
         return original_client(*args, **kwargs)
 
-    monkeypatch.setattr(httpx, "Client", client)
+    monkeypatch.setattr("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", client)
     return requests
 
 

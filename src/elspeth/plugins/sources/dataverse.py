@@ -21,6 +21,7 @@ from pydantic import Field, JsonValue, ValidationError, field_validator, model_v
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import Call, CallStatus, CallType, Determinism, PluginSchema, SourceRow
+from elspeth.contracts.call_data import HTTPCallError
 from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.enums import RunMode
@@ -39,6 +40,7 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseAuthConfig,
     DataverseClient,
     DataverseClientError,
+    DataverseHeaderRefusal,
     DataverseLimiterRefusal,
     DataversePageResponse,
     dataverse_request_headers,
@@ -306,7 +308,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b667e178dd368f90"
+    source_file_hash: str | None = "sha256:ac9a0e3d63634d97"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -774,7 +776,7 @@ class DataverseSource(BaseSource):
         status: CallStatus,
         response_data: Mapping[str, int | bool | str | dict[str, str] | None] | None = None,
         error_data: Mapping[str, int | float | str | None] | None = None,
-        limiter_refusal: LimiterWaitExceeded | None = None,
+        refusal: LimiterWaitExceeded | HTTPCallError | None = None,
     ) -> None:
         session = ctx.call_mode_session
         if session is None or session.mode is not RunMode.VERIFY:
@@ -788,7 +790,7 @@ class DataverseSource(BaseSource):
             current_operation_id=operation_id,
             current_call_index=call.call_index,
             source_call_id=source_call_id,
-            **({"limiter_refusal": limiter_refusal} if limiter_refusal is not None else {}),
+            refusal=refusal,
         )
         if admitted_call_id != source_call_id:
             raise AuditIntegrityError("Dataverse source call changed after pre-token admission")
@@ -878,9 +880,11 @@ class DataverseSource(BaseSource):
                 "url": safe_url,
                 "headers": error.request_headers,  # Fingerprinted by client; mirrors the success path
             }
-            refusal = error.refusal if isinstance(error, DataverseLimiterRefusal) else None
+            refusal = error.refusal if isinstance(error, (DataverseLimiterRefusal, DataverseHeaderRefusal)) else None
             error_data: dict[str, int | float | str | None]
-            if refusal is not None:
+            if isinstance(refusal, HTTPCallError):
+                error_data = refusal.to_dict()
+            elif refusal is not None:
                 error_data = dict(refusal.to_audit_dict())
             else:
                 error_data = {
@@ -907,7 +911,7 @@ class DataverseSource(BaseSource):
                     request_data=request_data,
                     status=CallStatus.ERROR,
                     error_data=error_data,
-                    limiter_refusal=refusal,
+                    refusal=refusal,
                 )
             except contract_errors.TIER_1_ERRORS:
                 raise

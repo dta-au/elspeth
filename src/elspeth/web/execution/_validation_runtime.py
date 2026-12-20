@@ -9,6 +9,7 @@ from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.exc import ArgumentError
 
 from elspeth.contracts import SinkProtocol, SourceProtocol, TransformProtocol
+from elspeth.contracts.database_url import InvalidDatabaseURL
 from elspeth.contracts.errors import SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import WebSecretResolver
@@ -394,8 +395,10 @@ def validate_runtime_plugins(
             ),
             semantic_contracts=semantic_contracts,
         )
-    except (SinkEffectCapabilityError, ArgumentError, SecretFingerprintError):
+    except (SinkEffectCapabilityError, InvalidDatabaseURL, ArgumentError, SecretFingerprintError) as error:
         detail = "A configured step could not be constructed during runtime validation."
+        if isinstance(error, InvalidDatabaseURL):
+            detail += f" Invalid database URL ({error.reason.value})."
         return PhaseFailure(
             passed_checks=(),
             failed_check=_check(RUNTIME_CHECK_PLUGIN_INSTANTIATION, passed=False, detail=detail),

@@ -9,9 +9,11 @@ from typing import Any
 
 import pytest
 from pydantic import SecretBytes
+from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from structlog.testing import capture_logs
 
+from elspeth.contracts.database_url import parse_database_url
 from elspeth.core.landscape.database import SchemaCompatibilityError
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.web import external_state_startup as startup
@@ -447,9 +449,9 @@ def test_validate_only_probes_session_then_landscape_and_disposes_only_owned_eng
     session_engine = _DisposableEngine("session")
     landscape_engine = _DisposableEngine("landscape")
     order: list[str] = []
-    created: list[tuple[str, dict[str, object]]] = []
+    created: list[tuple[URL, dict[str, object]]] = []
 
-    def make_engine(url: str, **kwargs: object) -> _DisposableEngine:
+    def make_engine(url: URL, **kwargs: object) -> _DisposableEngine:
         created.append((url, kwargs))
         return landscape_engine
 
@@ -466,9 +468,10 @@ def test_validate_only_probes_session_then_landscape_and_disposes_only_owned_eng
     startup.validate_only_schema_or_raise(settings, session_engine)  # type: ignore[arg-type]
 
     assert order == ["session_schema", "landscape_schema"]
+    assert settings.landscape_url is not None
     assert created == [
         (
-            settings.landscape_url,
+            parse_database_url(settings.landscape_url),
             {"connect_args": {"connect_timeout": 10}, "pool_size": 5, "max_overflow": 5, "pool_pre_ping": True},
         )
     ]
@@ -493,9 +496,18 @@ def test_session_noncurrent_stops_before_constructing_landscape(
     assert session_engine.dispose_calls == 0
 
 
+def test_schema_error_requires_label() -> None:
+    from inspect import Parameter, signature
+
+    parameters = signature(startup.ExternalStateSchemaNotReadyError.__init__).parameters
+    assert "label" in parameters
+    assert parameters["label"].kind is Parameter.KEYWORD_ONLY
+    assert parameters["label"].default is Parameter.empty
+
+
 @pytest.mark.parametrize(
     "error",
-    [startup.ExternalStateSchemaNotReadyError("static"), KeyboardInterrupt(), SystemExit(2)],
+    [startup.ExternalStateSchemaNotReadyError("static", label="landscape_schema"), KeyboardInterrupt(), SystemExit(2)],
 )
 def test_constructed_landscape_engine_is_disposed_under_base_exception(
     tmp_path: Path,
@@ -526,7 +538,7 @@ def test_constructed_landscape_engine_is_disposed_under_base_exception(
 
 @pytest.mark.parametrize(
     "primary",
-    [KeyboardInterrupt(), SystemExit(2), startup.ExternalStateSchemaNotReadyError("static primary")],
+    [KeyboardInterrupt(), SystemExit(2), startup.ExternalStateSchemaNotReadyError("static primary", label="landscape_schema")],
 )
 def test_dispose_failure_preserves_primary_base_exception_and_logs_bounded_fields(
     tmp_path: Path,

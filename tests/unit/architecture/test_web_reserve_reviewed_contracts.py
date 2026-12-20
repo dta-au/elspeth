@@ -598,6 +598,7 @@ def test_recovery_callee_cannot_replace_its_nominal_owner_guard() -> None:
         "late_join",
         "budget",
         "deadline",
+        "provider_handler",
         "refusal_handler",
         "refusal_audit",
         "refusal_status",
@@ -645,6 +646,8 @@ def test_guarded_title_interval_refuses_drift_even_with_rebound_grammar(fault: s
         title.body[5].value = ast.Constant(value=999.0)
     elif fault == "deadline":
         title.body[6].test = ast.Constant(value=False)
+    elif fault == "provider_handler":
+        invoke.handlers[3].type = ast.Name(id="OpenAIError", ctx=ast.Load())
     elif fault == "refusal_handler":
         invoke.handlers[9].type = ast.Name(id="ForeignRefusal", ctx=ast.Load())
     elif fault == "refusal_audit":
@@ -817,14 +820,34 @@ def test_provider_mint_contract_binds_attempt_identity_and_database_clock(fault:
     assert receipt is None
 
 
-@pytest.mark.parametrize("binding", ("time", "replace", "timedelta"))
-def test_provider_mint_attempt_clock_dependencies_refuse_import_replacement(binding: str) -> None:
+@pytest.mark.parametrize("binding", ("time", "replace", "timedelta", "ComposerLLMCall"))
+def test_provider_mint_attempt_dependencies_refuse_import_replacement(binding: str) -> None:
     units = _provider_mint_units()
     assert provider.provider_mint_local_contracts(units)[0] == []
     quota = next(unit for unit in units if provider._module(unit) == provider.QUOTA)
     quota.tree.body.append(ast.parse(f"from foreign import {binding}").body[0])
     failures, receipt = provider.provider_mint_local_contracts(units)
     assert failures == ["provider mint selected constructor/family/binding import origin changed elspeth.web.composer.provider_quota"]
+    assert receipt is None
+
+
+@pytest.mark.parametrize("mutate_import", (True, False))
+def test_provider_mint_contract_checks_header_refusal_evidence(mutate_import: bool) -> None:
+    units = _provider_mint_units()
+    assert provider.provider_mint_local_contracts(units)[0] == []
+    module = "elspeth.contracts.composer_llm_audit"
+    audit = next(unit for unit in units if provider._module(unit) == module)
+    if mutate_import:
+        audit.tree.body.append(ast.parse("from foreign import InvalidHTTPHeaderValue").body[0])
+        expected = "provider mint selected constructor/family/binding import origin changed " + module
+    else:
+        field = "ComposerLLMCall.is_header_refusal"
+        classifier = provider._node(audit, field)
+        assert isinstance(classifier, ast.FunctionDef)
+        classifier.body = [ast.Return(value=ast.Constant(value=True))]
+        expected = "provider mint complete producer/retention/caller contract changed " + module + ":" + field
+    failures, receipt = provider.provider_mint_local_contracts(units)
+    assert failures == [expected]
     assert receipt is None
 
 

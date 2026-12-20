@@ -41,12 +41,13 @@ from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionRefused
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_TRUST_KEY, PromptGuardMode, PromptGuardTrust, detach_prompt_guard_messages
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record, safe_response_model, token_usage_from_response
 from elspeth.web.composer.prompt_guard import PromptGuardMount
-from elspeth.web.composer.provider_errors import classify_provider_failure
+from elspeth.web.composer.provider_errors import PROVIDER_REQUEST_FAILURES, ProviderTransportEncodingFailure, classify_provider_failure
 from elspeth.web.composer.provider_gateway import _apply_endpoint_kwargs
 from elspeth.web.composer.provider_quota import ProviderCallCustody, provider_call_scope, required_provider_audit_scope
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
@@ -148,6 +149,8 @@ def _auto_title_exception_class(exc: BaseException) -> str:
         return "TimeoutError"
     if isinstance(exc, asyncio.CancelledError):
         return "CancelledError"
+    if isinstance(exc, InvalidHTTPHeaderValue):
+        return InvalidHTTPHeaderValue.__name__
     if isinstance(exc, _AutoTitleProviderTransportError):
         return "TransportError"
     if classify_provider_failure(exc) is not None:
@@ -469,6 +472,7 @@ async def _maybe_auto_title_session_required(
     status: ComposerLLMCallStatus | None = None
     error_class: str | None = None
     error_message: str | None = None
+    transport_failure: ProviderTransportEncodingFailure | None = None
     admitted: _AdmittedAutoTitleCompletion | None = None
     try:
         async with provider_call_scope(provider_custody):
@@ -498,6 +502,17 @@ async def _maybe_auto_title_session_required(
                 status = ComposerLLMCallStatus.TIMEOUT
                 error_class = error_message = type(exc).__name__
                 raise
+            except ProviderTransportEncodingFailure as exc:
+                transport_failure = exc
+                status = ComposerLLMCallStatus.API_ERROR
+                error_class = ProviderTransportEncodingFailure.__name__
+                error_message = ProviderTransportEncodingFailure.message
+                raise
+            except InvalidHTTPHeaderValue:
+                status = ComposerLLMCallStatus.API_ERROR
+                error_class = InvalidHTTPHeaderValue.__name__
+                error_message = InvalidHTTPHeaderValue.message
+                raise
             except _MalformedAutoTitleResponseError as exc:
                 status = ComposerLLMCallStatus.MALFORMED_RESPONSE
                 error_class = type(exc).__name__
@@ -523,6 +538,7 @@ async def _maybe_auto_title_session_required(
                             response=response,
                             error_class=error_class,
                             error_message=error_message,
+                            failure=transport_failure,
                             provider_custody=provider_custody,
                         )
                         provider_custody.retain_audit(call)
@@ -531,7 +547,13 @@ async def _maybe_auto_title_session_required(
             raise AuditIntegrityError("Refused auto-title admission has no refusal reason") from exc
         _AUTO_TITLE_ADMISSION_REFUSED_COUNTER.add(1, {"reason": exc.decision.refusal_reason.value})
         return
-    except (OpenAIError, _AutoTitleProviderTransportError, TimeoutError, _MalformedAutoTitleResponseError) as exc:
+    except (
+        *PROVIDER_REQUEST_FAILURES,
+        OpenAIError,
+        _AutoTitleProviderTransportError,
+        TimeoutError,
+        _MalformedAutoTitleResponseError,
+    ) as exc:
         _record_auto_title_failure(exc)
         return
     if admitted is None or admitted.content is None:

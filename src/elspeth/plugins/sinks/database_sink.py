@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import Boolean, Column, Integer, MetaData, String, Table, Text, create_engine, insert, select, text
-from sqlalchemy.engine import Connection, make_url
+from sqlalchemy.engine import URL, Connection
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 
 if TYPE_CHECKING:
@@ -26,6 +26,8 @@ from sqlalchemy.engine import Engine
 
 from elspeth.contracts import ArtifactDescriptor, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
+from elspeth.contracts.database_dialect import DATABASE_DRIVERS
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import SinkEffectCapabilityError
@@ -49,13 +51,13 @@ from elspeth.contracts.sink_effects import (
     SinkEffectReconcileResult,
 )
 from elspeth.contracts.trust_boundary import trust_boundary
-from elspeth.contracts.url import SanitizedDatabaseUrl
+from elspeth.contracts.url import SanitizedDatabaseUrl, SQLiteFilenameError, require_sqlite_filename
 from elspeth.contracts.wire_visible_identity import reject_operator_required_placeholder_value
 from elspeth.core.canonical import canonical_json
 from elspeth.core.secrets import is_deferred_secret_value
 from elspeth.core.sqlite import install_sqlite_full_sync
 from elspeth.plugins.infrastructure.base import BaseSink
-from elspeth.plugins.infrastructure.config_base import DataPluginConfig
+from elspeth.plugins.infrastructure.config_base import DataPluginConfig, PluginConfigError
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 
@@ -135,7 +137,7 @@ def _constraint_failure_reason(exc: IntegrityError | DataError) -> str:
 
 _DATABASE_EFFECT_LEDGER_SCHEMA_VERSION = 1
 _DATABASE_EFFECT_LEDGER_PERMISSIONS = frozenset({"insert", "select"})
-_DATABASE_EFFECT_SUPPORTED_DIALECTS = frozenset({"postgresql", "sqlite"})
+_DATABASE_EFFECT_SUPPORTED_DIALECTS = frozenset(DATABASE_DRIVERS.values())
 _DATABASE_EFFECT_TABLE_NAME = re.compile(r"_elspeth_[A-Za-z0-9_]+\Z")
 _DATABASE_EFFECT_LEDGER_COLUMNS = frozenset(
     {
@@ -278,7 +280,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f7049b32f70fbfc9"
+    source_file_hash: str | None = "sha256:86595c82ef26db2a"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -317,6 +319,15 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     capability_tags: tuple[str, ...] = ("database", "sql", "tabular", "exactly-once")
 
     @classmethod
+    def _parse_target_url(cls, url: str) -> URL:
+        parsed = parse_database_url(url)
+        try:
+            require_sqlite_filename(parsed)
+        except SQLiteFilenameError as error:
+            raise PluginConfigError(str(error), cause=str(error), plugin_name=cls.name, component_type="sink", field="url") from error
+        return parsed
+
+    @classmethod
     def _resolve_sink_effect_mode(
         cls,
         config: Mapping[str, object],
@@ -334,7 +345,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
             raise SinkEffectCapabilityError("Database sink recoverable publication requires an operator-declared target-side effect ledger")
         if is_deferred_secret_value(cfg.url):
             return
-        dialect = make_url(cfg.url).get_backend_name()
+        dialect = cls._parse_target_url(cfg.url).get_backend_name()
         if dialect not in _DATABASE_EFFECT_SUPPORTED_DIALECTS:
             raise SinkEffectCapabilityError(
                 f"Database sink effect dialect {dialect!r} is unsupported; use SQLite or PostgreSQL with transactional markers"
@@ -371,7 +382,16 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         fail_if_no_key = not allow_raw
 
         self._url = cfg.url  # Raw URL for database connection
-        self._sanitized_url = SanitizedDatabaseUrl.from_raw_url(cfg.url, fail_if_no_key=fail_if_no_key)  # For audit trail
+        if is_deferred_secret_value(cfg.url):
+            self._sanitized_url = SanitizedDatabaseUrl.from_raw_url(cfg.url, fail_if_no_key=fail_if_no_key)
+        else:
+            try:
+                parsed = self._parse_target_url(cfg.url)
+                self._sanitized_url, _ = SanitizedDatabaseUrl.from_parsed_url(parsed, fail_if_no_key=fail_if_no_key)
+            except InvalidDatabaseURL as error:
+                raise PluginConfigError(
+                    error.reason.marker, cause=error.reason.value, plugin_name=self.name, component_type="sink"
+                ) from error
         self._table_name = cfg.table
         self._if_exists = cfg.if_exists
         self._effect_ledger = cfg.effect_ledger
@@ -714,7 +734,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         }:
             raise DatabaseEffectLedgerError("Database effect plan evidence has a divergent field set")
         ledger = self._require_effect_ledger_config()
-        dialect = make_url(self._url).get_backend_name()
+        dialect = parse_database_url(self._url).get_backend_name()
         if (
             evidence["schema"] != "database-effect-plan-v2"
             or evidence["serializer"] != "rfc8785-sql-payload-v1"
@@ -1095,7 +1115,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         This keeps validate_output_target() and the effect lifecycle paths consistent.
         """
         if self._engine is None:
-            engine = create_engine(self._url)
+            engine = create_engine(parse_database_url(self._url))
             install_sqlite_full_sync(engine)
             self._engine = engine
         if self._metadata is None:

@@ -52,6 +52,37 @@ or an image.
   Update readers to use `audit_records.v4.jsonl` for CSV deliveries and to
   read the run's `rate_limit_policy` and each call's `limiter_wait_ms`.
   Record hashes change. Do not rename or relabel old exports.
+- **Check database URLs.** Only `sqlite`, `sqlite+pysqlite`, `postgresql`,
+  `postgresql+psycopg2` and `postgresql+psycopg` are accepted. For SQLCipher,
+  keep the SQLite URL and supply the passphrase separately. On Azure Container
+  Apps, specify connection options directly and remove `dsn` and `conninfo`.
+  Blank query values are ignored.
+- **Check SQLite file paths.** For writable unencrypted Landscape files and
+  Web session files, use plain paths without query options or symlink targets.
+  A CLI `database` sink still accepts `timeout` on a plain path. With `uri=true`,
+  use a `file:` URI for options such as `cache`. ELSPETH refuses sink URLs
+  that would append those options to the literal filename.
+- **Review database audit records.** [Recorded URLs](docs/reference/configuration.md#database-urls)
+  use the driver's public connection arguments, which can change configuration
+  hashes. SQLCipher records the `file:` URI when it opens one. Update artifact
+  readers to accept `db+quoted://` for percent-encoded table names and
+  `db://` for plain names. ELSPETH refuses earlier noncanonical artifact
+  locations. Inspect those records with the application that wrote them.
+- **Check both [Composer routes](docs/reference/environment-variables.md#composer-models).**
+  Startup stops if LiteLLM resolves a different provider from the one the
+  model specifies. Use `openai/<model>` for a custom OpenAI-compatible
+  endpoint. Correct or unset the variable named in a header error, including
+  shared `OPENAI_*` and `LITELLM_*` settings.
+- **Resolve conflicting LLM credentials.** Unset `AZURE_OPENAI_AD_TOKEN` if
+  an Azure OpenAI Composer role uses an explicit endpoint key or an Azure
+  `llm` source or transform supplies `api_key`. For a Bedrock source or
+  transform with an explicit AWS access key pair, unset a nonempty
+  `AWS_BEARER_TOKEN_BEDROCK`. These combinations now fail validation.
+- **Check configured request headers.** Use printable ASCII with no leading
+  or trailing spaces, including for API keys sent as headers. For
+  [OTLP exporter headers](docs/guides/telemetry.md#otlp-exporter), use gRPC
+  text metadata names. Remove `-bin` entries and resolve duplicates that
+  differ only in case.
 - **Check URLs in input rows.** `web_scrape` and `blob_fetch` now reject
   malformed `url_field` values before DNS and route the row through
   `on_error` with cause `malformed_url`. Use `/` between path segments,
@@ -86,8 +117,14 @@ or an image.
 - **Update call and page audit readers.** HTTP and LLM calls can have different
   outcomes for one request. A response can arrive successfully and its
   completion can still fail the declared output contract. Read each call's
-  error category, reason and retry decision. Web scrape page records include
-  `stop` and `link_evidence`, with specific `not_retained.*` reasons.
+  error category, reason and retry decision. When a pipeline client refuses
+  a header before the first send, its call record has `request_sent=false` with
+  error type `invalid_http_header_value` for HTTP or `InvalidHTTPHeaderValue`
+  for LLM. A sink's `HeaderRetryNotSent` has `request_sent=true` because
+  earlier attempts returned HTTP 429 or 503, listed in `prior_statuses`.
+  Only the final retry was refused (`retry.request_sent=false`).
+  Web scrape page records include `stop` and `link_evidence`, with
+  specific `not_retained.*` reasons.
   On a failed walk, read the last attempt's delivered pages from
   `reason.response.pagination_pages`.
   A retained response header with non-ASCII bytes uses the marker

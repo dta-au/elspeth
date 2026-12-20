@@ -8,6 +8,7 @@ old inline dict construction that it replaces.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 
 import pytest
 
@@ -21,6 +22,8 @@ from elspeth.contracts.call_data import (
     LLMCallResponse,
     RawCallPayload,
 )
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+from elspeth.contracts.malformed_response import MalformedResponseReason
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.canonical import stable_hash
 
@@ -363,6 +366,38 @@ class TestLLMCallResponseConstructionInvariants:
 
 class TestLLMCallError:
     """Failures retain explicit pricing availability alongside their cause."""
+
+    def test_header_refusal_has_no_send_or_pricing_evidence(self) -> None:
+        error = LLMCallError(
+            type=InvalidHTTPHeaderValue.__name__,
+            message=InvalidHTTPHeaderValue.message,
+            category="client",
+            retryable=False,
+            request_sent=False,
+        )
+        assert error == LLMCallError.invalid_header()
+        assert error.to_dict() == {
+            "type": "InvalidHTTPHeaderValue",
+            "message": "Outbound HTTP header value rejected.",
+            "category": "client",
+            "retryable": False,
+            "request_sent": False,
+            "pricing_model": None,
+            "provider_cost": None,
+            "provider_cost_source": "not_available",
+        }
+        with pytest.raises(ValueError, match="header refusal"):
+            replace(error, message="other")
+        with pytest.raises(ValueError, match="header refusal"):
+            replace(error, request_sent=None)
+        with pytest.raises(ValueError, match="header refusal"):
+            replace(error, category=None)
+        with pytest.raises(ValueError, match="header refusal"):
+            replace(error, retryable=True)
+        with pytest.raises(ValueError, match="header refusal"):
+            replace(error, pricing_model="model")
+        with pytest.raises(ValueError, match="header refusal"):
+            replace(error, service="local")
 
     def test_retryable_error_hash_stability(self) -> None:
         old_dict = {
@@ -866,6 +901,18 @@ class TestHTTPCallError:
 
 
 class TestHTTPCallErrorConstructionInvariants:
+    def test_header_refusal_cannot_include_provider_or_limiter_details(self) -> None:
+        error = HTTPCallError(type=InvalidHTTPHeaderValue.code, message=InvalidHTTPHeaderValue.message, request_sent=False)
+        assert error.to_dict() == {"type": "invalid_http_header_value", "message": InvalidHTTPHeaderValue.message, "request_sent": False}
+        with pytest.raises(ValueError, match="header refusal"):
+            replace(error, status_code=400)
+        with pytest.raises(ValueError, match="header refusal"):
+            replace(error, service="local")
+        with pytest.raises(ValueError, match="header refusal"):
+            replace(error, request_sent=True)
+        with pytest.raises(ValueError, match="header refusal"):
+            replace(error, reason=MalformedResponseReason.CLASSIFIER_FAILED)
+
     @pytest.mark.parametrize(
         "overrides",
         [

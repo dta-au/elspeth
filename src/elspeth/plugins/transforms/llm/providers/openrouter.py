@@ -30,6 +30,7 @@ from elspeth.contracts.chat_parts import ChatMessage, audit_messages, image_resp
 from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -219,6 +220,12 @@ class OpenRouterConfig(LLMConfig):
         ),
     )
 
+    @field_validator("api_key")
+    @classmethod
+    def _validate_api_key(cls, value: str) -> str:
+        require_bearer_token(value, config_field="api_key")
+        return value
+
     @field_validator("base_url")
     @classmethod
     def _normalize_base_url(cls, value: str) -> str:
@@ -297,6 +304,7 @@ class OpenRouterLLMProvider:
         call_mode_session: CallModeSession | None = None,
     ) -> None:
         # Pre-build auth headers — avoids storing the raw API key as a named attribute
+        require_bearer_token(api_key)
         self._request_headers = {
             "Authorization": f"Bearer {api_key}",
             "HTTP-Referer": OPENROUTER_APP_REFERER,
@@ -456,6 +464,9 @@ class OpenRouterLLMProvider:
                 finish_reason=finish_reason,
             )
             return audit.record_completion(result, data, completion_check)
+        except InvalidHTTPHeaderValue:
+            primary_error = audit.record_header_refusal()
+            raise primary_error from None
         except (LLMClientError, LimiterWaitExceeded, LimiterWaitInterrupted) as failure:
             exc = apply_output_contract(failure, completion_check) if isinstance(failure, LLMClientError) else failure
             primary_error = exc

@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, get_origin
@@ -108,6 +108,15 @@ from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 _WORKER_ENTRY_SECONDS = 30.0
 
 
+@contextlib.contextmanager
+def _lifespan_clients(client: object) -> Iterator[None]:
+    with (
+        patch("httpx.AsyncClient", return_value=client),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedAsyncClient", return_value=client),
+    ):
+        yield
+
+
 @pytest.mark.asyncio
 async def test_lifespan_provisions_token_only_container_cap_and_audits_once(tmp_path: Path) -> None:
     from elspeth.web.sessions.models import quota_policies_table
@@ -122,7 +131,7 @@ async def test_lifespan_provisions_token_only_container_cap_and_audits_once(tmp_
             quota_default_storage_bytes=1000,
         )
     )
-    with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+    with _lifespan_clients(_StaticAsyncClient([])):
         async with lifespan(app):
             with app.state.session_engine.connect() as conn:
                 (policy,) = conn.execute(select(quota_policies_table).where(quota_policies_table.c.identity_id.is_(None))).all()
@@ -1800,7 +1809,7 @@ class TestSsoWiring:
     @pytest.mark.asyncio
     async def test_lifespan_binds_the_runtime_and_the_config_publishes_the_start_url(self, tmp_path) -> None:
         app = create_app(self._vanguard_settings(tmp_path))
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 runtime = app.state.sso
                 assert isinstance(runtime, SsoRuntime)
@@ -1832,7 +1841,7 @@ class TestSsoWiring:
         ``test_sso_wiring.py`` covers the same validator without an app.
         """
         app = create_app(self._vanguard_settings(tmp_path, jwks_max_stale_seconds=12_345))
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 validator = app.state.sso.validator
                 assert validator._algorithms == get_profile("vanguard").id_token_algorithms
@@ -2079,7 +2088,7 @@ class TestLifespanShutdown:
 
         monkeypatch.setattr(app.state.blob_service, "reconcile_inline_custody_publications", _fail_reconciliation)
         with (
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             pytest.raises(OSError, match="inline custody journal unavailable"),
         ):
             async with lifespan(app):
@@ -2102,7 +2111,7 @@ class TestLifespanShutdown:
 
         monkeypatch.setattr(app.state.session_service, "list_recoverable_run_records", _fail_sweep)
         with (
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             pytest.raises(OperationalError),
         ):
             async with lifespan(app):
@@ -2129,7 +2138,7 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_COUNTER", counter)
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
         with (
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             pytest.raises(ComposerBootConfigError, match="composer sampling rejected"),
         ):
             async with lifespan(app):
@@ -2154,7 +2163,7 @@ class TestLifespanShutdown:
             return True
 
         monkeypatch.setattr("elspeth.web.composer.boot_probe.probe_composer_config", _probe)
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
 
@@ -2216,7 +2225,10 @@ class TestLifespanShutdown:
         monkeypatch.setattr(app_module, "_COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
         reached_serving = False
 
-        with capture_logs() as logs, patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with (
+            capture_logs() as logs,
+            _lifespan_clients(_StaticAsyncClient([])),
+        ):
             async with lifespan(app):
                 reached_serving = True
 
@@ -2298,7 +2310,7 @@ class TestLifespanShutdown:
                     RunStatus.EMPTY, coordination_token=leader_coordination_token(repositories, landscape_run_id)
                 )
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
 
@@ -2350,7 +2362,10 @@ class TestLifespanShutdown:
         finally:
             authority.release(execute_context)
 
-        with capture_logs() as logs, patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with (
+            capture_logs() as logs,
+            _lifespan_clients(_StaticAsyncClient([])),
+        ):
             async with lifespan(app):
                 pass
 
@@ -2392,7 +2407,7 @@ class TestLifespanShutdown:
         finally:
             authority.release(execute_context)
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
         updated = _read_run_after_shutdown(app.state.settings, service, web_run.id)
@@ -2490,7 +2505,7 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_COUNTER", counter)
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
 
@@ -2545,7 +2560,7 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_COUNTER", counter)
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
 
@@ -2583,7 +2598,7 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_COUNTER", counter)
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
 
@@ -2612,7 +2627,7 @@ class TestLifespanShutdown:
 
         monkeypatch.setattr("elspeth.web.composer.boot_probe.probe_composer_config", _probe)
         with (
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             patch("elspeth.web.app.asyncio.wait_for", new=_wait_with_delay),
         ):
             async with lifespan(app):
@@ -2649,7 +2664,7 @@ class TestLifespanShutdown:
 
         monkeypatch.setattr("elspeth.web.composer.boot_probe.probe_composer_config", _probe)
         with (
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             patch("elspeth.web.app.asyncio.wait_for", new=_wait_with_delay),
         ):
             async with lifespan(app):
@@ -2688,7 +2703,10 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
 
         if rejected_surface == "hatch_terminal":
-            with capture_logs() as logs, patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+            with (
+                capture_logs() as logs,
+                _lifespan_clients(_StaticAsyncClient([])),
+            ):
                 async with lifespan(app):
                     pass
             assert sent == ["loop_tools", "planner_tools", "hatch_terminal", "advisor"]
@@ -2709,7 +2727,7 @@ class TestLifespanShutdown:
             assert "rejected by" not in repr(event)
         else:
             with (
-                patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+                _lifespan_clients(_StaticAsyncClient([])),
                 pytest.raises(ComposerBootConfigError, match=f"surface={rejected_surface}"),
             ):
                 async with lifespan(app):
@@ -2816,7 +2834,7 @@ class TestLifespanShutdown:
 
         with (
             capture_logs() as logs,
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             patch("elspeth.web.app.asyncio.wait_for", wraps=asyncio.wait_for) as wait_for,
         ):
             await asyncio.wait_for(_enter_and_exit_lifespan(), timeout=5.0)
@@ -2854,7 +2872,10 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_PROBE_DEADLINE_SECONDS", 0.0)
 
-        with capture_logs() as logs, patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with (
+            capture_logs() as logs,
+            _lifespan_clients(_StaticAsyncClient([])),
+        ):
             async with lifespan(app):
                 pass
 
@@ -2880,7 +2901,10 @@ class TestLifespanShutdown:
             return True
 
         monkeypatch.setattr("elspeth.web.composer.boot_probe.probe_composer_config", _probe)
-        with capture_logs() as logs, patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with (
+            capture_logs() as logs,
+            _lifespan_clients(_StaticAsyncClient([])),
+        ):
             async with lifespan(app):
                 pass
 
@@ -2902,7 +2926,7 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
 
         with (
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             pytest.raises(TypeError, match="signature drift"),
         ):
             async with lifespan(app):
@@ -2939,7 +2963,7 @@ class TestLifespanShutdown:
         )
 
         with (
-            patch("httpx.AsyncClient", return_value=_EnteringAsyncClientRaises()),
+            _lifespan_clients(_EnteringAsyncClientRaises()),
             pytest.raises(OSError, match="catalog client context failed"),
         ):
             async with lifespan(app):
@@ -3069,7 +3093,7 @@ class TestLifespanShutdown:
         monkeypatch.setattr(app_module, "RunRecoveryCoordinator", coordinator)
         monkeypatch.setattr(app_module, "_periodic_orphan_cleanup", periodic)
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 await asyncio.wait_for(periodic_started.wait(), timeout=5.0)
 
@@ -4582,6 +4606,20 @@ class TestSecretsExceptionHandlers:
 class TestDeploymentStateModeStartup:
     """Application startup policy is selected by resolved state mode."""
 
+    def test_session_engine_reports_database_url_category(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.contracts.database_url import parse_database_url
+
+        def reject(*_args: object, **_kwargs: object) -> None:
+            parse_database_url("postgresql://RoleK9:AppNeedleK9@HostK9:AppNeedleK9/StoreK9")  # secret-scan: allow-this-line
+
+        monkeypatch.setattr(app_module, "create_session_engine", reject)
+        with pytest.raises(ExternalStateSchemaNotReadyError) as caught:
+            create_app(_external_settings(tmp_path, "default"))
+        assert "session_schema" in str(caught.value)
+        assert "bad_port" in str(caught.value)
+        for fragment in ("postgresql", "RoleK9", "AppNeedleK9", "HostK9", "StoreK9"):
+            assert fragment not in str(caught.value)
+
     @pytest.mark.parametrize(
         "settings",
         [
@@ -4747,7 +4785,8 @@ class TestDeploymentStateModeStartup:
 
         def reject(*_args: object, **_kwargs: object) -> None:
             raise ExternalStateSchemaNotReadyError(
-                f"External-state session_schema is {state.lower()}; Run 'elspeth doctor deployment' for full diagnostics."
+                f"External-state session_schema is {state.lower()}; Run 'elspeth doctor deployment' for full diagnostics.",
+                label="session_schema",
             )
 
         monkeypatch.setattr(engine, "dispose", dispose)
@@ -4768,7 +4807,7 @@ class TestDeploymentStateModeStartup:
     ) -> None:
         settings = _external_settings(tmp_path, "linux-systemd")
         engine = create_engine("sqlite:///:memory:")
-        primary = ExternalStateSchemaNotReadyError("primary schema validation failure")
+        primary = ExternalStateSchemaNotReadyError("primary schema validation failure", label="session_schema")
         cleanup_sentinel = "dispose-cleanup-sensitive-detail"
         cleanup_detail = f"{cleanup_sentinel}: {settings.session_db_url}"
         cleanup_error = RuntimeError(cleanup_detail)
@@ -4917,7 +4956,7 @@ class TestDeploymentStateModeStartup:
             pass
         monkeypatch.setattr(app.state.auth_audit_recorder, "landscape_url", audit_url)
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
 
@@ -5040,7 +5079,7 @@ class TestAwsEcsValidateOnlyStartup:
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
-        label: str,
+        label: external_state_startup_module.SchemaLabel,
         state: str,
     ) -> None:
         settings = _aws_settings(tmp_path)
@@ -5048,7 +5087,9 @@ class TestAwsEcsValidateOnlyStartup:
         initialize_calls = 0
 
         def reject(*_args: object, **_kwargs: object) -> None:
-            raise AwsEcsSchemaNotReadyError(f"AWS ECS {label} is {state.lower()}. Run 'elspeth doctor aws-ecs' for full diagnostics.")
+            raise AwsEcsSchemaNotReadyError(
+                f"AWS ECS {label} is {state.lower()}. Run 'elspeth doctor aws-ecs' for full diagnostics.", label=label
+            )
 
         def initialize(*_args: object, **_kwargs: object) -> None:
             nonlocal initialize_calls
@@ -5068,7 +5109,7 @@ class TestAwsEcsValidateOnlyStartup:
     @pytest.mark.parametrize(
         "error",
         [
-            AwsEcsSchemaNotReadyError("connectivity exhausted"),
+            AwsEcsSchemaNotReadyError("connectivity exhausted", label="session_schema"),
             SchemaCompatibilityError("opaque schema detail"),
             RuntimeError("unexpected probe bug"),
             KeyboardInterrupt(),
@@ -5114,7 +5155,9 @@ class TestAwsEcsValidateOnlyStartup:
         monkeypatch.setattr(
             app_module,
             "validate_only_schema_or_raise",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(AwsEcsSchemaNotReadyError("session_schema; run doctor")),
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AwsEcsSchemaNotReadyError("session_schema; run doctor", label="session_schema")
+            ),
             raising=False,
         )
 
@@ -5123,15 +5166,28 @@ class TestAwsEcsValidateOnlyStartup:
 
         assert (settings.data_dir / "auth.db").exists() is False
 
-    def test_unsupported_session_driver_fails_contract_before_engine_with_static_diagnostic(self, tmp_path: Path) -> None:
+    def test_unsupported_session_driver_fails_contract_before_engine_with_static_diagnostic(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         sentinel_driver = "sentinel_driver_raw_sqlalchemy_text"
-        session_url = f"postgresql+{sentinel_driver}://runtime@db/session"
-        settings = _aws_settings(tmp_path, session_db_url=session_url)
+        valid = _aws_settings(tmp_path)
+        session_url = valid.get_session_db_url().replace("postgresql+psycopg:", f"postgresql+{sentinel_driver}:", 1)
+        monkeypatch.setattr(app_module, "create_session_engine", lambda *_args, **_kwargs: pytest.fail("session engine constructed"))
 
-        with capture_logs() as logs, pytest.raises(AwsEcsStartupContractError) as exc_info:
-            create_app(settings)
+        with capture_logs() as logs:
+            with pytest.raises(ValidationError, match="unsupported_driver") as config_error:
+                _aws_settings(tmp_path, session_db_url=session_url)
+            assert config_error.value.errors()[0]["loc"] == ("session_db_url",)
 
-        rendered = repr(exc_info.value)
+            # Normal construction refuses this driver. Exercise the independent
+            # startup checks with an unvalidated copy of otherwise valid settings.
+            settings = valid.model_copy(update={"session_db_url": session_url})
+            with pytest.raises(DeploymentConfigurationError, match=r"session_db_url.*unsupported_driver") as mode_error:
+                create_app(settings)
+            with pytest.raises(AwsEcsStartupContractError) as exc_info:
+                aws_ecs_startup_module.enforce_aws_ecs_contract(settings, resolved_state_mode="external-postgresql")
+
+        rendered = repr((config_error.value, mode_error.value, exc_info.value))
         assert "session_db_url" in str(exc_info.value)
         assert "Run 'elspeth doctor aws-ecs' for full diagnostics." in str(exc_info.value)
         assert exc_info.value.__cause__ is None
@@ -5440,7 +5496,7 @@ class TestWebInstanceMembershipWiring:
         spy = _SpyMembership(app.state.instance_draining)
         app.state.web_instance_membership = spy
         assert app.state.instance_draining is spy.draining
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 assert spy.order == ["start"]
                 assert not app.state.instance_draining.is_set()

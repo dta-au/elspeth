@@ -14,6 +14,7 @@ from elspeth.contracts.call_data import LLMCallError
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitInterrupted
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.limiter_wait import limiter_cancellations, measuring_limiter_wait
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
@@ -42,13 +43,20 @@ class CallTiming:
     @contextmanager
     def provider_call(self, *, parent: CallTiming | None = None) -> Iterator[None]:
         started = time.perf_counter()
+        dispatched = True
         try:
             yield
+        except InvalidHTTPHeaderValue:
+            # The transport checked the final headers before dispatch.
+            dispatched = False
+            self.latency_ms = None
+            raise
         finally:
-            self.latency_ms = (time.perf_counter() - started) * 1000
-            # A redirect parent covers all sends. Each hop owns its own wait.
-            if parent is not None and parent.latency_ms is not None:
-                parent.latency_ms += self.latency_ms
+            if dispatched:
+                self.latency_ms = (time.perf_counter() - started) * 1000
+                # A redirect parent covers all sends. Each hop owns its own wait.
+                if parent is not None and parent.latency_ms is not None:
+                    parent.latency_ms += self.latency_ms
 
 
 def acquire_rate_limit(
@@ -229,14 +237,15 @@ class AuditedClientBase:
         """
         governance = self._llm_call_governance if call_type is CallType.LLM and source_call_id is None else None
         if governance is not None and llm_call_attempt is None:
-            # SDK clients acquire before admission. HTTP-backed providers have
+            # SDK clients check headers and acquire before admission. The
+            # header check may precede the first wait. HTTP-backed providers have
             # already admitted and must settle even a local refusal.
             if not (
                 status is CallStatus.ERROR
                 and isinstance(error, LLMCallError)
                 and error.request_sent is False
                 and latency_ms is None
-                and limiter_wait_ms is not None
+                and (limiter_wait_ms is not None or error.type == InvalidHTTPHeaderValue.__name__)
                 and response_data is None
                 and token_usage == UNKNOWN_TOKEN_USAGE
             ):

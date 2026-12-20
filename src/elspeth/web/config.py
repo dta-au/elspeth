@@ -29,6 +29,7 @@ from pydantic import (
 )
 
 from elspeth.contracts.auth import AuthProviderType
+from elspeth.contracts.http_header_values import require_bearer_token
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.prompt_guard import PromptGuardMode
 from elspeth.core.config import PayloadStoreSettings, RateLimitSettings
@@ -47,6 +48,7 @@ from elspeth.web.auth.urls import (
     validate_discovered_endpoints,
 )
 from elspeth.web.compartments import COMPARTMENT_ID_PATTERN, is_compartment_id
+from elspeth.web.composer.provider_config import require_provider_environment
 from elspeth.web.composer.reasoning import ReasoningEffort
 from elspeth.web.composer.strict_transport import StrictToolsSetting
 from elspeth.web.plugin_policy.profiles import (
@@ -331,10 +333,8 @@ class WebSettings(BaseModel):
     # behaviour. Configuration surface only — see
     # docs/reference/environment-variables.md ("Custom LLM Endpoints"); the
     # 2026-07-31 gateway phase-3 plan that introduced it is in git history.
-    # Setting this does NOT rewrite ``composer_model``: LiteLLM shapes the
-    # request off the model prefix, not off ``api_base``, so a custom
-    # endpoint generally wants an ``openai/``-prefixed (or bare OpenAI-name)
-    # model — that remains the operator's lever, deliberately not automated.
+    # LiteLLM can select a provider from the endpoint. Validate the pair
+    # without rewriting the operator's model name.
     composer_endpoint_base_url: str | None = Field(default=None)
     # Operator-held bearer credential for composer_endpoint_base_url. Same
     # shape as operator_metrics_bearer_token: a directly env-set secret, not
@@ -638,8 +638,8 @@ class WebSettings(BaseModel):
     execution_rate_limit: RateLimitSettings = Field(default_factory=RateLimitSettings)
 
     # Execution infrastructure — defaults derive from data_dir when not explicitly set
-    landscape_url: str | None = None
-    landscape_passphrase: str | None = None
+    landscape_url: str | None = Field(default=None, repr=False)
+    landscape_passphrase: str | None = Field(default=None, repr=False)
     payload_store_path: Path | None = None
     payload_store_retention_days: int = Field(
         default=_DEFAULT_PAYLOAD_STORE_RETENTION_DAYS,
@@ -751,7 +751,7 @@ class WebSettings(BaseModel):
 
     # Session database (sessions, messages, composition states, runs)
     # Separate from landscape_url (audit DB)
-    session_db_url: str | None = None
+    session_db_url: str | None = Field(default=None, repr=False)
 
     # Phase 6A — shareable-review token signing.
     #
@@ -910,6 +910,15 @@ class WebSettings(BaseModel):
     def _validate_pricing_model(cls, value: str | None) -> str | None:
         if value is not None and not value.strip():
             raise ValueError("pricing model must be nonblank")
+        return value
+
+    @field_validator("composer_endpoint_api_key", "composer_advisor_endpoint_api_key")
+    @classmethod
+    def _validate_endpoint_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            if not value.get_secret_value().strip():
+                raise ValueError("endpoint key must be nonblank")
+            require_bearer_token(value.get_secret_value())
         return value
 
     @field_validator("composer_endpoint_base_url")
@@ -1480,15 +1489,25 @@ class WebSettings(BaseModel):
                 "ambient provider credential (e.g. OPENAI_API_KEY) and send it to the configured endpoint; "
                 "a key with no endpoint is inert and never used"
             )
+        require_provider_environment(
+            self.composer_model,
+            api_base=self.composer_endpoint_base_url,
+            explicit_key_role="composer" if self.composer_endpoint_api_key is not None else None,
+        )
+        require_provider_environment(
+            self.composer_advisor_model,
+            api_base=self.composer_advisor_endpoint_base_url,
+            explicit_key_role="advisor" if self.composer_advisor_endpoint_api_key is not None else None,
+        )
         return self
 
     @model_validator(mode="after")
     def _validate_passphrase_requires_sqlite(self) -> WebSettings:
         """Reject landscape_passphrase with non-SQLite URLs at config time."""
         if self.landscape_passphrase is not None and self.landscape_url is not None:
-            from sqlalchemy.engine.url import make_url
+            from elspeth.contracts.database_url import parse_database_url
 
-            driver = make_url(self.landscape_url).drivername.split("+")[0]
+            driver = parse_database_url(self.landscape_url).drivername.split("+")[0]
             if driver != "sqlite":
                 raise ValueError(
                     f"landscape_passphrase requires a SQLite landscape_url, "

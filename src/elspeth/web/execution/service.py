@@ -51,6 +51,7 @@ from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionDecision, ChargeableAdmissionRefused, ChargeableOperation
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.cli import ProgressEvent
+from elspeth.contracts.database_url import InvalidDatabaseURL
 from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, IncompleteSourceResumeError
 from elspeth.contracts.freeze import deep_thaw
@@ -848,6 +849,8 @@ def _sanitize_error_for_client(exc: BaseException) -> str:
     """
     if isinstance(exc, SecretResolutionError):
         return "One or more secret references could not be resolved. Check the Secrets panel."
+    if isinstance(exc, InvalidDatabaseURL):
+        return f"Pipeline execution failed (InvalidDatabaseURL: {exc.reason.value})"
     return f"Pipeline execution failed ({type(exc).__name__})"
 
 

@@ -21,7 +21,15 @@ PromptGuardRole = Literal["composer", "advisor"]
 PromptGuardMode = Literal["required", "debug-when-unconfigured"]
 PromptGuardDisposition = Literal["allow", "blocked", "unavailable", "cancelled", "debug_bypass"]
 PromptGuardReason = Literal[
-    "clean", "policy_blocked", "service_error", "timeout", "invalid_response", "unsupported_input", "cancelled", "guard_not_configured"
+    "clean",
+    "policy_blocked",
+    "service_error",
+    "timeout",
+    "invalid_response",
+    "unsupported_input",
+    "cancelled",
+    "guard_not_configured",
+    "invalid_http_header_value",
 ]
 
 _PROMPT_GUARD_ROLES: Final = literal_values(PromptGuardRole)
@@ -29,7 +37,14 @@ _PROMPT_GUARD_REASONS_BY_DISPOSITION: Final[Mapping[PromptGuardDisposition, tupl
     {
         "allow": ("clean",),
         "blocked": ("policy_blocked",),
-        "unavailable": ("service_error", "timeout", "invalid_response", "unsupported_input", "guard_not_configured"),
+        "unavailable": (
+            "service_error",
+            "timeout",
+            "invalid_response",
+            "unsupported_input",
+            "guard_not_configured",
+            "invalid_http_header_value",
+        ),
         "cancelled": ("cancelled",),
         "debug_bypass": ("guard_not_configured",),
     }

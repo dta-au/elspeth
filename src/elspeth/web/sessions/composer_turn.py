@@ -89,6 +89,7 @@ from elspeth.web.composer.protocol import (
     GraphRecoveryResponse,
     RetainedOperationContext,
 )
+from elspeth.web.composer.provider_errors import PROVIDER_REQUEST_FAILURES
 from elspeth.web.composer.provider_gateway import _BadRequestLLMError
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
 from elspeth.web.composer.state import ValidationSummary
@@ -1538,6 +1539,7 @@ async def _run_composer_turn(
                 ChargeableAdmissionRefused,
                 ComposerAdmissionRefused,
                 OpenAIError,
+                *PROVIDER_REQUEST_FAILURES,
                 _BadRequestLLMError,
                 ComposerOperationCancelledDuringTurn,
                 ComposerOperationFenceLost,
@@ -1614,7 +1616,7 @@ async def _run_composer_turn(
             )
             observation.audit_cohort_durable = True
             raise HTTPException(status_code=422, detail=response_body) from exc
-        except OpenAIError as exc:
+        except (OpenAIError, *PROVIDER_REQUEST_FAILURES) as exc:
             observation.pending_exception_llm_calls = _llm_calls_from_exception(exc)
             provider_failure = await _required_audit(
                 observation,

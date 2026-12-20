@@ -606,6 +606,13 @@ class HTTPCompletionAudit:
         call_id = self._record(result.usage, response=response, error=error)
         return replace(result, call_id=call_id)
 
+    def record_header_refusal(self) -> LLMClientError:
+        """Settle an admitted attempt whose transport rejected final headers."""
+        error = LLMCallError.invalid_header()
+        refusal = LLMClientError(error.message)
+        refusal.call_id = self._record(UNKNOWN_TOKEN_USAGE, error=error)
+        return refusal
+
     def record_failure(self, exc: LLMClientError | LimiterWaitExceeded | LimiterWaitInterrupted, parser: CompletionParser) -> None:
         if isinstance(exc, LimiterWaitInterrupted):
             self._record(UNKNOWN_TOKEN_USAGE, error=LLMCallError.interrupted_before_send())

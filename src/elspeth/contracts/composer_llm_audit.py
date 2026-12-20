@@ -24,6 +24,7 @@ from elspeth.contracts.composer_audit import PrivateFailureFacts, PrivateReceive
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.credential_material import CredentialCategory
 from elspeth.contracts.freeze import deep_thaw, freeze_fields, require_int
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.provider_rejection import ReasonSource
 
 # The composer call a context-budget decision was made for: a compose-loop
@@ -709,6 +710,43 @@ class ComposerLLMCall:
             raise ValueError("provider_cost_source must be not_available when provider_cost is None")
         if self.provider_cost is not None and self.provider_cost_source == PROVIDER_COST_SOURCE_NOT_AVAILABLE:
             raise ValueError("provider_cost_source must identify the provider metadata field when provider_cost is set")
+        # The public projection drops private evidence. Reject a contradictory
+        # refusal before the quota ledger can receive that narrower projection.
+        if self.error_class == InvalidHTTPHeaderValue.__name__ and not self.is_header_refusal:
+            raise ValueError("Local header refusal cannot carry a provider outcome")
+
+    @property
+    def is_header_refusal(self) -> bool:
+        """A pre-dispatch refusal retains request metadata and elapsed admission time.
+
+        No provider response was observed, even a zero token count or cost.
+        """
+        return (
+            self.status is ComposerLLMCallStatus.API_ERROR
+            and self.error_class == InvalidHTTPHeaderValue.__name__
+            and self.error_message == InvalidHTTPHeaderValue.message
+            and self.model_returned is None
+            and self.provider_served is None
+            and self.provider_request_id is None
+            and self.finish_reason is None
+            and self.prompt_tokens is None
+            and self.completion_tokens is None
+            and self.total_tokens is None
+            and self.cached_prompt_tokens is None
+            and self.cache_creation_input_tokens is None
+            and self.cache_read_input_tokens is None
+            and self.reasoning_tokens is None
+            and self.reasoning_content is None
+            and self.reasoning_details is None
+            and self.thinking_blocks is None
+            and self.reasoning_withholds == ()
+            and self.provider_cost is None
+            and self.provider_cost_source == PROVIDER_COST_SOURCE_NOT_AVAILABLE
+            and self.rejection_reason_source is None
+            and self.private_failure is None
+            and self.private_diagnostics == ()
+            and self.private_request is None
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-friendly dict for sidecar serialization."""

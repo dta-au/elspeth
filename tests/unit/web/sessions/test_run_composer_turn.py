@@ -1579,10 +1579,13 @@ async def _run_extra_round_turn(
 
 
 def _extra_round_composer_failure(failure: str) -> BaseException:
+    import httpx
     from litellm.exceptions import BadGatewayError, BadRequestError
 
     if failure == "timeout":
         return TimeoutError()
+    if failure == "transport":
+        return httpx.LocalProtocolError("synthetic transport failure")
     if failure == "bad_request":
         return BadRequestError("the provider refused the request shape", model="test-model", llm_provider="openai")
     return BadGatewayError("upstream gateway failed", model="test-model", llm_provider="openai")
@@ -1595,7 +1598,7 @@ def _published_assistant_text(rows: list[Any]) -> str:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("failure", "audited_status"),
-    (("timeout", "timeout"), ("provider_error", "api_error"), ("bad_request", "bad_request_error")),
+    (("timeout", "timeout"), ("provider_error", "api_error"), ("transport", "api_error"), ("bad_request", "bad_request_error")),
 )
 async def test_failed_extra_review_round_publishes_the_first_admitted_reply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, audited_status: str
@@ -1619,6 +1622,8 @@ async def test_failed_extra_review_round_publishes_the_first_admitted_reply(
     assert _EXTRA_ROUND_FIRST_REPLY in _published_assistant_text(rows)
     audited = [envelope["call"] for _, envelope in _llm_call_audit_rows(rows)]
     assert audited[-1]["status"] == audited_status
+    if failure == "transport":
+        assert [call["error_class"] for call in audited if call["status"] != "success"] == ["ProviderTransportEncodingFailure"]
 
 
 @pytest.mark.asyncio

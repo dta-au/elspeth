@@ -6028,7 +6028,7 @@ _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operation
 _reserve_CANCEL_ROUTE_SHA256 = "04f8b27323e16ba9c21551911316e915158cd6ac7d4e662da17a81b18bf87187"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
-    "src/elspeth/web/sessions/composer_turn.py": "9410bc45437d5a2d2bbc4f26acc542670502f8768c84ef8b51f068288285a8da",
+    "src/elspeth/web/sessions/composer_turn.py": "64ca8cf4fda77d20220fe2878b9a28ae2eba8aef586d67209961ab9065f11795",
     "src/elspeth/web/sessions/composer_async_worker.py": "d936862f3a5300f6dd0295ddb7c49b37aab8646dc7751d56f37a11d821de7c0a",
 }
 
@@ -10054,7 +10054,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/executors/sink_effects.py",
             "SinkEffectCoordinator",
-            "20b47ecc0056a63aaf4dd9b203ec3cddd2e6027c92c8b713b9992bd210713f42",
+            "3f1fda23048aa73581d0eee70362f518983f61f1715c5828007d347852d8744c",
         ),
     )
     indexed = {unit.path: unit for unit in units}
@@ -14583,12 +14583,13 @@ def _raw_attribute_collector(unit: SourceUnit, units: tuple[SourceUnit, ...]) ->
 # Two lineage-frame index names are registered as additive; no registry, stamp or admission change.
 # An index-only store is refused with the declared CREATE INDEX statements; the stamp is unchanged.
 _NEW_LANDSCAPE_STAMP_SOURCES = {
-    "src/elspeth/web/schema_probe.py": "0e4ba641686cba00c9b459e3cc241ce686847211197c2563a4991f5a5d31c4cd",
+    # The shared URL parser and read-only inspection engine leave occupancy and epoch writes intact.
+    "src/elspeth/web/schema_probe.py": "9c75681d671d3a1afa2ea57f2b3e35ca2f066c2ba63550f39d2fa0339f5942e8",
     # 6f8ac51139..e9c13618ff moves synchronous from NORMAL to FULL in the connect
     # listener and both invariant tuples. Locked EMPTY admission, occupancy and stamping are unchanged.
     # Landscape startup failure now closes resources around the existing schema checks.
     # Required rate-limit fields and the wait constraint leave EMPTY admission and the stamp intact.
-    "src/elspeth/core/landscape/database.py": "2f34de6e0fd34b0c2e4a8b2659b0a0d741b96eaa75a7ee272f2078ba64d28067",
+    "src/elspeth/core/landscape/database.py": "240acffa0d5b14eeaec2bd50c3873db9707c56569dcced4d7c14f8ce24b47e56",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -16248,7 +16249,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # Landscape startup closes engines, cursors and connections on failure.
     # Admission adds runs.rate_limit_policy_json, calls.limiter_wait_ms and its
     # nonnegative constraint. Guard installation and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "a95825df821d904f4d1af3552a365459e0a3c81abf13173d0fb655d664fe4e54",
+    # URL admission precedes engine creation. Journal and deadline guards retain their order.
+    "src/elspeth/core/landscape/database.py": "74fe983f5c19321e42d61bbfe5d307f2def4b77c2e655151bcd35c55df17637f",
 }
 
 

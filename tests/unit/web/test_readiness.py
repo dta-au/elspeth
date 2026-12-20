@@ -12,10 +12,11 @@ from typing import Any, Literal
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL
 from structlog.testing import capture_logs
 
 import elspeth.web.readiness as readiness
+from elspeth.contracts.database_url import parse_database_url
 from elspeth.web.readiness import (
     ReadinessCache,
     ReadinessCheck,
@@ -523,7 +524,7 @@ class _FakeEngine:
         url: str = "postgresql+psycopg://redacted.invalid/db",
     ) -> None:
         self.dialect = SimpleNamespace(name=dialect)
-        self.url = make_url(url)
+        self.url = parse_database_url(url)
         self.connection = connection or _FakeConnection()
         self.connect_calls = 0
         self.disposed = False
@@ -571,6 +572,7 @@ def _settings_stub(tmp_path: Path, **overrides: object) -> Any:
         "auth_provider": "local",
         "session_db_url": None,
         "landscape_url": None,
+        "landscape_passphrase": None,
         "data_dir": data_dir,
         "payload_store_path": payload_dir,
         "entra_tenant_id": None,
@@ -660,7 +662,7 @@ class TestReadinessDatabaseChecks:
         "deployment_target",
         ["default", "docker-compose", "linux-systemd", "aws-ecs", "azure-container-apps", "kubernetes"],
     )
-    def test_external_landscape_uses_raw_url_and_landscape_factory(
+    def test_external_landscape_uses_parsed_url_and_landscape_factory(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -678,7 +680,7 @@ class TestReadinessDatabaseChecks:
         owned = _FakeEngine()
         captured: dict[str, object] = {}
 
-        def factory(url: str, **kwargs: object) -> _FakeEngine:
+        def factory(url: URL, **kwargs: object) -> _FakeEngine:
             captured.update(url=url, kwargs=kwargs)
             return owned
 
@@ -687,7 +689,7 @@ class TestReadinessDatabaseChecks:
 
         checks = _check_landscape_database(settings, "external-postgresql", schema_verdicts=SchemaShapeVerdicts())
 
-        assert captured["url"] == raw_url
+        assert captured["url"] == parse_database_url(raw_url)
         assert captured["kwargs"] == {
             "pool_size": 1,
             "max_overflow": 0,
@@ -710,9 +712,12 @@ class TestReadinessDatabaseChecks:
         assert checks[0].ok is True
         assert checks[1].detail == "schema state: CURRENT"
 
-    def test_memory_sqlite_is_rejected_without_checkout(self, tmp_path: Path) -> None:
-        settings = _settings_stub(tmp_path, session_db_url="sqlite:///:memory:")
-        engine = _FakeEngine(dialect="sqlite", url="sqlite:///:memory:")
+    @pytest.mark.parametrize("driver", ["sqlite", "sqlite+pysqlite"])
+    @pytest.mark.parametrize("target", ["", "/:memory:", "?timeout=3", "/:memory:?timeout=3"])
+    def test_memory_sqlite_is_rejected_without_checkout(self, tmp_path: Path, driver: str, target: str) -> None:
+        url = f"{driver}://{target}"
+        settings = _settings_stub(tmp_path, session_db_url=url)
+        engine = _FakeEngine(dialect="sqlite", url=url)
         checks = _check_session_database(settings, engine, schema_verdicts=SchemaShapeVerdicts())
         remedy = "in-memory SQLite is not readiness-probeable; use a file-backed session database"
         assert checks == (
@@ -1024,6 +1029,7 @@ class TestReadinessAuthAndReport:
         # Real connection and directory probes run; this asserts the exact failed set.
         raise_readiness_deadlines(monkeypatch)
         settings = _settings_stub(tmp_path, workflow_governance="on", compartment_id="compartment-a")
+        (settings.data_dir / "audit.db").touch()
         session_engine = create_session_engine(f"sqlite:///{tmp_path / 'session.db'}")
         monkeypatch.setattr(readiness, "probe_session_schema", lambda conn: SchemaState.CURRENT)
         monkeypatch.setattr(readiness, "probe_landscape_schema", lambda conn: SchemaState.CURRENT)
@@ -1061,6 +1067,7 @@ class TestReadinessAuthAndReport:
         # Real connection and directory probes run; this asserts a ready report.
         raise_readiness_deadlines(monkeypatch)
         settings = _settings_stub(tmp_path)
+        (settings.data_dir / "audit.db").touch()
         session_engine = create_session_engine(f"sqlite:///{tmp_path / 'session.db'}")
         monkeypatch.setattr(readiness, "probe_session_schema", lambda conn: SchemaState.CURRENT)
         monkeypatch.setattr(readiness, "probe_landscape_schema", lambda conn: SchemaState.CURRENT)
@@ -1133,6 +1140,7 @@ class TestInstanceMembershipCheck:
         # Real connection and directory probes run; this asserts the exact failed set.
         raise_readiness_deadlines(monkeypatch)
         settings = _settings_stub(tmp_path)
+        (settings.data_dir / "audit.db").touch()
         session_engine = create_session_engine(f"sqlite:///{tmp_path / 'session.db'}")
         monkeypatch.setattr(readiness, "probe_session_schema", lambda conn: SchemaState.CURRENT)
         monkeypatch.setattr(readiness, "probe_landscape_schema", lambda conn: SchemaState.CURRENT)

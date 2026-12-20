@@ -295,7 +295,7 @@ fingerprint key — in place of the value
 |---|---|
 | `secret_resolutions` table (`src/elspeth/core/landscape/schema.py`) | For Key Vault loads: target variable, vault URL, secret name, time, latency and fingerprint. For web references: the reference name, its scope (`user` or `env`) and fingerprint. The fingerprint column only accepts a 64-character lower-case hex value [EV-209] [EV-216] |
 | Stored run and node configuration | Each credential-named option is replaced by `<name>_fingerprint` (`_fingerprint_config_for_audit` and `sanitize_node_config_for_audit` in `src/elspeth/core/config.py`). Every free-form mapping in the settings model is covered, and a test discovers those mappings from the model rather than from a list (`TestAuditRedactionSectionCoverage`). A configuration that supplies both a secret and its `_fingerprint` field is refused, so a forged fingerprint cannot be injected [EV-208] |
-| Database URLs | The password (in the URL, in query parameters or inside `odbc_connect`) is removed and fingerprinted; an unparsable URL that looks as if it carries credentials is refused [EV-208] |
+| Database URLs | ELSPETH accepts [SQLite and PostgreSQL URLs](../reference/configuration.md#database-urls). Recorded URLs retain only public parameters from the driver's connection arguments. The stored configuration keeps a separate fingerprint for recognised credentials, including PostgreSQL passwords [EV-208] |
 | Outbound HTTP calls | Sensitive request headers (authorisation, API keys, tokens) are replaced by fingerprints (`src/elspeth/plugins/infrastructure/clients/fingerprinting.py`) [EV-210] |
 
 If no fingerprint key is available, a run whose configuration contains a

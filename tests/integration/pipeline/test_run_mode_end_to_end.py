@@ -253,7 +253,7 @@ def test_cli_http_replay_has_no_network_and_verify_persists_mismatch(tmp_path: P
     settings["replay_from"] = live_run_id
     with (
         patch("socket.getaddrinfo", side_effect=AssertionError("replay resolved DNS")),
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("replay opened HTTP client")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay opened HTTP client")),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("replay published sink")),
     ):
         replay = invoke()
@@ -327,7 +327,9 @@ def test_cli_http_replay_has_no_network_and_verify_persists_mismatch(tmp_path: P
     settings["run_mode"] = "replay"
     with (
         patch("socket.getaddrinfo", side_effect=AssertionError("corrupt replay resolved DNS")),
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("corrupt replay opened HTTP client")),
+        patch(
+            "elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("corrupt replay opened HTTP client")
+        ),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("corrupt replay published sink")),
     ):
         corrupt = invoke()
@@ -380,7 +382,7 @@ def test_cli_replay_refuses_sensitive_query_without_exact_transport(tmp_path: Pa
     settings["replay_from"] = json.loads(live.output.strip().splitlines()[-1])["run_id"]
     with (
         patch("socket.getaddrinfo", side_effect=AssertionError("replay resolved DNS")),
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("replay opened HTTP client")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay opened HTTP client")),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("replay published sink")),
     ):
         replay = invoke()
@@ -442,7 +444,7 @@ def test_cli_openrouter_replay_and_verify_ignore_response_metadata(tmp_path: Pat
     settings["run_mode"] = "replay"
     settings["replay_from"] = source_run_id
     with (
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("replay opened HTTP client")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay opened HTTP client")),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("replay published sink")),
     ):
         replay = invoke()

@@ -552,6 +552,73 @@ def _budgeted_advisor_review(make_service, physical_advisor, clean_runnable_stat
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("clean_provider_environment")
+@pytest.mark.parametrize("entered", [False, True], ids=["header-refusal", "sdk-transport"])
+async def test_planner_decline_accounts_for_advisor_dispatch_before_cost(
+    make_service, clean_runnable_state, physical_advisor, monkeypatch, entered
+):
+    from decimal import Decimal
+
+    import httpx
+
+    from elspeth.web.composer.pipeline_planner import PlannerBudgetPolicy, PlannerContinuationBudget, PlannerDeclined
+
+    service = make_service(composer_model="openai/gpt-4o", composer_advisor_model="anthropic/claude-sonnet-4-6")
+    request = "Review this graph"
+    candidate = "Cannot assemble that pipeline."
+    fenced = physical_advisor.bind(service, request=request)
+    evidence = TurnEvidence(
+        session_id=fenced["session_id"],
+        session_operation_context=fenced["session_operation_context"],
+        request_id="decline-review",
+        request=request,
+        initial_state_id=None,
+        initial_state=clean_runnable_state,
+    )
+    budget = PlannerContinuationBudget(
+        policy=PlannerBudgetPolicy(3, 1_000_000, 100, Decimal("1")),
+        session_id=fenced["session_id"],
+        request_id="decline-review",
+        request_hash=stable_hash(request),
+        provider_owner=physical_advisor.owner,
+        evidence_owner=evidence,
+        deadline=asyncio.get_running_loop().time() + 60,
+        reserved_calls=1,
+        validated_cost=Decimal("0.25"),
+        cost_known=True,
+    )
+    calls = _install_budget_advisor_transport(monkeypatch, [httpx.LocalProtocolError("synthetic transport failure")])
+    if not entered:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", uuid.uuid4().hex + "é")
+    recorder = make_recorder()
+    with prompt_guard_user_scope(request):
+        result = await service._planning_application._review_planner_decline(
+            declined=PlannerDeclined("declined", decline_text=candidate, continuation_budget=budget),
+            candidate=candidate,
+            request=request,
+            request_id="decline-review",
+            state=clean_runnable_state,
+            recorder=recorder,
+            progress=None,
+            turn_evidence=evidence,
+            deadline=budget.deadline,
+            **fenced,
+        )
+
+    assert len(calls) == int(entered)
+    [call] = recorder.llm_calls
+    assert call.error_class == ("ProviderTransportEncodingFailure" if entered else "InvalidHTTPHeaderValue")
+    assert call.provider_cost is None and call.provider_cost_source == "not_available"
+    assert budget.reserved_calls == 2 and budget.validated_cost == Decimal("0.25")
+    assert result.advisor_terminal_publication.reason == ("budget_exhausted" if entered else "unavailable")
+    assert ("existing request limits" in result.message) is entered
+    assert candidate not in result.message
+    assert budget.cost_known is not entered and budget.has_cost_headroom() is not entered
+    with pytest.raises(AuditIntegrityError, match="same advisor call twice"):
+        budget.consume_call(call, retained=True)
+
+
+@pytest.mark.asyncio
 async def test_dispatched_rate_limit_withheld_by_unknown_cost_is_not_retryable(
     make_service, clean_runnable_state, physical_advisor, monkeypatch
 ):
@@ -2979,6 +3046,65 @@ async def test_checkpoint_sdk_failure_requires_response_evidence_for_malformed(
     assert envelope["pass"]["verdict"] == failure_class
     assert envelope["pass"]["provider_attempts"] == attempts
     assert private_detail not in json.dumps(envelope)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["header", "identity", "route", "outage", "outage_then_route"])
+async def test_checkpoint_respects_provider_refusal_before_dispatch(
+    monkeypatch, make_service, simple_state, physical_advisor, failure_kind
+):
+    import litellm
+    from litellm.exceptions import ServiceUnavailableError
+
+    from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+    from elspeth.web.composer.provider_config import ProviderCredentialConflict, ProviderRouteMismatch
+
+    service = make_service()
+    arguments = physical_advisor.bind(service, review_state=simple_state)
+    route = ProviderRouteMismatch("anthropic", "openai")
+    check = MagicMock(
+        spec=provider_gateway.require_provider_environment,
+        return_value=None,
+        side_effect={
+            "header": InvalidHTTPHeaderValue(),
+            "identity": ProviderCredentialConflict("advisor"),
+            "route": route,
+            "outage": None,
+            "outage_then_route": [None, route],
+        }[failure_kind],
+    )
+    sdk = AsyncMock(
+        spec=litellm.acompletion, side_effect=ServiceUnavailableError("private detail", model="advisor", llm_provider="anthropic")
+    )
+    monkeypatch.setattr(provider_gateway, "require_provider_environment", check)
+    monkeypatch.setattr(litellm, "acompletion", sdk)
+    sessions = physical_advisor.sessions
+    finish = AsyncMock(wraps=sessions.finish_provider_attempt)
+    cancel = AsyncMock(wraps=sessions.cancel_undispatched_provider_attempt)
+    monkeypatch.setattr(sessions, "finish_provider_attempt", finish)
+    monkeypatch.setattr(sessions, "cancel_undispatched_provider_attempt", cancel)
+    recorder = make_recorder()
+    with prompt_guard_user_scope(""):
+        verdict = await service._advisor_checkpoint._run_advisor_checkpoint(phase="end", state=simple_state, recorder=recorder, **arguments)
+
+    dispatched = {"header": 0, "identity": 0, "route": 0, "outage": 2, "outage_then_route": 1}[failure_kind]
+    assert sdk.await_count == dispatched
+    assert check.call_count == (2 if dispatched else 1)
+    assert not verdict.ok and verdict.failure_class == "unavailable"
+    assert verdict.findings_text == ADVISOR_UNAVAILABLE_USER_DETAIL
+    # A refusal on the second admission must preserve the original dispatch outcome.
+    assert verdict.retryable is bool(dispatched)
+    assert cancel.await_count == int(failure_kind in ("identity", "route", "outage_then_route"))
+    assert finish.await_count == len(recorder.llm_calls) == dispatched + int(failure_kind == "header")
+    if failure_kind == "header":
+        assert recorder.llm_calls[0].error_class == "InvalidHTTPHeaderValue"
+    with physical_advisor.engine.connect() as connection:
+        attempts = connection.execute(select(quota_provider_attempts_table)).all()
+    assert len(attempts) == finish.await_count + cancel.await_count == check.call_count
+    assert all(attempt.settled_at is not None and attempt.ledger_entry_id is not None for attempt in attempts)
+    [write] = sessions.add_message.await_args_list
+    recorded = write.kwargs["tool_calls"][0]["pass"]
+    assert recorded["provider_attempts"] == dispatched and recorded["verdict"] == "unavailable"
 
 
 @pytest.mark.asyncio

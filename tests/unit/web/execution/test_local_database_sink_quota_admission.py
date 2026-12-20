@@ -5,10 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from sqlalchemy.exc import ArgumentError
 
 from elspeth.cli import _instantiate_plugins_for_runtime_preflight
 from elspeth.config_loading import load_settings_from_yaml_string
+from elspeth.contracts.database_url import DatabaseURLRejection, InvalidDatabaseURL
 from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.core.secrets import SECRET_REF_VALIDATION_PLACEHOLDER, deferred_secret_value_validation
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
@@ -125,7 +125,10 @@ def test_deferred_database_url_preview_and_strict_run_construction(tmp_path: Pat
     with deferred_secret_value_validation(DeferredSecretValueValidation()):
         bundle = instantiate_runtime_plugins(runtime, plugin_snapshot=snapshot)
         assert bundle.sinks["primary"].name == "database"
-    with pytest.raises(PluginConfigError):
+    with pytest.raises(PluginConfigError, match="malformed"):
         build_validated_runtime_graph(runtime, plugin_snapshot=snapshot)
-    with pytest.raises(ArgumentError):
+    with pytest.raises(PluginConfigError, match="malformed") as caught:
         _instantiate_plugins_for_runtime_preflight(runtime)
+    assert (caught.value.component_type, caught.value.plugin_name) == ("sink", "database")
+    assert isinstance(caught.value.__cause__, InvalidDatabaseURL)
+    assert caught.value.__cause__.reason is DatabaseURLRejection.MALFORMED

@@ -27,6 +27,7 @@ from elspeth import __version__
 from elspeth.config_loading import load_settings
 from elspeth.contracts import ExecutionResult, SecretResolutionInput
 from elspeth.contracts.auth import AuthProviderType
+from elspeth.contracts.database_url import InvalidDatabaseURL, database_url_location, parse_database_url
 from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.errors import (
     AbandonRefusedError,
@@ -42,6 +43,7 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.preflight import PreflightResult
 from elspeth.contracts.types import AggregationName
+from elspeth.contracts.url import SQLiteFilenameError, require_sqlite_filename
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
@@ -587,13 +589,11 @@ def _ensure_output_directories(
     Returns:
         List of error messages (empty if all directories exist or were created)
     """
-    from sqlalchemy.engine.url import make_url
-
     errors: list[str] = []
 
     # 1. Ensure Landscape database directory exists (for SQLite)
     db_url = config.landscape.url
-    parsed_url = make_url(db_url)
+    parsed_url = parse_database_url(db_url)
 
     if parsed_url.drivername.startswith("sqlite"):
         # Extract the file path from SQLite URL
@@ -611,11 +611,11 @@ def _ensure_output_directories(
                 try:
                     parent_dir.mkdir(parents=True, exist_ok=True)
                 except OSError as e:
-                    errors.append(f"Cannot create Landscape database directory: {resolved_parent}\n  Database URL: {db_url}\n  Error: {e}")
+                    errors.append(f"Cannot create Landscape database directory: {resolved_parent}\n  Error: {e}")
             elif not parent_dir.is_dir():
-                errors.append(f"Landscape database path exists but is not a directory: {resolved_parent}\n  Database URL: {db_url}")
+                errors.append(f"Landscape database path exists but is not a directory: {resolved_parent}")
             elif not os.access(parent_dir, os.W_OK):
-                errors.append(f"Landscape database directory is not writable: {resolved_parent}\n  Database URL: {db_url}")
+                errors.append(f"Landscape database directory is not writable: {resolved_parent}")
 
     # 2. Ensure payload store directory exists
     payload_path = config.payload_store.base_path
@@ -702,8 +702,6 @@ def _admit_cli_nonlive_run(config: ElspethSettings) -> None:
 
 def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[str], object | None]:
     """Check source-run authority before secrets, file templates, or plugins."""
-    from sqlalchemy.engine.url import make_url
-
     from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.contracts.call_mode import RuntimeRunMode
     from elspeth.core.config import ConcurrencySettings, LandscapeSettings, TelemetrySettings
@@ -759,7 +757,7 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
     for side_channel in ("depends_on", "collection_probes", "commencement_gates"):
         if raw_config.get(side_channel):
             raise ValueError(f"Replay/verify with {side_channel} is unsupported")
-    parsed_url = make_url(landscape.url)
+    parsed_url = parse_database_url(landscape.url)
     if (
         parsed_url.get_backend_name() == "sqlite"
         and parsed_url.database is not None
@@ -848,7 +846,7 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
             create_tables=False,
             read_only=True,
         )
-    except (OSError, RuntimeError, SQLAlchemyError, SchemaCompatibilityError):
+    except (OSError, RuntimeError, SQLAlchemyError, InvalidDatabaseURL, SchemaCompatibilityError):
         return  # Normal resume diagnostics handle inaccessible or stale DBs.
     try:
         try:
@@ -863,9 +861,7 @@ def _validate_existing_sqlite_db_url(db_url: str, *, source: str) -> None:
     """Fail fast when a file-backed SQLite URL points to a missing file."""
     from urllib.parse import unquote, urlsplit
 
-    from sqlalchemy.engine.url import make_url
-
-    parsed_url = make_url(db_url)
+    parsed_url = parse_database_url(db_url)
     if not parsed_url.drivername.startswith("sqlite"):
         return
 
@@ -903,6 +899,27 @@ def _validate_existing_sqlite_db_url(db_url: str, *, source: str) -> None:
     if not resolved.exists():
         typer.echo(f"Error: Database file not found ({source}): {resolved}", err=True)
         raise typer.Exit(1) from None
+
+
+def _recovery_database_url(database: str | None, settings: ElspethSettings, output_format: Literal["console", "json"]) -> str:
+    """Check the configured target in both modes, keeping JSON stdout free of banners."""
+    if database:
+        db_path = Path(database).expanduser().resolve()
+        if not db_path.exists():
+            typer.echo(f"Error: Database file not found: {db_path}", err=True)
+            raise typer.Exit(1)
+        return f"sqlite:///{db_path}"
+
+    db_url = settings.landscape.url
+    try:
+        _validate_existing_sqlite_db_url(db_url, source="settings.yaml")
+        location = database_url_location(db_url)
+    except InvalidDatabaseURL as exc:
+        typer.echo(f"Error connecting to database: {exc}", err=True)
+        raise typer.Exit(1) from None
+    if output_format != "json":
+        typer.echo(f"Using database from settings.yaml: {location}")
+    return db_url
 
 
 def _load_raw_yaml(config_path: Path) -> dict[str, Any]:
@@ -2539,8 +2556,6 @@ def _resolve_composer_landscape_url(*, data_dir: Path, landscape_url: str | None
 
 def _composer_auth_audit_recorder(landscape_url: str) -> AuthAuditRecorder:
     """The CLI's Landscape auth-audit writer, resolved from the same URL rule app.py uses."""
-    from sqlalchemy.engine.url import make_url
-
     from elspeth.web.auth.audit import AuthAuditRecorder
     from elspeth.web.compartments import is_compartment_id
 
@@ -2549,7 +2564,7 @@ def _composer_auth_audit_recorder(landscape_url: str) -> AuthAuditRecorder:
         typer.echo("Error: compartment_id must match [a-z0-9][a-z0-9-]{0,62}", err=True)
         raise typer.Exit(1)
 
-    parsed = make_url(landscape_url)
+    parsed = parse_database_url(landscape_url)
     sqlite_landscape = parsed.drivername.split("+", 1)[0] == "sqlite"
     sqlite_file = parsed.database if sqlite_landscape else None
     if sqlite_file is not None and sqlite_file != ":memory:":
@@ -2769,7 +2784,8 @@ def composer_users_remove(
     try:
         session_engine = _composer_session_engine(resolved_session_db_url)
     except SessionSchemaError as exc:
-        typer.echo(f"Error: sessions store at {resolved_session_db_url} is not at the current schema: {exc}", err=True)
+        location = database_url_location(resolved_session_db_url)
+        typer.echo(f"Error: sessions store at {location} is not at the current schema: {exc}", err=True)
         raise typer.Exit(1) from exc
     # The store must carry the current schema BEFORE the credential goes:
     # a deletion whose retirement then fails is the inheritance defect with
@@ -2785,7 +2801,8 @@ def composer_users_remove(
         try:
             initialize_session_schema(session_engine)
         except SessionSchemaError as exc:
-            typer.echo(f"Error: sessions store at {resolved_session_db_url} is not at the current schema: {exc}", err=True)
+            location = database_url_location(resolved_session_db_url)
+            typer.echo(f"Error: sessions store at {location} is not at the current schema: {exc}", err=True)
             raise typer.Exit(1) from exc
         with _composer_auth_audit_recorder(_resolve_composer_landscape_url(data_dir=data_dir, landscape_url=landscape_url)) as recorder:
             provider = _composer_auth_provider(
@@ -2920,7 +2937,8 @@ def composer_users_bootstrap_admin(
         try:
             initialize_session_schema(session_engine)
         except SessionSchemaError as exc:
-            typer.echo(f"Error: sessions store at {resolved_session_db_url} is not at the current schema: {exc}", err=True)
+            location = database_url_location(resolved_session_db_url)
+            typer.echo(f"Error: sessions store at {location} is not at the current schema: {exc}", err=True)
             raise typer.Exit(1) from exc
         try:
             from elspeth.web.coordination.approval_lifecycle_authority import RepositoryApprovalLifecycleAuthority
@@ -3429,22 +3447,7 @@ def resume(
             typer.echo(f"Sink effect preflight failed: {e}", err=True)
             raise typer.Exit(1) from None
 
-    # Resolve database URL
-    if database:
-        db_path = Path(database).expanduser().resolve()
-        # Fail fast with clear error if file doesn't exist
-        # (prevents silent creation of empty DB on typoed paths)
-        if not db_path.exists():
-            typer.echo(f"Error: Database file not found: {db_path}", err=True)
-            raise typer.Exit(1) from None
-        db_url = f"sqlite:///{db_path}"
-    else:
-        db_url = settings_config.landscape.url
-        _validate_existing_sqlite_db_url(db_url, source="settings.yaml")
-        # Informational banner only — suppress in JSON mode so stdout stays a
-        # clean JSON/JSONL stream for programmatic callers.
-        if output_format != "json":
-            typer.echo(f"Using database from settings.yaml: {db_url}")
+    db_url = _recovery_database_url(database, settings_config, output_format)
 
     # Resolve SQLCipher passphrase
     from elspeth.cli_helpers import resolve_audit_passphrase
@@ -3877,18 +3880,7 @@ def export_resume(
         typer.echo(f"Configuration error: {exc}", err=True)
         raise typer.Exit(1) from None
 
-    # Resolve database URL (same discipline as `resume`)
-    if database:
-        db_path = Path(database).expanduser().resolve()
-        if not db_path.exists():
-            typer.echo(f"Error: Database file not found: {db_path}", err=True)
-            raise typer.Exit(1) from None
-        db_url = f"sqlite:///{db_path}"
-    else:
-        db_url = settings_config.landscape.url
-        _validate_existing_sqlite_db_url(db_url, source="settings.yaml")
-        if output_format != "json":
-            typer.echo(f"Using database from settings.yaml: {db_url}")
+    db_url = _recovery_database_url(database, settings_config, output_format)
 
     from elspeth.cli_helpers import resolve_audit_passphrase
 
@@ -4150,18 +4142,7 @@ def abandon(
         typer.echo(f"Error loading secrets: {e}", err=True)
         raise typer.Exit(1) from None
 
-    # Resolve database URL (same discipline as `resume` / `export-resume`)
-    if database:
-        db_path = Path(database).expanduser().resolve()
-        if not db_path.exists():
-            typer.echo(f"Error: Database file not found: {db_path}", err=True)
-            raise typer.Exit(1) from None
-        db_url = f"sqlite:///{db_path}"
-    else:
-        db_url = settings_config.landscape.url
-        _validate_existing_sqlite_db_url(db_url, source="settings.yaml")
-        if output_format != "json":
-            typer.echo(f"Using database from settings.yaml: {db_url}")
+    db_url = _recovery_database_url(database, settings_config, output_format)
 
     from elspeth.cli_helpers import resolve_audit_passphrase
 
@@ -4420,21 +4401,7 @@ def join(
         typer.echo(f"Error building execution graph: {e}", err=True)
         raise typer.Exit(1) from None
 
-    # Resolve database URL.
-    if database:
-        db_path = Path(database).expanduser().resolve()
-        if not db_path.exists():
-            typer.echo(f"Error: Database file not found: {db_path}", err=True)
-            raise typer.Exit(1) from None
-        db_url = f"sqlite:///{db_path}"
-    else:
-        db_url = settings_config.landscape.url
-        _validate_existing_sqlite_db_url(db_url, source="settings.yaml")
-        # Informational banner only — suppress in JSON mode so stdout stays a
-        # clean JSON/JSONL stream for programmatic callers (the join command
-        # emits structured events on stdout in --format json).
-        if output_format != "json":
-            typer.echo(f"Using database from settings.yaml: {db_url}")
+    db_url = _recovery_database_url(database, settings_config, output_format)
 
     # Resolve SQLCipher passphrase.
     from elspeth.cli_helpers import resolve_audit_passphrase
@@ -4983,10 +4950,15 @@ def health(
 
             from elspeth.core.sqlite import install_sqlite_full_sync
 
-            engine = create_engine(db_url)
-            install_sqlite_full_sync(engine)
-            with engine.connect() as conn:
-                conn.execute(text("SELECT 1"))
+            parsed = parse_database_url(db_url)
+            require_sqlite_filename(parsed)
+            engine = create_engine(parsed)
+            try:
+                install_sqlite_full_sync(engine)
+                with engine.connect() as conn:
+                    conn.execute(text("SELECT 1"))
+            finally:
+                engine.dispose()
             checks["database"] = {
                 "status": "ok",
                 "value": "connected",
@@ -4994,7 +4966,7 @@ def health(
         except Exception as e:
             checks["database"] = {
                 "status": "error",
-                "value": str(e),
+                "value": str(e) if isinstance(e, (InvalidDatabaseURL, SQLiteFilenameError)) else type(e).__name__,
             }
             overall_healthy = False
     else:

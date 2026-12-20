@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
@@ -31,6 +31,7 @@ from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.generation import LLMClientError as LLMClientError
 from elspeth.contracts.generation import MalformedGenerationError as MalformedGenerationError
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_provider_headers
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
@@ -58,6 +59,7 @@ _MISSING_ATTRIBUTE = "LLM response missing expected attribute at Tier-3 boundary
 _INVALID_CONTENT = "LLM response content has unexpected type, expected str"
 _INVALID_EVIDENCE = "SDK completion evidence does not match the returned completion"
 _UNKNOWN_FINISH = "Unrecognized completion finish reason"
+_HEADER_OPTION_FIELDS: Final = ("headers", "extra_headers")
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,10 +609,24 @@ def _replay_without_response(error: LLMCallError, completion_check: CompletionCh
 
 
 def _read_replay_outcome(
-    evidence: ReplayCallEvidence, completion_check: CompletionCheck | None
+    evidence: ReplayCallEvidence, completion_check: CompletionCheck | None, *, header_refused: bool
 ) -> tuple[LLMCallResponse | RawCallPayload | None, LLMCallError | None, LLMClientError | contract_errors.LimiterWaitExceeded | None]:
     """Recover what to record and whether to raise, before copying any source evidence."""
     error_data = evidence.error_data
+    if header_refused or (error_data is not None and "type" in error_data and error_data["type"] == InvalidHTTPHeaderValue.__name__):
+        # Explicit options are refused before the limiter. A provider environment
+        # check can also refuse after acquisition and retain its measured wait.
+        header_error = LLMCallError.invalid_header()
+        if (
+            evidence.status is not CallStatus.ERROR
+            or evidence.response_data is not None
+            or evidence.token_usage != UNKNOWN_TOKEN_USAGE
+            or evidence.latency_ms is not None
+            or (header_refused and evidence.limiter_wait_ms is not None)
+            or canonical_json(error_data) != canonical_json(header_error.to_dict())
+        ):
+            raise contract_errors.AuditIntegrityError("Replayed LLM header refusal has inconsistent no-send evidence")
+        return None, header_error, LLMClientError(header_error.message)
     if error_data is not None and "type" in error_data and error_data["type"] == contract_errors.LimiterWaitExceeded.__name__:
         refusal = contract_errors.LimiterWaitExceeded.from_audit_dict(error_data)
         refusal_error = LLMCallError.from_limiter_refusal(refusal)
@@ -746,6 +762,7 @@ class AuditedLLMClient(AuditedClientBase):
         llm_call_governance: LLMCallGovernance | None = None,
         max_tokens_param: Literal["max_tokens", "max_completion_tokens"] = "max_tokens",
         call_mode_session: CallModeSession | None = None,
+        provider_header_check: Callable[[], None] | None = None,
     ) -> None:
         """Initialize audited LLM client.
 
@@ -759,6 +776,8 @@ class AuditedLLMClient(AuditedClientBase):
             limiter: Optional rate limiter for throttling requests
             token_id: Optional token identity for telemetry correlation
             operation_id: Optional operation parent for runtime preflight calls
+            provider_header_check: Recheck provider-specific headers after any
+                limiter wait and before chargeable SDK admission.
             max_tokens_param: Wire name the output budget is sent and recorded
                 under. Reasoning deployments reject ``max_tokens`` and require
                 ``max_completion_tokens``; the choice is the provider's, never
@@ -782,12 +801,14 @@ class AuditedLLMClient(AuditedClientBase):
         self._pricing_model = pricing_model
         self._max_tokens_param = max_tokens_param
         self._call_mode_session = call_mode_session
+        self._provider_header_check = provider_header_check
 
     def _replay_completion(
         self,
         *,
         messages: Sequence[ChatMessage],
         request_dto: LLMCallRequest,
+        header_refused: bool,
         call_index: int,
         approved_prompt_artifact_hash: str | None,
         completion_check: CompletionCheck | None,
@@ -808,7 +829,7 @@ class AuditedLLMClient(AuditedClientBase):
         for payload in (evidence.response_data, evidence.error_data):
             if payload is not None and not image_response_is_audit_safe(messages, RawCallPayload(payload)):
                 raise contract_errors.AuditIntegrityError("Recorded LLM evidence violates image audit policy")
-        response, error, rejection = _read_replay_outcome(evidence, completion_check)
+        response, error, rejection = _read_replay_outcome(evidence, completion_check, header_refused=header_refused)
         timing.latency_ms = evidence.latency_ms
         timing.limiter_wait_ms = evidence.limiter_wait_ms
         usage = response.usage if isinstance(response, LLMCallResponse) else evidence.token_usage
@@ -1000,6 +1021,45 @@ class AuditedLLMClient(AuditedClientBase):
                 call_type="llm",
             )
 
+    @staticmethod
+    def _header_options_admissible(header_options: Sequence[object]) -> bool:
+        try:
+            for header_option in header_options:
+                require_provider_headers(header_option)
+        except InvalidHTTPHeaderValue:
+            return False
+        return True
+
+    @classmethod
+    def _header_audited_request(
+        cls,
+        *,
+        model: str,
+        messages: Sequence[ChatMessage],
+        temperature: float | None,
+        provider: str,
+        max_tokens: int | None,
+        max_tokens_param: str,
+        **kwargs: Any,
+    ) -> tuple[bool, LLMCallRequest]:
+        """Build the audited request; inadmissible header options are recorded by their refusal code only."""
+        refused = not cls._header_options_admissible([kwargs[field] for field in _HEADER_OPTION_FIELDS if field in kwargs])
+        audited = (
+            {key: InvalidHTTPHeaderValue.code if key in _HEADER_OPTION_FIELDS else value for key, value in kwargs.items()}
+            if refused
+            else kwargs
+        )
+        request = build_llm_call_request(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            provider=provider,
+            max_tokens=max_tokens,
+            max_tokens_param=max_tokens_param,
+            **audited,
+        )
+        return refused, request
+
     def chat_completion(
         self,
         model: str,
@@ -1056,7 +1116,7 @@ class AuditedLLMClient(AuditedClientBase):
         # Build request DTO - frozen dataclass ensures construction-time type safety;
         # to_dict() conditionally omits temperature and max_tokens when None (hash-stable).
         # DTO stays alive for typed telemetry payload; dict form used for Landscape hashing.
-        request_dto = build_llm_call_request(
+        header_refused, request_dto = self._header_audited_request(
             model=model,
             messages=messages,
             temperature=temperature,
@@ -1071,6 +1131,7 @@ class AuditedLLMClient(AuditedClientBase):
             return self._replay_completion(
                 messages=messages,
                 request_dto=request_dto,
+                header_refused=header_refused,
                 call_index=call_index,
                 approved_prompt_artifact_hash=approved_prompt_artifact_hash,
                 completion_check=completion_check,
@@ -1143,6 +1204,15 @@ class AuditedLLMClient(AuditedClientBase):
             )
             return error
 
+        def record_header_refusal() -> LLMClientError:
+            error = LLMCallError.invalid_header()
+            refusal = LLMClientError(error.message)
+            refusal.call_id = record_sdk_attempt(None, error)
+            return refusal
+
+        if header_refused:
+            raise record_header_refusal() from None
+
         # SDK admission is chargeable. A local refusal must be recorded before
         # admission, with no provider duration or token usage.
         try:
@@ -1150,6 +1220,13 @@ class AuditedLLMClient(AuditedClientBase):
         except contract_errors.LimiterWaitExceeded as refusal:
             record_sdk_attempt(None, LLMCallError.from_limiter_refusal(refusal))
             raise
+        if self._provider_header_check is not None:
+            try:
+                self._provider_header_check()
+            except InvalidHTTPHeaderValue:
+                header_refused = True
+            if header_refused:
+                raise record_header_refusal() from None
 
         # Materialize image bytes only after acquisition. Omit optional sampling
         # parameters when unset because providers may reject explicit JSON null.
@@ -1167,6 +1244,10 @@ class AuditedLLMClient(AuditedClientBase):
         try:
             with timing.provider_call():
                 response = self._client.chat.completions.create(**sdk_kwargs)
+        except InvalidHTTPHeaderValue:
+            # The adapter can reject final headers after admission. Settle the
+            # existing attempt with the same value-free no-send evidence.
+            raise record_header_refusal() from None
         except ProviderConversionError as conversion_error:
             usage = conversion_error.usage
             provider_cost, provider_cost_source = calculate_missing_provider_cost(usage.to_dict(), pricing_model=pricing_model)

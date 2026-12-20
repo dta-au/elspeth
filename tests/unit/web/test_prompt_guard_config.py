@@ -8,6 +8,7 @@ import os
 import pytest
 from pydantic import ValidationError
 
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.web.config import WebSettings, settings_from_env
 
 
@@ -43,6 +44,16 @@ def isolated_web_environment(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.setenv("ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY", "0" * 64)
         else:
             monkeypatch.setenv(f"ELSPETH_WEB__{name.upper()}", str(value))
+
+
+def test_provider_key_environment_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = "synthetic-env-provider-marker"
+    monkeypatch.setenv("ELSPETH_WEB__COMPOSER_ENDPOINT_BASE_URL", "https://example.test/v1")
+    monkeypatch.setenv("ELSPETH_WEB__COMPOSER_ENDPOINT_API_KEY", marker + "é")
+    with pytest.raises(InvalidHTTPHeaderValue) as caught:
+        settings_from_env()
+    assert caught.value.__cause__ is caught.value.__context__ is None
+    assert marker not in repr((caught.value, caught.value.args, vars(caught.value)))
 
 
 def test_guard_fields_default_to_required_independent_unconfigured_mounts() -> None:
@@ -98,10 +109,7 @@ def test_guard_mode_rejects_implicit_disable(mode: str, monkeypatch: pytest.Monk
         {"endpoint": "https://guard.example.test:invalid"},
         {"endpoint": "https://guard.example.test\n"},
         {"subscription_key": ""},
-        {"subscription_key": " "},
-        {"subscription_key": "non-ascii-\u00e9"},
         {"subscription_key": "x" * 1025},
-        {"subscription_key": "private\x00credential"},
         {"timeout_seconds": True},
         {"timeout_seconds": 0},
         {"timeout_seconds": float("inf")},
@@ -112,6 +120,13 @@ def test_guard_mode_rejects_implicit_disable(mode: str, monkeypatch: pytest.Monk
 def test_guard_config_rejects_invalid_or_unsupported_operator_values(changes: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         WebSettings.model_validate({**_required(), "composer_prompt_guard": {**_guard(), **changes}})
+
+
+@pytest.mark.parametrize("key", [" ", "synthetic-guard-\u00e9", "synthetic-guard-\x00credential"])
+def test_guard_header_refusal(key: str) -> None:
+    with pytest.raises(InvalidHTTPHeaderValue) as caught:
+        WebSettings.model_validate({**_required(), "composer_prompt_guard": {**_guard(), "subscription_key": key}})
+    assert "synthetic-guard" not in repr(caught.value)
 
 
 def test_guard_environment_errors_never_echo_credential_or_provider_values(monkeypatch: pytest.MonkeyPatch) -> None:

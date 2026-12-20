@@ -4846,8 +4846,8 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="health",
         table="<sessions-write-connection>",
         operation="write_connection",
-        # 6f8ac51139..e9c13618ff installs full sync on the engine. The acquired connection still runs SELECT 1.
-        fingerprint="6f9f97b96a19a41c",
+        # The URL and filename are checked before opening. The engine is disposed after the single SELECT.
+        fingerprint="2e9bb6339515c672",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5457,9 +5457,8 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="create_session_engine",
         table="<sessions-write-connection>",
         operation="write_connection",
-        # 6f8ac51139..e9c13618ff adds synchronous readback and refusal. The probe connection still stays in its with block.
-        # Startup probe failure now disposes the engine.
-        fingerprint="39e12ef418f18dbd",
+        # Filename checks precede startup. The connection still stays in its with block for PRAGMA readback.
+        fingerprint="174b92689871b056",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5806,7 +5805,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         connection_escape=False,
     ),
     # Permit retry observations stay on the Landscape database and pass the
-    # connection only to the reviewed immutable-baseline readers.
+    # connection only to the reviewed immutable-baseline readers. Both
+    # permit observations now compare the recorded rate-limit policy.
     WriterIdentity(
         "src/elspeth/core/landscape/run_lifecycle_repository.py",
         "RunLifecycleRepository.begin_run",
@@ -5817,7 +5817,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # contracts.runtime_val_manifest; 81cfb29b8 records the run's prompt
         # inputs (run_prompt_inputs) inside begin_run's transaction. The
         # acquisition, domain and escape are unchanged.
-        "0de24f98742971fb",
+        "2ae429d16e0aa56e",
         1,
         None,
         # The refusal-cause import: +1 line above; POSITION only.
@@ -5840,7 +5840,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # missing run alone fails closed); body text only, cc91630c… -> the
         # value below, line unchanged.
         # Merged after a sibling change that adds a line above: POSITION only.
-        "cffd9c4cde587511",
+        "f1a8d6451f3589ba",
         1,
         None,
         connection_escape=True,
@@ -5917,7 +5917,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB._verify_sqlite_pragmas",
         "<sessions-write-connection>",
         "write_connection",
-        "7b14f45607d6611f",
+        "ee7d65d2fec50203",
         1,
         None,
     ),
@@ -5926,8 +5926,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB._create_sqlcipher_engine._creator",
         "<sessions-write-connection>",
         "write_connection",
-        # Failed SQLCipher setup now closes the connection before re-raising.
-        "1f11d4d6c3dd06a9",
+        # The SQLCipher creator uses the same compiled arguments as its descriptor.
+        "a4287874fa09c6e8",
         1,
         None,
         connection_escape=True,
@@ -5970,7 +5970,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB._validate_schema",
         "<non-session-write-connection>",
         "write_connection",
-        "eba6a95c97fb1649",
+        "70f06aaa665508a6",
         1,
         None,
     ),
@@ -6097,13 +6097,13 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         connection_escape=True,
     ),
-    # Exact read-only Landscape admission; neither URI/SQLCipher path writes.
+    # Admission and readiness share the SQLite inspection engine in read-only mode.
     WriterIdentity(
         "src/elspeth/core/landscape/database.py",
         "LandscapeDB.admit_existing_sqlite_store",
         "<sessions-write-connection>",
         "write_connection",
-        "fc142a07f0c9fb2c",
+        "d56db4c5688659fa",
         1,
         None,
     ),
@@ -6408,8 +6408,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # 2026-11-16 http-deadline: the same rate-limiter-owned SQLite file, now
         # wrapped in _RollbackSQLiteBucket (rolls back a failed bucket write).
         # 6f8ac51139..e9c13618ff sets full sync on that file. Its ownership and rollback wrapper are unchanged.
-        # Failed limiter startup now closes the owned SQLite connection.
-        "8d9d55cae86fdcc5",
+        # The bucket and its cleanup worker still share this limiter-owned connection.
+        "b8ad7e4aa5058268",
         1,
         None,
         connection_escape=True,
@@ -6552,23 +6552,24 @@ _TRANSACTION_CONTROL_SQL = frozenset(
 )
 _PRAGMA_ASSIGNMENT = re.compile(r"PRAGMA\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z0-9_]+", flags=re.IGNORECASE)
 
-# Each binding records the path, enclosing symbol, exact call, and AST scope
-# and digest. The scope covers the code that establishes the receiver.
-_REVIEWED_SQLITE_CONNECTION_SETTINGS: dict[str, tuple[str, str, Literal["function", "module"], str]] = {
-    # The initializer opens the rate limiter's connection and sets its sync mode.
-    # The initializer now closes that connection on startup failure.
+# Bind each exact connection control to its symbol and the module that
+# establishes its receiver. The limiter passes its SQLite connection into
+# the bucket, whose put and leak methods reserve the writer before counting.
+_REVIEWED_SQLITE_CONNECTION_CONTROLS: dict[str, tuple[str, frozenset[tuple[str, str]]]] = {
     "src/elspeth/core/rate_limit/limiter.py": (
-        "RateLimiter.__init__",
-        "self._conn.execute('PRAGMA synchronous=FULL')",
-        "function",
-        "f03260203801bba345db9bbf66574547330fdf5dc5111a122f4347d1588f822e",
+        "276c3a1f1f596a31b4afeacabf2bc335a491ef331b395ef391eb91738dabf7b1",
+        frozenset(
+            {
+                ("RateLimiter.__init__", "self._conn.execute('PRAGMA synchronous=FULL')"),
+                ("_RollbackSQLiteBucket.put", "self.conn.execute('BEGIN IMMEDIATE')"),
+                ("_RollbackSQLiteBucket.leak", "self.conn.execute('BEGIN IMMEDIATE')"),
+            }
+        ),
     ),
     # The module binds the listener's cursor and the installer's SQLite dialect guard.
     "src/elspeth/core/sqlite.py": (
-        "_set_full_sync",
-        "cursor.execute('PRAGMA synchronous=FULL')",
-        "module",
         "8e96bb244ef03cac9297e2bb7c92d1afa91e5110ea80a2c55d3fcb6a8a23b4fb",
+        frozenset({("_set_full_sync", "cursor.execute('PRAGMA synchronous=FULL')")}),
     ),
 }
 # The two SQLite header sentinels the session schema stamps (P4-D6 family S):
@@ -7526,15 +7527,14 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             return True
         return _PRAGMA_ASSIGNMENT.fullmatch(text) is not None
 
-    def _is_reviewed_sqlite_connection_setting(self, execution: ast.Call) -> bool:
-        reviewed = _REVIEWED_SQLITE_CONNECTION_SETTINGS.get(self.path)
+    def _is_reviewed_sqlite_connection_control(self, execution: ast.Call) -> bool:
+        reviewed = _REVIEWED_SQLITE_CONNECTION_CONTROLS.get(self.path)
         if reviewed is None:
             return False
-        symbol, call, scope, digest = reviewed
-        if _symbol(execution) != symbol or ast.unparse(execution) != call:
+        digest, calls = reviewed
+        if (_symbol(execution), ast.unparse(execution)) not in calls:
             return False
-        owner: ast.AST | None = self._enclosing_function(execution) if scope == "function" else self.tree
-        return owner is not None and hashlib.sha256(stable_ast_dump(owner).encode()).hexdigest() == digest
+        return hashlib.sha256(stable_ast_dump(self.tree).encode()).hexdigest() == digest
 
     def _record_connection(self, acquisition: ast.Call, *, escapes: bool) -> None:
         # A transparent hop (a factory-return call, or a wrapper that acquires
@@ -9958,7 +9958,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                 statement_domain = self._statement_database_domain(statement)
                 if statement_domain == "unknown" and (
                     self._is_obviously_read_only_statement(statement, use=candidate)
-                    or self._is_reviewed_sqlite_connection_setting(candidate)
+                    or self._is_reviewed_sqlite_connection_control(candidate)
                 ):
                     continue
                 # Raw SQL that names no Sessions table cannot contradict a
@@ -10630,7 +10630,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                 if self._is_sqlite_sentinel_stamp(statement, use=call):
                     self._emit(call, _SCHEMA_IDENTITY_TABLE, "stamp_sqlite_sentinel")
                     continue
-                if self._is_session_engine_configuration(call, statement) or self._is_reviewed_sqlite_connection_setting(call):
+                if self._is_session_engine_configuration(call, statement) or self._is_reviewed_sqlite_connection_control(call):
                     self.classified_execution_calls.add(id(call))
                     continue
                 if self._is_local_session_setting(statement, use=call):
@@ -19155,6 +19155,28 @@ def test_self_attribute_with_a_declared_non_sql_type_is_not_a_database_execute(
     )
 
 
+def test_rate_limiter_transaction_controls_require_the_reviewed_connection(tmp_path: Path) -> None:
+    """Changing the bucket's connection or transaction statements reopens review."""
+    relative = "src/elspeth/core/rate_limit/limiter.py"
+    target = tmp_path / relative
+    target.parent.mkdir(parents=True)
+    source = (_repo_root() / relative).read_text(encoding="utf-8")
+
+    def unresolved(code: str) -> Counter[str]:
+        target.write_text(code, encoding="utf-8")
+        return Counter(site.symbol for site in scan_production_writers([target], anchor=tmp_path) if site.operation == "unknown_execute")
+
+    assert unresolved(source) == Counter({"RateLimiter.__init__": 2, "RateLimiter._attempt": 2})
+    for original, changed in (
+        ("conn=self._conn,", "conn=other,"),
+        ('self.conn.execute("BEGIN IMMEDIATE")', 'self.conn.execute("BEGIN")'),
+    ):
+        assert original in source
+        reopened = unresolved(source.replace(original, changed))
+        assert reopened["_RollbackSQLiteBucket.put"] == 1
+        assert reopened["_RollbackSQLiteBucket.leak"] == 1
+
+
 def test_session_engine_factory_configuration_is_not_a_table_write(
     tmp_path: Path,
 ) -> None:
@@ -20779,7 +20801,8 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "_probe_with_connection_budget",
             "<sessions-write-connection>",
             "write_connection",
-            "e9abbfc4fb7d4b08",
+            # The label now uses SchemaLabel. Each retry still passes one connection to the same probe.
+            "bf2f8fec481730a8",
             1,
             None,
             connection_escape=True,
@@ -20789,7 +20812,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "_probe_database_engine",
             "<sessions-write-connection>",
             "write_connection",
-            "366439004953a9ab",
+            "8f2cba98f337143b",
             1,
             None,
             connection_escape=True,
@@ -21627,7 +21650,7 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unexpected_writer",
         "src/elspeth/core/rate_limit/limiter.py",
-        "RateLimiter.acquire",
+        "RateLimiter._attempt",
         "<unresolved-session-write>",
         "unknown_execute",
         2,
@@ -22276,7 +22299,7 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unresolved_write",
         "src/elspeth/core/rate_limit/limiter.py",
-        "RateLimiter.acquire",
+        "RateLimiter._attempt",
         "<unresolved-session-write>",
         "unknown_execute",
         2,

@@ -931,6 +931,63 @@ async def test_advisor_call_failure_records_inner_status_and_outer_error(rejecte
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["ANTHROPIC_API_KEY", "ANTHROPIC_EXAMPLE", None])
+@pytest.mark.usefixtures("clean_provider_environment")
+async def test_advisor_header_refusal_returns_tool_feedback(monkeypatch: pytest.MonkeyPatch, name: str | None) -> None:
+    import httpx
+
+    service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings(budget=3))
+    marker = uuid4().hex
+    if name is not None:
+        monkeypatch.setenv(name, marker + "é")  # secret-scan: allow-this-line
+    with (
+        patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as primary,
+        patch("litellm.acompletion", side_effect=httpx.LocalProtocolError(marker)) as sdk,
+    ):
+        primary.side_effect = [_make_advisor_tool_call("call_header"), _make_text_only_response("Done.")]
+        result = await service.compose("help me", [], _empty_state(), session_id=session_id)
+    if name is None:
+        sdk.assert_called_once()
+    else:
+        sdk.assert_not_called()
+    (invocation,) = [item for item in result.tool_invocations if item.tool_name == "request_advisor_hint"]
+    assert "ADVISOR_ERROR" in _result_canonical(invocation)
+    assert marker not in _result_canonical(invocation)
+    (call,) = [item for item in result.llm_calls if item.model_requested == "anthropic/claude-sonnet-4-6"]
+    assert call.status.name == "API_ERROR"
+    if name is None:
+        assert call.error_class == "ProviderTransportEncodingFailure"
+        assert call.error_message == "Provider request encoding or framing failed."
+        assert call.private_failure is not None and call.private_request is not None
+        assert "LocalProtocolError" in call.private_failure.canonical and marker not in call.private_failure.canonical
+    else:
+        assert call.error_class == "InvalidHTTPHeaderValue"
+        assert call.private_failure is call.private_request is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [True, False], ids=["identity", "route"])
+async def test_advisor_cancelled_provider_configuration_returns_tool_feedback_without_call(identity: bool) -> None:
+    from elspeth.web.composer.provider_config import ProviderCredentialConflict, ProviderRouteMismatch
+
+    service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings(budget=3))
+    refusal = ProviderCredentialConflict("advisor") if identity else ProviderRouteMismatch("anthropic", "openai")
+    with (
+        patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as primary,
+        patch("elspeth.web.composer.provider_gateway.require_provider_environment", side_effect=refusal),
+        patch("litellm.acompletion", side_effect=AssertionError("unexpected SDK entry")) as sdk,
+    ):
+        primary.side_effect = [_make_advisor_tool_call("cancelled"), _make_text_only_response("Done.")]
+        result = await service.compose("help me", [], _empty_state(), session_id=session_id)
+    sdk.assert_not_called()
+    [invocation] = [item for item in result.tool_invocations if item.tool_name == "request_advisor_hint"]
+    feedback = _result_canonical(invocation)
+    assert "ADVISOR_ERROR" in feedback and type(refusal).__name__ in feedback
+    assert str(refusal) not in feedback
+    assert not [item for item in result.llm_calls if item.model_requested == "anthropic/claude-sonnet-4-6"]
+
+
+@pytest.mark.asyncio
 async def test_three_failed_advisor_calls_trigger_anti_anchor_hint() -> None:
     """Three identical failed advisor calls in a row must populate the
     §7.7 anti-anchor tracker so the structural hint fires on turn 4.

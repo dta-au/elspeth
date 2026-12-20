@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -29,6 +30,8 @@ from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipTo
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, VerificationMismatchError
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.contracts.malformed_response import (
     MalformedResponseError,
     MalformedResponseReason,
@@ -40,10 +43,13 @@ from elspeth.contracts.malformed_response import (
 )
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
+from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
+from elspeth.plugins.infrastructure.clients.base import CallTiming
+from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport, DeadlineHTTPTransport, GuardedClient
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused, ResponseParse
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
@@ -563,7 +569,7 @@ def test_decoded_replay_preserves_observable_and_received_headers(
             return ReplayCallEvidence("source-call", source.kwargs["status"], payload, error, 1.0)
 
     with (
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")),
         closing(AuditedHTTPClient(**kwargs, call_mode_session=ReplaySession())) as replay,
     ):
         restored = dispatch(replay)
@@ -604,6 +610,302 @@ def test_http_audit_rejects_replay_transport_with_redacted_header(http_client, m
     assert "secret123" not in str(response_payload)
 
 
+@pytest.mark.parametrize("sent", [False, True, 0], ids=["refusal", "contradictory", "wrong-type"])
+def test_replay_header_refusal(mock_execution, mock_telemetry_emit, sent):
+    error = {"type": "invalid_http_header_value", "message": "Outbound HTTP header value rejected.", "request_sent": False}
+
+    class ReplaySession:
+        mode = RunMode.REPLAY
+        source_run_id = "source-run"
+
+        def replay_call(self, **_kwargs: Any) -> ReplayCallEvidence:
+            return ReplayCallEvidence("source-call", CallStatus.ERROR, None, {**error, "request_sent": sent}, None)
+
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("unexpected HTTP")):
+        client = AuditedHTTPClient(
+            **mock_audit_authority(),
+            execution=mock_execution,
+            state_id="test-state-001",
+            run_id="replay-run",
+            telemetry_emit=mock_telemetry_emit,
+            call_mode_session=ReplaySession(),
+        )
+        if sent is not False:
+            with pytest.raises(AuditIntegrityError, match="header refusal"):
+                client.get("https://api.example.com/raw", response_classifier=accept_http_response)
+            assert mock_execution.record_call.call_count == 0
+            return
+        with pytest.raises(InvalidHTTPHeaderValue) as caught:
+            client.get("https://api.example.com/raw", response_classifier=accept_http_response)
+    assert caught.value.args == (error["message"],)
+    assert mock_execution.record_call.call_count == 1
+    assert mock_execution.record_call.call_args[1]["error"].to_dict() == error
+    assert mock_execution.record_call.call_args[1]["source_call_id"] == "source-call"
+
+
+def _pinned_request(path: str = "/raw") -> SSRFSafeRequest:
+    return SSRFSafeRequest(
+        original_url="https://api.example.com" + path,
+        resolved_ip="93.184.216.34",
+        host_header="api.example.com",
+        port=443,
+        path=path,
+        scheme="https",
+        bare_hostname="api.example.com",
+    )
+
+
+@pytest.mark.parametrize("path", ["get", "post", "pinned", "policy"])
+def test_header_refusal_keeps_wait_without_dispatch(path, tmp_path, monkeypatch):
+    """Replay restores the refusal and wait. Verify performs a fresh local admission."""
+    marker = uuid4().hex
+    headers = {"X-Test": marker + "é"}
+    timing = CallTiming(latency_ms=12.0, limiter_wait_ms=42.0)
+    now = 0.0
+
+    def acquire():
+        nonlocal now
+        assert mode is not RunMode.REPLAY
+        now += 0.25 if mode is RunMode.VERIFY else 0.125
+
+    def unexpected_send(self, request):
+        pytest.fail("Rejected request reached the transport")
+
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(DeadlineBoundTransport, "handle_request", unexpected_send)
+    monkeypatch.setattr(DeadlineHTTPTransport, "handle_request", unexpected_send)
+    monkeypatch.setattr("elspeth.plugins.infrastructure.clients.base.time", SimpleNamespace(perf_counter=lambda: now))
+    store = FilesystemPayloadStore(tmp_path / "payloads")
+    source = make_recorder_with_run(run_id=RunMode.LIVE.value, payload_store=store)
+    execution = source.execution
+    with closing(source.db):
+        for mode in (RunMode.LIVE, RunMode.REPLAY, RunMode.VERIFY):
+            if mode is not RunMode.LIVE:
+                source.run_lifecycle.begin_run(
+                    config={},
+                    canonical_version=CANONICAL_VERSION,
+                    run_id=mode.value,
+                    run_mode=mode,
+                    replay_from_run_id=source.run_id,
+                    openrouter_catalog_sha256="0" * 64,
+                    openrouter_catalog_source="bundled",
+                )
+                register_test_node(source.data_flow, mode.value, source.source_node_id, node_type=NodeType.SOURCE, plugin_name="source")
+            token = leader_coordination_token(source.factory, mode.value)
+            operation = execution.begin_operation(source.source_node_id, "source_load", coordination_token=token)
+            session = None
+            if mode is not RunMode.LIVE:
+                session = AuditedCallModeSession(
+                    source.factory, current_run_id=mode.value, source_run_id=source.run_id, mode=mode, coordination_token=token
+                )
+            events = []
+            with (
+                closing(
+                    AuditedHTTPClient(
+                        execution=execution,
+                        state_id=None,
+                        operation_id=operation.operation_id,
+                        run_id=mode.value,
+                        coordination_token=token,
+                        telemetry_emit=events.append,
+                        limiter=SimpleNamespace(acquire=acquire),
+                        call_mode_session=session,
+                        audit_policy=HTTPAuditPolicy.POWER_AUTOMATE_V1 if path == "policy" else HTTPAuditPolicy.GENERIC,
+                        max_response_body_bytes=1024 if path == "policy" else None,
+                    )
+                ) as client,
+                pytest.raises(InvalidHTTPHeaderValue) as caught,
+            ):
+                if path == "get":
+                    client.get(_pinned_request().original_url, headers=headers, timing=timing, response_classifier=accept_http_response)
+                elif path == "post":
+                    client.post(_pinned_request().original_url, headers=headers, timing=timing, response_classifier=accept_http_response)
+                else:
+                    client.request_ssrf_safe(
+                        "GET", _pinned_request(), headers=headers, timing=timing, response_classifier=accept_http_response
+                    )
+
+            if session is not None:
+                session.assert_complete()
+            assert caught.value.__cause__ is caught.value.__context__ is None
+            (call,) = execution.get_operation_calls(operation.operation_id)
+            (event,) = events
+            assert call.status is CallStatus.ERROR and call.response_ref is None and call.error_json
+            assert json.loads(call.error_json) == {
+                "type": "invalid_http_header_value",
+                "message": "Outbound HTTP header value rejected.",
+                "request_sent": False,
+            }
+            assert call.request_ref and marker not in repr((caught.value, vars(caught.value), store.retrieve(call.request_ref), event))
+            expected_wait = 250.0 if mode is RunMode.VERIFY else 125.0
+            assert timing.limiter_wait_ms == call.limiter_wait_ms == event.limiter_wait_ms == expected_wait
+            assert timing.latency_ms is call.latency_ms is event.latency_ms is None
+            if mode is RunMode.LIVE:
+                source_call_id = call.call_id
+            elif mode is RunMode.REPLAY:
+                assert call.source_call_id == source_call_id
+            else:
+                (decision,) = execution.get_verification_decisions_for_run(mode.value)
+                assert decision.is_match and decision.source_call_id == source_call_id
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "status", "response", "extra", "message", "missing", "latency", "usage", "invalid-wait", "llm-type"]
+)
+def test_ssrf_replay_header_evidence(mock_execution, mock_telemetry_emit, change):
+    error = {"type": "invalid_http_header_value", "message": "Outbound HTTP header value rejected.", "request_sent": False}
+    if change == "extra":
+        error["detail"] = "other"
+    if change == "message":
+        error["message"] = "other"
+    if change == "missing":
+        del error["request_sent"]
+    if change == "llm-type":
+        error["type"] = InvalidHTTPHeaderValue.__name__
+
+    class ReplaySession:
+        mode = RunMode.REPLAY
+
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
+            assert kwargs["call_type"] is CallType.HTTP
+            status = CallStatus.SUCCESS if change == "status" else CallStatus.ERROR
+            return ReplayCallEvidence(
+                "source-call",
+                status,
+                {} if change == "response" else None,
+                error,
+                0.0 if change == "latency" else None,
+                token_usage=TokenUsage(prompt_tokens=0 if change == "usage" else None),
+                limiter_wait_ms=-1.0 if change == "invalid-wait" else 125.0,
+            )
+
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("unexpected HTTP")):
+        client = AuditedHTTPClient(
+            **mock_audit_authority(),
+            execution=mock_execution,
+            state_id="test-state-001",
+            run_id="replay-run",
+            telemetry_emit=mock_telemetry_emit,
+            call_mode_session=ReplaySession(),
+        )
+        if change != "none":
+            with pytest.raises(AuditIntegrityError, match="limiter_wait_ms" if change == "invalid-wait" else "header refusal"):
+                client.request_ssrf_safe("GET", _pinned_request(), response_classifier=accept_http_response)
+            assert not mock_execution.record_call.call_count
+            return
+        timing = CallTiming()
+        with pytest.raises(InvalidHTTPHeaderValue):
+            client.request_ssrf_safe("GET", _pinned_request(), timing=timing, response_classifier=accept_http_response)
+    mock_execution.record_call.assert_called_once()
+    assert mock_execution.record_call.call_args.kwargs["source_call_id"] == "source-call"
+    assert mock_execution.record_call.call_args.kwargs["error"].to_dict() == error
+    assert timing.latency_ms is mock_execution.record_call.call_args.kwargs["latency_ms"] is None
+    assert timing.limiter_wait_ms == mock_execution.record_call.call_args.kwargs["limiter_wait_ms"] == 125.0
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["ordinary", "pinned"])
+@pytest.mark.parametrize("source_error", [False, True], ids=["success", "transport-error"])
+def test_replay_admits_live_sensitive_headers(mock_execution, mock_telemetry_emit, monkeypatch, pinned, source_error):
+    monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+    marker = uuid4().hex
+    request = _pinned_request()
+    headers = {"Authorization": "Bearer " + marker + "é"}
+    timing = CallTiming()
+
+    class ReplaySession:
+        mode = RunMode.REPLAY
+
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
+            assert kwargs["request_data"]["headers"] == ({"Host": request.host_header} if pinned else {})
+            if source_error:
+                error = {"type": "ConnectTimeout", "message": "connect timeout"}
+                return ReplayCallEvidence("source-call", CallStatus.ERROR, None, error, 1.0, limiter_wait_ms=2.0)
+            transport = {"body_b64": "", "headers": [], "request_url": request.original_url}
+            if pinned:
+                transport.update(request_url=str(httpx.URL(request.connection_url)), logical_url=request.original_url)
+            payload = {"status_code": 200, "headers": {}, "transport": transport}
+            return ReplayCallEvidence("source-call", CallStatus.SUCCESS, payload, None, 1.0, limiter_wait_ms=2.0)
+
+    client = AuditedHTTPClient(
+        **mock_audit_authority(),
+        execution=mock_execution,
+        state_id="test-state-001",
+        run_id="replay-run",
+        telemetry_emit=mock_telemetry_emit,
+        call_mode_session=ReplaySession(),
+    )
+    with pytest.raises(InvalidHTTPHeaderValue) as caught:
+        if pinned:
+            client.get_ssrf_safe(request, headers=headers, timing=timing, response_classifier=accept_http_response)
+        else:
+            client.get(request.original_url, headers=headers, timing=timing, response_classifier=accept_http_response)
+    assert caught.value.__cause__ is caught.value.__context__ is None
+    assert marker not in repr((caught.value, caught.value.args, vars(caught.value)))
+    assert not mock_execution.record_call.call_count
+    assert timing.latency_ms is timing.limiter_wait_ms is None
+
+
+@pytest.mark.parametrize(
+    ("location", "hostname", "host_header"),
+    [
+        (b"https://xn--caf-dma.example:8443/end", "xn--caf-dma.example", "xn--caf-dma.example:8443"),
+        (b"/relative", "api.example.com", "api.example.com"),
+        (b"https://service.example:443/end", "service.example", "service.example"),
+        (b"https://[2606:4700:4700::1111]:8443/end", "2606:4700:4700::1111", "[2606:4700:4700::1111]:8443"),
+        ("https://café.example:8443/end".encode(), None, None),
+    ],
+    ids=["idna", "relative", "default-port", "ipv6", "raw"],
+)
+def test_ssrf_redirect_uses_admitted_headers_and_fresh_client(
+    mock_execution, mock_telemetry_emit, monkeypatch, location, hostname, host_header
+):
+    """Exercise both header guards before the transport returns a synthetic response."""
+    from concurrent.futures import Future
+
+    monkeypatch.setenv("no_proxy", "*")
+    requests = []
+
+    def respond(self, request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(302, headers={"Location": location, "Set-Cookie": "page=one"})
+        if len(requests) == 2:
+            return httpx.Response(301, headers={"Location": "/final", "Set-Cookie": "page=two"})
+        return httpx.Response(200, content=b"ok")
+
+    def resolve(name):
+        assert name == hostname
+        result: Future[list[str]] = Future()
+        result.set_result(["93.184.216.34"])
+        return result
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    monkeypatch.setattr("elspeth.core.security.web._submit_dns_resolution", resolve)
+    live = AuditedHTTPClient(
+        **mock_audit_authority(), execution=mock_execution, state_id="state", run_id="live", telemetry_emit=mock_telemetry_emit
+    )
+    with closing(live):
+        if host_header is None:
+            with pytest.raises(SSRFBlockedError, match="Location is not ASCII"):
+                live.request_ssrf_safe("GET", _pinned_request(), follow_redirects=True, response_classifier=accept_http_response)
+            assert len(requests) == 1
+            return
+        result, _, _ = live.request_ssrf_safe(
+            "GET",
+            _pinned_request(),
+            headers={"Accept": "text/plain", "X-Test": "one  two"},
+            follow_redirects=True,
+            response_classifier=accept_http_response,
+        )
+    assert result.status_code == 200
+    primary, first, second = requests
+    assert primary.headers["Accept"] == "text/plain" and primary.headers["X-Test"] == "one  two"
+    for hop in (first, second):
+        assert dict(hop.headers) == {**dict(primary.headers), "host": host_header}
+        assert "Cookie" not in hop.headers
+
+
 def test_http_replay_rejects_legacy_payload_without_constructing_httpx_client(mock_execution, mock_telemetry_emit):
     class _ReplaySession:
         mode = RunMode.REPLAY
@@ -618,7 +920,7 @@ def test_http_replay_rejects_legacy_payload_without_constructing_httpx_client(mo
                 latency_ms=1.0,
             )
 
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")):
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
             **mock_audit_authority(),
             execution=mock_execution,
@@ -659,7 +961,7 @@ def test_http_replay_refuses_corrupt_transport_without_client(mock_execution, mo
             )
 
     with (
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")),
         pytest.raises(AuditIntegrityError, match=message),
     ):
         client = AuditedHTTPClient(
@@ -696,7 +998,7 @@ def test_http_replay_restores_exact_response_without_network_client(mock_executi
         def replay_call(self, **_kwargs: Any) -> ReplayCallEvidence:
             return ReplayCallEvidence("source-call", CallStatus.SUCCESS, payload, None, 1.0)
 
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")):
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
             **mock_audit_authority(),
             execution=mock_execution,
@@ -730,7 +1032,7 @@ def test_http_replay_accepts_unfollowed_redirect_recorded_as_parent_error(mock_e
             error = HTTPCallError(type="HTTPError", message="HTTP 302", status_code=302)
             return ReplayCallEvidence("source-call", CallStatus.ERROR, payload, error.to_dict(), 1.0)
 
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")):
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
             **mock_audit_authority(),
             execution=mock_execution,
@@ -769,7 +1071,7 @@ def test_non_2xx_replay_compares_complete_error_evidence(changes, matches, mock_
     def classify(_response: httpx.Response) -> None:
         raise AssertionError("a non-2xx response does not invoke the classifier")
 
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")):
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
             **mock_audit_authority(),
             execution=mock_execution,
@@ -867,7 +1169,7 @@ def test_ssrf_http_replay_uses_archived_pin_without_network_client(
         scheme="https",
         bare_hostname="api.example.com",
     )
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")):
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
             **mock_audit_authority(),
             execution=mock_execution,
@@ -969,7 +1271,7 @@ def test_ssrf_http_replay_records_redirect_hop_before_parent_without_network(
         classified.append(response)
         return MalformedResponseReason.INVALID_JSON if malformed_final else None
 
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")):
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1083,7 +1385,7 @@ def test_ssrf_http_replay_refuses_archived_cross_origin_bound_header(mock_execut
         scheme="https",
         bare_hostname="source.example",
     )
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")):
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1122,8 +1424,7 @@ def test_http_verify_submits_live_transport_and_call_identity(mock_execution, mo
     respx.get("https://api.example.com/raw").mock(
         return_value=httpx.Response(200, content=b"raw\n", headers={"content-type": "text/plain"})
     )
-    real_httpx_client = httpx.Client
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", wraps=real_httpx_client) as client_factory:
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", wraps=GuardedClient) as client_factory:
         client = AuditedHTTPClient(
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1239,7 +1540,8 @@ def test_http_verify_refuses_unmatched_request_before_network(mock_execution, mo
 
     with (
         patch(
-            "elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("client constructed before admission")
+            "elspeth.plugins.infrastructure.clients.deadline.GuardedClient",
+            side_effect=AssertionError("client constructed before admission"),
         ),
         pytest.raises(AuditIntegrityError, match="No source call"),
     ):
@@ -1274,7 +1576,7 @@ def test_ssrf_http_verify_refuses_unmatched_request_before_network(mock_executio
         bare_hostname="api.example.com",
     )
     with (
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")),
         pytest.raises(AuditIntegrityError, match="No source call"),
     ):
         client = AuditedHTTPClient(
@@ -1376,7 +1678,7 @@ def test_ssrf_managed_identity_verify_rejects_missing_or_divergent_preflight_bef
     )
 
     with (
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")),
         pytest.raises(AuditIntegrityError, match="requires a preflight source call"),
     ):
         client.request_ssrf_safe(
@@ -1384,7 +1686,7 @@ def test_ssrf_managed_identity_verify_rejects_missing_or_divergent_preflight_bef
         )
 
     with (
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")),
         pytest.raises(AuditIntegrityError, match="differs from source"),
     ):
         client.request_ssrf_safe(
@@ -1439,7 +1741,7 @@ def test_ssrf_replay_uses_archived_managed_identity_fingerprint_with_explicit_or
         scheme="https",
         bare_hostname="api.example.com",
     )
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")):
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
             **mock_audit_authority(),
             execution=mock_execution,
@@ -1491,7 +1793,7 @@ def test_ssrf_replay_refuses_archived_auth_when_non_auth_fields_differ(mock_exec
         scheme="https",
         bare_hostname="api.example.com",
     )
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")):
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client = AuditedHTTPClient(
             **mock_audit_authority(),
             execution=mock_execution,

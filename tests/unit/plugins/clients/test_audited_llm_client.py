@@ -5,22 +5,24 @@ import base64
 import json
 import time
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import httpx
 import litellm
 import pytest
+import respx
 from litellm.types.utils import ModelResponse
 
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_data import LLMCallError
 from elspeth.contracts.call_governance import LLMCallGovernance
-from elspeth.contracts.call_mode import ReplayCallEvidence
+from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.chat_parts import ChatMessage, ImagePart
 from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.contexts import LimiterProtocol
@@ -29,6 +31,7 @@ from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.payload_store import FilesystemPayloadStore
@@ -47,8 +50,13 @@ from elspeth.plugins.infrastructure.clients.llm import (
     ServerError,
     public_llm_error_category,
 )
+from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from elspeth.plugins.sources.llm.config import AzureOpenAILLMSourceConfig, BedrockLLMSourceConfig
+from elspeth.plugins.transforms.llm.provider import LLMAuditParent
+from elspeth.plugins.transforms.llm.providers.azure import AzureLLMProvider, AzureOpenAIConfig
+from elspeth.plugins.transforms.llm.providers.bedrock import BedrockConfig, BedrockCredentials, BedrockLLMProvider
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
-from tests.fixtures.mock_audit import mock_audit_authority
+from tests.fixtures.mock_audit import mock_audit_authority, mock_item_audit_authority
 
 _DEFAULT_USAGE = object()
 
@@ -113,6 +121,7 @@ def test_replay_llm_call_returns_recorded_typed_response_without_sdk_dispatch(la
         underlying_client=sdk,
         limiter=ReplayLimiter(),
         call_mode_session=ReplaySession(),
+        provider_header_check=lambda: pytest.fail("replay consulted current credentials"),
     )
 
     timing = CallTiming()
@@ -611,6 +620,484 @@ def test_live_llm_error_persists_public_classification(provider_error: Exception
         client.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="Hello")])
 
     assert execution.last_record_call_kwargs["error"].to_dict()["category"] == category
+
+
+@pytest.mark.parametrize("field", ["headers", "extra_headers", None], ids=["headers", "extra_headers", "environment"])
+@pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+def test_header_refusal_records_one_client_error(field: str | None, mode: RunMode, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = uuid4().hex
+    execution = FakeExecutionRepository()
+    sdk = FakeOpenAIClient()
+    events: list[ExternalCallCompleted] = []
+    limiter = Mock(spec=LimiterProtocol)
+    provider_checks = 0
+
+    def provider_check() -> None:
+        nonlocal provider_checks
+        provider_checks += 1
+        raise InvalidHTTPHeaderValue()
+
+    clock = iter([0.0, 1.0, 2.0, 4.0])
+    monkeypatch.setattr(time, "perf_counter", lambda: next(clock))
+    governance = Mock(spec=LLMCallGovernance)
+    timing = CallTiming(latency_ms=100.0, limiter_wait_ms=20.0)
+    client = AuditedLLMClient(
+        **mock_audit_authority(),
+        execution=execution,
+        state_id="state_123",
+        run_id="run_header",
+        telemetry_emit=events.append,
+        underlying_client=sdk,
+        limiter=limiter,
+        llm_call_governance=governance,
+        provider_header_check=provider_check,
+    )
+    messages = [ChatMessage(role="user", content="Hello")]
+    options = {field: {"X-Test": marker + "é"}} if field else {}
+    with pytest.raises(LLMClientError, match="Outbound HTTP header value rejected") as caught:
+        client.chat_completion(model="gpt-4", messages=messages, timing=timing, **options)
+    assert not caught.value.retryable and caught.value.__context__ is None
+    assert caught.value.call_id == "call-1"
+    wait = 1000.0 if field is None else None
+    assert timing == CallTiming(limiter_wait_ms=wait)
+    assert not sdk.create_calls
+    (call,) = execution.recorded_calls
+    assert call["call_index"] == 0 and call["status"] is CallStatus.ERROR
+    assert call["latency_ms"] is call["response_data"] is None
+    assert call["limiter_wait_ms"] == wait
+    assert call["token_usage"] == TokenUsage.unknown()
+    error = call["error"].to_dict()
+    assert error["category"] == "client" and error["retryable"] is False
+    assert error["type"] == "InvalidHTTPHeaderValue" and error["message"] == str(caught.value)
+    assert error["request_sent"] is False and error["provider_cost"] is None
+    assert len(events) == 1
+    assert marker not in repr((call["request_data"].to_dict(), error, events, caught.value))
+    session = Mock(spec=CallModeSession)
+    session.mode = mode
+    session.replay_call.return_value = ReplayCallEvidence("call-1", CallStatus.ERROR, None, error, None, limiter_wait_ms=wait)
+    comparison = AuditedLLMClient(
+        **mock_audit_authority(),
+        execution=execution,
+        state_id="state_comparison",
+        run_id="run_comparison",
+        telemetry_emit=events.append,
+        underlying_client=sdk,
+        limiter=limiter,
+        llm_call_governance=governance,
+        call_mode_session=session,
+        provider_header_check=provider_check,
+    )
+    with pytest.raises(LLMClientError) as reproduced:
+        comparison.chat_completion(model="gpt-4", messages=messages, **options)
+    assert str(reproduced.value) == str(caught.value) and reproduced.value.call_id == "call-2"
+    first, second = execution.recorded_calls
+    assert first["request_data"].to_dict() == second["request_data"].to_dict()
+    assert second["error"].to_dict() == error
+    second_wait = 2000.0 if mode is RunMode.VERIFY and field is None else wait
+    assert second["response_data"] is second["latency_ms"] is None
+    assert second["limiter_wait_ms"] == second_wait
+    assert not sdk.create_calls and not governance.mock_calls
+    checks = (1 if mode is RunMode.REPLAY else 2) if field is None else 0
+    assert limiter.acquire.call_count == provider_checks == checks
+    assert [(event.status, event.latency_ms, event.limiter_wait_ms) for event in events] == [
+        (CallStatus.ERROR, None, wait),
+        (CallStatus.ERROR, None, second_wait),
+    ]
+    if mode is RunMode.REPLAY:
+        assert second["source_call_id"] == "call-1"
+        session.verify_call.assert_not_called()
+    else:
+        session.admit_verify_call.assert_called_once()
+        assert session.verify_call.call_args.kwargs["live_error_data"] == error
+
+
+@pytest.mark.parametrize("provider", ["azure", "bedrock"])
+@pytest.mark.parametrize("source", [False, True])
+def test_configured_identity_rejects_competing_ambient_token(monkeypatch: pytest.MonkeyPatch, provider: str, source: bool) -> None:
+    explicit = uuid4().hex
+    ambient = uuid4().hex
+    settings: dict[str, Any] = {"schema": {"mode": "observed"}}
+    config: type[AzureOpenAILLMSourceConfig | AzureOpenAIConfig | BedrockLLMSourceConfig | BedrockConfig]
+    if provider == "azure":
+        name = "AZURE_OPENAI_AD_TOKEN"
+        field_name = "api_key"
+        settings.update(deployment_name="gpt-4o", endpoint="https://demo.openai.azure.com/", api_key=explicit)
+        config = AzureOpenAILLMSourceConfig if source else AzureOpenAIConfig
+    else:
+        name = "AWS_BEARER_TOKEN_BEDROCK"
+        field_name = "aws_access_key_id"
+        settings.update(model="bedrock/anthropic.claude-3-haiku", aws_access_key_id=explicit, aws_secret_access_key=uuid4().hex)
+        config = BedrockLLMSourceConfig if source else BedrockConfig
+    if source:
+        settings.update(prompt_template="List topics.", on_validation_failure="discard")
+    else:
+        settings.update(prompt_template="Classify {{ row.text }}", required_input_fields=["text"])
+    monkeypatch.delenv(name, raising=False)
+    assert config.from_dict(settings).provider == provider
+    monkeypatch.setenv(name, ambient)
+    with pytest.raises(PluginConfigError, match=name) as caught:
+        config.from_dict(settings)
+    assert caught.value.field == field_name
+    assert field_name in str(caught.value) and "Unset" in str(caught.value)
+    assert all(value not in repr(caught.value) and value not in str(caught.value) for value in (explicit, ambient))
+
+
+def test_installed_bedrock_sdk_uses_effective_bearer_when_static_pair_is_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the credential precedence that the pipeline configuration must distinguish."""
+    from botocore.credentials import Credentials
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+    ambient = uuid4().hex
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", ambient)
+    request = BaseAWSLLM().get_request_headers(
+        credentials=Credentials(uuid4().hex, uuid4().hex),
+        aws_region_name="us-east-1",
+        extra_headers=None,
+        endpoint_url="https://example.invalid",
+        data=b"{}",
+        headers={},
+    )
+    assert request.headers["Authorization"] == f"Bearer {ambient}"
+
+
+@pytest.mark.parametrize("source", [False, True])
+@pytest.mark.parametrize("invalid_suffix", ["é", "\ttab"])
+@pytest.mark.parametrize("name", ["AZURE_OPENAI_AD_TOKEN", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "OPENAI_CUSTOM_HEADERS"])
+def test_azure_sdk_effective_environment_checked_at_configuration(
+    monkeypatch: pytest.MonkeyPatch, name: str, invalid_suffix: str, source: bool
+) -> None:
+    marker = uuid4().hex
+    prefix = "X-Test: " if name == "OPENAI_CUSTOM_HEADERS" else ""
+    monkeypatch.setenv(name, prefix + marker + invalid_suffix)
+    settings = {
+        "deployment_name": "gpt-4o",
+        "endpoint": "https://demo.openai.azure.com/",
+        "api_key": uuid4().hex,
+        "schema": {"mode": "observed"},
+    }
+    with pytest.raises(PluginConfigError, match=name) as caught:
+        if source:
+            AzureOpenAILLMSourceConfig.from_dict({**settings, "prompt_template": "List topics.", "on_validation_failure": "discard"})
+        else:
+            AzureOpenAIConfig.from_dict({**settings, "prompt_template": "Classify {{ row.text }}", "required_input_fields": ["text"]})
+    assert caught.value.field == name and marker not in repr(caught.value) and marker not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["AZURE_OPENAI_AD_TOKEN", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "OPENAI_CUSTOM_HEADERS", "valid_token"],
+)
+@respx.mock
+def test_azure_sdk_effective_environment_refusal_during_construction(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    execution = FakeExecutionRepository()
+    governance = Mock(spec=LLMCallGovernance)
+    events: list[ExternalCallCompleted] = []
+    provider = AzureLLMProvider(
+        endpoint="https://demo.openai.azure.com/",
+        api_key=uuid4().hex,
+        api_version="2024-10-21",
+        deployment_name="gpt-4o",
+        recorder=execution,
+        run_id="run",
+        telemetry_emit=events.append,
+        llm_call_governance=governance,
+    )
+    marker = uuid4().hex
+    prefix = "X-Test: " if name == "OPENAI_CUSTOM_HEADERS" else ""
+    if name == "valid_token":
+        monkeypatch.setenv("AZURE_OPENAI_AD_TOKEN", marker)
+    else:
+        monkeypatch.setenv(name, prefix + marker + "é")
+    with closing(provider), pytest.raises(LLMClientError, match="Outbound HTTP header value rejected") as caught:
+        provider.execute_query(
+            [ChatMessage(role="user", content="Hello")],
+            model="gpt-4o",
+            temperature=None,
+            max_tokens=32,
+            audit_parent=LLMAuditParent.for_row(state_id="state-1", token_id="token-1", **mock_item_audit_authority()),
+        )
+    assert not governance.mock_calls and not respx.calls.called
+    assert caught.value.call_id == "call-1" and not caught.value.retryable
+    [call] = execution.recorded_calls
+    [event] = events
+    assert marker not in repr((caught.value, call, event))
+    assert event.status is call["status"] is CallStatus.ERROR
+    assert call["error"] == LLMCallError.invalid_header()
+    assert call["response_data"] is event.latency_ms is call["latency_ms"] is None
+
+
+@pytest.mark.parametrize("use_ad_token", [True, False])
+@respx.mock
+def test_azure_sdk_effective_environment_skips_shadowed_values_and_keeps_snapshot(
+    monkeypatch: pytest.MonkeyPatch, use_ad_token: bool
+) -> None:
+    monkeypatch.setenv("OPENAI_ORG_ID", "ignored-é")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "ignored-é")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "ignored-é")
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "ignored-é")
+    monkeypatch.setenv("OPENAI_BASE_URL", "ignored-é")
+    key = uuid4().hex
+    token = uuid4().hex
+    if use_ad_token:
+        monkeypatch.setenv("AZURE_OPENAI_AD_TOKEN", token)
+    else:
+        monkeypatch.delenv("AZURE_OPENAI_AD_TOKEN", raising=False)
+    credential_header = "Authorization" if use_ad_token else "api-key"
+    monkeypatch.setenv(
+        "OPENAI_CUSTOM_HEADERS",
+        f"OpenAI-Organization: org\nOpenAI-Project: project\n{credential_header}: ignored-é\nX-Tag: ignored-é\nX-Tag: checked",
+    )
+    config = AzureOpenAIConfig.from_dict(
+        {
+            "deployment_name": "gpt-4o",
+            "endpoint": "https://demo.openai.azure.com/",
+            "api_key": "" if use_ad_token else key,
+            "schema": {"mode": "observed"},
+            "prompt_template": "Classify {{ row.text }}",
+            "required_input_fields": ["text"],
+        }
+    )
+    route = respx.post().respond(
+        200,
+        json={
+            "id": "unit",
+            "model": "gpt-4o",
+            "object": "chat.completion",
+            "created": 1,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+    with closing(
+        AzureLLMProvider(
+            endpoint=config.endpoint,
+            api_key=config.api_key,
+            api_version=config.api_version,
+            deployment_name=config.deployment_name,
+            recorder=FakeExecutionRepository(),
+            run_id="run",
+            telemetry_emit=lambda _: None,
+        )
+    ) as provider:
+        for state in ("first", "second"):
+            result = provider.execute_query(
+                [ChatMessage(role="user", content="Hello")],
+                model="gpt-4o",
+                temperature=None,
+                max_tokens=32,
+                audit_parent=LLMAuditParent.for_row(state_id=state, token_id="token", **mock_item_audit_authority()),
+            )
+            assert result.content == "ok"
+            monkeypatch.setenv("AZURE_OPENAI_AD_TOKEN", "unused-after-construction-é")
+    assert route.call_count == 2
+    for dispatched in route.calls:
+        headers = dispatched.request.headers
+        assert headers[credential_header] == (f"Bearer {token}" if use_ad_token else key)
+        assert headers["OpenAI-Organization"] == "org" and headers["OpenAI-Project"] == "project"
+        assert headers["X-Tag"] == "checked"
+
+
+def test_sdk_adapter_final_header_refusal_settles_admitted_call() -> None:
+    execution = FakeExecutionRepository()
+    governance = Mock(spec=LLMCallGovernance)
+    governance.before_call.return_value = "attempt"
+    governance.timestamp_for_outcome.return_value = None
+    sdk = FakeOpenAIClient(exception=InvalidHTTPHeaderValue())
+    events: list[ExternalCallCompleted] = []
+    client = AuditedLLMClient(
+        **mock_audit_authority(),
+        execution=execution,
+        state_id="state",
+        run_id="live",
+        telemetry_emit=events.append,
+        underlying_client=sdk,
+        llm_call_governance=governance,
+    )
+    timing = CallTiming()
+    with pytest.raises(LLMClientError, match="Outbound HTTP header value rejected") as caught:
+        client.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="Hello")], timing=timing)
+    assert caught.value.call_id == "attempt" and not caught.value.retryable
+    governance.before_call.assert_called_once_with()
+    governance.after_call.assert_called_once_with("attempt", "attempt")
+    assert len(sdk.create_calls) == 1
+    [call] = execution.recorded_calls
+    [event] = events
+    assert event.status is call["status"] is CallStatus.ERROR
+    assert call["error"] == LLMCallError.invalid_header()
+    assert call["response_data"] is event.latency_ms is call["latency_ms"] is timing.latency_ms is None
+    assert call["token_usage"] == TokenUsage.unknown()
+
+
+@pytest.mark.parametrize("change", ["response", "usage", "latency", "wait", "retryable", "numeric_flag", "extra", "missing"])
+def test_replay_sdk_refuses_contradictory_header_error_before_copy(change: str) -> None:
+    execution = FakeExecutionRepository()
+    error = LLMCallError.invalid_header().to_dict()
+    if change == "retryable":
+        error["retryable"] = True
+    elif change == "numeric_flag":
+        error["request_sent"] = 0
+    elif change == "extra":
+        error["extra"] = False
+    elif change == "missing":
+        del error["type"]
+    session = Mock(spec=CallModeSession)
+    session.mode = RunMode.REPLAY
+    session.replay_call.return_value = ReplayCallEvidence(
+        source_call_id="source-call",
+        status=CallStatus.ERROR,
+        response_data={} if change == "response" else None,
+        error_data=error,
+        latency_ms=0.0 if change == "latency" else None,
+        limiter_wait_ms=0.0 if change == "wait" else None,
+        token_usage=TokenUsage.known(0, 0) if change == "usage" else TokenUsage.unknown(),
+    )
+    client = AuditedLLMClient(
+        **mock_audit_authority(),
+        execution=execution,
+        state_id="state",
+        run_id="replay",
+        telemetry_emit=lambda _: pytest.fail("corrupt evidence reached telemetry"),
+        underlying_client=None,
+        call_mode_session=session,
+    )
+    with pytest.raises(AuditIntegrityError):
+        client.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="Hello")], extra_headers={"X-Test": "é"})
+    assert not execution.recorded_calls
+
+
+def test_bedrock_final_header_refusal_settles_when_environment_changes_during_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = uuid4().hex
+    execution = FakeExecutionRepository()
+    governance = Mock(spec=LLMCallGovernance)
+
+    def admit() -> str:
+        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", marker + "é")
+        return "attempt"
+
+    governance.before_call.side_effect = admit
+    governance.timestamp_for_outcome.return_value = None
+    provider = BedrockLLMProvider(
+        region_name="us-east-1",
+        credentials=BedrockCredentials(),
+        recorder=execution,
+        run_id="run",
+        telemetry_emit=lambda _: None,
+        llm_call_governance=governance,
+    )
+    with (
+        closing(provider),
+        patch.object(litellm, "completion", return_value=provider_response()) as dispatch,
+        pytest.raises(LLMClientError) as caught,
+    ):
+        provider.execute_query(
+            [ChatMessage(role="user", content="Hello")],
+            model="bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+            temperature=None,
+            max_tokens=32,
+            audit_parent=LLMAuditParent.for_row(state_id="state", token_id="token", **mock_item_audit_authority()),
+        )
+    dispatch.assert_not_called()
+    governance.before_call.assert_called_once_with()
+    governance.after_call.assert_called_once_with("attempt", "attempt")
+    assert caught.value.call_id == "attempt" and not caught.value.retryable
+    [call] = execution.recorded_calls
+    assert marker not in repr((call, caught.value))
+    assert call["error"] == LLMCallError.invalid_header()
+    assert call["latency_ms"] is call["response_data"] is None
+
+
+@pytest.mark.parametrize("name", ["AWS_BEARER_TOKEN_BEDROCK", "AWS_SESSION_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_EXAMPLE"])
+@pytest.mark.parametrize("source", [False, True])
+def test_bedrock_default_chain_checks_environment_at_configuration(monkeypatch: pytest.MonkeyPatch, name: str, source: bool) -> None:
+    marker = uuid4().hex
+    monkeypatch.setenv(name, marker + "é")
+    settings = {
+        "model": "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+        "schema": {"mode": "observed"},
+    }
+    with pytest.raises(PluginConfigError, match=name) as refused:
+        if source:
+            BedrockLLMSourceConfig.from_dict({**settings, "prompt_template": "List topics.", "on_validation_failure": "discard"})
+        else:
+            BedrockConfig.from_dict({**settings, "prompt_template": "Classify {{ row.text }}", "required_input_fields": ["text"]})
+    assert refused.value.field == name and marker not in str(refused.value) and marker not in repr(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("identity", "name", "refused"),
+    [
+        ("default", "AWS_BEARER_TOKEN_BEDROCK", True),
+        ("default", "AWS_ACCESS_KEY_ID", True),
+        ("default", "AWS_SESSION_TOKEN", True),
+        ("default", "AWS_CONFIG_FILE", False),
+        ("explicit", "AWS_BEARER_TOKEN_BEDROCK", False),
+        ("explicit", "AWS_SESSION_TOKEN", False),
+        ("static", "AWS_SESSION_TOKEN", False),
+        ("static", "AWS_BEARER_TOKEN_BEDROCK", True),
+        ("static", "valid_token", True),
+        ("static", "empty_token", False),
+        ("static", "AWS_EXAMPLE", True),
+    ],
+)
+def test_bedrock_rechecks_consumed_environment_after_wait(monkeypatch: pytest.MonkeyPatch, identity: str, name: str, refused: bool) -> None:
+    marker = uuid4().hex
+    limiter = Mock(spec=LimiterProtocol)
+    if name in {"valid_token", "empty_token"}:
+        limiter.acquire.side_effect = lambda: monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", marker if name == "valid_token" else "")
+    else:
+        limiter.acquire.side_effect = lambda: monkeypatch.setenv(name, marker + "é")
+    execution = FakeExecutionRepository()
+    events: list[ExternalCallCompleted] = []
+    credentials = BedrockCredentials()
+    if identity == "explicit":
+        credentials = BedrockCredentials(api_key=uuid4().hex)
+    elif identity == "static":
+        credentials = BedrockCredentials(aws_access_key_id=uuid4().hex, aws_secret_access_key=uuid4().hex)
+    governance = Mock(spec=LLMCallGovernance)
+    governance.before_call.return_value = "attempt"
+    governance.timestamp_for_outcome.return_value = None
+    provider = BedrockLLMProvider(
+        region_name="us-east-1",
+        credentials=credentials,
+        recorder=execution,
+        run_id="test-run",
+        telemetry_emit=events.append,
+        limiter=limiter,
+        llm_call_governance=governance,
+    )
+    timing = CallTiming()
+    parent = LLMAuditParent.for_row(state_id="state-1", token_id="token-1", **mock_item_audit_authority())
+    with (
+        closing(provider),
+        patch.object(litellm, "completion", return_value=provider_response()) as dispatch,
+        pytest.raises(LLMClientError) if refused else nullcontext(),
+    ):
+        provider.execute_query(
+            [ChatMessage(role="user", content="Hello")],
+            model="bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+            temperature=0.0,
+            max_tokens=32,
+            audit_parent=parent,
+            timing=timing,
+        )
+    limiter.acquire.assert_called_once()
+    [call] = execution.recorded_calls
+    [event] = events
+    assert marker not in repr((call, event))
+    assert event.limiter_wait_ms == call["limiter_wait_ms"] == timing.limiter_wait_ms
+    assert timing.limiter_wait_ms is not None
+    if refused:
+        dispatch.assert_not_called()
+        assert not governance.mock_calls
+        assert event.status is call["status"] is CallStatus.ERROR
+        assert event.latency_ms is call["latency_ms"] is timing.latency_ms is None
+        assert call["error"].to_dict()["type"] == "InvalidHTTPHeaderValue"
+        assert call["error"].to_dict()["request_sent"] is False
+    else:
+        dispatch.assert_called_once()
+        governance.after_call.assert_called_once_with("attempt", "attempt")
+        assert event.status is call["status"] is CallStatus.SUCCESS
+        assert timing.latency_ms is not None
 
 
 @pytest.mark.parametrize("content", ["answer", None])

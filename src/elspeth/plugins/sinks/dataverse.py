@@ -24,6 +24,7 @@ from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.http_header_values import reject_http_header
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
@@ -53,6 +54,7 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseAuthConfig,
     DataverseClient,
     DataverseClientError,
+    DataverseHeaderRefusal,
     DataverseLimiterRefusal,
     DataversePageResponse,
     validate_additional_domain,
@@ -363,7 +365,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:893081d50f025988"
+    source_file_hash: str | None = "sha256:7689423b4a40294e"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -756,6 +758,9 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         url, payload, descriptor = self._validate_member_effect(plan, member, effect_input)
         try:
             response = self._client.upsert(url, payload, before_send=_member_authority(ctx))
+        except DataverseHeaderRefusal:
+            # A header failure stops the member before dispatch. It is never row-attributable.
+            reject_http_header()
         except DataverseClientError as exc:
             # A transport failure with uncertain delivery must remain reconcilable.
             if not _is_row_attributable_write_error(exc):
@@ -821,6 +826,8 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         url, expected, descriptor = self._validate_member_effect(plan, member, effect_input)
         try:
             response = self._client.get_page(url, annotations=(_NAVIGATION_PROPERTY_ANNOTATION,), before_send=_member_authority(ctx))
+        except DataverseHeaderRefusal:
+            reject_http_header()
         except DataverseLimiterRefusal as exc:
             # An unsent lookup cannot establish whether a prior PATCH succeeded.
             raise exc.refusal from None

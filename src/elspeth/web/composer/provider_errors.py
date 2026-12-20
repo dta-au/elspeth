@@ -12,12 +12,15 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 import httpx
 from openai import RateLimitError as OpenAIRateLimitError
 
+from elspeth.contracts.composer_audit import PrivateFailureFacts
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.composer_progress import ProviderSizeReason
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.provider_rejection import RequestRejectionReason, SafeRequestRejection
 from elspeth.contracts.trust_boundary import observation_boundary
+from elspeth.web.composer.provider_config import ProviderCredentialConflict, ProviderRouteMismatch
 
 if TYPE_CHECKING:
     from litellm.exceptions import BadRequestError as LiteLLMBadRequestError
@@ -27,6 +30,31 @@ if TYPE_CHECKING:
     from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
     from openai import APIStatusError
     from openai import BadRequestError as OpenAIBadRequestError
+
+
+class ProviderTransportEncodingFailure(Exception):
+    """An encoding or local protocol failure after provider SDK entry."""
+
+    message = "Provider request encoding or framing failed."
+
+    def __init__(self, facts: PrivateFailureFacts) -> None:
+        super().__init__(self.message)
+        self.facts = facts
+
+
+# These owned gateway failures can arise before dispatch or after SDK entry.
+# Only the provider custody owner determines whether an attempt needs a record.
+PROVIDER_REQUEST_FAILURES = (
+    InvalidHTTPHeaderValue,
+    ProviderTransportEncodingFailure,
+    ProviderCredentialConflict,
+    ProviderRouteMismatch,
+)
+
+
+def public_provider_error_class(exc: BaseException) -> str:
+    """Keep environment-specific header diagnostics on the configuration boundary."""
+    return InvalidHTTPHeaderValue.__name__ if isinstance(exc, InvalidHTTPHeaderValue) else type(exc).__name__
 
 
 @dataclass(frozen=True, slots=True)
@@ -452,7 +480,9 @@ def size_rejection_code(exc: BaseException | None) -> RequestRejectionReason | N
 
 
 def classify_provider_failure(exc: BaseException) -> ProviderFailure | None:
-    """Classify only SDK failures; leave lifecycle and first-party errors alone."""
+    """Classify gateway and SDK failures while preserving unrelated errors."""
+    if isinstance(exc, PROVIDER_REQUEST_FAILURES):
+        return ProviderFailure(ComposerLLMCallStatus.API_ERROR, "unavailable", False)
     if isinstance(exc, (asyncio.CancelledError, TimeoutError)):
         return None
     # LiteLLM initializes its model cost map on import. Keep that side effect

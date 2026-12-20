@@ -19,7 +19,9 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, is_admissible_http_header_value
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_client
 
 from .errors import AcceptanceCheckError, AcceptanceHttpError, AcceptanceInputError, acceptance_step
 
@@ -118,6 +120,8 @@ class AcceptanceCredentials:
         has_local_part = username is not None or password is not None
         has_local = username is not None and password is not None
         if bearer_token is not None and not has_local_part:
+            if not is_admissible_http_header_value(bearer_token):
+                raise AcceptanceInputError("acceptance bearer token is invalid")
             return cls(mode="bearer", bearer_token=bearer_token)
         if has_local and bearer_token is None:
             return cls(mode="local", username=username, password=password)
@@ -153,10 +157,13 @@ class AcceptanceHttpClient:
     ) -> None:
         self.origin = origin
         self.credentials = credentials
+        if credentials.bearer_token is not None and not is_admissible_http_header_value(credentials.bearer_token):
+            raise AcceptanceInputError("acceptance bearer token is invalid")
         self._bearer_token = credentials.bearer_token
         with acceptance_step("client_setup"):
             try:
-                self._client = httpx.Client(
+                self._client = deadline_bound_client(
+                    scoped=False,
                     base_url=origin,
                     follow_redirects=False,
                     timeout=httpx.Timeout(
@@ -353,6 +360,8 @@ class AcceptanceHttpClient:
         token_type = body.get("token_type")
         if type(token) is not str or not token or len(token) > 64 * 1024 or token_type != "bearer":
             raise AcceptanceCheckError("authentication_response")
+        if not is_admissible_http_header_value(token):
+            raise AcceptanceCheckError("authentication_response")
         self._bearer_token = token
 
     def _request_bounded(
@@ -379,8 +388,8 @@ class AcceptanceHttpClient:
             kwargs["json"] = json_body
         if files is not None:
             kwargs["files"] = files
-        request = self._client.build_request(method, path, **kwargs)
         try:
+            request = self._client.build_request(method, path, **kwargs)
             response = self._client.send(request, stream=True)
             try:
                 self.validate_response_origin(response.request.url)
@@ -395,6 +404,8 @@ class AcceptanceHttpClient:
                 instance_id = self._instance_header(response)
             finally:
                 response.close()
+        except InvalidHTTPHeaderValue:
+            raise AcceptanceInputError(InvalidHTTPHeaderValue.message) from None
         except AcceptanceHttpError:
             raise
         except httpx.TimeoutException:

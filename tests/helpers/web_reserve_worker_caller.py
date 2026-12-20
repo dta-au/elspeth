@@ -26,7 +26,8 @@ REVIEWED_GRAMMARS = {
     "ComposerAsyncWorker._run_started": "3bac6518c02e38c7556a14d4b2db4d98d07fe26f623486fd93d158f8af13804f",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     # 0.8.18: the body-size middleware takes max_upload_bytes from settings.
-    "_create_app": "a5a811a1d82602a6119e8acf012584731f922c6003660954563c1bc979d90f5c",
+    # 0.8.21 reports the database URL rejection category during external session engine setup.
+    "_create_app": "16adc2315aec8fbd6eeafbb7726a67c474351da07ddbad2844c9d7eb43fdf729",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }
 SELECTED = (

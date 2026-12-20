@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 from fastapi import FastAPI
@@ -24,6 +25,7 @@ from sqlalchemy.engine import Connection
 
 import elspeth.web.app as web_app
 import elspeth.web.readiness as readiness
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.web.app import create_app
 from elspeth.web.config import WebSettings
 from elspeth.web.schema_probe import (
@@ -189,20 +191,100 @@ class TestRouteReusesShapeVerdict:
         def unreachable(*_args: object, **_kwargs: object) -> Engine:
             raise ConnectionRefusedError("landscape unreachable")
 
-        real_create_engine = readiness.create_engine
-        monkeypatch.setattr(readiness, "create_engine", unreachable)
-        failed = _get_ready(client, app)
+        with monkeypatch.context() as patch:
+            patch.setattr(LandscapeDB, "sqlite_inspection_engine", unreachable)
+            failed = _get_ready(client, app)
         assert failed.status_code == 503
         by_name = {check["name"]: check for check in failed.json()["checks"]}
         assert by_name["landscape_db"] == {"name": "landscape_db", "ok": False, "detail": "probe failed (ConnectionRefusedError)"}
         assert by_name["landscape_schema"]["detail"] == "not checked: connectivity probe failed"
 
-        monkeypatch.setattr(readiness, "create_engine", real_create_engine)
         recovered = _get_ready(client, app)
         assert recovered.status_code == 200
         # The landscape verdict was discarded by the failed probe; the session
         # database stayed reachable throughout and keeps its verdict.
         assert _counts(spies) == {"session": 1, "landscape": 2}
+
+    @pytest.mark.parametrize("driver", ["sqlite", "sqlite+pysqlite"])
+    def test_encrypted_landscape_is_read_on_every_connection(
+        self, tmp_path: Path, spies: dict[str, _ProbeSpy], monkeypatch: pytest.MonkeyPatch, driver: str
+    ) -> None:
+        sqlcipher3 = pytest.importorskip("sqlcipher3")
+        path = tmp_path / "encrypted # audit.db"
+        url = f"{driver}:///{path}"
+        settings = _settings(tmp_path).model_copy(update={"landscape_url": url, "landscape_passphrase": "test-audit-key"})
+        with LandscapeDB.from_url(url, passphrase=settings.landscape_passphrase):
+            pass
+        app = create_app(settings)
+        client = TestClient(app)
+        monkeypatch.setattr(app.state.readiness_probe_runner.schema_verdicts, "_now", lambda: 1000.0)
+        real_connect = sqlcipher3.connect
+        opens: list[str] = []
+
+        def record_open(filename: str, **kwargs: object) -> Any:
+            assert kwargs["uri"] is True
+            opens.append(filename)
+            return real_connect(filename, **kwargs)
+
+        monkeypatch.setattr(sqlcipher3, "connect", record_open)
+        before = path.read_bytes()
+        assert _get_ready(client, app).status_code == 200
+        assert _get_ready(client, app).status_code == 200
+        assert _counts(spies) == {"session": 1, "landscape": 1}
+
+        # A fresh keyed connection must read the store even with a warm shape verdict.
+        app.state.settings = settings.model_copy(update={"landscape_passphrase": "test-different-key"})
+        failed = _get_ready(client, app)
+        assert failed.status_code == 503
+        assert "test-different-key" not in failed.text
+        assert [check["name"] for check in failed.json()["checks"] if not check["ok"]] == ["landscape_db", "landscape_schema"]
+        app.state.settings = settings
+        assert _get_ready(client, app).status_code == 200
+        assert _counts(spies) == {"session": 1, "landscape": 2}
+        assert opens == [f"file:{quote(str(path.resolve()), safe='/:')}?mode=ro"] * 4
+        assert path.read_bytes() == before
+
+    def test_missing_local_landscape_is_not_recreated(self, tmp_path: Path) -> None:
+        app = create_app(_settings(tmp_path))
+        client = TestClient(app)
+        missing = tmp_path / "absent.db"
+        app.state.settings = app.state.settings.model_copy(update={"landscape_url": f"sqlite:///{missing}"})
+        failed = _get_ready(client, app)
+        assert failed.status_code == 503
+        assert not missing.exists()
+        assert [check["name"] for check in failed.json()["checks"] if not check["ok"]] == ["landscape_db", "landscape_schema"]
+
+    @pytest.mark.parametrize(("stamped", "state"), [(False, "MISSING"), (True, "STALE")])
+    def test_empty_landscape_catalog_discards_cached_shape(
+        self, tmp_path: Path, spies: dict[str, _ProbeSpy], monkeypatch: pytest.MonkeyPatch, stamped: bool, state: str
+    ) -> None:
+        settings = _settings(tmp_path)
+        app = create_app(settings)
+        client = TestClient(app)
+        monkeypatch.setattr(app.state.readiness_probe_runner.schema_verdicts, "_now", lambda: 1000.0)
+        assert _get_ready(client, app).status_code == 200
+
+        empty = tmp_path / "empty.db"
+        empty.touch()
+        url = f"sqlite+pysqlite:///{empty}"
+        if stamped:
+            engine = create_engine(url)
+            try:
+                with engine.connect() as connection:
+                    connection.exec_driver_sql("PRAGMA user_version = 1")
+            finally:
+                engine.dispose()
+        before = empty.read_bytes()
+        app.state.settings = settings.model_copy(update={"landscape_url": url})
+        failed = _get_ready(client, app)
+        assert failed.status_code == 503
+        checks = {check["name"]: check for check in failed.json()["checks"]}
+        assert checks["landscape_db"]["ok"] is True
+        assert checks["landscape_schema"] == {"name": "landscape_schema", "ok": False, "detail": f"schema state: {state}"}
+        assert empty.read_bytes() == before
+        app.state.settings = settings
+        assert _get_ready(client, app).status_code == 200
+        assert _counts(spies) == {"session": 1, "landscape": 3}
 
     def test_cached_failure_does_not_mask_recovery(
         self, tmp_path: Path, spies: dict[str, _ProbeSpy], monkeypatch: pytest.MonkeyPatch

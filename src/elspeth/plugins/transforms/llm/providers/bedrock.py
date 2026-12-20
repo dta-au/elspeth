@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from threading import Lock
@@ -18,8 +19,10 @@ from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode
+from elspeth.contracts.http_header_values import require_bearer_token, require_http_header_value, require_provider_headers
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.contracts.value_source import ValueSource
+from elspeth.core.provider_environment import ProviderCredentialConflictError, require_provider_namespace
 from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
     ContentPolicyError,
@@ -87,6 +90,17 @@ class BedrockCredentials:
             aws_secret_access_key=self.aws_secret_access_key,
             aws_session_token=self.aws_session_token,
         )
+
+    def check_environment(self) -> None:
+        """Admit the environment LiteLLM can use with this credential selection."""
+        # A static pair supplies its own session token (possibly empty), but
+        # LiteLLM still consults the independent Bedrock bearer setting.
+        unused: frozenset[str] = frozenset()
+        if self.aws_access_key_id is not None:
+            unused = frozenset({"AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"})
+        require_provider_namespace("bedrock", has_explicit_key=self.api_key is not None, unused_fallbacks=unused)
+        if self.aws_access_key_id is not None and os.getenv("AWS_BEARER_TOKEN_BEDROCK"):
+            raise ProviderCredentialConflictError("aws_access_key_id", "AWS_BEARER_TOKEN_BEDROCK")
 
     def litellm_kwargs(self) -> dict[str, str]:
         """Return the LiteLLM completion kwargs carrying these credentials."""
@@ -166,12 +180,7 @@ class BedrockConfig(LLMConfig):
 
     @model_validator(mode="after")
     def _validate_credentials(self) -> Self:
-        validate_bedrock_credential_fields(
-            api_key=self.api_key,
-            aws_access_key_id=self.aws_access_key_id,
-            aws_secret_access_key=self.aws_secret_access_key,
-            aws_session_token=self.aws_session_token,
-        )
+        self.credentials().check_environment()
         return self
 
     def credentials(self) -> BedrockCredentials:
@@ -277,9 +286,20 @@ class _LiteLLMSDKAdapter:
         # below the audited client, so they never enter the recorded request,
         # and no caller-supplied kwarg may substitute a different identity.
         kwargs.update(self._credentials.litellm_kwargs())
+        if "api_key" in kwargs and kwargs["api_key"] is not None:
+            require_bearer_token(kwargs["api_key"])
+        for name in ("aws_access_key_id", "aws_session_token"):
+            if name in kwargs and kwargs[name] is not None:
+                require_http_header_value(kwargs[name])
+        for header_field in ("headers", "extra_headers"):
+            if header_field in kwargs:
+                require_provider_headers(kwargs[header_field])
         # The engine owns retries, so each attempt crosses admission and audit.
         kwargs["num_retries"] = 0
         reply = _BedrockReply()
+        # LiteLLM reads the environment on each call. Recheck its final inputs
+        # in case they changed while the admission attempt was recorded.
+        self._credentials.check_environment()
         try:
             response = litellm.completion(**kwargs, logger_fn=reply)
         except (BadRequestError, APIConnectionError):
@@ -445,6 +465,7 @@ class BedrockLLMProvider:
             if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.REPLAY
             else self._get_underlying_client(),
             provider="bedrock",
+            provider_header_check=self._credentials.check_environment,
             pricing_model=self._pricing_model,
             limiter=self._limiter,
             llm_call_governance=self._llm_call_governance,
@@ -493,6 +514,7 @@ class BedrockLLMProvider:
                     if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.REPLAY
                     else self._get_underlying_client(),
                     provider="bedrock",
+                    provider_header_check=self._credentials.check_environment,
                     pricing_model=self._pricing_model,
                     limiter=self._limiter,
                     llm_call_governance=self._llm_call_governance,

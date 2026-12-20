@@ -654,21 +654,12 @@ def _validate_tool_args(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
 def _safe_database_descriptor(database_url: str) -> str:
     """Return a database URL descriptor safe enough for MCP-visible errors."""
-    from sqlalchemy.engine.url import make_url
-    from sqlalchemy.exc import ArgumentError
+    from elspeth.contracts.database_url import InvalidDatabaseURL, database_url_location
 
     try:
-        parsed = make_url(database_url)
-    except ArgumentError:
-        return "<invalid database URL>"
-
-    if parsed.drivername.startswith("sqlite"):
-        return parsed.render_as_string(hide_password=True)
-
-    user = parsed.username or "<user>"
-    host = parsed.host or "<host>"
-    database = parsed.database or "<database>"
-    return f"{parsed.drivername}://{user}@{host}/{database}"
+        return database_url_location(database_url)
+    except InvalidDatabaseURL as error:
+        return error.reason.marker
 
 
 def _redact_database_line(message: str, *, database_url: str) -> str:
@@ -1011,6 +1002,13 @@ Environment Variables:
             sys.stderr.write("(Use --database to specify a different one)\n")
 
         database_url = f"sqlite:///{db_path}"
+
+    from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
+
+    try:
+        parse_database_url(database_url)
+    except InvalidDatabaseURL as error:
+        parser.error(error.reason.marker)
 
     # Resolve SQLCipher passphrase when --passphrase-env is provided.
     # Without this flag we pass None — sending a passphrase to a plain

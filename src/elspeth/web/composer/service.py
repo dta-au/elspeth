@@ -169,7 +169,13 @@ from elspeth.web.composer.provider_config import (
     infer_provider_from_model_name,
     infer_provider_from_unprefixed_model_name,
 )
-from elspeth.web.composer.provider_errors import classify_provider_failure, provider_size_reason, request_size_rejection
+from elspeth.web.composer.provider_errors import (
+    PROVIDER_REQUEST_FAILURES,
+    classify_provider_failure,
+    provider_size_reason,
+    public_provider_error_class,
+    request_size_rejection,
+)
 from elspeth.web.composer.provider_gateway import (
     ProviderGateway,
     _BadRequestLLMError,
@@ -1202,12 +1208,13 @@ class ComposerServiceImpl:
             except TimeoutError:
                 raise ComposerServiceError("Run diagnostics explanation timed out") from None
             except (
+                *PROVIDER_REQUEST_FAILURES,
                 LiteLLMAPIError,
                 BudgetExceededError,
                 BlockedPiiEntityError,
                 GuardrailRaisedException,
             ) as exc:
-                raise ComposerServiceError(f"LLM unavailable ({type(exc).__name__})") from exc
+                raise ComposerServiceError(f"LLM unavailable ({public_provider_error_class(exc)})") from exc
 
     @staticmethod
     def _require_required_work(required_work: RequiredWorkBinding | None, context: SessionOperationContext | None) -> RequiredWorkBinding:
@@ -3293,7 +3300,13 @@ class ComposerServiceImpl:
                     provider_owner=provider_owner,
                     turn_evidence=turn_evidence,
                 )
-            except (ComposerConvergenceError, OpenAIError, _MalformedLLMResponseError, _BadRequestLLMError) as round_failure:
+            except (
+                ComposerConvergenceError,
+                OpenAIError,
+                *PROVIDER_REQUEST_FAILURES,
+                _MalformedLLMResponseError,
+                _BadRequestLLMError,
+            ) as round_failure:
                 # The composer call of an extra review round (a newly flagged
                 # graph after this turn changed it) timed out, failed or was
                 # refused with a 400: fall back to the reply the earlier pass
@@ -4165,7 +4178,7 @@ class ComposerServiceImpl:
                 # audit sidecar without inventing a new call for the refusal.
                 attach_llm_calls(exc, recorder)
                 raise
-            except OpenAIError as exc:
+            except (OpenAIError, *PROVIDER_REQUEST_FAILURES) as exc:
                 failure = classify_provider_failure(exc)
                 if failure is not None and failure.kind == "timeout":
                     raise ComposerConvergenceError.capture(

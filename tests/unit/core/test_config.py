@@ -931,36 +931,33 @@ sinks:
         assert "url_password_fingerprint" in options
         assert len(options["url_password_fingerprint"]) == 64
 
-    def test_dsn_unparsable_with_credentials_raises(self) -> None:
-        """Unparsable URLs with credential patterns must not pass through."""
-        from elspeth.core.config import SecretFingerprintError, _sanitize_dsn
+    @pytest.mark.parametrize(
+        ("url", "category"),
+        [
+            ("jdbc:postgresql://user:secret@host/db", "malformed"),  # secret-scan: allow-this-line
+            ("://user:secret@host/db", "missing_driver"),  # secret-scan: allow-this-line
+            ("not-a-url-at-all", "malformed"),
+            ("  ", "blank"),
+        ],
+    )
+    def test_dsn_rejection_marker(self, url: str, category: str) -> None:
+        from elspeth.core.config import _fingerprint_config_for_audit, _sanitize_dsn
 
-        # JDBC-style URL — make_url() raises ArgumentError, but password is present
-        url = "jdbc:postgresql://user:secret@host/db"  # secret-scan: allow-this-line
+        marker = f"<invalid database URL ({category})>"
+        assert _sanitize_dsn(url) == (marker, None, False)
+        audit = _fingerprint_config_for_audit(
+            {"landscape": {"url": url}, "sinks": {"warehouse": {"plugin": "database", "options": {"url": url}}}}
+        )
+        assert audit["landscape"] == {"url": marker}
+        assert audit["sinks"]["warehouse"]["options"] == {"url": marker}
 
-        with pytest.raises(SecretFingerprintError, match="credentials"):
-            _sanitize_dsn(url)
-
-    def test_dsn_unparsable_no_scheme_with_credentials_raises(self) -> None:
-        """URLs without scheme but with credentials must not pass through."""
-        from elspeth.core.config import SecretFingerprintError, _sanitize_dsn
-
-        url = "://user:secret@host/db"
-
-        with pytest.raises(SecretFingerprintError, match="credentials"):
-            _sanitize_dsn(url)
-
-    def test_dsn_unparsable_without_credentials_passes_through(self) -> None:
-        """Unparsable URLs without credential patterns should pass through."""
+    def test_dsn_bad_port_is_rejected(self) -> None:
+        from elspeth.contracts.database_url import DatabaseURLRejection, InvalidDatabaseURL
         from elspeth.core.config import _sanitize_dsn
 
-        # Not a SQLAlchemy URL and no credential pattern
-        url = "not-a-url-at-all"
-        sanitized, fingerprint, had_password = _sanitize_dsn(url)
-
-        assert sanitized == url
-        assert fingerprint is None
-        assert had_password is False
+        with pytest.raises(InvalidDatabaseURL) as caught:
+            _sanitize_dsn("postgresql://role@host:PortMarker/db")
+        assert caught.value.reason is DatabaseURLRejection.BAD_PORT
 
     def test_dsn_query_param_password_scrubbed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Query-param ?password=secret must be scrubbed from sanitized URL.
@@ -991,94 +988,12 @@ sinks:
         assert "secret" not in sanitized
         assert had_password is True
 
-    def test_dsn_odbc_connect_pwd_scrubbed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """ODBC connect string PWD= inside ?odbc_connect= must be scrubbed."""
+    @pytest.mark.parametrize("query", ["odbc_connect=PWD%3DFAKE", "odbc_connect=UID%3Dx&odbc_connect=PWD%3DFAKE"])
+    def test_dsn_odbc_refused(self, query: str) -> None:
+        from elspeth.contracts.database_url import DatabaseURLRejection
         from elspeth.core.config import _sanitize_dsn
 
-        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-
-        url = "mssql+pyodbc:///?odbc_connect=DRIVER%3D%7BSQL+Server%7D%3BPWD%3Dsecret123"
-        sanitized, _fingerprint, had_password = _sanitize_dsn(url)
-
-        assert "secret123" not in sanitized
-        assert had_password is True
-
-    def test_dsn_odbc_connect_sanitized_is_faithful_not_double_encoded(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """elspeth-f9b8ed91a9: scrubbing odbc_connect must remove the password WITHOUT
-        double-encoding the non-secret connection material. The sanitized audit URL
-        must re-parse to the original connection string minus the password."""
-        from sqlalchemy.engine import make_url
-
-        from elspeth.core.config import _sanitize_dsn
-
-        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-
-        url = "mssql+pyodbc:///?odbc_connect=DRIVER%3D%7BSQL+Server%7D%3BPWD%3Dsecret123%3BServer%3Dhost"
-        sanitized, _fingerprint, had_password = _sanitize_dsn(url)
-
-        assert had_password is True
-        assert "secret123" not in sanitized
-        # No double-encoding: the encoded form of '%3D'/'%20' (i.e. %253D/%2520) must not appear.
-        assert "%253D" not in sanitized
-        assert "%2520" not in sanitized
-        # Faithful: re-parsing the sanitized URL yields the scrubbed connection string.
-        reparsed = make_url(sanitized).query["odbc_connect"]
-        assert reparsed == "DRIVER={SQL Server};Server=host"
-
-    def test_dsn_repeated_odbc_connect_pwd_scrubbed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Repeated odbc_connect params parse as a tuple and must all be scrubbed."""
-        from sqlalchemy.engine import make_url
-
-        from elspeth.core.config import _sanitize_dsn
-
-        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-
-        url = "mssql+pyodbc:///?odbc_connect=DRIVER%3D%7BODBC+Driver+17%7D%3BSERVER%3Ddb&odbc_connect=PWD%3DTupleSecret123%3BUID%3Dsa"
-        sanitized, fingerprint, had_password = _sanitize_dsn(url)
-
-        assert had_password is True
-        assert fingerprint is not None
-        assert "TupleSecret123" not in sanitized
-        reparsed = make_url(sanitized).query["odbc_connect"]
-        assert reparsed == ("DRIVER={ODBC Driver 17};SERVER=db", "UID=sa")
-
-    def test_dsn_repeated_odbc_connect_password_braced_value_scrubbed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Every repeated odbc_connect value uses the ODBC password parser."""
-        from sqlalchemy.engine import make_url
-
-        from elspeth.core.config import _sanitize_dsn
-
-        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-
-        url = (
-            "mssql+pyodbc:///?"
-            "odbc_connect=DRIVER%3D%7BODBC+Driver+17%7D%3BSERVER%3Ddb"
-            "&odbc_connect=Password%3D%7Bsemi%3Bsecret%7D%3BAPP%3Dreporting"
-        )
-        sanitized, _fingerprint, had_password = _sanitize_dsn(url)
-
-        assert had_password is True
-        assert "semi" not in sanitized
-        assert "secret" not in sanitized
-        reparsed = make_url(sanitized).query["odbc_connect"]
-        assert reparsed == ("DRIVER={ODBC Driver 17};SERVER=db", "APP=reporting")
-
-    def test_dsn_repeated_odbc_connect_scrubs_secret_from_each_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """No repeated odbc_connect value may keep an embedded password."""
-        from sqlalchemy.engine import make_url
-
-        from elspeth.core.config import _sanitize_dsn
-
-        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-
-        url = "mssql+pyodbc:///?odbc_connect=PWD%3Dfirst-secret%3BUID%3Dsa&odbc_connect=Password%3Dsecond-secret%3BAPP%3Dreporting"
-        sanitized, _fingerprint, had_password = _sanitize_dsn(url)
-
-        assert had_password is True
-        assert "first-secret" not in sanitized
-        assert "second-secret" not in sanitized
-        reparsed = make_url(sanitized).query["odbc_connect"]
-        assert reparsed == ("UID=sa", "APP=reporting")
+        assert _sanitize_dsn(f"mssql+pyodbc:///?{query}") == (DatabaseURLRejection.UNSUPPORTED_DRIVER.marker, None, False)
 
     def test_dsn_query_param_password_no_userinfo(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Query-param password without userinfo password still detected."""
@@ -2154,15 +2069,16 @@ class TestLoadSettingsYamlDocumentShape:
 def test_web_scrape_auth_requires_exact_env_reference_for_file_settings(tmp_path: Path) -> None:
     from elspeth.config_loading import _reject_web_scrape_auth_literal, load_settings
 
-    base = {"transforms": [{"plugin": "web_scrape", "options": {"auth": {"credential": "literal-token"}}}]}
+    auth = {"credential": "literal-token"}
+    base = {"transforms": [{"plugin": "web_scrape", "options": {"auth": auth}}]}
     with pytest.raises(ValueError, match=r"web_scrape auth\.credential must be an exact environment secret reference"):
         _reject_web_scrape_auth_literal(base)
     config_path = tmp_path / "settings.yaml"
     config_path.write_text("transforms:\n  - plugin: web_scrape\n    options:\n      auth:\n        credential: literal-token\n")
     with pytest.raises(ValueError, match=r"web_scrape auth\.credential must be an exact environment secret reference"):
         load_settings(config_path)
-    base["transforms"][0]["options"]["auth"]["credential"] = "${WEB_SEARCH_TOKEN}"
+    auth["credential"] = "${WEB_SEARCH_TOKEN}"
     _reject_web_scrape_auth_literal(base)
-    base["transforms"][0]["options"]["auth"]["credential"] = "${WEB_SEARCH_TOKEN:-fallback}"
+    auth["credential"] = "${WEB_SEARCH_TOKEN:-fallback}"
     with pytest.raises(ValueError, match="exact environment secret reference"):
         _reject_web_scrape_auth_literal(base)

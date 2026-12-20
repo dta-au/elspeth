@@ -20,8 +20,10 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from sqlalchemy.engine import URL
 from sqlalchemy.exc import NoSuchModuleError
 
+from elspeth.contracts.database_url import DatabaseURLRejection
 from elspeth.web import azure_container_apps_acceptance as facade
 from elspeth.web._acceptance_common.errors import AcceptanceCheckError, AcceptanceHttpError, AcceptanceInputError
 from elspeth.web._acceptance_common.http_client import AcceptanceCredentials, AcceptanceHttpClient
@@ -242,19 +244,37 @@ def test_static_failure_envelopes_never_carry_content() -> None:
 
 
 @pytest.mark.parametrize(
-    ("value", "url_fragments"),
+    ("value", "url_fragments", "reason"),
     [
-        pytest.param("sqlite:///private-store.db", ("sqlite://", "private-store.db"), id="sqlite"),
-        pytest.param("unparsed-user:placeholder@private-host", ("unparsed-user", "placeholder", "private-host"), id="malformed"),
+        pytest.param("sqlite:///private-store.db", ("sqlite://", "private-store.db"), None, id="sqlite"),
+        pytest.param(
+            "unparsed-user:placeholder@private-host",
+            ("unparsed-user", "placeholder", "private-host"),
+            DatabaseURLRejection.MALFORMED,
+            id="malformed",
+        ),
         pytest.param(
             "postgresql://unparsed-user:placeholder@private-host:invalid-port/db",  # secret-scan: allow-this-line
             ("postgresql://", "unparsed-user", "placeholder", "private-host", "invalid-port"),
+            DatabaseURLRejection.BAD_PORT,
             id="malformed-port",
+        ),
+        pytest.param(
+            "postgresql+nosuchdriver://user@host/db",
+            ("nosuchdriver",),
+            DatabaseURLRejection.UNSUPPORTED_DRIVER,
+            id="unsupported-driver",
+        ),
+        pytest.param(
+            "postgresql+nosuchdriver://user@host/db?plugin=unknown-engine-plugin-marker",
+            ("nosuchdriver", "unknown-engine-plugin-marker"),
+            DatabaseURLRejection.UNSUPPORTED_DRIVER,
+            id="unsupported-driver-with-plugin",
         ),
     ],
 )
 def test_engine_refuses_invalid_database_url_before_creating_an_engine(
-    monkeypatch: pytest.MonkeyPatch, value: str, url_fragments: tuple[str, ...]
+    monkeypatch: pytest.MonkeyPatch, value: str, url_fragments: tuple[str, ...], reason: DatabaseURLRejection | None
 ) -> None:
     name = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
     create_engine = Mock(spec=facade.create_engine)
@@ -271,6 +291,11 @@ def test_engine_refuses_invalid_database_url_before_creating_an_engine(
     assert error.cause_fields == (name,)
     envelope = facade.acceptance_error_envelope(error)
     assert envelope["check"] == "env_validate"
+    assert error.database_url_reason is reason
+    if reason is None:
+        assert "database_url_reason" not in envelope
+    else:
+        assert envelope["database_url_reason"] == reason.value
     assert error.__cause__ is None
     assert error.__context__ is None
     for fragment in (value, *url_fragments):
@@ -321,15 +346,19 @@ def test_engine_refuses_unknown_engine_plugin() -> None:
     assert error.__context__ is None
 
 
-def test_engine_preserves_unknown_postgresql_driver_error() -> None:
+def test_engine_preserves_lookup_failure_for_supported_postgresql_driver(monkeypatch: pytest.MonkeyPatch) -> None:
     name = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
     marker = "unknown-engine-plugin-marker"
+    missing = NoSuchModuleError("PostgreSQL dialect unavailable")
 
-    with pytest.raises(NoSuchModuleError):
-        facade._engine({name: "postgresql+nosuchdriver://user@host/db"}, name)
+    def fail_lookup(url: URL) -> None:
+        assert url.drivername == "postgresql+psycopg"
+        raise missing
 
+    monkeypatch.setattr(URL, "get_dialect", fail_lookup)
     with pytest.raises(NoSuchModuleError) as rejected:
-        facade._engine({name: f"postgresql+nosuchdriver://user@host/db?plugin={marker}"}, name)
+        facade._engine({name: f"postgresql+psycopg://user@host/db?plugin={marker}"}, name)
+    assert rejected.value is missing
     assert marker not in str(rejected.value)
 
 

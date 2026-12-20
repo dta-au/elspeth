@@ -16,9 +16,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
+from pydantic import ValidationError
 from sqlalchemy import Connection, Engine, create_engine, text
-from sqlalchemy.engine import make_url
 
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.landscape.database import SchemaCompatibilityError, additive_index_upgrade_guidance
@@ -51,7 +52,15 @@ _PROBE_SENTINEL = b"elspeth-doctor-probe"
 
 
 def sanitize_error(context: str, exc: BaseException) -> str:
-    """Return static context plus exception class, never exception content."""
+    """Return static context, exception class and any database URL category."""
+    if isinstance(exc, InvalidDatabaseURL):
+        return f"{context} (InvalidDatabaseURL: {exc.reason.value})"
+    if isinstance(exc, ValidationError):
+        for issue in exc.errors(include_input=False, include_url=False):
+            if "ctx" in issue and "error" in issue["ctx"]:
+                error = issue["ctx"]["error"]
+                if isinstance(error, InvalidDatabaseURL):
+                    return f"{context} (ValidationError: {error.reason.value})"
     return f"{context} ({type(exc).__name__})"
 
 
@@ -308,12 +317,11 @@ def database_target_check(session_url: str | None, landscape_url: str | None) ->
     """Prove the two PostgreSQL URLs resolve to distinct logical targets."""
     try:
         require_distinct_postgres_targets(session_url, landscape_url)  # type: ignore[arg-type]
-    except DatabaseTargetConflictError:
-        return ContractCheck(
-            "separate_db_targets",
-            False,
-            "session and Landscape PostgreSQL targets must be provably distinct",
-        )
+    except DatabaseTargetConflictError as exc:
+        detail = "session and Landscape PostgreSQL targets must be provably distinct"
+        if exc.reason is not None:
+            detail += f" ({exc.reason.value})"
+        return ContractCheck("separate_db_targets", False, detail)
     return ContractCheck("separate_db_targets", True, "session and Landscape targets are provably distinct")
 
 
@@ -338,14 +346,14 @@ def _human_schema_label(label: str) -> str:
 
 
 def _build_engine(label: str, raw_url: str) -> Engine:
-    parsed = make_url(raw_url)
-    kwargs: dict[str, Any] = dict(postgres_engine_kwargs(raw_url))
+    parsed = parse_database_url(raw_url)
+    kwargs: dict[str, Any] = dict(postgres_engine_kwargs(parsed))
     if parsed.drivername.split("+", 1)[0] == "postgresql":
         kwargs["connect_args"] = {"connect_timeout": 10}
     if label == "session_schema":
         return create_session_engine(raw_url, **kwargs)
     if label == "landscape_schema":
-        engine = create_engine(raw_url, **kwargs)
+        engine = create_engine(parsed, **kwargs)
         install_sqlite_full_sync(engine)
         return engine
     raise ValueError("unknown doctor schema label")

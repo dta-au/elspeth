@@ -22,6 +22,7 @@ from elspeth.contracts.chargeable_admission import (
     QuotaDisposition,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.web.composer.audit import llm_call_audit_envelope
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
@@ -665,6 +666,49 @@ def test_settled_attempt_removes_pending_and_preserves_unknown_usage(
     else:
         assert decision.evidence.usage == 15
     assert len(conn.execute(select(token_usage_ledger_table)).all()) == 1
+
+
+def test_local_header_refusal_preserves_daily_quota_and_exact_replay(fenced_session_with_policy: FencedSessionWithPolicy) -> None:
+    from elspeth.contracts.errors import AuditIntegrityError
+
+    fenced = fenced_session_with_policy
+    conn = _resolve_mutation_connection(fenced.connection_token)
+    attempt = begin_provider_attempt_on_connection(
+        conn, session_operation_context=_operation(fenced), source="composer", policy=NO_REQUIRED_POLICY
+    )
+    refusal = build_llm_call_record(
+        model_requested="openai/requested",
+        messages=[{"role": "user", "content": "prompt"}],
+        tools=None,
+        status=ComposerLLMCallStatus.API_ERROR,
+        started_at=attempt.started_at,
+        started_ns=time.monotonic_ns(),
+        temperature=None,
+        seed=None,
+        error_class=InvalidHTTPHeaderValue.__name__,
+        error_message=InvalidHTTPHeaderValue.message,
+    )
+    call = dataclasses.replace(refusal, call_id=attempt.attempt_id)
+    assert call.is_header_refusal
+    [entry] = llm_call_usage_entries((llm_call_audit_envelope(call),))
+    for _ in range(2):
+        settle_provider_attempt_on_connection(conn, session_id=fenced.session_id, attempt_id=attempt.attempt_id, entry=entry)
+    assert _assess(fenced).allowed
+    [row] = conn.execute(select(token_usage_ledger_table)).all()
+    assert (row.prompt_tokens, row.completion_tokens, row.cached_prompt_tokens, row.reasoning_tokens) == (0, 0, 0, 0)
+    for conflict in (
+        {"prompt_tokens": 0},
+        {"provider_request_id": "served"},
+        {"provider_cost": 0, "provider_cost_source": "response_usage.cost"},
+        {"error_message": "different failure"},
+        {"status": ComposerLLMCallStatus.TIMEOUT.value},
+    ):
+        inconsistent = llm_call_audit_envelope(call)
+        payload = inconsistent["call"]
+        assert isinstance(payload, dict)
+        payload.update(conflict)
+        with pytest.raises(AuditIntegrityError, match="header refusal"):
+            llm_call_usage_entries((inconsistent,))
 
 
 def test_attempt_terminal_replay_cannot_change_recorded_usage(fenced_session_with_policy: FencedSessionWithPolicy) -> None:

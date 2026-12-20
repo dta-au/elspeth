@@ -1434,9 +1434,7 @@ class TestResourceCleanup:
         """close() properly shuts down batch processing."""
         from elspeth.plugins.transforms.azure.content_safety import AzureContentSafety
 
-        with patch("httpx.Client") as mock_client_class:
-            mock_client_class.return_value = _RecordingHTTPXClient()
-
+        with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", autospec=True, return_value=_RecordingHTTPXClient()):
             transform = AzureContentSafety(
                 {
                     "endpoint": "https://test.cognitiveservices.azure.com",

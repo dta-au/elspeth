@@ -626,7 +626,7 @@ class TestExecuteQuery:
         audit_recorder: FakeAuditRecorder,
     ) -> None:
         http_client = FakeHTTPClient(response=_make_http_response())
-        with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", autospec=True) as client_class:
+        with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", autospec=True) as client_class:
             client_class.return_value = http_client
 
             provider.execute_query(
@@ -648,7 +648,7 @@ class TestExecuteQuery:
         audit_recorder: FakeAuditRecorder,
     ) -> None:
         http_client = FakeHTTPClient(response=_make_error_response(500))
-        with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", autospec=True) as client_class:
+        with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", autospec=True) as client_class:
             client_class.return_value = http_client
 
             with pytest.raises(ServerError):
@@ -931,7 +931,7 @@ class TestExecuteQuery:
         )
 
         http_client = FakeHTTPClient(response=_make_http_response())
-        with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", autospec=True) as client_class:
+        with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", autospec=True) as client_class:
             client_class.return_value = http_client
 
             provider.execute_query(

@@ -11,9 +11,9 @@ from uuid import UUID
 
 import pytest
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy.exc import ArgumentError
 
 from elspeth import cli
+from elspeth.contracts.database_url import InvalidDatabaseURL
 from elspeth.contracts.errors import FrameworkBugError, SinkEffectCapabilityError
 from elspeth.contracts.secrets import DeferredSecretValueValidation, WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -86,9 +86,26 @@ def test_web_storage_site_defers_only_under_owned_scope() -> None:
         _require_metered_web_sink_storage(settings, "main")
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://role@host:PortMarker/db",
+        "postgresql://role:first@host:PortMarker@second/db",  # secret-scan: allow-this-line
+        "postgresql://RoleX8:SinkNeedleX8@HostX8:SinkNeedleX8/StoreX8",  # secret-scan: allow-this-line
+    ],
+)
+def test_bad_port_uses_database_sink_validation_detail(url: str) -> None:
+    settings = cast(ElspethSettings, SimpleNamespace(sinks={"main": SimpleNamespace(plugin="database", options={"url": url})}))
+    with pytest.raises(PluginConfigError) as caught:
+        _require_metered_web_sink_storage(settings, "main")
+    assert caught.value.cause == "The database sink URL is invalid (bad_port). Configure a remote PostgreSQL target."
+    assert "SinkNeedleX8" not in str(caught.value)
+    assert caught.value.__context__ is None
+
+
 def test_database_effect_site_keeps_ledger_requirement_and_run_strictness() -> None:
     cfg = cast(DatabaseSinkConfig, SimpleNamespace(url=SECRET_REF_VALIDATION_PLACEHOLDER, effect_ledger=object()))
-    with pytest.raises(ArgumentError):
+    with pytest.raises(InvalidDatabaseURL):
         DatabaseSink._validate_effect_config(cfg)
     with deferred_secret_value_validation(_deferred()):
         DatabaseSink._validate_effect_config(cfg)

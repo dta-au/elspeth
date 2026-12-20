@@ -1617,6 +1617,28 @@ class TestTokenOutcomeLoaderTwoAxis:
 class TestArtifactLoader:
     """Tests for ArtifactLoader.load()."""
 
+    def test_database_artifact_location_is_checked_on_read(self) -> None:
+        from elspeth.contracts.errors import AuditIntegrityError
+
+        row = _make_sa_row(
+            artifact_id="art-1",
+            run_id="run-1",
+            produced_by_state_id="state-1",
+            sink_effect_id=None,
+            sink_node_id="sink-1",
+            artifact_type="database",
+            path_or_uri="db://output@postgresql://role:prefix/SyntheticTailQ729@host/db",  # secret-scan: allow-this-line
+            content_hash="a" * 64,
+            size_bytes=1,
+            created_at=NOW,
+            idempotency_key=None,
+            publication_performed=True,
+            publication_evidence_kind="legacy_returned",
+        )
+        with pytest.raises(AuditIntegrityError) as caught:
+            ArtifactLoader().load(row)
+        assert "SyntheticTailQ729" not in str(caught.value)
+
     def test_valid_load(self) -> None:
         sa_row = _make_sa_row(
             artifact_id="art-1",

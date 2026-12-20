@@ -26,8 +26,10 @@ import httpx
 import structlog
 from pydantic import BaseModel, Field, model_validator
 
+from elspeth.contracts.call_data import HTTPCallError
 from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, reject_http_header, require_bearer_token
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.malformed_response import MalformedResponseError, ResponseRefusedError
 from elspeth.contracts.sink_effect_timing import record_member_call_timing
@@ -170,6 +172,21 @@ class DataverseLimiterRefusal(DataverseClientError):
             request_headers=fingerprint_headers({**dataverse_request_headers(), **(extra_headers or {})}),
         )
         self.refusal = refusal
+
+
+class DataverseHeaderRefusal(DataverseClientError):
+    """A local header check stopped the request before transport."""
+
+    def __init__(self, *, url: str, request_headers: dict[str, str], limiter_wait_ms: float | None) -> None:
+        self.refusal = HTTPCallError.invalid_header()
+        super().__init__(
+            self.refusal.message,
+            retryable=False,
+            error_category=self.refusal.type,
+            limiter_wait_ms=limiter_wait_ms,
+            request_url=url,
+            request_headers=request_headers,
+        )
 
 
 # Throttling statuses the client waits out in place (service-protection 429
@@ -504,8 +521,11 @@ class DataverseClient:
         fingerprinting via fingerprint_headers(). azure-identity handles
         caching and transparent refresh internally.
         """
-        token = self._credential.get_token(self._token_scope)
-        return {"Authorization": f"Bearer {token.token}", **dataverse_request_headers()}
+        token = self._credential.get_token(self._token_scope).token
+        if type(token) is not str or not token:
+            reject_http_header("Authorization")
+        require_bearer_token(token)
+        return {"Authorization": f"Bearer {token}", **dataverse_request_headers()}
 
     def _validate_url_ssrf(self, url: str) -> SSRFSafeRequest:
         """Two-layer SSRF validation: domain allowlist + IP-pinning.
@@ -747,7 +767,14 @@ class DataverseClient:
             raise DataverseLimiterRefusal(exc, url=url, extra_headers=extra_headers, limiter_wait_ms=timing.limiter_wait_ms) from exc
 
         limiter_wait_ms = timing.limiter_wait_ms
-        auth_headers = self.get_auth_headers()
+        try:
+            auth_headers = self.get_auth_headers()
+        except InvalidHTTPHeaderValue:
+            raise DataverseHeaderRefusal(
+                url=url,
+                request_headers=fingerprint_headers({**dataverse_request_headers(), **(extra_headers or {})}),
+                limiter_wait_ms=limiter_wait_ms,
+            ) from None
         headers = {**auth_headers, **(extra_headers or {})}
         # Fingerprint every header that will be sent (sensitive values become
         # fingerprints, the rest pass through) early so every error path can
@@ -787,6 +814,8 @@ class DataverseClient:
                     )
                 else:
                     response = self._client.get(connection_url, headers=headers, extensions=extensions)
+        except InvalidHTTPHeaderValue:
+            raise DataverseHeaderRefusal(url=url, request_headers=fingerprinted, limiter_wait_ms=limiter_wait_ms) from None
         except httpx.TimeoutException as exc:
             raise DataverseClientError(
                 f"Request timed out: {exc}",

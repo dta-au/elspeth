@@ -9,7 +9,7 @@ import pytest
 
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit_protocols import CallRecorder
-from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport
+from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport, GuardedClient
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_audit_authority
@@ -471,7 +471,10 @@ class TestAuditedHTTPClient:
 
         mock_response = make_streaming_response()
 
-        with patch("httpx.Client", wraps=httpx.Client) as mock_client_class, mock_http_stream(mock_response) as requests:
+        with (
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", wraps=GuardedClient) as mock_client_class,
+            mock_http_stream(mock_response) as requests,
+        ):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,

@@ -486,6 +486,7 @@ def _provider_contracts():
                 annotate(s("attempt"), ast.BinOp(left=n("ProviderAttempt"), op=ast.BitOr(), right=c(None)), c(None)),
                 annotate(s("call"), ast.BinOp(left=n("ComposerLLMCall"), op=ast.BitOr(), right=c(None)), c(None)),
                 assign(s("_sdk_entered"), c(False)),
+                assign(s("_header_refused"), c(False)),
                 assign(s("_admitting"), c(False)),
                 assign(s("_admitted_ns"), c(0)),
                 assign(s("_undispatched_recurrence"), c(0)),
@@ -503,7 +504,10 @@ def _provider_contracts():
             True,
             (),
             [
-                iff(either(cmp(s("attempt"), ast.Is, c(None)), s("_sdk_entered")), [raising(n("AuditIntegrityError"))]),
+                iff(
+                    either(cmp(s("attempt"), ast.Is, c(None)), s("_sdk_entered"), s("_header_refused")),
+                    [raising(n("AuditIntegrityError"))],
+                ),
                 assign(n("binding"), s("required_work")),
                 assign(n("ticket"), reserve("UNDISPATCHED_ATTEMPT_CANCELLATION_SQL", "_undispatched_recurrence")),
                 aug(s("_undispatched_recurrence")),
@@ -527,6 +531,15 @@ def _provider_contracts():
                 ret(n("cancellations")),
             ],
         ),
+        "ProviderCallCustody._accepts_audit": (
+            ("self", "call"),
+            (),
+            (),
+            (),
+            False,
+            (),
+            [iff(a(n("call"), "is_header_refusal"), [ret(s("_header_refused"))]), ret(s("_sdk_entered"))],
+        ),
         "ProviderCallCustody.settle": (
             ("self",),
             (),
@@ -536,7 +549,10 @@ def _provider_contracts():
             (),
             [
                 iff(cmp(s("attempt"), ast.Is, c(None)), [ret()]),
-                iff(either(neg(s("_sdk_entered")), cmp(s("call"), ast.Is, c(None))), [raising(n("AuditIntegrityError"))]),
+                iff(
+                    either(cmp(s("call"), ast.Is, c(None)), neg(call(s("_accepts_audit"), s("call")))),
+                    [raising(n("AuditIntegrityError"))],
+                ),
                 assign(n("binding"), s("required_work")),
                 annotate(n("projection"), ast.BinOp(left=n("RequiredWorkTicket"), op=ast.BitOr(), right=c(None)), c(None)),
                 iff(
@@ -589,6 +605,7 @@ def _provider_contracts():
                 assign(s("attempt"), c(None)),
                 assign(s("call"), c(None)),
                 assign(s("_sdk_entered"), c(False)),
+                assign(s("_header_refused"), c(False)),
                 expr(call(s("raise_deferred_cancellations"), n("cancellations"))),
             ],
         ),
@@ -1918,6 +1935,7 @@ def family_local_contracts(units):
                     "_admitted_ns",
                     "_admitting",
                     "_context",
+                    "_header_refused",
                     "_required_work",
                     "_sdk_entered",
                     "_service",

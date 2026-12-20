@@ -46,8 +46,8 @@ def _create_stale_landscape_url(tmp_path: Path) -> str:
 def test_database_descriptor_does_not_swallow_unexpected_url_parser_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only SQLAlchemy parse errors should become the safe invalid-URL marker."""
-    import sqlalchemy.engine.url as url_module
+    """Only owned parse errors should become the invalid-URL marker."""
+    import elspeth.contracts.database_url as url_module
 
     def fail_unexpectedly(database_url: str) -> object:
         raise RuntimeError(f"unexpected parser failure for {database_url}")

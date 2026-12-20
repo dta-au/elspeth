@@ -26,6 +26,7 @@ import structlog
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import CallStatus, CallType
+from elspeth.contracts.audit import validate_call_admission_outcome
 from elspeth.contracts.call_data import (
     CallPayload,
     HTTPCallError,
@@ -44,6 +45,7 @@ from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted, TransformErrorReason
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, reject_http_header, require_http_headers
 from elspeth.contracts.http_policy import HTTP_FAILURE_CODES, HTTPAuditPolicy, HTTPFailureCode
 from elspeth.contracts.json_parser import _reject_duplicate_keys, _reject_non_finite, check_json_depth, parse_json_bounded
 from elspeth.contracts.malformed_response import (
@@ -202,21 +204,33 @@ def _retained_limiter_refusal(evidence: ReplayCallEvidence) -> LimiterWaitExceed
     return refusal
 
 
-def _recorded_transport_failure(
-    evidence: ReplayCallEvidence, *, request: httpx.Request
-) -> tuple[httpx.TransportError | LimiterWaitExceeded, RawCallPayload] | None:
+type _ReplayFailure = tuple[httpx.TransportError | LimiterWaitExceeded | InvalidHTTPHeaderValue, RawCallPayload]
+
+
+def _recorded_transport_failure(evidence: ReplayCallEvidence, *, request: httpx.Request) -> _ReplayFailure | None:
     """Rebuild a recorded transport failure and its error evidence, or None when the evidence is not one.
 
-    A transport failure is an ERROR call with no response payload whose error
-    evidence is exactly ``{"type", "message"}`` naming a class in
-    ``_REPLAYABLE_TRANSPORT_ERRORS``. Re-raising it routes the row as the
-    source run did, matching AuditedLLMClient's replay of classified errors.
+    Header and limiter refusals have their own closed pre-dispatch shapes.
+    Library transport failures name a class in ``_REPLAYABLE_TRANSPORT_ERRORS``.
     """
-    if evidence.status is not CallStatus.ERROR or evidence.response_data is not None or evidence.error_data is None:
-        return None
     error = evidence.error_data
+    if error is None:
+        return None
     if "type" in error and error["type"] == LimiterWaitExceeded.__name__:
         return _retained_limiter_refusal(evidence), RawCallPayload(error)
+    if "type" in error and error["type"] in (InvalidHTTPHeaderValue.code, InvalidHTTPHeaderValue.__name__):
+        validate_call_admission_outcome(
+            call_type=CallType.HTTP,
+            status=evidence.status,
+            error_data=error,
+            latency_ms=evidence.latency_ms,
+            limiter_wait_ms=evidence.limiter_wait_ms,
+            has_response=evidence.response_data is not None,
+            has_provider_usage=evidence.token_usage.has_data,
+        )
+        return InvalidHTTPHeaderValue(), RawCallPayload(error)
+    if evidence.status is not CallStatus.ERROR or evidence.response_data is not None:
+        return None
     if set(error) != {"type", "message"}:
         return None
     error_type = error["type"]
@@ -224,6 +238,23 @@ def _recorded_transport_failure(
     if type(error_type) is not str or type(message) is not str or error_type not in _REPLAYABLE_TRANSPORT_ERRORS:
         return None
     return _REPLAYABLE_TRANSPORT_ERRORS[error_type](message, request=request), RawCallPayload(error)
+
+
+def _admit_replay_request(
+    evidence: ReplayCallEvidence, *, request: httpx.Request, request_headers: dict[str, str], timing: CallTiming
+) -> _ReplayFailure | None:
+    """Check the current headers before adopting a dispatched request's outcome.
+
+    Development-mode audit records may omit sensitive headers. A source match
+    alone cannot admit their current values. A retained pre-dispatch refusal
+    already determines the outcome without constructing a sendable request.
+    """
+    failure = _recorded_transport_failure(evidence, request=request)
+    if failure is None or isinstance(failure[0], httpx.TransportError):
+        require_http_headers(request_headers)
+    timing.latency_ms = evidence.latency_ms
+    timing.limiter_wait_ms = evidence.limiter_wait_ms
+    return failure
 
 
 if TYPE_CHECKING:
@@ -993,6 +1024,50 @@ class AuditedHTTPClient(AuditedClientBase):
         # Binary content as base64 for JSON serialization
         return {"_binary": base64.b64encode(response.content).decode("ascii")}
 
+    @staticmethod
+    def _ssrf_error_evidence(
+        error: Exception, response: httpx.Response | None, code: HTTPFailureCode | None
+    ) -> tuple[HTTPFailureCode | None, HTTPCallError]:
+        if isinstance(error, InvalidHTTPHeaderValue) and response is None:
+            return None, HTTPCallError.invalid_header()
+        return code, _http_error_evidence(error, policy_code=code)
+
+    def _record_header_refusal(
+        self,
+        call_index: int,
+        request: HTTPCallRequest,
+        timing: CallTiming,
+        *,
+        redirect: bool = False,
+        token_id: str | None = None,
+    ) -> None:
+        error = HTTPCallError.invalid_header()
+        if redirect:
+            call = self._record_call(
+                call_index=call_index,
+                call_type=CallType.HTTP_REDIRECT,
+                status=CallStatus.ERROR,
+                request_data=request,
+                error=error,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
+            )
+            self._verify_redirect_call(call=call, call_index=call_index, request_data=request, status=CallStatus.ERROR, error_data=error)
+            return
+
+        self._record_and_emit(
+            call_index=call_index,
+            full_url=request.url,
+            request_data=request.to_dict(),
+            response_data=None,
+            error_data=error,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
+            call_status=CallStatus.ERROR,
+            request_payload=request,
+            token_id_override=token_id,
+        )
+
     def _record_and_emit(
         self,
         *,
@@ -1214,10 +1289,10 @@ class AuditedHTTPClient(AuditedClientBase):
             current_operation_id=self._operation_id,
             current_call_index=call_index,
         )
-        timing.latency_ms = evidence.latency_ms
-        timing.limiter_wait_ms = evidence.limiter_wait_ms
         expected_url = str(httpx.Request(method, full_url, params=params).url)
-        recorded_failure = _recorded_transport_failure(evidence, request=httpx.Request(method, expected_url))
+        recorded_failure = _admit_replay_request(
+            evidence, request=httpx.Request(method, expected_url), request_headers=request_headers, timing=timing
+        )
         if recorded_failure is not None:
             transport_failure, recorded_error = recorded_failure
             failure_payload = recorded_error
@@ -1236,6 +1311,8 @@ class AuditedHTTPClient(AuditedClientBase):
                 token_id_override=token_id,
                 source_call_id=evidence.source_call_id,
             )
+            if isinstance(transport_failure, InvalidHTTPHeaderValue):
+                reject_http_header()
             raise transport_failure
         response = self._restore_replay_response(evidence, method=method, expected_url=expected_url, request_headers=request_headers)
         if response_admission is not None:
@@ -1332,9 +1409,9 @@ class AuditedHTTPClient(AuditedClientBase):
         )
         if archived_request_id is not None and evidence.source_call_id != archived_request_id:
             raise AuditIntegrityError("Archived HTTP credential does not belong to the replayed source call")
-        timing.latency_ms = evidence.latency_ms
-        timing.limiter_wait_ms = evidence.limiter_wait_ms
-        recorded_failure = _recorded_transport_failure(evidence, request=httpx.Request(method, request.connection_url, params=params))
+        recorded_failure = _admit_replay_request(
+            evidence, request=httpx.Request(method, request.connection_url, params=params), request_headers=request_headers, timing=timing
+        )
         if recorded_failure is not None:
             transport_failure, recorded_error = recorded_failure
             self._record_and_emit(
@@ -1351,6 +1428,8 @@ class AuditedHTTPClient(AuditedClientBase):
             )
             if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 and isinstance(transport_failure, LimiterWaitExceeded):
                 raise HTTPPolicyError("limiter_wait_exceeded", limiter_refusal=transport_failure)
+            if isinstance(transport_failure, InvalidHTTPHeaderValue):
+                reject_http_header()
             raise transport_failure
         payload = evidence.response_data
         if payload is None or "transport" not in payload:
@@ -1915,6 +1994,9 @@ class AuditedHTTPClient(AuditedClientBase):
                     timeout=effective_timeout,
                     deadline=deadline,
                 )
+        except InvalidHTTPHeaderValue:
+            self._record_header_refusal(call_index, request_dto, timing, token_id=token_id)
+            raise
         except Exception as e:
             response_payload: HTTPCallResponse | None = None
             response_data: Mapping[str, Any] | None = None
@@ -2134,7 +2216,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 )
 
         if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
-            with httpx.Client(
+            with deadline_bound_client(
                 timeout=self._timeout,
                 follow_redirects=False,
                 trust_env=False,
@@ -2404,7 +2486,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 error_response_data = response_payload.to_dict()
 
             safe_code = _policy_failure_code(e) if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 else None
-            error_payload = _http_error_evidence(e, policy_code=safe_code)
+            safe_code, error_payload = self._ssrf_error_evidence(e, response, safe_code)
             if isinstance(e, LimiterWaitExceeded) and response is not None:
                 error_payload = _redirect_refusal_error(response.status_code)
             elif isinstance(e, InterruptedError) and response is not None:
@@ -2718,6 +2800,9 @@ class AuditedHTTPClient(AuditedClientBase):
                         extensions=extensions if extensions else None,
                         deadline=deadline,
                     )
+            except InvalidHTTPHeaderValue:
+                self._record_header_refusal(hop_call_index, hop_request_dto, hop_timing, redirect=True)
+                raise
             except Exception as hop_err:
                 hop_response_payload = hop_err.response_payload if isinstance(hop_err, HTTPResponseBodyRefused) else None
                 # Record the failed hop in the audit trail so lineage is complete

@@ -100,10 +100,7 @@ def test_client_header_policy(cap: int | None, ascii_value: bool, name: str) -> 
     recorder.allocate_call_index.return_value = 0
     recorder.record_call.return_value = _call()
     with (
-        patch(
-            "elspeth.plugins.infrastructure.clients.http.deadline_bound_client",
-            side_effect=lambda **kwargs: httpx.Client(transport=httpx.MockTransport(respond), **kwargs),
-        ),
+        patch.object(httpx.HTTPTransport, "handle_request", new=httpx.MockTransport(respond).handle_request),
         closing(
             AuditedHTTPClient(
                 execution=recorder,
@@ -160,10 +157,7 @@ def test_capped_response_header(method: str, value: bytes) -> None:
     transport = httpx.MockTransport(respond)
     with (
         patch("socket.getaddrinfo", _mock_getaddrinfo("93.184.216.34")),
-        patch(
-            "elspeth.plugins.infrastructure.clients.http.deadline_bound_client",
-            side_effect=lambda **kwargs: httpx.Client(transport=transport, **kwargs),
-        ),
+        patch.object(httpx.HTTPTransport, "handle_request", new=transport.handle_request),
         patch("elspeth.plugins.infrastructure.clients.http.DeadlineHTTPTransport", return_value=transport),
         closing(
             AuditedHTTPClient(
@@ -223,10 +217,7 @@ def test_parsed_response_headers(name: str, policy: HTTPAuditPolicy, suffix: byt
     recorder.record_call.return_value = _call()
     transport = httpx.MockTransport(respond)
     with (
-        patch(
-            "elspeth.plugins.infrastructure.clients.http.deadline_bound_client",
-            side_effect=lambda **kwargs: httpx.Client(transport=transport, **kwargs),
-        ),
+        patch.object(httpx.HTTPTransport, "handle_request", new=transport.handle_request),
         patch("elspeth.plugins.infrastructure.clients.http.DeadlineHTTPTransport", return_value=transport),
         closing(
             AuditedHTTPClient(
@@ -272,10 +263,7 @@ def test_redirect_location(location: bytes) -> None:
     recorder.record_call.return_value = _call()
     with (
         patch("socket.getaddrinfo", _mock_getaddrinfo("93.184.216.34")),
-        patch(
-            "elspeth.plugins.infrastructure.clients.http.deadline_bound_client",
-            side_effect=lambda **kwargs: httpx.Client(transport=httpx.MockTransport(respond), **kwargs),
-        ),
+        patch.object(httpx.HTTPTransport, "handle_request", new=httpx.MockTransport(respond).handle_request),
         closing(
             AuditedHTTPClient(
                 execution=recorder,

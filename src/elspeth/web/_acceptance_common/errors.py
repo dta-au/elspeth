@@ -12,6 +12,8 @@ import contextlib
 from collections.abc import Iterator
 from contextvars import ContextVar
 
+from elspeth.contracts.database_url import DatabaseURLRejection
+
 # Closed error-code vocabulary for the operator-facing failure envelope.
 # Every non-check acceptance failure projects onto exactly one of these
 # static codes; unknown exceptions map to ``acceptance_internal``.  Codes
@@ -121,8 +123,13 @@ class AcceptanceCheckError(RuntimeError):
         missing: tuple[str, ...] | None = None,
         cause_class: str | None = None,
         cause_fields: tuple[str, ...] | None = None,
+        database_url_reason: DatabaseURLRejection | None = None,
     ) -> None:
-        super().__init__(f"acceptance check failed: {check}")
+        detail = f"acceptance check failed: {check}"
+        if database_url_reason is not None:
+            detail += f" ({database_url_reason.value})"
+        super().__init__(detail)
+        self.database_url_reason = database_url_reason
         self.check = check
         self.missing = missing
         self.cause_class = cause_class

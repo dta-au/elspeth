@@ -19,8 +19,10 @@ from elspeth.contracts.blobs import BlobServiceProtocol
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.composer_progress import ComposerProgressSink
+from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_CONTENT_PARTS_KEY,
     PROMPT_GUARD_TRUST_KEY,
@@ -117,6 +119,7 @@ from elspeth.web.composer.protocol import ComposerResult, ComposerSettings, Tool
 from elspeth.web.composer.provider_context import capture_provider_context
 from elspeth.web.composer.provider_errors import (
     ProviderRequestFailure,
+    ProviderTransportEncodingFailure,
     classify_provider_failure,
     request_size_rejection,
 )
@@ -674,6 +677,7 @@ class AdvisorCheckpointOwner:
         response_metadata: _AdmittedLLMProviderMetadata | None = None
         error_class: str | None = None
         error_message: str | None = None
+        transport_failure: ProviderTransportEncodingFailure | None = None
         rejection_reason_source: ReasonSource | None = None
         kwargs: dict[str, Any] = build_advisor_request_options(
             model=advisor_model,
@@ -691,9 +695,10 @@ class AdvisorCheckpointOwner:
         messages = guard_evidence.messages
         trusted_indexes = guard_evidence.trusted_message_indexes
         kwargs["messages"] = messages
-        private_request = capture_provider_context(messages=messages, tools=None)
-        if abandonment_review and private_request.disposition != "retained":
+        captured_request = capture_provider_context(messages=messages, tools=None)
+        if abandonment_review and captured_request.disposition != "retained":
             raise AdvisorAbandonmentContextUnavailable("Abandonment evidence exceeds an existing safe-input boundary")
+        private_request: PrivateProviderContext | None = captured_request
         try:
             prepared_content: list[PreparedAdvisorContent] = []
             for index, request_message in enumerate(guard_evidence.messages):
@@ -770,6 +775,18 @@ class AdvisorCheckpointOwner:
                 "latency_ms": (time.monotonic_ns() - started_ns) // 1_000_000,
             }
             return guidance, metadata
+        except ProviderTransportEncodingFailure as exc:
+            transport_failure = exc
+            status = ComposerLLMCallStatus.API_ERROR
+            error_class = type(exc).__name__
+            error_message = ProviderTransportEncodingFailure.message
+            raise
+        except InvalidHTTPHeaderValue:
+            status = ComposerLLMCallStatus.API_ERROR
+            error_class = InvalidHTTPHeaderValue.__name__
+            error_message = InvalidHTTPHeaderValue.message
+            private_request = None
+            raise
         except PromptGuardRefused:
             raise
         except TimeoutError:
@@ -841,6 +858,7 @@ class AdvisorCheckpointOwner:
                             max_completion_tokens_requested=max_completion,
                             credential_surface="composer_advisor_response",
                             provider_custody=provider_custody,
+                            failure=transport_failure,
                             private_request=private_request,
                         )
                         if provider_custody is not None:
@@ -1479,9 +1497,9 @@ class AdvisorCheckpointOwner:
 
         Reuses :meth:`_call_advisor_with_audit` so the checkpoint shares the
         same audited, model-distinct advisor path as the LLM-initiated hint.
-        The call retries declared provider failures (timeout, auth, transport,
-        malformed) up to ``attempts`` times and converts exhaustion to an
-        explicit ``ok=False`` verdict. Internal failures propagate unchanged.
+        The call retries eligible provider failures up to ``attempts`` times
+        and converts exhaustion to an explicit ``ok=False`` verdict.
+        Internal failures propagate unchanged.
         Callers decide degrade (early) vs fail-closed (end).
 
         ``blocking`` is True iff the admitted JSON verdict is FLAGGED; an
@@ -1762,10 +1780,9 @@ class AdvisorCheckpointOwner:
                         last_request_failure = self._retain_request_failure(
                             exc, failure.request_rejection, recorder=recorder, attempt_call_offset=attempt_call_offset
                         )
-                    if attempt_dispatched:
-                        # Review retries are immediate: a provider 429 would
-                        # land inside the provider's own wait.
-                        last_failure_retryable = failure is None or (failure.retryable and not failure.rate_limited)
+                    # Apply the same policy to the first admission failure.
+                    # Review retries are immediate and cannot honor a provider 429.
+                    last_failure_retryable = failure is None or (failure.retryable and not failure.rate_limited)
                 if continuation_budget is not None and not continuation_budget.has_cost_headroom():
                     return continuation_withheld(provider_failure=last_request_failure)
                 if request_size_rejection(exc) is not None and sent_earlier_turn and not leave_out_all_earlier:

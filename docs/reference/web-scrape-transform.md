@@ -108,10 +108,12 @@ header_fields: {Accept-Language: preferred_language}
 The supported names are `Accept`, `Accept-Language`, `User-Agent`, and
 `X-Requested-With` (case-insensitive). Names that control transport, body
 framing, authentication, cookies, or ELSPETH's scraping identity are rejected
-at configuration time. Header values must be nonempty ASCII without control
-characters, at most 1,024 bytes each and 4,096 bytes together. Missing or
-invalid row values fail before DNS. Configured header values are sent unchanged;
-the request audit and telemetry contain only an HMAC fingerprint of each value.
+at configuration time. Fixed and row-supplied values must be nonempty
+printable ASCII with no leading or trailing spaces. Each value can occupy
+up to 1,024 bytes. The full header block, including names and separators,
+can occupy up to 4,096 bytes. Missing or invalid row values fail before DNS.
+ELSPETH sends configured header values unchanged. The request audit and
+telemetry contain only an HMAC fingerprint of each value.
 `ELSPETH_FINGERPRINT_KEY` is required for configured headers in every mode,
 including when `ELSPETH_ALLOW_RAW_SECRETS=true`, so replay and verify distinguish
 different values without exposing them through an unkeyed digest. Do not put

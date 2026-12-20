@@ -11,6 +11,7 @@ from elspeth.contracts import Call, CallStatus, CallType, FrameworkBugError, Nod
 from elspeth.contracts.call_data import HTTPCallError, LLMCallError, RawCallPayload
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, SchedulerLeaseLostError
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.sink_effect_timing import MemberCallTiming
@@ -145,6 +146,78 @@ def limiter_calls(request: pytest.FixtureRequest) -> Iterator[_CallAccess]:
             record = partial(factory.execution.record_operation_call, operation_id=operation_id, coordination_token=leader)
             read = partial(factory.execution.get_operation_calls, operation_id)
         yield db, partial(record, request_data=RawCallPayload({"model": "test"}), status=CallStatus.ERROR), read
+
+
+@pytest.mark.parametrize("call_type", [CallType.HTTP, CallType.HTTP_REDIRECT, CallType.LLM])
+@pytest.mark.parametrize("wait", [None, 125.0])
+def test_header_refusal_retains_only_measured_wait(limiter_calls: _CallAccess, call_type: CallType, wait: float | None) -> None:
+    db, record, read = limiter_calls
+    error = (
+        LLMCallError.invalid_header()
+        if call_type is CallType.LLM
+        else HTTPCallError(type=InvalidHTTPHeaderValue.code, message=InvalidHTTPHeaderValue.message, request_sent=False)
+    )
+    call = record(call_type=call_type, error=error, limiter_wait_ms=wait)
+    [loaded] = read()
+    assert loaded.latency_ms is None
+    assert loaded.limiter_wait_ms == wait
+    assert loaded.error_json == canonical_json(error.to_dict())
+    with db.write_connection() as conn:
+        conn.execute(calls_table.update().where(calls_table.c.call_id == call.call_id).values(latency_ms=0.0))
+    with pytest.raises(AuditIntegrityError, match="header refusal"):
+        read()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"latency_ms": 0.0},
+        {"response_ref": "response"},
+        {"response_data": RawCallPayload({})},
+        {"token_usage": TokenUsage(prompt_tokens=0)},
+        {"call_type": CallType.HTTP},
+        {"status": CallStatus.SUCCESS},
+        {"error": RawCallPayload({**LLMCallError.invalid_header().to_dict(), "request_sent": 0})},
+        {"error": RawCallPayload({**LLMCallError.invalid_header().to_dict(), "retryable": 0})},
+    ],
+)
+def test_inconsistent_header_refusal_never_inserted(limiter_calls: _CallAccess, change: dict[str, object]) -> None:
+    db, record, _ = limiter_calls
+    kwargs = {"call_type": CallType.LLM, "error": LLMCallError.invalid_header(), **change}
+    with pytest.raises(AuditIntegrityError, match="header refusal"):
+        record(**kwargs)
+    with db.read_only_connection() as conn:
+        assert conn.execute(select(calls_table.c.call_id)).all() == []
+
+
+@pytest.mark.parametrize("defect", [None, "no_latency", "usage", "response", "wrong_type", "wrong_leaf", "no_prior_attempt"])
+def test_header_refusal_after_throttling_requires_prior_provider_evidence(limiter_calls: _CallAccess, defect: str | None) -> None:
+    db, record, read = limiter_calls
+    error = {
+        "type": "HeaderRetryNotSent",
+        "request_sent": True,
+        "prior_statuses": [] if defect == "no_prior_attempt" else [429, 503],
+        "retry": HTTPCallError.interrupted_before_send().to_dict() if defect == "wrong_leaf" else HTTPCallError.invalid_header().to_dict(),
+    }
+    write = partial(
+        record,
+        call_type=CallType.LLM if defect in ("usage", "wrong_type") else CallType.HTTP,
+        error=RawCallPayload(error),
+        latency_ms=None if defect == "no_latency" else 75.0,
+        limiter_wait_ms=None,
+        response_ref="response" if defect == "response" else None,
+        token_usage=TokenUsage(prompt_tokens=1) if defect == "usage" else TokenUsage(),
+    )
+    if defect is None:
+        write()
+        [loaded] = read()
+        assert (loaded.latency_ms, loaded.limiter_wait_ms) == (75.0, None)
+        assert loaded.error_json == canonical_json(error)
+    else:
+        with pytest.raises(AuditIntegrityError):
+            write()
+        with db.read_only_connection() as conn:
+            assert conn.execute(select(calls_table.c.call_id)).all() == []
 
 
 class TestCallLimiterOutcome:

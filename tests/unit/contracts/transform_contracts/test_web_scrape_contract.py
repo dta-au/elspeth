@@ -161,7 +161,7 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
         """Mock httpx.Client for all contract tests."""
         with (
             patch("socket.getaddrinfo", side_effect=_mock_getaddrinfo()),
-            patch("httpx.Client", autospec=True) as mock_client_class,
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", autospec=True) as mock_client_class,
         ):
             mock_response = _create_http_response()
             mock_client_instance = MagicMock(spec_set=_HTTPX_CLIENT_CLASS)

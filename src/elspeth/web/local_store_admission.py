@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from sqlalchemy.engine.url import make_url
-
+from elspeth.contracts.database_url import parse_database_url
+from elspeth.contracts.url import require_sqlite_filename
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.web.auth.local import validate_existing_local_auth_store
 from elspeth.web.config import WebSettings
@@ -15,10 +15,11 @@ from elspeth.web.sessions.schema import explain_non_current_schema
 
 
 def _sqlite_path(url: str) -> Path | None:
-    parsed = make_url(url)
+    parsed = parse_database_url(url)
     if parsed.get_backend_name() != "sqlite":
         raise ValueError("Local store admission requires SQLite targets")
     if parsed.database in (None, ":memory:"):
+        require_sqlite_filename(parsed)
         return None
     assert parsed.database is not None
     if parsed.database.startswith("file:") or parsed.query:
