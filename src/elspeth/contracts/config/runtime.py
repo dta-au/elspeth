@@ -400,7 +400,7 @@ class ResolvedServiceRateLimit:
     limiter_wait_seconds: float | None
 
     @classmethod
-    def resolve(
+    def from_overrides(
         cls, entry: ServiceRateLimitSettingsProtocol | None, default_rpm: int, default_wait: float | None
     ) -> "ResolvedServiceRateLimit":
         return cls(
@@ -452,7 +452,7 @@ class RuntimeRateLimitConfig:
 
     def get_service_config(self, service_name: str) -> ResolvedServiceRateLimit:
         """Resolve rate and wait cap independently."""
-        return ResolvedServiceRateLimit.resolve(
+        return ResolvedServiceRateLimit.from_overrides(
             self.services.get(service_name), self.default_requests_per_minute, self.default_limiter_wait_seconds
         )
 
