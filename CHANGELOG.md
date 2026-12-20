@@ -101,6 +101,7 @@ or an image.
   project on a host whose newest interpreter is newer.
 - `elspeth-lints check` no longer accepts `--rule-set`. The option was parsed but had no effect; remove it from any
   command line that passes it (passing it is now a usage error, exit 2). Rule selection is unchanged: `--rules`.
+- A stored planner contract card written by a 0.8.21 release candidate is refused; start a new session.
 
 ### Changed
 
@@ -142,6 +143,12 @@ or an image.
   hold.
 - The Azure Container Apps acceptance checks accept only PostgreSQL database URLs, and report an invalid URL by its
   variable name.
+- Composer: a targeted plugin-schema read always returns the compact planner contract, and repair feedback no longer
+  resends a contract already delivered in the same request.
+
+### Removed
+
+- Composer: the never-emitted plugin-schema projection-failure and closed provider-discovery responses.
 
 ### Fixed
 
@@ -195,6 +202,21 @@ or an image.
 - Scripts: the full-suite release gate quotes the interpreter, checkout and run-directory paths in its stage commands,
   so a checkout whose path holds spaces or shell pattern characters runs every stage with its own interpreter instead
   of failing or matching another checkout's.
+- The LLM-audit messages view now shows stored END advisor review passes that made three provider attempts (a
+  size resend after two ordinary attempts). The view's accepted values now come from the same definitions the
+  pass record and response schema use.
+- Composer: the Composer asks the model again, up to twice, when its reply is malformed (a duplicate call ID, invalid
+  arguments or an unusable control call), instead of ending the turn at once.
+- Composer: on an escape-hatch turn, a refused admission (a credential in the model's reply, an invalid thinking
+  state, or a refused chargeable admission) is reported as that refusal instead of as an exhausted repair budget.
+- Composer: persisted tool responses keep the error codes `connection_label_invalid` and `contract_probe_failed` in
+  their audit records; both codes are now registered with planner guidance.
+- Composer: the plugin-schema tool's description names the keys of both result shapes the planner receives; one
+  field kept for server-side bookkeeping is declared untaught.
+- The release images now ship the Apache-2.0 licence text of the bundled `tokenizers` 0.22.2 dependency, whose
+  installed package carries none, at `/usr/share/doc/elspeth/third-party/tokenizers-0.22.2/LICENSE` (root-owned,
+  read-only). A test binds the shipped text to its recorded version and digest, and the release workflow checks the
+  text, its owner and mode inside each built image before publishing.
 
 ### Dependencies
 
