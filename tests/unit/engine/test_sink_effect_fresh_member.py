@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import replace
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import httpx
 import pytest
 
 from elspeth.contracts import NodeType, TerminalOutcome, TerminalPath
+from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.sink_effect_http import (
     SinkEffectHTTPBindContext,
@@ -28,23 +34,28 @@ from elspeth.contracts.sink_effects import (
     SinkEffectReconcileResult,
     SinkEffectState,
 )
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.sink_effect_attempt_results import decode_sink_effect_returned_result
 from elspeth.core.landscape.execution.sink_effect_identity import resolve_sink_effect_members
+from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
     SinkEffectExecutionRequest,
     SinkEffectExecutionSeam,
     SinkEffectInjectedFault,
     SinkEffectUnknownError,
+    _SinkEffectLeaseHeartbeat,
 )
 from elspeth.plugins.infrastructure.clients.dataverse import DataversePageResponse
 from elspeth.plugins.sinks.dataverse import DataverseSink
 from elspeth.plugins.sinks.power_automate import PowerAutomateSink
 from tests.fixtures.base_classes import inject_write_failure
-from tests.fixtures.landscape import RecorderSetup, make_landscape_db, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import RecorderSetup, expire_sink_effect_lease, make_landscape_db, make_recorder_with_run, register_test_node
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_request
+from tests.unit.plugins.infrastructure.clients.test_dataverse_client import MockTransport, _make_ssrf_safe
 from tests.unit.plugins.sinks import test_dataverse_sink as dataverse
 from tests.unit.plugins.sinks import test_power_automate_sink as power_automate
+from tests.unit.plugins.sources.test_dataverse_source import _client_secret_credential_factory
 
 _KEY = "a@example.com"
 _ROW = {"email": _KEY, "name": "New Name"}
@@ -97,19 +108,117 @@ class _TracingDataverseClient(dataverse._RecoverableDataverseClient):
         super().__init__()
         self.calls: list[tuple[str, str]] = []
 
-    def get_page(self, url: str, *, annotations: tuple[str, ...] = ()) -> DataversePageResponse:
+    def get_page(self, url: str, *, annotations: tuple[str, ...] = (), before_send: Callable[[], None]) -> DataversePageResponse:
         self.calls.append(("get", self._key(url)))
-        return super().get_page(url, annotations=annotations)
+        return super().get_page(url, annotations=annotations, before_send=before_send)
 
-    def upsert(self, url: str, body: dict[str, object]) -> DataversePageResponse:
+    def upsert(self, url: str, body: dict[str, object], *, before_send: Callable[[], None]) -> DataversePageResponse:
         self.calls.append(("upsert", self._key(url)))
-        return super().upsert(url, body)
+        return super().upsert(url, body, before_send=before_send)
 
 
 def _dataverse_sink(monkeypatch: pytest.MonkeyPatch, client: _TracingDataverseClient) -> DataverseSink:
     sink = inject_write_failure(DataverseSink(dataverse._config()))
     monkeypatch.setattr(sink, "_client", client)
     return sink
+
+
+@pytest.mark.parametrize(
+    ("prior", "target", "takeover"),
+    [
+        pytest.param((), "GET", "grant", id="fresh-lookup"),
+        pytest.param((404,), "PATCH", "grant", id="commit"),
+        pytest.param((404, 204), "GET", "grant", id="recovery-lookup"),
+        pytest.param((503,), "GET", "grant", id="throttled-lookup"),
+        pytest.param((404, 429), "PATCH", "grant", id="throttled-commit"),
+        pytest.param((404,), "PATCH", "pin", id="after-admission"),
+        pytest.param((), "GET", "queued", id="queued-lookup"),
+        pytest.param((404,), "PATCH", "queued", id="queued-commit"),
+    ],
+)
+def test_dataverse_member_checks_lease_before_every_send(
+    setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch, prior: tuple[int, ...], target: str, takeover: str
+) -> None:
+    """A replacement worker takes the real lease while the old callback is active."""
+    sink = inject_write_failure(DataverseSink(dataverse._config()))
+    request = _request(setup, sink.name, dict(_ROW))
+    effects = setup.execution.sink_effects
+    transport = MockTransport([httpx.Response(status) for status in prior])
+    transport.add_response(httpx.Response(404 if target == "GET" else 204))
+    queued = threading.Event()
+    interrupted = False
+
+    def replace_owner() -> None:
+        (effect,) = effects.get_effects_for_run(setup.run_id)
+        expire_sink_effect_lease(setup.db.engine, effect.effect_id)
+        lease = effects.takeover_expired(
+            effect.effect_id, owner="replacement", ttl=timedelta(minutes=5), coordination_token=setup.coordination_token
+        )
+        assert lease.generation == effect.generation + 1
+
+    if takeover == "queued":
+        # Schedule the real renewal only after the waiter loses its lease.
+        run_heartbeat = _SinkEffectLeaseHeartbeat._run
+
+        def renew_after_takeover(heartbeat: _SinkEffectLeaseHeartbeat, coordination_token: CoordinationToken) -> None:
+            while not queued.is_set():
+                if heartbeat._stop_event.wait(0.005):
+                    return
+            heartbeat._interval_seconds = 0.001
+            run_heartbeat(heartbeat, coordination_token)
+
+        monkeypatch.setattr(_SinkEffectLeaseHeartbeat, "_run", renew_after_takeover)
+
+    def acquire(*, shutdown_event: threading.Event | None = None) -> None:
+        nonlocal interrupted
+        if len(transport.requests) != len(prior) or takeover == "pin":
+            return
+        replace_owner()
+        if takeover == "queued":
+            queued.set()
+            if shutdown_event is not None and shutdown_event.wait(5):
+                interrupted = True
+                raise InterruptedError("heartbeat lost during admission")
+
+    def pin(url: str) -> SSRFSafeRequest:
+        if len(transport.requests) == len(prior) and takeover == "pin":
+            replace_owner()
+        return _make_ssrf_safe(url)
+
+    def lose_response(seam: SinkEffectExecutionSeam) -> None:
+        if seam is SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN:
+            raise SinkEffectInjectedFault(seam)
+
+    lifecycle = dataverse._make_lifecycle_context_double(run_id=setup.run_id)
+    lifecycle.rate_limit_registry = SimpleNamespace(get_limiter=lambda service: SimpleNamespace(acquire=acquire))
+    with patch("azure.identity.ClientSecretCredential", new=_client_secret_credential_factory):
+        sink.on_start(lifecycle)
+    try:
+        assert sink._client is not None
+        sink._client._client.close()
+        sink._client._client = httpx.Client(transport=transport)
+        monkeypatch.setattr(sink._client, "_validate_url_ssrf", pin)
+        monkeypatch.setattr("elspeth.plugins.infrastructure.clients.dataverse.time", SimpleNamespace(sleep=lambda seconds: None))
+        coordinator = SinkEffectCoordinator(
+            factory=setup.factory,
+            worker_id="original",
+            lease_ttl=timedelta(minutes=5),
+            coordination_token=setup.coordination_token,
+            fault_hook=lose_response,
+        )
+        if prior == (404, 204):
+            with pytest.raises(SinkEffectInjectedFault):
+                coordinator.execute(request, sink)
+        with pytest.raises(LandscapeRecordError, match="stale"):
+            coordinator.execute(request, sink)
+        assert interrupted is (takeover == "queued")
+        assert len(transport.requests) == len(prior)
+        attempt = effects.get_attempts_for_run(setup.run_id)[-1]
+        assert attempt.action is (SinkEffectAttemptAction.COMMIT if target == "PATCH" else SinkEffectAttemptAction.RECONCILE)
+        assert attempt.state is SinkEffectAttemptState.INTENT
+        assert not sink._get_diversions()
+    finally:
+        sink.close()
 
 
 @pytest.mark.parametrize(
@@ -176,8 +285,8 @@ def test_fresh_dataverse_member_with_exact_record_finalizes_without_patch(setup:
 
 
 class _AmbiguousDataverseClient(_TracingDataverseClient):
-    def get_page(self, url: str, *, annotations: tuple[str, ...] = ()) -> DataversePageResponse:
-        page = super().get_page(url, annotations=annotations)
+    def get_page(self, url: str, *, annotations: tuple[str, ...] = (), before_send: Callable[[], None]) -> DataversePageResponse:
+        page = super().get_page(url, annotations=annotations, before_send=before_send)
         return replace(page, rows=[*page.rows, *page.rows])
 
 
@@ -375,12 +484,13 @@ class _LookupFailsOnceClient(_TracingDataverseClient):
         super().__init__()
         self.fail_next_lookup = True
 
-    def get_page(self, url: str, *, annotations: tuple[str, ...] = ()) -> DataversePageResponse:
+    def get_page(self, url: str, *, annotations: tuple[str, ...] = (), before_send: Callable[[], None]) -> DataversePageResponse:
         if self.fail_next_lookup:
+            before_send()
             self.fail_next_lookup = False
             self.calls.append(("get", self._key(url)))
             raise _LookupInterruptedError("lookup interrupted before it returned")
-        return super().get_page(url, annotations=annotations)
+        return super().get_page(url, annotations=annotations, before_send=before_send)
 
 
 def test_dataverse_member_stays_fresh_after_a_lost_fresh_reconcile(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:

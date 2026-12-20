@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -318,18 +317,11 @@ def test_get_http_client_builds_real_client_with_header_and_cap() -> None:
 # ── LRO fake-client harness ────────────────────────────────────────────────
 
 
-class _Resp:
+class _Resp(httpx.Response):
     def __init__(self, status_code: int, *, headers: dict[str, str] | None = None, body: dict[str, Any] | None = None) -> None:
-        self.status_code = status_code
-        self.headers = httpx.Headers(headers or {})
-        self._body = body if body is not None else {}
-        self.text = json.dumps(self._body)
-        self.content = self.text.encode()
-
-    def raise_for_status(self) -> None:
-        if self.status_code >= 400:
-            request = httpx.Request("GET", "https://x")
-            raise httpx.HTTPStatusError("err", request=request, response=httpx.Response(self.status_code, request=request))
+        super().__init__(
+            status_code, headers=headers, content=json.dumps(body if body is not None else {}), request=httpx.Request("GET", OP)
+        )
 
 
 class _FakeClient:
@@ -572,7 +564,7 @@ def test_poll_deadline_expired_before_get_does_not_accept_success() -> None:
             token_id=None,
             ctx=make_context(),
             retry_after=None,
-            started_at=time.monotonic() - 2,
+            elapsed=lambda: 2.0,
         )
     finally:
         with t._http_clients_lock:
@@ -598,7 +590,7 @@ def test_poll_deadline_expired_during_get_does_not_accept_success(monkeypatch: p
     ctx = make_context()
     monkeypatch.setattr(analyze_lro_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     try:
-        result = _poll_or_failure(t, OP, "s1", token_id=None, ctx=ctx, retry_after=None, started_at=0.0)
+        result = _poll_or_failure(t, OP, "s1", token_id=None, ctx=ctx, retry_after=None, elapsed=lambda: clock[0])
     finally:
         with t._http_clients_lock:
             t._http_clients.pop("s1", None)
@@ -627,7 +619,7 @@ def test_first_poll_waits_for_interval_or_retry_after(
     monkeypatch.setattr(analyze_lro_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(t._shutdown, "wait", wait)
     try:
-        result = _poll_or_failure(t, OP, "s1", token_id=None, ctx=make_context(), retry_after=retry_after, started_at=0.0)
+        result = _poll_or_failure(t, OP, "s1", token_id=None, ctx=make_context(), retry_after=retry_after, elapsed=lambda: clock[0])
     finally:
         with t._http_clients_lock:
             t._http_clients.pop("s1", None)
@@ -655,12 +647,8 @@ def test_malformed_missing_analyze_result() -> None:
 def test_malformed_invalid_json() -> None:
     t = _t_for_lro()
 
-    class _BadJson(_Resp):
-        def __init__(self) -> None:
-            super().__init__(200, body={})
-            self.text = "{not json"
-
-    result = _run_with_fake(t, _FakeClient(_post_202(), [_BadJson()]))
+    invalid = httpx.Response(200, text="{not json", request=httpx.Request("GET", OP))
+    result = _run_with_fake(t, _FakeClient(_post_202(), [invalid]))
     assert result.reason["reason"] == "malformed_response"
     assert result.reason["error_type"] == "invalid_json"
 
@@ -977,19 +965,10 @@ def test_terminal_non_success_statuses_are_analysis_failed(body: dict[str, Any],
 # ── Bounded Azure error codes on rejected calls ────────────────────────────
 
 
-class _ErrResp(_Resp):
-    """A non-2xx response whose raise_for_status carries the real body and headers."""
-
-    def raise_for_status(self) -> None:
-        request = httpx.Request("POST", "https://x")
-        response = httpx.Response(self.status_code, request=request, headers=self.headers, text=self.text)
-        raise httpx.HTTPStatusError("err", request=request, response=response)
-
-
 def test_submit_rejection_carries_bounded_azure_codes_not_message() -> None:
     t = _t_for_lro()
     body = {"error": {"code": "InvalidRequest", "message": "secret detail", "innererror": {"code": "InvalidContentSourceFormat"}}}
-    result = _run_with_fake(t, _FakeClient(_ErrResp(400, body=body), []))
+    result = _run_with_fake(t, _FakeClient(_Resp(400, body=body), []))
     assert result.reason == {
         "reason": "api_error",
         "error_type": "submit_rejected",
@@ -1002,8 +981,7 @@ def test_submit_rejection_carries_bounded_azure_codes_not_message() -> None:
 
 def test_submit_rejection_without_a_parseable_envelope_has_no_cause() -> None:
     t = _t_for_lro()
-    resp = _ErrResp(401)
-    resp.text = "<html>denied</html>"
+    resp = httpx.Response(401, text="<html>denied</html>", request=httpx.Request("POST", _ENDPOINT))
     result = _run_with_fake(t, _FakeClient(resp, []))
     assert result.reason == {"reason": "api_error", "error_type": "submit_rejected", "status_code": 401}
 
@@ -1029,7 +1007,7 @@ def test_capacity_retry_honours_retry_after(monkeypatch: pytest.MonkeyPatch) -> 
     t = _t_for_lro(poll_interval_seconds=1.0)
     waits = _clocked(monkeypatch, t)
     fake = _FakeClient(
-        [_ErrResp(429, headers={"retry-after": "7"}), _post_202()],
+        [_Resp(429, headers={"retry-after": "7"}), _post_202()],
         [_Resp(200, body={"status": "succeeded", "analyzeResult": {"content": "ok"}})],
     )
     with t._http_clients_lock:
@@ -1046,7 +1024,7 @@ def test_capacity_retry_honours_retry_after(monkeypatch: pytest.MonkeyPatch) -> 
 def test_capacity_retry_after_beyond_the_budget_fails_without_sleeping(monkeypatch: pytest.MonkeyPatch) -> None:
     t = _t_for_lro(max_capacity_retry_seconds=5)
     waits = _clocked(monkeypatch, t)
-    fake = _FakeClient([_ErrResp(503, headers={"retry-after": "3600"})], [])
+    fake = _FakeClient([_Resp(503, headers={"retry-after": "3600"})], [])
     with t._http_clients_lock:
         t._http_clients["s1"] = fake
     try:
@@ -1237,7 +1215,7 @@ def test_late_poll_capacity_response_still_gets_its_retries(monkeypatch: pytest.
     _clocked(monkeypatch, t)
     fake = _FakeClient(
         _post_202(),
-        [_ErrResp(429), _Resp(200, body={"status": "succeeded", "analyzeResult": {"content": "late but fine"}})],
+        [_Resp(429), _Resp(200, body={"status": "succeeded", "analyzeResult": {"content": "late but fine"}})],
     )
     result = _run_clocked(t, fake)
     # The first poll happens at t=400s, past the old row-wide 300s capacity anchor.

@@ -107,17 +107,24 @@ indexed keys for replaying private Composer evidence. It retains the Composer
 tool effect receipt table introduced in epoch 80. ELSPETH refuses Sessions
 stores from earlier releases on open. It also refuses epoch-80 stores from
 earlier 0.8.21 builds. Preserve the old store and provision a new epoch-81
-Sessions store. There is no migration. Landscape remains at epoch 51. A 0.8.20
-Landscape store is refused on open until the index
-statements its refusal names have been run (the release notes list them), and
-a store created or upgraded by 0.8.21 is refused by earlier releases. Resuming
+Sessions store. There is no migration.
+
+ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
+Preserve the old Landscape store and provision a new epoch-52 Landscape store.
+Finish pending audit exports with the earlier application and retain it to
+verify existing bundles. New exports use `audit-export-v4` and record the run's
+rate limit policy and each call's wait separately from provider latency.
+See [Rate Limit Settings](docs/reference/configuration.md#rate-limit-settings)
+to bound waits or override an inherited service rate.
+
+Earlier releases refuse stores created by 0.8.21. Resuming
 a run across a release is not supported; finish or abandon interrupted runs
 before upgrading. Upgrading from 0.8.19 or earlier means applying the 0.8.20
 and 0.8.19 upgrade notes first; the upgrading section below lists what each
 earlier release requires. There is no
 backwards compatibility before 1.0; 1.0 will carry full backwards
-compatibility. Apart from the index statements in the release notes, this
-release authorizes no in-place migration, reset or downgrade. Package metadata
+compatibility. This release authorizes no in-place migration, reset or
+downgrade. Package metadata
 is 0.8.21; the package version alone does not establish qualification or image
 publication. Automatic image publication from main is held; verify the release
 tag and image digest before installing a published image.

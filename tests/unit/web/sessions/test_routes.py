@@ -38,6 +38,7 @@ from elspeth.contracts.enums import CreationModality, TerminalOutcome, TerminalP
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import (
@@ -3955,6 +3956,7 @@ def _insert_discard_audit_records(settings: WebSettings, run_id: str) -> None:
                 completed_at=now,
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="test",
                 status="completed",
                 openrouter_catalog_sha256="0" * 64,

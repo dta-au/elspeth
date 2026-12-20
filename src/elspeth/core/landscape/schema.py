@@ -484,7 +484,9 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #   51 → run_prompt_inputs records the exact approved prompt-file identities
 #        and bytes admitted for a Web run in the runs-row transaction, with
 #        a run foreign key, before its first provider call.
-SQLITE_SCHEMA_EPOCH = 51
+#   52 → calls records limiter wait separately from provider latency.
+#        runs records the effective rate limit policy at startup.
+SQLITE_SCHEMA_EPOCH = 52
 
 schema_identity_table = create_schema_identity_table(metadata)
 
@@ -543,6 +545,7 @@ runs_table = Table(
     Column("completed_at", DateTime(timezone=True)),
     Column("config_hash", String(64), nullable=False),
     Column("settings_json", Text, nullable=False),
+    Column("rate_limit_policy_json", Text, nullable=False),
     Column("run_mode", String(16), nullable=False, server_default="live"),
     Column("replay_from_run_id", String(64), ForeignKey("runs.run_id"), nullable=True),
     Column("reproducibility_grade", String(32)),
@@ -2437,6 +2440,8 @@ calls_table = Table(
     CheckConstraint("reasoning_tokens >= 0", name="calls_reasoning_tokens_nonnegative"),
     Column("error_json", Text),
     Column("latency_ms", Float),
+    Column("limiter_wait_ms", Float, nullable=True),
+    CheckConstraint("limiter_wait_ms IS NULL OR limiter_wait_ms >= 0", name="calls_limiter_wait_nonnegative"),
     Column("created_at", DateTime(timezone=True), nullable=False),
     # XOR constraint: exactly one parent (state OR operation)
     CheckConstraint(

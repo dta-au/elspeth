@@ -50,7 +50,6 @@ from elspeth.contracts.export_records import (
     AuthEventExportRecord,
     BatchExportRecord,
     BatchMemberExportRecord,
-    CallExportRecord,
     CallVerificationExportRecord,
     CollectorGroupFailureExportRecord,
     EdgeExportRecord,
@@ -78,6 +77,7 @@ from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.export_mappers import (
     artifact_to_export_record,
+    call_to_export_record,
     node_state_to_export_record,
     sink_effect_attempt_to_export_record,
     sink_effect_member_to_export_record,
@@ -703,6 +703,7 @@ class LandscapeExporter:
             "auth_provider_type": attribution[1] if attribution is not None else None,
             # Full resolved settings for audit trail portability (not just hash)
             "settings": self._parse_tier1_json(run.settings_json, "settings_json", f"run {run_id}"),
+            "rate_limit_policy": self._parse_tier1_json(run.rate_limit_policy_json, "rate_limit_policy_json", f"run {run_id}"),
             "reproducibility_grade": run.reproducibility_grade.value if run.reproducibility_grade is not None else None,
         }
         yield run_record
@@ -863,30 +864,7 @@ class LandscapeExporter:
             # avoids defaultdict inflating itself with a throwaway empty list
             # for every operation that has no calls.
             for call in op_calls_by_operation[operation.operation_id] if operation.operation_id in op_calls_by_operation else ():
-                op_call_record: CallExportRecord = {
-                    "record_type": "call",
-                    "run_id": run_id,
-                    "call_id": call.call_id,
-                    "state_id": None,  # Operation calls don't have state_id
-                    "operation_id": call.operation_id,
-                    "call_index": call.call_index,
-                    "call_type": call.call_type.value,
-                    "status": call.status.value,
-                    "request_hash": call.request_hash,
-                    "response_hash": call.response_hash,
-                    "approved_prompt_artifact_hash": call.approved_prompt_artifact_hash,
-                    "prompt_tokens": call.prompt_tokens,
-                    "completion_tokens": call.completion_tokens,
-                    "cached_prompt_tokens": call.cached_prompt_tokens,
-                    "reasoning_tokens": call.reasoning_tokens,
-                    "returned_model": call.returned_model,
-                    "latency_ms": call.latency_ms,
-                    "request_ref": call.request_ref,
-                    "response_ref": call.response_ref,
-                    "error_json": call.error_json,
-                    "created_at": call.created_at.isoformat() if call.created_at else None,
-                }
-                yield op_call_record
+                yield call_to_export_record(run_id, call)
 
         yield from self._iter_sink_effect_records(run_id)
 
@@ -1213,30 +1191,7 @@ class LandscapeExporter:
                     # trips R1) avoids defaultdict inflating itself with a
                     # throwaway empty list for every state that has no calls.
                     for call in calls_by_state[state.state_id] if state.state_id in calls_by_state else ():
-                        state_call_record: CallExportRecord = {
-                            "record_type": "call",
-                            "run_id": run_id,
-                            "call_id": call.call_id,
-                            "state_id": call.state_id,
-                            "operation_id": None,  # State calls don't have operation_id
-                            "call_index": call.call_index,
-                            "call_type": call.call_type.value,
-                            "status": call.status.value,
-                            "request_hash": call.request_hash,
-                            "response_hash": call.response_hash,
-                            "approved_prompt_artifact_hash": call.approved_prompt_artifact_hash,
-                            "prompt_tokens": call.prompt_tokens,
-                            "completion_tokens": call.completion_tokens,
-                            "cached_prompt_tokens": call.cached_prompt_tokens,
-                            "reasoning_tokens": call.reasoning_tokens,
-                            "returned_model": call.returned_model,
-                            "latency_ms": call.latency_ms,
-                            "request_ref": call.request_ref,
-                            "response_ref": call.response_ref,
-                            "error_json": call.error_json,
-                            "created_at": call.created_at.isoformat() if call.created_at else None,
-                        }
-                        yield state_call_record
+                        yield call_to_export_record(run_id, call)
 
     def _iter_batch_and_artifact_records(self, run_id: str) -> Iterator[ExportRecord]:
         """Yield batch, batch_member, and artifact records for the run."""

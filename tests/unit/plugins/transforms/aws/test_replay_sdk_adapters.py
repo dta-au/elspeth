@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -14,9 +15,9 @@ from elspeth.contracts import CallStatus, RunMode
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.plugins.transforms.aws.guardrails_client import BedrockGuardrailsClient
+from elspeth.plugins.transforms.aws.guardrails_client import BedrockGuardrailsClient, GuardrailResponseError
 from elspeth.plugins.transforms.aws.replay_sdk import DeferredAWSClient, ReplayOnlySDK
-from elspeth.plugins.transforms.aws.textract_bucket_region import HeadBucketClient
+from elspeth.plugins.transforms.aws.textract_bucket_region import BucketRegionUnverifiedError, HeadBucketClient
 from elspeth.plugins.transforms.aws.textract_client import TextractClient, TextractInlineClient, TextractServiceError
 
 
@@ -202,8 +203,10 @@ def test_textract_inline_replay_returns_exact_semantic_payload() -> None:
     assert len(recorder.calls) == 1
 
 
-def test_s3_region_replay_returns_proof_without_sdk_dispatch() -> None:
+@pytest.mark.parametrize(("latency", "wait"), [(None, None), (0.0, 0.0), (1.75, 4.5)])
+def test_s3_region_replay_returns_proof_without_sdk_dispatch(latency: float | None, wait: float | None) -> None:
     recorder = Recorder()
+    events: list[Any] = []
     session = Session(
         _evidence(
             {
@@ -217,12 +220,13 @@ def test_s3_region_replay_returns_proof_without_sdk_dispatch() -> None:
             }
         )
     )
+    session.evidence = replace(session.evidence, latency_ms=latency, limiter_wait_ms=wait)
     client = HeadBucketClient(
         **mock_item_audit_authority("run-1"),
         execution=recorder,
         state_id="state-1",
         run_id="run-1",
-        telemetry_emit=lambda _event: None,
+        telemetry_emit=events.append,
         region="ap-southeast-2",
         sdk_client=ReplayOnlySDK(),
         call_mode_session=session,
@@ -230,10 +234,14 @@ def test_s3_region_replay_returns_proof_without_sdk_dispatch() -> None:
     proof = client.verify_bucket_region("docs")
     assert proof.region == "ap-southeast-2"
     assert recorder.calls[0]["source_call_id"] == "source-call"
+    assert recorder.calls[0]["latency_ms"] == events[0].latency_ms == latency
+    assert recorder.calls[0]["limiter_wait_ms"] == events[0].limiter_wait_ms == wait
 
 
-def test_guardrail_replay_uses_source_run_target_identity_and_restores_request_id() -> None:
+@pytest.mark.parametrize(("latency", "wait"), [(None, None), (0.0, 0.0), (1.75, 4.5)])
+def test_guardrail_replay_uses_source_run_target_identity_and_restores_request_id(latency: float | None, wait: float | None) -> None:
     recorder = Recorder()
+    events: list[Any] = []
     session = Session(
         _evidence(
             {
@@ -256,12 +264,13 @@ def test_guardrail_replay_uses_source_run_target_identity_and_restores_request_i
             }
         )
     )
+    session.evidence = replace(session.evidence, latency_ms=latency, limiter_wait_ms=wait)
     client = BedrockGuardrailsClient(
         **mock_item_audit_authority("run-1"),
         execution=recorder,
         state_id="state-1",
         run_id="run-1",
-        telemetry_emit=lambda _event: None,
+        telemetry_emit=events.append,
         guardrail_identifier="guardrail",
         guardrail_version="1",
         region="us-east-1",
@@ -272,6 +281,8 @@ def test_guardrail_replay_uses_source_run_target_identity_and_restores_request_i
     )
     decision = client.apply_guardrail(text="private text", source="INPUT", required_filters=("PROMPT_ATTACK",))
     assert decision.request_id == "provider-request"
+    assert recorder.calls[0]["latency_ms"] == events[0].latency_ms == latency
+    assert recorder.calls[0]["limiter_wait_ms"] == events[0].limiter_wait_ms == wait
     assert session.requests[0]["request_data"]["target_fingerprint"] != recorder.calls[0]["request_data"].to_dict()["target_fingerprint"]
     assert "private text" not in repr(recorder.calls)
 
@@ -440,6 +451,51 @@ def test_guardrail_verify_compares_source_target_without_auditing_private_text()
     )
     assert session.verifications[0]["current_call_id"] == "new-1"
     assert "private text" not in repr(recorder.calls)
+
+
+@pytest.mark.parametrize("operation", ["s3", "bedrock"])
+def test_provider_latency_ends_before_local_validation(operation: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    elapsed = 0.0
+    monkeypatch.setattr("time.perf_counter", lambda: elapsed)
+
+    class SlowResponse(dict[str, object]):
+        def __iter__(self) -> Iterator[str]:
+            nonlocal elapsed
+            elapsed += 1
+            return super().__iter__()
+
+    def respond(**_kwargs: object) -> SlowResponse:
+        nonlocal elapsed
+        elapsed += 0.125
+        return SlowResponse(unexpected=True)
+
+    recorder = Recorder()
+    events: list[Any] = []
+    common = {
+        **mock_item_audit_authority("run-1"),
+        "execution": recorder,
+        "state_id": "state-1",
+        "run_id": "run-1",
+        "telemetry_emit": events.append,
+        "region": "us-east-1",
+    }
+    if operation == "s3":
+        s3 = HeadBucketClient(**common, sdk_client=SimpleNamespace(head_bucket=respond))
+        with pytest.raises(BucketRegionUnverifiedError):
+            s3.verify_bucket_region("docs")
+    else:
+        guardrail = BedrockGuardrailsClient(
+            **common,
+            guardrail_identifier="guardrail",
+            guardrail_version="1",
+            audit_salt=b"current-run-key-current-run-key-01",
+            sdk_client=SimpleNamespace(apply_guardrail=respond),
+        )
+        with pytest.raises(GuardrailResponseError):
+            guardrail.apply_guardrail(text="private text", source="INPUT", required_filters=("PROMPT_ATTACK",))
+    assert elapsed > 1
+    assert recorder.calls[0]["latency_ms"] == events[0].latency_ms == 125.0
+    assert recorder.calls[0]["limiter_wait_ms"] is events[0].limiter_wait_ms is None
 
 
 @pytest.mark.parametrize("admission_message", ["missing source call", "ambiguous source call"])

@@ -13,6 +13,7 @@ from elspeth.contracts.audit import Checkpoint
 from elspeth.contracts.barrier_scalars import BarrierScalars
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.freeze import require_int
+from elspeth.contracts.rate_limit import RateLimitPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +64,7 @@ class ResumeRefusalCause(StrEnum):
     CHECKPOINT_FORMAT_INCOMPATIBLE = "checkpoint_format_incompatible"
     CHECKPOINT_TOPOLOGY_CHANGED = "checkpoint_topology_changed"
     CANONICAL_VERSION_CHANGED = "canonical_version_changed"
+    RATE_LIMIT_POLICY_CHANGED = "rate_limit_policy_changed"
     PLUGIN_IMPLEMENTATION_CHANGED = "plugin_implementation_changed"
     FIRST_EFFECT_BOUNDARY_CROSSED = "first_effect_boundary_crossed"
     TERMINAL_STATUS_CHANGED = "terminal_status_changed"
@@ -93,6 +95,19 @@ class ResumeCheck:
             raise ValueError("can_resume=True must not have a cause")
         if not self.can_resume and not isinstance(self.cause, ResumeRefusalCause):
             raise ValueError("can_resume=False must have a ResumeRefusalCause")
+
+
+def check_stored_rate_limit_policy(recorded_json: str, policy: RateLimitPolicy) -> ResumeCheck:
+    """Resume and follower admission must preserve the run's injected operator policy."""
+    if recorded_json == policy.to_json():
+        return ResumeCheck(can_resume=True)
+    # The admission transaction reads a raw column. Corruption is distinct from operator drift.
+    RateLimitPolicy.from_json(recorded_json)
+    return ResumeCheck(
+        can_resume=False,
+        reason="The rate limit policy differs from the run header. Restore the original rate limits before continuing.",
+        cause=ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED,
+    )
 
 
 def check_stored_run_mode_resumable(run_id: str, mode: RunMode) -> ResumeCheck:

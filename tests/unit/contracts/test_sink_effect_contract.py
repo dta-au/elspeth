@@ -239,7 +239,7 @@ def _export_input(
         "signer_key_id": signer_key_id,
         "record_count": chunk_record_count,
         "total_bytes": len(chunk_bytes),
-        "serialization_version": "audit-export-v3",
+        "serialization_version": "audit-export-v4",
         "exported_at": "2026-07-16T01:02:03.456789Z",
         "source_completed_at": "2026-07-16T01:02:03.456789Z",
         "source_status": "completed",
@@ -266,7 +266,7 @@ def _export_input(
         registry_key_hash=registry_key_hash,
         manifest_hash=manifest_hash,
         snapshot_hash=snapshot_hash,
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         export_format=AuditExportFormat.JSON,
         signing_mode=signing_mode,
         signer_key_id=signer_key_id,
@@ -464,7 +464,7 @@ def test_sink_effect_protocol_has_independent_kind_capability_and_exact_methods(
         ),
         (SinkEffectCommitResult, ("descriptor", "evidence", "accepted_ordinals", "diverted_ordinals")),
         (SinkEffectReconcileResult, ("kind", "descriptor", "evidence", "accepted_ordinals", "diverted_ordinals")),
-        (RestrictedSinkEffectContext, ("run_id", "run_started_at", "operation_id", "sink_node_id", "http_post")),
+        (RestrictedSinkEffectContext, ("run_id", "run_started_at", "operation_id", "sink_node_id", "http_post", "before_send")),
     ],
 )
 def test_public_value_objects_have_exact_field_shapes(record_type: type[object], expected_fields: tuple[str, ...]) -> None:
@@ -713,7 +713,7 @@ def _unsigned_manifest_binding_and_descriptor() -> tuple[_AuditExportReaderBindi
         signer_key_id="UNSIGNED",
         record_count=1,
         total_bytes=10,
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         exported_at="2026-07-16T01:02:03.456789Z",
         source_completed_at="2026-07-16T01:02:03.456789Z",
         source_status="completed",
@@ -1082,9 +1082,10 @@ def test_export_input_is_dense_bounded_exact_and_has_no_pipeline_fields() -> Non
 def test_audit_export_reader_binds_exact_serialization_version() -> None:
     export_input = _export_input()
 
-    assert replace(export_input, serialization_version="audit-export-v3").serialization_version == "audit-export-v3"
-    with pytest.raises(ValueError, match=r"serialization_version|reader binding"):
-        replace(export_input, serialization_version="audit-export-v2")
+    assert replace(export_input, serialization_version="audit-export-v4").serialization_version == "audit-export-v4"
+    for previous in ("audit-export-v2", "audit-export-v3"):
+        with pytest.raises(ValueError, match=r"serialization_version|reader binding"):
+            replace(export_input, serialization_version=previous)
 
 
 def test_chunk_and_manifest_references_must_match_exact_lowercase_hashes() -> None:

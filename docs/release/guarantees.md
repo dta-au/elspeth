@@ -205,7 +205,8 @@ When a row forks to parallel paths:
 |----------|---------|
 | Request | Full payload, hash, timestamp |
 | Response | Full payload, hash, timestamp |
-| Latency | Milliseconds |
+| Latency | Provider time in milliseconds, null when unmeasured |
+| Limiter wait | Time acquiring capacity in milliseconds, null when unmeasured |
 | Status | HTTP status code or error type |
 | Provider | Service identifier |
 
@@ -215,6 +216,7 @@ When a row forks to parallel paths:
 
 LLM plugins include built-in rate limiting:
 - Configurable requests per minute (`rate_limit.default_requests_per_minute`, with per-service overrides under `rate_limit.services`)
+- Optional wait cap in seconds, with no cap by default. A refusal occurs before dispatch and follows the configured error route for transforms.
 - Automatic backoff on 429 responses
 - No silent failures from rate exhaustion
 

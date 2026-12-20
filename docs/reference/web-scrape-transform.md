@@ -43,9 +43,24 @@ HTTP(S) address in each row; `url` fixes the absolute address in the node.
 The latter is useful when many rows search the same site. Both use the same
 request-time SSRF validation and IP pinning. A fixed URL is also checked at
 config time without DNS resolution. `blob_fetch` supports the same URL choice.
-A URL containing an ASCII control character (C0 or DEL, including a trailing
-newline or tab) is refused before DNS as a `malformed_url` row error, whatever
-`allowed_origins` says; non-ASCII characters are unaffected.
+
+When either transform reads a malformed URL from `url_field`, it returns a
+non-retryable `validation_failed` row error with `cause: malformed_url`.
+The configured `on_error` route handles the row. No DNS lookup or HTTP request
+occurs for that URL. ELSPETH keeps the original value in the row.
+
+Correct the input before running those rows again.
+
+| If the input contains | How to correct it |
+| --- | --- |
+| Leading or trailing whitespace, tabs, newlines or other ASCII control characters | Remove them. |
+| A space inside a path or query value | Use `%20`. For example, write `https://example.org/annual%20report`. |
+| A backslash as a path separator | Use `/`. Encode a literal backslash in a value as `%5C`. |
+| A literal percent sign or a broken escape | Use `%25` for the percent sign, as in `?progress=75%25`. An escape must have two hexadecimal digits. |
+
+Keep existing valid escapes such as `%20` unchanged. Unicode text in a valid
+URL is accepted. For a search term supplied in its own column, `query_fields`
+handles the encoding.
 
 Set `http.allowed_origins` to restrict the initial URL and every redirect to
 the listed HTTP(S) origins. Matching uses the scheme, hostname, and effective

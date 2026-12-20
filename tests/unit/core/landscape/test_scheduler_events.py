@@ -16,6 +16,7 @@ import elspeth.core.landscape.database as database_module
 from elspeth.contracts import NodeType, TerminalOutcome, TerminalPath
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, RunMembershipLostError, SchedulerLeaseLostError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import GroupLossSpec, SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
@@ -2295,6 +2296,7 @@ def _insert_scheduler_prerequisites(engine: Tier1Engine, *, now: datetime, leade
                 started_at=now,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
                 openrouter_catalog_sha256="0" * 64,
@@ -2385,6 +2387,7 @@ def _insert_foreign_scheduler_prerequisites(engine: Tier1Engine, *, now: datetim
                 started_at=now,
                 config_hash=fake_sha256("config-foreign"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
                 openrouter_catalog_sha256="1" * 64,

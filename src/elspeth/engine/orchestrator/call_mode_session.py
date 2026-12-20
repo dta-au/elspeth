@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
+from elspeth.contracts.audit import call_has_limiter_outcome, decode_call_error, validate_call_limiter_outcome
 from elspeth.contracts.call_mode import (
     ArchivedCallRequestEvidence,
     ReplayCallEvidence,
@@ -18,9 +19,8 @@ from elspeth.contracts.call_mode import (
     VerificationDecision,
 )
 from elspeth.contracts.enums import CallStatus, CallType, NodeType, RunMode
-from elspeth.contracts.errors import AuditIntegrityError, VerificationMismatchError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, VerificationMismatchError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -45,14 +45,10 @@ def _retained_error_evidence(call: Call) -> dict[str, JsonValue] | None:
         if call.status is CallStatus.ERROR:
             raise AuditIntegrityError(f"Source error call {call.call_id} has no reconstructable error evidence")
         return None
-    message = f"Source call {call.call_id} error evidence is malformed"
     try:
-        parsed = canonical_json_loads(call.error_json)
-    except (ValueError, RecursionError) as exc:
-        raise AuditIntegrityError(message) from exc
-    if type(parsed) is not dict:
-        raise AuditIntegrityError(message)
-    return parsed
+        return decode_call_error(call.error_json)
+    except AuditIntegrityError as exc:
+        raise AuditIntegrityError(f"Source call {call.call_id} error evidence is malformed") from exc
 
 
 def _verification_response(call_type: CallType, response: Mapping[str, Any] | None, *, chat_completion_request: bool = False) -> object:
@@ -80,6 +76,14 @@ def _verification_response(call_type: CallType, response: Mapping[str, Any] | No
         if type(headers) is dict:
             comparable["headers"] = {name: value for name, value in headers.items() if name.lower() not in excluded_headers}
         transport = comparable["transport"] if "transport" in comparable else None
+        if call_type is CallType.HTTP and type(transport) is dict and "redirect_hops" in transport:
+            # The parent retains each response as well as the separate hop
+            # record. Apply the same Date policy in both copies.
+            hops = transport["redirect_hops"]
+            if type(hops) is list:
+                for hop in hops:
+                    if type(hop) is dict and "response" in hop and type(hop["response"]) is dict:
+                        hop["response"] = _verification_response(CallType.HTTP_REDIRECT, hop["response"])
         if type(transport) is dict and "headers" in transport and type(transport["headers"]) is list:
             transport["headers"] = [
                 pair
@@ -107,7 +111,7 @@ def _require_archived_dns_pin(data: Mapping[str, Any]) -> None:
         raise AuditIntegrityError("Source HTTP request has an invalid archived DNS pin") from exc
 
 
-def _mi_non_auth_request(data: Mapping[str, Any], *, before_dns: bool) -> dict[str, object]:
+def _mi_non_auth_request(data: Mapping[str, Any], *, before_dns: bool, refused_before_token: bool = False) -> dict[str, object]:
     """Preserve every HTTP request field except the rotating MI fingerprint."""
     raw_headers = data["headers"] if "headers" in data else None
     if type(raw_headers) not in (dict, MappingProxyType):
@@ -116,7 +120,10 @@ def _mi_non_auth_request(data: Mapping[str, Any], *, before_dns: bool) -> dict[s
     auth_names = [name for name in raw_headers if type(name) is str and name.lower() == "authorization"]
     if len(auth_names) > 1:
         raise AuditIntegrityError("Managed-identity HTTP request has ambiguous Authorization headers")
-    if not before_dns:
+    if refused_before_token:
+        if auth_names or "resolved_ip" in data:
+            raise AuditIntegrityError("A pre-token limiter refusal cannot contain dispatch headers or a DNS pin")
+    elif not before_dns:
         fingerprint = raw_headers[auth_names[0]] if len(auth_names) == 1 else None
         if type(fingerprint) is not str:
             raise AuditIntegrityError("Managed-identity HTTP request lacks fingerprinted Authorization")
@@ -159,7 +166,8 @@ class AuditedCallModeSession:
         self._consumed: set[str] = set()
         self._failed_decisions: set[str] = set()
         self._verify_admissions: dict[tuple[CallType, str | None, str | None, int | None], str] = {}
-        self._mi_verify_admissions: set[tuple[CallType, str | None, str | None, int]] = set()
+        self._mi_verify_admissions: dict[tuple[CallType, str | None, str | None, int], LimiterWaitExceeded | None] = {}
+        self._unsent_calls: set[str] = set()
         self._mi_preflights: dict[tuple[str | None, str | None, str], str] = {}
         self._operation_mi_preflights: dict[tuple[str, str], str] = {}
         self._source_read_scopes: dict[str, int] = {}
@@ -284,10 +292,37 @@ class AuditedCallModeSession:
             if call.status is CallStatus.ERROR and response.state not in (CallDataState.AVAILABLE, CallDataState.NEVER_STORED):
                 raise AuditIntegrityError(f"Source error call {call.call_id} has incomplete response archive")
             parsed_error = _retained_error_evidence(call)
+            if parsed_error is not None and call_has_limiter_outcome(parsed_error):
+                unsent = validate_call_limiter_outcome(
+                    call_type=call.call_type,
+                    status=call.status,
+                    error_data=parsed_error,
+                    latency_ms=call.latency_ms,
+                    limiter_wait_ms=call.limiter_wait_ms,
+                    has_response=response.state is not CallDataState.NEVER_STORED,
+                    has_provider_usage=call.call_type is CallType.LLM
+                    and any(
+                        value is not None
+                        for value in (
+                            call.prompt_tokens,
+                            call.completion_tokens,
+                            call.cached_prompt_tokens,
+                            call.reasoning_tokens,
+                            call.returned_model,
+                        )
+                    ),
+                )
+                if parsed_error["type"] == "InterruptedError":
+                    raise AuditIntegrityError(f"Source call {call.call_id} was interrupted during a limiter wait")
+                # Some SDKs have local response metadata (for example zero
+                # attempts). Only an absent response can be a pre-token read.
+                if unsent and response.state is CallDataState.NEVER_STORED:
+                    self._unsent_calls.add(call.call_id)
             if (
                 parsed_error is not None
                 and call.status is CallStatus.ERROR
                 and call.call_type is CallType.LLM
+                and call.call_id not in self._unsent_calls
                 and (
                     "category" not in parsed_error
                     or type(parsed_error["category"]) is not str
@@ -369,6 +404,7 @@ class AuditedCallModeSession:
             response_data=response.data,
             error_data=error_data,
             latency_ms=call.latency_ms,
+            limiter_wait_ms=call.limiter_wait_ms,
             token_usage=usage,
         )
         self._consumed.add(call.call_id)
@@ -696,7 +732,7 @@ class AuditedCallModeSession:
         if key in self._verify_admissions:
             raise AuditIntegrityError("Managed-identity HTTP call was already admitted")
         self._verify_admissions[key] = source_call_id
-        self._mi_verify_admissions.add(key)
+        self._mi_verify_admissions[key] = None
         return source_call_id
 
     def preflight_verify_operation_http_managed_identity(
@@ -723,7 +759,7 @@ class AuditedCallModeSession:
                 raise AuditIntegrityError(f"Source operation HTTP request {call.call_id} is unavailable")
             if "resolved_ip" in archived.data:
                 raise AuditIntegrityError("Source operation HTTP managed-identity request has unexpected DNS pin")
-            source = _mi_non_auth_request(archived.data, before_dns=False)
+            source = _mi_non_auth_request(archived.data, before_dns=False, refused_before_token=call.call_id in self._unsent_calls)
             if source == current:
                 candidates.append(ArchivedCallRequestEvidence(source_call_id=call.call_id, request_data=archived.data))
         if len(candidates) != 1:
@@ -738,6 +774,7 @@ class AuditedCallModeSession:
         current_operation_id: str,
         current_call_index: int,
         source_call_id: str,
+        limiter_refusal: LimiterWaitExceeded | None = None,
     ) -> str:
         if self._mode is not RunMode.VERIFY:
             raise AuditIntegrityError("Operation HTTP managed-identity admission requires verify mode")
@@ -757,13 +794,16 @@ class AuditedCallModeSession:
             or self._operation_mi_preflights.pop(preflight_key) != source_call_id
         ):
             raise AuditIntegrityError("Operation HTTP call has no pre-token source admission")
-        if _mi_non_auth_request(source.request_data, before_dns=False) != _mi_non_auth_request(request_data, before_dns=False):
+        if limiter_refusal is not None and not isinstance(limiter_refusal, LimiterWaitExceeded):
+            raise AuditIntegrityError("Invalid operation HTTP limiter refusal")
+        archived = _mi_non_auth_request(source.request_data, before_dns=False, refused_before_token=source_call_id in self._unsent_calls)
+        if archived != _mi_non_auth_request(request_data, before_dns=False, refused_before_token=limiter_refusal is not None):
             raise AuditIntegrityError("Operation HTTP managed-identity non-auth request fields differ")
         key = (CallType.HTTP, None, current_operation_id, current_call_index)
         if key in self._verify_admissions:
             raise AuditIntegrityError("Operation HTTP managed-identity call was already admitted")
         self._verify_admissions[key] = source_call_id
-        self._mi_verify_admissions.add(key)
+        self._mi_verify_admissions[key] = limiter_refusal
         return source_call_id
 
     def verify_call(
@@ -789,7 +829,12 @@ class AuditedCallModeSession:
         if admitted_source_call_id is None:
             raise AuditIntegrityError("Verification call reached settlement without pre-dispatch source admission")
         semantic_mi = key in self._mi_verify_admissions
-        self._mi_verify_admissions.discard(key)
+        if semantic_mi:
+            refusal = self._mi_verify_admissions.pop(key)
+            if refusal is not None and (
+                live_status is not CallStatus.ERROR or live_response_data is not None or live_error_data != refusal.to_audit_dict()
+            ):
+                raise AuditIntegrityError("Operation HTTP limiter refusal disagrees with the recorded outcome")
         call = self._factory.execution.find_call_for_current_parent(
             source_run_id=self._source_run_id,
             call_type=call_type,

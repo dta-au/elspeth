@@ -144,15 +144,16 @@ class RunContextFactory:
         artifacts: GraphArtifacts,
         payload_store: PayloadStore,
         *,
+        shutdown_event: threading.Event,
         include_source_on_start: bool = True,
         admitted_run: AdmittedRun | None = None,
         barrier_restore: BarrierJournalRestoreContext | None = None,
-        shutdown_event: threading.Event | None = None,
         coordination_token: CoordinationToken | None = None,
     ) -> RunContext:
         """Initialize run context: assign node IDs, create PluginContext, call on_start, build processor.
 
         Args:
+            shutdown_event: Active event shared by plugin execution and limiter waits.
             include_source_on_start: If True, call source.on_start(). False for resume
                 (source was fully consumed in original run).
             barrier_restore: Resume-only journal-restore inputs (F1); None on
@@ -231,7 +232,7 @@ class RunContextFactory:
             config=config.config,
             landscape=factory.plugin_audit_writer(),
             payload_store=plugin_payload_store,
-            rate_limit_registry=self._rate_limit_registry,
+            rate_limit_registry=self._rate_limit_registry.for_run(shutdown_event) if self._rate_limit_registry is not None else None,
             concurrency_config=self._concurrency_config,
             telemetry_emit=self._ceremony.emit_telemetry,
             shutdown_event=shutdown_event,

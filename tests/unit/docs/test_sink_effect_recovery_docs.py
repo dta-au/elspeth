@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from elspeth.contracts import SinkEffectReconcileKind
+from elspeth.contracts.audit_export import AUDIT_EXPORT_PORTABLE_RECORDS_NAME, AUDIT_EXPORT_SERIALIZATION_VERSION
 from elspeth.core.config import LandscapeExportSettings
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH
 
@@ -82,6 +83,16 @@ def test_runbook_uses_current_landscape_schema_epoch() -> None:
 def test_configuration_uses_current_landscape_schema_epoch() -> None:
     content = CONFIGURATION.read_text(encoding="utf-8")
     assert _configuration_current_landscape_epoch(content) == SQLITE_SCHEMA_EPOCH
+
+
+def test_export_reference_and_replay_example_use_the_current_wire_format() -> None:
+    default, _description = _export_setting_rows()["serialization_version"]
+    assert default == f"`{AUDIT_EXPORT_SERIALIZATION_VERSION}`" == "`audit-export-v4`"
+    assert LandscapeExportSettings().serialization_version == AUDIT_EXPORT_SERIALIZATION_VERSION
+    reference = CONFIGURATION.read_text(encoding="utf-8")
+    assert f"`{AUDIT_EXPORT_PORTABLE_RECORDS_NAME}`" in reference
+    replay = (ROOT / "examples/replay_verify/README.md").read_text(encoding="utf-8")
+    assert f"serialization version `{AUDIT_EXPORT_SERIALIZATION_VERSION}`" in replay
 
 
 def test_configuration_documents_live_enabled_export_requirements() -> None:

@@ -8,9 +8,10 @@ All functions accept (db, factory) as their first two parameters.
 
 from __future__ import annotations
 
-from collections import Counter
-from typing import Any
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 
+from elspeth.contracts.audit import validate_limiter_wait_ms
 from elspeth.contracts.enums import CallStatus, NodeType, RoutingMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
@@ -21,6 +22,8 @@ from elspeth.mcp.types import (
     DAGStructureReport,
     ErrorAnalysisReport,
     ErrorResult,
+    LLMPluginStats,
+    LLMSummary,
     LLMUsageReport,
     OutcomeAnalysisReport,
     PerformanceReport,
@@ -531,6 +534,29 @@ def get_error_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id: s
     }
 
 
+@dataclass(slots=True)
+class _LLMUsage:
+    """Each duration has its own population of non-null measurements."""
+
+    calls: int = 0
+    successful: int = 0
+    latency_count: int = 0
+    total_latency: float = 0.0
+    wait_count: int = 0
+    total_wait: float = 0.0
+
+    def summary(self) -> LLMSummary:
+        # Finite groups can still overflow when combined across statuses or plugins.
+        validate_limiter_wait_ms(self.total_wait)
+        return {
+            "total_calls": self.calls,
+            "total_latency_ms": self.total_latency if self.latency_count else None,
+            "avg_latency_ms": round(self.total_latency / self.latency_count, 2) if self.latency_count else None,
+            "total_limiter_wait_ms": self.total_wait if self.wait_count else None,
+            "avg_limiter_wait_ms": round(self.total_wait / self.wait_count, 2) if self.wait_count else None,
+        }
+
+
 def get_llm_usage_report(db: LandscapeDB, factory: AnalyzerRepositories, run_id: str) -> LLMUsageReport | ErrorResult:
     """Get LLM usage statistics for a run.
 
@@ -542,7 +568,7 @@ def get_llm_usage_report(db: LandscapeDB, factory: AnalyzerRepositories, run_id:
         run_id: Run ID to analyze
 
     Returns:
-        LLM usage report with call counts, latencies, and token estimates
+        Call counts and independently measured provider and rate limiter durations.
     """
     from sqlalchemy import func, select, union_all
 
@@ -565,6 +591,7 @@ def get_llm_usage_report(db: LandscapeDB, factory: AnalyzerRepositories, run_id:
                 calls_table.c.call_type,
                 calls_table.c.status,
                 calls_table.c.latency_ms,
+                calls_table.c.limiter_wait_ms,
             )
             .join(node_states_table, calls_table.c.state_id == node_states_table.c.state_id)
             .join(
@@ -582,6 +609,7 @@ def get_llm_usage_report(db: LandscapeDB, factory: AnalyzerRepositories, run_id:
                 calls_table.c.call_type,
                 calls_table.c.status,
                 calls_table.c.latency_ms,
+                calls_table.c.limiter_wait_ms,
             )
             .join(operations_table, calls_table.c.operation_id == operations_table.c.operation_id)
             .join(
@@ -598,11 +626,13 @@ def get_llm_usage_report(db: LandscapeDB, factory: AnalyzerRepositories, run_id:
             combined_llm.c.plugin_name,
             combined_llm.c.call_type,
             combined_llm.c.status,
-            func.count().label("count"),
-            func.avg(combined_llm.c.latency_ms).label("avg_latency"),
-            func.min(combined_llm.c.latency_ms).label("min_latency"),
-            func.max(combined_llm.c.latency_ms).label("max_latency"),
+            func.count().label("call_count"),
+            func.count(combined_llm.c.latency_ms).label("latency_count"),
             func.sum(combined_llm.c.latency_ms).label("total_latency"),
+            func.count(combined_llm.c.limiter_wait_ms).label("wait_count"),
+            func.min(combined_llm.c.limiter_wait_ms).label("min_wait"),
+            func.max(combined_llm.c.limiter_wait_ms).label("max_wait"),
+            func.sum(combined_llm.c.limiter_wait_ms).label("total_wait"),
         ).group_by(combined_llm.c.plugin_name, combined_llm.c.call_type, combined_llm.c.status)
         llm_rows = conn.execute(llm_query).fetchall()
 
@@ -620,56 +650,47 @@ def get_llm_usage_report(db: LandscapeDB, factory: AnalyzerRepositories, run_id:
         combined_types = union_all(call_types_state_query, call_types_op_query).subquery()
         call_types_query = select(
             combined_types.c.call_type,
-            func.count().label("count"),
+            func.count().label("call_count"),
         ).group_by(combined_types.c.call_type)
         call_type_rows = conn.execute(call_types_query).fetchall()
 
-    call_type_summary = {row.call_type: row.count for row in call_type_rows}
+    call_type_summary = {row.call_type: row.call_count for row in call_type_rows}
 
     if not llm_rows:
         return {
             "run_id": run_id,
             "message": "No LLM calls found in this run",
-            "call_types": call_type_summary,  # type: ignore[typeddict-item]  # SA Row attr types
+            "call_types": call_type_summary,
         }
 
-    llm_by_plugin: dict[str, dict[str, Any]] = {}
+    overall = _LLMUsage()
+    grouped: defaultdict[str, _LLMUsage] = defaultdict(_LLMUsage)
     for row in llm_rows:
-        plugin = row.plugin_name
-        if plugin not in llm_by_plugin:
-            llm_by_plugin[plugin] = {
-                "total_calls": 0,
-                "successful": 0,
-                "failed": 0,
-                "avg_latency_ms": 0.0,
-                "total_latency_ms": 0,
-            }
-        stats = llm_by_plugin[plugin]
-        call_count: int = row.count  # type: ignore[assignment]  # SA Row attribute from COUNT() aggregate; typed as Any
-        stats["total_calls"] += call_count
-        if row.status == CallStatus.SUCCESS:
-            stats["successful"] += call_count
-        else:
-            stats["failed"] += call_count
-        stats["total_latency_ms"] += row.total_latency or 0
+        # Inspect both bounds in the existing grouped query. SUM alone can
+        # mask negative values or treat nonnumeric SQLite values as zero.
+        validate_limiter_wait_ms(row.min_wait)
+        validate_limiter_wait_ms(row.max_wait)
+        for stats in (overall, grouped[row.plugin_name]):
+            stats.calls += row.call_count
+            if row.status == CallStatus.SUCCESS:
+                stats.successful += row.call_count
+            if row.latency_count:
+                stats.latency_count += row.latency_count
+                stats.total_latency += row.total_latency
+            if row.wait_count:
+                stats.wait_count += row.wait_count
+                stats.total_wait += row.total_wait
 
-    # Calculate averages
-    for _plugin, stats in llm_by_plugin.items():
-        if stats["total_calls"] > 0:
-            stats["avg_latency_ms"] = round(float(stats["total_latency_ms"]) / stats["total_calls"], 2)
-
-    total_llm_calls = sum(s["total_calls"] for s in llm_by_plugin.values())
-    total_llm_latency = sum(s["total_latency_ms"] for s in llm_by_plugin.values())
+    by_plugin: dict[str, LLMPluginStats] = {
+        plugin: {**stats.summary(), "successful": stats.successful, "failed": stats.calls - stats.successful}
+        for plugin, stats in grouped.items()
+    }
 
     return {
         "run_id": run_id,
-        "call_types": call_type_summary,  # type: ignore[typeddict-item]  # SA Row attr types
-        "llm_summary": {
-            "total_calls": total_llm_calls,
-            "total_latency_ms": total_llm_latency,
-            "avg_latency_ms": round(total_llm_latency / total_llm_calls, 2) if total_llm_calls > 0 else None,
-        },
-        "by_plugin": llm_by_plugin,  # type: ignore[typeddict-item]  # incrementally-built dict
+        "call_types": call_type_summary,
+        "llm_summary": overall.summary(),
+        "by_plugin": by_plugin,
     }
 
 

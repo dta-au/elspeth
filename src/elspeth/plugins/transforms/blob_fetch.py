@@ -15,7 +15,7 @@ from elspeth.contracts.call_data import HTTPCallRequest
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.malformed_response import (
     MalformedResponseError,
     ResponseRefusedError,
@@ -64,6 +64,7 @@ from elspeth.plugins.transforms.web_scrape_errors import (
     row_url_policy_refusal,
     row_url_value_refusal,
 )
+from elspeth.plugins.transforms.web_scrape_links import validate_row_url_syntax
 
 DEFAULT_ALLOWED_CONTENT_TYPES: tuple[str, ...] = (
     "text/csv",
@@ -101,7 +102,7 @@ class BlobFetchHTTPConfig(BaseModel):
     timeout: int = Field(
         default=30,
         gt=0,
-        description="Total wall-clock seconds from dispatch for each HTTP request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description="Total seconds per HTTP request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Local rate-limiter waits are excluded and have no limit unless a service cap is configured.",
     )
     max_body_bytes: int = Field(default=10 * 1024 * 1024, gt=0, description="Maximum response body size in bytes.")
     allowed_hosts: Literal["public_only", "allow_private"] | Annotated[list[CidrStr], Field(min_length=1)] = Field(
@@ -320,7 +321,7 @@ class BlobFetch(BaseTransform):
     name = "blob_fetch"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:d03e8bb71b90cce1"
+    source_file_hash: str | None = "sha256:fb68d994f2845ba3"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True
@@ -527,6 +528,8 @@ class BlobFetch(BaseTransform):
                 raise FrameworkBugError("blob_fetch has no configured URL source")
             if type(url) is not str:
                 raise TypeError("URL field must be a string")
+            if self._url is None:
+                validate_row_url_syntax(url)
             validate_allowed_http_origin(url, self._allowed_origins)
             session = ctx.call_mode_session
             if session is not None and session.mode is RunMode.REPLAY:
@@ -590,6 +593,8 @@ class BlobFetch(BaseTransform):
         try:
             response, final_hostname_url, call = self._fetch_url(safe_request, ctx, parse=parse)
             final_resolved_ip = _final_response_ip(response)
+        except LimiterWaitExceeded as exc:
+            return TransformResult.error(exc.to_transform_error_reason(), retryable=False)
         except HTTPResponseBodyRefused as exc:
             return TransformResult.error(exc.as_transform_reason())
         except WebScrapeError as exc:

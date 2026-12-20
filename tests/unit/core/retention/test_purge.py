@@ -24,6 +24,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
@@ -70,6 +71,7 @@ def _create_run(
             completed_at=completed_at,
             config_hash=fake_sha256("cfg"),
             settings_json="{}",
+            rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version="sha256-rfc8785-v1",
             status=status,
             reproducibility_grade=(

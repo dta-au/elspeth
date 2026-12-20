@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import re
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, Literal, NamedTuple, Self
 
@@ -53,6 +53,7 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseAuthConfig,
     DataverseClient,
     DataverseClientError,
+    DataverseLimiterRefusal,
     DataversePageResponse,
     validate_additional_domain,
 )
@@ -113,7 +114,16 @@ def _reconciled_property_matches(response: DataversePageResponse, key: str, expe
     return False
 
 
+def _member_authority(ctx: RestrictedSinkEffectContext) -> Callable[[], None]:
+    if ctx.before_send is None:
+        raise FrameworkBugError("Dataverse member effect requires dispatch authority")
+    return ctx.before_send
+
+
 def _is_row_attributable_write_error(error: DataverseClientError) -> bool:
+    # A local refusal proves this member's PATCH never left the client.
+    if isinstance(error, DataverseLimiterRefusal):
+        return True
     return (
         not error.retryable and error.status_code in _DIVERTABLE_STATUS_CODES and error.error_category in _ROW_ATTRIBUTABLE_ERROR_CATEGORIES
     )
@@ -353,7 +363,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5866ff265cf26788"
+    source_file_hash: str | None = "sha256:893081d50f025988"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -722,13 +732,17 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         return self._build_upsert_url(key_value), payloads[member.ordinal], descriptor
 
     @staticmethod
-    def _member_group_evidence(plan: SinkEffectPlan, classification: str) -> dict[str, object]:
-        return {
+    def _member_group_evidence(plan: SinkEffectPlan, classification: str, *, throttle_waits: tuple[float, ...] = ()) -> dict[str, object]:
+        evidence: dict[str, object] = {
             "classification": classification,
             "effect_id": plan.effect_id,
             "plan_hash": plan.plan_hash,
             "schema": "dataverse-member-effect-result-v1",
         }
+        if throttle_waits:
+            # Earlier 429/503 responses can precede either success or a refused retry.
+            evidence["throttle_wait_ms"] = [round(wait * 1000) for wait in throttle_waits]
+        return evidence
 
     def commit_member_effect(
         self,
@@ -737,19 +751,22 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         effect_input: SinkEffectPipelineMembersInput,
         ctx: RestrictedSinkEffectContext,
     ) -> SinkEffectCommitResult:
-        del ctx
         if self._client is None:
             raise FrameworkBugError("Dataverse client is unavailable — on_start() was not called")
         url, payload, descriptor = self._validate_member_effect(plan, member, effect_input)
         try:
-            response = self._client.upsert(url, payload)
+            response = self._client.upsert(url, payload, before_send=_member_authority(ctx))
         except DataverseClientError as exc:
-            # Only explicitly row-attributable, non-retryable
-            # responses divert; batch-integrity/unknown failures still raise so
-            # the engine retries or crashes instead of silently dropping rows.
+            # A transport failure with uncertain delivery must remain reconcilable.
             if not _is_row_attributable_write_error(exc):
                 raise
-            reason = f"Dataverse PATCH failed with non-retryable HTTP {exc.status_code}: {exc}"
+            evidence = self._member_group_evidence(plan, "diverted", throttle_waits=exc.throttle_waits)
+            if isinstance(exc, DataverseLimiterRefusal):
+                action = "PATCH retry" if exc.throttle_waits else "PATCH"
+                reason = f"Dataverse {action} refused by rate limiter. {exc}"
+                evidence["limiter_refusal"] = exc.refusal.to_audit_dict()
+            else:
+                reason = f"Dataverse PATCH failed with non-retryable HTTP {exc.status_code}: {exc}"
             row = deep_thaw(member.row)
             assert isinstance(row, dict)
             # Live diversion log BEFORE the durable result: fails closed with
@@ -759,20 +776,15 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
             return SinkEffectCommitResult(
                 descriptor=descriptor,
                 evidence={
-                    **self._member_group_evidence(plan, "diverted"),
+                    **evidence,
                     "diversion_attribution": [attribution.as_mapping()],
                 },
                 accepted_ordinals=tuple(item.ordinal for item in effect_input.members if item.ordinal != member.ordinal),
                 diverted_ordinals=(member.ordinal,),
             )
-        evidence = self._member_group_evidence(plan, "committed")
-        if response.throttle_waits:
-            # The client waited out throttled (429/503) PATCHes before this
-            # one succeeded; the attempt record names each wait it chose.
-            evidence["throttle_wait_ms"] = [round(wait * 1000) for wait in response.throttle_waits]
         return SinkEffectCommitResult(
             descriptor=descriptor,
-            evidence=evidence,
+            evidence=self._member_group_evidence(plan, "committed", throttle_waits=response.throttle_waits),
             accepted_ordinals=tuple(item.ordinal for item in effect_input.members),
             diverted_ordinals=(),
         )
@@ -784,8 +796,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         effect_input: SinkEffectPipelineMembersInput,
         ctx: RestrictedSinkEffectContext,
     ) -> SinkEffectReconcileResult:
-        del ctx
-        return self._reconcile_member_lookup(plan, member, effect_input, fresh=False)
+        return self._reconcile_member_lookup(plan, member, effect_input, ctx, fresh=False)
 
     def reconcile_fresh_member_effect(
         self,
@@ -794,14 +805,14 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         effect_input: SinkEffectPipelineMembersInput,
         ctx: RestrictedSinkEffectContext,
     ) -> SinkEffectReconcileResult:
-        del ctx
-        return self._reconcile_member_lookup(plan, member, effect_input, fresh=True)
+        return self._reconcile_member_lookup(plan, member, effect_input, ctx, fresh=True)
 
     def _reconcile_member_lookup(
         self,
         plan: SinkEffectPlan,
         member: SinkEffectMember,
         effect_input: SinkEffectPipelineMembersInput,
+        ctx: RestrictedSinkEffectContext,
         *,
         fresh: bool,
     ) -> SinkEffectReconcileResult:
@@ -809,7 +820,10 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
             raise FrameworkBugError("Dataverse client is unavailable — on_start() was not called")
         url, expected, descriptor = self._validate_member_effect(plan, member, effect_input)
         try:
-            response = self._client.get_page(url, annotations=(_NAVIGATION_PROPERTY_ANNOTATION,))
+            response = self._client.get_page(url, annotations=(_NAVIGATION_PROPERTY_ANNOTATION,), before_send=_member_authority(ctx))
+        except DataverseLimiterRefusal as exc:
+            # An unsent lookup cannot establish whether a prior PATCH succeeded.
+            raise exc.refusal from None
         except DataverseClientError as exc:
             if exc.status_code == 404:
                 return SinkEffectReconcileResult.not_applied(evidence=self._member_group_evidence(plan, "missing"))

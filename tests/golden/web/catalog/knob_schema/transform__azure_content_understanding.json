@@ -101,7 +101,7 @@
       },
       {
         "default": 60.0,
-        "description": "Total wall-clock seconds from dispatch for each submit or poll HTTP call, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        "description": "Total seconds per submit or poll HTTP call, including DNS lookup, connection, TLS, sending the request and reading the response. Local rate-limiter waits are excluded. These waits have no time limit unless the operator sets a default or per-service cap.",
         "kind": "number-float",
         "label": "Request Timeout Seconds",
         "name": "request_timeout_seconds",
@@ -121,7 +121,7 @@
       },
       {
         "default": 300,
-        "description": "Per-row 429/503 retry budget (default 300 bounds web-worker hold time).",
+        "description": "Seconds to retry HTTP 429 or 503 responses for each submit or poll call. Poll retries also share the remaining poll deadline. Local rate-limiter waits are excluded.",
         "kind": "number-int",
         "label": "Max Capacity Retry Seconds",
         "name": "max_capacity_retry_seconds",

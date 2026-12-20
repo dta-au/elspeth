@@ -67,6 +67,9 @@ SETTINGS_TO_RUNTIME: Final[MappingProxyType[str, str]] = MappingProxyType(
 )
 
 
+# Nested values have their own conversion, outside the *Settings / Runtime*Config convention.
+NESTED_SETTINGS_TO_RUNTIME: Final = MappingProxyType({"ServiceRateLimit": "RuntimeServiceRateLimit"})
+
 # =============================================================================
 # EXEMPT_SETTINGS - Settings classes that DON'T need Runtime counterparts
 # =============================================================================
@@ -101,8 +104,6 @@ EXEMPT_SETTINGS: Final[frozenset[str]] = frozenset(
         "LandscapeExportSettings",
         "AuditExportContentStoreSettings",
         "PayloadStoreSettings",
-        # Nested in RateLimitSettings - handled by parent
-        "ServiceRateLimit",
         # Nested in TelemetrySettings - no Runtime counterpart
         "ExporterSettings",
         # Nested value type of ElspethSettings.llm_profiles / WebSettings.llm_profiles

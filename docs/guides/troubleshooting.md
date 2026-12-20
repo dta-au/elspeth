@@ -191,22 +191,20 @@ uv sync --frozen --extra tracing-langfuse
 
 **Solution:**
 
-1. Check rate limiting configuration:
+1. Check the run's rate limit policy and compare `limiter_wait_ms` with
+   `latency_ms` in Landscape. A long wait for capacity can exceed a
+   provider timeout. To bound each wait in a CLI pipeline, set a cap in
+   the top-level `rate_limit` section.
    ```yaml
-   concurrency:
-     max_workers: 4
-     rate_limit:
-       calls_per_minute: 60
+   rate_limit:
+     default_requests_per_minute: 60
+     default_limiter_wait_seconds: 30
    ```
 
-2. Increase timeout for slow operations:
-   ```yaml
-   transforms:
-     - plugin: llm
-       options:
-         provider: azure
-         timeout: 120  # seconds
-   ```
+2. If the error is `limiter_wait_exceeded`, check the service's rate
+   and cap. Raising the provider timeout cannot help a request that was
+   never sent. If provider latency is high, check the service's status
+   and the plugin's request timeout.
 
 3. Use verbose mode to identify the bottleneck:
    ```bash

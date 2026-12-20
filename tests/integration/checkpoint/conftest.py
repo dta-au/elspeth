@@ -26,6 +26,7 @@ import pytest
 from elspeth.contracts import Determinism, NodeType, RunStatus
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
@@ -117,6 +118,7 @@ def run_with_checkpoint_and_payloads(
                 started_at=now,
                 config_hash="test",
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version=CANONICAL_VERSION,
                 status=RunStatus.FAILED,
                 openrouter_catalog_sha256="0" * 64,

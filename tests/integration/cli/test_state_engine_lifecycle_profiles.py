@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import FrameworkBugError, RunStatus, TerminalOutcome, TerminalPath
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
@@ -44,6 +45,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
 )
 from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.rate_limit import RateLimitRegistry
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.transforms.passthrough import PassThrough
@@ -62,8 +64,8 @@ from tests.e2e.recovery.test_follower_join_and_drain import (
     _build_runtime_graph,
     _real_follower_settings_text,
     _seed_real_follower_ready_item,
-    _work_item,
 )
+from tests.e2e.recovery.test_suspended_winner_fences import _work_item
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.web_cli_profile import create_profile_session
@@ -416,6 +418,7 @@ payload_store:
     monkeypatch.setattr(TokenSchedulerRepository, "claim_ready", pause_leader_before_second_claim)
 
     submitted: list[Any] = []
+    assert service._executor is not None
     real_submit = service._executor.submit
 
     def capture_submit(*args: Any, **kwargs: Any) -> Any:
@@ -735,7 +738,9 @@ transforms:
     _plugins, graph, config = _build_runtime_graph(settings)
     db = LandscapeDB.from_url(settings.landscape.url)
     payload_store = FilesystemPayloadStore(settings.payload_store.base_path)
-    result = Orchestrator(db).run(config, graph=graph, settings=settings, payload_store=payload_store)
+    with contextlib.closing(RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))) as registry:
+        leader = Orchestrator(db, rate_limit_registry=registry)
+        result = leader.run(config, graph=graph, settings=settings, payload_store=payload_store)
     run_id = result.run_id
     factory = RecorderFactory(db, payload_store=payload_store)
     with db.engine.begin() as conn:

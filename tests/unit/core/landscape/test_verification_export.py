@@ -106,16 +106,17 @@ def test_export_contains_exact_verification_evidence(verified_exporter, export_f
     exported_calls = {record["call_id"] for record in records if record["record_type"] == "call"}
     assert {record["current_call_id"] for record in verdicts} <= exported_calls
     assert not [record for record in exporter.export_run("source") if record["record_type"] == "call_verification"]
-    assert bundle.config.serialization_version == "audit-export-v3"
+    assert bundle.config.serialization_version == "audit-export-v4"
     assert bundle.final_manifest["record_count"] == len(records)
 
 
 def test_serialization_contract_rejects_previous_version(verified_exporter):
     exporter, _decisions = verified_exporter
-    assert AUDIT_EXPORT_SERIALIZATION_VERSION == "audit-export-v3"
+    assert AUDIT_EXPORT_SERIALIZATION_VERSION == "audit-export-v4"
     config = exporter.derive_run_bundle("verify").config
-    with pytest.raises(ValueError, match="serialization_version"):
-        replace(config, serialization_version="audit-export-v2")
+    for previous in ("audit-export-v2", "audit-export-v3"):
+        with pytest.raises(ValueError, match="serialization_version"):
+            replace(config, serialization_version=previous)
 
 
 def test_export_rejects_corrupt_verification_evidence(verified_exporter):

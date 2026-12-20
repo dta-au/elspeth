@@ -8,7 +8,9 @@ import sqlite3
 import threading
 import time
 from _thread import RLock as ThreadRLock
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -22,6 +24,8 @@ from pyrate_limiter import (  # type: ignore[attr-defined]  # pyrate-limiter has
     SQLiteQueries,
 )
 from pyrate_limiter.buckets.sqlite_bucket import SQLiteBucket
+
+from elspeth.contracts.errors import LimiterWaitExceeded
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -133,12 +137,19 @@ def validate_limiter_timeout(timeout: object | None) -> None:
 
 
 class _RollbackSQLiteBucket(SQLiteBucket):
-    """Keep a failed bucket write from retaining the shared connection's lock."""
+    """Keep the bucket's count and subsequent write atomic across connections."""
 
     def put(self, item: RateItem) -> bool:
         with self.lock:
             try:
-                return super().put(item)
+                # The library counts available slots before its INSERT starts
+                # a transaction. Reserve the writer before either operation.
+                self.conn.execute("BEGIN IMMEDIATE")
+                granted = super().put(item)
+                if not granted:
+                    # A full bucket returns without writing or committing.
+                    self.conn.rollback()
+                return granted
             except BaseException:
                 if self.conn.in_transaction:
                     self.conn.rollback()
@@ -147,10 +158,17 @@ class _RollbackSQLiteBucket(SQLiteBucket):
     def leak(self, current_timestamp: int | None = None) -> int:
         with self.lock:
             try:
+                # Two leakers must not each delete the same number of expired
+                # tokens. The second deletion could consume live quota.
+                self.conn.execute("BEGIN IMMEDIATE")
                 return super().leak(current_timestamp)
-            except BaseException:
+            except BaseException as exc:
                 if self.conn.in_transaction:
                     self.conn.rollback()
+                # An uncaught busy error stops pyrate-limiter's cleanup thread.
+                # Admission already ignores expired tokens until the next pass.
+                if isinstance(exc, sqlite3.OperationalError) and exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    return 0
                 raise
 
     def flush(self) -> None:
@@ -168,6 +186,11 @@ class RateLimiter:
 
     Wraps pyrate-limiter with sensible defaults and optional
     SQLite persistence for cross-process rate limiting.
+
+    Blocking requests on one instance take turns in FIFO order. Only the
+    head may consume tokens, even when a lighter request would fit. SQLite
+    shares quota across processes, but each instance has its own queue.
+    There is no ordering guarantee across instances or processes.
 
     Example:
         limiter = RateLimiter("openai", requests_per_minute=60)
@@ -196,6 +219,9 @@ class RateLimiter:
         window_ms: int | Duration | None = None,
         clock: MonotonicClock | None = None,
         sleep: Callable[[float], None] | None = None,
+        *,
+        service_name: str | None = None,
+        limiter_wait_seconds: float | None = None,
     ) -> None:
         """Initialize rate limiter.
 
@@ -213,6 +239,9 @@ class RateLimiter:
                 timestamps must be comparable across processes.
             sleep: Optional sleep function paired with clock-driven tests for
                 blocking acquire().
+            service_name: Original service identifier for refusals when the
+                registry rewrites the bucket name for persistence.
+            limiter_wait_seconds: Operator wait cap, uncapped by default.
 
         Raises:
             ValueError: If name is invalid or rate limit is not positive.
@@ -233,8 +262,13 @@ class RateLimiter:
         if clock is not None and persistence_path is not None:
             msg = "clock injection is only supported for in-memory rate limiters"
             raise ValueError(msg)
+        validate_limiter_timeout(limiter_wait_seconds)
+        if limiter_wait_seconds == 0:
+            raise ValueError("limiter_wait_seconds must be positive")
 
         self.name = name
+        self._service_name = name if service_name is None else service_name
+        self._limiter_wait_seconds = limiter_wait_seconds
         self._requests_per_minute = requests_per_minute
         self._persistence_path = persistence_path
         self._window_ms = int(Duration.MINUTE if window_ms is None else window_ms)
@@ -243,6 +277,9 @@ class RateLimiter:
         self._conn: sqlite3.Connection | None = None
         self._sqlite_bucket_lock: ThreadRLock | None
         self._lock = threading.Lock()
+        # Enqueue and cancel independently of a contended bucket or SQLite.
+        self._queue_lock = threading.Lock()
+        self._waiters: deque[threading.Event] = deque()
         self._closed = False
 
         # Single rate - sliding window
@@ -302,96 +339,141 @@ class RateLimiter:
     def _validate_weight(weight: int) -> None:
         validate_limiter_weight(weight)
 
-    def acquire(self, weight: int = 1, timeout: float | None = None) -> None:
+    @contextmanager
+    def _fifo_ticket(self) -> Iterator[threading.Event]:
+        """Signal only the head and pass its turn on every exit path."""
+        ticket = threading.Event()
+        with self._queue_lock:
+            if not self._waiters:
+                ticket.set()
+            self._waiters.append(ticket)
+        try:
+            yield ticket
+        finally:
+            with self._queue_lock:
+                self._waiters.remove(ticket)
+                if ticket.is_set() and self._waiters:
+                    self._waiters[0].set()
+
+    def acquire(self, weight: int = 1, timeout: float | None = None, *, shutdown_event: threading.Event | None = None) -> None:
         """Acquire rate limit tokens, blocking if necessary.
 
-        Thread-safe. Blocks by polling try_acquire() until successful or
-        timeout expires.
+        The timeout covers queueing and bucket contention. A zero timeout
+        makes one non-blocking attempt without joining the queue.
 
         Args:
             weight: Number of tokens to acquire (default 1)
-            timeout: Maximum time to wait in seconds (None = wait forever)
+            timeout: Optional caller budget in seconds. It can shorten the
+                configured wait cap. With neither budget, wait until granted.
+            shutdown_event: Interrupt acquisition when the run stops.
 
         Raises:
-            TimeoutError: If timeout expires before tokens are acquired
+            LimiterWaitExceeded: If the operator cap expires before a grant
+            TimeoutError: If an earlier caller timeout expires
+            InterruptedError: If shutdown is requested while waiting
+            ValueError: If an unbounded request exceeds the window capacity
         """
         if self._closed:
             raise RuntimeError(f"RateLimiter '{self.name}' has been closed")
         self._validate_weight(weight)
         validate_limiter_timeout(timeout)
 
+        def check_shutdown() -> None:
+            if shutdown_event is not None and shutdown_event.is_set():
+                raise InterruptedError("shutdown requested during rate-limit acquisition")
+
+        check_shutdown()
         if timeout == 0:
-            if self.try_acquire(weight):
+            acquired = self.try_acquire(weight)
+            check_shutdown()
+            if acquired:
                 return
             raise TimeoutError(f"Failed to acquire {weight} tokens within {timeout}s timeout")
+        cap = self._limiter_wait_seconds
+        if cap is not None and (timeout is None or cap <= timeout):
+            timeout = cap
+        if timeout is None and weight > self._requests_per_minute:
+            raise ValueError(f"weight {weight} exceeds window capacity {self._requests_per_minute}")
 
         deadline = None if timeout is None else (self._monotonic() + timeout)
 
-        while True:
-            if deadline is None:
-                if self.try_acquire(weight):
-                    return
-            else:
-                remaining = deadline - self._monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f"Failed to acquire {weight} tokens within {timeout}s timeout")
-                if not self._lock.acquire(timeout=remaining):
-                    raise TimeoutError(f"Failed to acquire {weight} tokens within {timeout}s timeout")
-                try:
-                    remaining = deadline - self._monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError(f"Failed to acquire {weight} tokens within {timeout}s timeout")
-                    bucket_lock = self._sqlite_bucket_lock
-                    # The bucket's leaker shares this connection. Bound its
-                    # lock wait and restore the normal busy timeout before
-                    # letting the leaker use the connection again.
-                    if bucket_lock is not None and not bucket_lock.acquire(timeout=remaining):
-                        raise TimeoutError(f"Failed to acquire {weight} tokens within {timeout}s timeout")
-                    try:
-                        if self._conn is not None:
-                            remaining = deadline - self._monotonic()
-                            if remaining <= 0:
-                                raise TimeoutError(f"Failed to acquire {weight} tokens within {timeout}s timeout")
-                            self._conn.execute(f"PRAGMA busy_timeout = {max(1, math.ceil(remaining * 1000))}")
-                        acquired = bool(self._limiter.try_acquire(self.name, weight=weight))
-                    except BaseException as exc:
-                        # SQLiteBucket may have inserted before its COMMIT fails.
-                        # Unwind that transaction before the shared connection
-                        # and bucket lock can be used by another caller.
-                        if self._conn is not None and self._conn.in_transaction:
-                            self._conn.rollback()
-                        if (
-                            isinstance(exc, sqlite3.OperationalError)
-                            and self._conn is not None
-                            and exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
-                        ):
-                            acquired = False
-                        else:
-                            raise
-                    finally:
-                        if bucket_lock is not None:
-                            try:
-                                if self._conn is not None and self._sqlite_busy_timeout_ms is not None:
-                                    self._conn.execute(f"PRAGMA busy_timeout = {self._sqlite_busy_timeout_ms}")
-                            finally:
-                                bucket_lock.release()
-                finally:
-                    self._lock.release()
-                if self._monotonic() >= deadline:
-                    raise TimeoutError(f"Failed to acquire {weight} tokens within {timeout}s timeout")
-                if acquired:
+        def wait_slice() -> float:
+            # Bound each lock and SQLite busy wait independently so shutdown
+            # can interrupt contention without renewing the caller's budget.
+            check_shutdown()
+            remaining = deadline - self._monotonic() if deadline is not None else math.inf
+            if remaining <= 0:
+                if cap is not None and timeout == cap:
+                    raise LimiterWaitExceeded(self._service_name, cap)
+                raise TimeoutError(f"Failed to acquire {weight} tokens within {timeout}s timeout")
+            # Also keep very large finite budgets within platform lock and
+            # SQLite millisecond limits. Only the original deadline expires.
+            return min(0.01, remaining)
+
+        with self._fifo_ticket() as ticket:
+            while True:
+                if self._closed:
+                    raise RuntimeError(f"RateLimiter '{self.name}' has been closed")
+                if not ticket.is_set():
+                    # Handoff wakes the successor immediately. When a run can
+                    # stop, recheck its event at least once per polling slice.
+                    ticket.wait(None if deadline is None and shutdown_event is None else wait_slice())
+                    continue
+                if self._attempt(weight, wait_slice):
+                    # A consumed grant wins against the deadline. Cancellation
+                    # during the write still prevents a subsequent dispatch.
+                    check_shutdown()
                     return
 
-            # Check timeout
-            if deadline is not None:
-                remaining = deadline - self._monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f"Failed to acquire {weight} tokens within {timeout}s timeout")
-                # Sleep for shorter of: 10ms or remaining time
-                self._sleep(min(0.01, remaining))
-            else:
-                # No timeout - sleep 10ms and retry
-                self._sleep(0.01)
+                delay = wait_slice()
+                if shutdown_event is None:
+                    self._sleep(delay)
+                elif shutdown_event.wait(delay):
+                    raise InterruptedError("shutdown requested during rate-limit acquisition")
+
+    def _attempt(self, weight: int, wait_slice: Callable[[], float] | None) -> bool:
+        """Try once. Only a FIFO head supplies a wait budget for contention."""
+        if not self._lock.acquire(timeout=0 if wait_slice is None else wait_slice()):
+            return False
+        try:
+            if wait_slice is None:
+                if not self._queue_lock.acquire(blocking=False):
+                    return False
+                try:
+                    if self._waiters:
+                        return False
+                finally:
+                    self._queue_lock.release()
+
+            # Recheck the budget after the mutex wait, including in memory.
+            remaining = 0.0 if wait_slice is None else wait_slice()
+            bucket_lock = self._sqlite_bucket_lock
+            if bucket_lock is None:
+                return bool(self._limiter.try_acquire(self.name, weight=weight))
+            if not bucket_lock.acquire(timeout=remaining):
+                return False
+            try:
+                conn = self._conn
+                if conn is None:
+                    raise RuntimeError(f"RateLimiter '{self.name}' has been closed")
+                busy_ms = 0 if wait_slice is None else max(1, math.ceil(wait_slice() * 1000))
+                try:
+                    conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
+                    return bool(self._limiter.try_acquire(self.name, weight=weight))
+                except BaseException as exc:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    if isinstance(exc, sqlite3.OperationalError) and exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                        return False
+                    raise
+                finally:
+                    # The leaker shares this connection. Restore its normal
+                    # busy timeout before releasing the bucket lock.
+                    conn.execute(f"PRAGMA busy_timeout = {self._sqlite_busy_timeout_ms}")
+            finally:
+                bucket_lock.release()
+        finally:
+            self._lock.release()
 
     def try_acquire(self, weight: int = 1) -> bool:
         """Try to acquire tokens without blocking.
@@ -400,13 +482,12 @@ class RateLimiter:
             weight: Number of tokens to acquire (default 1)
 
         Returns:
-            True if acquired, False if rate limited
+            False if quota is exhausted, a waiter is queued or the bucket is busy.
         """
         if self._closed:
             raise RuntimeError(f"RateLimiter '{self.name}' has been closed")
         self._validate_weight(weight)
-        with self._lock:
-            return bool(self._limiter.try_acquire(self.name, weight=weight))
+        return self._attempt(weight, None)
 
     def close(self) -> None:
         """Close the rate limiter and release resources."""

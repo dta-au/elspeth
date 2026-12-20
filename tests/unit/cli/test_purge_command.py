@@ -22,6 +22,7 @@ from typer.testing import CliRunner
 
 from elspeth.cli import _validate_existing_sqlite_db_url, app
 from elspeth.contracts import Determinism, NodeType, ReproducibilityGrade, RunStatus
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import metadata, nodes_table, rows_table, run_coordination_table, runs_table
 from elspeth.core.payload_store import FilesystemPayloadStore
@@ -83,6 +84,7 @@ def _seed_expired_run(db_url: str, payload_dir: Path) -> str:
                     completed_at=completed_at,
                     config_hash=fake_sha256("cfg"),
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="sha256-rfc8785-v1",
                     status=RunStatus.COMPLETED,
                     reproducibility_grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE.value,

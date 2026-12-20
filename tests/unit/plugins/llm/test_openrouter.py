@@ -53,6 +53,7 @@ class RecordedAuditCall:
     response_data: Any | None = None
     error: Any | None = None
     latency_ms: float | None = None
+    limiter_wait_ms: float | None = None
     request_ref: str | None = None
     response_ref: str | None = None
     approved_prompt_artifact_hash: str | None = None
@@ -85,6 +86,7 @@ class InMemoryAuditWriter:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
         request_ref: str | None = None,
@@ -108,6 +110,7 @@ class InMemoryAuditWriter:
             response_data=response_data,
             error=error,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             request_ref=request_ref,
             response_ref=response_ref,
             approved_prompt_artifact_hash=approved_prompt_artifact_hash,
@@ -126,6 +129,7 @@ class InMemoryAuditWriter:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         coordination_token: CoordinationToken,
         call_index: int | None = None,
         request_ref: str | None = None,
@@ -151,6 +155,7 @@ class InMemoryAuditWriter:
             response_data=response_data,
             error=error,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             request_ref=request_ref,
             response_ref=response_ref,
             approved_prompt_artifact_hash=approved_prompt_artifact_hash,

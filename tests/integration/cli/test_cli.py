@@ -4,13 +4,17 @@
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 from sqlalchemy import insert
 from typer.testing import CliRunner
 
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.core.config import RateLimitSettings
+from elspeth.core.rate_limit import RateLimitRegistry
 from tests.fixtures.audit_hashing import fake_sha256
 
 # Note: In Click 8.0+, mix_stderr is no longer a CliRunner parameter.
@@ -25,18 +29,18 @@ _JOIN_WINDOW = 80.0
 
 
 class _CallRecorder:
-    def __init__(self, return_value=None, side_effect=None):
+    def __init__(self, return_value: Any = None, side_effect: BaseException | None = None) -> None:
         self.return_value = return_value
         self.side_effect = side_effect
-        self.calls = []
+        self.calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
-    def __call__(self, *args, **kwargs):
+    def __call__(self, *args: object, **kwargs: object) -> Any:
         self.calls.append((args, kwargs))
         if self.side_effect is not None:
             raise self.side_effect
         return self.return_value
 
-    def assert_called_once(self):
+    def assert_called_once(self) -> None:
         assert len(self.calls) == 1
 
 
@@ -101,6 +105,7 @@ class TestCLIIntegration:
         result = runner.invoke(app, ["run", "-s", str(pipeline_config), "--execute"])
         assert result.exit_code == 0
         assert "completed" in result.stdout.lower()
+        assert result.stdout.splitlines().count("Rate limits: 60/min default, no wait cap; 0 services configured") == 1
 
         # Step 3: Check output exists and is valid
         output_file = tmp_path / "output.json"
@@ -109,6 +114,28 @@ class TestCLIIntegration:
         data = json.loads(output_file.read_text())
         assert len(data) == 3
         assert data[0]["name"] == "alice"
+
+    def test_json_run_start_matches_recorded_rate_limits(self, pipeline_config: Path, tmp_path: Path) -> None:
+        from elspeth.cli import app
+        from elspeth.core.landscape import LandscapeDB
+        from elspeth.core.landscape.factory import RecorderFactory
+
+        config = yaml.safe_load(pipeline_config.read_text())
+        config["rate_limit"] = {"default_requests_per_minute": 129, "services": {"api": {"limiter_wait_seconds": 5}}}
+        pipeline_config.write_text(yaml.safe_dump(config))
+        result = runner.invoke(app, ["run", "-s", str(pipeline_config), "--execute", "--format", "json"])
+        assert result.exit_code == 0, result.output
+        assert "Rate limits:" not in result.stdout
+        events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        (started,) = [event for event in events if event["event"] == "run_started"]
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db:
+            run = RecorderFactory.read_only(db).run_lifecycle.get_run(started["run_id"])
+        assert run is not None
+        stored = json.loads(run.rate_limit_policy_json)
+        assert started["rate_limit_policy"]["default_requests_per_minute"] == stored["default_requests_per_minute"] == 129
+        assert started["rate_limit_policy"]["services"] == [{"name": "api", "requests_per_minute": 129, "limiter_wait_seconds": 5}]
+        assert stored["services"][0]["requests_per_minute_source"] == "default"
+        assert stored["services"][0]["limiter_wait_seconds"] == 5
 
     def test_explain_uses_configured_payload_store(self, pipeline_config: Path, tmp_path: Path) -> None:
         """explain --settings resolves source payloads from the configured store."""
@@ -355,12 +382,12 @@ class TestRunExitCodes:
     wrappers banked total failure as success.
     """
 
-    def _write_config(self, tmp_path: Path, config: dict) -> Path:
+    def _write_config(self, tmp_path: Path, config: dict[str, Any]) -> Path:
         config_file = tmp_path / "settings.yaml"
         config_file.write_text(yaml.dump(config))
         return config_file
 
-    def _base_config(self, tmp_path: Path, csv_path: Path) -> dict:
+    def _base_config(self, tmp_path: Path, csv_path: Path) -> dict[str, Any]:
         return {
             "sources": {
                 "primary": {
@@ -387,7 +414,7 @@ class TestRunExitCodes:
             "payload_store": {"backend": "filesystem", "base_path": str(tmp_path / "payloads")},
         }
 
-    def _failing_coerce_transform(self, *, on_error: str = "discard") -> dict:
+    def _failing_coerce_transform(self, *, on_error: str = "discard") -> dict[str, object]:
         """Transform that fails any row whose ``score`` is not int-coercible.
 
         ``on_error: discard`` records the failure as a quarantine (clean
@@ -406,7 +433,7 @@ class TestRunExitCodes:
             },
         }
 
-    def _errors_sink(self, tmp_path: Path) -> dict:
+    def _errors_sink(self, tmp_path: Path) -> dict[str, object]:
         return {
             "plugin": "json",
             "on_write_failure": "discard",
@@ -697,6 +724,7 @@ def _seed_running_run(
                     started_at=_JOIN_NOW,
                     config_hash=config_hash,
                     settings_json="{}",
+                    rate_limit_policy_json=RateLimitRegistry(RuntimeRateLimitConfig.from_settings(RateLimitSettings())).policy().to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status=status,
                     # A terminal run row carries its completion time; the run loader refuses one without it.
@@ -863,6 +891,51 @@ class TestJoinCommand:
         assert joined["worker_id"] == departed["worker_id"]
         _assert_joined_worker_departed_once(tmp_path, joined["worker_id"])
 
+    def test_join_binds_service_limiters_to_follower_shutdown(self, tmp_path: Path) -> None:
+        from unittest.mock import patch
+
+        from elspeth.cli import app
+        from elspeth.contracts.plugin_context import PluginContext
+
+        settings_path, run_id = _seed_joinable_completed_pipeline_run(tmp_path)
+
+        def drain(_processor: object, ctx: PluginContext, _heartbeat: object) -> None:
+            assert ctx.rate_limit_registry is not None and ctx.shutdown_event is not None
+            limiter = ctx.rate_limit_registry.get_limiter("api.example")
+            ctx.shutdown_event.set()
+            with pytest.raises(InterruptedError):
+                limiter.acquire()
+
+        with patch("elspeth.engine.orchestrator.follower.FollowerProcessor._drain_loop", autospec=True, side_effect=drain):
+            result = runner.invoke(app, ["join", run_id, "--settings", str(settings_path)])
+
+        assert result.exit_code == 0, result.exception
+
+    def test_join_interruption_signals_pooled_workers_before_cleanup(self, tmp_path: Path) -> None:
+        from unittest.mock import patch
+
+        from elspeth.cli import app
+        from elspeth.contracts.contexts import LifecycleContext
+        from elspeth.plugins.sinks.json_sink import JSONSink
+
+        settings_path, run_id = _seed_joinable_completed_pipeline_run(tmp_path)
+        shutdown_at_cleanup: list[bool] = []
+        on_complete = JSONSink.on_complete
+
+        def cleanup(sink: JSONSink, ctx: LifecycleContext) -> None:
+            assert ctx.shutdown_event is not None
+            shutdown_at_cleanup.append(ctx.shutdown_event.is_set())
+            on_complete(sink, ctx)
+
+        with (
+            patch("elspeth.engine.orchestrator.follower.FollowerProcessor._drain_loop", autospec=True, side_effect=KeyboardInterrupt),
+            patch.object(JSONSink, "on_complete", autospec=True, side_effect=cleanup),
+        ):
+            result = runner.invoke(app, ["join", run_id, "--settings", str(settings_path)])
+
+        assert result.exit_code == 3, result.exception
+        assert shutdown_at_cleanup == [True]
+
     @pytest.mark.parametrize(
         "status_value",
         ["completed", "completed_with_failures", "failed", "empty", "interrupted", None],
@@ -959,6 +1032,7 @@ class TestJoinCommand:
         settings_config = load_settings(settings_path)
         real_hash = stable_hash(resolve_config(settings_config))
 
+        policy = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings_config.rate_limit)).policy()
         real_now = datetime.now(UTC)
         db_path = tmp_path / "landscape.db"
         db = LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=True)
@@ -970,6 +1044,7 @@ class TestJoinCommand:
                         started_at=real_now.replace(tzinfo=None),
                         config_hash=real_hash,
                         settings_json="{}",
+                        rate_limit_policy_json=policy.to_json(),
                         canonical_version=CANONICAL_VERSION,
                         status="running",
                         openrouter_catalog_sha256="0" * 64,

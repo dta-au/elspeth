@@ -955,7 +955,15 @@ class TestTruncationDetection:
         call_count = [0]
 
         def mock_execute_query(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             call_count[0] += 1
             if call_count[0] == 2:
@@ -1206,7 +1214,15 @@ class TestMultiQueryPartialFailure:
         call_count = [0]
 
         def mock_execute_query(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             call_count[0] += 1
             if call_count[0] == 3:
@@ -1252,7 +1268,15 @@ class TestMultiQueryPartialFailure:
         call_count = [0]
 
         def mock_execute_query(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             call_count[0] += 1
             if call_count[0] == 2:
@@ -1536,7 +1560,15 @@ class TestMultiQueryContextLength:
         call_count = [0]
 
         def mock_execute(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             call_count[0] += 1
             if call_count[0] == 2:
@@ -2496,7 +2528,15 @@ class TestMultiQueryFieldTypeValidation:
         call_count = [0]
 
         def mock_execute(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             call_count[0] += 1
             if call_count[0] == 1:
@@ -2610,7 +2650,15 @@ class TestMultiQuerySequentialRetryBehavior:
         q2_attempts = [0]
 
         def mock_execute(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             call_count[0] += 1
             # Fail q2's first attempt only (call #2); its retry (call #3) succeeds.
@@ -2699,7 +2747,15 @@ class TestMultiQuerySequentialReasonImmutability:
         call_count = [0]
 
         def mock_execute(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             call_count[0] += 1
             if call_count[0] == 1:
@@ -2807,7 +2863,15 @@ class TestMultiQueryParallelExecution:
         call_count = [0]
 
         def mock_execute(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             call_count[0] += 1
             if call_count[0] == 2:
@@ -2857,7 +2921,15 @@ class TestMultiQueryParallelExecution:
         transform = LLMTransform(config)
 
         def mock_execute(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             # Concurrent calls can arrive in either order. Match the response
             # to the output contract in the prompt sent for this query.
@@ -2910,7 +2982,15 @@ class TestMultiQueryParallelExecution:
         call_count = [0]
 
         def mock_execute(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             call_count[0] += 1
             # q2 (2nd call) fails non-retryable; q1 and q3 succeed
@@ -2962,7 +3042,15 @@ class TestMultiQueryParallelExecution:
         call_count = [0]
 
         def mock_execute(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             call_count[0] += 1
             # q1 succeeds, q2 and q3 both fail
@@ -4684,11 +4772,148 @@ def test_one_malformed_query_in_ten_keeps_siblings() -> None:
         transform.close()
 
 
+@pytest.mark.parametrize("pool_size", [0, 1, 2], ids=["single", "sequential", "pooled"])
+def test_limiter_refusal_is_terminal_and_preserves_rejected_attempts(pool_size: int) -> None:
+    from elspeth.contracts.errors import LimiterWaitExceeded
+    from elspeth.plugins.infrastructure.pooling.throttle import AIMDThrottle
+    from elspeth.plugins.transforms.llm.langfuse import LangfuseTracer
+
+    config = _make_config()
+    if pool_size:
+        config.update(
+            queries={
+                "kept": {"input_fields": {"text": "text"}},
+                "target": {"input_fields": {"text": "text"}, "output_fields": [{"suffix": "score", "type": "integer"}]},
+            },
+            pool_size=pool_size,
+        )
+    transform, provider = _make_transform_with_mock_provider(config)
+    tracer = Mock(spec=LangfuseTracer)
+    transform._tracer = tracer
+    refusal = LimiterWaitExceeded("azure_openai", 12.0)
+    attempts = 0
+
+    def reply(messages, **kwargs) -> LLMQueryResult:
+        nonlocal attempts
+        if pool_size and kwargs["response_format"] is None:
+            return LLMQueryResult(content="kept", model="example", usage=TokenUsage.unknown(), call_id="kept")
+        attempts += 1
+        if pool_size and attempts == 1:
+            return LLMQueryResult(content="{", model="example", usage=TokenUsage.unknown(), call_id="rejected")
+        raise refusal
+
+    provider.execute_query.side_effect = reply
+    try:
+        with patch.object(AIMDThrottle, "on_capacity_error", autospec=True) as capacity:
+            result = transform._process_row(_make_row(), _make_ctx())
+        assert result.status == "error" and not result.retryable
+        assert result.reason is not None
+        assert refusal.to_transform_error_reason().items() <= result.reason.items()
+        capacity.assert_not_called()
+        assert provider.execute_query.call_count == (3 if pool_size else 1)
+        assert tracer.record_error.call_args.kwargs["error_message"] == str(refusal)
+        if pool_size:
+            assert result.reason["discarded_successful_queries"] == 1
+            assert result.reason["failed_query_name"] == "target"
+            assert result.reason["failed_query_index"] == 1
+            assert result.reason["rejected_attempts"] == [{"call_id": "rejected", "reason": "json_parse_failed"}]
+        if pool_size > 1:
+            assert result.context_after.pool_stats.successes == 1
+    finally:
+        transform.close()
+
+
+@pytest.mark.parametrize("multi", [False, True], ids=["single", "multi"])
+@pytest.mark.parametrize("outcome", ["ok", "length", "declined", "limiter"])
+def test_tracer_reports_only_the_provider_measurement(multi: bool, outcome: str) -> None:
+    from elspeth.contracts.errors import LimiterWaitExceeded
+    from elspeth.plugins.infrastructure.clients.base import CallTiming
+    from elspeth.plugins.transforms.llm.langfuse import LangfuseTracer
+
+    config = _make_config(queries={"target": {"input_fields": {"text": "text"}}}) if multi else _make_config()
+    transform, provider = _make_transform_with_mock_provider(config)
+    tracer = Mock(spec=LangfuseTracer)
+    transform._tracer = tracer
+
+    def reply(messages, *, timing: CallTiming, **kwargs) -> LLMQueryResult:
+        assert timing.latency_ms is timing.limiter_wait_ms is None
+        timing.limiter_wait_ms = 2500.0
+        if outcome == "limiter":
+            raise LimiterWaitExceeded("azure_openai", 2.5)
+        timing.latency_ms = 1.25
+        if outcome == "length":
+            raise ContextLengthError("too long")
+        if outcome == "declined":
+            raise ContentPolicyError("declined")
+        return LLMQueryResult(content="ok", model="example", usage=TokenUsage.unknown(), call_id="ok")
+
+    provider.execute_query.side_effect = reply
+    try:
+        result = transform._process_row(_make_row(), _make_ctx())
+        assert result.status == ("success" if outcome == "ok" else "error")
+        trace = tracer.record_success if outcome == "ok" else tracer.record_error
+        trace.assert_called_once()
+        assert trace.call_args.kwargs["latency_ms"] == (None if outcome == "limiter" else 1.25)
+        assert trace.call_args.kwargs["limiter_wait_ms"] == 2500.0
+    finally:
+        transform.close()
+
+
 @pytest.mark.parametrize("pool_size", [1, 2], ids=["sequential", "pooled"])
-@pytest.mark.parametrize("scenario", ["recover", "exhaust", "deadline"])
+def test_capacity_timeout_counts_provider_time_and_backoff_after_a_long_limiter_wait(pool_size: int) -> None:
+    from elspeth.contracts.limiter_wait import measuring_limiter_wait
+    from elspeth.plugins.infrastructure.pooling import PooledExecutor
+
+    config = _make_config(
+        queries={"target": {"input_fields": {"text": "text"}}},
+        pool_size=pool_size,
+        max_capacity_retry_seconds=1,
+    )
+    transform, provider = _make_transform_with_mock_provider(config)
+    now = 0.0
+    backoff = []
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        backoff.append(seconds)
+        now += seconds
+
+    def pool_sleep(self, seconds, batch_cancel_event, shutdown_event):
+        sleep(seconds)
+        return False, seconds * 1000
+
+    def busy(*args, **kwargs):
+        nonlocal now
+        with measuring_limiter_wait():
+            now += 30
+        now += 0.75
+        raise RateLimitError("busy")
+
+    provider.execute_query.side_effect = busy
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    try:
+        with (
+            patch("elspeth.contracts.limiter_wait.time", clock),
+            patch("elspeth.plugins.transforms.llm.transform.time", clock),
+            patch("elspeth.plugins.infrastructure.pooling.executor.time", clock),
+            patch.object(PooledExecutor, "_wait_interruptibly", pool_sleep),
+        ):
+            result = transform._process_row(_make_row(), _make_ctx())
+        assert result.status == "error" and result.reason["reason"] == "retry_timeout"
+        assert provider.execute_query.call_count == 2
+        assert len(backoff) == 1 and backoff[0] > 0
+        assert result.reason["elapsed_seconds"] == pytest.approx(1.5 + backoff[0])
+        assert result.reason["max_seconds"] == 1
+    finally:
+        transform.close()
+
+
+@pytest.mark.parametrize("pool_size", [1, 2], ids=["sequential", "pooled"])
+@pytest.mark.parametrize("scenario", ["recover", "exhaust", "deadline", "queued"])
 def test_query_retry_bounds(pool_size: int, scenario: str) -> None:
     """Retry only the query with malformed structured output, within both limits and without capacity backoff."""
     from elspeth.contracts.config import RuntimeRetryConfig
+    from elspeth.contracts.limiter_wait import measuring_limiter_wait
     from elspeth.core.config import RetrySettings
     from elspeth.plugins.infrastructure.pooling.throttle import AIMDThrottle
 
@@ -4698,7 +4923,7 @@ def test_query_retry_bounds(pool_size: int, scenario: str) -> None:
             "second": {"input_fields": {"text": "text"}, "output_fields": [{"suffix": "score", "type": "integer"}]},
         },
         pool_size=pool_size,
-        max_capacity_retry_seconds=1 if scenario == "deadline" else 60,
+        max_capacity_retry_seconds=1 if scenario in {"deadline", "queued"} else 60,
     )
     transform, provider = _make_transform_with_mock_provider(config)
     ctx = _make_ctx()
@@ -4718,7 +4943,10 @@ def test_query_retry_bounds(pool_size: int, scenario: str) -> None:
         else:
             if scenario == "deadline":
                 elapsed = 2.0
-            content = "I decline." if counts[query] <= (1 if scenario == "recover" else 2) else '{"score":7}'
+            if scenario == "queued":
+                with measuring_limiter_wait():
+                    elapsed += 10
+            content = "I decline." if counts[query] <= (1 if scenario in {"recover", "queued"} else 2) else '{"score":7}'
         return LLMQueryResult(content=content, model="example", usage=TokenUsage.unknown(), call_id=f"q{query}-{counts[query]}")
 
     provider.execute_query.side_effect = reply
@@ -4727,13 +4955,15 @@ def test_query_retry_bounds(pool_size: int, scenario: str) -> None:
             patch.object(AIMDThrottle, "on_capacity_error", autospec=True) as capacity,
             patch("elspeth.plugins.transforms.llm.transform.time", clock),
             patch("elspeth.plugins.infrastructure.pooling.executor.time", clock),
+            patch("elspeth.contracts.limiter_wait.time", clock),
         ):
             result = transform._process_row(_make_row(), ctx)
         capacity.assert_not_called()
         attempts = 1 if scenario == "deadline" else 2
         assert counts == [1, attempts]
-        rejected = [{"call_id": f"q1-{i + 1}", "reason": "json_parse_failed"} for i in range(1 if scenario == "recover" else attempts)]
-        if scenario == "recover":
+        recovered = scenario in {"recover", "queued"}
+        rejected = [{"call_id": f"q1-{i + 1}", "reason": "json_parse_failed"} for i in range(1 if recovered else attempts)]
+        if recovered:
             assert result.status == "success"
             assert result.row["second_score"] == 7
             assert result.success_reason["metadata"]["rejected_attempts"] == rejected

@@ -24,6 +24,7 @@ from sqlalchemy.exc import OperationalError
 from elspeth.contracts import Checkpoint, NodeID, ResumePoint, RoutingMode, RunStatus, SourceRow
 from elspeth.contracts.audit import DISCARD_SINK_NAME, TokenOutcome
 from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.coordination import CoordinationSnapshot, CoordinationToken
 from elspeth.contracts.enums import NodeType, RunMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
@@ -32,6 +33,7 @@ from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.run_result import RunResult
 from elspeth.contracts.runtime_val_manifest import build_runtime_val_manifest
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
@@ -46,6 +48,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
+from elspeth.core.rate_limit.registry import RateLimitRegistry, RunRateLimitRegistry
 from elspeth.engine.admission import OwedWork, WorkPrevented, work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import PipelineConfig, prepare_for_run
@@ -150,6 +153,7 @@ def _insert_failed_run(db: LandscapeDB, run_id: str) -> None:
                 started_at=datetime.now(UTC),
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version=CANONICAL_VERSION,
                 status=RunStatus.FAILED,
                 openrouter_catalog_sha256="0" * 64,
@@ -1061,6 +1065,7 @@ class TestResumeFinalizesAsFailed:
                 MagicMock(spec=ExecutionGraph),
                 barrier_restore=None,
                 payload_store=MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-with-blocked-work", worker_id="worker:test", leader_epoch=1),
             )
 
@@ -1116,6 +1121,7 @@ class TestResumeFinalizesAsFailed:
                 graph,
                 barrier_restore=None,
                 payload_store=MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-resume-runtime-preflight-fails", worker_id="worker:test", leader_epoch=1),
             )
 
@@ -1176,6 +1182,7 @@ class TestResumeFinalizesAsFailed:
                         MagicMock(spec=ExecutionGraph),
                         barrier_restore=None,
                         payload_store=MagicMock(spec=PayloadStore),
+                        shutdown_event=threading.Event(),
                         coordination_token=CoordinationToken(run_id="run-resume-clean-boundary", worker_id="worker:test", leader_epoch=1),
                     )
 
@@ -1229,6 +1236,7 @@ class TestResumeFinalizesAsFailed:
                 config,
                 MagicMock(spec=ExecutionGraph),
                 payload_store=MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-fresh-preflight-interrupt", worker_id="worker:test", leader_epoch=1),
             )
 
@@ -1708,6 +1716,7 @@ class TestResumeFinalizesAsFailed:
                 config,
                 MagicMock(spec=ExecutionGraph),
                 payload_store=MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-stuck-scheduler", worker_id="worker:test", leader_epoch=1),
             )
 
@@ -2284,6 +2293,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 settings,
                 artifacts,
                 payload_store,
+                shutdown_event=threading.Event(),
                 include_source_on_start=True,
             )
 
@@ -2342,6 +2352,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None),
                 artifacts,
                 MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 include_source_on_start=True,
             )
 
@@ -2398,6 +2409,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None),
                 artifacts,
                 MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 include_source_on_start=True,
             )
 
@@ -2454,6 +2466,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None),
                 artifacts,
                 MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 include_source_on_start=True,
             )
 
@@ -2472,7 +2485,11 @@ class TestBuildProcessorCallsCleanupOnFailure:
         from elspeth.engine.orchestrator.run_state import GraphArtifacts
 
         db = make_landscape_db()
-        orch = _make_orchestrator(db)
+        registry = RateLimitRegistry(
+            RuntimeRateLimitConfig(enabled=True, default_requests_per_minute=1, persistence_path=None, services={})
+        )
+        shutdown = threading.Event()
+        orch = Orchestrator(db, rate_limit_registry=registry)
         observed: list[tuple[str, str | None]] = []
 
         config = MagicMock(spec=PipelineConfig)
@@ -2511,9 +2528,15 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None),
                 artifacts,
                 MagicMock(spec=PayloadStore),
+                shutdown_event=shutdown,
                 include_source_on_start=True,
             )
 
+        assert run_ctx.ctx.shutdown_event is shutdown
+        bound = run_ctx.ctx.rate_limit_registry
+        assert isinstance(bound, RunRateLimitRegistry)
+        assert bound.registry is registry
+        assert bound.shutdown_event is shutdown
         assert observed == [
             ("source", "source-1"),
             ("transform", "transform-1"),

@@ -68,7 +68,7 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
-from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_rate_limit_policy
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
     CoordinationSnapshot,
@@ -88,6 +88,7 @@ from elspeth.contracts.errors import (
     WriteLockHeldError,
 )
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection, begin_write, verify_sqlite_tier1_pragmas
@@ -330,6 +331,7 @@ class RefusedCallRecord:
     cached_prompt_tokens: int | None
     reasoning_tokens: int | None
     latency_ms: float | None
+    limiter_wait_ms: float | None
 
     def __post_init__(self) -> None:
         if type(self.call_type) is not CallType:
@@ -347,6 +349,7 @@ class RefusedCallRecord:
         object.__setattr__(self, "cached_prompt_tokens", _exact_builtin(self.cached_prompt_tokens))
         object.__setattr__(self, "reasoning_tokens", _exact_builtin(self.reasoning_tokens))
         object.__setattr__(self, "latency_ms", _exact_builtin(self.latency_ms))
+        object.__setattr__(self, "limiter_wait_ms", _exact_builtin(self.limiter_wait_ms))
 
     def event_context(self) -> dict[str, str | int | float | None]:
         """The record as exact built-in values (see :func:`_exact_builtin`)."""
@@ -364,6 +367,7 @@ class RefusedCallRecord:
             "cached_prompt_tokens": _exact_builtin(self.cached_prompt_tokens),
             "reasoning_tokens": _exact_builtin(self.reasoning_tokens),
             "latency_ms": _exact_builtin(self.latency_ms),
+            "limiter_wait_ms": _exact_builtin(self.limiter_wait_ms),
         }
 
 
@@ -1737,13 +1741,14 @@ class RunCoordinationRepository:
         worker_id: str,
         config_hash: str,
         window_seconds: float,
+        rate_limit_policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY,
     ) -> WorkerMembershipToken:
         """§B.1 step 2: atomic IMMEDIATE follower admission; returns the membership token.
 
         SLICE-5 CONSUMER: ``elspeth join`` (which performs the filesystem
         preflight BEFORE calling this). Refuses with
         :class:`JoinRefusedError` when the run is not RUNNING, the joiner's
-        config hash disagrees, or the leader seat is not live (a follower
+        config hash or rate limit policy disagrees, or the leader seat is not live (a follower
         must never be the first process on an abandoned run). Seat liveness
         is judged against the Landscape database clock read inside this
         transaction (ADR-047).
@@ -1762,7 +1767,11 @@ class RunCoordinationRepository:
                 select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == run_id).with_for_update()
             ).one_or_none()
             database_now = read_landscape_decision_time(conn)
-            run = conn.execute(select(runs_table.c.status, runs_table.c.config_hash).where(runs_table.c.run_id == run_id)).one_or_none()
+            run = conn.execute(
+                select(runs_table.c.status, runs_table.c.config_hash, runs_table.c.rate_limit_policy_json).where(
+                    runs_table.c.run_id == run_id
+                )
+            ).one_or_none()
             if run is None:
                 raise JoinRefusedError(run_id, "run not found")
             if run.status != RunStatus.RUNNING.value:
@@ -1777,6 +1786,10 @@ class RunCoordinationRepository:
                     f"resolved settings hash {config_hash!r} does not match the run's "
                     f"config_hash {run.config_hash!r}; a joiner must run the identical pipeline",
                 )
+            policy_check = check_stored_rate_limit_policy(run.rate_limit_policy_json, rate_limit_policy)
+            if not policy_check.can_resume:
+                assert policy_check.reason is not None
+                raise JoinRefusedError(run_id, policy_check.reason)
             seat = conn.execute(
                 select(
                     run_coordination_table.c.leader_worker_id,

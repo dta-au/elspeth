@@ -21,7 +21,7 @@ from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.canonical import stable_hash
-from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, TelemetryEmitCallback
+from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, CallTiming, TelemetryEmitCallback
 from elspeth.plugins.transforms.aws.replay_sdk import require_replay_fields
 from elspeth.plugins.transforms.aws.textract_client import _observed_send_attempts, _record_send_attempt, _reset_send_attempts
 from elspeth.plugins.transforms.aws.textract_regions import is_supported_textract_region
@@ -283,7 +283,7 @@ class HeadBucketClient(AuditedClientBase):
         self,
         *,
         status: CallStatus,
-        latency_ms: float,
+        timing: CallTiming,
         response_status: str,
         attempts: int,
         http_status: int | None,
@@ -312,7 +312,8 @@ class HeadBucketClient(AuditedClientBase):
                     call_type=CallType.HTTP,
                     provider="aws-s3",
                     status=status,
-                    latency_ms=latency_ms,
+                    latency_ms=timing.latency_ms,
+                    limiter_wait_ms=timing.limiter_wait_ms,
                     state_id=self._telemetry_state_id(),
                     token_id=self._telemetry_token_id(),
                     request_hash=stable_hash(telemetry_request.to_dict()),
@@ -445,20 +446,20 @@ class HeadBucketClient(AuditedClientBase):
                 current_operation_id=self._operation_id,
                 current_call_index=call_index,
             )
-        started = time.perf_counter()
+        timing = CallTiming()
         proof: BucketRegionProof | None = None
         terminal_error: BucketRegionUnverifiedError | None = None
         attempts = 1
         _reset_send_attempts()
         try:
-            raw_response = self._sdk_client.head_bucket(Bucket=bucket)
+            with timing.provider_call():
+                raw_response = self._sdk_client.head_bucket(Bucket=bucket)
             proof, attempts = _success_proof(raw_response)
         except BucketRegionUnverifiedError as error:
             terminal_error = error
         except _provider_exception_types() as error:
             proof, terminal_error, attempts = _provider_outcome(error, observed_attempts=_observed_send_attempts())
 
-        latency_ms = (time.perf_counter() - started) * 1000
         http_status: int | None
         if proof is not None:
             status = CallStatus.SUCCESS
@@ -505,7 +506,7 @@ class HeadBucketClient(AuditedClientBase):
             request_data=request_payload,
             response_data=response_payload,
             error=error_payload,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
         )
         if session is not None and session.mode is RunMode.VERIFY:
             session.verify_call(
@@ -521,7 +522,7 @@ class HeadBucketClient(AuditedClientBase):
             )
         self._emit(
             status=status,
-            latency_ms=latency_ms,
+            timing=timing,
             response_status=response_status,
             attempts=attempts,
             http_status=http_status,
@@ -548,7 +549,7 @@ class HeadBucketClient(AuditedClientBase):
             raise AuditIntegrityError(f"S3 replay call {evidence.source_call_id} lost its response")
         response_payload = RawCallPayload(retained)
         error_payload = None if evidence.error_data is None else RawCallPayload(evidence.error_data)
-        latency_ms = evidence.latency_ms if evidence.latency_ms is not None else 0.0
+        timing = CallTiming(latency_ms=evidence.latency_ms, limiter_wait_ms=evidence.limiter_wait_ms)
         self._record_call(
             call_index=call_index,
             call_type=CallType.HTTP,
@@ -556,12 +557,13 @@ class HeadBucketClient(AuditedClientBase):
             request_data=request_payload,
             response_data=response_payload,
             error=error_payload,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             source_call_id=evidence.source_call_id,
         )
         self._emit(
             status=evidence.status,
-            latency_ms=latency_ms,
+            timing=timing,
             response_status=retained["status"],
             attempts=retained["attempts"],
             http_status=retained["http_status"],

@@ -42,9 +42,10 @@ from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, TransformErrorReason
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.limiter_wait import LimiterWaitClock, exclude_limiter_waits
 from elspeth.contracts.malformed_response import MalformedResponseError, ResponseRefusedError, ResponseRefusedReason
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.plugin_capabilities import ContentTrust
@@ -117,7 +118,7 @@ from elspeth.plugins.transforms.web_scrape_json_extraction import (
     _extract_json_records,
     check_json_source_url,
 )
-from elspeth.plugins.transforms.web_scrape_links import RecordLinkPolicyError, resolve_discovered_href
+from elspeth.plugins.transforms.web_scrape_links import RecordLinkPolicyError, resolve_discovered_href, validate_row_url_syntax
 from elspeth.plugins.transforms.web_scrape_pagination import (
     Follow,
     NoNext,
@@ -250,7 +251,7 @@ class WebScrapeHTTPConfig(BaseModel):
     timeout: int = Field(
         default=30,
         gt=0,
-        description="Total wall-clock seconds from dispatch for each HTTP request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description="Total seconds per HTTP request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Local rate-limiter waits are excluded and have no limit unless a service cap is configured.",
     )
     max_body_bytes: int = Field(
         default=10 * 1024 * 1024,  # 10 MB
@@ -887,9 +888,9 @@ class WebScrapeTransform(BaseTransform):
         http:
             abuse_contact: Email for abuse reports (required)
             scraping_reason: Why we're scraping (required)
-            timeout: Total wall-clock seconds from dispatch per request (default: 30),
-                including DNS, connect, TLS, send, headers, body, and redirects;
-                rate-limiter waits have a separate bound of the same duration.
+            timeout: Total seconds per request (default: 30), including DNS,
+                connect, TLS, send, headers, body, and redirects. Local
+                rate-limiter waits count only against a configured service cap.
 
     Error Handling (follows LLM plugin pattern):
         - Retryable errors (5xx, 429, network): Re-raised for engine retry
@@ -916,7 +917,7 @@ class WebScrapeTransform(BaseTransform):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:786ec5a3b7c806c9"
+    source_file_hash: str | None = "sha256:f8d129a53e172893"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1299,6 +1300,8 @@ class WebScrapeTransform(BaseTransform):
             if type(url) is not str:
                 raise TypeError("URL field must be a string")
             target = parse_http_target(url)
+            if self._url is None:
+                validate_row_url_syntax(url)
             validate_allowed_http_origin(target, self._request_allowed_origins)
         except SSRFBlockedError as e:
             return TransformResult.error(row_url_policy_refusal(e))
@@ -1306,6 +1309,14 @@ class WebScrapeTransform(BaseTransform):
             return TransformResult.error(row_url_value_refusal(URL_NOT_A_STRING, e))
         except KeyError as e:
             return TransformResult.error(row_url_value_refusal(URL_FIELD_MISSING, e))
+        with exclude_limiter_waits() as clock:
+            return self._process_url(row, ctx, target, clock, pagination_started)
+
+    def _process_url(
+        self, row: PipelineRow, ctx: TransformContext, target: HttpTarget, clock: LimiterWaitClock, pagination_started: float
+    ) -> TransformResult:
+        """Prepare and fetch an admitted URL under one elapsed budget for all pages."""
+        url = target.url
         if self._auth_header is not None:
             return TransformResult.error(
                 {
@@ -1522,6 +1533,8 @@ class WebScrapeTransform(BaseTransform):
                 parse=parse,
             )
             final_resolved_ip = _final_response_ip(response)
+        except LimiterWaitExceeded as e:
+            return TransformResult.error(e.to_transform_error_reason(), retryable=False)
         except HTTPResponseBodyRefused as e:
             return TransformResult.error(e.as_transform_reason())
         except WebScrapeError as e:
@@ -1577,7 +1590,7 @@ class WebScrapeTransform(BaseTransform):
                 if (
                     pagination is not None
                     and len(pagination_pages) > 1
-                    and time.monotonic() - pagination_started > pagination.max_elapsed_seconds
+                    and clock.monotonic() - pagination_started > pagination.max_elapsed_seconds
                 ):
                     return _page_error(
                         {"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"},
@@ -1650,7 +1663,7 @@ class WebScrapeTransform(BaseTransform):
                     return _page_error(
                         {"reason": "pagination_limit_exceeded", "error": "aggregate output limit exceeded"}, pagination_pages
                     )
-                if time.monotonic() - pagination_started > pagination.max_elapsed_seconds:
+                if clock.monotonic() - pagination_started > pagination.max_elapsed_seconds:
                     return _page_error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"}, pagination_pages)
             if isinstance(outcome, Stop):
                 return _page_error(
@@ -1682,7 +1695,7 @@ class WebScrapeTransform(BaseTransform):
             except (SSRFBlockedError, SSRFNetworkError) as exc:
                 return _page_error(row_url_policy_refusal(exc), pagination_pages, stop=ResponseRefusedReason.LINK_NOT_ALLOWED)
             # The next page shares the remaining budget with the whole walk.
-            remaining = pagination.max_elapsed_seconds - (time.monotonic() - pagination_started)
+            remaining = pagination.max_elapsed_seconds - (clock.monotonic() - pagination_started)
             if remaining <= 0:
                 return _page_error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"}, pagination_pages)
             pagination_pages[-1] = replace(pagination_pages[-1], stop="followed")
@@ -1693,10 +1706,12 @@ class WebScrapeTransform(BaseTransform):
                     parse = ResponseParse(self._admit_content)
                     response, final_hostname_url, call = self._fetch_url(safe_next, ctx, request_headers=request_headers, parse=parse)
                     final_resolved_ip = _final_response_ip(response)
+            except LimiterWaitExceeded as exc:
+                return _page_error(exc.to_transform_error_reason(), pagination_pages)
             except HTTPResponseBodyRefused as exc:
                 return _page_error(exc.as_transform_reason(), pagination_pages)
             except WebScrapeError as exc:
-                if time.monotonic() - pagination_started > pagination.max_elapsed_seconds:
+                if clock.monotonic() - pagination_started > pagination.max_elapsed_seconds:
                     return _page_error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"}, pagination_pages)
                 if exc.retryable:
                     exc.pagination_pages = tuple(pagination_pages)

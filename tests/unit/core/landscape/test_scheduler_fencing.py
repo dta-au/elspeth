@@ -19,6 +19,7 @@ import elspeth
 from elspeth.contracts import RunStatus
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import RunLeadershipLostError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler import BarrierJournalRepository, fencing
@@ -185,6 +186,7 @@ def _seed_leader() -> tuple[LandscapeDB, CoordinationToken]:
                 started_at=NOW,
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=RunStatus.RUNNING.value,
                 openrouter_catalog_sha256="0" * 64,

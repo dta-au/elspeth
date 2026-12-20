@@ -49,6 +49,7 @@ AWS_OPERATOR_PIPELINE_METRIC_NAMES: frozenset[str] = frozenset(
         "run.duration",
         "external_call.failure",
         "external_call.latency",
+        "external_call.limiter_wait",
         "llm.prompt_tokens",
         "llm.completion_tokens",
     }
@@ -105,6 +106,7 @@ class _OperatorPipelineMetrics:
     run_duration: Any
     external_call_failure: Any
     external_call_latency: Any
+    external_call_limiter_wait: Any
     llm_prompt_tokens: Any
     llm_completion_tokens: Any
 
@@ -125,6 +127,8 @@ class _OperatorPipelineMetrics:
             return
         if event.latency_ms is not None:
             self.external_call_latency.record(event.latency_ms / 1_000)
+        if event.limiter_wait_ms is not None:
+            self.external_call_limiter_wait.record(event.limiter_wait_ms / 1_000)
         if event.status is CallStatus.ERROR:
             self.external_call_failure.add(1)
         if event.call_type is not CallType.LLM or event.token_usage is None:
@@ -385,7 +389,12 @@ def _wire_pipeline_instruments(provider: _Provider) -> _OperatorPipelineMetrics:
         ),
         external_call_latency=meter.create_histogram(
             "external_call.latency",
-            description="Audited external-call latency.",
+            description="Audited provider latency excluding rate-limiter wait.",
+            unit="s",
+        ),
+        external_call_limiter_wait=meter.create_histogram(
+            "external_call.limiter_wait",
+            description="Audited rate-limiter wait, including refused acquisitions.",
             unit="s",
         ),
         llm_prompt_tokens=meter.create_counter(

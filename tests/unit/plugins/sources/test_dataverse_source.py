@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -15,7 +16,7 @@ import pytest
 from elspeth.contracts import CallStatus
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseClient,
@@ -397,6 +398,47 @@ def _make_source(config: dict[str, Any]) -> Any:
     from elspeth.plugins.sources.dataverse import DataverseSource
 
     return DataverseSource(config)
+
+
+@pytest.mark.parametrize("refused_attempt", [1, 2], ids=["metadata", "odata-page"])
+def test_source_records_limiter_refusal_before_failing_load(monkeypatch: pytest.MonkeyPatch, refused_attempt: int) -> None:
+    source = _make_source(_base_config(include_formatted_values=True))
+    ctx = _mock_source_context()
+    attempts = 0
+    now = 0.0
+
+    def acquire(**_kwargs: Any) -> None:
+        nonlocal attempts, now
+        attempts += 1
+        if attempts == refused_attempt:
+            now += 1.375
+            raise LimiterWaitExceeded("dataverse_source", 1.25)
+
+    def metadata(*_args: Any, **_kwargs: Any) -> httpx.Response:
+        assert attempts == 1 and refused_attempt == 2
+        return httpx.Response(200, json={"LogicalName": "contact", "EntitySetName": "contacts"})
+
+    with patch("azure.identity.ClientSecretCredential", new=_client_secret_credential_factory):
+        source.on_start(_mock_lifecycle_context())
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    monkeypatch.setattr(source._client, "_limiter", SimpleNamespace(acquire=acquire))
+    monkeypatch.setattr(source._client, "_validate_url_ssrf", _make_ssrf_safe)
+    monkeypatch.setattr(source._client._client, "get", metadata)
+    try:
+        with pytest.raises(LimiterWaitExceeded) as raised:
+            list(source.load(ctx))
+    finally:
+        source.close()
+    assert raised.value.service == "dataverse_source" and raised.value.wait_budget_seconds == 1.25
+    assert attempts == ctx.record_call.call_count == refused_attempt
+    call = ctx.record_call.call_args.kwargs
+    assert call["status"] is CallStatus.ERROR
+    assert call["latency_ms"] is None and call["limiter_wait_ms"] == 1375.0
+    assert call["error"]["request_sent"] is False and call["error"]["refusal_category"] == "rate_limiter"
+    assert LimiterWaitExceeded.from_audit_dict(call["error"]).service == "dataverse_source"
+    assert "Authorization" not in call["request_data"]["headers"]
+    if refused_attempt == 2:
+        assert "FormattedValue" in call["request_data"]["headers"]["Prefer"]
 
 
 def _make_source_unlocked(config: dict[str, Any]) -> Any:
@@ -1181,6 +1223,56 @@ class TestBuildQueryUrl:
 class TestDataverseSourceLoadStructured:
     """Tests for load() with structured OData queries."""
 
+    @pytest.mark.parametrize("interrupted", [False, True])
+    def test_verify_matches_unsent_metadata_before_credentials(self, interrupted: bool) -> None:
+        source = _make_source(_base_config())
+        refusal = LimiterWaitExceeded("dataverse_source", 3.0)
+        preflights: list[dict[str, Any]] = []
+        verified: list[str] = []
+
+        class Verify:
+            mode = RunMode.VERIFY
+
+            def preflight_verify_operation_http_managed_identity(self, **kwargs: Any) -> Any:
+                preflights.append(kwargs["request_data"])
+                return SimpleNamespace(source_call_id="source-refused")
+
+            def admit_verify_operation_http_managed_identity(self, **kwargs: Any) -> str:
+                assert kwargs["limiter_refusal"] is refusal
+                assert kwargs["request_data"] == preflights[-1]
+                assert "Authorization" not in kwargs["request_data"]["headers"]
+                return "source-refused"
+
+            def verify_call(self, **kwargs: Any) -> None:
+                assert kwargs["live_status"] is CallStatus.ERROR and kwargs["live_response_data"] is None
+                assert kwargs["live_error_data"] == refusal.to_audit_dict()
+                assert kwargs["request_data"] == preflights[-1]
+                verified.append(kwargs["current_call_id"])
+
+        def refuse(**_kwargs: Any) -> None:
+            if interrupted:
+                raise InterruptedError("shutdown")
+            raise refusal
+
+        lifecycle = _mock_lifecycle_context()
+        ctx = _mock_source_context()
+        lifecycle.call_mode_session = ctx.call_mode_session = Verify()
+        lifecycle.rate_limit_registry = SimpleNamespace(get_limiter=lambda service: SimpleNamespace(acquire=refuse))
+        ctx.record_call = _CallRecorder(return_value=SimpleNamespace(call_index=0, call_id="live-refused"))
+        with patch("azure.identity.ClientSecretCredential") as credential:
+            source.on_start(lifecycle)
+            try:
+                with pytest.raises(LimiterWaitInterrupted if interrupted else LimiterWaitExceeded) as raised:
+                    list(source.load(ctx))
+            finally:
+                source.close()
+            credential.return_value.get_token.assert_not_called()
+        if interrupted:
+            assert verified == []
+        else:
+            assert raised.value is refusal
+            assert verified == ["live-refused"]
+
     @pytest.mark.parametrize("reason", ["missing", "ambiguous"])
     def test_verify_refuses_metadata_before_credential_or_client(self, reason: str) -> None:
         source = _make_source(_base_config())
@@ -1599,13 +1691,15 @@ class TestDataverseSourceLoadStructured:
                 [{"contactid": "1"}],
                 next_link="https://myorg.crm.dynamics.com/next",
             ),
-            _make_page([{"contactid": "2"}]),
+            replace(_make_page([{"contactid": "2"}]), limiter_wait_ms=125.0),
         ]
         source = _make_source_for_load(pages, _base_config())
         ctx = _mock_source_context()
 
         list(source.load(ctx))
         assert ctx.record_call.call_count == 3
+        assert ctx.record_call.call_args.kwargs["limiter_wait_ms"] == 125.0
+        assert "limiter_wait_ms" not in ctx.record_call.call_args.kwargs["response_data"]
 
     def test_load_records_entity_metadata_probe_before_structured_page_fetch(self) -> None:
         """Structured load records the startup entity metadata probe inside load()."""

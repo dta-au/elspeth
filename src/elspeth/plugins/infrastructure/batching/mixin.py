@@ -21,6 +21,7 @@ import structlog
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.batch_runtime import BatchTransformRuntime
 from elspeth.contracts.errors import FrameworkBugError, SchedulerLeaseLostError
+from elspeth.contracts.limiter_wait import bind_limiter_waits
 from elspeth.plugins.infrastructure.batching.ports import OutputPort
 from elspeth.plugins.infrastructure.batching.row_reorder_buffer import (
     RowReorderBuffer,
@@ -243,7 +244,7 @@ class BatchTransformMixin(BatchTransformRuntime):
         # Submit to worker pool
         try:
             future = self._batch_executor.submit(
-                self._process_and_complete,
+                bind_limiter_waits(self._process_and_complete),
                 ticket,
                 token,
                 row,

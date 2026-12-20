@@ -215,6 +215,17 @@ def _static_name(expr: ast.expr, imports: dict[str, str]) -> str:
     return ""
 
 
+def test_http_policy_codes_partition_transport_body_and_limiter_failures() -> None:
+    from elspeth.contracts.http_policy import HTTP_FAILURE_CODES
+    from elspeth.contracts.malformed_response import HTTP_BODY_POLICY_CODES
+
+    transport_only = {"authority_refused", "deadline_exceeded", "transport_failed"}
+    no_send = {"limiter_wait_exceeded"}
+    body = set(HTTP_BODY_POLICY_CODES.values())
+    assert body.isdisjoint(transport_only | no_send)
+    assert transport_only | no_send | body == HTTP_FAILURE_CODES
+
+
 def _check_response_reasons(module: ast.Module, *, http_client: bool = False) -> None:
     """Check direct constructor arguments as well as references to closed enum members."""
     from elspeth.contracts.malformed_response import (
@@ -439,17 +450,8 @@ def test_raw_reader_gate_controls(expression: str) -> None:
     _check_encoded_reader(ast.parse("reader.read(); stream = self.response.stream"))
 
 
-# Remaining HTTPX consumers belong to the next LLM bundle. A new receiver
-# spelling is unclassified until reviewed, even if it is not named response.
-_HTTP_TEXT = {
-    ("elspeth/plugins/infrastructure/clients/dataverse.py", "_execute_request", "response"): 2,
-    ("elspeth/plugins/transforms/azure/analyze_lro.py", "_api_error_result", "response"): 1,
-    ("elspeth/plugins/transforms/azure/analyze_lro.py", "_parse_json_strict", "response"): 1,
-    ("elspeth/plugins/transforms/azure/base.py", "_parse_external_json_response", "response"): 1,
-    ("elspeth/plugins/transforms/llm/providers/openrouter.py", "_http_error_body_text", "error.response"): 1,
-}
-
-# Owned document fields and third-party document models, grouped by module.
+# HTTP clients decode admitted bytes explicitly. Every remaining .text read
+# belongs to an owned document field or a third-party document model.
 _NON_HTTP_TEXT = {
     "elspeth/contracts/chat_parts.py": {"self": 2, "part": 3},
     "elspeth/contracts/plugin_assistance.py": {"self": 4},
@@ -458,7 +460,6 @@ _NON_HTTP_TEXT = {
     "elspeth/plugins/sinks/csv_sink.py": {"routing.error_reason": 1, "routing.disposition_reason": 1},
     "elspeth/plugins/transforms/aws/textract_document_analysis.py": {"normalized": 1, "query": 1},
     "elspeth/plugins/transforms/aws/textract_inline_analysis.py": {"normalized": 1, "query": 1},
-    "elspeth/plugins/transforms/azure/analyze_lro.py": {"self": 1},
     "elspeth/plugins/transforms/blob_csv_expand.py": {"loaded": 1},
     "elspeth/plugins/transforms/pdf_rasterize.py": {"page": 7},
     "elspeth/plugins/transforms/rag/core.py": {"formatted": 1},
@@ -507,27 +508,14 @@ def test_text_gate_controls() -> None:
 
 
 def test_http_response_text_inventory() -> None:
-    http: Counter[tuple[str, str, str]] = Counter()
     other: dict[str, Counter[str]] = {}
     for path in iter_gate_files(_SRC):
         relative = path.relative_to(_SRC).as_posix()
         tree = ast.parse(path.read_bytes())
-        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
         for node in ast.walk(tree):
             expression = _text_receiver(node)
-            if expression is None:
-                continue
-            owner: ast.AST = node
-            while owner in parents and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                owner = parents[owner]
-            function = owner.name if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)) else ""
-            receiver = ast.unparse(expression)
-            site = (relative, function, receiver)
-            if site in _HTTP_TEXT:
-                http[site] += 1
-            else:
-                other.setdefault(relative, Counter())[receiver] += 1
-    assert http == _HTTP_TEXT
+            if expression is not None:
+                other.setdefault(relative, Counter())[ast.unparse(expression)] += 1
     assert other == _NON_HTTP_TEXT
 
 
@@ -562,7 +550,7 @@ def _link_reparses(path: Path, tree: ast.Module) -> list[int]:
             continue
         link_scope = (
             path.name == "web_scrape_pagination.py"
-            or (path.name == "web_scrape.py" and function.name in {"process", "_validate_pagination_url"})
+            or (path.name == "web_scrape.py" and function.name in {"process", "_process_url", "_validate_pagination_url"})
             or function.name in {"assess_links", "retain_link", "safe_link_header_for_audit"}
             or any(
                 isinstance(part, ast.Name) and part.id in {"LinkHeader", "LinkValue", "UriReference", "LinkAssessment"}

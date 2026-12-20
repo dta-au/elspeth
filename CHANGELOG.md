@@ -18,28 +18,26 @@ cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
 Payload purge is not available in this release. The session epoch moves to 81
-and the Landscape epoch stays at 51. ELSPETH refuses earlier Sessions stores
-on open, including epoch 80. Preserve the old store with the application that
-recorded it and provision a new epoch-81 Sessions store. There is no migration.
-A 0.8.20 Landscape store is refused on open until the index statements its
-refusal names have been run. Earlier releases refuse to open a store
-created or upgraded by 0.8.21. Resuming a run
+and the Landscape epoch moves to 52. Preserve both old stores with the
+application that recorded them and provision new stores. Earlier releases
+refuse stores created by 0.8.21. Resuming a run
 across a release is not supported; finish or abandon interrupted runs before
 upgrading. The dated entry does not establish qualification, a published tag
 or an image.
 
 ### Upgrade notes
 
-- **Sessions epoch 81 and Landscape epoch 51.** Sessions epoch 81 adds two
+- **Sessions epoch 81 and Landscape epoch 52.** Sessions epoch 81 adds two
   indexed keys for replaying private Composer evidence. It retains the Composer
   tool effect receipt table (`composer_tool_effect_receipts`) introduced in
   epoch 80. ELSPETH refuses Sessions stores from earlier releases on open.
   It also refuses epoch-80 stores from earlier 0.8.21 builds. Preserve the
   old store with the application that recorded it and provision a new epoch-81
-  Sessions store. There is no migration. Landscape remains at epoch 51. A
-  0.8.20 Landscape store is refused on open until the index statements below
-  that its refusal names have been run. Apart from those index statements,
-  this authorizes no migration, reset, restamping or downgrade.
+  Sessions store. There is no migration.
+- **Preserve the old Landscape store and provision a new epoch-52 Landscape store.**
+  ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
+  Adding indexes cannot supply the new run policy and call timing evidence.
+  This authorizes no migration, reset, restamping or downgrade.
 - **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
   notes first.**
 - **Finish or abandon interrupted runs before upgrading.** Resuming a run across
@@ -47,6 +45,34 @@ or an image.
   finish interrupted runs and export what you need, including pipeline YAML.
   Drain in-flight web runs. Keep the earlier application available to read the
   original conversations.
+- **Finish pending audit exports with the earlier application.** Keep that
+  application to verify existing bundles. This release refuses
+  `audit-export-v3` settings, bundles and pending exports. Remove an explicit
+  `landscape.export.serialization_version` or set it to `audit-export-v4`.
+  Update readers to use `audit_records.v4.jsonl` for CSV deliveries and to
+  read the run's `rate_limit_policy` and each call's `limiter_wait_ms`.
+  Record hashes change. Do not rename or relabel old exports.
+- **Check URLs in input rows.** `web_scrape` and `blob_fetch` now reject
+  malformed `url_field` values before DNS and route the row through
+  `on_error` with cause `malformed_url`. Use `/` between path segments,
+  encode spaces as `%20` and keep valid escapes unchanged. See the
+  [correction examples](docs/reference/web-scrape-transform.md#url-origin-policy-and-query-parameters).
+- **Review service rates and waiting times.** An entry without a rate now
+  inherits `default_requests_per_minute`. Set `requests_per_minute: 60` on
+  that service to retain its previous rate if your default differs. CLI
+  pipelines use `rate_limit`. Web runs use the operator's `execution_rate_limit`.
+  There is no default cap on waiting for capacity. This removes Textract's
+  30-second default and its use of poll and request timeouts as wait caps.
+  Set `default_limiter_wait_seconds` or a service's `limiter_wait_seconds`
+  to a finite positive number of seconds to bound each wait. Provider
+  timeouts exclude these waits, so elapsed wall time can increase.
+- **Handle a wait refusal separately from a provider timeout.** A call that
+  reaches its cap records `request_sent=false` and no provider latency.
+  A transform routes `limiter_wait_exceeded` through `on_error` without a
+  retry. Preflight and source refusals fail the run. Sinks follow their
+  existing failure handling with evidence that this request was never sent.
+  Power Automate adds the `limiter_wait_exceeded` failure code. Textract
+  records zero attempts for a refusal before the first send.
 
 - **Check LLM request budgets.** An unusable generation can now consume another
   provider request. The `retry.max_attempts` limit includes the first attempt
@@ -103,21 +129,6 @@ or an image.
 - A sink that declares `FreshMemberReconcileCapability` must implement `reconcile_fresh_member_effect`. Preflight refuses a sink that does not, before the run starts.
 - CI no longer runs on pushes to `release/**`. A release pull request into main runs CI when it is marked ready for review or labelled `ci:run-release`. The required `CI Success` check fails unless every gating job succeeded, and required checks test the exact head commit they report on. Runtime behaviour does not change.
 - `scripts/check_contracts.py` (and the `check-contracts` console script) exits 2 unless given a census base (`--census-base REF`, for example `"$(git merge-base HEAD refs/remotes/origin/main)"` as CI and the full-suite gate use) or `--no-census-base` to skip the increase-reason ratchet. The full-suite gate's contracts stage fails when `refs/remotes/origin/main` cannot be resolved.
-- Landscape stores created before 0.8.21 are refused on open until up to three indexes exist. The Landscape schema epoch does not
-  change. The refusal names each missing index and prints its statement. Run them before starting
-  0.8.21 against an existing store; the statements are the same on SQLite and PostgreSQL:
-
-  ```sql
-  CREATE INDEX ix_tokens_run_id ON tokens (run_id);
-  CREATE INDEX ix_token_lineage_frames_group_member_token ON token_lineage_frames (run_id, group_id, member_key, token_id);
-  CREATE INDEX ix_token_lineage_frames_group_kind ON token_lineage_frames (run_id, group_id, kind);
-  ```
-
-  Then drop the index this release no longer uses: `DROP INDEX ix_token_lineage_frames_group;`. A store that keeps it
-  still opens. Building the indexes reads the whole `tokens` and `token_lineage_frames` tables. Create only the indexes
-  the refusal names. A store created or upgraded by 0.8.21 is refused by earlier releases.
-- If an index with one of these names already exists on SQLite under a different letter case, the store is refused
-  without the statements. Inspect it before upgrading.
 - Resume, export, run diagnostics and the lineage analyzer refuse stored lineage that this release would not write,
   with an audit integrity error that names the run and token. Run diagnostics for a run with one such frame now fail
   as a whole instead of showing the frame as stored. `can_resume` raises that error instead of returning a result.

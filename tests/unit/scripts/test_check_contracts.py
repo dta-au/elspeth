@@ -786,6 +786,20 @@ class RuntimeTestConfig:
     assert violations == []
 
 
+def test_nested_rate_limit_coverage_detects_missing_wait_cap(tmp_path: Path) -> None:
+    config = tmp_path / "config.py"
+    runtime = tmp_path / "runtime.py"
+    config.write_text("class ServiceRateLimit:\n    requests_per_minute: int | None\n    limiter_wait_seconds: float | None\n")
+    runtime.write_text("""
+class RuntimeServiceRateLimit:
+    @classmethod
+    def from_settings(cls, settings):
+        return cls(requests_per_minute=settings.requests_per_minute)
+""")
+    violations = check_from_settings_coverage(config, runtime)
+    assert [(v.runtime_class, v.orphaned_field) for v in violations] == [("RuntimeServiceRateLimit", "limiter_wait_seconds")]
+
+
 def test_check_from_settings_coverage_detects_orphan(tmp_path: Path) -> None:
     """check_from_settings_coverage detects orphaned Settings fields."""
     config_file = tmp_path / "config.py"

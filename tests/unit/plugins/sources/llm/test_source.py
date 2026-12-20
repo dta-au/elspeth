@@ -15,13 +15,14 @@ from structlog.testing import capture_logs
 from elspeth.contracts import CallType, Determinism, RunMode, SourceRow
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.chat_parts import ChatMessage
-from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, TelemetryExporterError
+from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, LimiterWaitExceeded, TelemetryExporterError
 from elspeth.contracts.events import ResourceCleanupFailed
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, PluginCapability, WebConfigAuthority
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.plugin_semantics import ContentKind, TextFraming
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.llm import LLMClientError
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sources.llm import LLMSource
@@ -398,7 +399,7 @@ def test_provider_error_records_operation_parented_trace(
     source: LLMSource,
     source_context: PluginContext,
 ) -> None:
-    provider = FakeProvider(LLMClientError("provider failed", retryable=False))
+    provider = FakeProvider(LLMClientError("provider failed", retryable=False), latency_ms=65.5, limiter_wait_ms=0.0)
     tracer = RecordingTracer()
     _install_provider(source, provider)
     source._tracer = tracer
@@ -415,7 +416,27 @@ def test_provider_error_records_operation_parented_trace(
     )
     assert tracer.errors[0]["prompt"] == "Summarise the audit topic."
     assert tracer.errors[0]["model"] == "openai/gpt-4o-mini"
-    assert isinstance(tracer.errors[0]["latency_ms"], float)
+    assert tracer.errors[0]["latency_ms"] == 65.5
+    assert tracer.errors[0]["limiter_wait_ms"] == 0.0
+
+
+def test_limiter_refusal_traces_only_actual_wait_and_preserves_source_failure(
+    source: LLMSource,
+    source_context: PluginContext,
+) -> None:
+    refusal = LimiterWaitExceeded("llm", 1.0)
+    provider = FakeProvider(refusal, limiter_wait_ms=1001.25)
+    tracer = RecordingTracer()
+    _install_provider(source, provider)
+    source._tracer = tracer
+
+    with pytest.raises(LimiterWaitExceeded) as error:
+        list(source.load(source_context))
+    assert error.value is refusal
+    assert tracer.successes == []
+    [trace] = tracer.errors
+    assert trace["latency_ms"] is None
+    assert trace["limiter_wait_ms"] == 1001.25
 
 
 def test_bad_provider_result_remains_primary_when_close_also_fails(
@@ -480,7 +501,8 @@ def test_bad_provider_result_records_operation_parented_error_trace(
     )
     assert tracer.errors[0]["prompt"] == "Summarise the audit topic."
     assert tracer.errors[0]["model"] == "served-model"
-    assert isinstance(tracer.errors[0]["latency_ms"], float)
+    assert tracer.errors[0]["latency_ms"] is None
+    assert tracer.errors[0]["limiter_wait_ms"] is None
 
 
 @pytest.mark.parametrize(
@@ -1204,7 +1226,9 @@ def test_success_records_operation_parented_trace_with_served_result_details(
             usage=usage,
             model="served-model",
             finish_reason=FinishReason.STOP,
-        )
+        ),
+        latency_ms=34.25,
+        limiter_wait_ms=1200.0,
     )
     tracer = RecordingTracer()
     _install_provider(source, provider)
@@ -1225,7 +1249,8 @@ def test_success_records_operation_parented_trace_with_served_result_details(
     assert trace["response_content"] == "A careful answer"
     assert trace["model"] == "served-model"
     assert trace["usage"] is usage
-    assert isinstance(trace["latency_ms"], float)
+    assert trace["latency_ms"] == 34.25
+    assert trace["limiter_wait_ms"] == 1200.0
 
 
 @pytest.mark.parametrize("record_method", ["record_success", "record_error"])
@@ -1274,7 +1299,7 @@ def test_success_trace_does_not_suppress_unsuppressible_failures(
             response_content="response",
             model="served-model",
             usage=TokenUsage.unknown(),
-            latency_ms=1.0,
+            timing=CallTiming(latency_ms=1.0),
         )
 
 
@@ -1296,7 +1321,7 @@ def test_error_trace_does_not_suppress_unsuppressible_failures(
             prompt="prompt",
             error_message="provider failed",
             model="configured-model",
-            latency_ms=1.0,
+            timing=CallTiming(latency_ms=1.0),
         )
 
 

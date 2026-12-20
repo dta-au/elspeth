@@ -176,10 +176,15 @@ Investigate and resolve production pipeline issues.
 2. **Check for bottlenecks:**
    ```bash
    # External call timing from the audit database
-   sqlite3 runs/audit.db "
-     SELECT call_type, status, COUNT(*) AS calls, AVG(latency_ms) AS avg_latency_ms
-     FROM calls
-     GROUP BY call_type, status
+   sqlite3 -readonly runs/audit.db "
+     SELECT c.call_type, c.status, COUNT(*) AS calls,
+            AVG(c.latency_ms) AS avg_latency_ms,
+            AVG(c.limiter_wait_ms) AS avg_limiter_wait_ms
+     FROM calls c
+     LEFT JOIN node_states s ON s.state_id = c.state_id
+     LEFT JOIN operations o ON o.operation_id = c.operation_id
+     WHERE COALESCE(s.run_id, o.run_id) = '<RUN_ID>'
+     GROUP BY c.call_type, c.status
      ORDER BY avg_latency_ms DESC;
    "
 
@@ -187,10 +192,11 @@ Investigate and resolve production pipeline issues.
    sqlite3 runs/audit.db "EXPLAIN QUERY PLAN SELECT * FROM node_states ns JOIN tokens t ON ns.token_id = t.token_id WHERE t.row_id = 'xxx';"
    ```
 
-3. **Check rate limiting:**
+3. **Check rate limiting.** Compare the measured waits with the run's
+   effective limits. Each average excludes unmeasured values. A refusal
+   before dispatch contributes a wait and no provider latency.
    ```bash
-   # See if rate limit is throttling
-   grep "rate_limit" pipeline.log
+   sqlite3 -readonly runs/audit.db "SELECT rate_limit_policy_json FROM runs WHERE run_id = '<RUN_ID>';"
    ```
 
 ### Common Causes
@@ -214,8 +220,8 @@ Investigate and resolve production pipeline issues.
    ```yaml
    rate_limit:
      services:
-       external_api:
-         requests_per_second: 5
+       openrouter:
+         requests_per_minute: 30
    ```
 
 3. **Vacuum database**:

@@ -7,10 +7,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from elspeth.contracts.call_data import HTTPCallRequest
+from elspeth.contracts.call_data import HTTPCallRequest, LLMCallError
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallStatus, CallType, RunMode
-from elspeth.contracts.errors import AuditIntegrityError, VerificationMismatchError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, VerificationMismatchError
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.row_data import CallDataResult, CallDataState
@@ -30,6 +30,7 @@ def _factory() -> tuple[Mock, SimpleNamespace]:
         status=CallStatus.SUCCESS,
         error_json=None,
         latency_ms=12.0,
+        limiter_wait_ms=2500.0,
     )
     factory.query.get_all_calls_for_run.return_value = [call]
     factory.execution.get_all_operation_calls_for_run.return_value = []
@@ -59,6 +60,7 @@ def test_replay_consumes_exact_source_call_and_fails_on_missing_occurrence() -> 
         current_call_index=0,
     )
     assert evidence.source_call_id == "source-call"
+    assert (evidence.latency_ms, evidence.limiter_wait_ms) == (12.0, 2500.0)
     session.assert_complete()
     with pytest.raises(AuditIntegrityError, match="already consumed"):
         session.replay_call(
@@ -218,6 +220,33 @@ def test_http_comparison_excludes_only_date_headers(call_type: CallType) -> None
     }
     assert response["headers"]["dAtE"] == "today"
     assert response["transport"]["headers"][0] == ["dAtE", "today"]
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_redirect_comparison_applies_date_policy_to_completed_hops_only(refused: bool) -> None:
+    def chain(date: str, *, tag: str = "fixed", service: str = "local") -> dict:
+        first = {
+            "request": {"url": "https://example.org/two"},
+            "response": {
+                "status_code": 302,
+                "headers": {"Date": date, "ETag": tag, "Location": "/three"},
+                "transport": {"headers": [["DATE", date], ["ETag", tag], ["Location", "/three"]]},
+            },
+        }
+        last = {"request": {"url": "https://example.org/three"}}
+        if refused:
+            last["error"] = dict(LimiterWaitExceeded(service, 1.0).to_audit_dict())
+        else:
+            last["response"] = {"status_code": 200, "headers": {"date": date}}
+        return {"status_code": 301, "headers": {"Location": "/two"}, "transport": {"redirect_hops": [first, last]}}
+
+    before = chain("today")
+    comparison = _verification_response(CallType.HTTP, before)
+    assert comparison == _verification_response(CallType.HTTP, chain("tomorrow"))
+    assert comparison != _verification_response(CallType.HTTP, chain("today", tag="updated"))
+    if refused:
+        assert comparison != _verification_response(CallType.HTTP, chain("today", service="other"))
+    assert before == chain("today")
 
 
 def test_llm_comparison_excludes_only_raw_response_identity() -> None:
@@ -588,3 +617,91 @@ def test_source_load_managed_identity_refuses_missing_auth_before_token() -> Non
     )
     with pytest.raises(AuditIntegrityError, match="fingerprinted Authorization"):
         session.preflight_verify_operation_http_managed_identity(request_data=archived, current_operation_id="current-operation")
+
+
+@pytest.mark.parametrize("source_refused", [True, False])
+@pytest.mark.parametrize("live_refused", [True, False])
+def test_source_load_verifies_no_send_separately_from_completed_dispatch(source_refused: bool, live_refused: bool) -> None:
+    factory, call = _factory()
+    call.state_id = None
+    call.operation_id = "source-operation"
+    factory.query.get_all_calls_for_run.return_value = []
+    factory.execution.get_all_operation_calls_for_run.return_value = [call]
+    factory.execution.get_operation.return_value = SimpleNamespace(operation_type="source_load")
+    factory.execution.list_source_calls_for_current_parent.return_value = [call]
+    partial = {"method": "GET", "url": "https://example.org/source/page", "headers": {"Accept": "application/json"}}
+    sent = {**partial, "headers": {"Authorization": f"<fingerprint:{'0' * 64}>", "Accept": "application/json"}}
+    refusal = LimiterWaitExceeded("source", 2.0)
+    factory.execution.get_call_request_data.return_value = CallDataResult(
+        state=CallDataState.AVAILABLE, data=partial if source_refused else sent
+    )
+    if source_refused:
+        call.latency_ms = None
+        call.error_json = canonical_json(refusal.to_audit_dict())
+        call.status = CallStatus.ERROR
+        factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.NEVER_STORED, data=None)
+    session = AuditedCallModeSession(
+        factory, current_run_id="current", source_run_id="source", mode=RunMode.VERIFY, coordination_token=_CURRENT_TOKEN
+    )
+    evidence = session.preflight_verify_operation_http_managed_identity(request_data=partial, current_operation_id="current-operation")
+    current = partial if live_refused else sent
+    session.admit_verify_operation_http_managed_identity(
+        request_data=current,
+        current_operation_id="current-operation",
+        current_call_index=0,
+        source_call_id=evidence.source_call_id,
+        limiter_refusal=refusal if live_refused else None,
+    )
+    decision = session.verify_call(
+        call_type=CallType.HTTP,
+        request_data=current,
+        current_state_id=None,
+        current_operation_id="current-operation",
+        current_call_index=0,
+        current_call_id="current-call",
+        live_status=CallStatus.ERROR if live_refused else CallStatus.SUCCESS,
+        live_response_data=None if live_refused else {"status_code": 200, "transport": {"body_b64": ""}},
+        live_error_data=refusal.to_audit_dict() if live_refused else None,
+    )
+    assert decision.is_match is (source_refused == live_refused)
+    if source_refused == live_refused:
+        session.assert_complete()
+    else:
+        with pytest.raises(VerificationMismatchError):
+            session.assert_complete()
+
+
+@pytest.mark.parametrize("defect", [None, "unmeasured", "latency", "usage", "response", "wrong_shape"])
+def test_queued_llm_refusal_has_no_provider_result(defect: str | None) -> None:
+    factory, call = _factory()
+    call.call_type = CallType.LLM
+    call.status = CallStatus.ERROR
+    call.latency_ms = 0.0 if defect == "latency" else None
+    call.limiter_wait_ms = None if defect == "unmeasured" else 0.0
+    call.prompt_tokens = 0 if defect == "usage" else None
+    call.completion_tokens = call.cached_prompt_tokens = call.reasoning_tokens = call.returned_model = None
+    refusal = LimiterWaitExceeded("provider", 0.1)
+    wire = refusal.to_audit_dict() if defect == "wrong_shape" else LLMCallError.from_limiter_refusal(refusal).to_dict()
+    call.error_json = canonical_json(wire)
+    if defect != "response":
+        factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.NEVER_STORED, data=None)
+
+    def session() -> AuditedCallModeSession:
+        return AuditedCallModeSession(
+            factory, current_run_id="current", source_run_id="source", mode=RunMode.REPLAY, coordination_token=_CURRENT_TOKEN
+        )
+
+    if defect is not None:
+        with pytest.raises(AuditIntegrityError, match="limiter"):
+            session()
+        return
+    evidence = session().replay_call(
+        call_type=CallType.LLM,
+        request_data={"method": "GET", "url": "https://example.org/"},
+        current_state_id="current-state",
+        current_operation_id=None,
+        current_call_index=0,
+    )
+    assert evidence.error_data == wire
+    assert evidence.latency_ms is None
+    assert evidence.limiter_wait_ms == 0.0

@@ -41,13 +41,18 @@ from sqlalchemy import update
 
 from elspeth.contracts import Checkpoint, RunStatus
 from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.core.checkpoint.manager import CheckpointCorruptionError
 from elspeth.core.checkpoint.recovery import NonResumableRunError, RecoveryManager, check_run_status_resumable
+from elspeth.core.config import RateLimitSettings
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import runs_table
+from elspeth.core.rate_limit import RateLimitRegistry
+from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.resume import ResumeCoordinator
 from elspeth.engine.spans import SpanFactory
 from tests.fixtures.audit_hashing import fake_sha256
@@ -61,7 +66,7 @@ def db() -> LandscapeDB:
     return make_landscape_db()
 
 
-def _insert_run(db: LandscapeDB, run_id: str, *, status: RunStatus | str) -> None:
+def _insert_run(db: LandscapeDB, run_id: str, *, status: RunStatus | str, policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY) -> None:
     with db.write_connection() as conn:
         conn.execute(
             runs_table.insert().values(
@@ -69,6 +74,7 @@ def _insert_run(db: LandscapeDB, run_id: str, *, status: RunStatus | str) -> Non
                 started_at=datetime.now(UTC),
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                rate_limit_policy_json=policy.to_json(),
                 canonical_version=CANONICAL_VERSION,
                 status=status,
                 openrouter_catalog_sha256="0" * 64,
@@ -270,6 +276,28 @@ class TestCheckRunStatusResumable:
 
 
 class TestResumeEntryGuard:
+    def test_injected_policy_guard_precedes_checkpoint_and_seat_changes(self, db: LandscapeDB) -> None:
+        run_id = "run-operator-cap"
+        original = RuntimeRateLimitConfig.from_settings(RateLimitSettings())
+        capped = RuntimeRateLimitConfig.from_settings(RateLimitSettings(default_limiter_wait_seconds=1.5))
+        _insert_run(db, run_id, status=RunStatus.FAILED, policy=RateLimitRegistry(original).policy())
+        config = cast(Any, SimpleNamespace(config={}))
+        point = _resume_point_for(run_id)
+        changed = Orchestrator(db, rate_limit_registry=RateLimitRegistry(capped))._resume_coordinator
+        with (
+            patch.object(changed, "_acquire_resume_leadership") as acquire,
+            pytest.raises(NonResumableRunError, match="rate limit policy") as refused,
+        ):
+            changed.resume(point, config, cast(Any, None), payload_store=MockPayloadStore())
+        assert refused.value.cause is ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED
+        acquire.assert_not_called()
+        assert _run_status_of(db, run_id) == RunStatus.FAILED
+
+        # The same pipeline under an independently rebuilt matching registry reaches the checkpoint check.
+        matching = Orchestrator(db, rate_limit_registry=RateLimitRegistry(original))._resume_coordinator
+        with pytest.raises(OrchestrationInvariantError, match="CheckpointManager is required"):
+            matching.resume(point, config, cast(Any, None), payload_store=MockPayloadStore())
+
     @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
     @pytest.mark.parametrize("agree", [True, False], ids=["nonlive", "conflicting-settings"])
     def test_requested_nonlive_mode_refused_on_live_run(self, db: LandscapeDB, mode: RunMode, agree: bool) -> None:

@@ -15,6 +15,7 @@ from sqlalchemy import insert
 from elspeth.contracts import NodeType
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import LandscapeDB
@@ -52,6 +53,7 @@ def _make_repository() -> _QueueHarness:
                     started_at=now,
                     config_hash=fake_sha256("config"),
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="running",
                     openrouter_catalog_sha256="0" * 64,

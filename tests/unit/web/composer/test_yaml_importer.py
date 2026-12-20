@@ -1418,7 +1418,7 @@ _SECTION_PROBE_YAML: dict[str, str] = {
     "max_expand_group_width": "max_expand_group_width: 500\n",
     "payload_store": "payload_store:\n  backend: filesystem\n",
     "queues": "queues:\n  inbound: {}\n",
-    "rate_limit": "rate_limit:\n  requests_per_minute: 60\n",
+    "rate_limit": "rate_limit:\n  default_limiter_wait_seconds: 2.5\n  services:\n    api:\n      limiter_wait_seconds: 1.5\n",
     "replay_from": "replay_from: run-123\n",
     "retry": "retry:\n  max_attempts: 2\n",
     "row_unions": "row_unions:\n- name: ru\n  branches: [left, right]\n  on_success: out\n",

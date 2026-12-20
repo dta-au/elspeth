@@ -49,6 +49,7 @@ from elspeth.contracts.errors import (
     RunLeadershipLostError,
     WriteLockHeldError,
 )
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape import run_coordination_repository as coordination_module
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine, begin_write
@@ -137,6 +138,7 @@ def _seed_run(engine: Tier1Engine, *, run_id: str = RUN_ID, status: str = "runni
                 started_at=NOW,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=status,
                 openrouter_catalog_sha256="0" * 64,

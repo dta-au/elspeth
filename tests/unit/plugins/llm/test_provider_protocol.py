@@ -4,18 +4,24 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import FrozenInstanceError
 from enum import StrEnum
+from typing import Any
 from unittest.mock import Mock, patch
 
 import httpx
 import pytest
 
+from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.core.llm_pricing import provider_cost_from_response
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.transforms.llm.provider import (
     CompletionParser,
     FinishReason,
@@ -43,6 +49,16 @@ def test_http_usage_observation_retains_only_reported_counters(body: bytes, expe
     parser = CompletionParser()
     parser.observe_error(httpx.Response(400, content=body))
     assert parser.usage == expected
+
+
+@pytest.mark.parametrize("method,status", [("HEAD", 200), ("POST", 103), ("POST", 204), ("POST", 205), ("POST", 304)])
+def test_http_usage_and_price_remain_unknown_without_content(method: str, status: int) -> None:
+    parser = CompletionParser()
+    response = httpx.Response(status, request=httpx.Request(method, "https://example.com/"))
+    assert not parser.observe_error(response)
+    assert parser.data is None
+    assert parser.usage == TokenUsage.unknown()
+    assert provider_cost_from_response(parser.data, pricing_model="test-model") == (None, "not_available")
 
 
 @pytest.mark.parametrize(
@@ -360,14 +376,16 @@ class TestLLMProviderProtocol:
         class MockProvider:
             def execute_query(
                 self,
-                messages: list[dict[str, str]],
+                messages: Sequence[ChatMessage],
                 *,
                 model: str,
                 temperature: float | None,
                 max_tokens: int | None,
                 audit_parent: LLMAuditParent,
+                response_format: dict[str, Any] | None = None,
+                completion_check: CompletionCheck | None = None,
+                timing: CallTiming | None = None,
             ) -> LLMQueryResult:
-                del audit_parent
                 return LLMQueryResult(
                     content="test",
                     usage=TokenUsage.unknown(),

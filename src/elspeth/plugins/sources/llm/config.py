@@ -251,7 +251,11 @@ class OpenRouterLLMSourceConfig(LLMSourceConfig):
     timeout_seconds: float = Field(
         default=60.0,
         gt=0,
-        description="Total wall-clock seconds from dispatch for each provider HTTP request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description=(
+            "Total seconds per provider HTTP request, including DNS lookup, connection, TLS, sending the request "
+            "and reading the response. Local rate-limiter waits are excluded. "
+            "These waits have no time limit unless the operator sets a default or per-service cap."
+        ),
     )
     tracing: dict[str, Any] | None = Field(default=None, description="Tier 2 tracing configuration", repr=False)
 
@@ -346,7 +350,11 @@ class GatewayLLMSourceConfig(LLMSourceConfig):
         default=60.0,
         gt=GATEWAY_TIMEOUT_MIN_EXCLUSIVE,
         le=GATEWAY_TIMEOUT_MAX_SECONDS,
-        description="Total wall-clock seconds from dispatch for each provider HTTP request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description=(
+            "Total seconds per provider HTTP request, including DNS lookup, connection, TLS, sending the request "
+            "and reading the response. Local rate-limiter waits are excluded. "
+            "These waits have no time limit unless the operator sets a default or per-service cap."
+        ),
     )
     max_tokens: int | None = Field(
         default=None,

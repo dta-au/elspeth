@@ -763,7 +763,9 @@ def test_on_start_builds_sdk_with_resolved_secrets_and_close_closes_once(monkeyp
         return sdk
 
     limiter = object()
-    registry = SimpleNamespace(get_limiter=lambda name: limiter if name == "aws_textract_inline_analysis" else None)
+    registry = SimpleNamespace(
+        get_limiter=lambda name: limiter if name == "aws_textract_inline_analysis" else None,
+    )
     monkeypatch.setattr(
         "elspeth.plugins.transforms.aws.textract_inline_analysis.build_textract_sync_sdk_client",
         build_sdk,

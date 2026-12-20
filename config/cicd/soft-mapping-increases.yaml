@@ -13,6 +13,26 @@ scope:
   - src/elspeth/web/shareable_reviews/
   - src/elspeth/contracts/composer
 reasons:
+  - file: src/elspeth/web/sessions/models.py
+    context: _sqlite_private_replay_key
+    position: param:**_kw
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      SQLAlchemy supplies compilation options to the SQLite DDL compiler as keyword
+      arguments. This callback ignores them and selects the JSON path from the
+      typed replay key expression.
+  - file: src/elspeth/web/sessions/models.py
+    context: _postgresql_private_replay_key
+    position: param:**_kw
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      SQLAlchemy supplies compilation options to the PostgreSQL DDL compiler as
+      keyword arguments. This callback ignores them and emits a fixed expression
+      for the envelope or payload selected by the typed replay key.
   - file: src/elspeth/web/composer/tools/binding.py
     context: ReceivedToolArguments
     position: annassign:value

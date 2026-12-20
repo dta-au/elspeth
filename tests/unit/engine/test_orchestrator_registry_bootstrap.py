@@ -30,6 +30,7 @@ import pytest
 # place.
 import elspeth.engine.executors.declaration_contract_bootstrap  # noqa: F401
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from tests.fixtures.audit_hashing import fake_sha256
 
 
@@ -485,6 +486,7 @@ def test_resume_calls_prepare_for_run() -> None:
                     started_at=datetime.now(UTC),
                     config_hash=fake_sha256("cfg"),
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status=RunStatus.FAILED,
                     openrouter_catalog_sha256="0" * 64,

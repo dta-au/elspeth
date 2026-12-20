@@ -12,6 +12,7 @@ from tests.fixtures.mock_audit import mock_item_audit_authority
 
 from elspeth.contracts import CallStatus
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.plugins.transforms.aws.textract_client import (
     TextractClient,
@@ -49,7 +50,7 @@ class FakeLimiter:
 
     def acquire(self, weight: int = 1, timeout: float | None = None) -> None:
         assert weight == 1
-        assert timeout == 30.0
+        assert timeout is None
         self.acquisitions += 1
 
 
@@ -129,25 +130,33 @@ def _start(client: TextractClient):
 @pytest.mark.parametrize("operation", ["start", "poll"])
 def test_limiter_refusal_is_audited_without_sdk_send(operation: str, monkeypatch: pytest.MonkeyPatch) -> None:
     sdk = FakeSDK()
-    client, recorder, _events, limiter = _client(sdk)
+    client, recorder, events, limiter = _client(sdk)
     waits: list[float | None] = []
 
     def refuse(weight: int = 1, timeout: float | None = None) -> None:
         waits.append(timeout)
-        raise TimeoutError("no permit")
+        raise LimiterWaitExceeded("aws_textract_document_analysis", 1.25)
 
     monkeypatch.setattr(limiter, "acquire", refuse)
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(LimiterWaitExceeded) as caught:
         if operation == "start":
             _start(client)
         else:
             client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
-    assert type(caught.value).__name__ == "TextractRateLimitTimeout"
-    assert waits == [30.0]
+    assert caught.value.retryable is False
+    assert waits == [None]
     assert sdk.start_requests == [] and sdk.get_requests == []
     assert len(recorder.calls) == 1
-    assert recorder.calls[0]["error"].to_dict()["wait_budget_seconds"] == 30.0
-    assert recorder.calls[0]["error"].to_dict()["request_sent"] is False
+    call = recorder.calls[0]
+    assert call["status"] is CallStatus.ERROR
+    assert call["error"].to_dict() == caught.value.to_audit_dict()
+    assert call["response_data"].to_dict() == {
+        "operation": "start_document_analysis" if operation == "start" else "get_document_analysis",
+        "status": "rate_limiter_refusal",
+        "attempts": 0,
+    }
+    assert call["latency_ms"] is events[0].latency_ms is None
+    assert call["limiter_wait_ms"] == events[0].limiter_wait_ms >= 0.0
 
 
 def test_start_records_before_telemetry_and_returns_job_id() -> None:

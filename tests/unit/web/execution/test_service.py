@@ -1386,22 +1386,16 @@ sinks:
         open_database.assert_not_called()
         make_payload_store.assert_not_called()
 
-    def test_run_pipeline_records_web_user_attribution_in_landscape(
-        self,
-        service: ExecutionServiceImpl,
-        mock_session_service: MagicMock,
-        mock_settings: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Web execution must persist who initiated the Landscape run."""
+    @pytest.fixture
+    def file_pipeline(self, mock_settings: _WebSettingsStub, tmp_path: Path) -> str:
         source_path = tmp_path / "input.txt"
         source_path.write_text("alpha\n", encoding="utf-8")
         output_path = tmp_path / "out.jsonl"
-        run_id = str(uuid4())
+        mock_settings.data_dir = tmp_path
         mock_settings.landscape_url = f"sqlite:///{tmp_path / 'audit.db'}"
         mock_settings.payload_store_path = tmp_path / "payloads"
 
-        pipeline_yaml = f"""
+        return f"""
 sources:
   primary:
     plugin: text
@@ -1426,9 +1420,15 @@ sinks:
         mode: observed
 """
 
+    def test_run_pipeline_records_web_user_attribution_in_landscape(
+        self, service: ExecutionServiceImpl, mock_settings: _WebSettingsStub, file_pipeline: str, tmp_path: Path
+    ) -> None:
+        """Web execution must persist who initiated the Landscape run."""
+        mock_settings.execution_rate_limit = RateLimitSettings(default_requests_per_minute=731, default_limiter_wait_seconds=3.25)
+        run_id = str(uuid4())
         service._run_pipeline(
             run_id,
-            pipeline_yaml,
+            file_pipeline,
             threading.Event(),
             user_id="alice",
             auth_provider_type="local",
@@ -1439,16 +1439,65 @@ sinks:
         try:
             with db.read_only_connection() as conn:
                 attribution_row = conn.execute(select(run_attributions_table).where(run_attributions_table.c.run_id == run_id)).one()
-                run_row = conn.execute(select(runs_table.c.settings_json).where(runs_table.c.run_id == run_id)).one()
+                run_row = conn.execute(
+                    select(runs_table.c.settings_json, runs_table.c.rate_limit_policy_json).where(runs_table.c.run_id == run_id)
+                ).one()
         finally:
             db.close()
 
         settings_json = json.loads(run_row.settings_json)
+        assert settings_json["rate_limit"]["default_requests_per_minute"] == 60
+        policy = json.loads(run_row.rate_limit_policy_json)
+        assert policy["default_requests_per_minute"] == 731
+        assert policy["default_limiter_wait_seconds"] == 3.25
         assert settings_json["sources"]["primary"]["plugin"] == "text"
         assert settings_json["sinks"]["output"]["plugin"] == "json"
         assert attribution_row.initiated_by_user_id == "alice"
         assert attribution_row.auth_provider_type == "local"
-        assert output_path.exists()
+        assert (tmp_path / "out.jsonl").exists()
+
+    def test_web_resume_requires_original_operator_rate_limits(
+        self, service: ExecutionServiceImpl, mock_settings: _WebSettingsStub, file_pipeline: str, tmp_path: Path
+    ) -> None:
+        from elspeth.contracts.checkpoint import ResumeRefusalCause
+        from elspeth.engine.orchestrator.resume import ResumeCoordinator
+        from elspeth.web.execution.service import WorkerRecoveryRefusalResult
+
+        run_id = str(uuid4())
+
+        def worker(*, resume: bool) -> None:
+            service._run_pipeline(
+                run_id, file_pipeline, threading.Event(), session_operation_lease=_execute_lease(), resume_existing=resume
+            )
+
+        # Interrupt after the final checkpoint and source completion so a restart can take over.
+        with (
+            patch(
+                "elspeth.engine.orchestrator.run_lifecycle.assert_bound_groups_settled_from_audit", side_effect=RuntimeError("interrupted")
+            ),
+            pytest.raises(RuntimeError, match="interrupted"),
+        ):
+            worker(resume=False)
+        output = (tmp_path / "out.jsonl").read_bytes()
+        mock_settings.execution_rate_limit = RateLimitSettings(default_limiter_wait_seconds=1.5)
+        with (
+            patch.object(service, "_settle_worker_recovery_refusal", return_value=WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY) as settle,
+            patch.object(ResumeCoordinator, "_acquire_resume_leadership", side_effect=AssertionError("unexpected takeover")) as acquire,
+        ):
+            worker(resume=True)
+        acquire.assert_not_called()
+        settle.assert_awaited_once()
+        assert settle.await_args.args[2] is ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED
+        assert (tmp_path / "out.jsonl").read_bytes() == output
+
+        mock_settings.execution_rate_limit = RateLimitSettings()
+        worker(resume=True)
+        db = LandscapeDB.from_url(mock_settings.landscape_url, create_tables=False)
+        try:
+            with db.read_only_connection() as conn:
+                assert conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).scalar_one() == "completed"
+        finally:
+            db.close()
 
     def test_aws_web_run_persists_effective_operator_telemetry_before_events(
         self,

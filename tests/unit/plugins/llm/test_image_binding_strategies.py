@@ -23,6 +23,7 @@ from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.templates import ALL_FIELDS
 from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig
 from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig, OutputFieldType, QuerySpec, ResponseFormat
@@ -86,6 +87,7 @@ class FakeProvider:
         audit_parent: Any,
         response_format: dict[str, Any] | None = None,
         completion_check: CompletionCheck | None = None,
+        timing: CallTiming | None = None,
     ) -> LLMQueryResult:
         self.calls.append(
             {

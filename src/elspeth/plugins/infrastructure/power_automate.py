@@ -234,7 +234,11 @@ class _PowerAutomateOptions(DataPluginConfig):
         gt=0,
         le=110,
         allow_inf_nan=False,
-        description="Total wall-clock seconds from dispatch for each HTTP exchange, including DNS, connect, TLS, send, headers, body, and every redirect hop; maximum 110 seconds. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description=(
+            "Total seconds per HTTP exchange from dispatch through response decoding (maximum 110). "
+            "DNS lookup and credential acquisition precede dispatch. Local rate-limiter waits are excluded. "
+            "These waits have no time limit unless the operator sets a default or per-service cap."
+        ),
     )
     max_request_body_bytes: PositiveInt = Field(
         default=1048576, description="Maximum UTF-8 byte size of a serialized read, status or write request before dispatch."

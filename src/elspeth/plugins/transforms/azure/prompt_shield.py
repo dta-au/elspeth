@@ -139,7 +139,7 @@ class AzurePromptShield(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e2a25cf52e7c72be"
+    source_file_hash: str | None = "sha256:4dd661b4e655b50d"
     config_model = AzurePromptShieldConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "prompt-shield", "security")
@@ -214,19 +214,6 @@ class AzurePromptShield(BaseAzureSafetyTransform):
     ) -> TransformResult:
         """Exercise the real single-row validation path with a local fake client."""
 
-        class _ProbeResponse:
-            text = '{"userPromptAnalysis":{"attackDetected":false},"documentsAnalysis":[{"attackDetected":false}]}'
-            content = text.encode("utf-8")
-
-            def raise_for_status(self) -> None:
-                return None
-
-            def json(self) -> _PromptShieldProbeResponseBody:
-                return {
-                    "userPromptAnalysis": {"attackDetected": False},
-                    "documentsAnalysis": [{"attackDetected": False}],
-                }
-
         class _ProbeClient:
             def post(
                 self,
@@ -234,9 +221,13 @@ class AzurePromptShield(BaseAzureSafetyTransform):
                 *,
                 response_classifier: ResponseClassifier,
                 json: _PromptShieldProbeRequestBody,
-            ) -> _ProbeResponse:
-                del url, json, response_classifier
-                return _ProbeResponse()
+            ) -> httpx.Response:
+                del json, response_classifier
+                body: _PromptShieldProbeResponseBody = {
+                    "userPromptAnalysis": {"attackDetected": False},
+                    "documentsAnalysis": [{"attackDetected": False}],
+                }
+                return httpx.Response(200, json=body, request=httpx.Request("POST", url))
 
             def close(self) -> None:
                 return None

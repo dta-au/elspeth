@@ -193,18 +193,11 @@ def test_analyze_url_and_query_params() -> None:
 # ── Fake-client harness ────────────────────────────────────────────────────
 
 
-class _Resp:
+class _Resp(httpx.Response):
     def __init__(self, status_code: int, *, headers: dict[str, str] | None = None, body: Any = None) -> None:
-        self.status_code = status_code
-        self.headers = httpx.Headers(headers or {})
-        self.text = json.dumps(body if body is not None else {})
-        self.content = self.text.encode()
-
-    def raise_for_status(self) -> None:
-        if self.status_code >= 400:
-            request = httpx.Request("POST", "https://x")
-            response = httpx.Response(self.status_code, request=request, headers=self.headers, text=self.text)
-            raise httpx.HTTPStatusError("err", request=request, response=response)
+        super().__init__(
+            status_code, headers=headers, content=json.dumps(body if body is not None else {}), request=httpx.Request("GET", OP)
+        )
 
 
 class _FakeClient:

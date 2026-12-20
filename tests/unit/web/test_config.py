@@ -2109,11 +2109,16 @@ def test_settings_from_env_reads_execution_rate_limit_block(monkeypatch: pytest.
 
     assert settings_from_env().execution_rate_limit.get_service_config("openrouter").requests_per_minute == 60
 
-    monkeypatch.setenv("ELSPETH_WEB__EXECUTION_RATE_LIMIT", '{"services":{"openrouter":{"requests_per_minute":60000}}}')
+    monkeypatch.setenv(
+        "ELSPETH_WEB__EXECUTION_RATE_LIMIT",
+        '{"default_limiter_wait_seconds":2.5,"services":{"openrouter":{"requests_per_minute":60000,"limiter_wait_seconds":1.5}}}',
+    )
     configured = settings_from_env().execution_rate_limit
 
     assert configured.get_service_config("openrouter").requests_per_minute == 60000
+    assert configured.get_service_config("openrouter").limiter_wait_seconds == 1.5
     assert configured.get_service_config("bedrock").requests_per_minute == 60
+    assert configured.get_service_config("bedrock").limiter_wait_seconds == 2.5
 
 
 @pytest.mark.usefixtures("required_web_env")
@@ -2123,6 +2128,8 @@ def test_settings_from_env_reads_execution_rate_limit_block(monkeypatch: pytest.
         pytest.param("not json", RuntimeError, id="not-json"),
         pytest.param("[1, 2]", RuntimeError, id="array-not-object"),
         pytest.param('{"default_requests_per_minute": 0}', ValidationError, id="zero-rate"),
+        pytest.param('{"default_limiter_wait_seconds": 0}', ValidationError, id="zero-wait-cap"),
+        pytest.param('{"services":{"api":{"limiter_wait_seconds": -1}}}', ValidationError, id="negative-service-wait-cap"),
         pytest.param('{"bogus": 1}', ValidationError, id="unknown-key"),
     ],
 )

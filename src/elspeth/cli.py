@@ -4536,7 +4536,7 @@ def join(
         from elspeth.core.landscape.factory import RecorderFactory
         from elspeth.engine import Orchestrator
 
-        orchestrator = Orchestrator(db)
+        orchestrator = Orchestrator(db, rate_limit_registry=follower_rate_limit_registry)
         factory: RecorderFactory | None = None
         ctx: PluginContext | None = None
         follower_run_entered = False
@@ -4663,7 +4663,7 @@ def join(
                 config=resolve_config(settings_config),
                 landscape=factory.plugin_audit_writer(),
                 payload_store=payload_store,
-                rate_limit_registry=follower_rate_limit_registry,
+                rate_limit_registry=follower_rate_limit_registry.for_run(follower_shutdown_event),
                 concurrency_config=follower_concurrency_config,
                 shutdown_event=follower_shutdown_event,
                 telemetry_emit=emit_follower_telemetry,
@@ -4747,6 +4747,9 @@ def join(
             cleanup_pending_exc = pending_exc
             raise
         finally:
+            if cleanup_pending_exc is not None:
+                # Wake pooled workers before cleanup waits for them to finish.
+                follower_shutdown_event.set()
             if not follower_run_entered:
                 from elspeth.engine._best_effort import best_effort
 

@@ -20,9 +20,10 @@ from typing import Any
 from elspeth.contracts import TransformErrorReason, TransformResult
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.engine import BufferEntry
-from elspeth.contracts.errors import CapacityError, PluginRetryableError
+from elspeth.contracts.errors import CapacityError, LimiterWaitExceeded, PluginRetryableError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.generation import MalformedGenerationError
+from elspeth.contracts.limiter_wait import bind_limiter_waits, exclude_limiter_waits
 from elspeth.contracts.node_state_context import PoolExecutionContext
 from elspeth.plugins.infrastructure.pooling.config import PoolConfig
 from elspeth.plugins.infrastructure.pooling.reorder_buffer import ReorderBuffer
@@ -329,6 +330,10 @@ class PooledExecutor:
 
         # Fatal exceptions from one worker must stop sibling retry loops promptly.
         batch_cancel_event = Event()
+        # A queued sibling can be inside an uncapped acquire when the batch
+        # starts draining. Pass every stop signal down to that acquire.
+        cancellations = tuple(event for event in (batch_cancel_event, self._shutdown_event, shutdown_event) if event is not None)
+        worker = bind_limiter_waits(self._execute_single, cancellations=cancellations)
 
         # Track futures by their buffer index
         futures: dict[Future[tuple[int, TransformResult]], int] = {}
@@ -346,7 +351,7 @@ class PooledExecutor:
             # worker threads are blocked waiting to reacquire.
             try:
                 future = self._thread_pool.submit(
-                    self._execute_single,
+                    worker,
                     buffer_idx,
                     ctx.row,
                     ctx.state_id,
@@ -386,8 +391,17 @@ class PooledExecutor:
             buffer_idx = futures[future]
             try:
                 _returned_idx, result = future.result()
-            except Exception:
+            except Exception as failure:
                 self._drain_failed_batch_futures(futures, batch_cancel_event)
+                if isinstance(failure, InterruptedError):
+                    # A sibling can fail while recording its interruption.
+                    # Cancellation must not turn that failure into a row error.
+                    for peer in futures:
+                        if peer.cancelled():
+                            continue
+                        error = peer.exception()
+                        if error is not None and not isinstance(error, InterruptedError):
+                            peer.result()  # Re-raise with the worker's original cause.
                 raise
 
             # Complete in buffer (may be out of order)
@@ -651,9 +665,12 @@ class PooledExecutor:
 
                 try:
                     attempts += 1
-                    result = process_fn(row, state_id)
+                    with exclude_limiter_waits() as waits:
+                        result = process_fn(row, state_id)
                     self._throttle.on_success()
                     return (buffer_idx, result)
+                except LimiterWaitExceeded as refusal:
+                    return (buffer_idx, TransformResult.error(refusal.to_transform_error_reason(), retryable=False))
                 except MalformedGenerationError as error:
                     generation_failure = error.exhausted(attempts)
                     retryable_error = error
@@ -675,6 +692,11 @@ class PooledExecutor:
                 except CapacityError as e:
                     retryable_error = e
 
+                # Only this query's own acquire pauses its retry budget.
+                # The enclosing batch clock separately tracks the union.
+                waited = waits.waited_seconds()
+                start_time += waited
+                max_time += waited
                 if self._is_interrupted(batch_cancel_event, shutdown_event):
                     return (buffer_idx, self._build_interrupted_result(retryable_error, batch_cancel_event, shutdown_event))
 

@@ -14,7 +14,8 @@ import math
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -25,9 +26,10 @@ import rfc8785
 from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, TokenOutcome
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallType, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stable_hash
+from elspeth.contracts.limiter_wait import LimiterWaitClock, cancel_limiter_waits_on, exclude_limiter_waits
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.sink_effect_http import (
@@ -36,12 +38,14 @@ from elspeth.contracts.sink_effect_http import (
     SinkEffectHTTPPost,
     SinkEffectHTTPPostFactory,
 )
+from elspeth.contracts.sink_effect_timing import MemberCallMeasurements, MemberCallTiming, member_call_timing
 from elspeth.contracts.sink_effects import (
     FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
     RestagingSinkEffectCapability,
     RestrictedSinkEffectContext,
     SinkEffectAttemptAction,
+    SinkEffectAttemptRefusal,
     SinkEffectAttemptRequest,
     SinkEffectAttemptResult,
     SinkEffectAttemptState,
@@ -99,26 +103,18 @@ _LANDSCAPE_CLOCK_RESOLUTION_SECONDS = 1.0
 # union. Both are ELSPETH bugs in our own code (the executor or the plugin),
 # not refusals of data, so like any exception other than these two they keep
 # the unrecorded classification, which asserts nothing, and re-raise.
-# ``_build_returned_record`` catches the two bases in their own except
-# clauses, so each knows the base it caught.
-#
 # The exact refusal types whose own name is recorded. Any other subclass
-# records the refusal base it was caught as, so the recorded name stays in
-# the lifecycle's closed set.
+# records the matching refusal base to stay in the lifecycle's closed set.
 _NAMED_RESULT_REFUSALS: Final[frozenset[type[Exception]]] = frozenset(
     {ValueError, LandscapeRecordError, rfc8785.CanonicalizationError, rfc8785.IntegerDomainError, rfc8785.FloatDomainError}
 )
 
 
-def _refusal_type_name(exc: Exception, caught_as: type[Exception]) -> str:
-    """The closed name a refused result records for the exception that refused it.
-
-    Chosen by type identity, never by name: an exact named type keeps its
-    name, and any other subclass records the base its except clause caught.
-    """
+def _refusal_type_name(exc: LandscapeRecordError | ValueError) -> str:
+    """Use the exact approved type or its refusal base, chosen by identity."""
     if type(exc) in _NAMED_RESULT_REFUSALS:
         return type(exc).__name__
-    return caught_as.__name__
+    return LandscapeRecordError.__name__ if isinstance(exc, LandscapeRecordError) else ValueError.__name__
 
 
 class SinkEffectExecutionSeam(StrEnum):
@@ -202,6 +198,11 @@ class _SinkEffectLeaseHeartbeat:
     def stop(self) -> None:
         self._stop_event.set()
         self._thread.join()
+
+    @property
+    def failure_event(self) -> threading.Event:
+        """Wake any queued member whose lease renewal failed."""
+        return self._failed_event
 
     def check_and_raise(self) -> None:
         if not self._failed_event.is_set():
@@ -647,12 +648,7 @@ class SinkEffectCoordinator:
         heartbeat: _SinkEffectLeaseHeartbeat,
         *,
         coordination_token: CoordinationToken,
-    ) -> tuple[RestrictedSinkEffectContext, Callable[[], None] | None]:
-        if self._http_post_factory is None:
-            return ctx, None
-        environment = self._http_environment
-        if environment is None:
-            raise FrameworkBugError("HTTP attempt is missing its executor environment")
+    ) -> tuple[RestrictedSinkEffectContext, Callable[[], None]]:
         active = threading.Event()
         active.set()
 
@@ -664,6 +660,11 @@ class SinkEffectCoordinator:
             self._guard_external_effect()
 
         try:
+            if self._http_post_factory is None:
+                return replace(ctx, before_send=before_send), active.clear
+            environment = self._http_environment
+            if environment is None:
+                raise FrameworkBugError("HTTP attempt is missing its executor environment")
             capability = self._require_attempt_http_post(
                 self._http_post_factory.bind(
                     SinkEffectHTTPBindContext(
@@ -677,7 +678,7 @@ class SinkEffectCoordinator:
                     )
                 )
             )
-            return replace(ctx, http_post=capability), active.clear
+            return replace(ctx, http_post=capability, before_send=before_send), active.clear
         except BaseException:
             active.clear()
             raise
@@ -1028,6 +1029,40 @@ class SinkEffectCoordinator:
         self._fault(SinkEffectExecutionSeam.AFTER_FINALIZE_BEFORE_RESPONSE)
         return finalized
 
+    @contextmanager
+    def _member_dispatch(
+        self,
+        attempt: SinkEffectAttempt,
+        ctx: RestrictedSinkEffectContext,
+        heartbeat: _SinkEffectLeaseHeartbeat,
+        *,
+        coordination_token: CoordinationToken,
+    ) -> Iterator[tuple[RestrictedSinkEffectContext, LimiterWaitClock, MemberCallMeasurements]]:
+        """Scope the member's authority and keep local admission out of its call duration."""
+        revoke: Callable[[], None] | None = None
+        with (
+            exclude_limiter_waits() as waits,
+            member_call_timing() as measurements,
+            cancel_limiter_waits_on(heartbeat.failure_event),
+        ):
+            try:
+                attempt_ctx, revoke = self._member_attempt_context(ctx, heartbeat, coordination_token=coordination_token)
+                yield attempt_ctx, waits, measurements
+                heartbeat.refresh_and_check(coordination_token=coordination_token)
+            except (LimiterWaitExceeded, LimiterWaitInterrupted) as exc:
+                self._effects.record_attempt_result(
+                    SinkEffectAttemptRefusal(attempt.attempt_id, exc, measurements.total), coordination_token=coordination_token
+                )
+                raise
+            except BaseException:
+                self._effects.mark_response_lost(
+                    attempt.attempt_id, coordination_token=coordination_token, member_timing=measurements.total
+                )
+                raise
+            finally:
+                if revoke is not None:
+                    revoke()
+
     def _reconcile_member(
         self,
         plan: SinkEffectPlan,
@@ -1055,21 +1090,12 @@ class SinkEffectCoordinator:
         )
         self._guard_external_effect()
         started = time.monotonic()
-        revoke: Callable[[], None] | None = None
-        try:
-            attempt_ctx, revoke = self._member_attempt_context(ctx, heartbeat, coordination_token=coordination_token)
+        with self._member_dispatch(attempt, ctx, heartbeat, coordination_token=coordination_token) as (attempt_ctx, waits, measurements):
             if fresh and isinstance(sink, FreshMemberReconcileCapability):
                 result = sink.reconcile_fresh_member_effect(plan, member, effect_input, attempt_ctx)
             else:
                 result = sink.reconcile_member_effect(plan, member, effect_input, attempt_ctx)
-            heartbeat.refresh_and_check(coordination_token=coordination_token)
-        except BaseException:
-            self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
-            raise
-        finally:
-            if revoke is not None:
-                revoke()
-        latency_ms = (time.monotonic() - started) * 1_000
+        latency_ms = (waits.monotonic() - started) * 1_000
         attempt_result = self._build_returned_record(
             attempt.attempt_id,
             lambda: SinkEffectAttemptResult(
@@ -1077,8 +1103,10 @@ class SinkEffectCoordinator:
                 evidence=encode_sink_effect_returned_result(result),
                 latency_ms=latency_ms,
                 member_scoped=True,
+                member_timing=measurements.total,
             ),
             coordination_token=coordination_token,
+            member_timing=measurements.total,
         )
         recorded = self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, recorded
@@ -1110,19 +1138,11 @@ class SinkEffectCoordinator:
         self._fault(SinkEffectExecutionSeam.BEFORE_EFFECT)
         self._guard_external_effect()
         started = time.monotonic()
-        revoke: Callable[[], None] | None = None
-        try:
-            attempt_ctx, revoke = self._member_attempt_context(ctx, heartbeat, coordination_token=coordination_token)
+        with self._member_dispatch(attempt, ctx, heartbeat, coordination_token=coordination_token) as (attempt_ctx, waits, measurements):
             result = sink.commit_member_effect(plan, member, effect_input, attempt_ctx)
+            refusal = result.member_limiter_refusal(member.ordinal) if type(result) is SinkEffectCommitResult else None
             self._fault(SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
-            heartbeat.refresh_and_check(coordination_token=coordination_token)
-        except BaseException:
-            self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
-            raise
-        finally:
-            if revoke is not None:
-                revoke()
-        latency_ms = (time.monotonic() - started) * 1_000
+        latency_ms = (waits.monotonic() - started) * 1_000
         attempt_result = self._build_returned_record(
             attempt.attempt_id,
             lambda: SinkEffectAttemptResult(
@@ -1130,8 +1150,11 @@ class SinkEffectCoordinator:
                 evidence=encode_sink_effect_returned_result(result),
                 latency_ms=latency_ms,
                 member_scoped=True,
+                member_timing=measurements.total,
             ),
             coordination_token=coordination_token,
+            member_timing=measurements.total,
+            limiter_refusal=refusal,
         )
         recorded = self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, recorded
@@ -1819,6 +1842,8 @@ class SinkEffectCoordinator:
         build: Callable[[], SinkEffectAttemptResult],
         *,
         coordination_token: CoordinationToken,
+        member_timing: MemberCallTiming | None = None,
+        limiter_refusal: LimiterWaitExceeded | None = None,
     ) -> SinkEffectAttemptResult:
         """Validate a returned provider result into its attempt record.
 
@@ -1827,32 +1852,34 @@ class SinkEffectCoordinator:
         so the provider's answer is held here. A refusal of that answer's
         content, the external system's Tier 3 data (a ValueError or a
         LandscapeRecordError), is recorded as RESULT_REFUSED with its closed
-        type name from ``_refusal_type_name``. The two bases are disjoint
-        (neither subclasses the other; a test pins it), so the order of their
-        except clauses cannot misname one. Anything else (an
+        type name from ``_refusal_type_name``. A diverted local refusal
+        retains its own delivery evidence even if the envelope fails.
+        Anything else (an
         ELSPETH bug, including a plugin contract break, which is a bug in our
         plugin's code, or an interrupt) keeps the plain unrecorded
         classification, which asserts nothing, and re-raises.
         """
         try:
             return build()
-        except LandscapeRecordError as exc:
-            self._record_result_refused(attempt_id, _refusal_type_name(exc, LandscapeRecordError), coordination_token=coordination_token)
+        except BaseException as exc:
+            if limiter_refusal is not None:
+                if member_timing is None:
+                    raise FrameworkBugError("A member refusal requires transport measurements") from exc
+                # Losing the separate diversion envelope cannot change known delivery.
+                self._effects.record_attempt_result(
+                    SinkEffectAttemptRefusal(attempt_id, limiter_refusal, member_timing), coordination_token=coordination_token
+                )
+            elif isinstance(exc, LandscapeRecordError | ValueError):
+                self._effects.mark_response_lost(
+                    attempt_id,
+                    coordination_token=coordination_token,
+                    cause=SinkEffectResponseLostCause.RESULT_REFUSED,
+                    refusal_type=_refusal_type_name(exc),
+                    member_timing=member_timing,
+                )
+            else:
+                self._effects.mark_response_lost(attempt_id, coordination_token=coordination_token, member_timing=member_timing)
             raise
-        except ValueError as exc:
-            self._record_result_refused(attempt_id, _refusal_type_name(exc, ValueError), coordination_token=coordination_token)
-            raise
-        except BaseException:
-            self._effects.mark_response_lost(attempt_id, coordination_token=coordination_token)
-            raise
-
-    def _record_result_refused(self, attempt_id: str, refusal_type: str, *, coordination_token: CoordinationToken) -> None:
-        self._effects.mark_response_lost(
-            attempt_id,
-            coordination_token=coordination_token,
-            cause=SinkEffectResponseLostCause.RESULT_REFUSED,
-            refusal_type=refusal_type,
-        )
 
     # The decoder validates the durable envelope against the action it was
     # asked for — an INSPECT row whose evidence_json carries a commit envelope

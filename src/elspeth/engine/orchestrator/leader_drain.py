@@ -112,7 +112,7 @@ class LeaderDrainCoordinator:
         *,
         admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
-        shutdown_event: threading.Event | None = None,
+        shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None = None,
         before_plugin_effects: Callable[[], None] | None = None,

@@ -18,6 +18,7 @@ import importlib
 import json
 import pkgutil
 import re
+import time
 import traceback
 from collections.abc import Callable, Mapping
 from contextlib import closing
@@ -33,9 +34,10 @@ from pydantic import BaseModel, SecretStr
 import elspeth.plugins
 import elspeth.plugins.infrastructure.clients.llm as llm_module
 from elspeth.contracts import CallStatus, CallType, NodeType
-from elspeth.contracts.call_mode import CallModeSession
+from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import read_completion_finish_reason
+from elspeth.contracts.contexts import LimiterProtocol
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, TransformErrorReason, VerificationMismatchError
 from elspeth.contracts.events import ExternalCallCompleted
@@ -255,11 +257,11 @@ class TestEmptyCompletionIsRecordedWithItsClassification:
 # ---------------------------------------------------------------------------
 
 
-def _replay_client(evidence: SimpleNamespace, recorder: _Recorder, events: list[Any]) -> AuditedLLMClient:
+def _replay_client(evidence: ReplayCallEvidence, recorder: _Recorder, events: list[Any]) -> AuditedLLMClient:
     class _ReplaySession:
         mode = RunMode.REPLAY
 
-        def replay_call(self, **kwargs: Any) -> SimpleNamespace:
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
             assert kwargs["call_type"] is CallType.LLM
             return evidence
 
@@ -321,14 +323,22 @@ def test_nonblank_sdk_completion_is_returned_with_its_audit_verdict(finish_reaso
         assert error_data["type"] == ("MalformedResponseError" if reason == "llm.unexpected_finish_reason" else "UnusableCompletion")
 
     replay_recorder = _Recorder()
-    evidence = SimpleNamespace(
-        source_call_id="source-call", status=expected_status, response_data=response_data, error_data=error_data, latency_ms=1.0
+    evidence = ReplayCallEvidence(
+        source_call_id="source-call",
+        status=expected_status,
+        response_data=response_data,
+        error_data=error_data,
+        latency_ms=record["latency_ms"],
+        limiter_wait_ms=record["limiter_wait_ms"],
+        token_usage=record["token_usage"],
     )
     replayed = _replay_client(evidence, replay_recorder, []).chat_completion(model="gpt-4o", messages=messages)
     assert replayed.content == response.content
     assert replayed.usage == response.usage
     [replay_row] = replay_recorder.calls
     assert replay_row["status"] is expected_status
+    assert replay_row["latency_ms"] == record["latency_ms"]
+    assert replay_row["limiter_wait_ms"] == record["limiter_wait_ms"]
     assert replay_row["source_call_id"] == "source-call"
     assert replay_row["response_data"].to_dict() == response_data
 
@@ -348,7 +358,7 @@ def test_replay_refuses_nonblank_rejection_recorded_as_success(finish_reason: st
     recorder = _Recorder()
     response = _recorded_response("partial", finish_reason)
     response["raw_response"]["choices"][0]["message"].update(message_extras)
-    evidence = SimpleNamespace(
+    evidence = ReplayCallEvidence(
         source_call_id="source-call",
         status=CallStatus.SUCCESS,
         response_data=response,
@@ -374,7 +384,7 @@ def test_replay_refuses_nonblank_rejection_recorded_as_success(finish_reason: st
 )
 def test_sdk_replay_refuses_unreadable_completion_evidence(raw_response: object) -> None:
     recorder = _Recorder()
-    evidence = SimpleNamespace(
+    evidence = ReplayCallEvidence(
         source_call_id="source-call",
         status=CallStatus.SUCCESS,
         response_data={**_recorded_response("partial", "stop"), "raw_response": raw_response},
@@ -474,7 +484,7 @@ def test_sdk_checks_declared_output_before_the_single_audit_append(content: str,
     else:
         assert error is not None and error["message"] == expected
         assert error["retryable"] is (expected in {"response_truncated", "json_parse_failed"})
-    evidence = SimpleNamespace(
+    evidence = ReplayCallEvidence(
         source_call_id="source", status=status, response_data=live["response_data"].to_dict(), error_data=error, latency_ms=1.0
     )
     replay = _replay_client(evidence, recorder, events)
@@ -497,7 +507,7 @@ def test_empty_reply_uses_the_declared_contract_on_live_and_replay(finish: str, 
         client.chat_completion(model="gpt-4o", messages=messages, completion_check=lambda _: pytest.fail("blank reached parser"))
     assert live_error.value.rejection() == {"call_id": "call-1", "reason": reason}
     [record] = recorder.calls
-    evidence = SimpleNamespace(
+    evidence = ReplayCallEvidence(
         source_call_id="call-1",
         status=CallStatus.ERROR,
         response_data=record["response_data"].to_dict(),
@@ -524,7 +534,7 @@ def test_sdk_terminal_replay_requires_typed_error_evidence(changes: dict[str, ob
     messages = [ChatMessage(role="user", content="hello")]
     _live_client(_Response("partial", "length"), live_recorder, []).chat_completion(model="gpt-4o", messages=messages)
     [live] = live_recorder.calls
-    evidence = SimpleNamespace(
+    evidence = ReplayCallEvidence(
         source_call_id="source-call",
         status=CallStatus.ERROR,
         response_data=live["response_data"].to_dict(),
@@ -640,7 +650,9 @@ def test_sdk_verify_persists_completion_decision(tmp_path: Path, matches: bool, 
 
 
 @pytest.mark.parametrize("failure", ["empty-choices", "raw-envelope", "serialization", "conversion", "partial-usage", "unknown-usage"])
-def test_sdk_replay_preserves_persisted_rejected_attempt_then_success(tmp_path: Path, failure: str) -> None:
+def test_sdk_replay_preserves_persisted_rejected_attempt_then_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
     """A completed run can replay the malformed attempt before its accepted answer."""
     source = make_recorder_with_run(run_id="source", payload_store=FilesystemPayloadStore(tmp_path / "payloads"))
     execution = source.execution
@@ -652,11 +664,27 @@ def test_sdk_replay_preserves_persisted_rejected_attempt_then_success(tmp_path: 
         rejected_usage = TokenUsage.unknown()
     accepted_usage = TokenUsage(prompt_tokens=9, completion_tokens=3, reported_total=12)
     failed_dump = failure not in ("empty-choices", "raw-envelope")
+
+    def model_dump() -> dict[str, Any]:
+        if failed_dump:
+            raise ValueError("cannot serialize")
+        return {"choices": []}
+
+    now = 0.0
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    waits = iter((1.25, 0.0))
+
+    def acquire() -> None:
+        nonlocal now
+        now += next(waits)
+
+    limiter = Mock(spec=LimiterProtocol)
+    limiter.acquire.side_effect = acquire
     failed_response = SimpleNamespace(
         model=None if failure == "raw-envelope" else "gpt-4o",
         usage={**rejected_usage.to_dict(), "cost": 0.125},
         choices=[],
-        model_dump=Mock(side_effect=ValueError("cannot serialize")) if failed_dump else lambda: {"choices": []},
+        model_dump=model_dump,
     )
     live_events: list[ExternalCallCompleted] = []
     replay_events: list[ExternalCallCompleted] = []
@@ -671,6 +699,7 @@ def test_sdk_replay_preserves_persisted_rejected_attempt_then_success(tmp_path: 
             telemetry_emit=live_events.append,
             coordination_token=source.coordination_token,
             underlying_client=provider,
+            limiter=limiter,
         )
         with (
             patch.object(
@@ -712,6 +741,7 @@ def test_sdk_replay_preserves_persisted_rejected_attempt_then_success(tmp_path: 
             coordination_token=token,
             underlying_client=None,
             call_mode_session=session,
+            limiter=limiter,
         )
         with pytest.raises(llm_module.MalformedGenerationError) as replayed:
             replay.chat_completion(model="gpt-4o", messages=messages)
@@ -719,6 +749,10 @@ def test_sdk_replay_preserves_persisted_rejected_attempt_then_success(tmp_path: 
         assert result.content == "answer"
         rejected, accepted = execution.get_operation_calls(op.operation_id)
         old_rejection, old_answer = execution.get_operation_calls(original_op.operation_id)
+        assert limiter.acquire.call_count == 2
+        for first_call, last_call in ((old_rejection, old_answer), (rejected, accepted)):
+            assert (first_call.limiter_wait_ms, last_call.limiter_wait_ms) == (1250.0, 0.0)
+            assert (first_call.latency_ms, last_call.latency_ms) == (0.0, 0.0)
         assert (rejected.status, accepted.status) == (CallStatus.ERROR, CallStatus.SUCCESS)
         assert rejected.source_call_id == old_rejection.call_id == first.value.call_id
         assert accepted.source_call_id == old_answer.call_id
@@ -739,6 +773,8 @@ def test_sdk_replay_preserves_persisted_rejected_attempt_then_success(tmp_path: 
             assert call.reasoning_tokens == rejected_usage.reasoning_tokens
         for events in (live_events, replay_events):
             failure_event, success_event = events
+            assert (failure_event.limiter_wait_ms, success_event.limiter_wait_ms) == (1250.0, 0.0)
+            assert (failure_event.latency_ms, success_event.latency_ms) == (0.0, 0.0)
             assert failure_event.status is CallStatus.ERROR
             assert failure_event.token_usage == (rejected_usage if rejected_usage.has_data else None)
             assert success_event.status is CallStatus.SUCCESS
@@ -771,7 +807,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
     )
     def test_error_with_response_requires_exact_consistent_evidence(self, finish: str, altered: dict[str, object]) -> None:
         _, live = _live_empty_record(None, finish)
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="conflicting-evidence",
             status=CallStatus.ERROR,
             response_data=live["response"],
@@ -801,7 +837,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
 
         recorder = _Recorder()
         events: list[Any] = []
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="source-empty",
             status=CallStatus.ERROR,
             response_data=live["response"],
@@ -828,7 +864,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
     def test_tool_calls_replay_reproduces_live_error_and_writes_row(self, content: str | None) -> None:
         live_raised, live = _live_empty_record(content, "tool_calls")
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="source-tool-calls",
             status=CallStatus.ERROR,
             response_data=live["response"],
@@ -881,7 +917,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
         else:
             raw_response["choices"][0]["finish_reason"] = value
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="bad-tool-evidence",
             status=CallStatus.ERROR,
             response_data=response,
@@ -899,7 +935,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
         assert response is not None
         response["raw_response"]["choices"][0]["message"]["content"] = raw_content
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="bad-empty-evidence",
             status=CallStatus.ERROR,
             response_data=response,
@@ -914,7 +950,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
     def test_owned_verdict_requires_response_payload(self, finish_reason: str) -> None:
         _, live = _live_empty_record(None, finish_reason)
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="missing-response", status=CallStatus.ERROR, response_data=None, error_data=live["error"], latency_ms=4.0
         )
         raised = _complete(_replay_client(evidence, recorder, []))
@@ -933,7 +969,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
         else:
             message["content"] = raw_content
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="bad-raw-content", status=CallStatus.ERROR, response_data=response, error_data=live["error"], latency_ms=4.0
         )
         raised = _complete(_replay_client(evidence, recorder, []))
@@ -950,7 +986,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
         assert response is not None
         response["raw_response"]["choices"][0]["finish_reason"] = new_reason
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="changed-classification",
             status=CallStatus.ERROR,
             response_data=response,
@@ -974,7 +1010,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
         assert response is not None
         assert unexplained_live["error"] is not None
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="tool-call-with-empty-verdict",
             status=CallStatus.ERROR,
             response_data=response,
@@ -991,7 +1027,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
         assert response is not None
         response["raw_response"]["choices"][0]["message"]["refusal"] = "refused"
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="changed-refusal", status=CallStatus.ERROR, response_data=response, error_data=live["error"], latency_ms=4.0
         )
         raised = _complete(_replay_client(evidence, recorder, []))
@@ -1011,7 +1047,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
         else:
             response["raw_response"]["choices"][0] = "bad"
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="bad-raw-shape", status=CallStatus.ERROR, response_data=response, error_data=live["error"], latency_ms=4.0
         )
         raised = _complete(_replay_client(evidence, recorder, []))
@@ -1031,7 +1067,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
         error = dict(live["error"])
         error[field] = value
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="mismatched",
             status=CallStatus.ERROR,
             response_data=live["response"],
@@ -1054,7 +1090,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
         error = dict(live["error"])
         error["type"] = "ResponseProcessingError"
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="unreplayable",
             status=CallStatus.ERROR,
             response_data=live["response"],
@@ -1068,7 +1104,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
 
     def test_replay_refuses_a_success_record_with_empty_content(self) -> None:
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="legacy-success",
             status=CallStatus.SUCCESS,
             response_data=_recorded_response("   ", "stop"),
@@ -1086,7 +1122,7 @@ class TestReplayFollowsTheEmptyCompletionRule:
 
     def test_replay_refuses_an_empty_completion_error_with_non_empty_content(self) -> None:
         recorder = _Recorder()
-        evidence = SimpleNamespace(
+        evidence = ReplayCallEvidence(
             source_call_id="tampered",
             status=CallStatus.ERROR,
             response_data=_recorded_response("real text", "length"),

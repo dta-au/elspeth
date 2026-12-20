@@ -36,6 +36,7 @@ from elspeth.contracts.audit_export import (
     validate_content_namespace,
     validate_credential_free_identifier,
 )
+from elspeth.contracts.config.runtime import ResolvedServiceRateLimit
 from elspeth.contracts.emitted_option import ENV_VAR_REFERENCE_PATTERN
 from elspeth.contracts.enums import UNIQUE_NODE_NAMES_RULE, OutputMode, RunMode
 from elspeth.contracts.freeze import deep_thaw
@@ -1662,7 +1663,7 @@ class LandscapeExportSettings(BaseModel):
     exporter_version: Literal["landscape-exporter-auth-v2"] = "landscape-exporter-auth-v2"
     auth_events: Literal["omitted", "deployment_snapshot"] = "omitted"
     compartment_id: str | None = None
-    serialization_version: Literal["audit-export-v3"] = "audit-export-v3"
+    serialization_version: Literal["audit-export-v4"] = "audit-export-v4"
     chunking_algorithm_version: str = Field(default="record-framing-v1", min_length=1, max_length=64)
     include_raw_error_rows: bool = False
     total_record_limit: int | None = Field(default=None, gt=0, le=AUDIT_EXPORT_MAX_TOTAL_RECORDS)
@@ -1921,7 +1922,10 @@ class ServiceRateLimit(BaseModel):
 
     model_config = {"frozen": True, "extra": "forbid"}
 
-    requests_per_minute: int = Field(default=60, gt=0, description="Maximum requests per minute")
+    requests_per_minute: int | None = Field(default=None, gt=0, description="Override the default requests per minute")
+    limiter_wait_seconds: float | None = Field(
+        default=None, strict=True, gt=0, allow_inf_nan=False, description="Override the default limiter wait cap"
+    )
 
 
 class RateLimitSettings(BaseModel):
@@ -1942,16 +1946,21 @@ class RateLimitSettings(BaseModel):
     model_config = {"frozen": True, "extra": "forbid"}
 
     enabled: bool = Field(default=True, description="Enable rate limiting for external calls")
-    default_requests_per_minute: int = Field(default=60, gt=0, description="Default per-minute rate limit for unconfigured services")
+    default_requests_per_minute: int = Field(default=60, gt=0, description="Requests per minute unless overridden for a service")
+    default_limiter_wait_seconds: float | None = Field(
+        default=None,
+        strict=True,
+        gt=0,
+        allow_inf_nan=False,
+        description="Maximum limiter wait in seconds unless overridden, null for no cap",
+    )
     persistence_path: str | None = Field(default=None, description="SQLite path for cross-process limits")
     services: dict[str, ServiceRateLimit] = Field(default_factory=dict, description="Per-service rate limit configurations")
 
-    def get_service_config(self, service_name: str) -> ServiceRateLimit:
-        """Get rate limit config for a service, with fallback to defaults."""
-        if service_name in self.services:
-            return self.services[service_name]
-        return ServiceRateLimit(
-            requests_per_minute=self.default_requests_per_minute,
+    def get_service_config(self, service_name: str) -> ResolvedServiceRateLimit:
+        """Resolve rate and wait cap independently."""
+        return ResolvedServiceRateLimit.resolve(
+            self.services.get(service_name), self.default_requests_per_minute, self.default_limiter_wait_seconds
         )
 
 

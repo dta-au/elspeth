@@ -28,6 +28,7 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth_lints.core.ast_dump import stable_ast_dump
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import leader_coordination_token
@@ -8086,6 +8087,7 @@ def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
                     started_at=setup_now,
                     config_hash=fake_sha256("config"),
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="running",
                     openrouter_catalog_sha256="0" * 64,

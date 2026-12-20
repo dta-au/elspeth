@@ -385,6 +385,7 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     # declaration contracts + Tier-1 error classes registered at bootstrap,
     # serialized as canonical JSON on the runs row.
     ("runs", "runtime_val_manifest_json"),
+    ("runs", "rate_limit_policy_json"),
     # Quarantine lineage exactness - links validation errors to persisted rows
     ("validation_errors", "row_id"),
     # Batch membership run ownership - enables composite FK enforcement to both
@@ -407,6 +408,7 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("calls", "cached_prompt_tokens"),
     ("calls", "reasoning_tokens"),
     ("calls", "returned_model"),
+    ("calls", "limiter_wait_ms"),
     # Phase 4 tutorial audit-story projection fields.
     ("runs", "llm_call_count"),
     ("runs", "seeded_from_cache"),
@@ -753,6 +755,7 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("calls", "calls_completion_tokens_nonnegative"),
     ("calls", "calls_cached_prompt_tokens_nonnegative"),
     ("calls", "calls_reasoning_tokens_nonnegative"),
+    ("calls", "calls_limiter_wait_nonnegative"),
     ("preflight_results", "ck_preflight_result_type"),
     ("runs", "ck_runs_openrouter_catalog_source"),
     # Epoch 21: multi-worker coordination substrate (ADR-030).

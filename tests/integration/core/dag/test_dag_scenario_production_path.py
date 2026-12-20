@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from sqlalchemy import Connection, func, select
 
 from elspeth.contracts import RunStatus
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.dag import GraphValidationError
 from elspeth.core.landscape import LandscapeDB, LandscapeExporter
@@ -1717,6 +1718,9 @@ def test_exact_runtime_projection_rejects_corrupted_portable_manifest_material(
         ("audit_export_config", "public_config", {}),
         ("auth_event_coverage", "selected_count", 0),
         ("auth_event_coverage", "policy", "deployment_snapshot"),
+        ("run", "rate_limit_policy", {**NO_RATE_LIMIT_REGISTRY.model_dump(mode="json"), "enabled": True}),
+        ("call", "latency_ms", None),
+        ("call", "limiter_wait_ms", 0.0),
     ),
 )
 def test_exact_runtime_projection_rejects_corrupted_export_declarations(
@@ -1729,7 +1733,7 @@ def test_exact_runtime_projection_rejects_corrupted_export_declarations(
     scenario, case = _declared_case("linear", "happy-path")
     _mutate_portable_export(monkeypatch, record_type=record_type, field=field, value=value)
     install_corpus_plugin_manager(monkeypatch)
-    with pytest.raises(AssertionError, match=rf"portable {record_type} integrity"):
+    with pytest.raises(AssertionError, match=rf"portable {record_type} integrity: {field} differs"):
         run_scenario_case(scenario, case, tmp_path)
 
 

@@ -47,9 +47,14 @@ from elspeth.contracts.errors import OrchestrationInvariantError
 if TYPE_CHECKING:
     from elspeth.contracts import TransformResult
     from elspeth.contracts.identity import TokenInfo
+    from elspeth.contracts.limiter_wait import LimiterWaitClock
 
 # Type alias for waiter keys: (token_id, state_id)
 WaiterKey = tuple[str, str]
+
+# Cancellation must not inherit the paused admission clock or an unbounded
+# provider wait. A cooperative worker only needs time to finish its audit.
+_SHUTDOWN_DRAIN_SECONDS = 5.0
 
 
 @dataclass
@@ -90,7 +95,7 @@ class RowWaiter:
         self,
         key: WaiterKey,
         entry: _WaiterEntry,
-        wait_for: Callable[[WaiterKey, threading.Event, float, threading.Event | None], TransformResult],
+        wait_for: Callable[[WaiterKey, threading.Event, float, threading.Event | None, LimiterWaitClock | None], TransformResult],
     ):
         """Initialize waiter for a specific token and attempt.
 
@@ -103,14 +108,17 @@ class RowWaiter:
         self._event = entry.event
         self._wait_for = wait_for
 
-    def wait(self, timeout: float = 300.0, shutdown_event: threading.Event | None = None) -> TransformResult:
+    def wait(
+        self, timeout: float = 300.0, shutdown_event: threading.Event | None = None, *, waits: LimiterWaitClock | None = None
+    ) -> TransformResult:
         """Block until this row's result arrives.
 
         Args:
-            timeout: Maximum seconds to wait
-            shutdown_event: Optional run-cancellation signal. When set, the
-                waiter stops waiting immediately instead of sleeping out the
-                full transform timeout.
+            timeout: Maximum seconds to wait outside local rate-limiter admission.
+            waits: This attempt's budget, including its workers' in-progress waits.
+            shutdown_event: Optional run-cancellation signal. A worker
+                interrupted during admission gets a bounded interval to
+                finish recording its calls before the row is released.
 
         Returns:
             TransformResult for this row
@@ -126,7 +134,7 @@ class RowWaiter:
                 lives in one layer (archived issue elspeth-14571961a6).
             Exception: Re-raised from worker thread if plugin bug occurred
         """
-        return self._wait_for(self._key, self._event, timeout, shutdown_event)
+        return self._wait_for(self._key, self._event, timeout, shutdown_event, waits)
 
 
 class SharedBatchAdapter:
@@ -202,16 +210,29 @@ class SharedBatchAdapter:
         event: threading.Event,
         timeout: float,
         shutdown_event: threading.Event | None,
+        waits: LimiterWaitClock | None,
     ) -> TransformResult:
         """Wait for a registered key and own all registry lifecycle operations."""
         token_id, state_id = key
-        deadline = time.monotonic() + timeout
+        now = time.monotonic if waits is None else waits.monotonic
+        deadline = now() + timeout
         while not event.is_set():
             if shutdown_event is not None and shutdown_event.is_set():
-                self._discard_waiter(key)
+                if waits is not None and waits.needs_shutdown_drain():
+                    # Releasing the row's claim now can fence out an interrupted
+                    # worker between its call insert and payload materialization.
+                    if not event.wait(timeout=_SHUTDOWN_DRAIN_SECONDS):
+                        self._discard_waiter(key)
+                        raise OrchestrationInvariantError(
+                            f"Failed to drain interrupted workers for token {token_id} (state {state_id}) "
+                            f"within {_SHUTDOWN_DRAIN_SECONDS}s. Call evidence may be incomplete."
+                        )
+                    self._pop_waiter_result(key)  # Propagate any worker failure before reporting cancellation.
+                else:
+                    self._discard_waiter(key)
                 raise InterruptedError(f"Shutdown requested while waiting for token {token_id} (state {state_id})")
 
-            remaining = deadline - time.monotonic()
+            remaining = deadline - now()
             if remaining <= 0:
                 # Clean up entry on timeout to prevent memory leak.
                 # Guarded delete: clear() can race with timeout during shutdown — the
@@ -220,13 +241,17 @@ class SharedBatchAdapter:
                 self._discard_waiter(key)
                 raise TimeoutError(
                     f"No result received for token {token_id} (state {state_id}) within {timeout}s. "
-                    f"This may indicate a hung transform, rate limit exhaustion, or "
-                    f"insufficient timeout."
+                    f"This may indicate a hung transform or insufficient timeout."
                 )
 
             event.wait(timeout=min(remaining, 0.05))
 
-        entry = self._pop_waiter_result(key)
+        return self._pop_waiter_result(key)
+
+    def _pop_waiter_result(self, key: WaiterKey) -> TransformResult:
+        """Remove the completed waiter and propagate its result or failure."""
+        with self._lock:
+            entry = self._entries.pop(key)
 
         # Check for wrapped exception from worker thread
         # Plugin bugs should crash - re-raise the original exception
@@ -243,11 +268,6 @@ class SharedBatchAdapter:
         with self._lock:
             if key in self._entries:
                 del self._entries[key]
-
-    def _pop_waiter_result(self, key: WaiterKey) -> _WaiterEntry:
-        """Remove and return the completed waiter entry."""
-        with self._lock:
-            return self._entries.pop(key)
 
     def emit(self, token: TokenInfo, result: TransformResult | ExceptionResult, state_id: str | None) -> None:
         """Receive result from batch transform's release thread.

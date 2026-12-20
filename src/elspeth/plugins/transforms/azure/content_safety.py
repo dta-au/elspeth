@@ -170,7 +170,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:59f1f06080d43b6e"
+    source_file_hash: str | None = "sha256:0c7acc7144a139d3"
     config_model = AzureContentSafetyConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "content-safety", "moderation")
@@ -236,27 +236,6 @@ class AzureContentSafety(BaseAzureSafetyTransform):
     ) -> TransformResult:
         """Exercise the real single-row validation path with a local fake client."""
 
-        class _ProbeResponse:
-            text = (
-                '{"categoriesAnalysis":[{"category":"Hate","severity":0},'
-                '{"category":"Violence","severity":0},{"category":"Sexual","severity":0},'
-                '{"category":"SelfHarm","severity":0}]}'
-            )
-            content = text.encode("utf-8")
-
-            def raise_for_status(self) -> None:
-                return None
-
-            def json(self) -> _ContentSafetyProbeResponseBody:
-                return {
-                    "categoriesAnalysis": [
-                        {"category": "Hate", "severity": 0},
-                        {"category": "Violence", "severity": 0},
-                        {"category": "Sexual", "severity": 0},
-                        {"category": "SelfHarm", "severity": 0},
-                    ]
-                }
-
         class _ProbeClient:
             def post(
                 self,
@@ -264,9 +243,12 @@ class AzureContentSafety(BaseAzureSafetyTransform):
                 *,
                 response_classifier: ResponseClassifier,
                 json: _ContentSafetyProbeRequestBody,
-            ) -> _ProbeResponse:
-                del url, json, response_classifier
-                return _ProbeResponse()
+            ) -> httpx.Response:
+                del json, response_classifier
+                body: _ContentSafetyProbeResponseBody = {
+                    "categoriesAnalysis": [{"category": name, "severity": 0} for name in _AZURE_CATEGORY_MAP]
+                }
+                return httpx.Response(200, json=body, request=httpx.Request("POST", url))
 
             def close(self) -> None:
                 return None

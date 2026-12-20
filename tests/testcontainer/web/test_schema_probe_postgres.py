@@ -31,6 +31,7 @@ from tests.unit.web.sessions.test_effect_receipt_session_delete import assert_pr
 from elspeth.contracts import Artifact
 from elspeth.contracts.enums import NodeType
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.landscape.database import _REQUIRED_TRIGGERS, LandscapeDB, SchemaCompatibilityError
@@ -173,6 +174,7 @@ def test_postgres_run_prompt_inputs_update_refused(postgres_engine: Engine) -> N
                 started_at=datetime.now(UTC),
                 config_hash="a" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
                 openrouter_catalog_sha256="a" * 64,
@@ -1194,6 +1196,7 @@ def test_landscape_server_default_is_false(postgres_engine: Engine) -> None:
         "run_id": "server-default-run",
         "config_hash": "0" * 64,
         "settings_json": "{}",
+        "rate_limit_policy_json": NO_RATE_LIMIT_REGISTRY.to_json(),
         "canonical_version": "test-v1",
         "status": "running",
         "openrouter_catalog_sha256": "0" * 64,
@@ -1204,11 +1207,11 @@ def test_landscape_server_default_is_false(postgres_engine: Engine) -> None:
             text(
                 """
                 INSERT INTO runs (
-                    run_id, started_at, config_hash, settings_json,
+                    run_id, started_at, config_hash, settings_json, rate_limit_policy_json,
                     canonical_version, status, openrouter_catalog_sha256,
                     openrouter_catalog_source
                 ) VALUES (
-                    :run_id, CURRENT_TIMESTAMP, :config_hash, :settings_json,
+                    :run_id, CURRENT_TIMESTAMP, :config_hash, :settings_json, :rate_limit_policy_json,
                     :canonical_version, :status, :openrouter_catalog_sha256,
                     :openrouter_catalog_source
                 )
@@ -1628,16 +1631,16 @@ def test_populated_pre_epoch_23_landscape_missing_policy_table_is_stale_without_
             text(
                 """
                 INSERT INTO runs (
-                    run_id, started_at, config_hash, settings_json,
+                    run_id, started_at, config_hash, settings_json, rate_limit_policy_json,
                     canonical_version, status, openrouter_catalog_sha256,
                     openrouter_catalog_source
                 ) VALUES (
-                    'pre-epoch-23', CURRENT_TIMESTAMP, :config_hash, '{}',
+                    'pre-epoch-23', CURRENT_TIMESTAMP, :config_hash, '{}', :rate_limit_policy_json,
                     'v1', 'completed', :catalog_hash, 'bundled'
                 )
                 """
             ),
-            {"config_hash": "a" * 64, "catalog_hash": "b" * 64},
+            {"config_hash": "a" * 64, "catalog_hash": "b" * 64, "rate_limit_policy_json": NO_RATE_LIMIT_REGISTRY.to_json()},
         )
         conn.exec_driver_sql("DROP TABLE run_web_plugin_policy")
     before_tables = inspect(postgres_engine).get_table_names()

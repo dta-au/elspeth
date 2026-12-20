@@ -39,10 +39,12 @@ from elspeth.contracts.sink_effect_http import (
     SinkEffectHTTPPostRequest,
     SinkEffectHTTPPostResponse,
 )
+from elspeth.contracts.sink_effect_timing import record_member_call_timing
 from elspeth.core.canonical import stable_hash
 from elspeth.core.security.web import NetworkError, SSRFBlockedError, validate_url_for_ssrf
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
-from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, ResponseParse
+from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPPolicyError, ResponseParse
 from elspeth.plugins.infrastructure.clients.response_text import decode_representation, response_media_type
 from elspeth.plugins.infrastructure.clients.vendor_logging import power_automate_auth_diagnostics
 from elspeth.plugins.infrastructure.power_automate import (
@@ -398,16 +400,28 @@ class PowerAutomateOperationClient:
                 raise _MalformedFlowResponse(exc, reason=reason) from exc
 
         parse = ResponseParse(admit)
-        response, _, call = self._http.request_ssrf_safe(
-            "POST",
-            safe_request,
-            response_classifier=parse.classify,
-            headers=headers,
-            json=detached,
-            follow_redirects=False,
-            verify_source_call_id=admitted_call,
-            before_send=self._guard,
-        )
+        timing = CallTiming()
+        status: int | None = None
+        try:
+            response, _, call = self._http.request_ssrf_safe(
+                "POST",
+                safe_request,
+                timing=timing,
+                response_classifier=parse.classify,
+                headers=headers,
+                json=detached,
+                follow_redirects=False,
+                verify_source_call_id=admitted_call,
+                before_send=self._guard,
+            )
+            status = response.status_code
+        except HTTPPolicyError as exc:
+            if exc.limiter_refusal is None:
+                raise
+            # Source and member-effect coordinators need the typed no-send outcome.
+            raise exc.limiter_refusal from None
+        finally:
+            record_member_call_timing(latency_ms=timing.latency_ms, limiter_wait_ms=timing.limiter_wait_ms, status_code=status)
         self._guard()
         try:
             content_type, parsed = parse(response)

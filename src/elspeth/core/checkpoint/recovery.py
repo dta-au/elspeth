@@ -27,12 +27,13 @@ from elspeth.contracts import (
     hashing,
 )
 from elspeth.contracts.barrier_scalars import BarrierScalars
-from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_run_mode_resumable
+from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_rate_limit_policy, check_stored_run_mode_resumable
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError, EmptyResumeStateError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.rate_limit import RateLimitPolicy
 from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidator
 from elspeth.core.checkpoint.manager import CheckpointCorruptionError, CheckpointManager
 from elspeth.core.checkpoint.serialization import checkpoint_loads
@@ -154,8 +155,13 @@ def _fetch_run(db: LandscapeDB, run_id: str) -> Row[Any] | None:
         return conn.execute(select(runs_table).where(runs_table.c.run_id == run_id)).fetchone()
 
 
-def check_run_status_resumable(db: LandscapeDB, run_id: str) -> tuple[RunStatus | None, ResumeCheck]:
-    """Existence, mode and run-status portion of :meth:`RecoveryManager.can_resume`.
+def check_run_status_resumable(
+    db: LandscapeDB, run_id: str, *, rate_limit_policy: RateLimitPolicy | None = None
+) -> tuple[RunStatus | None, ResumeCheck]:
+    """Check existence, mode, run status and the operator policy when supplied.
+
+    Advisory callers may have no execution context. The enforcing resume
+    path always supplies the injected policy, including a disabled registry.
 
     SINGLE shared implementation for the advisory ``can_resume`` surface and
     the enforcing entry guard in ``ResumeCoordinator.resume()`` — the two
@@ -214,6 +220,8 @@ def check_run_status_resumable(db: LandscapeDB, run_id: str) -> tuple[RunStatus 
                 "use `elspeth join` to attach as a follower"
             )
             return run_status, ResumeCheck(can_resume=False, reason=reason, cause=ResumeRefusalCause.LEADER_LIVE)
+    if rate_limit_policy is not None:
+        return run_status, check_stored_rate_limit_policy(run.rate_limit_policy_json, rate_limit_policy)
     return run_status, ResumeCheck(can_resume=True)
 
 

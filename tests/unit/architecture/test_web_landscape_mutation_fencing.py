@@ -826,7 +826,9 @@ _EXPECTED_DML_COUNT = 166
 # fenced_item_transaction's token_work_items update moves 604cf90ec1a6c2d4 ->
 # b9c5b2e0c7e8f6e8. Measured by the gate's scanner against git archives of
 # 9ef3350d9 and the fence change: one moved, no arrivals/departures, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "3e6ec85b9f2ffe2e502d6a3b2547b94c47b48b1a6d3d6f4180a4e527b441e621"
+# Three constructions changed within the same transactions. Run creation stores
+# the policy, sink results distinguish refusals, and sink calls store limiter wait.
+_EXPECTED_DML_INVENTORY_SHA256 = "b0f15ff0da6a31adfc537ee9e00e8266ac74c0ccda7e8ea44876f0c1f48a9888"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1050,7 +1052,10 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # source ingress records its state in the scheduler transaction.
 # Four terminal writers converge in RunFinalization, coalesce uses one group
 # verdict, and the sink now persists each original-header output contract.
-_EXPECTED_CALL_COUNT = 273
+# Two member loss handlers converge in _member_dispatch. Its refusal path and
+# _build_returned_record each record a result. The latter also owns the former
+# _record_result_refused loss handler. Four arrivals and three departures.
+_EXPECTED_CALL_COUNT = 274
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1088,9 +1093,10 @@ _EXPECTED_CALL_COUNT = 273
 # Source admission (2026-11-30): b7256fe4… -> the value below, the one arrival
 # and three departures named at _EXPECTED_CALL_COUNT.
 # Both together: 094209da…, measured on the tree that carries both.
-# Textract replay port: 094209da… -> the value below, with the
+# Textract replay port: 094209da… -> e924adee…, with the
 # NodeStateGuard.__exit__ -> complete_failed_exception move (still 273).
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "e924adee7e140a26a16f4879b4f7ba67a6bf003bfd9ddbad310a8b9ac69bebd8"
+# Sink member dispatch raised the caller count to 274 as detailed above.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "01955aab1de533a7f5e20e1e0b598a5f9232a93828174a6ef8de464b25d94263"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1161,7 +1167,9 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 155
 # metadata_by_state (9e5ea854d66cd366 -> 1ba889449a0b3026). 154 edges remain.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # 47ce88025: two moved, no arrivals/departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "93fdb50f664aef4267e29a3d7d14608fade4408c954ae7d4e8a14c8441ca0b03"
+# SinkEffectLifecycle.record_attempt_result and mark_response_lost pass both
+# timing fields to _insert_call on the same leader-fenced connection.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "7b93e61d99b207140cd2bd995255ae8bbc5c50823749539f665905e61e0b4255"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -5331,7 +5339,7 @@ def _establishment_call_shape_violation(method: str, call: ast.Call) -> str | No
     required = {
         "acquire_run_leadership": {"run_id", "worker_id", "window_seconds", "entry_point"},
         "acquire_reconciliation_leadership": {"run_id", "worker_id", "window_seconds", "expected_status"},
-        "admit_follower": {"run_id", "worker_id", "config_hash", "window_seconds"},
+        "admit_follower": {"run_id", "worker_id", "config_hash", "rate_limit_policy", "window_seconds"},
     }[method]
     if arguments is None or not required <= arguments.keys() or set(arguments) - required - {"now"}:
         return f"{method} must use one explicit complete keyword-bound authority subject"
@@ -5436,6 +5444,12 @@ def _establishment_call_shape_violation(method: str, call: ast.Call) -> str | No
         )
     ):
         return "follower config hash is not owned stable_hash(resolve_config(settings))"
+    if (
+        "self" not in parameters
+        or _dotted_name(arguments["rate_limit_policy"]) != "self._rate_limit_policy"
+        or _subject_rebound(owner, "self")
+    ):
+        return "follower must pass the unchanged rate limit policy from the join service"
     return None
 
 
@@ -10025,12 +10039,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "5cb6827ae56b4eca16c68889a5cd10aa6e68972852072d8fd90566c0d49ada76",
+            "7ffeef94596a46d57e8faef75736f30190fb3c80f8815c514d26cde7a3912d72",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",
             "SinkEffectRepository",
-            "c0b060dc2c45c7c704a23be4db1a0addd2f9ce09490252a8b89104ca9c291943",
+            "04ba29b8174d20b8406e279b7db6fe4a64e570903a5bc8a5a77468b5eb2baec9",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effect_reservation.py",
@@ -10040,7 +10054,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/executors/sink_effects.py",
             "SinkEffectCoordinator",
-            "a21e39f922d826c7fc4b14ba431b2f3036bafb92dfa969e39d2341e40b72d8e6",
+            "20b47ecc0056a63aaf4dd9b203ec3cddd2e6027c92c8b713b9992bd210713f42",
         ),
     )
     indexed = {unit.path: unit for unit in units}
@@ -14573,7 +14587,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # 6f8ac51139..e9c13618ff moves synchronous from NORMAL to FULL in the connect
     # listener and both invariant tuples. Locked EMPTY admission, occupancy and stamping are unchanged.
     # Landscape startup failure now closes resources around the existing schema checks.
-    "src/elspeth/core/landscape/database.py": "edbdbec476aed43466e981a58ba839bd963502bc83dee2bce3b958ad4ca6a175",
+    # Required rate-limit fields and the wait constraint leave EMPTY admission and the stamp intact.
+    "src/elspeth/core/landscape/database.py": "2f34de6e0fd34b0c2e4a8b2659b0a0d741b96eaa75a7ee272f2078ba64d28067",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -16231,7 +16246,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # 6f8ac51139..e9c13618ff moves synchronous from NORMAL to FULL in the connect listener
     # and both invariant tuples. Deadline guard installation, journal attachment and clock issuance are unchanged.
     # Landscape startup closes engines, cursors and connections on failure.
-    "src/elspeth/core/landscape/database.py": "7173646f5b97dd33ba3087dc907477931c091b885aaa079e69e455b457190375",
+    # Admission adds runs.rate_limit_policy_json, calls.limiter_wait_ms and its
+    # nonnegative constraint. Guard installation and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "a95825df821d904f4d1af3552a365459e0a3c81abf13173d0fb655d664fe4e54",
 }
 
 
@@ -17626,17 +17643,21 @@ def _acquire_terminal_leadership_on(self, conn: Connection, *, run_id: str, work
     return token
 """,
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.admit_follower"): """
-def admit_follower(self, *, run_id: str, worker_id: str, config_hash: str, window_seconds: float) -> WorkerMembershipToken:
+def admit_follower(self, *, run_id: str, worker_id: str, config_hash: str, window_seconds: float, rate_limit_policy: RateLimitPolicy=NO_RATE_LIMIT_REGISTRY) -> WorkerMembershipToken:
     with begin_write(self._engine) as conn:
         conn.execute(select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == run_id).with_for_update()).one_or_none()
         database_now = read_landscape_decision_time(conn)
-        run = conn.execute(select(runs_table.c.status, runs_table.c.config_hash).where(runs_table.c.run_id == run_id)).one_or_none()
+        run = conn.execute(select(runs_table.c.status, runs_table.c.config_hash, runs_table.c.rate_limit_policy_json).where(runs_table.c.run_id == run_id)).one_or_none()
         if run is None:
             raise JoinRefusedError(run_id, 'run not found')
         if run.status != RunStatus.RUNNING.value:
             raise JoinRefusedError(run_id, f'run status is {run.status!r} — ' + ('a terminal run cannot be joined' if run.status == RunStatus.COMPLETED.value else 'use `elspeth resume`'))
         if run.config_hash != config_hash:
             raise JoinRefusedError(run_id, f"resolved settings hash {config_hash!r} does not match the run's config_hash {run.config_hash!r}; a joiner must run the identical pipeline")
+        policy_check = check_stored_rate_limit_policy(run.rate_limit_policy_json, rate_limit_policy)
+        if not policy_check.can_resume:
+            assert policy_check.reason is not None
+            raise JoinRefusedError(run_id, policy_check.reason)
         seat = conn.execute(select(run_coordination_table.c.leader_worker_id, (run_coordination_table.c.leader_heartbeat_expires_at >= database_now).label('seat_live')).where(run_coordination_table.c.run_id == run_id)).one_or_none()
         seat_live = seat is not None and seat.leader_worker_id is not None and bool(seat.seat_live)
         if not seat_live:
@@ -17654,11 +17675,13 @@ def _coordination_repo(self) -> RunCoordinationRepository:
     return self._run_coordination
 """,
     ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.begin_run"): """
-def begin_run(self, config: Mapping[str, Any], canonical_version: str, *, run_id: str | None=None, reproducibility_grade: ReproducibilityGrade | None=None, status: RunStatus=RunStatus.RUNNING, source_schema_json: str | None=None, initiated_by_user_id: str | None=None, auth_provider_type: str | None=None, openrouter_catalog_sha256: str, openrouter_catalog_source: str, leader_worker_id: str | None=None, web_plugin_policy_evidence: WebPluginPolicyEvidence | None=None, run_prompt_inputs: tuple[RunPromptInputEvidence, ...]=(), run_start_permit: RunStartPermitBinding | None=None, run_mode: RunMode=RunMode.LIVE, replay_from_run_id: str | None=None) -> Run:
+def begin_run(self, config: Mapping[str, Any], canonical_version: str, *, run_id: str | None=None, reproducibility_grade: ReproducibilityGrade | None=None, status: RunStatus=RunStatus.RUNNING, source_schema_json: str | None=None, initiated_by_user_id: str | None=None, auth_provider_type: str | None=None, openrouter_catalog_sha256: str, openrouter_catalog_source: str, leader_worker_id: str | None=None, web_plugin_policy_evidence: WebPluginPolicyEvidence | None=None, run_prompt_inputs: tuple[RunPromptInputEvidence, ...]=(), run_start_permit: RunStartPermitBinding | None=None, rate_limit_policy: RateLimitPolicy=NO_RATE_LIMIT_REGISTRY, run_mode: RunMode=RunMode.LIVE, replay_from_run_id: str | None=None) -> Run:
     if status == RunStatus.COMPLETED:
         raise AuditIntegrityError('begin_run() cannot create a COMPLETED run. Use complete_run() so completed_at is recorded in the audit trail.')
     if type(run_mode) is not RunMode:
         raise AuditIntegrityError('run_mode must be a RunMode')
+    if type(rate_limit_policy) is not RateLimitPolicy:
+        raise AuditIntegrityError('rate_limit_policy must be a RateLimitPolicy')
     if (run_mode is RunMode.LIVE) != (replay_from_run_id is None):
         raise AuditIntegrityError('live runs have no replay source; replay/verify runs require one')
     validate_run_attribution(initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type)
@@ -17679,16 +17702,16 @@ def begin_run(self, config: Mapping[str, Any], canonical_version: str, *, run_id
     config_hash = stable_hash(config)
     timestamp = now()
     runtime_val_manifest_json = cached_frozen_runtime_val_manifest_json()
-    run = Run(run_id=run_id, started_at=timestamp, config_hash=config_hash, settings_json=settings_json, canonical_version=canonical_version, status=status, run_mode=run_mode, replay_from_run_id=replay_from_run_id, reproducibility_grade=reproducibility_grade)
+    run = Run(run_id=run_id, started_at=timestamp, config_hash=config_hash, settings_json=settings_json, rate_limit_policy_json=rate_limit_policy.to_json(), canonical_version=canonical_version, status=status, run_mode=run_mode, replay_from_run_id=replay_from_run_id, reproducibility_grade=reproducibility_grade)
     worker_id = leader_worker_id or mint_worker_id(run.run_id)
     coordination = self._coordination_repo
     try:
         with self._db.write_connection() as conn:
             if run_start_permit is not None:
-                existing = self._observe_permitted_run_on(conn, run_start_permit, config_hash=config_hash, canonical_version=canonical_version, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, source_schema_json=source_schema_json, runtime_val_manifest_json=runtime_val_manifest_json, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=run_prompt_inputs)
+                existing = self._observe_permitted_run_on(conn, run_start_permit, config_hash=config_hash, rate_limit_policy_json=run.rate_limit_policy_json, canonical_version=canonical_version, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, source_schema_json=source_schema_json, runtime_val_manifest_json=runtime_val_manifest_json, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=run_prompt_inputs)
                 if existing is not None:
                     return existing
-            conn.execute(runs_table.insert().values(run_id=run.run_id, started_at=run.started_at, config_hash=run.config_hash, settings_json=run.settings_json, canonical_version=run.canonical_version, status=run.status.value, run_mode=run.run_mode.value, replay_from_run_id=run.replay_from_run_id, reproducibility_grade=run.reproducibility_grade, source_schema_json=source_schema_json, runtime_val_manifest_json=runtime_val_manifest_json, llm_call_count=None, seeded_from_cache=False, cache_key=None, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source))
+            conn.execute(runs_table.insert().values(run_id=run.run_id, started_at=run.started_at, config_hash=run.config_hash, settings_json=run.settings_json, rate_limit_policy_json=run.rate_limit_policy_json, canonical_version=run.canonical_version, status=run.status.value, run_mode=run.run_mode.value, replay_from_run_id=run.replay_from_run_id, reproducibility_grade=run.reproducibility_grade, source_schema_json=source_schema_json, runtime_val_manifest_json=runtime_val_manifest_json, llm_call_count=None, seeded_from_cache=False, cache_key=None, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source))
             if run_start_permit is not None:
                 conn.execute(run_start_admissions_table.insert().values(run_id=run_id, permit_id=run_start_permit.permit_id, permit_epoch=run_start_permit.permit_epoch, subject_hash=run_start_permit.subject_hash, state='prepared'))
             if initiated_by_user_id is not None and auth_provider_type is not None:
@@ -17702,7 +17725,7 @@ def begin_run(self, config: Mapping[str, Any], canonical_version: str, *, run_id
     except SQLAlchemyError as exc:
         if run_start_permit is not None:
             with self._db.engine.connect() as conn:
-                existing = self._observe_permitted_run_on(conn, run_start_permit, config_hash=config_hash, canonical_version=canonical_version, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, source_schema_json=source_schema_json, runtime_val_manifest_json=runtime_val_manifest_json, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=run_prompt_inputs)
+                existing = self._observe_permitted_run_on(conn, run_start_permit, config_hash=config_hash, rate_limit_policy_json=run.rate_limit_policy_json, canonical_version=canonical_version, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, source_schema_json=source_schema_json, runtime_val_manifest_json=runtime_val_manifest_json, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=run_prompt_inputs)
                 if existing is not None:
                     return existing
         raise LandscapeRecordError(f'begin_run — database rejected audit write: {type(exc).__name__}') from exc
@@ -17784,6 +17807,9 @@ _COORDINATION_FINALIZATION_DEPENDENCIES = {
     },
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.admit_follower"): {
         "WorkerMembershipToken": "elspeth.contracts.coordination.WorkerMembershipToken",
+        "RateLimitPolicy": "elspeth.contracts.rate_limit.RateLimitPolicy",
+        "NO_RATE_LIMIT_REGISTRY": "elspeth.contracts.rate_limit.NO_RATE_LIMIT_REGISTRY",
+        "check_stored_rate_limit_policy": "elspeth.contracts.checkpoint.check_stored_rate_limit_policy",
         "begin_write": "elspeth.core.landscape.database.begin_write",
         "read_landscape_decision_time": "elspeth.core.landscape.database_clock.read_landscape_decision_time",
         "record_coordination_event": "elspeth.core.landscape.run_coordination_repository.record_coordination_event",
@@ -17798,6 +17824,8 @@ _COORDINATION_FINALIZATION_DEPENDENCIES = {
     },
     ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.begin_run"): {
         "Run": "elspeth.contracts.Run",
+        "RateLimitPolicy": "elspeth.contracts.rate_limit.RateLimitPolicy",
+        "NO_RATE_LIMIT_REGISTRY": "elspeth.contracts.rate_limit.NO_RATE_LIMIT_REGISTRY",
         "RunStatus": "elspeth.contracts.RunStatus",
         "RunMode": "elspeth.contracts.enums.RunMode",
         "validate_run_attribution": "elspeth.core.landscape.run_lifecycle_repository.validate_run_attribution",
@@ -17852,7 +17880,7 @@ def acquire_reconciliation_leadership(self, *, run_id: str, worker_id: str, wind
 _COORDINATION_FINALIZATION_RECIPES[
     ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository._observe_permitted_run_on")
 ] = """
-def _observe_permitted_run_on(self, conn: Connection, binding: RunStartPermitBinding, *, config_hash: str, canonical_version: str, openrouter_catalog_sha256: str, openrouter_catalog_source: str, initiated_by_user_id: str | None, auth_provider_type: str | None, source_schema_json: str | None, runtime_val_manifest_json: str | None, web_plugin_policy_evidence: WebPluginPolicyEvidence | None, run_prompt_inputs: tuple[RunPromptInputEvidence, ...] | None) -> Run | None:
+def _observe_permitted_run_on(self, conn: Connection, binding: RunStartPermitBinding, *, config_hash: str, rate_limit_policy_json: str, canonical_version: str, openrouter_catalog_sha256: str, openrouter_catalog_source: str, initiated_by_user_id: str | None, auth_provider_type: str | None, source_schema_json: str | None, runtime_val_manifest_json: str | None, web_plugin_policy_evidence: WebPluginPolicyEvidence | None, run_prompt_inputs: tuple[RunPromptInputEvidence, ...] | None) -> Run | None:
     row = conn.execute(select(runs_table).where(runs_table.c.run_id == binding.run_id)).one_or_none()
     if row is None:
         return None
@@ -17860,6 +17888,8 @@ def _observe_permitted_run_on(self, conn: Connection, binding: RunStartPermitBin
         raise AuditIntegrityError('Existing legacy run has no permit-bound baseline')
     if (row.config_hash, row.canonical_version, row.openrouter_catalog_sha256, row.openrouter_catalog_source) != (config_hash, canonical_version, openrouter_catalog_sha256, openrouter_catalog_source):
         raise AuditIntegrityError('Permit retry changed immutable run configuration or catalog')
+    if row.rate_limit_policy_json != rate_limit_policy_json:
+        raise AuditIntegrityError('Permit retry changed rate limit policy')
     attribution = conn.execute(select(run_attributions_table).where(run_attributions_table.c.run_id == binding.run_id)).one_or_none()
     actual_attribution = (None, None) if attribution is None else (attribution.initiated_by_user_id, attribution.auth_provider_type)
     if actual_attribution != (initiated_by_user_id, auth_provider_type):
@@ -17977,7 +18007,7 @@ def materialize_cancelled_permit(self, binding: RunStartPermitBinding, config: M
     worker_id = mint_worker_id(binding.run_id)
     with self._db.engine.connect() as conn:
         header = conn.execute(select(runs_table).where(runs_table.c.run_id == binding.run_id)).one_or_none()
-        run = None if header is None else self._observe_permitted_run_on(conn, binding, config_hash=stable_hash(config), canonical_version=canonical_version, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, source_schema_json=header.source_schema_json, runtime_val_manifest_json=header.runtime_val_manifest_json, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=None)
+        run = None if header is None else self._observe_permitted_run_on(conn, binding, config_hash=stable_hash(config), rate_limit_policy_json=header.rate_limit_policy_json, canonical_version=canonical_version, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, source_schema_json=header.source_schema_json, runtime_val_manifest_json=header.runtime_val_manifest_json, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=None)
     if run is None:
         run = self.begin_run(config, canonical_version, run_id=binding.run_id, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, web_plugin_policy_evidence=web_plugin_policy_evidence, leader_worker_id=worker_id, run_start_permit=binding)
     if run.status in _TERMINAL_RUN_STATUSES:
@@ -18558,6 +18588,11 @@ def test_finalization_current_closed_caller_graph(finalization_source_units):
             "from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection, begin_write, verify_sqlite_tier1_pragmas",
             "from foreign.database import Tier1Engine, _maybe_serialize_shared_connection, begin_write, verify_sqlite_tier1_pragmas",
         ),
+        ("if not policy_check.can_resume:", "if False:"),
+        (
+            "from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_rate_limit_policy",
+            "from elspeth.contracts.checkpoint import ResumeRefusalCause\nfrom foreign.policy import check_stored_rate_limit_policy",
+        ),
     ],
 )
 def test_finalization_refuses_coordination_graph_mutants(finalization_source_units, old, new):
@@ -18577,6 +18612,12 @@ def test_finalization_refuses_coordination_graph_mutants(finalization_source_uni
             "                coordination._finalize_leader_registration_on(conn, token=foreign_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS)\n                leader_token = coordination.register_run_leader_on(",
         ),
         ("with self._db.write_connection() as conn:", "with foreign_transaction() as conn:"),
+        ("rate_limit_policy_json=run.rate_limit_policy_json", "rate_limit_policy_json=other_policy"),
+        ("if row.rate_limit_policy_json != rate_limit_policy_json:", "if False:"),
+        (
+            "from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy",
+            "from foreign.policy import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy",
+        ),
         ("        return self._run_coordination", "        return foreign_repository"),
     ],
 )
@@ -21869,7 +21910,7 @@ def _production_join_shape() -> str:
                 _window = window_seconds if window_seconds is not None else DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
                 joiner_config_hash = stable_hash(resolve_config(settings))
                 worker_id = mint_worker_id(run_id)
-                return factory.run_coordination.admit_follower(run_id=run_id, worker_id=worker_id, config_hash=joiner_config_hash, window_seconds=_window)
+                return factory.run_coordination.admit_follower(run_id=run_id, worker_id=worker_id, config_hash=joiner_config_hash, rate_limit_policy=self._rate_limit_policy, window_seconds=_window)
         """)
 
 
@@ -21901,6 +21942,9 @@ def test_establishment_recognizes_real_join_recipes_and_owned_import_aliases() -
         ),
         ("window_seconds if window_seconds is not None else DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", "0"),
         ("joiner_config_hash = stable_hash(resolve_config(settings))", "joiner_config_hash = supplied_hash"),
+        ("rate_limit_policy=self._rate_limit_policy, ", ""),
+        ("self._rate_limit_policy", "NO_RATE_LIMIT_REGISTRY"),
+        ("return factory.run_coordination", "self._rate_limit_policy = other_policy\n        return factory.run_coordination"),
         ("worker_id = mint_worker_id(run_id)", "if conditional:\n            worker_id = mint_worker_id(run_id)"),
         ("worker_id = mint_worker_id(run_id)", "worker_id = mint_worker_id(run_id)\n        worker_id = attacker_worker"),
         ("_window = window_seconds", "settings = other_settings\n        _window = window_seconds"),
@@ -21916,6 +21960,9 @@ def test_establishment_recognizes_real_join_recipes_and_owned_import_aliases() -
         "truthiness-test-swallows-zero",
         "literal-zero",
         "supplied-hash",
+        "missing-policy",
+        "substituted-policy",
+        "rebound-policy",
         "non-dominating-worker",
         "worker-rebound",
         "settings-rebound",
@@ -25184,7 +25231,7 @@ def test_authority_establishment_edges_require_exact_cardinality_and_subjects() 
         "class JoinAdmissionService:\n"
         "    def join_run(self, factory, run_id, worker_id, config_hash, window_seconds):\n"
         "        factory.run_coordination.admit_follower(run_id=run_id, worker_id=worker_id, "
-        "config_hash=config_hash, window_seconds=window_seconds)\n",
+        "config_hash=config_hash, rate_limit_policy=self._rate_limit_policy, window_seconds=window_seconds)\n",
     )
     coordination_violations = _coordination_caller_authority_violations([duplicate_acquire, valid_admit])
     assert any("calls=2 expected=1" in item for item in coordination_violations)
@@ -25246,7 +25293,7 @@ def test_authority_establishment_edges_require_exact_cardinality_and_subjects() 
         "    def join_run(self, factory, run_id, worker_id, config_hash, window_seconds):\n"
         "        config_hash = attacker_hash\n"
         "        factory.run_coordination.admit_follower("
-        "run_id=run_id, worker_id=worker_id, config_hash=config_hash, window_seconds=window_seconds)\n",
+        "run_id=run_id, worker_id=worker_id, config_hash=config_hash, rate_limit_policy=self._rate_limit_policy, window_seconds=window_seconds)\n",
     )
     rebound_subjects = _coordination_caller_authority_violations([rebound_snapshot, rebound_config])
     assert sum("authority-establishment subject is rebound" in item for item in rebound_subjects) == 2

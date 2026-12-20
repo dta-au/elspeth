@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import urllib.parse
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -13,7 +15,7 @@ import pytest
 
 from elspeth.contracts import PluginSchema
 from elspeth.contracts.contexts import LifecycleContext, SinkContext
-from elspeth.contracts.errors import SinkTransactionalInvariantError
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, SinkTransactionalInvariantError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json as contract_canonical_json
 from elspeth.contracts.hashing import stable_hash
@@ -865,6 +867,7 @@ def _restricted_effect_context() -> RestrictedSinkEffectContext:
         run_started_at=datetime(2026, 7, 16, tzinfo=UTC),
         operation_id="operation-1",
         sink_node_id="sink-1",
+        before_send=lambda: None,
     )
 
 
@@ -877,14 +880,16 @@ class _RecoverableDataverseClient:
     def _key(url: str) -> str:
         return urllib.parse.unquote(url.rsplit("='", 1)[1].split("')", 1)[0])
 
-    def upsert(self, url: str, body: dict[str, object]) -> DataversePageResponse:
+    def upsert(self, url: str, body: dict[str, object], *, before_send: Callable[[], None]) -> DataversePageResponse:
+        before_send()
         key = self._key(url)
         self.patch_count_by_key[key] = self.patch_count_by_key.get(key, 0) + 1
         self.records[key] = dict(body)
         return _make_204_response()
 
-    def get_page(self, url: str, *, annotations: tuple[str, ...] = ()) -> DataversePageResponse:
+    def get_page(self, url: str, *, annotations: tuple[str, ...] = (), before_send: Callable[[], None]) -> DataversePageResponse:
         del annotations
+        before_send()
         key = self._key(url)
         if key not in self.records:
             raise DataverseClientError(
@@ -907,6 +912,72 @@ class _RecoverableDataverseClient:
 
 
 class TestDataverseMemberEffects:
+    @pytest.mark.parametrize("phase", ["commit", "fresh", "reconcile"])
+    def test_missing_member_authority_stops_before_admission(self, phase: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        sink = inject_write_failure(DataverseSink(_config()))
+        member = _effect_member(0, {"email": "a", "name": "Alice"})
+        effect_input = SinkEffectPipelineMembersInput((member,), (member,), 1)
+        ctx = replace(_restricted_effect_context(), before_send=None)
+        inspection = sink.inspect_effect(SinkEffectInspectionRequest(effect_id="a" * 64, target="{}", predecessor_descriptor=None), ctx)
+        plan = sink.prepare_effect(SinkEffectPrepareRequest(effect_id="a" * 64, effect_input=effect_input, inspection=inspection), ctx)
+        client = _make_dataverse_client_double()
+        monkeypatch.setattr(sink, "_client", client)
+        invoke = {
+            "commit": sink.commit_member_effect,
+            "fresh": sink.reconcile_fresh_member_effect,
+            "reconcile": sink.reconcile_member_effect,
+        }[phase]
+        with pytest.raises(FrameworkBugError, match="authority"):
+            invoke(plan, member, effect_input, ctx)
+        client.get_page.assert_not_called()
+        client.upsert.assert_not_called()
+
+    @pytest.mark.parametrize("phase", ["commit", "reconcile", "fresh", "unattributed"])
+    def test_limiter_refusal_diverts_only_the_unsent_patch(self, phase: str) -> None:
+        sink = inject_write_failure(DataverseSink(_config()))
+        member = _effect_member(0, {"email": "a", "name": "Alice"})
+        effect_input = SinkEffectPipelineMembersInput((member,), (member,), 1)
+        ctx = _restricted_effect_context()
+        inspection = sink.inspect_effect(
+            SinkEffectInspectionRequest(effect_id="a" * 64, target="{}", predecessor_descriptor=None),
+            ctx,
+        )
+        plan = sink.prepare_effect(SinkEffectPrepareRequest(effect_id="a" * 64, effect_input=effect_input, inspection=inspection), ctx)
+        lifecycle = _make_lifecycle_context_double()
+        limiter = MagicMock()
+        limiter.acquire.side_effect = LimiterWaitExceeded("dataverse_sink", 1.25)
+        lifecycle.rate_limit_registry = SimpleNamespace(get_limiter=lambda service: limiter)
+        with patch("azure.identity.ClientSecretCredential") as credential:
+            sink.on_start(lifecycle)
+            try:
+                if phase == "commit":
+                    result = sink.commit_member_effect(plan, member, effect_input, ctx)
+                    assert result.diverted_ordinals == (0,) and result.accepted_ordinals == ()
+                    evidence = result.evidence
+                    assert evidence["classification"] == "diverted"
+                    refusal = LimiterWaitExceeded.from_audit_dict(evidence["limiter_refusal"])
+                    assert refusal.service == "dataverse_sink" and refusal.wait_budget_seconds == 1.25
+                    assert "latency_ms" not in evidence and "limiter_wait_ms" not in evidence
+                    assert "HTTP None" not in str(evidence["diversion_attribution"])
+                elif phase == "unattributed":
+                    # A category string without an owned no-send decision cannot justify diversion.
+                    with (
+                        patch.object(
+                            sink._client,
+                            "upsert",
+                            side_effect=DataverseClientError("uncertain", retryable=False, error_category="limiter_wait_exceeded"),
+                        ),
+                        pytest.raises(DataverseClientError),
+                    ):
+                        sink.commit_member_effect(plan, member, effect_input, ctx)
+                else:
+                    reconcile = sink.reconcile_member_effect if phase == "reconcile" else sink.reconcile_fresh_member_effect
+                    with pytest.raises(LimiterWaitExceeded):
+                        reconcile(plan, member, effect_input, ctx)
+            finally:
+                sink.close()
+            credential.return_value.get_token.assert_not_called()
+
     @patch("elspeth.plugins.sinks.dataverse.create_schema_from_config", return_value=FakeDataverseRowSchema)
     def test_partial_batch_recovery_reconciles_exact_and_commits_only_missing(self, _mock_schema: MagicMock) -> None:
         client = _RecoverableDataverseClient()

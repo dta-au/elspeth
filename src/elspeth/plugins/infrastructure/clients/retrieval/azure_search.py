@@ -502,7 +502,8 @@ class AzureSearchProvider:
             raise RetrievalError(str(exc), retryable=False, status_code=exc.response_payload.status_code) from exc
         except (MalformedResponseError, ResponseRefusedError, ResponseAdmissionError) as exc:
             raise RetrievalError(str(exc), retryable=False) from exc
-        except RetrievalError:
+        except (RetrievalError, InterruptedError):
+            # Cancellation is an OSError subclass. Keep it visible to the engine's shutdown path.
             raise
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
             raise RetrievalError(f"Search request failed: {exc}", retryable=True) from exc

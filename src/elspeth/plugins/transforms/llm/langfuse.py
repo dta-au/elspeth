@@ -42,6 +42,7 @@ class LangfuseTracer(Protocol):
         model: str | None,
         usage: TokenUsage | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         extra_metadata: dict[str, Any] | None = None,
         system_prompt: str | None = None,
     ) -> None: ...
@@ -55,6 +56,7 @@ class LangfuseTracer(Protocol):
         error_message: str,
         model: str,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         extra_metadata: dict[str, Any] | None = None,
         system_prompt: str | None = None,
     ) -> None: ...
@@ -80,6 +82,7 @@ class NoOpLangfuseTracer:
         model: str | None,
         usage: TokenUsage | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         extra_metadata: dict[str, Any] | None = None,
         system_prompt: str | None = None,
     ) -> None:
@@ -94,6 +97,7 @@ class NoOpLangfuseTracer:
         error_message: str,
         model: str,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         extra_metadata: dict[str, Any] | None = None,
         system_prompt: str | None = None,
     ) -> None:
@@ -101,6 +105,15 @@ class NoOpLangfuseTracer:
 
     def flush(self) -> None:
         pass
+
+
+def _timing_metadata(latency_ms: float | None, limiter_wait_ms: float | None) -> dict[str, float]:
+    measurements = {}
+    if latency_ms is not None:
+        measurements["latency_ms"] = latency_ms
+    if limiter_wait_ms is not None:
+        measurements["limiter_wait_ms"] = limiter_wait_ms
+    return measurements
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +133,7 @@ class ActiveLangfuseTracer:
         model: str | None,
         usage: TokenUsage | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         extra_metadata: dict[str, Any] | None = None,
         system_prompt: str | None = None,
     ) -> None:
@@ -139,8 +153,8 @@ class ActiveLangfuseTracer:
                 usage_details["output"] = usage.completion_tokens
             if usage_details:
                 update_kwargs["usage_details"] = usage_details
-        if latency_ms is not None:
-            update_kwargs["metadata"] = {"latency_ms": latency_ms}
+        if timings := _timing_metadata(latency_ms, limiter_wait_ms):
+            update_kwargs["metadata"] = timings
 
         # Build the full message list — include system prompt if present
         messages: list[ChatMessage] = []
@@ -183,6 +197,7 @@ class ActiveLangfuseTracer:
         error_message: str,
         model: str,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         extra_metadata: dict[str, Any] | None = None,
         system_prompt: str | None = None,
     ) -> None:
@@ -197,8 +212,8 @@ class ActiveLangfuseTracer:
             "level": "ERROR",
             "status_message": error_message,
         }
-        if latency_ms is not None:
-            update_kwargs["metadata"] = {"latency_ms": latency_ms}
+        if timings := _timing_metadata(latency_ms, limiter_wait_ms):
+            update_kwargs["metadata"] = timings
 
         # Build the full message list — include system prompt if present
         messages: list[ChatMessage] = []

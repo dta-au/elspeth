@@ -30,10 +30,12 @@ from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.contexts import LimiterProtocol
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded
 from elspeth.contracts.scheduler import TokenWorkItem
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.llm import (
     ContentPolicyError,
     ContextLengthError,
@@ -277,12 +279,13 @@ def _response(*, content: str = "Hello", finish_reason: str = "stop") -> ModelRe
     )
 
 
-def _execute(provider: BedrockLLMProvider) -> Any:
+def _execute(provider: BedrockLLMProvider, *, timing: CallTiming | None = None) -> Any:
     return provider.execute_query(
         messages=[ChatMessage(role="user", content="hi")],
         model=MODEL,
         temperature=0.25,
         max_tokens=64,
+        timing=timing,
         audit_parent=LLMAuditParent.for_row(
             member_token=_MEMBER_TOKEN,
             work_item=_WORK_ITEM,
@@ -661,6 +664,29 @@ class TestBedrockAdapter:
 
 
 class TestBedrockProvider:
+    def test_limiter_refusal_is_preserved_before_bedrock_dispatch(self) -> None:
+        recorder = FakeAuditRecorder()
+        limiter = Mock(spec=LimiterProtocol)
+        refusal = LimiterWaitExceeded("bedrock", 1.0)
+        limiter.acquire.side_effect = refusal
+        timing = CallTiming()
+        provider = BedrockLLMProvider(
+            region_name=None,
+            credentials=DEFAULT_CHAIN,
+            recorder=recorder,
+            run_id="run-1",
+            telemetry_emit=FakeTelemetryEmit(),
+            limiter=limiter,
+        )
+        with patch("litellm.completion") as completion, pytest.raises(LimiterWaitExceeded) as caught:
+            _execute(provider, timing=timing)
+        assert caught.value is refusal
+        completion.assert_not_called()
+        [call] = recorder.calls
+        assert call["error"].request_sent is False
+        assert timing.latency_ms is call["latency_ms"] is None
+        assert timing.limiter_wait_ms == call["limiter_wait_ms"] and timing.limiter_wait_ms is not None
+
     def test_call_preserves_approved_prompt_artifact(self) -> None:
         recorder = FakeAuditRecorder()
         provider = BedrockLLMProvider(
@@ -767,10 +793,13 @@ class TestBedrockProvider:
         recorder = FakeAuditRecorder()
         provider = _provider(recorder=recorder)
 
+        timing = CallTiming()
         with patch("litellm.completion", side_effect=provider_error), pytest.raises(expected_type) as exc_info:
-            _execute(provider)
+            _execute(provider, timing=timing)
 
         escaping = exc_info.value
+        assert timing.latency_ms == recorder.calls[0]["latency_ms"] and timing.latency_ms is not None
+        assert timing.limiter_wait_ms is recorder.calls[0]["limiter_wait_ms"] is None
         assert str(escaping) == "Bedrock LLM request failed"
         assert repr(escaping) == f"{expected_type.__name__}('Bedrock LLM request failed')"
         assert escaping.retryable is retryable

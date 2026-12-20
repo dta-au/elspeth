@@ -5,6 +5,7 @@ in the audit trail.  These provide consistent shapes for executor error
 recording.
 """
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Required, TypedDict, cast
@@ -511,6 +512,7 @@ TransformErrorCategory = Literal[
     "api_error",
     "api_call_failed",
     "llm_call_failed",
+    "limiter_wait_exceeded",
     "network_error",
     "permanent_error",
     "retry_exhausted",  # Engine retry budget exhausted; final underlying error is preserved
@@ -763,6 +765,10 @@ class TransformErrorReason(TypedDict):
 
     # Common context
     error: NotRequired[str]
+    service: NotRequired[str]
+    refusal_category: NotRequired[Literal["rate_limiter"]]
+    wait_budget_seconds: NotRequired[float]
+    request_sent: NotRequired[bool]
     field: NotRequired[str]
     error_type: NotRequired[str]
     refusal: NotRequired[Literal["link.not_allowed"]]
@@ -1859,6 +1865,77 @@ class PluginRetryableError(Exception):
         The engine supplies the disposition and applies the shared audit scrub.
         """
         return {"reason": reason, "error": render_exception_for_audit(self)}
+
+
+# TIER-2: The caller stopped a local permit wait before dispatch.
+class LimiterWaitInterrupted(InterruptedError):
+    """Cancellation before acquiring a permit. Other interruptions may follow a send."""
+
+    message: ClassVar[str] = "Limiter wait interrupted before dispatch"
+
+    def __init__(self) -> None:
+        super().__init__(self.message)
+
+
+# TIER-2: An operator-configured local wait ended before provider dispatch.
+class LimiterWaitExceeded(PluginRetryableError, AuditEvidenceBase):
+    """A terminal, known no-send outcome, independent of the time actually waited."""
+
+    request_sent: ClassVar[Literal[False]] = False
+    refusal_category: ClassVar[Literal["rate_limiter"]] = "rate_limiter"
+
+    def __init__(self, service: str, wait_budget_seconds: float) -> None:
+        if type(service) is not str or not service.strip():
+            raise ValueError("A limiter refusal requires a service name")
+        if type(wait_budget_seconds) not in (float, int) or not math.isfinite(wait_budget_seconds) or wait_budget_seconds <= 0:
+            raise ValueError("A limiter refusal requires a finite positive operator cap")
+        self.service = service
+        self.wait_budget_seconds = float(wait_budget_seconds)
+        super().__init__(
+            f"Rate-limiter wait exceeded {self.wait_budget_seconds}s for {service}. No request was sent.",
+            retryable=False,
+        )
+
+    def to_transform_error_reason(self, reason: TransformErrorCategory = "limiter_wait_exceeded") -> TransformErrorReason:
+        return {
+            "reason": "limiter_wait_exceeded",
+            "error": str(self),
+            "service": self.service,
+            "request_sent": self.request_sent,
+            "refusal_category": self.refusal_category,
+            "wait_budget_seconds": self.wait_budget_seconds,
+        }
+
+    def to_audit_dict(self) -> Mapping[str, str | float | bool]:
+        return {
+            "type": type(self).__name__,
+            "message": str(self),
+            "service": self.service,
+            "request_sent": self.request_sent,
+            "refusal_category": self.refusal_category,
+            "wait_budget_seconds": self.wait_budget_seconds,
+        }
+
+    @classmethod
+    def from_audit_dict(cls, data: Mapping[str, object]) -> "LimiterWaitExceeded":
+        """Accept exactly an HTTP refusal or its uncharged semantic LLM record."""
+        message = "Invalid retained rate-limiter refusal"
+        try:
+            service = data["service"]
+            cap = data["wait_budget_seconds"]
+            if not isinstance(service, str) or not isinstance(cap, (int, float)) or data["request_sent"] is not False:
+                raise AuditIntegrityError(message)
+            refusal = cls(service, cap)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise AuditIntegrityError(message) from exc
+        expected: dict[str, object] = dict(refusal.to_audit_dict())
+        if "retryable" in data:
+            if data["retryable"] is not False:
+                raise AuditIntegrityError(message)
+            expected.update(retryable=False, pricing_model=None, provider_cost=None, provider_cost_source="not_available")
+        if data != expected:
+            raise AuditIntegrityError(message)
+        return refusal
 
 
 # TIER-2: Transient S3 proof failure stays row-retryable while carrying its audited flight identity.

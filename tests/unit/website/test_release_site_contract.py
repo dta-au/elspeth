@@ -62,7 +62,12 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
         f"Preserve the old store with the application that recorded it and provision a new epoch-{SESSION_SCHEMA_EPOCH} Sessions store"
         in upgrade
     )
-    assert f"There is no migration. Landscape remains at epoch {SQLITE_SCHEMA_EPOCH}" in upgrade
+    assert "There is no migration" in upgrade
+    assert f"provision a new epoch-{SQLITE_SCHEMA_EPOCH} Landscape store" in upgrade
+    assert "`audit-export-v4`" in upgrade
+    assert "This release refuses `audit-export-v3` settings, bundles and pending exports" in upgrade
+    assert "`default_requests_per_minute`" in upgrade
+    assert "`default_limiter_wait_seconds`" in upgrade
     assert "checks individual session records only after the Sessions store passes the startup checks" in upgrade
     assert "In an admitted Sessions store, a conversation with tool calls in an earlier format" in upgrade
     assert "For a web run in an admitted Sessions store, resume is refused with `POLICY_CHANGED`" in upgrade
@@ -91,10 +96,11 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     current_text = " ".join(current_release.split())
     release_date = current_release.splitlines()[0].strip()
     assert date.fromisoformat(release_date).isoformat() == release_date
-    assert "A 0.8.20 Landscape store is refused on open until the index statements" in current_text
+    assert "ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20" in current_text
+    assert "CREATE INDEX " not in upgrade
     assert "**Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade notes first.**" in current_text
     assert "Resuming a run across a release is not supported; finish or abandon interrupted runs before upgrading" in current_text
-    assert "Apart from those index statements, this authorizes no migration, reset, restamping or downgrade" in current_text
+    assert "This authorizes no migration, reset, restamping or downgrade" in current_text
     assert f"The {CURRENT_VERSION} tag and container publication follow successful required checks and the protected merge" in current_text
     # 0.8.20 is history, pinned against its own section.
     text_0820 = " ".join(release_0820.split())
@@ -337,6 +343,8 @@ def test_get_started_has_runnable_cli_and_complete_composer_paths() -> None:
     assert f"Landscape epoch {SQLITE_SCHEMA_EPOCH}" in current_text
     assert "Qualification uses explicitly new compatible stores" in current_text
     assert f"explicitly new epoch-{SQLITE_SCHEMA_EPOCH} Landscape target" in current_text
+    assert "epoch-51 Landscape stores" in current_text
+    assert "audit-export-v4" in current_text
     assert "epoch-50 Landscape stores with compatible prior application access" in current_text
     assert "epoch-77 and epoch-78 Sessions stores" in current_text
     assert "preserved and refused before incompatible writes" in current_text

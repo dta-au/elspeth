@@ -18,6 +18,7 @@ spends a different number of attempts and routes the row instead.
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -60,9 +61,11 @@ def test_elspeth_join_retries_a_transient_under_the_runs_retry_settings(tmp_path
     import elspeth.engine.orchestrator.follower as follower_module
     from elspeth.cli import app
     from elspeth.config_loading import load_settings
+    from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.core.payload_store import FilesystemPayloadStore
+    from elspeth.core.rate_limit import RateLimitRegistry
     from elspeth.engine.orchestrator import Orchestrator
 
     settings_path = tmp_path / "settings.yaml"
@@ -75,7 +78,9 @@ def test_elspeth_join_retries_a_transient_under_the_runs_retry_settings(tmp_path
     _plugins, graph, config = _build_runtime_graph(settings)
     db = LandscapeDB.from_url(settings.landscape.url)
     payload_store = FilesystemPayloadStore(settings.payload_store.base_path)
-    run_id = Orchestrator(db).run(config, graph=graph, settings=settings, payload_store=payload_store).run_id
+    with closing(RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))) as registry:
+        leader = Orchestrator(db, rate_limit_registry=registry)
+        run_id = leader.run(config, graph=graph, settings=settings, payload_store=payload_store).run_id
     factory = RecorderFactory(db, payload_store=payload_store)
     with db.engine.begin() as conn:
         conn.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(status=RunStatus.RUNNING.value, completed_at=None))

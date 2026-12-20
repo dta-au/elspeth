@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -38,7 +37,7 @@ from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.llm_pricing import calculate_missing_provider_cost, provider_cost_from_captured_usage
-from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, TelemetryEmitCallback
+from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, CallTiming, TelemetryEmitCallback
 
 if TYPE_CHECKING:
     from elspeth.contracts import Call
@@ -72,19 +71,19 @@ class LLMResponse:
         content: The generated text response
         model: The actual model that processed the request
         usage: Token counts (prompt_tokens, completion_tokens)
-        latency_ms: Round-trip time in milliseconds
+        latency_ms: Provider round-trip in milliseconds, if measured
         raw_response: Full response object for debugging (optional)
     """
 
     content: str
     model: str
     usage: TokenUsage = field(default_factory=TokenUsage.unknown)
-    latency_ms: float = 0.0
+    latency_ms: float | None = None
     raw_response: Mapping[str, Any] | None = None
     call_id: str | None = None
 
     def __post_init__(self) -> None:
-        if self.latency_ms < 0 or not math.isfinite(self.latency_ms):
+        if self.latency_ms is not None and (self.latency_ms < 0 or not math.isfinite(self.latency_ms)):
             raise ValueError(f"LLMResponse.latency_ms must be non-negative and finite, got {self.latency_ms}")
         if self.raw_response is not None and not isinstance(self.raw_response, MappingProxyType):
             object.__setattr__(self, "raw_response", deep_freeze(self.raw_response))
@@ -609,8 +608,22 @@ def _replay_without_response(error: LLMCallError, completion_check: CompletionCh
 
 def _read_replay_outcome(
     evidence: ReplayCallEvidence, completion_check: CompletionCheck | None
-) -> tuple[LLMCallResponse | RawCallPayload | None, LLMCallError | None, LLMClientError | None]:
+) -> tuple[LLMCallResponse | RawCallPayload | None, LLMCallError | None, LLMClientError | contract_errors.LimiterWaitExceeded | None]:
     """Recover what to record and whether to raise, before copying any source evidence."""
+    error_data = evidence.error_data
+    if error_data is not None and "type" in error_data and error_data["type"] == contract_errors.LimiterWaitExceeded.__name__:
+        refusal = contract_errors.LimiterWaitExceeded.from_audit_dict(error_data)
+        refusal_error = LLMCallError.from_limiter_refusal(refusal)
+        if (
+            evidence.status is not CallStatus.ERROR
+            or evidence.response_data is not None
+            or evidence.token_usage != UNKNOWN_TOKEN_USAGE
+            or evidence.latency_ms is not None
+            or evidence.limiter_wait_ms is None
+            or error_data != refusal_error.to_dict()
+        ):
+            raise contract_errors.AuditIntegrityError("Replayed LLM limiter refusal has inconsistent no-send evidence")
+        return None, refusal_error, refusal
     error = None
     if evidence.status is CallStatus.ERROR:
         try:
@@ -778,6 +791,7 @@ class AuditedLLMClient(AuditedClientBase):
         call_index: int,
         approved_prompt_artifact_hash: str | None,
         completion_check: CompletionCheck | None,
+        timing: CallTiming,
     ) -> LLMResponse:
         """Recompute the semantic decision before appending a linked replay call."""
         session = self._call_mode_session
@@ -795,6 +809,8 @@ class AuditedLLMClient(AuditedClientBase):
             if payload is not None and not image_response_is_audit_safe(messages, RawCallPayload(payload)):
                 raise contract_errors.AuditIntegrityError("Recorded LLM evidence violates image audit policy")
         response, error, rejection = _read_replay_outcome(evidence, completion_check)
+        timing.latency_ms = evidence.latency_ms
+        timing.limiter_wait_ms = evidence.limiter_wait_ms
         usage = response.usage if isinstance(response, LLMCallResponse) else evidence.token_usage
         if isinstance(response, RawCallPayload) and "usage" in response.data:
             # A malformed snapshot can omit or change counters captured by the
@@ -814,15 +830,14 @@ class AuditedLLMClient(AuditedClientBase):
             request_data=request_dto,
             response_data=response,
             error=error,
-            latency_ms=evidence.latency_ms,
+            timing=timing,
             approved_prompt_artifact_hash=approved_prompt_artifact_hash,
             token_usage=usage,
             source_call_id=evidence.source_call_id,
         )
-        latency_ms = 0.0 if evidence.latency_ms is None else evidence.latency_ms
         self._emit_telemetry_after_audit(
             call_status=evidence.status,
-            latency_ms=latency_ms,
+            timing=timing,
             request_data=request_dto.to_dict(),
             request_payload=request_dto,
             response_data=None if response is None else response.to_dict(),
@@ -830,7 +845,8 @@ class AuditedLLMClient(AuditedClientBase):
             token_usage=usage if usage.has_data else None,
         )
         if rejection is not None:
-            rejection.call_id = call.call_id
+            if isinstance(rejection, LLMClientError):
+                rejection.call_id = call.call_id
             raise rejection
         if not isinstance(response, LLMCallResponse):
             raise contract_errors.AuditIntegrityError("Replayed completion lacks its typed response")
@@ -838,7 +854,7 @@ class AuditedLLMClient(AuditedClientBase):
             content=response.content,
             model=response.model,
             usage=usage,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
             raw_response=response.raw_response,
             call_id=call.call_id,
         )
@@ -851,9 +867,9 @@ class AuditedLLMClient(AuditedClientBase):
         call_type: CallType,
         status: CallStatus,
         request_data: CallPayload,
+        timing: CallTiming,
         response_data: CallPayload | None = None,
         error: CallPayload | None = None,
-        latency_ms: float | None = None,
         approved_prompt_artifact_hash: str | None = None,
         token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE,
         llm_call_attempt: str | None = None,
@@ -888,7 +904,8 @@ class AuditedLLMClient(AuditedClientBase):
             request_data=request_data,
             response_data=response_data,
             error=error,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             approved_prompt_artifact_hash=approved_prompt_artifact_hash,
             token_usage=token_usage,
             llm_call_attempt=llm_call_attempt,
@@ -910,7 +927,7 @@ class AuditedLLMClient(AuditedClientBase):
         if image_rejected:
             self._emit_telemetry_after_audit(
                 call_status=CallStatus.ERROR,
-                latency_ms=0.0 if latency_ms is None else latency_ms,
+                timing=timing,
                 request_data=request_data.to_dict(),
                 request_payload=request_data,
                 response_data=None,
@@ -926,7 +943,7 @@ class AuditedLLMClient(AuditedClientBase):
         self,
         *,
         call_status: CallStatus,
-        latency_ms: float,
+        timing: CallTiming,
         request_data: Mapping[str, Any],
         request_payload: CallPayload,
         response_data: Mapping[str, Any] | None,
@@ -954,7 +971,8 @@ class AuditedLLMClient(AuditedClientBase):
             call_type=CallType.LLM,
             provider=self._provider,
             status=call_status,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             state_id=self._telemetry_state_id(),
             operation_id=self._telemetry_operation_id(),
             token_id=self._telemetry_token_id(),
@@ -991,6 +1009,7 @@ class AuditedLLMClient(AuditedClientBase):
         max_tokens: int | None = None,
         approved_prompt_artifact_hash: str | None = None,
         completion_check: CompletionCheck | None = None,
+        timing: CallTiming | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
         """Make chat completion call with automatic audit recording.
@@ -1016,15 +1035,22 @@ class AuditedLLMClient(AuditedClientBase):
                 ``None`` for non-interpretation LLM transforms.
             completion_check: Validate declared output before recording the
                 semantic call. This is local and never sent to the SDK.
+            timing: Optional output for this attempt's provider latency and
+                limiter wait, including failures and replay.
             **kwargs: Additional arguments passed to the underlying client
 
         Returns:
             LLMResponse with content, model, usage, and latency
 
         Raises:
+            LimiterWaitExceeded: A configured wait cap prevented dispatch.
             RateLimitError: If rate limited (retryable)
             LLMClientError: For other errors (check retryable flag)
         """
+        if timing is None:
+            timing = CallTiming()
+        else:
+            timing.latency_ms = timing.limiter_wait_ms = None
         call_index = self._next_call_index()
 
         # Build request DTO - frozen dataclass ensures construction-time type safety;
@@ -1048,6 +1074,7 @@ class AuditedLLMClient(AuditedClientBase):
                 call_index=call_index,
                 approved_prompt_artifact_hash=approved_prompt_artifact_hash,
                 completion_check=completion_check,
+                timing=timing,
             )
 
         if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.VERIFY:
@@ -1059,29 +1086,14 @@ class AuditedLLMClient(AuditedClientBase):
                 current_call_index=call_index,
             )
 
-        # A rate limiter is part of live dispatch and must not run during replay.
-        self._acquire_rate_limit()
-
-        # Build SDK call kwargs - omit temperature and max_tokens when None to
-        # avoid serializing as JSON null (which can trigger provider validation errors)
-        sdk_kwargs: dict[str, Any] = {
-            "model": model,
-            "messages": wire_messages(messages),  # wire form to the SDK only
-            **kwargs,
-        }
-        if temperature is not None:
-            sdk_kwargs["temperature"] = temperature
-        if max_tokens is not None:
-            sdk_kwargs[self._max_tokens_param] = max_tokens
-
-        llm_call_attempt = self._before_llm_call()
+        llm_call_attempt: str | None = None
         usage = TokenUsage.unknown()
 
         pricing_model = self._pricing_model or model
         provider_cost: float | None = None
         provider_cost_source: ComposerLLMProviderCostSource = "not_available"
 
-        def record(payload: CallPayload | None, error: LLMCallError | None, *, image_rejected: bool = False) -> str:
+        def record_sdk_attempt(payload: CallPayload | None, error: LLMCallError | None, *, image_rejected: bool = False) -> str:
             status = CallStatus.SUCCESS if error is None else CallStatus.ERROR
             call = self._record_image_call(
                 messages=messages,
@@ -1092,14 +1104,14 @@ class AuditedLLMClient(AuditedClientBase):
                 request_data=request_dto,
                 response_data=payload,
                 error=error,
-                latency_ms=latency_ms,
+                timing=timing,
                 approved_prompt_artifact_hash=approved_prompt_artifact_hash,
                 token_usage=usage,
                 image_rejected=image_rejected,
             )
             self._emit_telemetry_after_audit(
                 call_status=status,
-                latency_ms=latency_ms,
+                timing=timing,
                 request_data=request_data,
                 request_payload=request_dto,
                 response_data=None if payload is None else payload.to_dict(),
@@ -1116,7 +1128,7 @@ class AuditedLLMClient(AuditedClientBase):
             image_rejected: bool = False,
         ) -> LLMClientError:
             error = apply_output_contract(error, completion_check)
-            error.call_id = record(
+            error.call_id = record_sdk_attempt(
                 payload,
                 LLMCallError(
                     type=wire_type or type(error).__name__,
@@ -1131,11 +1143,31 @@ class AuditedLLMClient(AuditedClientBase):
             )
             return error
 
-        start = time.perf_counter()
+        # SDK admission is chargeable. A local refusal must be recorded before
+        # admission, with no provider duration or token usage.
         try:
-            response = self._client.chat.completions.create(**sdk_kwargs)
+            self._acquire_rate_limit(timing=timing)
+        except contract_errors.LimiterWaitExceeded as refusal:
+            record_sdk_attempt(None, LLMCallError.from_limiter_refusal(refusal))
+            raise
+
+        # Materialize image bytes only after acquisition. Omit optional sampling
+        # parameters when unset because providers may reject explicit JSON null.
+        sdk_kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": wire_messages(messages),
+            **kwargs,
+        }
+        if temperature is not None:
+            sdk_kwargs["temperature"] = temperature
+        if max_tokens is not None:
+            sdk_kwargs[self._max_tokens_param] = max_tokens
+
+        llm_call_attempt = self._before_llm_call()
+        try:
+            with timing.provider_call():
+                response = self._client.chat.completions.create(**sdk_kwargs)
         except ProviderConversionError as conversion_error:
-            latency_ms = (time.perf_counter() - start) * 1000
             usage = conversion_error.usage
             provider_cost, provider_cost_source = calculate_missing_provider_cost(usage.to_dict(), pricing_model=pricing_model)
             raise record_rejection(
@@ -1145,7 +1177,6 @@ class AuditedLLMClient(AuditedClientBase):
             ) from None
         except (json.JSONDecodeError, UnicodeDecodeError) as decoding_error:
             # Azure raises while decoding the HTTP 200 body, before exposing any usage.
-            latency_ms = (time.perf_counter() - start) * 1000
             raise record_rejection(
                 MalformedGenerationError("malformed_response", message=_INVALID_RESPONSE_JSON),
                 None,
@@ -1153,10 +1184,9 @@ class AuditedLLMClient(AuditedClientBase):
                 image_rejected=_unsafe_image_diagnostic(messages, decoding_error),
             ) from None
         except Exception as exc:
-            latency_ms = (time.perf_counter() - start) * 1000
             category = _classify_llm_error(exc)
             provider_error = _provider_error(category)
-            provider_error.call_id = record(
+            provider_error.call_id = record_sdk_attempt(
                 None,
                 LLMCallError(
                     type=type(exc).__name__,
@@ -1169,7 +1199,6 @@ class AuditedLLMClient(AuditedClientBase):
             # External details remain in the cause for diagnostics only.
             raise provider_error from exc
 
-        latency_ms = (time.perf_counter() - start) * 1000
         # The SDK call consumed a call index and possibly tokens. Capture
         # usage once, even if serialization or admission subsequently fails.
         raw_response = None
@@ -1263,12 +1292,12 @@ class AuditedLLMClient(AuditedClientBase):
         if rejection is not None:
             raise record_rejection(rejection, response_dto)
         verdict_error = completion_error(retained_finish, response_dto, completion_check)
-        call_id = record(response_dto, verdict_error)
+        call_id = record_sdk_attempt(response_dto, verdict_error)
         return LLMResponse(
             content=response_dto.content,
             model=response_model,
             usage=usage,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
             raw_response=response_dto.raw_response,
             call_id=call_id,
         )

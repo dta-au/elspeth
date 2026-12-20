@@ -22,7 +22,7 @@ from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallStatus, RunMode
-from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
+from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.malformed_response import ResponseRefusedError, ResponseRefusedReason
 from elspeth.contracts.security import secret_fingerprint
 from elspeth.contracts.sink_effect_http import SinkEffectHTTPBindContext, SinkEffectHTTPPostRequest
@@ -481,6 +481,44 @@ def test_bound_sink_capability_has_exact_audited_refs(public_dns):
 
 
 @respx.mock
+@pytest.mark.parametrize("operation", ["read", "status", "write"])
+def test_flow_adapters_raise_typed_limiter_refusal_without_sending(public_dns, operation):
+    refusal = LimiterWaitExceeded("power_automate", 0.75)
+
+    class Registry:
+        def get_limiter(self, name):
+            assert name == refusal.service
+            return self
+
+        def acquire(self, *, timeout=None):
+            assert timeout is None
+            raise refusal
+
+    audit = recorder()
+    registry = Registry()
+    route = respx.post().mock(return_value=httpx.Response(200, json={"ok": True}))
+    with pytest.raises(LimiterWaitExceeded) as raised:
+        if operation == "read":
+            with client(audit=audit, registry=registry) as transport:
+                transport.post_json(BODY, parse_response=bytes)
+        else:
+            capability = PowerAutomateHTTPPostFactory(sink_config(), safe_config={"allowed_origin": ORIGIN}).bind(
+                SinkEffectHTTPBindContext(
+                    audit, "run", "member", CoordinationToken("run", "worker", 1), lambda event: None, lambda: None, registry
+                )
+            )
+            capability.post_json(SinkEffectHTTPPostRequest({"operation": operation}, parse_response=bytes))
+    assert raised.value.to_audit_dict() == refusal.to_audit_dict()
+    assert route.call_count == 0
+    audit.record_operation_call.assert_called_once()
+    recorded = audit.record_operation_call.call_args.kwargs
+    assert recorded["status"] is CallStatus.ERROR
+    assert recorded["error"].to_dict() == refusal.to_audit_dict()
+    assert recorded["limiter_wait_ms"] >= 0
+    assert recorded["latency_ms"] is None
+
+
+@respx.mock
 @pytest.mark.parametrize("revoke", [False, True], ids=["current-authority", "authority-lost-during-wait"])
 def test_limiter_wait_cannot_send_under_revoked_authority(public_dns, revoke):
     active = True
@@ -489,7 +527,7 @@ def test_limiter_wait_cannot_send_under_revoked_authority(public_dns, revoke):
     class Limiter:
         def acquire(self, *, timeout=None):
             nonlocal active
-            assert timeout == 90
+            assert timeout is None
             events.append("wait")
             active = not revoke
 

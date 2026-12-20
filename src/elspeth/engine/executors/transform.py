@@ -45,6 +45,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.field_collision import can_overwrite_input_fields, detect_field_collisions
 from elspeth.contracts.field_spelling import DeclaredSpellings
+from elspeth.contracts.limiter_wait import exclude_limiter_waits
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.secret_scrub import scrub_transform_error_reason
@@ -594,29 +595,14 @@ class TransformExecutor:
             # stale results from the previous attempt.
             waiter = adapter.register(token.token_id, state_id)
 
-            # Snapshot claim authority: a timed-out worker can finish after the
-            # scheduler restores this context or starts another claim.
-            batch_runtime.accept(token.row_data, ctx.for_contract(ctx.contract))
-
-            # Block until THIS row's result arrives.
-            #
-            # DESIGN DECISION: Sequential row processing
-            # The orchestrator processes rows one at a time, blocking here
-            # until each row completes. This is intentional:
-            # - Concurrency happens WITHIN each row (multi-query transforms
-            #   make 10+ LLM calls concurrently for a single row)
-            # - Across rows, processing is sequential for:
-            #   1. Simpler audit ordering (deterministic state progression)
-            #   2. Natural backpressure (no unbounded queue growth)
-            #   3. Single-threaded orchestrator (easier to reason about)
-            #
-            # For true cross-row parallelism, the orchestrator would need
-            # to be async/await or multi-threaded, which adds complexity.
-            #
-            # Timeout is derived from transform's batch_wait_timeout config
-            # (default 3600s = 1 hour) to allow for sustained rate limiting
-            # and AIMD backoff during capacity errors.
-            result = waiter.wait(timeout=batch_runtime.batch_wait_timeout, shutdown_event=ctx.shutdown_event)
+            # The engine waits for this row. Its worker can fan out into many
+            # queries, so establish the shared budget before submitting work.
+            # Provider time and AIMD backoff still count toward the timeout.
+            with exclude_limiter_waits() as waits:
+                # Snapshot claim authority. A timed-out worker can finish after
+                # the scheduler restores this context or starts another claim.
+                batch_runtime.accept(token.row_data, ctx.for_contract(ctx.contract))
+                result = waiter.wait(timeout=batch_runtime.batch_wait_timeout, shutdown_event=ctx.shutdown_event, waits=waits)
         else:
             # Regular transform: synchronous process()
             result = transform.process(token.row_data, ctx)

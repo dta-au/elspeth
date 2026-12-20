@@ -83,6 +83,7 @@ from elspeth.contracts.errors import (
     ZeroEmissionSuccessContractViolation,
 )
 from elspeth.contracts.events import EngineSpanCompleted, EngineSpanName, EngineSpanStatus
+from elspeth.contracts.limiter_wait import LimiterWaitClock
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.schema_contract import OutputFieldDeclaration, PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
@@ -2812,7 +2813,10 @@ class TestTransformExecutorBatchPath:
         def accept(row: PipelineRow, context: PluginContext) -> None:
             invocation_order.append("accept")
 
-        def wait(*, timeout: float, shutdown_event: threading.Event | None) -> TransformResult:
+        def wait(*, timeout: float, shutdown_event: threading.Event | None, waits: LimiterWaitClock) -> TransformResult:
+            assert isinstance(waits, LimiterWaitClock)
+            assert timeout == transform.batch_wait_timeout
+            assert shutdown_event is None
             invocation_order.append("wait")
             return success_result
 
@@ -2828,7 +2832,7 @@ class TestTransformExecutorBatchPath:
         assert invocation_order == ["register", "accept", "wait"]
         mock_adapter.register.assert_called_once_with(token.token_id, "state_001")
         transform.accept.assert_called_once()
-        mock_waiter.wait.assert_called_once_with(timeout=transform.batch_wait_timeout, shutdown_event=None)
+        mock_waiter.wait.assert_called_once()
 
     # --- Timeout and eviction ---
 

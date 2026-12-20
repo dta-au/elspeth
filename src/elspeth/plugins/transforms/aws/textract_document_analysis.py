@@ -34,6 +34,7 @@ from elspeth.contracts.errors import (
     BucketRegionRetryableError,
     BucketRegionVerificationEvidence,
     FrameworkBugError,
+    LimiterWaitExceeded,
     PluginRetryableError,
     TransformErrorCategory,
     TransformErrorReason,
@@ -42,6 +43,7 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.limiter_wait import LimiterWaitClock, exclude_limiter_waits
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust, WebConfigAuthority
 from elspeth.contracts.schema import FieldDefinition
@@ -356,7 +358,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_document_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:e74cdbd2ffd86499"
+    source_file_hash: str | None = "sha256:8859a3c3aa02a5ea"
     config_model = AWSTextractDocumentAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -663,7 +665,6 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 region=self._region,
                 sdk_client=self._sdk_client,
                 max_response_bytes=self._max_result_bytes,
-                limiter_wait_seconds=self._poll_timeout_seconds,
                 limiter=self._limiter,
                 token_id=token_id,
                 call_mode_session=ctx.call_mode_session,
@@ -896,6 +897,8 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 ctx=ctx,
                 replay=replay,
             )
+        except LimiterWaitExceeded as error:
+            result = TransformResult.error(error.to_transform_error_reason(), retryable=False)
         except PluginRetryableError as error:
             raise VerifiedDocumentRetryableError(str(error), flight_id=verification.flight_id, status_code=error.status_code) from error
         return self._with_bucket_region_verification(result, verification)
@@ -1010,39 +1013,40 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 version=version,
             )
             source_token_fingerprint = hashlib.sha256(source_token.encode("utf-8")).hexdigest()
-        try:
-            receipt = client.start_document_analysis(
-                bucket=bucket,
-                key=key,
-                version=version,
-                feature_types=self._feature_types,
-                queries=self._query_requests,
-                client_request_token=request_token,
-                audit_identity=self._audit_location_identity(key),
-                source_client_request_token_fingerprint=source_token_fingerprint,
-            )
-        except TextractIdempotencyInvariantError as error:
-            raise FrameworkBugError("Amazon Textract idempotency invariant failed") from error
-        except TextractServiceError as error:
-            if error.retryable:
-                # The audited client has already recorded the failed call. A
-                # row retry resubmits with the same deterministic
-                # ClientRequestToken, so Textract re-attaches to any job this
-                # attempt started instead of starting (and billing) another.
-                raise PluginRetryableError(
-                    f"Amazon Textract StartDocumentAnalysis failed (transient): {error.code}",
-                    retryable=True,
-                ) from error
-            submit_error: TransformErrorReason = {"reason": "submit_failed", "error_type": "service_error", "code": error.code}
-            if error.code == _S3_OBJECT_UNREADABLE_CODE:
-                submit_error["cause"] = _S3_OBJECT_UNREADABLE_CAUSE
-                submit_error["error"] = _S3_OBJECT_UNREADABLE_HINT
-            return TransformResult.error(submit_error, retryable=False)
-        except TextractResponseError as error:
-            submit_reason: TransformErrorCategory = "result_too_large" if error.category == "response_too_large" else "malformed_response"
-            return TransformResult.error({"reason": submit_reason, "error_type": "submit_response"}, retryable=False)
+        with exclude_limiter_waits() as waits:
+            try:
+                receipt = client.start_document_analysis(
+                    bucket=bucket,
+                    key=key,
+                    version=version,
+                    feature_types=self._feature_types,
+                    queries=self._query_requests,
+                    client_request_token=request_token,
+                    audit_identity=self._audit_location_identity(key),
+                    source_client_request_token_fingerprint=source_token_fingerprint,
+                )
+            except TextractIdempotencyInvariantError as error:
+                raise FrameworkBugError("Amazon Textract idempotency invariant failed") from error
+            except TextractServiceError as error:
+                if error.retryable:
+                    # A row retry resubmits with the same deterministic token,
+                    # re-attaching to any job this attempt already started.
+                    raise PluginRetryableError(
+                        f"Amazon Textract StartDocumentAnalysis failed (transient): {error.code}",
+                        retryable=True,
+                    ) from error
+                submit_error: TransformErrorReason = {"reason": "submit_failed", "error_type": "service_error", "code": error.code}
+                if error.code == _S3_OBJECT_UNREADABLE_CODE:
+                    submit_error["cause"] = _S3_OBJECT_UNREADABLE_CAUSE
+                    submit_error["error"] = _S3_OBJECT_UNREADABLE_HINT
+                return TransformResult.error(submit_error, retryable=False)
+            except TextractResponseError as error:
+                submit_reason: TransformErrorCategory = (
+                    "result_too_large" if error.category == "response_too_large" else "malformed_response"
+                )
+                return TransformResult.error({"reason": submit_reason, "error_type": "submit_response"}, retryable=False)
 
-        collected = self._poll_and_collect(client, receipt, started_at=started_at, replay=replay, s3_version=version)
+            collected = self._poll_and_collect(client, receipt, started_at=started_at, waits=waits, replay=replay, s3_version=version)
         if isinstance(collected, TransformResult):
             return collected
         return self._build_enriched_result(row, receipt, collected)
@@ -1107,6 +1111,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         receipt: StartAnalysisReceipt,
         *,
         started_at: float,
+        waits: LimiterWaitClock,
         replay: _SourceRow | None,
         s3_version: str | None,
     ) -> NormalizedTextractResult | TransformResult:
@@ -1116,8 +1121,8 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
 
         - ``poll_timeout`` — the job did not reach a terminal status within the
           author's ``poll_timeout_seconds`` — is a permanent row error. The
-          deadline is the author's own bound on worker occupancy; an engine
-          retry would silently multiply it by the retry budget.
+          deadline counts submission, SDK calls and polling backoff. Time
+          queued for local permits is governed by the operator's cap.
         - A retryable ``GetDocumentAnalysis`` failure (throttle, 5xx,
           transport) is retried in place against the same job and the same
           page request, never by resubmitting. Only one that is still failing
@@ -1125,7 +1130,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
           (``PluginRetryableError``); that retry resubmits with the same
           deterministic ClientRequestToken and so re-attaches to this job.
 
-        Replay (finding 3): the source run's deadline was wall-clock time,
+        Replay (finding 3): the source run's deadline used elapsed time,
         which replay cannot reproduce because it answers each poll at once.
         In replay the loop never sleeps, and "the deadline arrived" means "the
         source run made no further poll" (``source_has_next_poll``), so the
@@ -1133,6 +1138,10 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         page can itself return after the deadline. Its call still carries
         the semantic verdict, while the source node records ``poll_timeout``.
         """
+
+        def poll_clock() -> float:
+            return time.monotonic() - waits.waited_seconds()
+
         deadline = started_at + self._poll_timeout_seconds
         interval = self._poll_interval_seconds
         next_token: str | None = None
@@ -1150,7 +1159,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
             deadline_reached = (
                 not client.source_has_next_poll(job_id=receipt.job_id, next_token=next_token)
                 if replay is not None
-                else time.monotonic() >= deadline
+                else poll_clock() >= deadline
             )
             if deadline_reached:
                 if transient is not None:
@@ -1172,7 +1181,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 transient = error
                 if replay is not None:
                     continue
-                now = time.monotonic()
+                now = poll_clock()
                 if now >= deadline:
                     raise self._transient_poll_escalation(error) from error
                 sleep_seconds = min(interval, deadline - now)
@@ -1189,7 +1198,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 return TransformResult.error({"reason": "shutdown_requested"}, retryable=False)
             verdict = page.verdict
             if replay is None:
-                expired = time.monotonic() >= deadline
+                expired = poll_clock() >= deadline
             else:
                 # Only a terminal verdict would skip the next archive lookup.
                 expired = replay.poll_timed_out and (verdict.row_error is not None or verdict.normalized is not None)
@@ -1205,7 +1214,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 continue
             if replay is not None:
                 continue
-            now = time.monotonic()
+            now = poll_clock()
             if now >= deadline:
                 return TransformResult.error({"reason": "poll_timeout"}, retryable=False)
             sleep_seconds = min(interval, deadline - now)

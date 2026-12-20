@@ -17,6 +17,7 @@ from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import NodeType, RoutingMode
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.config import SourceSettings
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
@@ -469,6 +470,7 @@ def test_run_sources_and_source_scoped_rows_are_schema_enforced() -> None:
                 started_at=now,
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="test",
                 status="running",
                 openrouter_catalog_sha256="0" * 64,
@@ -620,6 +622,7 @@ def test_run_sources_foreign_key_rejects_node_from_different_run() -> None:
                     started_at=now,
                     config_hash=fake_sha256("cfg"),
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="test",
                     status="running",
                     openrouter_catalog_sha256="0" * 64,
@@ -2133,6 +2136,7 @@ def _insert_scheduler_owner_records(
                     started_at=now,
                     config_hash=fake_sha256("config"),
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="running",
                     openrouter_catalog_sha256="0" * 64,
