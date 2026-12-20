@@ -64,8 +64,8 @@ test -f "$f" || fail "$f" "not a regular file"
 found=$(stat -c '%u:%g:%a' "$f")
 case $found in
     0:0:444) ;;
-    0:0:*) fail "$f" "mode ${found##*:}, expected 0:0:444" ;;
-    *) fail "$f" "owner ${found%:*}, expected 0:0:444" ;;
+    0:0:*) fail "$f" "mode ${found##*:}, expected 444" ;;
+    *) fail "$f" "owner ${found%:*}, expected 0:0" ;;
 esac
 actual=$(sha256sum "$f") || fail "$f" "unreadable by the runtime user"
 # GNU sha256sum prefixes the digest with a backslash when it escapes a name.
@@ -117,6 +117,7 @@ for image in "${images[@]}"; do
         docker run --rm --read-only --network none --entrypoint /bin/sh "$image" \
             -c "$check_licence" sh "$dest/${src#"$licences"/}" "${digests[$i]}" "$image"
     done
+    python3 -m scripts.cicd.native_notices.check "$image"
     # One line per image checked, so the log shows which images were covered.
     echo "Checked ${#sources[@]} licence text(s) in $image" >&2
 done

@@ -368,6 +368,8 @@ def test_smoke_test_image_selection_is_registry_aware() -> None:
     step = _step(job, "Determine smoke-test images")
     run = step["run"]
 
+    assert step["env"]["PUSH_GHCR"] == "${{ needs.build-push.outputs.push_ghcr }}"
+    assert step["env"]["PUSH_ACR"] == "${{ needs.build-push.outputs.push_acr }}"
     assert step["env"]["GHCR_DIGEST"] == "${{ needs.build-push.outputs.ghcr_digest }}"
     assert step["env"]["ACR_DIGEST"] == "${{ needs.build-push.outputs.acr_digest }}"
     assert step["env"]["ACR_REGISTRY"] == "${{ secrets.ACR_REGISTRY }}"
@@ -914,7 +916,20 @@ def test_release_workflow_proves_lean_postgres_image_before_registry_push() -> N
     assert "postgresql://" in run
     assert "postgresql+psycopg://" in run
     step_names = [step.get("name") for step in job["steps"]]
-    assert step_names.index("Verify lean PostgreSQL image contract") < step_names.index("Build and push to GHCR")
+    verify = step_names.index("Verify lean PostgreSQL image contract")
+    assert step_names[verify + 1 : verify + 3] == ["Check shipped licence texts in the lean image", "Remove the lean image"]
+    for index, step in enumerate(job["steps"]):
+        if step.get("uses", "").startswith(("docker/login-action@", "docker/build-push-action@")) or step.get("id") == "acr-copy":
+            assert verify + 2 < index, step["name"]
+
+
+def test_lean_image_tag_is_private_to_each_run_attempt() -> None:
+    job = _build_push_job()
+    run = _step_run(job, "Verify lean PostgreSQL image contract")
+    assert 'LEAN_IMAGE="elspeth-lean-postgres:${IMAGE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"' in run.splitlines()
+    assert 'echo "LEAN_IMAGE=$LEAN_IMAGE" >> "$GITHUB_ENV"' in run.splitlines()
+    assert '--tag "$LEAN_IMAGE"' in run
+    assert _step_run(job, "Remove the lean image") == 'docker image rm "$LEAN_IMAGE"'
 
 
 def test_generic_registry_builds_explicitly_select_all_extras() -> None:
@@ -990,9 +1005,8 @@ def test_release_workflow_verifies_trust_root_under_read_only_rootfs() -> None:
         assert "rds-ca-rsa2048-g1" in script
         assert "deploy/aws-ecs/trust/global-bundle.pem.sha256" in script
         assert "verify_aws_rds_trust_bundle" in script
-        # Pin the trust root's own lines: a bare 'docker run --read-only', 'stat'
-        # or '0:0:444' could be met by other image checks in the workflow, such
-        # as the licence-text check.
+        # Pin both trust files and their permissions within each verification
+        # step. Other checks in these steps also run read-only containers.
         assert 'docker run --rm --read-only --entrypoint python "$image" -c' in script
         assert 'docker run --rm --read-only --entrypoint /bin/sh "$image" -c' in script
         for path in ("/etc/elspeth/rds/global-bundle.pem", "/etc/elspeth/rds/global-bundle.pem.sha256"):

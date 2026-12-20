@@ -162,9 +162,15 @@ RUN test "$(sha256sum /runtime-root/etc/elspeth/rds/global-bundle.pem | cut -d' 
     find /runtime-root/etc/elspeth -type f -exec chmod 0444 {} +
 
 # Ship the licence texts of bundled dependencies whose installed files carry
-# none. Each file is the upstream text at the exact release tag; the
-# dependency licence policy binds its digest and version.
+# none. tests/unit/cicd/test_third_party_licence_notices.py checks each
+# upstream file against the version and digest in the licence policy.
 COPY deploy/third-party-licences/ /runtime-root/usr/share/doc/elspeth/third-party/
+# Measure the installed native artifacts after the final sync. Only the
+# selected notices leave this stage. Keep generation offline.
+COPY gateway/compiled_notices/*.py ./compiled_notices/
+COPY deploy/compiled-licences/ ./notice-data/
+RUN --network=none /opt/venv/bin/python -B -m compiled_notices.generate \
+    notice-data /runtime-root/usr/share/doc/elspeth/compiled --extras "$INSTALL_EXTRAS"
 RUN chown -R 0:0 /runtime-root/usr/share/doc/elspeth && \
     find /runtime-root/usr/share/doc/elspeth -type d -exec chmod 0755 {} + && \
     find /runtime-root/usr/share/doc/elspeth -type f -exec chmod 0444 {} +
