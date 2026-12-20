@@ -69,12 +69,12 @@ def _transport(monkeypatch: pytest.MonkeyPatch, response: httpx.Response | tuple
 
 
 @pytest.mark.parametrize(
-    ("encoding", "body", "expected_reason", "expected_encoding_error"),
+    ("encoding", "body", "expected_reason", "expected_audit_reason"),
     [
         ("identity", b"ok", None, None),
-        ("compress", b"ok", "body_too_large", "unsupported_content_encoding"),
-        ("gzip", b"not-gzip", "body_too_large", "invalid_content_encoding"),
-        ("identity", b"too large", "body_too_large", None),
+        ("compress", b"ok", "api_error", "coding.not_supported"),
+        ("gzip", b"not-gzip", "malformed_response", "coding.invalid"),
+        ("identity", b"too large", "body_too_large", "response.size_limit"),
     ],
 )
 def test_blob_fetch_shared_response_refusals_are_audited_row_errors(
@@ -82,7 +82,7 @@ def test_blob_fetch_shared_response_refusals_are_audited_row_errors(
     encoding: str,
     body: bytes,
     expected_reason: str | None,
-    expected_encoding_error: str | None,
+    expected_audit_reason: str | None,
 ) -> None:
     monkeypatch.setattr(socket, "getaddrinfo", lambda *_args: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_IP, 0))])
     requests = _transport(
@@ -111,9 +111,13 @@ def test_blob_fetch_shared_response_refusals_are_audited_row_errors(
         assert result.status == "error"
         assert result.reason["reason"] == expected_reason
         assert ctx.payload_store.stored == []
-        assert audit["response_data"].to_dict()["body"]["_captured_body"] is False
-        if expected_encoding_error is not None:
-            assert result.reason["error_type"] == expected_encoding_error
+        capture = audit["response_data"].to_dict()["body"]
+        assert capture["_captured_body"] is False
+        assert capture["_reason"] == audit["error"].to_dict()["reason"] == expected_audit_reason
+        if expected_reason == "body_too_large":
+            assert result.reason["body_size"] > result.reason["max_body_bytes"] == 4
+        else:
+            assert result.reason["error_type"] == expected_audit_reason
 
 
 @pytest.mark.parametrize("transform_class", [BlobFetch, WebScrapeTransform])
