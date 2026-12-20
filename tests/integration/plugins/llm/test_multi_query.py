@@ -378,7 +378,8 @@ def attribute_ordered_semantic_calls(transform, original_row, calls, factory, *,
         spec = plan.specs[query_index]
         if call.status is CallStatus.ERROR:
             error = json.loads(call.error_json)
-            attributed.append((spec.name, "retry" if error["retryable"] else "rejected"))
+            # A call can permit another attempt even when the row has spent its budget.
+            attributed.append((spec.name, "retryable" if error["retryable"] else "rejected"))
             if not error["retryable"]:
                 break
             continue
@@ -472,8 +473,8 @@ class TestMultiQueryIntegration:
             assert len({call.request_hash for call in calls}) == 1
             assert attribute_ordered_semantic_calls(transform, token.row_data, calls, factory, completed=True) == [
                 ("extract", "accepted"),
-                ("assess", "retry"),
-                ("assess", "retry"),
+                ("assess", "retryable"),
+                ("assess", "retryable"),
                 ("assess", "accepted"),
             ]
             transport = replace(calls[0], call_type=CallType.HTTP, call_id="synthetic-transport")
@@ -481,11 +482,17 @@ class TestMultiQueryIntegration:
                 transform, token.row_data, [transport, *calls], factory, completed=True
             ) == attribute_ordered_semantic_calls(transform, token.row_data, calls, factory, completed=True)
 
-    @pytest.mark.parametrize("bad_query", [None, 0, 1])
+    @pytest.mark.parametrize(
+        ("bad_query", "succeeds"),
+        [(None, True), (0, False), (1, False), (0, True), (1, True)],
+        ids=["None", "0", "1", "recover-extract", "recover-assess"],
+    )
     def test_ordered_dependency_audit_and_original_failure_row(
-        self, factory: RecorderFactory, executor: TransformExecutor, run_id: str, node_id: str, bad_query: int | None
+        self, factory: RecorderFactory, executor: TransformExecutor, run_id: str, node_id: str, bad_query: int | None, succeeds: bool
     ) -> None:
+        """Retry only the invalid dependency, admitting the next query only after a valid result."""
         from elspeth.contracts import CallStatus, CallType
+        from elspeth.contracts.audit import NodeStateCompleted, NodeStateFailed
         from tests.unit.plugins.llm.test_ordered_query_contract import ordered_options
 
         config = ordered_options()
@@ -503,7 +510,20 @@ class TestMultiQueryIntegration:
             config=config,
             schema_config=SchemaConfig.from_dict(DYNAMIC_SCHEMA),
         ).node_id
-        responses = [{"score": None if bad_query == 0 else 5.0}, {"verdict": None if bad_query == 1 else True}]
+        token = create_token_in_factory(factory, run_id, node_id, "ordered-row", "ordered-token", {"text": "original"})
+        ctx = _claim_context(factory, run_id, node_id, token)
+        assert ctx.max_attempts == 3
+        responses: list[dict[str, Any]] = [{"score": 5.0}, {"verdict": True}]
+        expected = [("extract", "accepted"), ("assess", "accepted")]
+        if bad_query is not None:
+            # Recover on the last allowed dispatch, or exhaust the same
+            # budget without publishing any dependent query.
+            name = expected[bad_query][0]
+            invalid = {"score": None} if bad_query == 0 else {"verdict": None}
+            failures = ctx.max_attempts - 1 if succeeds else ctx.max_attempts
+            stop = bad_query if succeeds else len(expected)
+            responses[bad_query:stop] = [invalid] * failures
+            expected[bad_query:stop] = [(name, "retryable")] * failures
         with mock_azure_openai_multi_query(responses) as client, closing(LLMTransform(config)) as transform:
             transform.node_id = node_id
             transform.on_error = "discard"
@@ -514,36 +534,65 @@ class TestMultiQueryIntegration:
                     coordination_token=leader_coordination_token(factory, run_id),
                 )
             )
-            token = create_token_in_factory(factory, run_id, node_id, "ordered-row", "ordered-token", {"text": "original"})
-            result, _, _error_sink = executor.execute_transform(
-                transform=transform, token=token, ctx=_claim_context(factory, run_id, node_id, token), attempt=0
-            )
-            assert result.status == ("success" if bad_query is None else "error")
+            result, returned, error_sink = executor.execute_transform(transform=transform, token=token, ctx=ctx, attempt=0)
+            assert result.status == ("success" if succeeds else "error")
             assert token.row_data.to_dict() == {"text": "original"}
-            expected_calls = 1 if bad_query == 0 else 2
-            assert client.chat.completions.create.call_count == expected_calls
+            prompts = {"extract": "original", "assess": "5"}
+            sent = [call.kwargs["messages"][-1]["content"] for call in client.chat.completions.create.call_args_list]
+            assert sent == [prompts[name] for name, _ in expected]
             (state,) = factory.query.get_node_states_for_token(token.token_id)
             calls = [call for call in factory.query.get_calls(state.state_id) if call.call_type is CallType.LLM]
-            assert len(calls) == expected_calls
-            assert all(call.status is CallStatus.SUCCESS for call in calls)
+            assert len(calls) == len({call.call_id for call in calls}) == len(expected)
+            assert [call.call_index for call in calls] == list(range(len(expected)))
             assert all(call.prompt_tokens == 50 and call.completion_tokens == 20 for call in calls)
+            rejected = []
+            for call, (name, disposition), response in zip(calls, expected, responses, strict=True):
+                assert call.request_ref is not None and call.response_ref is not None
+                request = json.loads(factory.payload_store.retrieve(call.request_ref))
+                assert request["messages"][-1]["content"] == prompts[name]
+                recorded = json.loads(factory.payload_store.retrieve(call.response_ref))
+                assert json.loads(recorded["content"]) == response
+                if disposition == "accepted":
+                    assert call.status is CallStatus.SUCCESS and call.error_json is None
+                else:
+                    assert call.status is CallStatus.ERROR and call.error_json is not None
+                    verdict = json.loads(call.error_json)
+                    assert verdict["type"] == "MalformedGenerationError"
+                    assert verdict["retryable"] is True and verdict["message"] == "field_type_mismatch"
+                    rejected.append({"call_id": call.call_id, "reason": "field_type_mismatch"})
             recorded_node = factory.data_flow.get_node(node_id, run_id)
             assert recorded_node is not None
             recorded_config = json.loads(recorded_node.config_json)
             assert recorded_config["queries"] == config["queries"]
-            attribution = attribute_ordered_semantic_calls(transform, token.row_data, calls, factory, completed=bad_query is None)
-            assert [entry[0] for entry in attribution] == (["extract"] if bad_query == 0 else ["extract", "assess"])
-            assert attribution[-1][1] == ("accepted" if bad_query is None else "rejected")
+            attribution = attribute_ordered_semantic_calls(transform, token.row_data, calls, factory, completed=succeeds)
+            assert attribution == expected
             # A persisted successful response alone is not durable acceptance.
             prefix = attribute_ordered_semantic_calls(transform, token.row_data, calls[:1], factory, completed=False)
-            assert prefix[-1][1] == ("rejected" if bad_query == 0 else "unknown")
-            if bad_query is None:
+            assert prefix[-1][1] == ("retryable" if bad_query == 0 else "unknown")
+            errors = factory.data_flow.get_transform_errors_for_token(token.token_id)
+            if succeeds:
+                assert error_sink is None and errors == []
+                assert isinstance(state, NodeStateCompleted) and state.success_reason_json is not None
+                metadata = json.loads(state.success_reason_json)["metadata"]
+                if rejected:
+                    assert metadata["rejected_attempts"] == rejected
+                else:
+                    assert "rejected_attempts" not in metadata
                 assert result.row["extract_score"] == 5
                 assert result.row["assess_verdict"] is True
             else:
-                assert result.row is None
+                assert result.row is None and not result.retryable
+                assert returned.row_data.to_dict() == {"text": "original"}
+                assert isinstance(state, NodeStateFailed) and state.error_json is not None
+                assert result.reason["reason"] == "field_type_mismatch"
                 assert result.reason["query_index"] == bad_query
                 assert result.reason["discarded_successful_queries"] == bad_query
+                assert result.reason["attempts"] == ctx.max_attempts
+                assert result.reason["rejected_attempts"] == rejected
+                (error,) = errors
+                assert error_sink == error.destination == "discard"
+                assert json.loads(error.row_data_json) == {"text": "original"}
+                assert json.loads(error.error_details_json) == json.loads(state.error_json) == result.reason
 
     def test_full_assessment_matrix(
         self,

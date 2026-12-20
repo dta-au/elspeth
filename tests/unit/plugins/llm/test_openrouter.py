@@ -11,7 +11,7 @@ from typing import Any, cast
 import httpx
 import pytest
 
-from elspeth.contracts import CallType, Determinism, TransformResult
+from elspeth.contracts import CallStatus, CallType, Determinism, TransformResult
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
@@ -20,7 +20,7 @@ from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.engine.batch_adapter import ExceptionResult
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
-from elspeth.plugins.infrastructure.clients.llm import ContentPolicyError, LLMClientError
+from elspeth.plugins.infrastructure.clients.llm import ContentPolicyError, LLMClientError, MalformedGenerationError
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.llm.providers.openrouter import OpenRouterConfig, OpenRouterLLMProvider
 from elspeth.plugins.transforms.llm.transform import LLMTransform
@@ -1216,7 +1216,7 @@ class TestLLMTransformOpenRouterIntegration:
         """Empty choices array emits error via provider exception.
 
         In the unified LLMTransform, the provider raises LLMClientError for
-        empty choices, which the strategy catches as 'llm_call_failed'.
+        empty choices, which propagates to the processor for retry.
         """
         transform = LLMTransform(_openrouter_config(model="openai/gpt-4", prompt_template="{{ row.text }}"))
         init_ctx = make_context(**mock_audit_authority("test-run"), landscape=audit_writer)
@@ -1252,10 +1252,9 @@ class TestLLMTransformOpenRouterIntegration:
 
         assert len(collector.results) == 1
         _, result, _state_id = collector.results[0]
-        assert isinstance(result, TransformResult)
-        assert result.status == "error"
-        assert result.reason is not None
-        assert result.reason["reason"] == "llm_call_failed"
+        assert isinstance(result, ExceptionResult)
+        assert isinstance(result.exception, MalformedGenerationError)
+        assert result.exception.retryable
 
     def test_null_content_from_content_filtering_emits_error(
         self, audit_writer: InMemoryAuditWriter, collector: CollectorOutputPort, chaosllm_server
@@ -1283,7 +1282,7 @@ class TestLLMTransformOpenRouterIntegration:
             chaosllm_server,
             raw_body=json.dumps(
                 {
-                    "choices": [{"message": {"content": None, "role": "assistant"}}],
+                    "choices": [{"message": {"content": None, "role": "assistant"}, "finish_reason": "content_filter"}],
                     "model": "openai/gpt-4",
                     "usage": {"prompt_tokens": 10, "completion_tokens": 0},
                 }
@@ -1311,7 +1310,7 @@ class TestLLMTransformOpenRouterIntegration:
         """Missing 'choices' key in response emits error via provider exception.
 
         In the unified LLMTransform, the provider raises LLMClientError for
-        missing choices, which the strategy catches as 'llm_call_failed'.
+        missing choices, which propagates to the processor for retry.
         """
         transform = LLMTransform(_openrouter_config(model="openai/gpt-4", prompt_template="{{ row.text }}"))
         init_ctx = make_context(**mock_audit_authority("test-run"), landscape=audit_writer)
@@ -1346,10 +1345,9 @@ class TestLLMTransformOpenRouterIntegration:
 
         assert len(collector.results) == 1
         _, result, _state_id = collector.results[0]
-        assert isinstance(result, TransformResult)
-        assert result.status == "error"
-        assert result.reason is not None
-        assert result.reason["reason"] == "llm_call_failed"
+        assert isinstance(result, ExceptionResult)
+        assert isinstance(result.exception, MalformedGenerationError)
+        assert result.exception.retryable
 
     def test_malformed_choice_structure_emits_error(
         self, audit_writer: InMemoryAuditWriter, collector: CollectorOutputPort, chaosllm_server
@@ -1357,7 +1355,7 @@ class TestLLMTransformOpenRouterIntegration:
         """Malformed choice structure emits error via provider exception.
 
         In the unified LLMTransform, the provider raises LLMClientError for
-        malformed response structure, which the strategy catches as 'llm_call_failed'.
+        malformed response structure, which propagates to the processor for retry.
         """
         transform = LLMTransform(_openrouter_config(model="openai/gpt-4", prompt_template="{{ row.text }}"))
         init_ctx = make_context(**mock_audit_authority("test-run"), landscape=audit_writer)
@@ -1393,10 +1391,9 @@ class TestLLMTransformOpenRouterIntegration:
 
         assert len(collector.results) == 1
         _, result, _state_id = collector.results[0]
-        assert isinstance(result, TransformResult)
-        assert result.status == "error"
-        assert result.reason is not None
-        assert result.reason["reason"] == "llm_call_failed"
+        assert isinstance(result, ExceptionResult)
+        assert isinstance(result.exception, MalformedGenerationError)
+        assert result.exception.retryable
 
     def test_invalid_json_response_emits_error(
         self, audit_writer: InMemoryAuditWriter, collector: CollectorOutputPort, chaosllm_server
@@ -1404,7 +1401,7 @@ class TestLLMTransformOpenRouterIntegration:
         """Non-JSON response body emits error via provider exception.
 
         In the unified LLMTransform, the provider raises LLMClientError for
-        invalid JSON, which the strategy catches as 'llm_call_failed'.
+        invalid JSON, which propagates to the processor for retry.
         """
         transform = LLMTransform(_openrouter_config(model="openai/gpt-4", prompt_template="{{ row.text }}"))
         init_ctx = make_context(**mock_audit_authority("test-run"), landscape=audit_writer)
@@ -1434,10 +1431,9 @@ class TestLLMTransformOpenRouterIntegration:
 
         assert len(collector.results) == 1
         _, result, _state_id = collector.results[0]
-        assert isinstance(result, TransformResult)
-        assert result.status == "error"
-        assert result.reason is not None
-        assert result.reason["reason"] == "llm_call_failed"
+        assert isinstance(result, ExceptionResult)
+        assert isinstance(result.exception, MalformedGenerationError)
+        assert result.exception.retryable
 
 
 class TestOpenRouterTemplateFeatures:
@@ -1886,7 +1882,7 @@ class TestOpenRouterNanRejection:
 
     In the unified LLMTransform, the provider (OpenRouterLLMProvider)
     handles NaN/Infinity rejection and raises LLMClientError, which
-    the strategy catches as 'llm_call_failed'.
+    the strategy propagates for retry.
     """
 
     @pytest.fixture
@@ -1921,10 +1917,9 @@ class TestOpenRouterNanRejection:
 
             assert len(collector.results) == 1
             _, result, _ = collector.results[0]
-            assert isinstance(result, TransformResult)
-            assert result.status == "error"
-            assert result.reason is not None
-            assert result.reason["reason"] == "llm_call_failed"
+            assert isinstance(result, ExceptionResult)
+            assert isinstance(result.exception, MalformedGenerationError)
+            assert result.exception.retryable
         finally:
             transform.close()
 
@@ -1956,10 +1951,9 @@ class TestOpenRouterNanRejection:
 
             assert len(collector.results) == 1
             _, result, _ = collector.results[0]
-            assert isinstance(result, TransformResult)
-            assert result.status == "error"
-            assert result.reason is not None
-            assert result.reason["reason"] == "llm_call_failed"
+            assert isinstance(result, ExceptionResult)
+            assert isinstance(result.exception, MalformedGenerationError)
+            assert result.exception.retryable
         finally:
             transform.close()
 
@@ -1998,13 +1992,15 @@ class TestOpenRouterNanRejection:
 
             assert len(collector.results) == 1
             _, result, _ = collector.results[0]
-            assert isinstance(result, TransformResult)
-            assert result.status == "error"
-            assert result.reason is not None
-            assert result.reason["reason"] == "llm_call_failed"
-            assert "model" in result.reason["error"].lower()
-            # No fabricated model leaked into an output row.
-            assert result.row is None
+            assert isinstance(result, ExceptionResult)
+            assert isinstance(result.exception, MalformedGenerationError)
+            assert result.exception.retryable
+            assert result.exception.reason == "malformed_response"
+            assert "model" in str(result.exception).lower()
+            [semantic] = [call for call in audit_writer.calls if call.call_type is CallType.LLM]
+            assert semantic.status is CallStatus.ERROR
+            assert semantic.call_id == result.exception.call_id
+            assert semantic.response_data is None
         finally:
             transform.close()
 
@@ -2018,7 +2014,7 @@ class TestOpenRouterMalformedUtf8:
     ensures decode errors surface as errors.
 
     In the unified LLMTransform, the provider raises LLMClientError which
-    the strategy catches as 'llm_call_failed'.
+    the strategy propagates for retry.
     """
 
     @pytest.fixture
@@ -2059,10 +2055,9 @@ class TestOpenRouterMalformedUtf8:
 
             assert len(collector.results) == 1
             _, result, _ = collector.results[0]
-            assert isinstance(result, TransformResult)
-            assert result.status == "error"
-            assert result.reason is not None
-            assert result.reason["reason"] == "llm_call_failed"
+            assert isinstance(result, ExceptionResult)
+            assert isinstance(result.exception, MalformedGenerationError)
+            assert result.exception.retryable
         finally:
             transform.close()
 

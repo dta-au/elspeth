@@ -15,14 +15,13 @@ from __future__ import annotations
 
 import ast
 import itertools
-from contextlib import nullcontext
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
-import httpx
 import pytest
 
 from elspeth.contracts import Call, CallStatus, CallType
@@ -37,7 +36,7 @@ from elspeth.core.canonical import stable_hash
 from elspeth.core.rate_limit.registry import NoOpLimiter
 from elspeth.plugins.transforms.llm.provider import LLMAuditParent
 from elspeth.testing import make_pipeline_row
-from tests.fixtures.factories import make_context, make_token_info
+from tests.fixtures.factories import make_context, make_streaming_response, make_token_info, mock_http_stream
 from tests.fixtures.mock_audit import mock_audit_authority, mock_item_audit_authority
 from tests.helpers.tree_gate import iter_gate_sources
 
@@ -175,13 +174,13 @@ class _RateLimitRegistryDouble:
 class _FakeOpenAICompletionCreator:
     def __init__(self) -> None:
         message = SimpleNamespace(content='{"score": 85}')
-        choice = SimpleNamespace(message=message)
+        choice = SimpleNamespace(message=message, finish_reason="stop")
         usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5)
         self.response = SimpleNamespace(
             choices=[choice],
             model="gpt-4o",
             usage=usage,
-            model_dump=lambda: {},
+            model_dump=lambda: {"choices": [{"message": {"content": message.content}, "finish_reason": choice.finish_reason}]},
         )
         self.call_count = 0
 
@@ -195,35 +194,6 @@ class _FakeOpenAIClient:
         self.create_completion = _FakeOpenAICompletionCreator()
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create_completion))
         self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _HTTPClientDouble:
-    def __init__(self, response: httpx.Response) -> None:
-        self.response = response
-        self.post_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-        self.stream_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-        self.closed = False
-
-    def __enter__(self) -> _HTTPClientDouble:
-        return self
-
-    def __exit__(self, *_args: Any) -> bool:
-        return False
-
-    def post(self, *args: Any, **kwargs: Any) -> httpx.Response:
-        self.post_calls.append((args, kwargs))
-        return self.response
-
-    def request(self, *args: Any, **kwargs: Any) -> httpx.Response:
-        self.post_calls.append((args, kwargs))
-        return self.response
-
-    def stream(self, *args: Any, **kwargs: Any) -> Any:
-        self.stream_calls.append((args, kwargs))
-        return nullcontext(self.response)
 
     def close(self) -> None:
         self.closed = True
@@ -403,9 +373,9 @@ class TestGatewayProviderTelemetryWiring:
         try:
             with respx.mock:
                 respx.post(f"{endpoint}/chat/completions").mock(
-                    return_value=httpx.Response(
+                    return_value=make_streaming_response(
                         200,
-                        json=response_body,
+                        body=json.dumps(response_body).encode("utf-8"),
                         headers={
                             "content-type": "application/json",
                             "X-ELSPETH-LLM-Gateway-Contract": "1",
@@ -466,7 +436,6 @@ class TestAzureSafetyTelemetryWiring:
         row = make_pipeline_row({"text": "Safe content for analysis"})
         process_ctx = _make_transform_ctx(lifecycle_ctx.landscape)
 
-        # Mock the httpx.Client that AuditedHTTPClient creates internally
         api_response = {
             "categoriesAnalysis": [
                 {"category": "Hate", "severity": 0},
@@ -475,15 +444,17 @@ class TestAzureSafetyTelemetryWiring:
                 {"category": "Sexual", "severity": 0},
             ]
         }
-        mock_response = httpx.Response(
+        mock_response = make_streaming_response(
             200,
-            json=api_response,
-            request=httpx.Request("POST", "https://test.cognitiveservices.azure.com/contentsafety/text:analyze"),
+            headers={"content-type": "application/json"},
+            body=json.dumps(api_response).encode("utf-8"),
         )
 
-        httpx_client = _HTTPClientDouble(mock_response)
-        with patch("httpx.Client", return_value=httpx_client):
-            transform._process_row(row, process_ctx)
+        with mock_http_stream(mock_response) as requests:
+            result = transform._process_row(row, process_ctx)
+        (request,) = requests
+        assert request.method == "POST"
+        assert result.status == "success"
 
         # telemetry_emit must have been invoked with an HTTP call event
         http_events = [e for e in events if isinstance(e, ExternalCallCompleted) and e.call_type == CallType.HTTP]
@@ -542,11 +513,10 @@ class TestWebScrapeTelemetryWiring:
             scheme="https",
             bare_hostname="example.com",
         )
-        mock_response = httpx.Response(
+        mock_response = make_streaming_response(
             200,
-            text="<html><body><p>Test content</p></body></html>",
+            body=b"<html><body><p>Test content</p></body></html>",
             headers={"content-type": "text/html"},
-            request=httpx.Request("GET", "https://93.184.216.34:443/page"),
         )
 
         with (
@@ -554,9 +524,14 @@ class TestWebScrapeTelemetryWiring:
                 "elspeth.plugins.transforms.web_scrape.validate_url_for_ssrf",
                 return_value=safe_request,
             ),
-            patch("httpx.Client", return_value=_HTTPClientDouble(mock_response)),
+            mock_http_stream(mock_response) as requests,
         ):
-            transform.process(row, process_ctx)
+            result = transform.process(row, process_ctx)
+        (request,) = requests
+        assert request.method == "GET"
+        assert str(request.url) == "https://93.184.216.34/page"
+        assert request.headers["host"] == "example.com"
+        assert result.status == "success"
 
         # telemetry_emit must have been invoked with an HTTP call event
         http_events = [e for e in events if isinstance(e, ExternalCallCompleted) and e.call_type == CallType.HTTP]
@@ -608,11 +583,10 @@ class TestBlobFetchTelemetryWiring:
             scheme="https",
             bare_hostname="example.com",
         )
-        mock_response = httpx.Response(
+        mock_response = make_streaming_response(
             200,
-            content=b"id,name\n1,alice\n",
+            body=b"id,name\n1,alice\n",
             headers={"content-type": "text/csv"},
-            request=httpx.Request("GET", "https://93.184.216.34:443/data.csv"),
         )
 
         with (
@@ -620,10 +594,14 @@ class TestBlobFetchTelemetryWiring:
                 "elspeth.plugins.transforms.blob_fetch.validate_url_for_ssrf",
                 return_value=safe_request,
             ),
-            patch("httpx.Client", return_value=_HTTPClientDouble(mock_response)),
+            mock_http_stream(mock_response) as requests,
         ):
             result = transform.process(row, process_ctx)
 
+        (request,) = requests
+        assert request.method == "GET"
+        assert str(request.url) == "https://93.184.216.34/data.csv"
+        assert request.headers["host"] == "example.com"
         assert result.status == "success"
         http_events = [e for e in events if isinstance(e, ExternalCallCompleted) and e.call_type == CallType.HTTP]
         assert len(http_events) >= 1, (
@@ -661,7 +639,7 @@ class TestPowerAutomateTelemetryWiring:
         token = CoordinationToken("test-run", "test-worker", 1)
         with respx.mock:
             route = respx.post("https://93.184.216.34:443/read?sig=fake-test-capability").mock(
-                return_value=httpx.Response(200, json={"ok": True})
+                return_value=make_streaming_response(headers={"content-type": "application/json"}, body=b'{"ok":true}')
             )
             if component == "source":
                 source_config = PowerAutomateSourceConfig.from_dict({**options, "on_validation_failure": "discard"})
@@ -674,13 +652,13 @@ class TestPowerAutomateTelemetryWiring:
                     telemetry_emit=events.append,
                     before_send=lambda: None,
                 ) as client:
-                    response = client.post_json({"operation": "read"})
+                    response = client.post_json({"operation": "read"}, parse_response=bytes)
             else:
                 sink_config = PowerAutomateSinkConfig.from_dict({**options, "fields": ["id"]})
                 capability = PowerAutomateHTTPPostFactory(sink_config, safe_config={"allowed_origin": "https://flows.example.org"}).bind(
                     SinkEffectHTTPBindContext(recorder, "test-run", "sink-write", token, events.append, lambda: None)
                 )
-                response = capability.post_json(SinkEffectHTTPPostRequest({"operation": "write", "id": "row-1"}))
+                response = capability.post_json(SinkEffectHTTPPostRequest({"operation": "write", "id": "row-1"}, parse_response=bytes))
             assert route.call_count == 1
 
         http_events = [event for event in events if isinstance(event, ExternalCallCompleted) and event.call_type is CallType.HTTP]

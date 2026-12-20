@@ -1614,6 +1614,8 @@ telemetry:
             self: WebScrapeTransform,
             safe_request: SSRFSafeRequest,
             ctx: TransformContext,
+            *args: object,
+            **kwargs: object,
         ) -> tuple[httpx.Response, str, Call]:
             del self
             return (

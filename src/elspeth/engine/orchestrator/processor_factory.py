@@ -33,6 +33,7 @@ from elspeth.contracts.types import (
     RowUnionName,
 )
 from elspeth.core.checkpoint.recovery import group_binding_view_from_graph
+from elspeth.core.config import RetrySettings
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.orchestrator.graph_wiring import build_dag_traversal_context
@@ -213,7 +214,6 @@ def build_row_processor(
     # admitted config_hash guarantees equals the leader's. The authority is
     # enforced both ways: a follower without it, or a leader/resume processor
     # handed a second one beside its settings, is a wiring bug.
-    retry_manager: RetryManager | None = None
     if mode is ProcessorMode.FOLLOWER:
         if follower_retry_config is None:
             raise OrchestrationInvariantError("A follower row processor requires the run's retry config")
@@ -224,8 +224,9 @@ def build_row_processor(
                 f"follower_retry_config was passed to a {mode.value!r}-mode row processor; only a follower takes it "
                 "(the leader and resume paths read the run's settings.retry)"
             )
-        if settings is not None:
-            retry_manager = RetryManager(RuntimeRetryConfig.from_settings(settings.retry))
+        # Direct orchestrator runs can omit settings. Match the default
+        # used by live and resumed preflight on those same runs.
+        retry_manager = RetryManager(RuntimeRetryConfig.from_settings(settings.retry if settings is not None else RetrySettings()))
 
     # Derive coalesce routing from graph topology unconditionally.
     # If the graph has coalesce nodes, the processor needs branch_to_coalesce

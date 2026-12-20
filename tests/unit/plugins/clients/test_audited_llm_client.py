@@ -9,12 +9,15 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import httpx
 import litellm
 import pytest
 from litellm.types.utils import ModelResponse
 
 from elspeth.contracts import CallStatus, CallType
+from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.chat_parts import ChatMessage, ImagePart
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError
@@ -25,10 +28,11 @@ from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
     ContentPolicyError,
     ContextLengthError,
-    EmptyCompletionError,
     LLMClientError,
     LLMResponse,
+    MalformedGenerationError,
     NetworkError,
+    ProviderConversionError,
     RateLimitError,
     ServerError,
     public_llm_error_category,
@@ -70,7 +74,7 @@ def test_replay_llm_call_returns_recorded_typed_response_without_sdk_dispatch() 
                     "content": "recorded answer",
                     "model": "recorded-model",
                     "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-                    "raw_response": {"choices": [{"finish_reason": "stop"}]},
+                    "raw_response": {"choices": [{"message": {"content": "recorded answer"}, "finish_reason": "stop"}]},
                     "pricing_model": "gpt-4",
                     "provider_cost": None,
                     "provider_cost_source": "not_available",
@@ -192,8 +196,8 @@ def test_replay_llm_error_preserves_classification(category: str, retryable: boo
     class ReplaySession:
         mode = RunMode.REPLAY
 
-        def replay_call(self, **kwargs: Any) -> SimpleNamespace:
-            return SimpleNamespace(
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
+            return ReplayCallEvidence(
                 source_call_id="source-error-call",
                 status=CallStatus.ERROR,
                 response_data=None,
@@ -268,6 +272,48 @@ def test_replay_llm_legacy_error_without_category_fails_before_sdk() -> None:
     assert execution.recorded_calls == []
 
 
+@pytest.mark.parametrize("exc", [ConnectionError("connection refused"), json.JSONDecodeError("bad JSON", "{", 1)])
+@pytest.mark.parametrize("change", ["tokens", "cost"])
+def test_replay_refuses_usage_on_failure_before_observation(exc: Exception, change: str) -> None:
+    execution = FakeExecutionRepository()
+    messages = [ChatMessage(role="user", content="Hello")]
+    live = AuditedLLMClient(
+        **mock_audit_authority(),
+        execution=execution,
+        state_id="state-live",
+        run_id="run-live",
+        telemetry_emit=lambda _: None,
+        underlying_client=FakeOpenAIClient(exception=exc),
+    )
+    with pytest.raises(LLMClientError):
+        live.chat_completion(model="gpt-4", messages=messages)
+    [source] = execution.recorded_calls
+    assert source["response_data"] is None
+    error = source["error"].to_dict()
+    usage = TokenUsage(prompt_tokens=0) if change == "tokens" else TokenUsage.unknown()
+    if change == "cost":
+        error.update(provider_cost=0.0, provider_cost_source="response_usage.cost")
+
+    class ReplaySession:
+        mode = RunMode.REPLAY
+
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
+            return ReplayCallEvidence("source", CallStatus.ERROR, None, error, 1.0, token_usage=usage)
+
+    replay = AuditedLLMClient(
+        **mock_audit_authority(),
+        execution=execution,
+        state_id="state-replay",
+        run_id="run-replay",
+        telemetry_emit=lambda _: pytest.fail("contradictory evidence reached telemetry"),
+        underlying_client=None,
+        call_mode_session=ReplaySession(),
+    )
+    with pytest.raises(AuditIntegrityError, match="usage"):
+        replay.chat_completion(model="gpt-4", messages=messages)
+    assert execution.recorded_calls == [source]
+
+
 @pytest.mark.parametrize(
     ("provider_error", "category", "error_class"),
     [
@@ -314,7 +360,7 @@ def test_execution_pricing_identity_does_not_change_routing_or_returned_model(co
     with patch.object(litellm, "cost_per_token", return_value=(0.01, 0.02)) as calculator:
         if content is None:
             # Null content with finish_reason=stop is an unexplained empty completion.
-            with pytest.raises(EmptyCompletionError):
+            with pytest.raises(MalformedGenerationError):
                 client.chat_completion(model="operator-datazone-alias", messages=[ChatMessage(role="user", content="Hello")])
         else:
             result = client.chat_completion(model="operator-datazone-alias", messages=[ChatMessage(role="user", content="Hello")])
@@ -390,8 +436,8 @@ def test_execution_cost_uses_the_same_usage_snapshot_as_token_audit() -> None:
             self.usage_reads += 1
             return {"prompt_tokens": self.usage_reads * 10, "completion_tokens": 5}
 
-        def model_dump(self) -> dict[str, str]:
-            return {"model": self.model}
+        def model_dump(self) -> dict[str, object]:
+            return {"model": self.model, "choices": [{"message": {"content": "answer"}, "finish_reason": "stop"}]}
 
     response = ChangingUsageResponse()
     execution = FakeExecutionRepository()
@@ -472,7 +518,12 @@ class ProviderResponse:
     def model_dump(self) -> Mapping[str, Any]:
         if self.model_dump_error is not None:
             raise self.model_dump_error
-        return self.raw_response
+        choices = [
+            {"message": {"content": choice.message.content}, "finish_reason": choice.finish_reason}
+            for choice in self.choices
+            if isinstance(choice.message, ProviderMessage)
+        ]
+        return {"choices": choices, **self.raw_response}
 
 
 @dataclass
@@ -570,6 +621,201 @@ def empty_choices_response(
         usage=TokenUsage.unknown() if usage is None else usage,
         raw_response={"id": "resp_empty"} if raw_response is None else raw_response,
     )
+
+
+def _round_trip_sdk_rejection(sdk: object, *, completion_check: CompletionCheck | None = None) -> LLMClientError:
+    """Replay the writer's real evidence and require a fresh call identity."""
+    execution = FakeExecutionRepository()
+    events: list[ExternalCallCompleted] = []
+    messages = [ChatMessage(role="user", content="hello")]
+    live = AuditedLLMClient(
+        **mock_audit_authority(),
+        execution=execution,
+        state_id="state-live",
+        run_id="run-live",
+        telemetry_emit=events.append,
+        underlying_client=sdk,
+    )
+    with pytest.raises(LLMClientError) as thrown:
+        live.chat_completion(model="gpt-4", messages=messages, completion_check=completion_check)
+    assert thrown.value.call_id == "call-1"
+    [call] = execution.recorded_calls
+    assert call["status"] is CallStatus.ERROR
+    error = call["error"].to_dict()
+    assert error["retryable"] is thrown.value.retryable
+    payload = call["response_data"]
+    response = None if payload is None else payload.to_dict()
+
+    class ReplaySession:
+        mode = RunMode.REPLAY
+
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
+            return ReplayCallEvidence("call-1", CallStatus.ERROR, response, error, 3.0, token_usage=call["token_usage"])
+
+    replay = AuditedLLMClient(
+        **mock_audit_authority(),
+        execution=execution,
+        state_id="state-replay",
+        run_id="run-replay",
+        telemetry_emit=events.append,
+        underlying_client=None,
+        call_mode_session=ReplaySession(),
+    )
+    with pytest.raises(type(thrown.value)) as reproduced:
+        replay.chat_completion(model="gpt-4", messages=messages, completion_check=completion_check)
+    assert reproduced.value.call_id == "call-2"
+    assert str(reproduced.value) == str(thrown.value)
+    if isinstance(thrown.value, MalformedGenerationError):
+        assert isinstance(reproduced.value, MalformedGenerationError)
+        assert reproduced.value.rejection() == {"call_id": "call-2", "reason": thrown.value.reason}
+    _, copied = execution.recorded_calls
+    assert copied["source_call_id"] == "call-1"
+    assert copied["status"] is CallStatus.ERROR
+    assert copied["error"].to_dict() == error
+    assert copied["token_usage"] == call["token_usage"]
+    assert (copied["response_data"].to_dict() if copied["response_data"] is not None else None) == response
+    assert [event.status for event in events] == [CallStatus.ERROR, CallStatus.ERROR]
+    return thrown.value
+
+
+@pytest.mark.parametrize("body", [b'{"provider-private":', b'{"provider-private":"\xff"}'], ids=["json", "encoding"])
+def test_sdk_invalid_json_from_http_200_is_a_replayable_generation_error(body: bytes) -> None:
+    from openai import AzureOpenAI
+
+    requests: list[httpx.Request] = []
+
+    def malformed(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=body, headers={"Content-Type": "application/json"})
+
+    with AzureOpenAI(
+        api_key="test-key",
+        azure_endpoint="https://unit.invalid",
+        api_version="2024-10-21",
+        http_client=httpx.Client(transport=httpx.MockTransport(malformed)),
+        max_retries=0,
+    ) as sdk:
+        error = _round_trip_sdk_rejection(sdk)
+    assert isinstance(error, MalformedGenerationError)
+    assert error.reason == "malformed_response"
+    assert "provider-private" not in str(error)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(empty_choices_response(), id="empty-choices"),
+        pytest.param(provider_response(model=None), id="model"),
+        pytest.param(
+            provider_response(
+                model=None,
+                usage={"prompt_tokens": 10, "total_tokens": 15, "cache_read_input_tokens": 3},
+                raw_response={"usage": {"total_tokens": 15, "cache_read_input_tokens": 3}},
+            ),
+            id="raw-snapshot-has-only-aggregate-and-cache",
+        ),
+        pytest.param(provider_response(content=4), id="content"),
+        pytest.param(provider_response(message=MessageWithoutContent()), id="message"),
+        pytest.param(provider_response(model_dump_error=ValueError("private")), id="serialization"),
+        pytest.param(provider_response(raw_response={"usage": {"cost": float("nan")}}), id="non-finite"),
+    ],
+)
+def test_sdk_wire_error_replays_with_the_current_call_id(response: ProviderResponse) -> None:
+    error = _round_trip_sdk_rejection(FakeOpenAIClient(response=response))
+    assert isinstance(error, MalformedGenerationError)
+    assert error.reason == "malformed_response"
+
+
+@pytest.mark.parametrize(
+    ("finish", "structured", "reason"),
+    [
+        (None, False, "malformed_response"),
+        ("stop", True, "malformed_response"),
+        ("length", True, "response_truncated"),
+        ("length", False, None),
+        ("content_filter", True, None),
+        ("provider-private", True, None),
+    ],
+)
+def test_sdk_conversion_failure_preserves_stop_before_retry(finish: str | None, structured: bool, reason: str | None) -> None:
+    sdk = FakeOpenAIClient(exception=ProviderConversionError(finish))
+    check: CompletionCheck | None = (lambda _: pytest.fail("unavailable text reached output parser")) if structured else None
+    error = _round_trip_sdk_rejection(sdk, completion_check=check)
+    assert "provider-private" not in str(error)
+    if reason is not None:
+        assert isinstance(error, MalformedGenerationError)
+        assert error.reason == reason
+    else:
+        assert not error.retryable
+        assert isinstance(error, ContentPolicyError) is (finish == "content_filter")
+
+
+@pytest.mark.parametrize("exc", [ValueError("bad request configuration"), TypeError("invalid arguments")])
+def test_sdk_request_errors_remain_terminal(exc: Exception) -> None:
+    error = _round_trip_sdk_rejection(FakeOpenAIClient(exception=exc))
+    assert type(error) is LLMClientError
+    assert not error.retryable
+
+
+@pytest.mark.parametrize("finish", ["stop", "tool_calls"])
+@pytest.mark.parametrize("content", ["", "ordinary output"])
+def test_sdk_tool_call_data_is_rejected_and_replayed(finish: str, content: str) -> None:
+    message = {"content": content, "tool_calls": [{"id": "unexpected"}]}
+    response = provider_response(
+        content=content, finish_reason=finish, raw_response={"choices": [{"finish_reason": finish, "message": message}]}
+    )
+    error = _round_trip_sdk_rejection(FakeOpenAIClient(response=response))
+    assert isinstance(error, MalformedGenerationError)
+    assert error.reason == "unexpected_tool_calls"
+
+
+@pytest.mark.parametrize(
+    ("finish", "refusal", "content"),
+    [("stop", "declined", "ordinary output"), ("provider-private", None, ""), ("content_filter", None, "")],
+)
+def test_sdk_terminal_rejection_precedes_tools_and_replays(finish: str, refusal: str | None, content: str) -> None:
+    message = {"content": content, "refusal": refusal, "tool_calls": [{"id": "unexpected"}]}
+    response = provider_response(
+        content=content, finish_reason=finish, raw_response={"choices": [{"finish_reason": finish, "message": message}]}
+    )
+    error = _round_trip_sdk_rejection(FakeOpenAIClient(response=response))
+    assert not error.retryable
+    assert "provider-private" not in str(error)
+    assert isinstance(error, ContentPolicyError) is (refusal is not None or finish == "content_filter")
+
+
+@pytest.mark.parametrize("finish", ["content_filter", "provider-private", "length"])
+@pytest.mark.parametrize("problem", ["bad-model", "nonfinite"])
+def test_sdk_malformed_response_cannot_reverse_a_declared_finish(finish: str, problem: str) -> None:
+    response = provider_response(finish_reason=finish, model=None if problem == "bad-model" else "gpt-4")
+    if problem == "nonfinite":
+        response.raw_response = {"usage": {"cost": float("nan")}}
+    error = _round_trip_sdk_rejection(FakeOpenAIClient(response=response))
+    assert not error.retryable
+    assert "provider-private" not in str(error)
+
+
+@pytest.mark.parametrize("finish", [{}, {"finish_reason": "length"}, {"finish_reason": "provider-private"}])
+def test_sdk_unserializable_refusal_still_precedes_finish(finish: dict[str, str]) -> None:
+    choice = SimpleNamespace(message=SimpleNamespace(refusal="declined"), **finish)
+    response = SimpleNamespace(choices=[choice], usage=None)
+    error = _round_trip_sdk_rejection(FakeOpenAIClient(response=response))
+    assert isinstance(error, ContentPolicyError)
+    assert not error.retryable
+    assert "declined" not in str(error)
+
+
+@pytest.mark.parametrize("finish,refusal", [("stop", "declined"), ("content_filter", None), ("provider-private", None), ("length", None)])
+def test_sdk_snapshot_cannot_drop_a_declared_stop(finish: str, refusal: str | None) -> None:
+    response = provider_response(
+        finish_reason=finish,
+        message=SimpleNamespace(content="ordinary", refusal=refusal),
+        raw_response={"choices": [{"finish_reason": "stop", "message": {"content": "ordinary"}}]},
+    )
+    error = _round_trip_sdk_rejection(FakeOpenAIClient(response=response))
+    assert not error.retryable
+    assert isinstance(error, ContentPolicyError) is (refusal is not None or finish == "content_filter")
 
 
 @pytest.mark.parametrize("echo_form", ["content", "metadata", "empty", "malformed", "dump_error"])
@@ -1589,7 +1835,7 @@ class TestAuditedLLMClient:
         # Verify ERROR call recorded in audit trail (not dropped)
         call_kwargs = execution.last_record_call_kwargs
         assert call_kwargs["status"] == CallStatus.ERROR
-        assert call_kwargs["error"].type == "UnsupportedResponseError"
+        assert call_kwargs["error"].type == "MalformedGenerationError"
 
         # Verify raw response preserved for audit
         raw_response = call_kwargs["response_data"].to_dict()["raw_response"]
@@ -1832,7 +2078,7 @@ class TestBug4_1_ContentExtractionRecordsBeforeReraising:
         )
         with pytest.raises(LLMClientError) as exc_info:
             client.chat_completion(model="deployment", messages=[ChatMessage(role="user", content="hello")])
-        assert exc_info.value.retryable is False
+        assert exc_info.value.retryable is True
         execution.assert_recorded_once()
         assert execution.last_record_call_kwargs["status"] == CallStatus.ERROR
         assert execution.last_record_call_kwargs["token_usage"].total_tokens == 4
@@ -1884,9 +2130,9 @@ class TestBug4_1_ContentExtractionRecordsBeforeReraising:
         assert call_kwargs["status"] == CallStatus.ERROR
         assert call_kwargs["call_type"] == CallType.LLM
         assert call_kwargs["state_id"] == "state_b41"
-        # Error must be present, non-retryable, and name the failure
+        # Error must be present, retryable, and name the failure
         assert call_kwargs["error"] is not None
-        assert call_kwargs["error"].retryable is False
+        assert call_kwargs["error"].retryable is True
         assert call_kwargs["error"].message  # non-empty description
         # Raw response must be captured so audit has evidence of what was returned
         assert call_kwargs["response_data"] is not None
@@ -1990,7 +2236,7 @@ class TestContentFabrication:
                 content=None,
                 completion_tokens=0,
                 finish_reason="content_filter",
-                raw_response={"id": "resp_null", "choices": [{"finish_reason": "content_filter"}]},
+                raw_response={"id": "resp_null", "choices": [{"message": {"content": None}, "finish_reason": "content_filter"}]},
             )
         )
 
@@ -2030,7 +2276,7 @@ class TestContentFabrication:
                 content=None,
                 completion_tokens=0,
                 finish_reason="content_filter",
-                raw_response={"id": "resp_null", "choices": [{"finish_reason": "content_filter"}]},
+                raw_response={"id": "resp_null", "choices": [{"message": {"content": None}, "finish_reason": "content_filter"}]},
             )
         )
 
@@ -2104,7 +2350,7 @@ class TestContentFabrication:
 
         client = self._create_client(execution, openai_client)
 
-        with pytest.raises(EmptyCompletionError, match="without an explicit refusal"):
+        with pytest.raises(MalformedGenerationError, match="without an explicit refusal"):
             client.chat_completion(
                 model="gpt-4",
                 messages=[ChatMessage(role="user", content="Hello")],
@@ -2112,8 +2358,8 @@ class TestContentFabrication:
         execution.assert_recorded_once()
         call_kwargs = execution.last_record_call_kwargs
         assert call_kwargs["status"] == CallStatus.ERROR
-        assert call_kwargs["error"].type == "EmptyCompletionError"
-        assert call_kwargs["error"].category == "client"
+        assert call_kwargs["error"].type == "MalformedGenerationError"
+        assert call_kwargs["error"].category == "response_processing"
         assert call_kwargs["response_data"].content == ""
 
 

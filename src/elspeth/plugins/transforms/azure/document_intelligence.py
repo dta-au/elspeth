@@ -41,6 +41,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from elspeth.contracts import Determinism
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import AuditCharacteristic
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust
 from elspeth.contracts.schema import FieldDefinition
@@ -48,6 +49,7 @@ from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.transforms.azure.analyze_lro import (
+    AnalyzeProjection,
     AnalyzeRequest,
     AzureAnalyzeConfig,
     AzureAnalyzeTransform,
@@ -60,7 +62,6 @@ from elspeth.plugins.transforms.azure.document_intelligence_result import (
     extract_facet_list,
     first_document_fields,
 )
-from elspeth.plugins.transforms.azure.errors import MalformedResponseError
 
 _SUPPORTED_API_VERSIONS: frozenset[str] = frozenset({"2024-11-30"})
 
@@ -268,7 +269,7 @@ class AzureDocumentIntelligence(AzureAnalyzeTransform):
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
     # Placeholder must be a sha256: literal so the hash normalizer matches it; recomputed by scripts/cicd/plugin_hash.
-    source_file_hash: str | None = "sha256:05dce85a2b49c66c"
+    source_file_hash: str | None = "sha256:4336a7d70dd05900"
     config_model = AzureDocumentIntelligenceConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -387,38 +388,34 @@ class AzureDocumentIntelligence(AzureAnalyzeTransform):
         body = {"base64Source": data}
         return AnalyzeRequest(body=body, audit_body=body)
 
-    def _build_enriched_result(self, row: PipelineRow, result: Mapping[str, Any], *, operation_url: str) -> TransformResult:
-        # ALL Tier-3 reads of the result must stay inside this guard so a malformed
-        # response fails the row closed rather than raising past the executor (which would
-        # cancel the whole batch). Counts are computed once here and reused in the
-        # success metadata below — never re-parsed outside the guard.
-        try:
-            output = row.to_dict()
-            page_count = count_pages(result)
-            warnings = warning_codes(result)
-            document_count = len(extract_facet_list(result, "documents"))
-            if self._content_field is not None:
-                output[self._content_field] = extract_content(result)
-            if self._page_count_field is not None:
-                output[self._page_count_field] = page_count
-            if self._fields_field is not None:
-                output[self._fields_field] = first_document_fields(result)
-            if self._result_field is not None:
-                output[self._result_field] = dict(result)
-            for azure_key, field_name in self._facet_fields.items():
-                output[field_name] = extract_facet_list(result, azure_key)
-        except MalformedResponseError as e:
-            return TransformResult.error({"reason": "malformed_response", "message": str(e)}, retryable=False)
+    def _project_result(self, result: Mapping[str, Any]) -> AnalyzeProjection:
+        fields: dict[str, object] = {}
+        page_count = count_pages(result)
+        warnings = warning_codes(result)
+        document_count = len(extract_facet_list(result, "documents"))
+        if self._content_field is not None:
+            fields[self._content_field] = extract_content(result)
+        if self._page_count_field is not None:
+            fields[self._page_count_field] = page_count
+        if self._fields_field is not None:
+            fields[self._fields_field] = first_document_fields(result)
+        if self._result_field is not None:
+            fields[self._result_field] = dict(result)
+        for azure_key, field_name in self._facet_fields.items():
+            fields[field_name] = extract_facet_list(result, azure_key)
+        return AnalyzeProjection(fields, reported_id(result.get("modelId"), _MODEL_ID_PATTERN), page_count, document_count, warnings)
 
-        reported_model = reported_id(result.get("modelId"), _MODEL_ID_PATTERN)
+    def _build_enriched_result(self, row: PipelineRow, result: AnalyzeProjection, *, operation_url: str) -> TransformResult:
+        output = row.to_dict()
+        output.update(deep_thaw(result.fields))
         metadata: DocumentIntelligenceMetadata = {
-            "model_id": reported_model if reported_model is not None else self._model_id,
+            "model_id": result.reported_service_id if result.reported_service_id is not None else self._model_id,
             "api_version": self._api_version,
             "operation_id": operation_id_from_url(operation_url, collection="analyzeResults"),
-            "page_count": page_count,
-            "document_count": document_count,
-            "warning_count": len(warnings),
-            "warning_codes": warnings,
+            "page_count": result.page_count,
+            "document_count": result.item_count,
+            "warning_count": len(result.warnings),
+            "warning_codes": list(result.warnings),
             "content_format": self._output_content_format,
             "features": list(self._cfg.features),
             "result_status": "succeeded",

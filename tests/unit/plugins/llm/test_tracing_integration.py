@@ -20,6 +20,7 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
@@ -122,6 +123,7 @@ class _ErroringProvider:
         max_tokens: int | None,
         audit_parent: LLMAuditParent,
         response_format: dict[str, Any] | None = None,
+        completion_check: CompletionCheck | None = None,
     ) -> LLMQueryResult:
         del messages, model, temperature, max_tokens, audit_parent, response_format
         raise self.error

@@ -19,11 +19,10 @@ import hashlib
 import ipaddress
 import math
 import time
-from collections.abc import Mapping
-from dataclasses import asdict, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from ipaddress import IPv4Network, IPv6Network
 from typing import TYPE_CHECKING, Annotated, Any, Literal
-from urllib.parse import parse_qsl, urlsplit
 from xml.sax.saxutils import escape as escape_xml_text
 
 import httpx
@@ -44,10 +43,14 @@ from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
+from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.malformed_response import MalformedResponseError, ResponseRefusedError, ResponseRefusedReason
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.plugin_capabilities import ContentTrust
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.contracts.uri import HttpTarget
 from elspeth.contracts.wire_visible_identity import is_wire_visible_placeholder
 from elspeth.core.security.web import (
     HTTPOrigin,
@@ -55,11 +58,12 @@ from elspeth.core.security.web import (
     SSRFSafeRequest,
     configured_url_refusal_message,
     parse_http_origin,
+    parse_http_target,
     validate_allowed_http_origin,
     validate_archived_ssrf_request,
     validate_configured_url_for_ssrf,
+    validate_literal_ip_for_ssrf,
     validate_url_for_ssrf,
-    validate_url_scheme,
 )
 from elspeth.core.security.web import (
     NetworkError as SSRFNetworkError,
@@ -67,14 +71,18 @@ from elspeth.core.security.web import (
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.clients.deadline import http_deadline_scope
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
-    MAX_AUDIT_QUERY_CHARS,
-    MAX_AUDIT_QUERY_FIELDS,
     fingerprint_headers,
     fingerprint_params,
     fingerprint_url,
     is_sensitive_query_param,
 )
-from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyTooLargeError, HTTPResponseEncodingLimitError
+from elspeth.plugins.infrastructure.clients.http import (
+    LOGICAL_URL_EXTENSION,
+    AuditedHTTPClient,
+    HTTPResponseBodyRefused,
+    ResponseParse,
+)
+from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
@@ -82,7 +90,6 @@ from elspeth.plugins.transforms.web_scrape_auth import WebScrapeAuthConfig
 from elspeth.plugins.transforms.web_scrape_errors import (
     URL_FIELD_MISSING,
     URL_NOT_A_STRING,
-    BodyTooLargeError,
     ClientError,
     ForbiddenError,
     InvalidURLError,
@@ -96,22 +103,34 @@ from elspeth.plugins.transforms.web_scrape_errors import (
     row_url_value_refusal,
 )
 from elspeth.plugins.transforms.web_scrape_extraction import (
+    CSSFieldProvenance,
     CSSRecordsConfig,
+    _extract_css_records,
+    check_css_source_url,
     extract_content,
     extract_css_records,
-    extract_css_records_with_provenance,
 )
 from elspeth.plugins.transforms.web_scrape_fingerprint import FetchResponseContext, compute_fingerprint
-from elspeth.plugins.transforms.web_scrape_json_extraction import JSONRecordsConfig, extract_json_records_with_provenance
-from elspeth.plugins.transforms.web_scrape_links import resolve_discovered_href
+from elspeth.plugins.transforms.web_scrape_json_extraction import (
+    JSONFieldProvenance,
+    JSONRecordsConfig,
+    _extract_json_records,
+    check_json_source_url,
+)
+from elspeth.plugins.transforms.web_scrape_links import RecordLinkPolicyError, resolve_discovered_href
 from elspeth.plugins.transforms.web_scrape_pagination import (
+    Follow,
+    NoNext,
+    Outcome,
     PageProvenance,
+    PageStop,
     PaginationConfig,
+    Stop,
     discover_next_url,
-    is_disallowed_pagination_query_param,
+    page_link_evidence,
 )
 from elspeth.plugins.transforms.web_scrape_request_headers import build_request_headers
-from elspeth.plugins.transforms.web_scrape_response import ResponseContentError, admit_response_content
+from elspeth.plugins.transforms.web_scrape_response import AdmittedResponseContent, ResponseContentError, admit_response_content
 
 if TYPE_CHECKING:
     from elspeth.contracts.plugin_assistance import PluginAssistance
@@ -124,6 +143,8 @@ WEBSCRAPE_AUDIT_FIELDS: tuple[str, ...] = (
     "fetch_response_raw_hash",
     "fetch_response_processed_hash",
 )
+
+_CLASSIFICATION_SOURCE_URL = "https://example.invalid/"
 
 
 def _is_json_value(value: object, *, depth: int = 0) -> bool:
@@ -789,6 +810,54 @@ def _final_response_ip(response: httpx.Response) -> str:
     return final_host
 
 
+@dataclass(frozen=True, slots=True)
+class _ExtractedPage:
+    content: str
+    content_type: str
+    charset: str
+    records: Sequence[Mapping[str, str | Sequence[str] | None]] | None
+    provenance: Sequence[Mapping[str, CSSFieldProvenance | JSONFieldProvenance]] | None
+    outcome: Outcome
+    record_link_refusal: TransformErrorReason | None = None
+    record_source_refusal: str | None = None
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "records", "provenance", "record_link_refusal")
+
+
+def _status_error(status: int, method: str) -> WebScrapeError | None:
+    """Classify a delivered HTTP status after the call evidence is available."""
+    if status == 404:
+        return NotFoundError("HTTP 404")
+    if status == 403:
+        return ForbiddenError("HTTP 403")
+    if status == 401:
+        return UnauthorizedError("HTTP 401")
+    if status == 429:
+        return RateLimitError("HTTP 429")
+    if 500 <= status < 600:
+        return ServerError(f"HTTP {status}")
+    if 300 <= status < 400:
+        if status == 304:
+            return InvalidURLError("HTTP 304 requires archived conditional content; no cache is configured")
+        if method == "POST":
+            return InvalidURLError(f"Unfollowed POST redirect HTTP {status}")
+        return InvalidURLError(f"Unresolved redirect HTTP {status} (missing or empty Location header)")
+    if 400 <= status < 500:
+        return ClientError(f"HTTP {status}", retryable=status == 408)
+    return None
+
+
+def _page_error(reason: TransformErrorReason, pages: list[PageProvenance], *, stop: PageStop | None = None) -> TransformResult:
+    """Keep delivered pages on every exit. Aggregate row limits preserve the page verdict."""
+    if pages:
+        if stop is not None:
+            pages[-1] = replace(pages[-1], stop=stop)
+            reason["code"] = str(stop)
+        reason["response"] = {"pagination_pages": [entry.to_audit() for entry in pages]}
+    return TransformResult.error(reason)
+
+
 class WebScrapeTransform(BaseTransform):
     """Fetch webpages, extract content, generate fingerprints.
 
@@ -847,7 +916,7 @@ class WebScrapeTransform(BaseTransform):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:4c81c5d216a479f8"
+    source_file_hash: str | None = "sha256:786ec5a3b7c806c9"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -923,6 +992,7 @@ class WebScrapeTransform(BaseTransform):
         self._header_fields = cfg.header_fields
         self._records = cfg.records
         self._pagination = cfg.pagination
+        self._audit_policy = HTTPAuditPolicy.GENERIC
 
         # Declare output fields for centralized collision detection in TransformExecutor.
         self.declared_output_fields = frozenset(
@@ -1150,6 +1220,8 @@ class WebScrapeTransform(BaseTransform):
             request_multipart: tuple[bytes, MultipartMetadata] | None = None,
             request_params: dict[str, str | int | float] | None = None,
             request_headers: dict[str, str] | None = None,
+            *,
+            parse: ResponseParse[_ExtractedPage],
         ) -> tuple[httpx.Response, str, _InvariantCall]:
             del probe_ctx, request_json, request_form, request_multipart, request_headers
             logical_url = str(httpx.Request(self._method, safe_request.original_url, params=request_params).url)
@@ -1217,6 +1289,23 @@ class WebScrapeTransform(BaseTransform):
                 Engine RetryManager handles these with exponential backoff
         """
         pagination_started = time.monotonic()
+        try:
+            if self._url is not None:
+                url = self._url
+            elif self._url_field is not None:
+                url = row[self._url_field]
+            else:
+                raise FrameworkBugError("web_scrape has no configured URL source")
+            if type(url) is not str:
+                raise TypeError("URL field must be a string")
+            target = parse_http_target(url)
+            validate_allowed_http_origin(target, self._request_allowed_origins)
+        except SSRFBlockedError as e:
+            return TransformResult.error(row_url_policy_refusal(e))
+        except TypeError as e:
+            return TransformResult.error(row_url_value_refusal(URL_NOT_A_STRING, e))
+        except KeyError as e:
+            return TransformResult.error(row_url_value_refusal(URL_FIELD_MISSING, e))
         if self._auth_header is not None:
             return TransformResult.error(
                 {
@@ -1294,6 +1383,21 @@ class WebScrapeTransform(BaseTransform):
                         "max_body_bytes": self._max_request_body_bytes,
                     }
                 )
+
+        if request_params:
+            try:
+                query_url = httpx.Request(self._method, url, params=request_params).url
+                encoded_url_size = len(str(query_url).encode("utf-8"))
+            except (TypeError, ValueError, UnicodeError, httpx.InvalidURL):
+                return TransformResult.error({"reason": "validation_failed", "error": "query parameters cannot be URL encoded"})
+            if encoded_url_size > 8192:
+                return TransformResult.error({"reason": "validation_failed", "error": "URL with query parameters exceeds 8192 bytes"})
+        # POST forbids redirects. GET provenance depends on the final URL.
+        if self._method == "POST":
+            logical_url = str(query_url) if request_params else url
+            if refusal := self._record_source_refusal(logical_url, before_fetch=True):
+                return TransformResult.error({"reason": "content_extraction_failed", "error_type": "ValueError", "error": refusal})
+
         if self._request_multipart_field is not None:
             values = row.to_dict()
             if self._request_multipart_field not in values:
@@ -1352,33 +1456,7 @@ class WebScrapeTransform(BaseTransform):
                     }
                 )
 
-        # Validate URL and pin resolved IP (SSRF prevention with DNS rebinding defense)
         try:
-            if self._url is not None:
-                url = self._url
-            elif self._url_field is not None:
-                url = row[self._url_field]
-            else:
-                raise FrameworkBugError("web_scrape has no configured URL source")
-            if type(url) is not str:
-                raise TypeError("URL field must be a string")
-            # The shared origin check refuses ASCII control characters (C0 and
-            # DEL, which httpx rejects with httpx.InvalidURL) whatever
-            # allowed_origins says, so a trailing newline is a row error.
-            validate_allowed_http_origin(url, self._request_allowed_origins)
-            if request_params:
-                try:
-                    query_url = httpx.Request(self._method, url, params=request_params).url
-                    encoded_url_size = len(str(query_url).encode("utf-8"))
-                except (TypeError, ValueError, UnicodeError):
-                    return TransformResult.error({"reason": "validation_failed", "error": "query parameters cannot be URL encoded"})
-                if encoded_url_size > 8192:
-                    return TransformResult.error({"reason": "validation_failed", "error": "URL with query parameters exceeds 8192 bytes"})
-            # Refuse a malformed URL shape before replay/verify compute
-            # fingerprint_url, whose urlsplit raises a bare ValueError; this is
-            # the same first check live mode's validate_url_for_ssrf applies,
-            # so every run mode records the same row refusal.
-            validate_url_scheme(url)
             session = ctx.call_mode_session
             if session is not None and session.mode is RunMode.REPLAY:
                 archived = session.replay_ssrf_request(
@@ -1388,7 +1466,7 @@ class WebScrapeTransform(BaseTransform):
                     current_state_id=ctx.state_id,
                     current_operation_id=None,
                 )
-                safe_request = validate_archived_ssrf_request(url, archived, allowed_ranges=self._allowed_ranges)
+                safe_request = validate_archived_ssrf_request(target, archived, allowed_ranges=self._allowed_ranges)
             elif session is not None and session.mode is RunMode.VERIFY:
                 archived = session.replay_ssrf_request(
                     original_url=url,
@@ -1397,7 +1475,7 @@ class WebScrapeTransform(BaseTransform):
                     current_state_id=ctx.state_id,
                     current_operation_id=None,
                 )
-                archived_safe = validate_archived_ssrf_request(url, archived, allowed_ranges=self._allowed_ranges)
+                archived_safe = validate_archived_ssrf_request(target, archived, allowed_ranges=self._allowed_ranges)
                 pre_dns_request = HTTPCallRequest(
                     method=self._method,
                     url=fingerprint_url(url),
@@ -1424,69 +1502,28 @@ class WebScrapeTransform(BaseTransform):
                     current_state_id=ctx.state_id,
                     current_operation_id=None,
                 )
-                safe_request = validate_url_for_ssrf(url, allowed_ranges=self._allowed_ranges)
+                safe_request = validate_url_for_ssrf(target, allowed_ranges=self._allowed_ranges)
             else:
-                safe_request = validate_url_for_ssrf(url, allowed_ranges=self._allowed_ranges)
-        # Missing row fields, security violations, DNS failures, and invalid
-        # URL value types are row-level validation failures, not retries.
-        except SSRFBlockedError as e:
+                safe_request = validate_url_for_ssrf(target, allowed_ranges=self._allowed_ranges)
+        except (SSRFBlockedError, SSRFNetworkError) as e:
             return TransformResult.error(row_url_policy_refusal(e))
-        except SSRFNetworkError as e:
-            return TransformResult.error(row_url_policy_refusal(e))
-        except TypeError as e:
-            return TransformResult.error(row_url_value_refusal(URL_NOT_A_STRING, e))
-        except KeyError as e:
-            return TransformResult.error(row_url_value_refusal(URL_FIELD_MISSING, e))
 
         # Fetch URL using pinned IP (prevents DNS rebinding between validation and fetch)
+        parse = ResponseParse(self._admit_content)
         try:
-            if request_headers or self._auth_header is not None:
-                response, final_hostname_url, call = self._fetch_url(
-                    safe_request,
-                    ctx,
-                    request_json,
-                    request_form=request_form,
-                    request_multipart=request_multipart,
-                    request_params=request_params or None,
-                    request_headers=request_headers,
-                )
-            elif request_multipart is not None:
-                if request_params:
-                    response, final_hostname_url, call = self._fetch_url(
-                        safe_request, ctx, request_multipart=request_multipart, request_params=request_params
-                    )
-                else:
-                    response, final_hostname_url, call = self._fetch_url(safe_request, ctx, request_multipart=request_multipart)
-            elif request_form is not None:
-                if request_params:
-                    response, final_hostname_url, call = self._fetch_url(
-                        safe_request, ctx, request_form=request_form, request_params=request_params
-                    )
-                else:
-                    response, final_hostname_url, call = self._fetch_url(safe_request, ctx, request_form=request_form)
-            elif self._method == "POST":
-                if request_params:
-                    response, final_hostname_url, call = self._fetch_url(safe_request, ctx, request_json, request_params=request_params)
-                else:
-                    response, final_hostname_url, call = self._fetch_url(safe_request, ctx, request_json)
-            elif request_params:
-                response, final_hostname_url, call = self._fetch_url(safe_request, ctx, request_params=request_params)
-            else:
-                response, final_hostname_url, call = self._fetch_url(safe_request, ctx)
-            final_resolved_ip = _final_response_ip(response)
-        except BodyTooLargeError as e:
-            # Rebuild the message from structured fields — str(e) carries the
-            # underlying HTTP-layer text, which embeds the raw hop URL.
-            return TransformResult.error(
-                {
-                    "reason": "body_too_large",
-                    "error": f"response body {e.body_size} bytes exceeds max_body_bytes {e.max_body_bytes}",
-                    "body_size": e.body_size,
-                    "max_body_bytes": e.max_body_bytes,
-                }
+            response, final_hostname_url, call = self._fetch_url(
+                safe_request,
+                ctx,
+                request_json,
+                request_form=request_form,
+                request_multipart=request_multipart,
+                request_params=request_params or None,
+                request_headers=request_headers,
+                parse=parse,
             )
-        except HTTPResponseEncodingLimitError as e:
-            return TransformResult.error({"reason": "body_too_large", "error": "response encoding limit exceeded", "error_type": e.reason})
+            final_resolved_ip = _final_response_ip(response)
+        except HTTPResponseBodyRefused as e:
+            return TransformResult.error(e.as_transform_reason())
         except WebScrapeError as e:
             if e.retryable and self._method == "GET":
                 # Re-raise retryable errors for engine RetryManager
@@ -1500,217 +1537,171 @@ class WebScrapeTransform(BaseTransform):
                 }
             )
 
-        # The shared client has already capped streamed decoded bytes. This
-        # admission also checks injected/replayed responses before extraction.
-        try:
-            admitted = admit_response_content(
-                response,
-                mode=self._response_mode,
-                page_format=self._format,
-                accepted_mime_types=self._accepted_mime_types,
-                charset_policy=self._charset_policy,
-                max_decoded_bytes=self._max_decoded_body_bytes,
-            )
-        except ResponseContentError as e:
-            reason: TransformErrorReason = {"reason": e.reason, "error": str(e), "error_type": e.code}
-            if e.reason == "non_text_content_type":
-                reason["content_type"] = response.headers["content-type"] if "content-type" in response.headers else None
-            if e.reason == "body_too_large":
-                reason["body_size"] = len(response.content)
-                reason["max_body_bytes"] = self._max_decoded_body_bytes
-            return TransformResult.error(reason)
-
-        # Extract content -- response.text is Tier 3 (external data), validate at boundary
-        try:
-            content = extract_content(
-                admitted.text,
-                format=self._format,
-                strip_elements=self._strip_elements,
-                text_separator=self._text_separator,
-            )
-        except (ValueError, UnicodeDecodeError, UnicodeEncodeError, RuntimeError) as e:
-            return TransformResult.error(
-                {
-                    "reason": "content_extraction_failed",
-                    "error": str(e),
-                    "error_type": type(e).__name__,
-                }
-            )
-
-        body_size = len(response.content)
-        response_contexts = [_fetch_response_context(response, final_hostname_url)]
-        records: list[dict[str, str | list[str] | None]] | None = None
-        record_provenance: list[dict[str, dict[str, object]]] | None = None
-        if self._records is not None:
-            try:
-                records, record_provenance = self._extract_record_rows(admitted.text, admitted.content_type, final_hostname_url)
-            except (ValueError, UnicodeError) as e:
-                return TransformResult.error({"reason": "content_extraction_failed", "error": str(e), "error_type": type(e).__name__})
-
+        pagination = self._pagination
         pagination_pages: list[PageProvenance] = []
         pagination_stop_reason: str | None = None
-        if self._pagination is not None:
-            if call.request_ref is None or call.response_ref is None:
-                raise FrameworkBugError("AuditedHTTPClient returned a Call with no request_ref/response_ref")
-            if body_size > self._pagination.max_total_body_bytes:
-                return TransformResult.error(
-                    {"reason": "pagination_limit_exceeded", "max_body_bytes": self._pagination.max_total_body_bytes}
-                )
-            if len(self._aggregate_page_contents([content])) > self._pagination.max_total_content_chars or (
-                records is not None and len(records) > self._pagination.max_total_records
-            ):
-                return TransformResult.error({"reason": "pagination_limit_exceeded", "error": "aggregate output limit exceeded"})
-            initial_request_url = str(httpx.Request("GET", url, params=request_params or None).url)
-            page_contents = [content]
-            page_records = list(records) if records is not None else None
-            # Every discovered next URL is canonicalized with fingerprint_url
-            # before the cycle check, so seen URLs must be held in that same
-            # spelling; httpx and urlencode escape query characters differently.
-            seen_urls = {fingerprint_url(initial_request_url), fingerprint_url(final_hostname_url)}
-            total_body_bytes = body_size
-            next_source = self._pagination.mode
-            pagination_pages.append(
-                PageProvenance(
-                    number=1,
-                    request_url=fingerprint_url(initial_request_url),
-                    final_url=fingerprint_url(final_hostname_url),
-                    request_ref=call.request_ref,
-                    response_ref=call.response_ref,
-                    body_bytes=body_size,
-                    next_source=next_source,
-                )
-            )
-            while True:
-                try:
-                    next_url = discover_next_url(response, final_hostname_url, self._pagination)
-                except (ValueError, UnicodeError) as exc:
-                    return TransformResult.error({"reason": "validation_failed", "error": str(exc)})
-                if time.monotonic() - pagination_started > self._pagination.max_elapsed_seconds:
-                    return TransformResult.error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"})
-                if next_url is not None:
-                    query_string = urlsplit(next_url).query
-                    if len(query_string) > MAX_AUDIT_QUERY_CHARS:
-                        return TransformResult.error({"reason": "validation_failed", "error": "next URL query exceeds audit bounds"})
-                    try:
-                        query_pairs = parse_qsl(query_string, keep_blank_values=True, max_num_fields=MAX_AUDIT_QUERY_FIELDS)
-                    except ValueError:
-                        return TransformResult.error({"reason": "validation_failed", "error": "next URL has too many query fields"})
-                    if any(is_disallowed_pagination_query_param(name) for name, _value in query_pairs):
-                        return TransformResult.error(
-                            {"reason": "validation_failed", "error": "next URL has a credential or opaque cursor query name"}
-                        )
-                    try:
-                        validate_configured_url_for_ssrf(next_url, allowed_ranges=self._allowed_ranges)
-                    except SSRFBlockedError as exc:
-                        return TransformResult.error(row_url_policy_refusal(exc))
-                    # The audited HTTP transport can replay only a logical URL
-                    # whose persisted form is byte-identical. Canonicalize
-                    # ordinary query encoding before SSRF admission and fetch.
-                    next_url = fingerprint_url(next_url)
-                    pagination_pages[-1] = replace(pagination_pages[-1], selected_next_url=next_url)
-                if next_url is None:
-                    pagination_stop_reason = "no_next_link"
-                    break
-                if next_url in seen_urls:
-                    pagination_stop_reason = "cycle"
-                    break
-                if len(pagination_pages) >= self._pagination.max_pages:
-                    pagination_stop_reason = "max_pages"
-                    break
-                if time.monotonic() - pagination_started > self._pagination.max_elapsed_seconds:
-                    return TransformResult.error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"})
-                try:
-                    safe_next = self._validate_pagination_url(next_url, ctx, request_headers=request_headers)
-                except (SSRFBlockedError, SSRFNetworkError) as exc:
-                    return TransformResult.error(row_url_policy_refusal(exc))
-                # The page fetch shares the pagination budget: the nested
-                # deadline scope cuts a slow page off when max_elapsed_seconds
-                # runs out instead of letting it overrun by one HTTP timeout.
-                pagination_remaining = self._pagination.max_elapsed_seconds - (time.monotonic() - pagination_started)
-                if pagination_remaining <= 0:
-                    return TransformResult.error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"})
-                try:
-                    with http_deadline_scope(pagination_remaining):
-                        if request_headers:
-                            response, final_hostname_url, call = self._fetch_url(safe_next, ctx, request_headers=request_headers)
-                        else:
-                            response, final_hostname_url, call = self._fetch_url(safe_next, ctx)
-                except BodyTooLargeError as exc:
-                    return TransformResult.error(
-                        {"reason": "body_too_large", "body_size": exc.body_size, "max_body_bytes": exc.max_body_bytes}
-                    )
-                except HTTPResponseEncodingLimitError as exc:
-                    return TransformResult.error(
-                        {"reason": "body_too_large", "error": "response encoding limit exceeded", "error_type": exc.reason}
-                    )
-                except WebScrapeError as exc:
-                    if time.monotonic() - pagination_started > self._pagination.max_elapsed_seconds:
-                        return TransformResult.error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"})
-                    if exc.retryable:
-                        raise
-                    return TransformResult.error({"reason": "api_error", "error": str(exc), "error_type": type(exc).__name__})
+        request_url = url
+        seen_urls: set[tuple[str, str, int, str]] = set()
+        if pagination is not None:
+            initial = httpx.Request("GET", url, params=request_params or None).url
+            request_url = str(initial)
+            seen_urls.add((target.scheme, target.hostname.lower(), target.port, initial.raw_path.decode("ascii")))
+        page_contents: list[str] = []
+        response_contexts: list[FetchResponseContext] = []
+        records: list[Mapping[str, str | Sequence[str] | None]] | None = [] if self._records is not None else None
+        record_provenance: list[Mapping[str, CSSFieldProvenance | JSONFieldProvenance]] | None = (
+            [] if self._records is not None and self._records.provenance_field is not None else None
+        )
+        total_body_bytes = 0
+        while True:
+            if pagination is not None:
                 if call.request_ref is None or call.response_ref is None:
                     raise FrameworkBugError("AuditedHTTPClient returned a pagination Call with no request_ref/response_ref")
-                body_size = len(response.content)
-                total_body_bytes += body_size
-                if total_body_bytes > self._pagination.max_total_body_bytes:
-                    return TransformResult.error(
-                        {"reason": "pagination_limit_exceeded", "max_body_bytes": self._pagination.max_total_body_bytes}
-                    )
-                if time.monotonic() - pagination_started > self._pagination.max_elapsed_seconds:
-                    return TransformResult.error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"})
-                try:
-                    admitted = admit_response_content(
-                        response,
-                        mode=self._response_mode,
-                        page_format=self._format,
-                        accepted_mime_types=self._accepted_mime_types,
-                        charset_policy=self._charset_policy,
-                        max_decoded_bytes=self._max_decoded_body_bytes,
-                    )
-                except ResponseContentError as exc:
-                    return TransformResult.error({"reason": exc.reason, "error": str(exc), "error_type": exc.code})
-                try:
-                    next_content = extract_content(
-                        admitted.text,
-                        format=self._format,
-                        strip_elements=self._strip_elements,
-                        text_separator=self._text_separator,
-                    )
-                    if self._records is not None:
-                        if page_records is None:
-                            raise FrameworkBugError("Record accumulator missing")
-                        next_records, next_provenance = self._extract_record_rows(admitted.text, admitted.content_type, final_hostname_url)
-                        page_records.extend(next_records)
-                        if self._records.provenance_field is not None:
-                            if record_provenance is None or next_provenance is None:
-                                raise FrameworkBugError("Record provenance accumulator missing")
-                            record_provenance.extend(next_provenance)
-                except (ValueError, UnicodeError, RuntimeError) as exc:
-                    return TransformResult.error(
-                        {"reason": "content_extraction_failed", "error": str(exc), "error_type": type(exc).__name__}
-                    )
-                page_contents.append(next_content)
-                response_contexts.append(_fetch_response_context(response, final_hostname_url))
-                if len(self._aggregate_page_contents(page_contents)) > self._pagination.max_total_content_chars or (
-                    page_records is not None and len(page_records) > self._pagination.max_total_records
-                ):
-                    return TransformResult.error({"reason": "pagination_limit_exceeded", "error": "aggregate output limit exceeded"})
+                # Capture evidence before reading the page verdict. No row error
+                # can discard this page or the pages which led to it.
                 pagination_pages.append(
                     PageProvenance(
                         number=len(pagination_pages) + 1,
-                        request_url=fingerprint_url(next_url),
+                        request_url=fingerprint_url(request_url),
                         final_url=fingerprint_url(final_hostname_url),
                         request_ref=call.request_ref,
                         response_ref=call.response_ref,
-                        body_bytes=body_size,
-                        next_source=next_source,
+                        body_bytes=len(response.content),
+                        next_source=pagination.mode,
+                        stop="not_followed",
+                        link_evidence=page_link_evidence(response, self._audit_policy),
                     )
                 )
-                seen_urls.update((next_url, fingerprint_url(final_hostname_url)))
-            content = self._aggregate_page_contents(page_contents)
-            records = page_records
-            final_resolved_ip = _final_response_ip(response)
+            status_error = _status_error(response.status_code, self._method)
+            if status_error is not None:
+                if (
+                    pagination is not None
+                    and len(pagination_pages) > 1
+                    and time.monotonic() - pagination_started > pagination.max_elapsed_seconds
+                ):
+                    return _page_error(
+                        {"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"},
+                        pagination_pages,
+                        stop="unaccepted_status",
+                    )
+                if status_error.retryable and self._method == "GET":
+                    if pagination_pages:
+                        pagination_pages[-1] = replace(pagination_pages[-1], stop="unaccepted_status")
+                        status_error.pagination_pages = tuple(pagination_pages)
+                    raise status_error
+                return _page_error(
+                    {"reason": "api_error", "error": str(status_error), "error_type": type(status_error).__name__},
+                    pagination_pages,
+                    stop="unaccepted_status",
+                )
+            try:
+                page = self._parsed_content(parse, response, final_hostname_url)
+            except ResponseContentError as exc:
+                reason: TransformErrorReason = {"reason": exc.reason, "error": str(exc)}
+                if exc.reason != "validation_failed":
+                    reason["error_type"] = exc.code
+                if exc.reason == "non_text_content_type":
+                    media = response.headers["content-type"] if "content-type" in response.headers else None
+                    # A guessed character decoding is not evidence of the
+                    # received bytes. Preserve the absent/empty distinction.
+                    if media is None or media.isascii():
+                        reason["content_type"] = media
+                if exc.reason == "body_too_large":
+                    reason["body_size"] = len(response.content)
+                    reason["max_body_bytes"] = self._max_decoded_body_bytes
+                return _page_error(reason, pagination_pages, stop=exc.refusal or exc.malformed or "unaccepted_status")
+
+            outcome = page.outcome
+            content = page.content
+            next_target: HttpTarget | None = None
+            if pagination is not None:
+                # A row-wide budget and a stop on the same page are independent
+                # facts. Preserve the page decision even when the row cannot fit.
+                if isinstance(outcome, NoNext):
+                    pagination_pages[-1] = replace(pagination_pages[-1], stop="no_next")
+                    pagination_stop_reason = "no_next_link"
+                elif isinstance(outcome, Stop):
+                    pagination_pages[-1] = replace(pagination_pages[-1], stop=outcome.reason)
+                else:
+                    # Match by effective origin and exact path plus query.
+                    # Do not initiate DNS until the page and row both fit.
+                    try:
+                        next_target = parse_http_target(outcome.target)
+                        validate_literal_ip_for_ssrf(next_target.hostname, allowed_ranges=self._allowed_ranges)
+                        seen_urls.add(parse_http_target(outcome.base).request_identity)
+                    except SSRFBlockedError as exc:
+                        return _page_error(row_url_policy_refusal(exc), pagination_pages, stop=ResponseRefusedReason.LINK_NOT_ALLOWED)
+                    pagination_pages[-1] = replace(pagination_pages[-1], selected_next_url=outcome.audit_url)
+                    if next_target.request_identity in seen_urls:
+                        pagination_pages[-1] = replace(pagination_pages[-1], stop="cycle")
+                        pagination_stop_reason = "cycle"
+                    elif len(pagination_pages) >= pagination.max_pages:
+                        pagination_pages[-1] = replace(pagination_pages[-1], stop="max_pages")
+                        pagination_stop_reason = "max_pages"
+                total_body_bytes += len(response.content)
+                if total_body_bytes > pagination.max_total_body_bytes:
+                    return _page_error(
+                        {"reason": "pagination_limit_exceeded", "max_body_bytes": pagination.max_total_body_bytes}, pagination_pages
+                    )
+                page_contents.append(content)
+                content = self._aggregate_page_contents(page_contents)
+                record_count = len(records or ()) + len(page.records or ())
+                if len(content) > pagination.max_total_content_chars or record_count > pagination.max_total_records:
+                    return _page_error(
+                        {"reason": "pagination_limit_exceeded", "error": "aggregate output limit exceeded"}, pagination_pages
+                    )
+                if time.monotonic() - pagination_started > pagination.max_elapsed_seconds:
+                    return _page_error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"}, pagination_pages)
+            if isinstance(outcome, Stop):
+                return _page_error(
+                    {"reason": "validation_failed", "error": outcome.message, "code": outcome.reason.value}, pagination_pages
+                )
+            if page.record_source_refusal is not None:
+                return _page_error(
+                    {"reason": "content_extraction_failed", "error_type": "ValueError", "error": page.record_source_refusal},
+                    pagination_pages,
+                )
+            if page.record_link_refusal is not None:
+                return _page_error(page.record_link_refusal.copy(), pagination_pages)
+
+            if records is not None:
+                if page.records is None:
+                    raise FrameworkBugError("Record accumulator missing its page")
+                records.extend(page.records)
+            if record_provenance is not None:
+                if page.provenance is None:
+                    raise FrameworkBugError("Record provenance accumulator missing its page")
+                record_provenance.extend(page.provenance)
+            response_contexts.append(_fetch_response_context(response, final_hostname_url))
+            if pagination is None or pagination_stop_reason is not None:
+                break
+            if next_target is None or not isinstance(outcome, Follow):
+                raise FrameworkBugError("Pagination continued without a selected target")
+            try:
+                safe_next = self._validate_pagination_url(next_target, ctx, request_headers=request_headers)
+            except (SSRFBlockedError, SSRFNetworkError) as exc:
+                return _page_error(row_url_policy_refusal(exc), pagination_pages, stop=ResponseRefusedReason.LINK_NOT_ALLOWED)
+            # The next page shares the remaining budget with the whole walk.
+            remaining = pagination.max_elapsed_seconds - (time.monotonic() - pagination_started)
+            if remaining <= 0:
+                return _page_error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"}, pagination_pages)
+            pagination_pages[-1] = replace(pagination_pages[-1], stop="followed")
+            seen_urls.add(next_target.request_identity)
+            request_url = outcome.url
+            try:
+                with http_deadline_scope(remaining):
+                    parse = ResponseParse(self._admit_content)
+                    response, final_hostname_url, call = self._fetch_url(safe_next, ctx, request_headers=request_headers, parse=parse)
+                    final_resolved_ip = _final_response_ip(response)
+            except HTTPResponseBodyRefused as exc:
+                return _page_error(exc.as_transform_reason(), pagination_pages)
+            except WebScrapeError as exc:
+                if time.monotonic() - pagination_started > pagination.max_elapsed_seconds:
+                    return _page_error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"}, pagination_pages)
+                if exc.retryable:
+                    exc.pagination_pages = tuple(pagination_pages)
+                    raise
+                return _page_error({"reason": "api_error", "error": str(exc), "error_type": type(exc).__name__}, pagination_pages)
 
         # Compute fingerprint
         fingerprint = compute_fingerprint(content, mode=self._fingerprint_mode, responses=response_contexts)
@@ -1738,9 +1729,11 @@ class WebScrapeTransform(BaseTransform):
         output[self._content_field] = content
         output[self._fingerprint_field] = fingerprint
         if records is not None and self._records is not None:
-            output[self._records.field] = records
+            output[self._records.field] = deep_thaw(records)
             if record_provenance is not None and self._records.provenance_field is not None:
-                output[self._records.provenance_field] = record_provenance
+                output[self._records.provenance_field] = [
+                    {field: asdict(evidence) for field, evidence in entry.items()} for entry in record_provenance
+                ]
         output["fetch_status"] = response.status_code
         # Redirects are attacker-influenced and this value is PERSISTED — onto the
         # row and through it into the audit trail — so userinfo and the fragment
@@ -1772,8 +1765,8 @@ class WebScrapeTransform(BaseTransform):
                     "fetch_request_hash": request_hash,
                     "fetch_response_raw_hash": response_raw_hash,
                     "fetch_response_processed_hash": response_processed_hash,
-                    "fetch_content_type": admitted.content_type,
-                    "fetch_charset": admitted.charset,
+                    "fetch_content_type": page.content_type,
+                    "fetch_charset": page.charset,
                     "fetch_decoded_body_bytes": len(response.content),
                     **(
                         {
@@ -1797,41 +1790,76 @@ class WebScrapeTransform(BaseTransform):
         separator = self._text_separator if self._format == "text" else "\n"
         return separator.join(pages)
 
+    def _record_source_refusal(self, url: str, *, before_fetch: bool = False) -> str | None:
+        """Apply the provenance policy to the same URL the extractor would persist."""
+        if before_fetch and self._method != "POST":
+            raise FrameworkBugError("Cannot check record provenance before following redirects")
+        config = self._records
+        if config is None or (type(config) is CSSRecordsConfig and config.provenance_field is None):
+            return None
+        try:
+            if type(config) is JSONRecordsConfig:
+                check_json_source_url(fingerprint_url(url))
+            else:
+                check_css_source_url(fingerprint_url(url))
+        except ValueError as exc:
+            return str(exc)
+        return None
+
     def _extract_record_rows(
         self, text: str, content_type: str, source_url: str
-    ) -> tuple[list[dict[str, str | list[str] | None]], list[dict[str, dict[str, object]]] | None]:
-        """Apply the configured extraction contract to every admitted page."""
+    ) -> tuple[
+        list[dict[str, str | list[str] | None]] | None,
+        list[Mapping[str, CSSFieldProvenance | JSONFieldProvenance]] | None,
+        TransformErrorReason | None,
+    ]:
+        """Return records and provenance, or the first link refusal after validating the page."""
         config = self._records
         if isinstance(config, JSONRecordsConfig):
-            extracted_json = extract_json_records_with_provenance(text, config, source_url=fingerprint_url(source_url))
-            provenance = (
-                [{field: asdict(evidence) for field, evidence in row.items()} for row in extracted_json.provenance]
-                if config.provenance_field is not None
-                else None
-            )
-            return extracted_json.records, provenance
+            extracted_json = _extract_json_records(text, config, source_url=fingerprint_url(source_url))
+            return extracted_json.records, list(extracted_json.provenance) if config.provenance_field is not None else None, None
         if not isinstance(config, CSSRecordsConfig):
             raise FrameworkBugError("Record extraction called without a configured record contract")
         if content_type not in {"text/html", "application/xhtml+xml"}:
-            raise ValueError("CSS records require an HTML response")
+            raise ResponseContentError(
+                "content_extraction_failed",
+                "ValueError",
+                "CSS records require an HTML response",
+                refusal=ResponseRefusedReason.CONTENT_TYPE_NOT_ALLOWED,
+            )
+
+        first_refusal: TransformErrorReason | None = None
 
         def resolve_link(href: str) -> str:
-            return resolve_discovered_href(
-                href, base_url=source_url, allowed_origins=self._allowed_origins, allowed_ranges=self._allowed_ranges
-            )
+            nonlocal first_refusal
+            try:
+                return resolve_discovered_href(
+                    href, base_url=source_url, allowed_origins=self._allowed_origins, allowed_ranges=self._allowed_ranges
+                )
+            except RecordLinkPolicyError as exc:
+                if first_refusal is None:
+                    first_refusal = exc.as_reason()
+                # Keep the required field present while checking the remaining
+                # columns and records. No row from this extraction can escape.
+                return "/"
 
         if config.provenance_field is not None:
-            extracted_css = extract_css_records_with_provenance(
+            extracted_css = _extract_css_records(
                 text, config, self._strip_elements, source_url=fingerprint_url(source_url), url_resolver=resolve_link
             )
-            return extracted_css.to_record_rows(), [
-                {field: dict(evidence) for field, evidence in row.items()} for row in extracted_css.to_provenance_rows()
-            ]
-        return extract_css_records(text, config, self._strip_elements, url_resolver=resolve_link), None
+            rows = extracted_css.to_record_rows()
+            provenance: list[Mapping[str, CSSFieldProvenance | JSONFieldProvenance]] | None = list(extracted_css.provenance)
+        else:
+            rows = extract_css_records(text, config, self._strip_elements, url_resolver=resolve_link)
+            provenance = None
+        if first_refusal is not None:
+            return None, None, first_refusal
+        return rows, provenance, None
 
-    def _validate_pagination_url(self, url: str, ctx: TransformContext, *, request_headers: dict[str, str]) -> SSRFSafeRequest:
+    def _validate_pagination_url(self, target: HttpTarget, ctx: TransformContext, *, request_headers: dict[str, str]) -> SSRFSafeRequest:
         """Admit every discovered GET through the same origin and SSRF gates."""
-        validate_allowed_http_origin(url, self._allowed_origins)
+        url = target.url
+        validate_allowed_http_origin(target, self._allowed_origins)
         session = ctx.call_mode_session
         if session is not None and session.mode in (RunMode.REPLAY, RunMode.VERIFY):
             archived = session.replay_ssrf_request(
@@ -1841,7 +1869,7 @@ class WebScrapeTransform(BaseTransform):
                 current_state_id=ctx.state_id,
                 current_operation_id=None,
             )
-            archived_safe = validate_archived_ssrf_request(url, archived, allowed_ranges=self._allowed_ranges)
+            archived_safe = validate_archived_ssrf_request(target, archived, allowed_ranges=self._allowed_ranges)
             if session.mode is RunMode.REPLAY:
                 return archived_safe
             pre_dns_request = HTTPCallRequest(
@@ -1862,7 +1890,78 @@ class WebScrapeTransform(BaseTransform):
                 current_state_id=ctx.state_id,
                 current_operation_id=None,
             )
-        return validate_url_for_ssrf(url, allowed_ranges=self._allowed_ranges)
+        return validate_url_for_ssrf(target, allowed_ranges=self._allowed_ranges)
+
+    def _admit_pagination(self, response: httpx.Response, final_url: str, admitted: AdmittedResponseContent) -> Outcome:
+        if self._pagination is None:
+            return NoNext()
+        try:
+            return discover_next_url(response, final_url, self._pagination, audit_policy=self._audit_policy, admitted=admitted)
+        except ValueError as exc:
+            raise ResponseContentError("validation_failed", "ValueError", str(exc)) from exc
+
+    def _admit_content(self, response: httpx.Response) -> _ExtractedPage:
+        final_url = response.extensions[LOGICAL_URL_EXTENSION]
+        if type(final_url) is not str:
+            raise FrameworkBugError("HTTP logical URL must be a string")
+        # Provenance policy cannot suppress defects in the delivered page.
+        source_refusal = self._record_source_refusal(final_url)
+        try:
+            admitted = admit_response_content(
+                response,
+                mode=self._response_mode,
+                page_format=self._format,
+                accepted_mime_types=self._accepted_mime_types,
+                charset_policy=self._charset_policy,
+                max_decoded_bytes=self._max_decoded_body_bytes,
+            )
+            try:
+                content = extract_content(
+                    admitted.text, format=self._format, strip_elements=self._strip_elements, text_separator=self._text_separator
+                )
+            except (ValueError, RuntimeError) as exc:
+                raise ResponseContentError("content_extraction_failed", type(exc).__name__, str(exc)) from exc
+
+            records = provenance = None
+            link_refusal = None
+            if self._records is not None:
+                try:
+                    source = final_url if source_refusal is None else _CLASSIFICATION_SOURCE_URL
+                    extracted = self._extract_record_rows(admitted.text, admitted.content_type, source)
+                    if source_refusal is None:
+                        records, provenance, link_refusal = extracted
+                except ResponseContentError:
+                    raise
+                except (ValueError, RuntimeError) as exc:
+                    raise ResponseContentError("content_extraction_failed", type(exc).__name__, str(exc)) from exc
+            outcome = self._admit_pagination(response, final_url, admitted)
+            return _ExtractedPage(
+                content,
+                admitted.content_type,
+                admitted.charset,
+                records,
+                provenance,
+                outcome,
+                record_link_refusal=link_refusal,
+                record_source_refusal=source_refusal,
+            )
+        except ResponseContentError as exc:
+            if exc.refusal is not None:
+                raise ResponseRefusedError(exc.code, reason=exc.refusal) from exc
+            if exc.malformed is None:
+                raise ResponseAdmissionError() from exc
+            raise MalformedResponseError(exc.code, reason=exc.malformed) from exc
+
+    @staticmethod
+    def _parsed_content(parse: ResponseParse[_ExtractedPage], response: httpx.Response, final_url: str) -> _ExtractedPage:
+        # Injected responses can reach the consumer without HTTP classification.
+        response.extensions[LOGICAL_URL_EXTENSION] = final_url
+        try:
+            return parse(response)
+        except (MalformedResponseError, ResponseRefusedError, ResponseAdmissionError) as exc:
+            if isinstance(exc.__cause__, ResponseContentError):
+                raise exc.__cause__ from None
+            raise
 
     def _fetch_url(
         self,
@@ -1873,6 +1972,8 @@ class WebScrapeTransform(BaseTransform):
         request_multipart: tuple[bytes, MultipartMetadata] | None = None,
         request_params: dict[str, str | int | float] | None = None,
         request_headers: dict[str, str] | None = None,
+        *,
+        parse: ResponseParse[_ExtractedPage],
     ) -> tuple[httpx.Response, str, Call]:
         """Fetch URL using SSRF-safe IP pinning with audit recording.
 
@@ -1901,6 +2002,7 @@ class WebScrapeTransform(BaseTransform):
 
         # Create audited client (records to Landscape)
         client = AuditedHTTPClient(
+            audit_policy=self._audit_policy,
             member_token=ctx.require_member_token(),
             work_item=ctx.require_work_item(),
             execution=self._recorder,
@@ -1927,11 +2029,16 @@ class WebScrapeTransform(BaseTransform):
             frozenset({self._auth_header[0].casefold()}) if self._auth_header is not None else frozenset()
         )
 
+        def classify_page(candidate: httpx.Response) -> None:
+            # Page defects raise. Every Stop belongs to the page record and row.
+            parse(candidate)
+
         try:
             if self._method == "POST":
                 response, final_hostname_url, call = client.request_ssrf_safe(
                     "POST",
                     safe_request,
+                    response_classifier=classify_page,
                     headers=headers,
                     fingerprinted_header_names=fingerprinted_header_names,
                     json=request_json,
@@ -1948,6 +2055,7 @@ class WebScrapeTransform(BaseTransform):
                     response, final_hostname_url, call = client.request_ssrf_safe(
                         "GET",
                         safe_request,
+                        response_classifier=classify_page,
                         headers=headers,
                         fingerprinted_header_names=fingerprinted_header_names,
                         params=request_params,
@@ -1958,6 +2066,7 @@ class WebScrapeTransform(BaseTransform):
                 else:
                     response, final_hostname_url, call = client.get_ssrf_safe(
                         safe_request,
+                        response_classifier=classify_page,
                         headers=headers,
                         fingerprinted_header_names=fingerprinted_header_names,
                         follow_redirects=True,
@@ -1965,48 +2074,12 @@ class WebScrapeTransform(BaseTransform):
                         allowed_origins=self._request_allowed_origins,
                     )
 
-            # Check status code and raise appropriate errors
-            if response.status_code == 404:
-                raise NotFoundError("HTTP 404")
-            elif response.status_code == 403:
-                raise ForbiddenError("HTTP 403")
-            elif response.status_code == 401:
-                raise UnauthorizedError("HTTP 401")
-            elif response.status_code == 429:
-                raise RateLimitError("HTTP 429")
-            elif 500 <= response.status_code < 600:
-                raise ServerError(f"HTTP {response.status_code}")
-            elif 300 <= response.status_code < 400:
-                # POST does not follow redirects; GET can still reach this arm
-                # for a response without a usable Location header.
-                if response.status_code == 304:
-                    raise InvalidURLError("HTTP 304 requires archived conditional content; no cache is configured")
-                if self._method == "POST":
-                    raise InvalidURLError(f"Unfollowed POST redirect HTTP {response.status_code}")
-                raise InvalidURLError(f"Unresolved redirect HTTP {response.status_code} (missing or empty Location header)")
-            elif 400 <= response.status_code < 500:
-                # Catch-all for unenumerated 4xx codes (400, 402, 405, 406, 408,
-                # 410, 418, 451, ...). Without this arm the response would be
-                # returned and process() would fingerprint the error-page body as
-                # if it were real content -- corrupting change-detection (B3.9).
-                # 408 Request Timeout is retryable (transient server overload);
-                # all other unenumerated 4xx codes are non-retryable client errors.
-                retryable = response.status_code == 408
-                raise ClientError(f"HTTP {response.status_code}", retryable=retryable)
-
             return response, final_hostname_url, call
 
         except httpx.TimeoutException as e:
             raise NetworkError("Timeout fetching the row's URL") from e
         except httpx.ConnectError as e:
             raise NetworkError("Connection error fetching the row's URL") from e
-        except HTTPResponseBodyTooLargeError as e:
-            # str(e) embeds the raw hop URL — rebuild from structured fields.
-            raise BodyTooLargeError(
-                f"response body {e.body_size} bytes exceeds max_body_bytes {e.max_body_bytes}",
-                body_size=e.body_size,
-                max_body_bytes=e.max_body_bytes,
-            ) from e
         except SSRFBlockedError as e:
             # Redirect hop resolved to a blocked IP — non-retryable security violation
             from elspeth.plugins.transforms.web_scrape_errors import SSRFBlockedError as WSSRFBlockedError

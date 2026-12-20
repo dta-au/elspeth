@@ -241,7 +241,7 @@ class CallAuditRepository:
             llm_client = AuditedLLMClient(recorder, state_id="state-001")
 
             # Both delegate to same recorder - indices coordinate correctly
-            http_client.post(...)  # allocates index 0
+            http_client.post(..., response_classifier=classify_response)  # allocates index 0
             llm_client.query(...)   # allocates index 1 (not 0!)
         """
         # Reservations are keyed by exact copies (see _exact_parent_key).

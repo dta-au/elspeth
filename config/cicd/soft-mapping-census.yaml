@@ -112,6 +112,7 @@ files:
   src/elspeth/contracts/secret_scrub.py:
     Mapping[str, Any]: 1
     dict[str, Any]: 1
+    dict[str, object]: 1
   src/elspeth/contracts/sink_effect_http.py:
     Mapping[str, object]: 1
   src/elspeth/contracts/sink_effects.py:
@@ -320,8 +321,9 @@ files:
   src/elspeth/plugins/infrastructure/clients/power_automate.py:
     Mapping[str, object]: 3
   src/elspeth/plugins/infrastructure/clients/retrieval/azure_search.py:
+    Mapping[str, object]: 1
     boundary: 1
-    dict[str, Any]: 7
+    dict[str, Any]: 6
   src/elspeth/plugins/infrastructure/clients/retrieval/base.py:
     dict[str, Any]: 1
   src/elspeth/plugins/infrastructure/clients/retrieval/types.py:
@@ -451,19 +453,20 @@ files:
     Mapping[str, Any]: 11
     dict[str, Any]: 6
   src/elspeth/plugins/transforms/aws/textract_document_analysis.py:
-    Mapping[str, Any]: 6
+    Mapping[str, Any]: 4
     dict[str, Any]: 2
   src/elspeth/plugins/transforms/aws/textract_inline_analysis.py:
     Mapping[str, Any]: 2
     dict[str, Any]: 2
   src/elspeth/plugins/transforms/aws/textract_result.py:
-    Mapping[str, Any]: 43
+    Mapping[str, Any]: 44
     boundary: 2
-    dict[str, Any]: 19
+    dict[str, Any]: 15
   src/elspeth/plugins/transforms/azure/ai_search.py:
     dict[str, Any]: 2
   src/elspeth/plugins/transforms/azure/analyze_lro.py:
-    Mapping[str, Any]: 6
+    Mapping[str, Any]: 5
+    Mapping[str, object]: 1
     dict[str, Any]: 1
   src/elspeth/plugins/transforms/azure/analyze_result.py:
     Mapping[str, Any]: 2
@@ -477,6 +480,7 @@ files:
   src/elspeth/plugins/transforms/azure/content_understanding.py:
     Mapping[str, Any]: 2
     dict[str, Any]: 2
+    dict[str, object]: 1
   src/elspeth/plugins/transforms/azure/content_understanding_result.py:
     Mapping[str, Any]: 3
     boundary: 1
@@ -484,6 +488,7 @@ files:
   src/elspeth/plugins/transforms/azure/document_intelligence.py:
     Mapping[str, Any]: 2
     dict[str, Any]: 2
+    dict[str, object]: 1
   src/elspeth/plugins/transforms/azure/document_intelligence_result.py:
     Mapping[str, Any]: 2
     boundary: 2
@@ -554,6 +559,7 @@ files:
   src/elspeth/plugins/transforms/llm/multi_query.py:
     dict[str, Any]: 3
   src/elspeth/plugins/transforms/llm/provider.py:
+    Mapping[str, object]: 4
     boundary: 1
     dict[str, Any]: 1
   src/elspeth/plugins/transforms/llm/providers/azure.py:
@@ -561,9 +567,11 @@ files:
   src/elspeth/plugins/transforms/llm/providers/bedrock.py:
     dict[str, Any]: 2
   src/elspeth/plugins/transforms/llm/providers/gateway.py:
-    dict[str, Any]: 8
+    Mapping[str, object]: 2
+    dict[str, Any]: 6
   src/elspeth/plugins/transforms/llm/providers/openrouter.py:
-    dict[str, Any]: 7
+    Mapping[str, object]: 2
+    dict[str, Any]: 5
   src/elspeth/plugins/transforms/llm/templates.py:
     dict[str, Any]: 4
   src/elspeth/plugins/transforms/llm/tracing.py:
@@ -571,8 +579,8 @@ files:
   src/elspeth/plugins/transforms/llm/transform.py:
     Mapping[str, Any]: 2
     boundary: 1
-    dict[str, Any]: 13
-    dict[str, object]: 2
+    dict[str, Any]: 12
+    dict[str, object]: 3
   src/elspeth/plugins/transforms/llm/validation.py:
     dict[str, Any]: 3
   src/elspeth/plugins/transforms/passthrough.py:
@@ -597,7 +605,6 @@ files:
   src/elspeth/plugins/transforms/web_scrape.py:
     Mapping[str, object]: 1
     dict[str, Any]: 2
-    dict[str, object]: 2
   src/elspeth/telemetry/exporters/azure_monitor.py:
     Mapping[str, Any]: 1
     dict[str, Any]: 2
@@ -1065,10 +1072,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 754
-  Mapping[str, object]: 310
+  Mapping[str, Any]: 752
+  Mapping[str, object]: 320
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 961
-  dict[str, object]: 386
+  dict[str, Any]: 951
+  dict[str, object]: 388
   soft: 2420

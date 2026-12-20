@@ -25,6 +25,12 @@ from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.malformed_response import (
+    MalformedResponseError,
+    MalformedResponseReason,
+    ResponseRefusedError,
+    ResponseRefusedReason,
+)
 from elspeth.contracts.security import get_fingerprint_key
 from elspeth.contracts.sink_effect_http import (
     SinkEffectHTTPBindContext,
@@ -36,10 +42,12 @@ from elspeth.contracts.sink_effect_http import (
 from elspeth.core.canonical import stable_hash
 from elspeth.core.security.web import NetworkError, SSRFBlockedError, validate_url_for_ssrf
 from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
-from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, ResponseParse
+from elspeth.plugins.infrastructure.clients.response_text import decode_representation, response_media_type
 from elspeth.plugins.infrastructure.clients.vendor_logging import power_automate_auth_diagnostics
 from elspeth.plugins.infrastructure.power_automate import (
     POWER_AUTOMATE_SCOPE,
+    PowerAutomateJSONLimitError,
     PowerAutomateManagedIdentityAuth,
     PowerAutomateProtocolError,
     PowerAutomateSASAuth,
@@ -79,9 +87,58 @@ class PowerAutomateClientError(RuntimeError):
         self.code = code
 
 
+class _MalformedFlowResponse(MalformedResponseError):
+    """Carry the flow diagnostic through HTTP classification without unwrapping caller errors."""
+
+    def __init__(self, failure: PowerAutomateClientError | PowerAutomateProtocolError, *, reason: MalformedResponseReason) -> None:
+        super().__init__(failure.code, reason=reason)
+        self.failure = failure
+
+
+class _RefusedFlowResponse(ResponseRefusedError):
+    """Carry the flow diagnostic for a local refusal through HTTP classification."""
+
+    def __init__(self, failure: PowerAutomateClientError | PowerAutomateProtocolError, *, reason: ResponseRefusedReason) -> None:
+        super().__init__(failure.code, reason=reason)
+        self.failure = failure
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _AdmittedPowerAutomateToken:
     value: str
+
+
+def require_flow_media(status: int, media: str | None) -> str:
+    if status != 200:
+        raise PowerAutomateClientError("http_status")
+    if media is None or not media.isascii() or media.partition(";")[0].strip(" \t").lower() != "application/json":
+        raise PowerAutomateClientError("media_type")
+    return media
+
+
+def _admit_flow_media(response: httpx.Response) -> str:
+    """Validate the received field before applying the flow's retention policy."""
+    try:
+        declared = response_media_type(response) if response.status_code == 200 else None
+        if declared is not None and declared.essence == "application/json" and declared.params:
+            # Bare JSON is already decoded strictly by the page or receipt parser.
+            decode_representation(response.content, declared, media="json")
+    except MalformedResponseError as exc:
+        if exc.reason is MalformedResponseReason.CONTENT_INVALID:
+            raise _MalformedFlowResponse(PowerAutomateProtocolError("invalid_encoding"), reason=exc.reason) from exc
+        raise _MalformedFlowResponse(PowerAutomateClientError("media_type"), reason=exc.reason) from exc
+    except ResponseRefusedError as exc:
+        raise _RefusedFlowResponse(PowerAutomateClientError("media_type"), reason=exc.reason) from exc
+
+    media = response.headers["content-type"] if declared is not None else None
+    try:
+        return require_flow_media(response.status_code, media)
+    except PowerAutomateClientError as exc:
+        if media is not None and not media.isascii():
+            # Quoted obs-text is legal. Audit retains only a marker, so the
+            # canonical source verifier cannot establish the JSON media type.
+            raise _RefusedFlowResponse(exc, reason=ResponseRefusedReason.CONTENT_TYPE_NOT_ALLOWED) from exc
+        raise _MalformedFlowResponse(exc, reason=MalformedResponseReason.FLOW_HTTP) from exc
 
 
 def _admit_power_automate_token(raw_token: object) -> _AdmittedPowerAutomateToken:
@@ -120,11 +177,8 @@ class PowerAutomateOperationClient:
             raise FrameworkBugError("Power Automate operation requires an operation and guard")
         if call_mode_session is not None and call_mode_session.mode is RunMode.REPLAY:
             raise AuditIntegrityError("Power Automate replay must restore archived source decisions")
-        if (
-            isinstance(config, (PowerAutomateSinkConfig, ArchivedPowerAutomateSinkConfig))
-            and call_mode_session is not None
-            and call_mode_session.mode is not RunMode.LIVE
-        ):
+        sink_config = isinstance(config, (PowerAutomateSinkConfig, ArchivedPowerAutomateSinkConfig))
+        if sink_config and call_mode_session is not None and call_mode_session.mode is not RunMode.LIVE:
             raise AuditIntegrityError("Power Automate sink transport is live-only")
         archived = isinstance(config, (ArchivedPowerAutomateSourceConfig, ArchivedPowerAutomateSinkConfig))
         if archived and (
@@ -139,6 +193,7 @@ class PowerAutomateOperationClient:
         if credential is not None and type(credential) is not DeferredPowerAutomateCredential:
             raise TypeError("Power Automate credential must be a nominal deferred locator")
         self._config = config.model_copy()
+        self._response_reason = MalformedResponseReason.FLOW_EFFECT if sink_config else MalformedResponseReason.FLOW_PAGE
         self._recorder = recorder
         self._run_id = run_id
         self._operation_id = operation_id
@@ -274,7 +329,9 @@ class PowerAutomateOperationClient:
         assert token is not None
         return f"Bearer {token.value}"
 
-    def post_json(self, body: Mapping[str, object]) -> SinkEffectHTTPPostResponse:
+    def post_json(self, body: Mapping[str, object], *, parse_response: Callable[[bytes], object]) -> SinkEffectHTTPPostResponse:
+        if not callable(parse_response):
+            raise TypeError("parse_response must be callable")
         if self._closed:
             raise PowerAutomateClientError("client_closed")
         self._guard()
@@ -324,9 +381,27 @@ class PowerAutomateOperationClient:
                 semantic_managed_identity_verify=not sas and self._session is not None and self._session.mode is RunMode.VERIFY,
                 audit_policy=HTTPAuditPolicy.POWER_AUTOMATE_V1,
             )
+
+        def admit(candidate: httpx.Response) -> tuple[str, object]:
+            media = _admit_flow_media(candidate)
+            try:
+                return media, parse_response(candidate.content)
+            except PowerAutomateJSONLimitError as exc:
+                raise _RefusedFlowResponse(PowerAutomateProtocolError(exc.code), reason=ResponseRefusedReason.JSON_LIMIT) from exc
+            except PowerAutomateProtocolError as exc:
+                if exc.code == "invalid_encoding":
+                    reason = MalformedResponseReason.CONTENT_INVALID
+                elif exc.code in ("invalid_json", "non_finite"):
+                    reason = MalformedResponseReason.INVALID_JSON
+                else:
+                    reason = self._response_reason
+                raise _MalformedFlowResponse(exc, reason=reason) from exc
+
+        parse = ResponseParse(admit)
         response, _, call = self._http.request_ssrf_safe(
             "POST",
             safe_request,
+            response_classifier=parse.classify,
             headers=headers,
             json=detached,
             follow_redirects=False,
@@ -334,15 +409,14 @@ class PowerAutomateOperationClient:
             before_send=self._guard,
         )
         self._guard()
-        if response.status_code != 200:
-            raise PowerAutomateClientError("http_status")
-        content_type = response.headers.get("content-type")
-        if content_type is None or content_type.split(";", 1)[0].strip().casefold() != "application/json":
-            raise PowerAutomateClientError("media_type")
+        try:
+            content_type, parsed = parse(response)
+        except (_MalformedFlowResponse, _RefusedFlowResponse) as exc:
+            raise exc.failure from None
         if call.request_ref is None or call.response_ref is None:
             raise AuditIntegrityError("Power Automate response has no durable audited payload references")
         return SinkEffectHTTPPostResponse(
-            response.status_code, content_type, response.content, call.call_id, call.request_ref, call.response_ref
+            response.status_code, content_type, response.content, call.call_id, call.request_ref, call.response_ref, parsed
         )
 
     def close(self) -> None:
@@ -382,7 +456,7 @@ class _PowerAutomateHTTPPost(SinkEffectHTTPPost):
             before_send=self._context.before_send,
             rate_limit_registry=self._context.rate_limit_registry,
         ) as client:
-            return client.post_json(request.json_body)
+            return client.post_json(request.json_body, parse_response=request.parse_response)
 
 
 class PowerAutomateHTTPPostFactory(SinkEffectHTTPPostFactory):

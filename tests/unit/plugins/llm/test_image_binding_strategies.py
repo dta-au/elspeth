@@ -17,6 +17,7 @@ from types import MappingProxyType
 from typing import Any
 
 from elspeth.contracts.chat_parts import ChatMessage, ImagePart, TextPart, parts_hash
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.payload_store import PayloadNotFoundError
@@ -84,6 +85,7 @@ class FakeProvider:
         max_tokens: int | None,
         audit_parent: Any,
         response_format: dict[str, Any] | None = None,
+        completion_check: CompletionCheck | None = None,
     ) -> LLMQueryResult:
         self.calls.append(
             {

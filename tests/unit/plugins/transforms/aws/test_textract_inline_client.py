@@ -133,6 +133,7 @@ def _client(
 def _analyze(client: TextractInlineClient, **overrides: Any):
     arguments: dict[str, Any] = {
         "document_bytes": _PNG_BYTES,
+        "max_blocks": 100_000,
         "document_sha256": _PNG_SHA256,
         "document_format": "png",
         "feature_types": ("TABLES", "FORMS"),
@@ -370,3 +371,33 @@ def test_analyze_document_request_matches_the_service_model() -> None:
     assert execution.calls[0]["status"] is CallStatus.SUCCESS
     assert cast(Any, sdk).meta.config.read_timeout == 120.0
     assert cast(Any, sdk).meta.config.connect_timeout == 10
+
+
+@pytest.mark.parametrize(
+    ("max_blocks", "reason", "diagnostic"), [(1, "result.limit_exceeded", "result_validation"), (2, "result.multiple_pages", "page_count")]
+)
+def test_inline_policy_refusal_preserves_row_diagnostic(max_blocks: int, reason: str, diagnostic: str) -> None:
+    import json
+
+    from tests.unit.plugins.clients.test_http import recorded_row
+
+    response = _analyze_response()
+    response["DocumentMetadata"]["Pages"] = 2
+    response["Blocks"].append({"BlockType": "PAGE", "Id": "page-2", "Page": 2})
+    with recorded_row() as (ctx, factory):
+        client = TextractInlineClient(
+            execution=factory.execution,
+            state_id="state-1",
+            run_id=ctx.run_id,
+            member_token=ctx.require_member_token(),
+            work_item=ctx.require_work_item(),
+            region="ap-southeast-2",
+            sdk_client=FakeSyncSDK(analyze_response=response),
+            max_response_bytes=100000,
+            telemetry_emit=lambda _event: None,
+        )
+        result = _analyze(client, max_blocks=max_blocks)
+        assert result.verdict.row_error["error_type"] == diagnostic
+        [call] = factory.execution.get_all_calls_for_run(ctx.run_id)
+        assert call.status is CallStatus.ERROR and call.error_json is not None
+        assert json.loads(call.error_json) == {"type": "response_refused", "reason": reason, "retryable": False}

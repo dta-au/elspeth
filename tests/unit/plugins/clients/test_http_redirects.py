@@ -10,7 +10,8 @@ Verifies that:
 import base64
 import socket
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -21,11 +22,13 @@ import pytest
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.call_data import HTTPCallResponse
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.security import web as web_security
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients import http as http_client_module
-from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyTooLargeError
+from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused
+from tests.fixtures.factories import accept_http_response
 from tests.fixtures.mock_audit import mock_audit_authority
 
 
@@ -49,7 +52,9 @@ class FakeHTTPXClient:
     def queue_get(self, *results: httpx.Response | BaseException) -> None:
         self.get_results.extend(results)
 
-    def get(self, url: str, **kwargs: Any) -> httpx.Response:
+    @contextmanager
+    def stream(self, method: str, url: str, **kwargs: Any) -> Iterator[httpx.Response]:
+        assert method == "GET"
         self.get_calls.append(RecordedGetCall(url=url, kwargs=kwargs))
         if not self.get_results:
             raise AssertionError(f"No queued fake HTTP GET result for {url}")
@@ -57,7 +62,10 @@ class FakeHTTPXClient:
         result = self.get_results.pop(0)
         if isinstance(result, BaseException):
             raise result
-        return result
+        try:
+            yield result
+        finally:
+            result.close()
 
     def __enter__(self) -> "FakeHTTPXClient":
         return self
@@ -182,7 +190,8 @@ def _make_ssrf_request(url: str, ip: str = "93.184.216.34") -> SSRFSafeRequest:
     )
 
 
-def test_successful_redirect_archives_complete_hop_for_replay(ssrf_validator, http_client):
+@pytest.mark.parametrize("malformed_final", [False, True], ids=["usable-final", "malformed-final"])
+def test_successful_redirect_archives_complete_hop_for_replay(ssrf_validator, http_client, malformed_final):
     initial_request = _make_ssrf_request("https://example.com/start")
     redirect_response = _make_redirect_response("/end", url="https://93.184.216.34/start")
     final_response = httpx.Response(
@@ -193,12 +202,21 @@ def test_successful_redirect_archives_complete_hop_for_replay(ssrf_validator, ht
     )
     ssrf_validator.queue(_make_ssrf_request("https://example.com/end"))
     http_client._test_ephemeral_client.queue_get(redirect_response, final_response)
+    classified: list[httpx.Response] = []
 
-    response, final_url, _call = http_client.get_ssrf_safe(initial_request, follow_redirects=True)
+    def classify(response: httpx.Response) -> MalformedResponseReason | None:
+        classified.append(response)
+        return MalformedResponseReason.INVALID_JSON if malformed_final else None
+
+    response, final_url, _call = http_client.get_ssrf_safe(initial_request, response_classifier=classify, follow_redirects=True)
 
     assert response.content == b"final bytes"
     assert final_url == "https://example.com/end"
+    assert len(classified) == 1 and classified[0] is response
+    hop = next(item for item in http_client._execution.calls if item["call_type"] is CallType.HTTP_REDIRECT)
+    assert hop["status"] is CallStatus.SUCCESS
     parent = next(item for item in http_client._execution.calls if item["call_type"] is CallType.HTTP)
+    assert parent["status"] is (CallStatus.ERROR if malformed_final else CallStatus.SUCCESS)
     archive = parent["response_data"].to_dict()["transport"]
     assert archive["request_url"] == "https://93.184.216.34/end"
     assert archive["logical_url"] == "https://example.com/end"
@@ -231,7 +249,9 @@ def test_redirect_limiter_wait_uses_remaining_deadline_and_records_refusal(ssrf_
     monkeypatch.setattr(http_client, "_acquire_rate_limit", refuse)
     monkeypatch.setattr(http_client, "_send_ssrf_safe_request", first_response)
     with pytest.raises(Exception) as caught:
-        http_client.request_ssrf_safe("GET", _make_ssrf_request("https://example.com/start"), follow_redirects=True)
+        http_client.request_ssrf_safe(
+            "GET", _make_ssrf_request("https://example.com/start"), response_classifier=accept_http_response, follow_redirects=True
+        )
     assert isinstance(caught.value, httpx.ConnectTimeout), type(caught.value).__name__
     assert waits[0] == 0.2
     assert initial_dispatches == ["start"]
@@ -268,7 +288,9 @@ def test_redirect_dns_uses_remaining_request_budget_and_records_one_refusal(http
     monkeypatch.setattr(socket, "getaddrinfo", slow_resolver)
     started = time.monotonic()
     with pytest.raises(httpx.ConnectTimeout):
-        http_client.request_ssrf_safe("GET", _make_ssrf_request("https://example.com/start"), follow_redirects=True)
+        http_client.request_ssrf_safe(
+            "GET", _make_ssrf_request("https://example.com/start"), response_classifier=accept_http_response, follow_redirects=True
+        )
     assert time.monotonic() - started < 0.2
     redirects = [call for call in http_client._execution.calls if call["call_type"] is CallType.HTTP_REDIRECT]
     assert len(redirects) == 1
@@ -638,11 +660,13 @@ class TestBug4_7_FailedHopRecordsAuditTrail:
         assert isinstance(call_kwargs["latency_ms"], float)
         assert call_kwargs["latency_ms"] >= 0
 
+    @pytest.mark.parametrize("size_limit", [False, True], ids=["connection", "size-limit"])
     def test_failed_hop_audit_sanitizes_connection_url_without_changing_raised_error(
         self,
         ssrf_validator: FakeSSRFValidator,
         http_client: AuditedHTTPClient,
         monkeypatch: pytest.MonkeyPatch,
+        size_limit: bool,
     ) -> None:
         """IP-pinned redirect errors retain diagnostics without raw query credentials."""
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key-for-http-error-audit")
@@ -657,17 +681,21 @@ class TestBug4_7_FailedHopRecordsAuditTrail:
             status_code=200,
             headers={},
             body_size=6,
-            body={"_truncated": True, "_reason": "body_too_large"},
+            body={"_truncated": True, "_reason": "response.size_limit"},
         )
-        failure = HTTPResponseBodyTooLargeError(
-            url=redirect_request.connection_url,
-            body_size=6,
-            max_body_bytes=5,
-            response_payload=response_payload,
+        failure = (
+            HTTPResponseBodyRefused(
+                reason=ResponseRefusedReason.SIZE_LIMIT,
+                body_size=6,
+                max_body_bytes=5,
+                response_payload=response_payload,
+            )
+            if size_limit
+            else httpx.ConnectError(f"Connection failed for {redirect_request.connection_url}")
         )
         http_client._test_ephemeral_client.queue_get(failure)
 
-        with pytest.raises(HTTPResponseBodyTooLargeError) as exc_info:
+        with pytest.raises(type(failure)) as exc_info:
             http_client._follow_redirects_safe(
                 response=redirect_response,
                 max_redirects=5,
@@ -678,11 +706,16 @@ class TestBug4_7_FailedHopRecordsAuditTrail:
 
         assert exc_info.value is failure
         assert len(http_client._execution.calls) == 1
-        recorded_message = http_client._execution.calls[0]["error"].message
-        assert "response body 6 bytes exceeds max_response_body_bytes 5" in recorded_message
-        assert "198.51.100.10:443/huge" in recorded_message
-        assert "view=summary" in recorded_message
-        assert "token=" in recorded_message
+        hop = http_client._execution.calls[0]
+        recorded_message = hop["error"].message
+        if size_limit:
+            assert recorded_message == "response.size_limit"
+            assert hop["error"].reason is ResponseRefusedReason.SIZE_LIMIT
+            assert hop["response_data"] == response_payload
+        else:
+            assert "198.51.100.10:443/huge" in recorded_message
+            assert "view=summary" in recorded_message
+            assert "token=" in recorded_message
         assert "HOP_SECRET" not in recorded_message
         assert "HOP_FRAGMENT" not in recorded_message
 
@@ -706,7 +739,7 @@ class TestRedirectValidationFailuresPreserveEvidence:
         http_client._test_ephemeral_client.queue_get(redirect_response)
 
         with pytest.raises(SSRFBlockedError, match="blocked redirect"):
-            http_client.get_ssrf_safe(initial_request, follow_redirects=True)
+            http_client.get_ssrf_safe(initial_request, response_classifier=accept_http_response, follow_redirects=True)
 
         calls = http_client._execution.calls
         assert len(calls) == 2

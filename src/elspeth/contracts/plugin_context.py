@@ -20,11 +20,12 @@ from typing import TYPE_CHECKING, Any
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.call_governance import LLMCallGovernance
+from elspeth.contracts.config.runtime import RuntimeRetryConfig
 from elspeth.contracts.contexts import RateLimitRegistryProtocol
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallType as CallTypeEnum
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.errors import FrameworkBugError, RejectedAttempt
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.node_state_context import AggregationBatchContext
@@ -167,6 +168,9 @@ class PluginContext:
     # This allows templates using {{ row["Original Header"] }} to resolve correctly.
     contract: SchemaContract | None = field(default=None)
 
+    max_attempts: int = RuntimeRetryConfig.default().max_attempts
+    rejected_attempts: tuple[RejectedAttempt, ...] = ()
+
     # === State & Call Recording ===
     # Set by executor to enable transforms to record external calls
     # Exactly one of state_id or operation_id should be set when recording calls
@@ -214,6 +218,8 @@ class PluginContext:
         call_mode_session: CallModeSession | None = None,
         audited_sources: Mapping[str, object] | None = None,
         verified_sources: Mapping[str, tuple[SourceRow, ...]] | None = None,
+        max_attempts: int = RuntimeRetryConfig.default().max_attempts,
+        rejected_attempts: tuple[RejectedAttempt, ...] = (),
     ) -> None:
         if config is not None and _config is not None:
             raise TypeError("PluginContext accepts either config or _config, not both")
@@ -264,6 +270,8 @@ class PluginContext:
         self.batch_token_ids = batch_token_ids
         self.aggregation_batch = aggregation_batch
         self.contract = contract
+        self.max_attempts = max_attempts
+        self.rejected_attempts = rejected_attempts
         self.state_id = state_id
         self.operation_id = operation_id
         self.telemetry_emit = telemetry_emit if telemetry_emit is not None else (lambda event: None)
@@ -292,6 +300,8 @@ class PluginContext:
             batch_token_ids=self.batch_token_ids,
             aggregation_batch=self.aggregation_batch,
             contract=contract,
+            max_attempts=self.max_attempts,
+            rejected_attempts=self.rejected_attempts,
             state_id=self.state_id,
             operation_id=self.operation_id,
             telemetry_emit=self.telemetry_emit,

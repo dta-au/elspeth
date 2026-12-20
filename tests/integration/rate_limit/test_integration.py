@@ -9,6 +9,7 @@ Migrated from tests/integration/test_rate_limit_integration.py
 
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -29,6 +30,7 @@ from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import make_landscape_db
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
@@ -88,13 +90,12 @@ class FakeCallRecorder:
         self._next_index += 1
         return call_index
 
-    def record_call(self, *args: Any, **kwargs: Any) -> object:
+    def record_call(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
         self.calls.append({"args": args, **kwargs})
-        return object()
+        return SimpleNamespace(call_id=kwargs.get("call_id") or f"call-{len(self.calls)}")
 
-    def record_operation_call(self, *args: Any, **kwargs: Any) -> object:
-        self.calls.append({"args": args, **kwargs})
-        return object()
+    def record_operation_call(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
+        return self.record_call(*args, **kwargs)
 
 
 @dataclass(slots=True)
@@ -160,22 +161,6 @@ class FakeOpenAIChat:
 class FakeOpenAIClient:
     def __init__(self, response: FakeLLMResponse) -> None:
         self.chat = FakeOpenAIChat(response)
-
-
-class FakeHTTPXClient:
-    response: httpx.Response | None = None
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self.init_args = args
-        self.init_kwargs = kwargs
-
-    def post(self, url: str, **kwargs: Any) -> httpx.Response:
-        if self.response is None:
-            raise AssertionError("FakeHTTPXClient.response must be set before use")
-        return self.response
-
-    def close(self) -> None:
-        pass
 
 
 class TestRateLimitRegistryInOrchestrator:
@@ -429,7 +414,7 @@ class TestAuditedClientRateLimiting:
             )
 
             # Make a call
-            client.chat_completion(
+            first = client.chat_completion(
                 model="gpt-4",
                 messages=[ChatMessage(role="user", content="Hello")],
             )
@@ -438,13 +423,14 @@ class TestAuditedClientRateLimiting:
             assert acquire_call_count == 1, "limiter.acquire() should be called before LLM call"
 
             # Make another call
-            client.chat_completion(
+            second = client.chat_completion(
                 model="gpt-4",
                 messages=[ChatMessage(role="user", content="World")],
             )
 
             # Verify acquire called again
             assert acquire_call_count == 2, "limiter.acquire() should be called for each LLM call"
+            assert (first.call_id, second.call_id) == ("call-1", "call-2")
         finally:
             registry.close()
 
@@ -469,14 +455,20 @@ class TestAuditedClientRateLimiting:
 
             limiter.acquire = counting_acquire  # type: ignore[method-assign]
 
+            def transport(request: httpx.Request) -> httpx.Response:
+                assert acquire_call_count == 1
+                assert request.method == "POST"
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    stream=httpx.ByteStream(b'{"result":"ok"}'),
+                )
+
+            def local_client(*, timeout: float) -> httpx.Client:
+                return httpx.Client(transport=httpx.MockTransport(transport), timeout=timeout)
+
             fake_recorder = FakeCallRecorder()
-            FakeHTTPXClient.response = httpx.Response(
-                status_code=200,
-                headers={"content-type": "application/json"},
-                json={"result": "ok"},
-                request=httpx.Request("POST", "https://api.example.com/v1/test"),
-            )
-            monkeypatch.setattr(httpx, "Client", FakeHTTPXClient)
+            monkeypatch.setattr("elspeth.plugins.infrastructure.clients.http.deadline_bound_client", local_client)
 
             # Create audited client WITH limiter
             client = AuditedHTTPClient(
@@ -489,8 +481,11 @@ class TestAuditedClientRateLimiting:
                 limiter=limiter,
             )
 
-            # Make a call
-            client.post("https://api.example.com/v1/test", json={"data": "value"})
+            try:
+                response = client.post("https://api.example.com/v1/test", response_classifier=accept_http_response, json={"data": "value"})
+            finally:
+                client.close()
+            assert response.json() == {"result": "ok"}
 
             # Verify limiter.acquire() was called
             assert acquire_call_count == 1, "limiter.acquire() should be called before HTTP call"

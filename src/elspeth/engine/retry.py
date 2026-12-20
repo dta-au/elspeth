@@ -22,6 +22,7 @@ Configuration:
 
 import time
 from collections.abc import Callable
+from copy import copy
 from threading import Event
 from typing import TypeVar
 
@@ -36,7 +37,8 @@ from tenacity import (
 )
 
 from elspeth.contracts.config import RuntimeRetryProtocol
-from elspeth.contracts.errors import MaxRetriesExceeded
+from elspeth.contracts.errors import MaxRetriesExceeded, RuntimePreflightFailedError
+from elspeth.contracts.generation import MalformedGenerationError
 from elspeth.engine.admission import WorkAdmissionRefused, admit_work
 
 T = TypeVar("T")
@@ -61,6 +63,10 @@ class RetryManager:
             config: Retry configuration (must implement RuntimeRetryProtocol)
         """
         self._config = config
+
+    @property
+    def max_attempts(self) -> int:
+        return self._config.max_attempts
 
     def execute_with_retry(
         self,
@@ -99,6 +105,8 @@ class RetryManager:
                 raise RetryShutdownRequestedError(f"shutdown requested {when}") from last_error
 
         def interruptible_sleep(seconds: float) -> None:
+            if seconds == 0:
+                return
             if shutdown_event is None:
                 time.sleep(seconds)
                 return
@@ -116,16 +124,34 @@ class RetryManager:
                     # Convert tenacity's 1-based attempt_number to 0-based for audit convention
                     on_retry(retry_state.attempt_number - 1, exc)
 
+        capacity_wait = wait_exponential_jitter(
+            initial=self._config.base_delay,
+            max=self._config.max_delay,
+            exp_base=self._config.exponential_base,
+            jitter=self._config.jitter,
+        )
+        generation_rejections = 0
+
+        def retry_wait(state: RetryCallState) -> float:
+            nonlocal generation_rejections
+            error = state.outcome.exception() if state.outcome else None
+            if isinstance(error, RuntimePreflightFailedError):
+                error = error.cause
+            if isinstance(error, MalformedGenerationError):
+                generation_rejections += 1
+                return 0.0
+            if generation_rejections:
+                # Adjust only the wait strategy's view. Tenacity's stop rule
+                # and audit callbacks still count every dispatch.
+                state = copy(state)
+                state.attempt_number -= generation_rejections
+            return capacity_wait(state)
+
         try:
             for attempt_state in Retrying(
                 sleep=interruptible_sleep,
                 stop=stop_after_attempt(self._config.max_attempts),
-                wait=wait_exponential_jitter(
-                    initial=self._config.base_delay,
-                    max=self._config.max_delay,
-                    exp_base=self._config.exponential_base,
-                    jitter=self._config.jitter,
-                ),
+                wait=retry_wait,
                 retry=retry_if_not_exception_type(InterruptedError) & retry_if_exception(is_retryable),
                 reraise=False,  # We catch RetryError and convert to MaxRetriesExceeded
                 before_sleep=before_sleep_handler if on_retry else None,

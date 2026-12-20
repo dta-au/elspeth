@@ -102,7 +102,7 @@ def record_transform_error_with_routing(
     row: "dict[str, Any] | PipelineRow",
     error_details: "TransformErrorReason",
     on_error: str,
-) -> None:
+) -> "TransformErrorReason":
     """Record a transform error + its DIVERT routing_event (audit trail).
 
     Shared, sequencing-agnostic error-audit routine (elspeth-aeb0a8f756):
@@ -115,6 +115,8 @@ def record_transform_error_with_routing(
     ``row`` accepts a plain dict or a PipelineRow: canonicalization
     normalizes PipelineRow via ``.to_dict()``, so the persisted row_hash /
     row_data_json are identical either way.
+
+    Return the scrubbed reason so callers can route the same evidence they recorded.
     """
     node_id = transform.node_id
     if node_id is None:
@@ -165,6 +167,7 @@ def record_transform_error_with_routing(
             mode=RoutingMode.DIVERT,
             reason=scrubbed_error_details,
         )
+    return scrubbed_error_details
 
 
 class TransformExecutor:
@@ -986,6 +989,13 @@ class TransformExecutor:
                 # validation. Runs BEFORE output hashing below so declaration
                 # violations keep attribution over canonicalization failures.
                 if result.status == "success":
+                    # A batch worker received its own context. Carry its
+                    # rejected calls back before a later output check can
+                    # replace the accepted result with a routed violation.
+                    if result.success_reason is not None and "metadata" in result.success_reason:
+                        metadata = result.success_reason["metadata"]
+                        if "rejected_attempts" in metadata:
+                            ctx.rejected_attempts = tuple(metadata["rejected_attempts"])
                     self._verify_success_emissions(
                         result=result,
                         transform=transform,

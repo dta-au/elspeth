@@ -32,9 +32,10 @@ from elspeth.contracts import Determinism, RunMode, TransformErrorReason, Transf
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage, ContentPart, ImagePart, TextPart, parts_hash
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.errors import FrameworkBugError, RuntimePreflightFailedError
+from elspeth.contracts.errors import FrameworkBugError, RejectedAttempt, RuntimePreflightFailedError
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance, PluginAssistanceExample
@@ -49,11 +50,17 @@ from elspeth.core.llm_provider_validation import LLM_PROVIDER_NAMES
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
 from elspeth.plugins.infrastructure.batching.mixin import DEFAULT_BATCH_WAIT_TIMEOUT_SECONDS
-from elspeth.plugins.infrastructure.clients.llm import ContextLengthError, LLMClientError
+from elspeth.plugins.infrastructure.clients.llm import ContextLengthError, EmptyCompletionError, LLMClientError, MalformedGenerationError
 from elspeth.plugins.infrastructure.pooling import PooledExecutor, RowContext
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
-from elspeth.plugins.infrastructure.templates import RowProjection, TemplateError, TemplateRow, declared_row_projection
+from elspeth.plugins.infrastructure.templates import (
+    RowProjection,
+    TemplateError,
+    TemplateRow,
+    TemplateWorkerLostError,
+    declared_row_projection,
+)
 from elspeth.plugins.transforms.llm import (
     _OUTPUT_FIELD_TYPE_TO_SCHEMA,
     _build_augmented_output_schema,
@@ -77,13 +84,14 @@ from elspeth.plugins.transforms.llm.provider import (
     LLMQueryResult,
     ParsedFinishReason,
     UnrecognizedFinishReason,
+    check_generation_finish,
     classify_finish_reason_failure,
 )
 from elspeth.plugins.transforms.llm.providers.azure import AzureLLMProvider, AzureOpenAIConfig, _configure_azure_monitor
 from elspeth.plugins.transforms.llm.providers.bedrock import BedrockConfig, BedrockLLMProvider
 from elspeth.plugins.transforms.llm.providers.gateway import GatewayConfig, GatewayLLMProvider
 from elspeth.plugins.transforms.llm.providers.openrouter import OpenRouterConfig, OpenRouterLLMProvider
-from elspeth.plugins.transforms.llm.templates import PromptTemplate
+from elspeth.plugins.transforms.llm.templates import PromptTemplate, RenderedPrompt
 from elspeth.plugins.transforms.llm.tracing import AzureAITracingConfig, TracingConfig, parse_tracing_config
 from elspeth.plugins.transforms.llm.validation import (
     build_structured_response_directive,
@@ -189,6 +197,64 @@ def _blank_required_input_result(
                 },
                 retryable=False,
             )
+    return None
+
+
+def _record_rejections(result: TransformResult, rejected: Sequence[RejectedAttempt]) -> TransformResult:
+    """Attach query evidence before the executor persists the row outcome."""
+    if rejected:
+        if result.reason is not None:
+            result.reason["rejected_attempts"] = list(rejected)
+        elif result.success_reason is not None:
+            result.success_reason["metadata"]["rejected_attempts"] = list(rejected)
+    return result
+
+
+@dataclass(slots=True, repr=False)
+class _StructuredCompletion:
+    """Parse a single provider reply once for both the semantic call and the emitted row."""
+
+    output_fields: tuple[OutputFieldConfig, ...]
+    _raw: str | None = field(default=None, init=False)
+    _failure: TransformErrorReason | None = field(default=None, init=False)
+    content: str = field(init=False)
+    extracted: dict[str, str | bool | int | float | None] = field(init=False)
+
+    def __call__(self, content: str) -> TransformErrorReason | None:
+        if self._raw is None:
+            self.content = strip_markdown_fences(content)
+            self.extracted, self._failure = extract_structured_fields(self.content, self.output_fields)
+            self._raw = content
+        elif self._raw != content:
+            raise FrameworkBugError("The provider returned different content from the audited completion")
+        return self._failure
+
+
+def _check_completion(
+    result: LLMQueryResult,
+    check: _StructuredCompletion | None,
+    *,
+    query_name: str | None = None,
+    query_index: int | None = None,
+) -> _FinishReasonError | None:
+    """Honor terminal decisions before evaluating a structured generation for retry."""
+    check_generation_finish(result.finish_reason, structured=check is not None, call_id=result.call_id)
+    terminal = _finish_reason_error(
+        result.finish_reason,
+        query_name=query_name,
+        query_index=query_index,
+        content_length=len(result.content) if query_name is None else None,
+    )
+    if terminal is not None or check is None:
+        return terminal
+    failure = check(result.content)
+    if failure is not None:
+        details = failure.copy()
+        if query_name is not None:
+            details["query_name"] = query_name
+        if query_index is not None:
+            details["query_index"] = query_index
+        raise MalformedGenerationError(failure["reason"], details=details, call_id=result.call_id)
     return None
 
 
@@ -379,6 +445,7 @@ class SingleQueryStrategy:
         trace_parent = LLMAuditParent.for_row(
             state_id=state_id, token_id=token_id, member_token=ctx.require_member_token(), work_item=ctx.require_work_item()
         )
+        completion_check = _StructuredCompletion(self.output_fields) if self.output_fields else None
         start_time = time.monotonic()
         try:
             result = provider.execute_query(
@@ -388,7 +455,9 @@ class SingleQueryStrategy:
                 max_tokens=self.max_tokens,
                 audit_parent=trace_parent,
                 response_format=response_format,
+                completion_check=completion_check,
             )
+            finish_reason_error = _check_completion(result, completion_check)
         except ContextLengthError as e:
             latency_ms = (time.monotonic() - start_time) * 1000
             tracer.record_error(
@@ -417,6 +486,8 @@ class SingleQueryStrategy:
                 extra_metadata=tracer_extra_metadata,
                 system_prompt=tracer_system_prompt,
             )
+            if isinstance(e, EmptyCompletionError) and self.output_fields:
+                raise MalformedGenerationError("response_truncated", call_id=e.call_id) from e
             if e.retryable:
                 raise
             return TransformResult.error(
@@ -427,10 +498,6 @@ class SingleQueryStrategy:
         latency_ms = (time.monotonic() - start_time) * 1000
 
         # 4. Fail closed on provider-signaled terminal finish reasons.
-        finish_reason_error = _finish_reason_error(
-            result.finish_reason,
-            content_length=len(result.content),
-        )
         if finish_reason_error is not None:
             tracer.record_error(
                 parent=trace_parent,
@@ -445,7 +512,7 @@ class SingleQueryStrategy:
             return finish_reason_error.result
 
         # 5. Strip markdown fences
-        content = strip_markdown_fences(result.content)
+        content = completion_check.content if completion_check is not None else strip_markdown_fences(result.content)
 
         # Record success in tracer
         tracer.record_success(
@@ -461,16 +528,11 @@ class SingleQueryStrategy:
         )
 
         # 6. Build output row — operational fields plus any declared
-        # structured fields. LLM response content is Tier 3 — parse and
-        # validate immediately (shared with multi-query mode); extracted
-        # fields land unprefixed, raw content stays in response_field for
-        # audit traceability.
+        # structured fields. Extracted fields land unprefixed and the
+        # original response stays in response_field for audit traceability.
         output = row.to_dict()
-        if self.output_fields:
-            extracted, extraction_error = extract_structured_fields(content, self.output_fields)
-            if extraction_error is not None:
-                return TransformResult.error(extraction_error, retryable=False)
-            output.update(extracted)
+        if completion_check is not None:
+            output.update(completion_check.extracted)
         output[self.response_field] = content
         populate_llm_operational_fields(
             output,
@@ -597,11 +659,22 @@ class MultiQueryStrategy:
             state_id=state_id, token_id=token_id, member_token=ctx.require_member_token(), work_item=ctx.require_work_item()
         )
 
-        if self.executor is not None:
-            return self._execute_parallel(
-                row, state_id, token_id, provider, tracer, shutdown_event, payload_store, audit_parent=audit_parent
-            )
-        return self._execute_sequential(row, state_id, token_id, provider, tracer, shutdown_event, payload_store, audit_parent=audit_parent)
+        # One writer per query. Flatten only after all workers have finished.
+        rejected: list[list[RejectedAttempt]] = [[] for _ in self.query_specs]
+        execute = self._execute_parallel if self.executor is not None else self._execute_sequential
+        result = execute(
+            row,
+            state_id,
+            token_id,
+            provider,
+            tracer,
+            shutdown_event,
+            payload_store,
+            audit_parent=audit_parent,
+            max_attempts=ctx.max_attempts,
+            rejected=rejected,
+        )
+        return _record_rejections(result, [attempt for query in rejected for attempt in query])
 
     @dataclass(frozen=True, slots=True)
     class _QuerySuccess:
@@ -623,31 +696,29 @@ class MultiQueryStrategy:
         def __post_init__(self) -> None:
             freeze_fields(self, "fields", "audit_metadata")
 
-    def _execute_one_query(
+    @dataclass(slots=True, repr=False)
+    class _PreparedQuery:
+        """Row-local request shared by successive dispatches of one query."""
+
+        rendered: RenderedPrompt
+        provider_prompt: str
+        messages: list[ChatMessage]
+        response_format: dict[str, object] | None
+        content_hash: str | None
+        tracer_extra_metadata: dict[str, list[dict[str, str | int | None]]] | None
+
+    def _prepare_query(
         self,
         query_idx: int,
         spec: QuerySpec,
         row: PipelineRow,
-        state_id: str,
-        token_id: str,
-        provider: LLMProvider,
-        tracer: LangfuseTracer,
         shutdown_event: threading.Event | None = None,
         payload_store: PayloadStore | None = None,
         *,
-        audit_parent: LLMAuditParent,
+        max_attempts: int,
         binding_row: PipelineRow | None = None,
-    ) -> _QuerySuccess | TransformResult:
-        """Execute a single query within a multi-query row.
-
-        Returns:
-            _QuerySuccess: Partial output fields on success
-            TransformResult: Error result on failure
-
-        Raises:
-            LLMClientError: Retryable errors propagate to caller for retry
-                handling (PooledExecutor AIMD or sequential error capture).
-        """
+    ) -> _PreparedQuery | TransformResult:
+        """Bind and render once, retrying a lost worker independently of provider attempts."""
         if _shutdown_event_is_set(shutdown_event):
             return _shutdown_requested_result(query_name=spec.name, query_index=query_idx)
 
@@ -675,22 +746,41 @@ class MultiQueryStrategy:
         # Render template — contract=None because template_ctx is a synthetic
         # dict (keys are template variable names from input_fields, not source
         # column names); its source_row is already the projected row.
-        try:
-            rendered = query_template.render_with_metadata(
-                template_ctx,
-                contract=None,
-            )
-        except TemplateError as e:
-            return TransformResult.error(
-                {
-                    "reason": "template_rendering_failed",
-                    "query_name": spec.name,
-                    "query_index": query_idx,
-                    "error": str(e),
-                    "template_hash": query_template.template_hash,
-                },
-                retryable=False,
-            )
+        render_attempt = 0
+        while True:
+            render_attempt += 1
+            try:
+                rendered = query_template.render_with_metadata(template_ctx, contract=None)
+                break
+            except TemplateWorkerLostError as e:
+                # A new worker can render the same inputs. Propagating this
+                # to the row processor would repeat completed siblings.
+                if _shutdown_event_is_set(shutdown_event):
+                    return _shutdown_requested_result(query_name=spec.name, query_index=query_idx)
+                if render_attempt >= max_attempts:
+                    return TransformResult.error(
+                        {
+                            "reason": "retry_exhausted",
+                            "failed_query_name": spec.name,
+                            "failed_query_index": query_idx,
+                            "attempts": render_attempt,
+                            "error_type": type(e).__name__,
+                            "error": str(e),
+                            "template_hash": query_template.template_hash,
+                        },
+                        retryable=False,
+                    )
+            except TemplateError as e:
+                return TransformResult.error(
+                    {
+                        "reason": "template_rendering_failed",
+                        "query_name": spec.name,
+                        "query_index": query_idx,
+                        "error": str(e),
+                        "template_hash": query_template.template_hash,
+                    },
+                    retryable=False,
+                )
 
         # Resolve config-declared image inputs (THEIR DATA — wrap). Resolved
         # from the full row, not the synthetic template_ctx above — image
@@ -708,8 +798,6 @@ class MultiQueryStrategy:
             if isinstance(resolved, TransformResult):
                 return resolved
             image_parts = resolved
-        tracer_extra_metadata: dict[str, Any] | None = {"image_parts": [p.audit_view() for p in image_parts]} if image_parts else None
-
         # Build the provider response constraint and exact prompt sent for
         # this query (shared with single-prompt mode and the LLM source).
         response_format, provider_prompt = build_structured_response_directive(
@@ -731,9 +819,30 @@ class MultiQueryStrategy:
             user_content = (TextPart(text=provider_prompt), *image_parts)
             content_hash = parts_hash(user_content)
         messages.append(ChatMessage(role="user", content=user_content))
-        # Langfuse reconstructs the outbound messages from these separate
-        # values. Match the provider's truthy inclusion rule so an explicitly
-        # empty system prompt is omitted from both records.
+        return self._PreparedQuery(
+            rendered=rendered,
+            provider_prompt=provider_prompt,
+            messages=messages,
+            response_format=response_format,
+            content_hash=content_hash,
+            tracer_extra_metadata={"image_parts": [p.audit_view() for p in image_parts]} if image_parts else None,
+        )
+
+    def _execute_one_query(
+        self,
+        query_idx: int,
+        spec: QuerySpec,
+        request: _PreparedQuery,
+        provider: LLMProvider,
+        tracer: LangfuseTracer,
+        shutdown_event: threading.Event | None,
+        *,
+        audit_parent: LLMAuditParent,
+    ) -> _QuerySuccess | TransformResult:
+        """Dispatch one request. Only provider failures consume its generation or capacity budget."""
+        rendered = request.rendered
+        provider_prompt = request.provider_prompt
+        tracer_extra_metadata = request.tracer_extra_metadata
         tracer_system_prompt = self.system_prompt or None
 
         if _shutdown_event_is_set(shutdown_event):
@@ -743,16 +852,19 @@ class MultiQueryStrategy:
         query_max_tokens = spec.max_tokens or self.max_tokens
 
         trace_parent = audit_parent
+        completion_check = _StructuredCompletion(spec.output_fields) if spec.output_fields else None
         start_time = time.monotonic()
         try:
             result = provider.execute_query(
-                messages,
+                request.messages,
                 model=self.model,
                 temperature=self.temperature,
                 max_tokens=query_max_tokens,
                 audit_parent=trace_parent,
-                response_format=response_format,
+                response_format=request.response_format,
+                completion_check=completion_check,
             )
+            finish_reason_error = _check_completion(result, completion_check, query_name=spec.name, query_index=query_idx)
         except ContextLengthError as e:
             latency_ms = (time.monotonic() - start_time) * 1000
             tracer.record_error(
@@ -786,8 +898,10 @@ class MultiQueryStrategy:
                 extra_metadata=tracer_extra_metadata,
                 system_prompt=tracer_system_prompt,
             )
+            if isinstance(e, EmptyCompletionError) and spec.output_fields:
+                raise MalformedGenerationError("response_truncated", call_id=e.call_id) from e
             if e.retryable:
-                raise  # Pool catches with AIMD; sequential catches and returns error
+                raise
             return TransformResult.error(
                 {
                     "reason": "multi_query_failed",
@@ -801,11 +915,6 @@ class MultiQueryStrategy:
         latency_ms = (time.monotonic() - start_time) * 1000
 
         # Fail closed on provider-signaled terminal finish reasons.
-        finish_reason_error = _finish_reason_error(
-            result.finish_reason,
-            query_name=spec.name,
-            query_index=query_idx,
-        )
         if finish_reason_error is not None:
             tracer.record_error(
                 parent=trace_parent,
@@ -820,7 +929,7 @@ class MultiQueryStrategy:
             return finish_reason_error.result
 
         # Strip fences and store content
-        content = strip_markdown_fences(result.content)
+        content = completion_check.content if completion_check is not None else strip_markdown_fences(result.content)
 
         tracer.record_success(
             parent=trace_parent,
@@ -837,23 +946,11 @@ class MultiQueryStrategy:
         # Build partial output for this query
         partial: dict[str, Any] = {}
 
-        # JSON parsing + field extraction when output_fields configured.
-        # LLM response content is Tier 3 — parse and validate immediately
-        # (shared with single-prompt mode and the LLM source).
-        if spec.output_fields:
-            extracted, extraction_error = extract_structured_fields(content, spec.output_fields)
-            if extraction_error is not None:
-                extraction_error["query_name"] = spec.name
-                extraction_error["query_index"] = query_idx
-                return TransformResult.error(extraction_error, retryable=False)
+        if completion_check is not None:
             # Publish typed fields under the spec's resolved row names.
-            for suffix, value in extracted.items():
+            for suffix, value in completion_check.extracted.items():
                 partial[spec.structured_field_name(suffix)] = value
-            # Also store raw content for audit traceability
-            partial[f"{spec.name}_{self.response_field}"] = content
-        else:
-            # Unstructured: store raw content only
-            partial[f"{spec.name}_{self.response_field}"] = content
+        partial[f"{spec.name}_{self.response_field}"] = content
 
         populate_llm_operational_fields(
             partial,
@@ -870,7 +967,7 @@ class MultiQueryStrategy:
             lookup_hash=rendered.lookup_hash,
             lookup_source=rendered.lookup_source,
             system_prompt_source=self.system_prompt_source,
-            parts_hash=content_hash,
+            parts_hash=request.content_hash,
         )
         # Record finish_reason so audit trail distinguishes None (absent) from
         # STOP (confirmed completion). See Bug elspeth-393d2459aa.
@@ -939,6 +1036,8 @@ class MultiQueryStrategy:
         payload_store: PayloadStore | None = None,
         *,
         audit_parent: LLMAuditParent,
+        max_attempts: int,
+        rejected: list[list[RejectedAttempt]],
     ) -> TransformResult:
         """Execute queries sequentially (pool_size=1 fallback).
 
@@ -963,20 +1062,32 @@ class MultiQueryStrategy:
                 prior_contract = self.apply_declared_output_field_contracts(prior_contract)
                 prior_view = PipelineRow(prior_output, prior_contract)
 
+            attempts = 0
+            generation_failure: TransformErrorReason | None = None
+            result: MultiQueryStrategy._QuerySuccess | TransformResult
+            request = self._prepare_query(
+                query_idx,
+                spec,
+                row,
+                shutdown_event,
+                payload_store,
+                max_attempts=max_attempts,
+                binding_row=prior_view if self.ordered_plan is not None else None,
+            )
             while True:
+                if isinstance(request, TransformResult):
+                    result = request
+                    break
+                attempts += 1
                 try:
                     result = self._execute_one_query(
                         query_idx,
                         spec,
-                        row,
-                        state_id,
-                        token_id,
+                        request,
                         provider,
                         tracer,
                         shutdown_event,
-                        payload_store,
                         audit_parent=audit_parent,
-                        binding_row=prior_view if self.ordered_plan is not None else None,
                     )
                     break  # success or non-retryable error result - exit retry loop
                 except LLMClientError as e:
@@ -993,26 +1104,33 @@ class MultiQueryStrategy:
                             retryable=False,
                         )
 
-                    # Retryable (RateLimit/Server/Network) - apply bounded local retry
+                    if isinstance(e, MalformedGenerationError):
+                        rejected[query_idx].append(e.rejection())
+                        generation_failure = e.exhausted(attempts)
                     if _shutdown_event_is_set(shutdown_event):
                         return self._sequential_retry_shutdown_result(query_idx, spec.name, retry_budget_started_at)
 
-                    now = time.monotonic()
-                    if now >= retry_deadline:
-                        return self._sequential_retry_timeout_result(e, query_idx, spec.name, retry_budget_started_at, query_idx)
+                    # A generation rejection caps the query's total dispatches,
+                    # even if a later retry encounters a capacity error.
+                    capped = generation_failure is not None and attempts >= max_attempts
+                    if not capped and not isinstance(e, MalformedGenerationError):
+                        sleep_seconds = min(retry_delay, retry_deadline - time.monotonic())
+                        if sleep_seconds > 0:
+                            if isinstance(shutdown_event, threading.Event):
+                                if shutdown_event.wait(timeout=sleep_seconds):
+                                    return self._sequential_retry_shutdown_result(query_idx, spec.name, retry_budget_started_at)
+                            else:
+                                time.sleep(sleep_seconds)
+                        retry_delay = min(retry_delay * 2.0, _SEQUENTIAL_RETRY_MAX_DELAY_SECONDS)
 
-                    sleep_seconds = min(retry_delay, retry_deadline - now)
-                    if sleep_seconds > 0:
-                        if isinstance(shutdown_event, threading.Event):
-                            if shutdown_event.wait(timeout=sleep_seconds):
-                                return self._sequential_retry_shutdown_result(query_idx, spec.name, retry_budget_started_at)
-                        else:
-                            time.sleep(sleep_seconds)
-
-                    if time.monotonic() >= retry_deadline:
-                        return self._sequential_retry_timeout_result(e, query_idx, spec.name, retry_budget_started_at, query_idx)
-
-                    retry_delay = min(retry_delay * 2.0, _SEQUENTIAL_RETRY_MAX_DELAY_SECONDS)
+                    if capped or time.monotonic() >= retry_deadline:
+                        if generation_failure is None:
+                            return self._sequential_retry_timeout_result(e, query_idx, spec.name, retry_budget_started_at, query_idx)
+                        generation_failure["attempts"] = attempts
+                        generation_failure["failed_query_name"] = spec.name
+                        generation_failure["failed_query_index"] = query_idx
+                        result = TransformResult.error(generation_failure, retryable=False)
+                        break
 
             # Error from template/JSON/validation/non-retryable LLM
             if isinstance(result, TransformResult):
@@ -1082,6 +1200,8 @@ class MultiQueryStrategy:
         payload_store: PayloadStore | None = None,
         *,
         audit_parent: LLMAuditParent,
+        max_attempts: int,
+        rejected: list[list[RejectedAttempt]],
     ) -> TransformResult:
         """Execute queries in parallel via PooledExecutor with AIMD retry.
 
@@ -1117,24 +1237,45 @@ class MultiQueryStrategy:
                 },
                 state_id=state_id,
                 row_index=i,
+                max_attempts=max_attempts,
             )
             for i, spec in enumerate(self.query_specs)
         ]
 
+        # Each index belongs to one worker across its local retries. Drop
+        # completed requests so images do not live until the last sibling.
+        requests: list[MultiQueryStrategy._PreparedQuery | None] = [None] * len(self.query_specs)
+
         def _process_fn(work: Mapping[str, Any], _work_state_id: str) -> TransformResult:
             """Pool process function — wraps _execute_one_query for pool interface."""
-            result = self._execute_one_query(
-                work["query_idx"],
-                work["spec"],
-                work["original_row"],
-                work["state_id"],
-                work["token_id"],
-                work["provider"],
-                work["tracer"],
-                shutdown_event,
-                work["payload_store"],
-                audit_parent=audit_parent,
-            )
+            index = work["query_idx"]
+            request = requests[index]
+            if request is None:
+                prepared = self._prepare_query(
+                    index,
+                    work["spec"],
+                    work["original_row"],
+                    shutdown_event,
+                    work["payload_store"],
+                    max_attempts=max_attempts,
+                )
+                if isinstance(prepared, TransformResult):
+                    return prepared
+                requests[index] = request = prepared
+            try:
+                result = self._execute_one_query(
+                    index,
+                    work["spec"],
+                    request,
+                    work["provider"],
+                    work["tracer"],
+                    shutdown_event,
+                    audit_parent=audit_parent,
+                )
+            except MalformedGenerationError as error:
+                rejected[index].append(error.rejection())
+                raise
+            requests[index] = None
             if isinstance(result, TransformResult):
                 return result  # Error passthrough
             # Stash audit metadata in side channel before wrapping in TransformResult.
@@ -1275,7 +1416,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9b92d678dd86b84e"
+    source_file_hash: str | None = "sha256:56ad861b64755eda"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -1451,8 +1592,9 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                 max_tokens: int | None,
                 audit_parent: LLMAuditParent,
                 response_format: object | None = None,
+                completion_check: CompletionCheck | None = None,
             ) -> LLMQueryResult:
-                del messages, model, temperature, max_tokens, audit_parent, response_format
+                del messages, model, temperature, max_tokens, audit_parent, response_format, completion_check
                 return LLMQueryResult(
                     content="probe response",
                     usage=TokenUsage.known(1, 1),
@@ -2078,6 +2220,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             tracer=self._tracer,
             payload_store=self._payload_store,
         )
+        _record_rejections(result, ctx.rejected_attempts)
         if result.status == "error" or not self._result_checks:
             return result
         if result.row is None or result.rows is not None:
@@ -2085,6 +2228,8 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
         for check in self._result_checks:
             failure = check.failure_for(result.row)
             if failure is not None:
+                if result.success_reason is not None and "rejected_attempts" in result.success_reason["metadata"]:
+                    failure["rejected_attempts"] = result.success_reason["metadata"]["rejected_attempts"]
                 return TransformResult.error(failure, retryable=False, context_after=result.context_after)
         return result
 

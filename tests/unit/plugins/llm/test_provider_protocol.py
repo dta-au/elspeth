@@ -3,16 +3,21 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import FrozenInstanceError
 from enum import StrEnum
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
+from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.plugins.transforms.llm.provider import (
+    CompletionParser,
     FinishReason,
     FinishReasonFailure,
     LLMAuditParent,
@@ -20,7 +25,6 @@ from elspeth.plugins.transforms.llm.provider import (
     LLMQueryResult,
     UnrecognizedFinishReason,
     classify_finish_reason_failure,
-    observe_http_token_usage,
     parse_finish_reason,
 )
 
@@ -36,7 +40,32 @@ from elspeth.plugins.transforms.llm.provider import (
     ],
 )
 def test_http_usage_observation_retains_only_reported_counters(body: bytes, expected: TokenUsage) -> None:
-    assert observe_http_token_usage(body) == expected
+    parser = CompletionParser()
+    parser.observe_error(httpx.Response(400, content=body))
+    assert parser.usage == expected
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected", "retryable"),
+    [
+        ("NaN", MalformedResponseReason.INVALID_JSON, True),
+        ("1e999", ResponseRefusedReason.JSON_LIMIT, False),
+        ("[]", MalformedResponseReason.COMPLETION_ENVELOPE, True),
+    ],
+)
+def test_transport_and_semantics_share_one_rejected_parse(
+    metadata: str, expected: MalformedResponseReason | ResponseRefusedReason, retryable: bool
+) -> None:
+    parser = CompletionParser()
+    response = httpx.Response(200, text='{"choices":[],"usage":{"completion_tokens":11},"meta":' + metadata + "}")
+    with patch.object(json, "loads", wraps=json.loads) as loads:
+        assert parser.transport.classify(response) is expected
+        with pytest.raises(LLMClientError) as caught:
+            parser.require(response)
+        assert caught.value.retryable is retryable
+        assert isinstance(caught.value, MalformedGenerationError) is retryable
+        assert parser.usage == TokenUsage(completion_tokens=11)
+        assert loads.call_count == 1
 
 
 class _IdentifierEnum(StrEnum):
@@ -151,7 +180,7 @@ def test_finish_reason_classifier_accepts_success_forms(finish_reason: FinishRea
             FinishReasonFailure(
                 reason="unexpected_finish_reason",
                 finish_reason="tool_calls",
-                error_message="Unexpected finish reason: tool_calls",
+                error_message="Unexpected finish reason",
             ),
         ),
         (
@@ -159,7 +188,7 @@ def test_finish_reason_classifier_accepts_success_forms(finish_reason: FinishRea
             FinishReasonFailure(
                 reason="unexpected_finish_reason",
                 finish_reason="safety_filter",
-                error_message="Unexpected finish reason: safety_filter",
+                error_message="Unexpected finish reason",
             ),
         ),
     ],

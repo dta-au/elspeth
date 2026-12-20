@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import ipaddress
-from dataclasses import dataclass
 from ipaddress import IPv4Network, IPv6Network
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal
 
 import httpx
 from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
@@ -17,11 +16,15 @@ from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.malformed_response import (
+    MalformedResponseError,
+    ResponseRefusedError,
+    ResponseRefusedReason,
+)
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
-from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.wire_visible_identity import is_wire_visible_placeholder
 from elspeth.core.security.web import (
     HTTPOrigin,
@@ -36,15 +39,19 @@ from elspeth.core.security.web import (
 )
 from elspeth.core.security.web import NetworkError as SSRFNetworkError
 from elspeth.plugins.infrastructure.base import BaseTransform
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_url
-from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyTooLargeError, HTTPResponseEncodingLimitError
+from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE, fingerprint_headers, fingerprint_url
+from elspeth.plugins.infrastructure.clients.http import (
+    AuditedHTTPClient,
+    HTTPResponseBodyRefused,
+    ResponseParse,
+)
+from elspeth.plugins.infrastructure.clients.response_text import has_no_content, response_media_type
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.transforms.web_scrape_errors import (
     URL_FIELD_MISSING,
     URL_NOT_A_STRING,
-    BodyTooLargeError,
     ClientError,
     ForbiddenError,
     InvalidURLError,
@@ -256,36 +263,10 @@ def _final_response_ip(response: httpx.Response) -> str:
     return final_host
 
 
-@dataclass(frozen=True, slots=True)
-class _ContentType:
-    """The response's content-type header, parsed once at the HTTP boundary.
-
-    ``raw`` preserves absence as ``None`` so routed error metadata reports a
-    missing header as missing rather than as an externally supplied empty
-    string; ``normalized`` is the bare media type the allow-list decision uses.
-    """
-
-    raw: str | None
-    normalized: str
-
-
-@trust_boundary(
-    tier=3,
-    source="HTTP response headers returned by an external server via httpx",
-    source_param="response",
-    suppresses=("R1",),
-    invariant=(
-        "parses the content-type header into an owned _ContentType; an absent "
-        "header is preserved as raw=None and normalizes to the empty string, "
-        "which cannot match any configured allowed content type and so surfaces "
-        "as the row's unsupported_content_type error — never raises, never "
-        "fabricates a type"
-    ),
-    non_raising=True,
-)
-def _parse_content_type(response: httpx.Response) -> _ContentType:
-    raw = cast("str | None", response.headers.get("content-type"))
-    return _ContentType(raw=raw, normalized="" if raw is None else raw.split(";", 1)[0].strip().lower())
+class _DisallowedContentType(ResponseRefusedError):
+    def __init__(self, content_type: str | None) -> None:
+        super().__init__("Content type not allowed", reason=ResponseRefusedReason.CONTENT_TYPE_NOT_ALLOWED)
+        self.content_type = content_type if content_type is None or content_type.isascii() else NOT_RETAINED_NON_ASCII_HEADER_VALUE
 
 
 def _blob_fetch_added_output_fields(cfg: BlobFetchConfig) -> tuple[FieldDefinition, ...]:
@@ -339,7 +320,7 @@ class BlobFetch(BaseTransform):
     name = "blob_fetch"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:9a34b36970aa9a49"
+    source_file_hash: str | None = "sha256:d03e8bb71b90cce1"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True
@@ -484,6 +465,8 @@ class BlobFetch(BaseTransform):
         def _fake_fetch_url(
             safe_request: SSRFSafeRequest,
             probe_ctx: TransformContext,
+            *,
+            parse: ResponseParse[str],
         ) -> tuple[httpx.Response, str, _InvariantCall]:
             del probe_ctx
             return (
@@ -595,22 +578,20 @@ class BlobFetch(BaseTransform):
         except KeyError as exc:
             return TransformResult.error(row_url_value_refusal(URL_FIELD_MISSING, exc))
 
+        def admit(candidate: httpx.Response) -> str:
+            media = response_media_type(candidate)
+            if media is None:
+                raise _DisallowedContentType(None)
+            if media.essence not in self._allowed_content_types:
+                raise _DisallowedContentType(candidate.headers["content-type"])
+            return media.essence
+
+        parse = ResponseParse(admit)
         try:
-            response, final_hostname_url, call = self._fetch_url(safe_request, ctx)
+            response, final_hostname_url, call = self._fetch_url(safe_request, ctx, parse=parse)
             final_resolved_ip = _final_response_ip(response)
-        except BodyTooLargeError as exc:
-            return TransformResult.error(
-                {
-                    "reason": "body_too_large",
-                    "error": f"response body {exc.body_size} bytes exceeds max_body_bytes {exc.max_body_bytes}",
-                    "body_size": exc.body_size,
-                    "max_body_bytes": exc.max_body_bytes,
-                }
-            )
-        except HTTPResponseEncodingLimitError as exc:
-            return TransformResult.error(
-                {"reason": "body_too_large", "error": "response encoding limit exceeded", "error_type": exc.reason}
-            )
+        except HTTPResponseBodyRefused as exc:
+            return TransformResult.error(exc.as_transform_reason())
         except WebScrapeError as exc:
             if exc.retryable:
                 raise
@@ -622,17 +603,20 @@ class BlobFetch(BaseTransform):
                 }
             )
 
-        content_type = _parse_content_type(response)
-        if content_type.normalized not in self._allowed_content_types:
+        try:
+            content_type = parse(response)
+        except _DisallowedContentType as refusal:
             return TransformResult.error(
                 {
                     "reason": "unsupported_content_type",
                     "error": (
-                        f"content-type {content_type.raw!r} is not allowed; allowed values are {sorted(self._allowed_content_types)!r}"
+                        f"content-type {refusal.content_type!r} is not allowed; allowed values are {sorted(self._allowed_content_types)!r}"
                     ),
-                    "content_type": content_type.raw,
+                    "content_type": refusal.content_type,
                 }
             )
+        except MalformedResponseError as exc:
+            return TransformResult.error({"reason": "unsupported_content_type", "error": str(exc)})
 
         body = response.content
         body_size = len(body)
@@ -655,7 +639,7 @@ class BlobFetch(BaseTransform):
 
         output = row.to_dict()
         output[self._blob_ref_field] = blob_ref
-        output[self._content_type_field] = content_type.normalized
+        output[self._content_type_field] = content_type
         output[self._size_bytes_field] = body_size
         output[self._sha256_field] = blob_ref
         output[self._fetch_status_field] = response.status_code
@@ -679,7 +663,9 @@ class BlobFetch(BaseTransform):
             },
         )
 
-    def _fetch_url(self, safe_request: SSRFSafeRequest, ctx: TransformContext) -> tuple[httpx.Response, str, Call]:
+    def _fetch_url(
+        self, safe_request: SSRFSafeRequest, ctx: TransformContext, *, parse: ResponseParse[str]
+    ) -> tuple[httpx.Response, str, Call]:
         if ctx.state_id is None:
             raise FrameworkBugError("ctx.state_id not set by executor — executor must set state_id before calling process().")
         # No message raised below names the URL (row data; see web_scrape).
@@ -705,6 +691,7 @@ class BlobFetch(BaseTransform):
         try:
             response, final_hostname_url, call = client.get_ssrf_safe(
                 safe_request,
+                response_classifier=parse.classify,
                 headers=headers,
                 follow_redirects=True,
                 allowed_ranges=self._allowed_ranges,
@@ -724,17 +711,13 @@ class BlobFetch(BaseTransform):
                 raise InvalidURLError(f"Unresolved redirect HTTP {response.status_code} (missing or empty Location header)")
             if 400 <= response.status_code < 500:
                 raise ClientError(f"HTTP {response.status_code}", retryable=response.status_code == 408)
+            if not response.is_success or has_no_content(response):
+                raise ClientError(f"HTTP {response.status_code} cannot supply a blob", retryable=False)
             return response, final_hostname_url, call
         except httpx.TimeoutException as exc:
             raise NetworkError("Timeout fetching the row's URL") from exc
         except httpx.ConnectError as exc:
             raise NetworkError("Connection error fetching the row's URL") from exc
-        except HTTPResponseBodyTooLargeError as exc:
-            raise BodyTooLargeError(
-                f"response body {exc.body_size} bytes exceeds max_body_bytes {exc.max_body_bytes}",
-                body_size=exc.body_size,
-                max_body_bytes=exc.max_body_bytes,
-            ) from exc
         except SSRFBlockedError as exc:
             from elspeth.plugins.transforms.web_scrape_errors import SSRFBlockedError as WSSRFBlockedError
 

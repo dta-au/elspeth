@@ -9,6 +9,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Self, cast
 
@@ -67,6 +68,7 @@ from elspeth.plugins.transforms.aws.textract_client import (
     StartAnalysisReceipt,
     TextractClient,
     TextractIdempotencyInvariantError,
+    TextractPoll,
     TextractResponseError,
     TextractSDKClient,
     TextractServiceError,
@@ -85,9 +87,7 @@ from elspeth.plugins.transforms.aws.textract_config_shared import (
 )
 from elspeth.plugins.transforms.aws.textract_regions import TEXTRACT_INVARIANT_PROBE_REGION, TEXTRACT_REGIONS
 from elspeth.plugins.transforms.aws.textract_result import (
-    MalformedTextractResponse,
     NormalizedTextractResult,
-    normalize_textract_result,
 )
 
 _BUCKET_PATTERN = re.compile(r"^[0-9A-Za-z.\-_]*$")
@@ -339,6 +339,14 @@ class AWSTextractDocumentAnalysisConfig(TransformDataConfig):
         return super().declared_input_fields | frozenset(fields)
 
 
+@dataclass(frozen=True, slots=True)
+class _SourceRow:
+    """Non-deterministic decisions recorded on a source Textract row."""
+
+    flight_id: str
+    poll_timed_out: bool
+
+
 class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     """Enrich S3 document references through asynchronous Amazon Textract analysis."""
 
@@ -348,7 +356,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_document_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:012e30eb702c3b66"
+    source_file_hash: str | None = "sha256:e74cdbd2ffd86499"
     config_model = AWSTextractDocumentAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -832,6 +840,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         if isinstance(location, TransformResult):
             return location
         bucket, key, version = location
+        replay: _SourceRow | None = None
         try:
             if self._run_mode is RunMode.REPLAY:
                 # Finding 3: in replay the source run's leader/follower split
@@ -842,15 +851,15 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 if session is None:
                     raise AuditIntegrityError("Textract replay has no call-mode session")
                 source_state = session.source_node_state(current_state_id=state_id)
-                flight_id = self._source_bucket_region_flight_id(source_state)
+                replay = self._source_row(source_state)
                 source_led = head_bucket.source_made_head_bucket_call(bucket, audit_identity=audit_identity)
-                if source_led and flight_id != source_state.state_id:
+                if source_led and replay.flight_id != source_state.state_id:
                     raise AuditIntegrityError("Replay HeadBucket leader flight binding differs from its source state")
                 verification = self._bucket_region_coordinator.verify_replay(
                     bucket,
                     lambda: head_bucket.verify_bucket_region(bucket, audit_identity=audit_identity),
                     source_led=source_led,
-                    flight_id=flight_id,
+                    flight_id=replay.flight_id,
                     current_flight_id=state_id,
                     wait_seconds=S3_HEAD_BUCKET_SDK_ALLOWANCE_SECONDS,
                 )
@@ -885,14 +894,15 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 version=version,
                 verification=verification,
                 ctx=ctx,
+                replay=replay,
             )
         except PluginRetryableError as error:
             raise VerifiedDocumentRetryableError(str(error), flight_id=verification.flight_id, status_code=error.status_code) from error
         return self._with_bucket_region_verification(result, verification)
 
     @staticmethod
-    def _source_bucket_region_flight_id(state: NodeState) -> str:
-        """Parse the follower's own archived result; never infer a flight by order."""
+    def _source_row(state: NodeState) -> _SourceRow:
+        """Read the source row's own flight binding and poll deadline decision."""
         if type(state) is NodeStateCompleted:
             raw = state.success_reason_json
         elif type(state) is NodeStateFailed:
@@ -943,7 +953,10 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
             raise AuditIntegrityError("Source Textract flight binding is malformed")
         if any(binding != bindings[0] for binding in bindings[1:]):
             raise AuditIntegrityError("Source Textract flight bindings disagree")
-        return bindings[0]
+        poll_timed_out = "reason" in reason and reason["reason"] == "poll_timeout"
+        if poll_timed_out and (type(state) is not NodeStateFailed or set(reason) != {"reason", "bucket_region_verification"}):
+            raise AuditIntegrityError("Source Textract poll timeout evidence is inconsistent")
+        return _SourceRow(flight_id=bindings[0], poll_timed_out=poll_timed_out)
 
     def _process_verified_document(
         self,
@@ -956,6 +969,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         version: str | None,
         verification: BucketRegionVerification,
         ctx: TransformContext,
+        replay: _SourceRow | None,
     ) -> TransformResult:
         if verification.region != self._region:
             return TransformResult.error(
@@ -1028,25 +1042,10 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
             submit_reason: TransformErrorCategory = "result_too_large" if error.category == "response_too_large" else "malformed_response"
             return TransformResult.error({"reason": submit_reason, "error_type": "submit_response"}, retryable=False)
 
-        collected = self._poll_and_collect(client, receipt, started_at=started_at, replay=self._run_mode is RunMode.REPLAY)
+        collected = self._poll_and_collect(client, receipt, started_at=started_at, replay=replay, s3_version=version)
         if isinstance(collected, TransformResult):
             return collected
-        result_pages = collected
-        try:
-            normalized = normalize_textract_result(
-                job_id=receipt.job_id,
-                result_pages=result_pages,
-                feature_types=self._feature_types,
-                s3_version=version,
-                max_blocks=self._max_blocks,
-                max_result_bytes=self._max_result_bytes,
-            )
-        except MalformedTextractResponse as error:
-            # Dispatch on the structured category, never the message: the
-            # message can embed provider-controlled block text.
-            validation_reason: TransformErrorCategory = error.category
-            return TransformResult.error({"reason": validation_reason, "error_type": "result_validation"}, retryable=False)
-        return self._build_enriched_result(row, receipt, normalized)
+        return self._build_enriched_result(row, receipt, collected)
 
     def _bucket_region_verification_evidence(
         self,
@@ -1108,8 +1107,9 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         receipt: StartAnalysisReceipt,
         *,
         started_at: float,
-        replay: bool = False,
-    ) -> tuple[Mapping[str, Any], ...] | TransformResult:
+        replay: _SourceRow | None,
+        s3_version: str | None,
+    ) -> NormalizedTextractResult | TransformResult:
         """Poll the accepted job to a terminal status and collect every result page.
 
         Deadline policy (AWS review 2026-11-13, finding 1):
@@ -1129,31 +1129,35 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         which replay cannot reproduce because it answers each poll at once.
         In replay the loop never sleeps, and "the deadline arrived" means "the
         source run made no further poll" (``source_has_next_poll``), so the
-        replayed call sequence and outcome are the archived ones. Known
-        residual: a final SUCCEEDED page that arrived after the source
-        deadline (source outcome ``poll_timeout``) replays as success, since
-        the call archive does not record that the deadline had passed.
+        replayed call sequence and outcome are the archived ones. A terminal
+        page can itself return after the deadline. Its call still carries
+        the semantic verdict, while the source node records ``poll_timeout``.
         """
         deadline = started_at + self._poll_timeout_seconds
         interval = self._poll_interval_seconds
         next_token: str | None = None
-        seen_tokens: set[str] = set()
-        pages: list[Mapping[str, Any]] = []
-        block_count = 0
-        retained_result_bytes = 0
+        poll = TextractPoll(
+            feature_types=self._feature_types,
+            s3_version=s3_version,
+            max_blocks=self._max_blocks,
+            max_result_bytes=self._max_result_bytes,
+            max_result_pages=self._max_result_pages,
+        )
         transient: TextractServiceError | None = None
         while True:
             if self._shutdown_requested():
                 return TransformResult.error({"reason": "shutdown_requested"}, retryable=False)
             deadline_reached = (
-                not client.source_has_next_poll(job_id=receipt.job_id, next_token=next_token) if replay else time.monotonic() >= deadline
+                not client.source_has_next_poll(job_id=receipt.job_id, next_token=next_token)
+                if replay is not None
+                else time.monotonic() >= deadline
             )
             if deadline_reached:
                 if transient is not None:
                     raise self._transient_poll_escalation(transient)
                 return TransformResult.error({"reason": "poll_timeout"}, retryable=False)
             try:
-                page = client.get_document_analysis(job_id=receipt.job_id, next_token=next_token)
+                page = client.get_document_analysis(job_id=receipt.job_id, next_token=next_token, poll=poll)
             except TextractIdempotencyInvariantError as error:
                 raise FrameworkBugError("Amazon Textract idempotency invariant failed") from error
             except TextractServiceError as error:
@@ -1166,7 +1170,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 # request in place after the poll backoff; the accepted job
                 # keeps running, so resubmitting would only add risk.
                 transient = error
-                if replay:
+                if replay is not None:
                     continue
                 now = time.monotonic()
                 if now >= deadline:
@@ -1183,65 +1187,31 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
 
             if self._shutdown_requested():
                 return TransformResult.error({"reason": "shutdown_requested"}, retryable=False)
-            if not replay and time.monotonic() >= deadline:
+            verdict = page.verdict
+            if replay is None:
+                expired = time.monotonic() >= deadline
+            else:
+                # Only a terminal verdict would skip the next archive lookup.
+                expired = replay.poll_timed_out and (verdict.row_error is not None or verdict.normalized is not None)
+            if expired:
                 return TransformResult.error({"reason": "poll_timeout"}, retryable=False)
 
-            semantic_response = page.semantic_response
-            if "JobStatus" not in semantic_response or type(semantic_response["JobStatus"]) is not str:
-                return TransformResult.error({"reason": "malformed_response", "error_type": "job_status"}, retryable=False)
-            status = semantic_response["JobStatus"]
-            if status == "IN_PROGRESS":
-                if page.next_token is not None:
-                    return TransformResult.error({"reason": "malformed_response", "error_type": "premature_next_token"}, retryable=False)
-                if replay:
-                    continue
-                now = time.monotonic()
-                if now >= deadline:
-                    return TransformResult.error({"reason": "poll_timeout"}, retryable=False)
-                sleep_seconds = min(interval, deadline - now)
-                if sleep_seconds > 0 and self._wait_for_shutdown(sleep_seconds):
-                    return TransformResult.error({"reason": "shutdown_requested"}, retryable=False)
-                interval = min(interval * self._poll_backoff_multiplier, self._poll_max_interval_seconds)
+            if verdict.row_error is not None:
+                return TransformResult.error(verdict.row_error, retryable=False)
+            if verdict.normalized is not None:
+                return verdict.normalized
+            if page.next_token is not None:
+                next_token = page.next_token
                 continue
-            if status == "FAILED":
-                return TransformResult.error({"reason": "analysis_failed"}, retryable=False)
-            if status == "PARTIAL_SUCCESS":
-                return TransformResult.error({"reason": "partial_success"}, retryable=False)
-            if status != "SUCCEEDED":
-                return TransformResult.error({"reason": "malformed_response", "error_type": "unknown_status"}, retryable=False)
-
-            try:
-                page_bytes = len(canonical_json(page.semantic_response).encode("utf-8"))
-            except (TypeError, ValueError, RecursionError, UnicodeError):
-                return TransformResult.error({"reason": "malformed_response", "error_type": "result_encoding"}, retryable=False)
-            retained_result_bytes += page_bytes
-            if retained_result_bytes > self._max_result_bytes:
-                return TransformResult.error({"reason": "result_too_large"}, retryable=False)
-            pages.append(semantic_response)
-            # A SUCCEEDED page carries `Blocks` (an empty list on a blank page);
-            # `normalize_textract_result` reads it as a required member, so a
-            # page without one — or with a non-list one — is malformed here
-            # rather than counted as zero and rejected only after every page
-            # has been fetched and retained. The count is enforced per page so
-            # a runaway result fails before the next request. Frozen SDK
-            # responses carry tuples, fakes and the raw SDK carry lists.
-            if "Blocks" not in semantic_response:
-                return TransformResult.error({"reason": "malformed_response", "error_type": "blocks"}, retryable=False)
-            raw_blocks = semantic_response["Blocks"]
-            if type(raw_blocks) is not list and type(raw_blocks) is not tuple:
-                return TransformResult.error({"reason": "malformed_response", "error_type": "blocks"}, retryable=False)
-            block_count += len(raw_blocks)
-            if block_count > self._max_blocks:
-                return TransformResult.error({"reason": "too_many_blocks"}, retryable=False)
-            returned_token = page.next_token
-            if returned_token is None:
-                return tuple(pages)
-            if returned_token in seen_tokens:
-                return TransformResult.error({"reason": "pagination_cycle"}, retryable=False)
-            seen_tokens.add(returned_token)
-            if len(pages) >= self._max_result_pages:
-                return TransformResult.error({"reason": "pagination_limit_exceeded"}, retryable=False)
-            next_token = returned_token
+            if replay is not None:
+                continue
+            now = time.monotonic()
+            if now >= deadline:
+                return TransformResult.error({"reason": "poll_timeout"}, retryable=False)
+            sleep_seconds = min(interval, deadline - now)
+            if sleep_seconds > 0 and self._wait_for_shutdown(sleep_seconds):
+                return TransformResult.error({"reason": "shutdown_requested"}, retryable=False)
+            interval = min(interval * self._poll_backoff_multiplier, self._poll_max_interval_seconds)
 
     @staticmethod
     def _transient_poll_escalation(error: TextractServiceError) -> PluginRetryableError:

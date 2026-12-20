@@ -408,7 +408,9 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
     ) -> None:
         """Audited clients must return an IP-pinned response request for provenance."""
 
-        def fake_fetch_url(safe_request: Any, process_ctx: PluginContext) -> tuple[httpx.Response, str, Call]:
+        def fake_fetch_url(
+            safe_request: Any, process_ctx: PluginContext, *args: object, **kwargs: object
+        ) -> tuple[httpx.Response, str, Call]:
             assert process_ctx is ctx
             return (
                 httpx.Response(200, content=b"<html><body>missing request</body></html>"),
@@ -465,7 +467,7 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
     ) -> None:
         """Audited clients must return a response request URL with a host."""
 
-        def fake_fetch_url(safe_request: Any, process_ctx: PluginContext) -> tuple[Any, str, Call]:
+        def fake_fetch_url(safe_request: Any, process_ctx: PluginContext, *args: object, **kwargs: object) -> tuple[Any, str, Call]:
             assert process_ctx is ctx
             response = Mock(spec_set=httpx.Response)
             response.request.url.host = None
@@ -489,7 +491,9 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
     ) -> None:
         """Audited clients must return the IP-pinned request, not the logical hostname."""
 
-        def fake_fetch_url(safe_request: Any, process_ctx: PluginContext) -> tuple[httpx.Response, str, Call]:
+        def fake_fetch_url(
+            safe_request: Any, process_ctx: PluginContext, *args: object, **kwargs: object
+        ) -> tuple[httpx.Response, str, Call]:
             assert process_ctx is ctx
             return (
                 httpx.Response(

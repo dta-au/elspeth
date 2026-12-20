@@ -27,6 +27,8 @@ from elspeth.contracts.errors import (
     PluginRetryableError,
     RunWorkerEvictedError,
     SinkTransactionalInvariantError,
+    TransformErrorCategory,
+    TransformErrorReason,
 )
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.types import BranchName, CoalesceName, NodeID, RowUnionName
@@ -271,6 +273,7 @@ class TestExecuteTransformNoRetry:
             )
 
         assert result.status == "error"
+        assert result.reason["reason"] == "permanent_error" and not result.retryable
         assert error_sink == "discard"
 
     def test_interrupted_error_converts_to_shutdown_requested_result(self) -> None:
@@ -478,7 +481,8 @@ class TestExecuteTransformNoRetry:
         assert result.status == "error"
         assert error_sink == "error-sink"
 
-    def test_retryable_exception_text_is_scrubbed_before_audit_routing_and_export(self, tmp_path: Any) -> None:
+    @pytest.mark.parametrize("with_response", [False, True], ids=["transport", "plugin-response"])
+    def test_retryable_exception_text_is_scrubbed_before_audit_routing_and_export(self, tmp_path: Any, with_response: bool) -> None:
         """Retryable exception conversion must not persist raw provider secrets."""
         from elspeth.core.landscape.exporter import LandscapeExporter
         from elspeth.core.payload_store import FilesystemPayloadStore
@@ -535,9 +539,16 @@ class TestExecuteTransformNoRetry:
         )
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
 
+        class ResponseError(PluginRetryableError):
+            def to_transform_error_reason(self, reason: TransformErrorCategory) -> TransformErrorReason:
+                details = super().to_transform_error_reason(reason)
+                details["response"] = {"source": raw_secret, "page": 1}
+                return details
+
         # The real executor stamps the failed state id on the exception via
         # NodeStateGuard; simulate that for the patched executor.
-        retryable_error = ConnectionError(f"provider retry failed: {raw_secret}")
+        message = f"provider retry failed: {raw_secret}"
+        retryable_error = ResponseError(message, retryable=True) if with_response else ConnectionError(message)
         stamp_node_state_id(retryable_error, "state-retryable-secret")
         with patch.object(
             processor._transform_executor,
@@ -554,6 +565,8 @@ class TestExecuteTransformNoRetry:
         assert result.status == "error"
         assert result.reason is not None
         assert result.reason["error"] == "<redacted-secret>"
+        if with_response:
+            assert result.reason["response"] == {"source": "<redacted-secret>", "page": 1}
         assert error_sink == "error-sink"
 
         transform_errors = factory.data_flow.get_transform_errors_for_run(setup.run_id)
@@ -582,6 +595,7 @@ class TestExecuteTransformNoRetry:
         transform_error_export = next(record for record in export_records if record["record_type"] == "transform_error")
         exported_error_payload = json.loads(transform_error_export["error_details_json"])
         assert exported_error_payload["error"] == "<redacted-secret>"
+        assert result.reason == transform_error_payload == routing_reason_payload == exported_error_payload
 
         durable_text = json.dumps(
             {
@@ -2076,3 +2090,77 @@ class TestHandleTransformErrorStatusRoutedOnError:
         # str() of the whole reason dict, not literal "unknown_error".
         assert "transform_failed_for_reasons" in result.error.message
         assert result.error.message != "unknown_error"
+
+
+@pytest.mark.parametrize("recover", [True, False], ids=["recover", "exhaust"])
+def test_single_generation_budget(recover: bool) -> None:
+    """The processor retries a structured single query with its configured cap and preserves every rejected call."""
+    from elspeth.contracts.config import RuntimeRetryConfig
+    from elspeth.contracts.token_usage import TokenUsage
+    from elspeth.core.config import RetrySettings
+    from elspeth.plugins.transforms.llm.provider import LLMQueryResult
+    from tests.unit.plugins.llm.test_transform import _make_config, _make_ctx, _make_row, _make_transform_with_mock_provider
+
+    _, factory = _make_factory()
+    manager = RetryManager(RuntimeRetryConfig.from_settings(RetrySettings(max_attempts=2)))
+    processor = _make_processor(factory, retry_manager=manager)
+    transform, provider = _make_transform_with_mock_provider(_make_config(output_fields=[{"suffix": "score", "type": "integer"}]))
+    ctx = _make_ctx()
+    row = _make_row()
+    token = ctx.token
+    assert token is not None
+    provider.execute_query.side_effect = [
+        LLMQueryResult(content=content, usage=TokenUsage.unknown(), model="example", call_id=f"call-{i}")
+        for i, content in enumerate(["{", '{"score":7}' if recover else "{", '{"score":8}'])
+    ]
+
+    def run_attempt(**kwargs: Any):
+        worker = kwargs["ctx"].for_contract(row.contract)
+        assert worker.max_attempts == 2
+        return transform._process_row(row, worker), token, None
+
+    with (
+        patch.object(processor._transform_executor, "execute_transform", side_effect=run_attempt),
+        patch("elspeth.engine.retry.time.sleep") as sleep,
+    ):
+        result, _, _ = processor._execute_transform_with_retry(transform=_make_mock_transform(), token=token, ctx=ctx, attempt_offset=0)
+    sleep.assert_not_called()
+    assert provider.execute_query.call_count == 2
+    rejected = [{"call_id": f"call-{i}", "reason": "json_parse_failed"} for i in range(1 if recover else 2)]
+    if recover:
+        assert result.status == "success" and result.row["score"] == 7
+        assert result.success_reason["metadata"]["rejected_attempts"] == rejected
+    else:
+        assert result.status == "error" and not result.retryable
+        assert result.reason["attempts"] == 2 and result.reason["reason"] == "json_parse_failed"
+        assert result.reason["rejected_attempts"] == rejected
+
+
+@pytest.mark.parametrize(
+    ("last_error", "reason"),
+    [
+        pytest.param(CapacityError(429, "busy"), "json_parse_failed", id="capacity-at-cap"),
+        pytest.param(PluginContractViolation("validation"), "contract_violation", id="terminal-contract"),
+        pytest.param(InterruptedError("stopped"), "cancelled_after_partial_work", id="cancelled"),
+    ],
+)
+def test_single_rejections_survive_a_different_final_failure(last_error: Exception, reason: str) -> None:
+    from elspeth.contracts.config import RuntimeRetryConfig
+    from elspeth.contracts.generation import MalformedGenerationError
+    from elspeth.core.config import RetrySettings
+
+    _, factory = _make_factory()
+    processor = _make_processor(factory, retry_manager=RetryManager(RuntimeRetryConfig.from_settings(RetrySettings(max_attempts=2))))
+    failures = [MalformedGenerationError("json_parse_failed", call_id="first"), last_error]
+    for index, failure in enumerate(failures):
+        stamp_node_state_id(failure, f"state-attempt-{index}")
+    with patch.object(processor._transform_executor, "execute_transform", side_effect=failures) as attempt:
+        result, _, _ = processor._execute_transform_with_retry(
+            transform=_make_mock_transform(), token=make_token_info(data={"value": 42}), ctx=make_context(), attempt_offset=0
+        )
+    assert attempt.call_count == 2
+    assert result.status == "error" and not result.retryable
+    assert result.reason["reason"] == reason
+    assert result.reason["rejected_attempts"] == [{"call_id": "first", "reason": "json_parse_failed"}]
+    if isinstance(last_error, CapacityError):
+        assert result.reason["attempts"] == 2

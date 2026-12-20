@@ -15,9 +15,11 @@ import os
 import urllib.parse
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.plugins.infrastructure.clients import fingerprinting
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     SENSITIVE_HEADER_WORDS,
     SENSITIVE_HEADERS_EXACT,
@@ -27,6 +29,93 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
     fingerprint_url,
     is_sensitive_header,
 )
+
+
+@pytest.mark.parametrize(
+    ("limited", "limit"),
+    [
+        ("</" + "x" * 4096 + ">; rel=next", "AUDIT_BOUND"),
+        ("</x>; rel=version-history", "LINK_RELATION"),
+        ("</x>; rel=prev; type=opaque", "LINK_PARAMETERS"),
+        ("</x>;\trel=prev", "LINK_WHITESPACE"),
+        ("</x?cursor=x>; rel=prev", "CAPABILITY_QUERY"),
+        ("</x?" + "&".join(["x=1"] * 257) + ">; rel=prev", "QUERY_FIELDS"),
+        ("</x?=2>; rel=prev", "EMPTY_QUERY_KEY"),
+        ("</x?q=a%20b>; rel=prev", "REPLAY_UNSAFE"),
+    ],
+    ids=lambda value: value if value.isupper() else "link",
+)
+def test_per_value_retention(limited: str, limit: str) -> None:
+    control = "</x>; rel=next"
+    raw = limited + ", " + control
+    assessment = fingerprinting.assess_links(raw)
+    verdict, kept = assessment.evidence
+    assert isinstance(verdict, fingerprinting.NotRetained) and verdict.limit.name == limit
+    assert kept == fingerprinting.Retained(control)
+    assert not assessment.exact
+    assert filter_response_headers({"Link": raw}) == {"Link": "<redacted-http-link>"}
+
+
+@pytest.mark.parametrize(
+    ("raw", "marker"),
+    [
+        ("</n>; rel", "<redacted-http-link>"),
+        ("</é>; rel=next", "<not-retained-non-ascii-header-value>"),
+        ('</n>; rel=next; title="é"', "<not-retained-non-ascii-header-value>"),
+    ],
+)
+def test_link_marker(raw: str, marker: str) -> None:
+    assert fingerprinting.safe_link_header_for_audit(raw) == marker
+
+
+def test_assessment_is_shared_only_for_same_response_field_and_policy() -> None:
+    response = httpx.Response(200)
+    raw = "</n>; rel=next"
+    public = fingerprinting.assess_links(raw, response)
+    assert public.exact
+    assert fingerprinting.assess_links(raw, response) is public
+    assert fingerprinting.assess_links(raw, httpx.Response(200)) is not public
+    assert fingerprinting.assess_links(raw, response, honor_development_mode=False) is not public
+    assert not fingerprinting.assess_links("</n?cursor=x>; rel=next", response).exact
+
+
+@pytest.mark.parametrize("scope", ["%eth0", "%25eth0"])
+def test_scoped_prev_is_not_retained_and_does_not_discard_public_next(scope: str) -> None:
+    raw = f"<https://[fe80::1{scope}]/p>; rel=prev, </n>; rel=next"
+    assessment = fingerprinting.assess_links(raw)
+    assert assessment.evidence == (
+        fingerprinting.NotRetained(fingerprinting.LinkRetention.REPLAY_UNSAFE),
+        fingerprinting.Retained("</n>; rel=next"),
+    )
+    assert not assessment.exact
+
+
+@pytest.mark.parametrize("allow_raw", ["true", "false"])
+@pytest.mark.parametrize("honor", [True, False])
+def test_link_development_mode(monkeypatch: pytest.MonkeyPatch, allow_raw: str, honor: bool) -> None:
+    monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", allow_raw)
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+    public = "</n?page=2>; rel=next"
+    sensitive = "</n?token=abc>; rel=next"
+    assert filter_response_headers({"Link": public}, honor_development_mode=honor) == {"Link": public}
+    assert filter_response_headers({"Link": sensitive}, honor_development_mode=honor) == {"Link": "<redacted-http-link>"}
+    with patch("elspeth.core.security.get_fingerprint_key", side_effect=ValueError("unavailable")) as lookup:
+        assert fingerprinting.assess_links(sensitive, honor_development_mode=honor).evidence == (
+            fingerprinting.NotRetained(fingerprinting.LinkRetention.CAPABILITY_QUERY),
+        )
+        lookup.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["/n?page=2&page=3", "/n?q=a+b", "//[v1.z]/n?page=", "https://[2001:db8::1]:443/n?x=%2F"],
+)
+def test_link_uses_already_parsed_fields_and_preserves_audit_spelling(target: str) -> None:
+    raw = f"<{target}>; rel=next"
+    assert fingerprint_url(target, honor_development_mode=False) == target
+    with patch.object(fingerprinting, "parse_qsl", wraps=urllib.parse.parse_qsl) as reparse:
+        assert fingerprinting.assess_links(raw).exact
+        reparse.assert_not_called()
 
 
 class TestIsSensitiveHeader:

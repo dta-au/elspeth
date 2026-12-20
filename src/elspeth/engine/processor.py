@@ -147,6 +147,7 @@ from elspeth.contracts.errors import (
     TransformErrorReason,
     TransformSuccessReason,
 )
+from elspeth.contracts.generation import MalformedGenerationError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
 from elspeth.contracts.scheduler import (
@@ -2263,7 +2264,16 @@ class RowProcessor:
                 f"Transform '{transform.name}' has on_error=None — this should be impossible since TransformSettings requires on_error"
             )
 
-        error_details: TransformErrorReason = {"reason": reason, "error": render_exception_for_audit(exc)}
+        error_details: TransformErrorReason
+        if isinstance(exc, MalformedGenerationError):
+            error_details = exc.exhausted()
+            retryable = False
+        elif isinstance(exc, PluginRetryableError):
+            error_details = exc.to_transform_error_reason(reason)
+        else:
+            error_details = {"reason": reason, "error": render_exception_for_audit(exc)}
+        if ctx.rejected_attempts:
+            error_details["rejected_attempts"] = list(ctx.rejected_attempts)
         if attempts is not None:
             error_details["attempts"] = attempts
         # Shared error-audit routine (elspeth-aeb0a8f756): identical
@@ -2271,7 +2281,7 @@ class RowProcessor:
         # error-result branch. Here the guard already auto-failed the state on
         # exception exit, so recording happens after completion by design —
         # the helper is sequencing-agnostic.
-        record_transform_error_with_routing(
+        error_details = record_transform_error_with_routing(
             ctx=ctx,
             execution=self._execution,
             error_edge_ids=self._error_edge_ids,
@@ -2330,6 +2340,8 @@ class RowProcessor:
             )
 
         error_details = exc.to_transform_error_reason()
+        if ctx.rejected_attempts:
+            error_details["rejected_attempts"] = list(ctx.rejected_attempts)
         record_transform_error_with_routing(
             ctx=ctx,
             execution=self._execution,
@@ -2422,6 +2434,7 @@ class RowProcessor:
         earlier_operation_ran = claim_progress is ClaimProgress.STARTED
         if allow_unstarted_shutdown and shutdown_requested(ctx.shutdown_event):
             raise UnstartedWorkInterrupted
+        ctx.rejected_attempts = ()
         if self._retry_manager is None:
             # No retry configured - single attempt
             # Must still catch retryable exceptions and convert to error results
@@ -2449,6 +2462,8 @@ class RowProcessor:
                     retryable=False,
                 )
             except PluginRetryableError as e:
+                if isinstance(e, MalformedGenerationError):
+                    ctx.rejected_attempts = (e.rejection(),)
                 return self._convert_retryable_to_error_result(
                     e,
                     transform,
@@ -2456,6 +2471,7 @@ class RowProcessor:
                     ctx,
                     reason="transient_error_no_retry" if e.retryable else "permanent_error",
                     state_id=stamped_node_state_id(e),
+                    retryable=e.retryable,
                 )
             except (ConnectionError, TimeoutError, CapacityError) as e:
                 return self._convert_retryable_to_error_result(
@@ -2476,12 +2492,14 @@ class RowProcessor:
         # RetryManager (pre-attempt check or backoff wait — never crosses a
         # NodeStateGuard, so it carries no stamp) can still attribute its
         # DIVERT routing_event to the state that actually failed.
+        ctx.max_attempts = self._retry_manager.max_attempts
+        exhaustion_reason: TransformErrorCategory = "retry_exhausted"
         next_attempt = attempt_offset
         last_failed_state_id: str | None = None
         operation_invoked = False
 
         def execute_attempt() -> tuple[TransformResult, TokenInfo, str | None]:
-            nonlocal last_failed_state_id, next_attempt, operation_invoked
+            nonlocal exhaustion_reason, last_failed_state_id, next_attempt, operation_invoked
             operation_invoked = True
             attempt = next_attempt
             next_attempt += 1
@@ -2500,6 +2518,11 @@ class RowProcessor:
                     attempt=attempt,
                 )
             except BaseException as e:
+                if isinstance(e, MalformedGenerationError):
+                    ctx.rejected_attempts += (e.rejection(),)
+                    # A later capacity failure can consume the last dispatch
+                    # without producing a new generation to assess.
+                    exhaustion_reason = e.reason
                 stamped = stamped_node_state_id(e)
                 if stamped is not None:
                     last_failed_state_id = stamped
@@ -2565,13 +2588,27 @@ class RowProcessor:
                 transform,
                 token,
                 ctx,
-                reason="retry_exhausted",
+                reason=exhaustion_reason,
                 state_id=last_failed_state_id,
                 retryable=False,
                 attempts=e.attempts,
             )
         except contract_errors.TIER_1_ERRORS:
             raise
+        except PluginRetryableError as e:
+            # Tenacity re-raises the original exception when the plugin
+            # declines retry. Its row still follows the configured error edge.
+            if e.retryable:
+                raise
+            return self._convert_retryable_to_error_result(
+                e,
+                transform,
+                token,
+                ctx,
+                reason="permanent_error",
+                state_id=last_failed_state_id,
+                retryable=False,
+            )
         except PluginContractViolation as e:
             # ``is_retryable`` rejects a contract violation, so tenacity
             # re-raises the ORIGINAL exception here rather than wrapping it in

@@ -28,10 +28,12 @@ from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, Transf
 from elspeth.contracts.errors import CapacityError, FrameworkBugError, PluginRetryableError, TransformSuccessReason, is_capacity_error
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.malformed_response import MalformedResponseReason
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.url_validation import validate_credential_safe_https_url
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
+from elspeth.plugins.infrastructure.clients.http import HTTPResponseBodyRefused
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
@@ -449,6 +451,8 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
             # TransformResult.error(retryable=True) was dead code: the engine
             # retries by catching PluginRetryableError, not by inspecting results.
             raise PluginRetryableError(f"Azure API network error: {e}", retryable=True) from e
+        except HTTPResponseBodyRefused as e:
+            return TransformResult.error(e.as_transform_reason(), retryable=False)
         except MalformedResponseError as e:
             # Malformed API response — fail CLOSED, non-retryable
             # (response structure won't improve on retry)
@@ -568,13 +572,12 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         """Parse an Azure JSON response body with the Tier-3 strict parser."""
         text = response.text
         if type(text) is not str:
-            raise MalformedResponseError(f"{label} body must be text, got {type(text).__name__}")
-        try:
-            data, parse_error = parse_json_strict(text)
-        except RecursionError as exc:
-            raise MalformedResponseError(f"Invalid JSON in {label}: {exc}") from exc
+            raise MalformedResponseError(
+                f"{label} body must be text, got {type(text).__name__}", reason=MalformedResponseReason.NON_TEXT_BODY
+            )
+        data, parse_error = parse_json_strict(text)
         if parse_error is not None:
-            raise MalformedResponseError(f"Invalid JSON in {label}: {parse_error}")
+            raise MalformedResponseError(f"Invalid JSON in {label}: {parse_error}", reason=MalformedResponseReason.INVALID_JSON)
         return data
 
     def _get_http_client(self, state_id: str, *, ctx: TransformContext, token_id: str | None = None) -> Any:

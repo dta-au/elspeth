@@ -10,11 +10,13 @@ from unittest.mock import Mock, patch
 import pytest
 from pydantic import ValidationError
 
+from elspeth.contracts.call_data import LLMCallError, LLMCallRequest
 from elspeth.contracts.call_mode import RuntimeRunMode
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallStatus, CallType, RunMode, RunStatus, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, VerificationMismatchError
-from elspeth.core.canonical import stable_hash
+from elspeth.contracts.token_usage import TokenUsage
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.row_data import CallDataResult, CallDataState
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession, _mi_non_auth_request
@@ -23,6 +25,7 @@ from elspeth.engine.orchestrator.schema_reconstruction import reconstruct_schema
 from elspeth.engine.orchestrator.source_replay import _verified_rows, prepare_audited_sources, prepare_verified_sources
 from tests.fixtures.factories import make_context
 from tests.unit.engine.orchestrator.test_call_mode_session import _CURRENT_TOKEN, _factory
+from tests.unit.engine.orchestrator.test_call_mode_session_admission_integrity import _archive, _calls
 from tests.unit.engine.orchestrator.test_run_modes import _pipeline, _settings
 from tests.unit.engine.orchestrator.test_source_replay import _bound_source_load, _failed_source_state, _source_audit, _validation_record
 
@@ -86,16 +89,50 @@ def test_error_archives_need_reconstructable_owned_error_evidence(error_json: st
     factory.execution.find_call_for_current_parent.assert_not_called()
 
 
-def test_replay_error_without_response_retains_category_and_latency() -> None:
-    factory, call = _factory()
-    call.call_type = CallType.LLM
-    call.status = CallStatus.ERROR
-    call.error_json = '{"category":"network","message":"connection failed"}'
+@pytest.mark.parametrize(
+    ("error", "usage"),
+    [
+        pytest.param(
+            LLMCallError(
+                type="ConnectError", message="LLM provider request failed", retryable=True, category="network", pricing_model="gpt-4"
+            ),
+            TokenUsage.unknown(),
+            id="network",
+        ),
+        pytest.param(
+            LLMCallError(
+                type="ResponseProcessingError",
+                message="Failed to serialize LLM response",
+                retryable=True,
+                category="response_processing",
+                pricing_model="gpt-4",
+            ),
+            TokenUsage(prompt_tokens=10, completion_tokens=5, cached_prompt_tokens=3, reasoning_tokens=0),
+            id="serialization",
+        ),
+    ],
+)
+def test_replay_error_without_response_retains_category_and_latency(error: LLMCallError, usage: TokenUsage) -> None:
+    request = LLMCallRequest(model="gpt-4", messages=[{"role": "user", "content": "hello"}], provider="azure", temperature=0.0).to_dict()
+    factory, archived = _archive(status=CallStatus.ERROR, error_json=canonical_json(error.to_dict()))
+    call = replace(
+        archived,
+        call_type=CallType.LLM,
+        request_hash=stable_hash(request),
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        cached_prompt_tokens=usage.cached_prompt_tokens,
+        reasoning_tokens=usage.reasoning_tokens,
+    )
+    _calls(factory, call)
+    factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.AVAILABLE, data=request)
     factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.NEVER_STORED, data=None)
     session = _session(factory, RunMode.REPLAY)
-    evidence = session.replay_call(call_type=CallType.LLM, request_data=_REQUEST, current_call_index=0, **_PARENT)
+    evidence = session.replay_call(call_type=CallType.LLM, request_data=request, current_call_index=0, **_PARENT)
+    assert evidence.source_call_id == call.call_id
     assert evidence.status is CallStatus.ERROR
-    assert evidence.error_data == {"category": "network", "message": "connection failed"}
+    assert evidence.error_data == error.to_dict()
+    assert evidence.token_usage == usage
     assert evidence.response_data is None
     assert evidence.latency_ms == 12.0
     session.assert_complete()
@@ -374,6 +411,9 @@ def test_operation_managed_identity_refuses_dns_pins_and_missing_url_before_toke
     ("url", "expected_host", "expected_path", "expected_port"),
     [
         ("https://[2001:db8::1]:8443/x?query=yes#fragment", "[2001:db8::1]:8443", "/x?query=yes#fragment", 8443),
+        ("https://example.org/items?", "example.org", "/items?", 443),
+        ("https://example.org/items?#fragment", "example.org", "/items?#fragment", 443),
+        ("https://example.org/items#fragment?", "example.org", "/items#fragment?", 443),
         ("http://example.org", "example.org", "/", 80),
     ],
 )
@@ -405,7 +445,7 @@ def test_replay_dns_refuses_corrupt_evidence_and_hostname(corruption: str) -> No
             request["url"] = "relative/path"
         factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.AVAILABLE, data=request)
     with pytest.raises(
-        AuditIntegrityError, match={"retention": "retained request", "pin": "lacks a DNS pin", "url": "no hostname"}[corruption]
+        AuditIntegrityError, match={"retention": "retained request", "pin": "lacks a DNS pin", "url": "missing_scheme"}[corruption]
     ):
         session.replay_ssrf_request(original_url=str(request["url"]), call_type=CallType.HTTP, **_PARENT)
 

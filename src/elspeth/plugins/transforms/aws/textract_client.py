@@ -12,8 +12,8 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -22,17 +22,32 @@ import structlog
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import CallStatus, CallType, RunMode
+from elspeth.contracts.audit import Call
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.coordination import WorkerMembershipToken
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, TransformErrorReason
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.freeze import deep_freeze, freeze_fields
+from elspeth.contracts.malformed_response import (
+    MalformedResponseReason,
+    ResponseReason,
+    ResponseRefusedReason,
+    ServiceReportedFailureReason,
+)
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, TelemetryEmitCallback
 from elspeth.plugins.transforms.aws.replay_sdk import require_replay_fields
+from elspeth.plugins.transforms.aws.textract_result import (
+    MalformedTextractResponse,
+    NormalizedTextractResult,
+    TextractPage,
+    normalize_analyze_document_result,
+    normalize_textract_pages,
+    parse_textract_page,
+)
 
 if TYPE_CHECKING:
     from elspeth.contracts.audit_protocols import CallRecorder
@@ -132,6 +147,10 @@ def _replay_error(evidence: ReplayCallEvidence, *, operation: str, inline: bool 
     payload = retained.data
     error = require_replay_fields(evidence.error_data, fields=("type", "retryable"), source_call_id=evidence.source_call_id).data
     status = payload["status"]
+    if operation in ("get_document_analysis", "analyze_document") and (
+        set(payload) != {"status", "attempts", "operation"} or "reason" in error
+    ):
+        raise AuditIntegrityError(f"Textract replay call {evidence.source_call_id} lacks retained semantic evidence")
     if evidence.status is not CallStatus.ERROR or error["type"] != status:
         raise AuditIntegrityError(f"Textract replay call {evidence.source_call_id} has contradictory error evidence")
     if status in ("malformed_response", "response_too_large") and error["retryable"] is False:
@@ -201,6 +220,178 @@ class InlineAnalysisResult:
         # ``analyze_document`` passes the already-``deep_freeze``d form, so
         # this guard covers the non-production constructors.
         freeze_fields(self, "semantic_response")
+
+
+@dataclass(frozen=True, slots=True)
+class TextractVerdict:
+    """One semantic decision shared by call recording and the transform."""
+
+    normalized: NormalizedTextractResult | None = None
+    row_error: TransformErrorReason | None = None
+    reason: ResponseReason | None = None
+    aggregate: bool = False
+
+    def error_payload(self, prior_ids: Sequence[str]) -> RawCallPayload | None:
+        if self.row_error is None:
+            return None
+        if type(self.reason) is MalformedResponseReason:
+            family = "malformed_response"
+        elif type(self.reason) is ResponseRefusedReason:
+            family = "response_refused"
+        elif type(self.reason) is ServiceReportedFailureReason:
+            if self.reason is ServiceReportedFailureReason.JOB_FAILED:
+                return RawCallPayload({"type": "service_error", "code": "unknown", "retryable": False})
+            family = "service_reported_failure"
+        else:
+            raise ValueError("Missing Textract response classification")
+        # Landscape assigns the current row's own id inside record_call.
+        # The current call plus the ordered preceding page ids cover the graph.
+        scope = {"prior_page_call_ids": tuple(prior_ids), "includes_current_call": True} if self.aggregate else {}
+        return RawCallPayload({"type": family, "reason": self.reason.value, "retryable": False, **scope})
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedAnalysisPage(AnalysisResultPage):
+    verdict: TextractVerdict
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedInlineResult(InlineAnalysisResult):
+    verdict: TextractVerdict
+
+
+def _invalid_result(error: MalformedTextractResponse, reason: MalformedResponseReason, *, aggregate: bool = False) -> TextractVerdict:
+    return TextractVerdict(
+        row_error={"reason": error.category, "error_type": "result_validation"},
+        reason=reason if error.category == "malformed_response" else ResponseRefusedReason.RESULT_LIMIT,
+        aggregate=aggregate,
+    )
+
+
+def admit_inline(
+    result: InlineAnalysisResult, *, feature_types: tuple[str, ...], max_blocks: int, max_result_bytes: int
+) -> TextractVerdict:
+    try:
+        normalized = normalize_analyze_document_result(
+            response=result.semantic_response, feature_types=feature_types, max_blocks=max_blocks, max_result_bytes=max_result_bytes
+        )
+    except MalformedTextractResponse as exc:
+        return _invalid_result(exc, MalformedResponseReason.RESULT_INLINE)
+    if normalized.page_count != 1:
+        return TextractVerdict(
+            row_error={"reason": "validation_failed", "error_type": "page_count", "expected": "1", "actual": str(normalized.page_count)},
+            reason=ResponseRefusedReason.PAGE_COUNT,
+        )
+    return TextractVerdict(normalized=normalized)
+
+
+@dataclass(slots=True, kw_only=True)
+class TextractPoll:
+    """A single job's bounded pages and the audit identities of accepted continuations."""
+
+    feature_types: tuple[str, ...]
+    s3_version: str | None
+    max_blocks: int
+    max_result_bytes: int
+    max_result_pages: int
+    pages: list[TextractPage] = field(default_factory=list, init=False)
+    tokens: set[str] = field(default_factory=set, init=False)
+    call_ids: list[str] = field(default_factory=list, init=False)
+    source_ids: list[str] = field(default_factory=list, init=False)
+    result_bytes: int = field(default=0, init=False)
+    blocks: int = field(default=0, init=False)
+
+    def admit(self, page: AnalysisResultPage, *, job_id: str) -> TextractVerdict:
+        data = page.semantic_response
+        invalid = MalformedResponseReason.RESULT_PAGE
+        limit = ResponseRefusedReason.RESULT_LIMIT
+        if "JobStatus" not in data or type(data["JobStatus"]) is not str:
+            return TextractVerdict(row_error={"reason": "malformed_response", "error_type": "job_status"}, reason=invalid)
+        status = data["JobStatus"]
+        token = page.next_token
+        if status == "IN_PROGRESS":
+            if token is not None:
+                return TextractVerdict(row_error={"reason": "malformed_response", "error_type": "premature_next_token"}, reason=invalid)
+            return TextractVerdict()
+        if status == "FAILED":
+            return TextractVerdict(row_error={"reason": "analysis_failed"}, reason=ServiceReportedFailureReason.JOB_FAILED)
+        if status == "PARTIAL_SUCCESS":
+            return TextractVerdict(row_error={"reason": "partial_success"}, reason=ServiceReportedFailureReason.PARTIAL_SUCCESS)
+        if status != "SUCCEEDED":
+            return TextractVerdict(row_error={"reason": "malformed_response", "error_type": "unknown_status"}, reason=invalid)
+        self.result_bytes += len(canonical_json(data).encode("utf-8"))
+        if self.result_bytes > self.max_result_bytes:
+            return TextractVerdict(row_error={"reason": "result_too_large"}, reason=limit, aggregate=bool(self.pages))
+        if "Blocks" not in data or type(data["Blocks"]) not in (list, tuple):
+            return TextractVerdict(row_error={"reason": "malformed_response", "error_type": "blocks"}, reason=invalid)
+        self.blocks += len(data["Blocks"])
+        if self.blocks > self.max_blocks:
+            return TextractVerdict(row_error={"reason": "too_many_blocks"}, reason=limit, aggregate=bool(self.pages))
+        try:
+            parsed = parse_textract_page(data, index=len(self.pages), max_blocks=self.max_blocks)
+        except MalformedTextractResponse as exc:
+            return _invalid_result(exc, invalid)
+        if token is not None:
+            if token in self.tokens:
+                return TextractVerdict(row_error={"reason": "pagination_cycle"}, reason=invalid)
+            if len(self.pages) + 1 >= self.max_result_pages:
+                return TextractVerdict(row_error={"reason": "pagination_limit_exceeded"}, reason=limit)
+            self.tokens.add(token)
+            self.pages.append(parsed)
+            return TextractVerdict()
+        try:
+            normalized = normalize_textract_pages(
+                (*self.pages, parsed),
+                job_id=job_id,
+                feature_types=self.feature_types,
+                s3_version=self.s3_version,
+                max_result_bytes=self.max_result_bytes,
+            )
+        except MalformedTextractResponse as exc:
+            return _invalid_result(exc, MalformedResponseReason.RESULT_AGGREGATE, aggregate=True)
+        return TextractVerdict(normalized=normalized)
+
+
+@dataclass(frozen=True, slots=True)
+class _SemanticOutcome:
+    verdict: TextractVerdict | None
+    response: RawCallPayload
+    error: RawCallPayload | None
+    failure: Exception | None
+
+    @property
+    def status(self) -> CallStatus:
+        return CallStatus.SUCCESS if self.error is None else CallStatus.ERROR
+
+
+def _classify(
+    response: RawCallPayload,
+    parse: Callable[[], TextractVerdict],
+    *,
+    poll: TextractPoll | None = None,
+    replay: ReplayCallEvidence | None = None,
+) -> _SemanticOutcome:
+    try:
+        verdict = parse()
+        error = verdict.error_payload(poll.call_ids if poll else ())
+    except Exception as exc:
+        return _SemanticOutcome(
+            None,
+            RawCallPayload({**response.data, "status": "classifier_failed"}),
+            RawCallPayload({"type": type(exc).__name__, "reason": MalformedResponseReason.CLASSIFIER_FAILED.value, "retryable": False}),
+            exc,
+        )
+    status = "success" if error is None else error.data["type"]
+    classified = _SemanticOutcome(verdict, RawCallPayload({**response.data, "status": status}), error, None)
+    if replay is not None:
+        expected = verdict.error_payload(poll.source_ids if poll else ())
+        if (
+            replay.status is not classified.status
+            or response.data["status"] != status
+            or canonical_json(replay.error_data) != canonical_json(None if expected is None else expected.to_dict())
+        ):
+            raise AuditIntegrityError(f"Textract replay call {replay.source_call_id} has contradictory semantic evidence")
+    return classified
 
 
 class TextractSDKClient(Protocol):
@@ -484,9 +675,13 @@ class _TextractAuditedClient(AuditedClientBase):
         error_payload: RawCallPayload | None,
         status: CallStatus,
         latency_ms: float,
+        telemetry_request: RawCallPayload,
+        telemetry_response: RawCallPayload,
         replay_evidence: ReplayCallEvidence | None = None,
         lookup_request: RawCallPayload | None = None,
-    ) -> None:
+        classifier_failure: Exception | None = None,
+        poll_page: tuple[TextractPoll, ParsedAnalysisPage] | None = None,
+    ) -> Call:
         call = self._record_call(
             call_index=call_index,
             call_type=CallType.HTTP,
@@ -497,19 +692,55 @@ class _TextractAuditedClient(AuditedClientBase):
             latency_ms=latency_ms,
             source_call_id=None if replay_evidence is None else replay_evidence.source_call_id,
         )
+        # Once the row is durable, verification or telemetry must not replace
+        # an unexpected classifier exception. Audit write failures still win.
         session = self._call_mode_session
-        if session is not None and session.mode is RunMode.VERIFY:
-            session.verify_call(
-                call_type=CallType.HTTP,
-                request_data=request_payload.to_dict() if lookup_request is None else lookup_request.to_dict(),
-                current_state_id=self._state_id,
-                current_operation_id=self._operation_id,
-                current_call_index=call_index,
-                current_call_id=call.call_id,
-                live_status=status,
-                live_response_data=response_payload.to_dict(),
-                live_error_data=None if error_payload is None else error_payload.to_dict(),
+        try:
+            if session is not None and session.mode is RunMode.VERIFY:
+                # The persisted row links this run's calls. Compare the same
+                # logical pages using the source run's parent-local identities.
+                comparison_error = error_payload
+                if poll_page is not None:
+                    poll, page = poll_page
+                    if page.verdict.aggregate:
+                        comparison_error = page.verdict.error_payload(poll.source_ids)
+                decision = session.verify_call(
+                    call_type=CallType.HTTP,
+                    request_data=request_payload.to_dict() if lookup_request is None else lookup_request.to_dict(),
+                    current_state_id=self._state_id,
+                    current_operation_id=self._operation_id,
+                    current_call_index=call_index,
+                    current_call_id=call.call_id,
+                    live_status=status,
+                    live_response_data=response_payload.to_dict(),
+                    live_error_data=None if comparison_error is None else comparison_error.to_dict(),
+                )
+                if poll_page is not None and page.next_token is not None and status is CallStatus.SUCCESS:
+                    if decision.source_call_id is None:
+                        raise AuditIntegrityError("Textract continuation verification has no source call")
+                    poll.source_ids.append(decision.source_call_id)
+            self._emit_after_audit(
+                status=status,
+                latency_ms=latency_ms,
+                request_payload=request_payload,
+                response_payload=response_payload,
+                telemetry_request=telemetry_request,
+                telemetry_response=telemetry_response,
             )
+        except Exception as secondary:
+            if classifier_failure is None:
+                raise
+            if classifier_failure.__cause__ is None:
+                classifier_failure.__cause__ = secondary
+            else:
+                classifier_failure.add_note(f"Secondary failure after audit: {type(secondary).__name__}")
+        if classifier_failure is not None:
+            if replay_evidence is not None:
+                raise AuditIntegrityError(
+                    f"Textract replay call {replay_evidence.source_call_id} classifier_failed"
+                ) from classifier_failure
+            raise classifier_failure
+        return call
 
     def _finish_replay(
         self,
@@ -520,32 +751,34 @@ class _TextractAuditedClient(AuditedClientBase):
         telemetry_request: RawCallPayload,
         operation: str,
         lookup_request: RawCallPayload | None = None,
-    ) -> None:
+        classified: _SemanticOutcome | None = None,
+    ) -> Call:
         payload = evidence.response_data
         if payload is None:
             raise AuditIntegrityError(f"Textract replay call {evidence.source_call_id} has no response")
         response_payload = RawCallPayload(payload)
         error_payload = None if evidence.error_data is None else RawCallPayload(evidence.error_data)
+        status = evidence.status
+        if classified is not None:
+            status = classified.status
+            response_payload = classified.response
+            error_payload = classified.error
         latency_ms = evidence.latency_ms if evidence.latency_ms is not None else 0.0
-        self._record_mode_outcome(
+        telemetry_response = RawCallPayload(
+            {"operation": operation, "status": response_payload.data["status"], "attempts": payload["attempts"]}
+        )
+        return self._record_mode_outcome(
             call_index=call_index,
             request_payload=request_payload,
             response_payload=response_payload,
             error_payload=error_payload,
-            status=evidence.status,
+            status=status,
             latency_ms=latency_ms,
             replay_evidence=evidence,
             lookup_request=lookup_request,
-        )
-        attempts = payload["attempts"]
-        telemetry_response = RawCallPayload({"operation": operation, "status": payload["status"], "attempts": attempts})
-        self._emit_after_audit(
-            status=evidence.status,
-            latency_ms=latency_ms,
-            request_payload=request_payload,
-            response_payload=response_payload,
             telemetry_request=telemetry_request,
             telemetry_response=telemetry_response,
+            classifier_failure=None if classified is None else classified.failure,
         )
 
     def _bounded_semantic_response(
@@ -838,12 +1071,6 @@ class TextractClient(_TextractAuditedClient):
             error_payload=error_payload,
             latency_ms=latency_ms,
             lookup_request=lookup_request,
-        )
-        self._emit_after_audit(
-            status=call_status,
-            latency_ms=latency_ms,
-            request_payload=request_payload,
-            response_payload=response_payload,
             telemetry_request=telemetry_request,
             telemetry_response=telemetry_response,
         )
@@ -931,7 +1158,7 @@ class TextractClient(_TextractAuditedClient):
         live["next_token_fingerprint"] = source_fingerprint
         return RawCallPayload(live)
 
-    def get_document_analysis(self, *, job_id: str, next_token: str | None) -> AnalysisResultPage:
+    def get_document_analysis(self, *, job_id: str, next_token: str | None, poll: TextractPoll) -> ParsedAnalysisPage:
         sdk_request: dict[str, Any] = {"JobId": job_id, "MaxResults": 1000}
         if next_token is not None:
             sdk_request["NextToken"] = next_token
@@ -949,7 +1176,7 @@ class TextractClient(_TextractAuditedClient):
         if replay is not None:
             retained, _attempts = _replay_attempts(replay, operation="get_document_analysis")
             payload = retained.data
-            if replay.status is CallStatus.ERROR:
+            if replay.status is CallStatus.ERROR and "semantic_response" not in payload:
                 replay_error = _replay_error(replay, operation="get_document_analysis")
                 self._finish_replay(
                     evidence=replay,
@@ -967,28 +1194,45 @@ class TextractClient(_TextractAuditedClient):
             token = payload["next_token"]
             semantic = payload["semantic_response"]
             if (
-                replay.status is not CallStatus.SUCCESS
-                or payload["status"] != "success"
-                or type(payload["request_id_present"]) is not bool
+                type(payload["request_id_present"]) is not bool
                 or (token is not None and (type(token) is not str or not 1 <= len(token) <= _MAX_NEXT_TOKEN_LENGTH))
                 or payload["next_token_present"] is not (token is not None)
                 or payload["next_token_fingerprint"] != (None if token is None else _fingerprint(token))
                 or type(semantic) is not MappingProxyType
-                or replay.error_data is not None
+                or set(payload)
+                != {
+                    "operation",
+                    "status",
+                    "attempts",
+                    "request_id_present",
+                    "next_token_present",
+                    "next_token",
+                    "next_token_fingerprint",
+                    "semantic_response",
+                }
+                or "NextToken" in semantic
+                or "ResponseMetadata" in semantic
             ):
                 raise AuditIntegrityError(f"Textract replay call {replay.source_call_id} lacks complete result page")
             try:
                 self._bounded_semantic_response(semantic, exclude=frozenset())
             except TextractResponseError as error:
                 raise AuditIntegrityError(f"Textract replay call {replay.source_call_id} has invalid result page") from error
-            self._finish_replay(
+            page = AnalysisResultPage(semantic, token)
+            classified = _classify(retained, lambda: poll.admit(page, job_id=job_id), poll=poll, replay=replay)
+            call = self._finish_replay(
                 evidence=replay,
                 call_index=call_index,
                 request_payload=request_payload,
                 telemetry_request=telemetry_request,
                 operation="get_document_analysis",
+                classified=classified,
             )
-            return AnalysisResultPage(semantic_response=semantic, next_token=token)
+            assert classified.verdict is not None
+            if token is not None and classified.status is CallStatus.SUCCESS:
+                poll.source_ids.append(replay.source_call_id)
+                poll.call_ids.append(call.call_id)
+            return ParsedAnalysisPage(semantic, token, classified.verdict)
         lookup_request: RawCallPayload | None = None
         session = self._call_mode_session
         if session is not None and session.mode is RunMode.VERIFY:
@@ -997,6 +1241,8 @@ class TextractClient(_TextractAuditedClient):
         started = time.perf_counter()
         terminal_error: Exception | None = None
         attempts = 1
+        classifier_failure: Exception | None = None
+        error_payload: RawCallPayload | None
         try:
             self._acquire_rate_limit(timeout=self._limiter_wait_seconds)
             _reset_send_attempts()
@@ -1010,7 +1256,8 @@ class TextractClient(_TextractAuditedClient):
                 response,
                 exclude=frozenset({"ResponseMetadata", "NextToken"}),
             )
-            result_page: AnalysisResultPage | None = AnalysisResultPage(
+            result_page: ParsedAnalysisPage | None
+            page = AnalysisResultPage(
                 semantic_response=frozen_semantic,
                 next_token=returned_next_token,
             )
@@ -1026,8 +1273,6 @@ class TextractClient(_TextractAuditedClient):
                     "semantic_response": semantic_response,
                 }
             )
-            call_status = CallStatus.SUCCESS
-            error_payload = None
         except TimeoutError:
             terminal_error = TextractRateLimitTimeout(self._limiter_wait_seconds)
             result_page = None
@@ -1065,6 +1310,18 @@ class TextractClient(_TextractAuditedClient):
             call_status = CallStatus.ERROR
             error_payload = RawCallPayload({"type": error_type, "code": code, "retryable": retryable})
 
+        else:
+            classified = _classify(response_payload, lambda: poll.admit(page, job_id=job_id), poll=poll)
+            call_status, response_payload, error_payload, classifier_failure = (
+                classified.status,
+                classified.response,
+                classified.error,
+                classified.failure,
+            )
+            result_page = (
+                None if classified.verdict is None else ParsedAnalysisPage(page.semantic_response, page.next_token, classified.verdict)
+            )
+
         latency_ms = (time.perf_counter() - started) * 1000
         telemetry_response = RawCallPayload(
             {
@@ -1074,7 +1331,7 @@ class TextractClient(_TextractAuditedClient):
                 "next_token_present": returned_next_token is not None,
             }
         )
-        self._record_mode_outcome(
+        call = self._record_mode_outcome(
             call_index=call_index,
             status=call_status,
             request_payload=request_payload,
@@ -1082,15 +1339,13 @@ class TextractClient(_TextractAuditedClient):
             error_payload=error_payload,
             latency_ms=latency_ms,
             lookup_request=lookup_request,
-        )
-        self._emit_after_audit(
-            status=call_status,
-            latency_ms=latency_ms,
-            request_payload=request_payload,
-            response_payload=response_payload,
             telemetry_request=telemetry_request,
             telemetry_response=telemetry_response,
+            classifier_failure=classifier_failure,
+            poll_page=(poll, result_page) if result_page is not None else None,
         )
+        if returned_next_token is not None and call_status is CallStatus.SUCCESS:
+            poll.call_ids.append(call.call_id)
         if terminal_error is not None:
             raise terminal_error
         assert result_page is not None
@@ -1147,7 +1402,8 @@ class TextractInlineClient(_TextractAuditedClient):
         document_format: str,
         feature_types: tuple[str, ...],
         queries: Sequence[Mapping[str, Any]],
-    ) -> InlineAnalysisResult:
+        max_blocks: int,
+    ) -> ParsedInlineResult:
         """Run one audited AnalyzeDocument call and return the frozen semantic response.
 
         AnalyzeDocument has no idempotency token, so botocore's standard
@@ -1188,7 +1444,7 @@ class TextractInlineClient(_TextractAuditedClient):
         if replay is not None:
             retained, attempts = _replay_attempts(replay, operation="analyze_document")
             payload = retained.data
-            if replay.status is CallStatus.ERROR:
+            if replay.status is CallStatus.ERROR and "semantic_response" not in payload:
                 replay_error = _replay_error(replay, operation="analyze_document", inline=True)
                 self._finish_replay(
                     evidence=replay,
@@ -1203,29 +1459,38 @@ class TextractInlineClient(_TextractAuditedClient):
             ).data
             semantic = payload["semantic_response"]
             if (
-                replay.status is not CallStatus.SUCCESS
-                or payload["status"] != "success"
-                or type(payload["request_id_present"]) is not bool
+                type(payload["request_id_present"]) is not bool
                 or type(semantic) is not MappingProxyType
-                or replay.error_data is not None
+                or set(payload) != {"operation", "status", "attempts", "request_id_present", "semantic_response"}
+                or "ResponseMetadata" in semantic
             ):
                 raise AuditIntegrityError(f"Textract replay call {replay.source_call_id} lacks complete inline result")
             try:
                 self._bounded_semantic_response(semantic, exclude=frozenset())
             except TextractResponseError as error:
                 raise AuditIntegrityError(f"Textract replay call {replay.source_call_id} has invalid inline result") from error
+            inline = InlineAnalysisResult(semantic, attempts)
+            classified = _classify(
+                retained,
+                lambda: admit_inline(inline, feature_types=feature_types, max_blocks=max_blocks, max_result_bytes=self._max_response_bytes),
+                replay=replay,
+            )
             self._finish_replay(
                 evidence=replay,
                 call_index=call_index,
                 request_payload=request_payload,
                 telemetry_request=telemetry_request,
                 operation="analyze_document",
+                classified=classified,
             )
-            return InlineAnalysisResult(semantic_response=semantic, sdk_attempts=attempts)
+            assert classified.verdict is not None
+            return ParsedInlineResult(semantic, attempts, classified.verdict)
         self._admit_verify_call(call_index=call_index, request_payload=request_payload)
         started = time.perf_counter()
         terminal_error: Exception | None = None
         attempts = 1
+        classifier_failure: Exception | None = None
+        error_payload: RawCallPayload | None
         try:
             self._acquire_rate_limit(timeout=self._limiter_wait_seconds)
             _reset_send_attempts()
@@ -1236,7 +1501,8 @@ class TextractInlineClient(_TextractAuditedClient):
                 response,
                 exclude=frozenset({"ResponseMetadata"}),
             )
-            result: InlineAnalysisResult | None = InlineAnalysisResult(
+            result: ParsedInlineResult | None
+            inline = InlineAnalysisResult(
                 semantic_response=frozen_semantic,
                 sdk_attempts=attempts,
             )
@@ -1249,8 +1515,6 @@ class TextractInlineClient(_TextractAuditedClient):
                     "semantic_response": semantic_response,
                 }
             )
-            call_status = CallStatus.SUCCESS
-            error_payload = None
         except TimeoutError:
             terminal_error = TextractRateLimitTimeout(self._limiter_wait_seconds)
             result = None
@@ -1281,6 +1545,19 @@ class TextractInlineClient(_TextractAuditedClient):
             call_status = CallStatus.ERROR
             error_payload = RawCallPayload({"type": "service_error", "code": code, "retryable": retryable})
 
+        else:
+            classified = _classify(
+                response_payload,
+                lambda: admit_inline(inline, feature_types=feature_types, max_blocks=max_blocks, max_result_bytes=self._max_response_bytes),
+            )
+            call_status, response_payload, error_payload, classifier_failure = (
+                classified.status,
+                classified.response,
+                classified.error,
+                classified.failure,
+            )
+            result = None if classified.verdict is None else ParsedInlineResult(inline.semantic_response, attempts, classified.verdict)
+
         latency_ms = (time.perf_counter() - started) * 1000
         telemetry_response = RawCallPayload(
             {
@@ -1296,12 +1573,7 @@ class TextractInlineClient(_TextractAuditedClient):
             response_payload=response_payload,
             error_payload=error_payload,
             latency_ms=latency_ms,
-        )
-        self._emit_after_audit(
-            status=call_status,
-            latency_ms=latency_ms,
-            request_payload=request_payload,
-            response_payload=response_payload,
+            classifier_failure=classifier_failure,
             telemetry_request=telemetry_request,
             telemetry_response=telemetry_response,
         )

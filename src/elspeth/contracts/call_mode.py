@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from elspeth.contracts.enums import CallStatus, CallType, RunMode
 from elspeth.contracts.freeze import deep_freeze
+from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 
 if TYPE_CHECKING:
     from elspeth.contracts import SourceProtocol
@@ -24,10 +25,14 @@ class ReplayCallEvidence:
     response_data: Mapping[str, Any] | None
     error_data: Mapping[str, Any] | None
     latency_ms: float | None
+    # The LLM call row retains these counters even when no response can be stored.
+    token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE
 
     def __post_init__(self) -> None:
         if not self.source_call_id:
             raise ValueError("ReplayCallEvidence.source_call_id is required")
+        if type(self.token_usage) is not TokenUsage:
+            raise TypeError("ReplayCallEvidence.token_usage must be TokenUsage")
         object.__setattr__(self, "response_data", deep_freeze(self.response_data))
         object.__setattr__(self, "error_data", deep_freeze(self.error_data))
 
@@ -204,7 +209,7 @@ class CallModeSession(Protocol):
         current_state_id: str | None,
         current_operation_id: str | None,
     ) -> str:
-        """Check a unique parent-local semantic request before nested transport."""
+        """Check a unique parent-local request, using recorded attempt order for LLM retries."""
         ...
 
     def preflight_verify_http_managed_identity(

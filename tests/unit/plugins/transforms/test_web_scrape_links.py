@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from elspeth.core.security.web import parse_http_origin
-from elspeth.plugins.transforms.web_scrape_links import resolve_discovered_href
+from elspeth.plugins.transforms.web_scrape_links import parse_html_reference, resolve_discovered_href
 
 
 def test_relative_href_uses_final_response_url_and_strips_fragment() -> None:
@@ -19,6 +19,24 @@ def test_relative_href_uses_final_response_url_and_strips_fragment() -> None:
     assert result == "https://register.example.gov/search/detail/42?view=full"
 
 
+def test_html_reference_uses_transport_encoding_for_internationalized_host() -> None:
+    result = resolve_discovered_href(
+        "//exämple.org/étage//2;v?x=%ff&y=海",
+        base_url="https://register.example.gov/list",
+        allowed_origins=(parse_http_origin("https://xn--exmple-cua.org"),),
+        allowed_ranges=(),
+    )
+    assert result == "https://xn--exmple-cua.org/%C3%A9tage//2;v?x=%ff&y=%E6%B5%B7"
+
+
+@pytest.mark.parametrize("href", ["/" + "x" * 8192, "/?" + "x" * 4097, "/?" + "&".join(["a=1"] * 257)])
+def test_html_reference_applies_budgets_before_field_allocation(href: str) -> None:
+    with patch("elspeth.contracts.uri.parse_qsl", side_effect=AssertionError("allocated fields before checking limits")) as fields:
+        with pytest.raises(ValueError, match=r"exceeds|too many"):
+            parse_html_reference(href)
+        fields.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("href", "allowed_origin"),
     [
@@ -28,6 +46,7 @@ def test_relative_href_uses_final_response_url_and_strips_fragment() -> None:
         ("https://user:pass@register.example.gov/detail/42", "https://register.example.gov"),
         ("http://169.254.169.254/latest/meta-data/", "http://169.254.169.254"),
         ("/detail/42?access_token=secret-value", "https://register.example.gov"),
+        ("/detail/42?x=1;access_token=secret-value", "https://register.example.gov"),
         ("/detail/42\r\nHost: other.example.gov", "https://register.example.gov"),
     ],
 )

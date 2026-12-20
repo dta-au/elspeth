@@ -14,6 +14,7 @@ from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.malformed_response import ResponseRefusedError, ResponseRefusedReason
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effect_http import (
@@ -63,12 +64,16 @@ if TYPE_CHECKING:
     )
 
 
+class _ResponseTooLarge(ResponseRefusedError, RuntimeError):
+    """The configured response limit refuses the flow's reply; the caller still sees a RuntimeError."""
+
+
 class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapability):
     """Publish each engine delivery once under the flow's atomic dedup contract."""
 
     name = "power_automate"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:760d8ed428da2285"
+    source_file_hash: str | None = "sha256:d60dfbf099938ce4"
     determinism = Determinism.EXTERNAL_CALL
     config_model = PowerAutomateSinkConfig
     idempotent = True
@@ -302,31 +307,30 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
             raise FrameworkBugError("power_automate_attempt_http_missing")
         if member.member_effect_id is None:
             raise FrameworkBugError("power_automate_member_identity_required")
+        if operation not in ("status", "write"):
+            raise FrameworkBugError("power_automate_operation_refused")
+        delivery_id = member.member_effect_id
+        payload_hash = selected_data_hash(payload)
         body: dict[str, object] = {
             "protocol": PROTOCOL,
             "operation": operation,
-            "delivery_id": member.member_effect_id,
-            "payload_sha256": selected_data_hash(payload),
+            "delivery_id": delivery_id,
+            "payload_sha256": payload_hash,
         }
         if operation == "write":
             body["data"] = payload
         if len(canonical_json(body).encode("utf-8")) > self._cfg.max_request_body_bytes:
             raise ValueError("power_automate_request_too_large")
-        response = ctx.http_post.post_json(SinkEffectHTTPPostRequest(body))
-        if response.status_code != 200:
-            raise RuntimeError("power_automate_http_status_refused")
-        if response.content_type is None or response.content_type.split(";", 1)[0].strip().lower() != "application/json":
-            raise RuntimeError("power_automate_media_type_refused")
-        if len(response.body) > self._cfg.max_response_body_bytes:
-            raise RuntimeError("power_automate_response_too_large")
-        if operation not in ("status", "write"):
-            raise FrameworkBugError("power_automate_operation_refused")
-        result = parse_effect_response(
-            response.body,
-            expected_delivery_id=member.member_effect_id,
-            expected_payload_sha256=selected_data_hash(payload),
-            operation=operation,
-        )
+
+        def admit_effect(data: bytes) -> PowerAutomateEffectResponse:
+            if len(data) > self._cfg.max_response_body_bytes:
+                raise _ResponseTooLarge("power_automate_response_too_large", reason=ResponseRefusedReason.SIZE_LIMIT)
+            return parse_effect_response(data, expected_delivery_id=delivery_id, expected_payload_sha256=payload_hash, operation=operation)
+
+        response = ctx.http_post.post_json(SinkEffectHTTPPostRequest(body, parse_response=admit_effect))
+        result = response.parsed
+        if not isinstance(result, PowerAutomateEffectResponse):
+            raise FrameworkBugError("Power Automate write did not return an admitted effect")
         return result, response
 
     @staticmethod

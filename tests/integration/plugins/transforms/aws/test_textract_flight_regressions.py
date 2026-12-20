@@ -14,6 +14,7 @@ from tests.integration.plugins.transforms.aws.test_textract_document_analysis_pi
 
 from elspeth.cli_helpers import instantiate_plugins_from_config
 from elspeth.config_loading import load_settings
+from elspeth.contracts import CallStatus
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -108,9 +109,9 @@ def test_real_retry_attempts_have_replayable_flight_bindings(tmp_path, monkeypat
     assert states[0].state_id != states[1].state_id
     failed_reason = json.loads(states[0].error_json)
     assert failed_reason.get("context", {}).get("flight_id") == states[0].state_id
-    success_flight = AWSTextractDocumentAnalysis._source_bucket_region_flight_id(states[1])
+    success_flight = AWSTextractDocumentAnalysis._source_row(states[1]).flight_id
     assert success_flight == states[1 if stage == "head" else 0].state_id
-    assert AWSTextractDocumentAnalysis._source_bucket_region_flight_id(states[0]) == states[0].state_id
+    assert AWSTextractDocumentAnalysis._source_row(states[0]).flight_id == states[0].state_id
     document["run_mode"] = "replay"
     document["replay_from"] = result.run_id
     document["concurrency"] = {"max_workers": 1}
@@ -140,9 +141,26 @@ def test_real_retry_attempts_have_replayable_flight_bindings(tmp_path, monkeypat
     assert replay_result.rows_succeeded == 1
 
 
-def test_replay_of_replay_has_local_flight_identity(tmp_path, monkeypatch):
+@pytest.mark.parametrize("late", [False, True], ids=["on-time", "late"])
+@pytest.mark.parametrize("malformed", [False, True], ids=["usable", "malformed"])
+def test_replay_of_replay_has_local_flight_identity(tmp_path, monkeypatch, late, malformed):
     settings_path, _ = _settings_document(tmp_path)
     textract, s3 = _FakeTextractSDK(), _FakeS3SDK()
+    clock = _JumpingMonotonicClock()
+    deadline = yaml.safe_load(settings_path.read_text())["transforms"][0]["options"]["poll_timeout_seconds"]
+    original = textract.get_document_analysis
+
+    def poll_page(**kwargs):
+        page = original(**kwargs)
+        if "NextToken" in kwargs:
+            if late:
+                clock.jump(deadline)
+            if malformed:
+                return {key: value for key, value in page.items() if key != "Blocks"}
+        return page
+
+    monkeypatch.setattr("elspeth.plugins.transforms.aws.textract_document_analysis.time", clock)
+    monkeypatch.setattr(textract, "get_document_analysis", poll_page)
     monkeypatch.setattr("elspeth.plugins.transforms.aws.textract_document_analysis.build_textract_sdk_client", lambda **kwargs: textract)
     monkeypatch.setattr("elspeth.plugins.transforms.aws.textract_document_analysis.build_s3_head_bucket_sdk_client", lambda **kwargs: s3)
     db = LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}")
@@ -177,12 +195,21 @@ def test_replay_of_replay_has_local_flight_identity(tmp_path, monkeypatch):
             sink_effect_modes=bundle.sink_effect_modes,
         )
         result = Orchestrator(db).run(pipeline, graph=graph, settings=settings, payload_store=store)
-        assert result.rows_succeeded == 1
+        assert len(textract.get_requests) == 3
         previous = result.run_id
         read = RecorderFactory.read_only(db, payload_store=store)
         row = read.query.get_rows(result.run_id)[0]
         token = read.query.get_tokens(row.row_id)[0]
         node_id = graph.get_transform_id_map()[0]
         state = next(s for s in read.query.get_node_states_for_token(token.token_id) if s.node_id == node_id)
-        reason = json.loads(state.success_reason_json)
-        assert reason["metadata"]["bucket_region_verification"].get("flight_id") == state.state_id
+        calls = sorted(read.query.get_calls_for_states([state.state_id]), key=lambda call: call.call_index)
+        assert [call.status for call in calls] == [CallStatus.SUCCESS] * 4 + [CallStatus.ERROR if malformed else CallStatus.SUCCESS]
+        if late or malformed:
+            assert result.rows_failed == 1
+            reason = json.loads(state.error_json)
+            assert reason["reason"] == ("poll_timeout" if late else "malformed_response")
+            assert reason["bucket_region_verification"]["flight_id"] == state.state_id
+        else:
+            assert result.rows_succeeded == 1
+            reason = json.loads(state.success_reason_json)
+            assert reason["metadata"]["bucket_region_verification"]["flight_id"] == state.state_id
