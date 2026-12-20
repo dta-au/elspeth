@@ -65,6 +65,7 @@ from elspeth.core.checkpoint.recovery import (
     check_source_lifecycle_resumable,
     group_binding_view_from_graph,
 )
+from elspeth.core.config import RetrySettings
 from elspeth.core.dag.group_bindings import CloserKind
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.group_settlement import GroupSettlementReads
@@ -1334,7 +1335,9 @@ class ResumeCoordinator:
                 coalesce_executor=run_ctx.coalesce_executor,
                 coalesce_node_map=run_ctx.coalesce_node_map,
             )
-            preflight_retry_manager = RetryManager(RuntimeRetryConfig.from_settings(settings.retry)) if settings is not None else None
+            preflight_retry_manager = RetryManager(
+                RuntimeRetryConfig.from_settings(settings.retry if settings is not None else RetrySettings())
+            )
             try:
                 # The processor is built and the barrier journal restored (which
                 # mints the work of committed coalesce/aggregation residuals):

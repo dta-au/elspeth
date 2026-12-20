@@ -65,9 +65,7 @@ from elspeth.plugins.transforms.aws.textract_config_shared import (
 )
 from elspeth.plugins.transforms.aws.textract_regions import TEXTRACT_INVARIANT_PROBE_REGION, TEXTRACT_REGIONS
 from elspeth.plugins.transforms.aws.textract_result import (
-    MalformedTextractResponse,
     NormalizedTextractResult,
-    normalize_analyze_document_result,
 )
 
 _PAYLOAD_REF_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
@@ -278,7 +276,7 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_inline_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:e10303cba8d646d7"
+    source_file_hash: str | None = "sha256:f052cfb36f886e61"
     config_model = AWSTextractInlineAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -599,6 +597,7 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
                 document_format=self._document_format,
                 feature_types=self._feature_types,
                 queries=self._query_requests,
+                max_blocks=self._max_blocks,
             )
         except TextractServiceError as error:
             if error.retryable:
@@ -619,29 +618,11 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
             response_reason: TransformErrorCategory = "result_too_large" if error.category == "response_too_large" else "malformed_response"
             return TransformResult.error({"reason": response_reason, "error_type": "analyze_response"}, retryable=False)
 
-        try:
-            normalized = normalize_analyze_document_result(
-                response=analysis.semantic_response,
-                feature_types=self._feature_types,
-                max_blocks=self._max_blocks,
-                max_result_bytes=self._max_result_bytes,
-            )
-        except MalformedTextractResponse as error:
-            # Dispatch on the structured category, never the message: the
-            # message can embed provider-controlled block text.
-            validation_reason: TransformErrorCategory = error.category
-            return TransformResult.error({"reason": validation_reason, "error_type": "result_validation"}, retryable=False)
-
-        if normalized.page_count != 1:
-            return TransformResult.error(
-                {
-                    "reason": "validation_failed",
-                    "error_type": "page_count",
-                    "expected": "1",
-                    "actual": str(normalized.page_count),
-                },
-                retryable=False,
-            )
+        if analysis.verdict.row_error is not None:
+            return TransformResult.error(analysis.verdict.row_error, retryable=False)
+        normalized = analysis.verdict.normalized
+        if normalized is None:
+            raise FrameworkBugError("Admitted inline analysis has no normalized result")
 
         return self._build_enriched_result(
             row,

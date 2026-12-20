@@ -557,6 +557,8 @@ TransformErrorCategory = Literal[
     "invalid_json_response",
     "invalid_json_type",
     "empty_choices",
+    "empty_completion",
+    "unexpected_tool_calls",
     "malformed_response",
     "missing_output_field",
     "response_truncated",
@@ -651,6 +653,13 @@ TransformErrorCategory = Literal[
     # on_miss is fail.
     "file_inject_miss",
 ]
+
+
+class RejectedAttempt(TypedDict):
+    """A rejected generation linked to the semantic call that produced it."""
+
+    call_id: str
+    reason: str
 
 
 class TransformErrorReason(TypedDict):
@@ -756,6 +765,7 @@ class TransformErrorReason(TypedDict):
     error: NotRequired[str]
     field: NotRequired[str]
     error_type: NotRequired[str]
+    refusal: NotRequired[Literal["link.not_allowed"]]
     message: NotRequired[str]
     code: NotRequired[str]
     configured_region: NotRequired[str]
@@ -845,6 +855,7 @@ class TransformErrorReason(TypedDict):
     violations: NotRequired[list[dict[str, Any]]]
 
     # Rate limiting/timeout context
+    rejected_attempts: NotRequired[list[RejectedAttempt]]
     attempts: NotRequired[int]  # Total attempts made before the engine retry budget was exhausted
     elapsed_seconds: NotRequired[float]
     max_seconds: NotRequired[float]
@@ -1841,6 +1852,14 @@ class PluginRetryableError(Exception):
         self.retryable = retryable
         self.status_code = status_code
 
+    def to_transform_error_reason(self, reason: TransformErrorCategory) -> TransformErrorReason:
+        """Describe this attempt when the engine routes the row after a plugin exception.
+
+        A plugin can add its own response evidence to the returned reason.
+        The engine supplies the disposition and applies the shared audit scrub.
+        """
+        return {"reason": reason, "error": render_exception_for_audit(self)}
+
 
 # TIER-2: Transient S3 proof failure stays row-retryable while carrying its audited flight identity.
 class BucketRegionRetryableError(PluginRetryableError, AuditEvidenceBase):
@@ -1883,6 +1902,7 @@ class RuntimePreflightFailedError(AuditEvidenceBase, Exception):
         self.plugin_name = plugin_name
         self.provider = provider
         self.cause_type = type(cause).__name__
+        self.cause = cause
         retryable_cause = cast(PluginRetryableError, cause) if issubclass(type(cause), PluginRetryableError) else None
         self.retryable = retryable_cause.retryable if retryable_cause is not None else False
         message = (

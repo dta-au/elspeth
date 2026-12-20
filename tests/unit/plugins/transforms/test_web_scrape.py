@@ -3545,7 +3545,9 @@ def test_b3_10_web_scrape_wires_max_body_bytes_into_audited_http_client(mock_ctx
         client = _AuditedHTTPClientFake((response, "https://example.com/ok", mock_ctx.landscape.record_call.return_value))
         client_cls.return_value = client
 
-        transform._fetch_url(safe_request, mock_ctx)
+        from elspeth.plugins.infrastructure.clients.http import ResponseParse
+
+        transform._fetch_url(safe_request, mock_ctx, parse=ResponseParse(transform._admit_content))
 
     assert client_cls.call_args.kwargs["max_response_body_bytes"] == 1234
     assert client.get_ssrf_safe_call_count == 1
@@ -3627,3 +3629,37 @@ def test_b3_10_text_html_passes_content_type_guard(mock_ctx):
 
     assert result.status == "success", f"text/html should succeed, got {result.status!r}: {result.reason}"
     assert result.row["page_fingerprint"] is not None
+
+
+@pytest.mark.parametrize("request_kind", ["get", "query", "post"])
+@pytest.mark.parametrize("usable", [False, True], ids=["refused", "admitted"])
+def test_first_page_audits_media_before_extraction(usable: bool, request_kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from tests.unit.plugins.clients.test_http import recorded_row
+
+    with recorded_row() as (ctx, factory), patch("socket.getaddrinfo", _mock_getaddrinfo()), respx.mock:
+        monkeypatch.setattr(ctx, "payload_store", _PayloadStoreFake("processed-ref"))
+        monkeypatch.setattr(ctx, "rate_limit_registry", _RateLimitRegistryFake())
+        options = _make_basic_transform_options()
+        if request_kind == "query":
+            options["query"] = {"page": "1"}
+        transform = _make_post_transform() if request_kind == "post" else WebScrapeTransform(options)
+        route = respx.post if request_kind == "post" else respx.get
+        route(host=_TEST_IP, path="/page").respond(
+            200, content=b"<main>Example page</main>", headers={"content-type": "text/html" if usable else "application/octet-stream"}
+        )
+        transform.on_start(ctx)
+        try:
+            result = transform.process(make_pipeline_row({"url": "https://example.com/page", "query_body": {"a": 1}}), ctx)
+        finally:
+            transform.close()
+        [call] = factory.execution.get_all_calls_for_run(ctx.run_id)
+        if usable:
+            assert call.status is CallStatus.SUCCESS
+            assert result.row is not None and result.row["response_text"] == "<main>Example page</main>"
+        else:
+            assert result.status == "error" and result.row is None
+            assert call.status is CallStatus.ERROR and call.error_json is not None
+            error = json.loads(call.error_json)
+            assert (error["type"], error["reason"]) == ("ResponseRefusedError", "content_type_not_allowed")

@@ -6,10 +6,10 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock
 
 import httpx
@@ -17,8 +17,10 @@ import pytest
 import respx
 
 from elspeth.contracts import CallStatus, CallType
+from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError
@@ -32,10 +34,10 @@ from elspeth.plugins.infrastructure.clients.llm import (
     FilteredCompletionError,
     LLMClientError,
     LLMResponse,
+    MalformedGenerationError,
     NetworkError,
     RateLimitError,
     ServerError,
-    UnsupportedResponseError,
 )
 from elspeth.plugins.transforms.llm.provider import (
     FinishReason,
@@ -129,7 +131,11 @@ class FakeAuditRecorder:
 
     def record_call(self, **call: Any) -> SimpleNamespace:
         self.calls.append(call)
-        return SimpleNamespace(request_ref=f"request-{len(self.calls)}", response_ref=f"response-{len(self.calls)}")
+        return SimpleNamespace(
+            call_id=call.get("call_id") or f"call-{len(self.calls)}",
+            request_ref=f"request-{len(self.calls)}",
+            response_ref=f"response-{len(self.calls)}",
+        )
 
     def record_operation_call(self, **call: Any) -> SimpleNamespace:
         self.operation_calls.append(call)
@@ -190,7 +196,7 @@ def test_governance_guards_sdk_and_settles_error_once(preflight: bool, refused: 
 @pytest.mark.parametrize(
     ("content", "finish_reason", "error_type", "error_message"),
     [
-        ("   ", "stop", EmptyCompletionError, "without an explicit refusal"),
+        ("   ", "stop", MalformedGenerationError, "without an explicit refusal"),
         ("partial", "content_filter", LLMClientError, "unusable finish reason"),
     ],
 )
@@ -222,6 +228,57 @@ def test_runtime_preflight_rejects_unusable_completion(
     assert len(recorder.operation_calls) == 1
     assert recorder.operation_calls[0]["approved_prompt_artifact_hash"] is None
     assert provider._llm_clients == {}
+
+
+@pytest.mark.parametrize("finish_reason", ["stop", "length", "content_filter"])
+@pytest.mark.parametrize("preflight", [False, True], ids=["query", "preflight"])
+def test_azure_audits_returned_completion_before_row_or_preflight_classification(finish_reason: str, preflight: bool) -> None:
+    recorder = FakeAuditRecorder()
+    provider = AzureLLMProvider(
+        endpoint="https://test.openai.azure.com/",
+        api_key="test-key",
+        api_version="2024-10-21",
+        deployment_name="test-model",
+        recorder=cast(PluginAuditWriter, recorder),
+        run_id="run-1",
+        telemetry_emit=FakeTelemetryEmit(),
+    )
+    content = "sample answer"
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason=finish_reason)],
+        model="test-model",
+        usage=SimpleNamespace(prompt_tokens=9, completion_tokens=3, total_tokens=12),
+        model_dump=lambda: {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}], "model": "test-model"},
+    )
+    create = Mock(spec=lambda **kwargs: response, return_value=response)
+    provider._underlying_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    def smoke() -> None:
+        provider.runtime_preflight(operation_id="op-1", temperature=None, model="test-model", coordination_token=_LEADER_TOKEN)
+
+    if preflight and finish_reason != "stop":
+        with pytest.raises(LLMClientError, match="unusable finish reason") as caught:
+            smoke()
+        assert caught.value.retryable is False
+    elif preflight:
+        smoke()
+    else:
+        result = provider.execute_query(
+            [ChatMessage(role="user", content="hello")],
+            model="test-model",
+            temperature=None,
+            max_tokens=32,
+            audit_parent=LLMAuditParent.for_row(member_token=_MEMBER_TOKEN, work_item=_WORK_ITEM, state_id="state-1", token_id="token-1"),
+        )
+        assert result.content == content and result.finish_reason == finish_reason
+    create.assert_called_once()
+    [record] = recorder.operation_calls if preflight else recorder.calls
+    assert record["call_type"] is CallType.LLM
+    assert record["status"] is (CallStatus.SUCCESS if finish_reason == "stop" else CallStatus.ERROR)
+    assert record["response_data"].content == content
+    assert record["token_usage"].completion_tokens == 3
+    if finish_reason != "stop":
+        assert record["error"].retryable is False
 
 
 def _recording_azure_provider(create_calls: list[dict[str, Any]]) -> AzureLLMProvider:
@@ -327,6 +384,7 @@ class ChatCompletionCall:
     max_tokens: int | None
     response_format: dict[str, Any] | None
     approved_prompt_artifact_hash: str | None
+    completion_check: CompletionCheck | None
 
 
 @dataclass
@@ -344,6 +402,7 @@ class FakeLLMClient:
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
         approved_prompt_artifact_hash: str | None = None,
+        completion_check: CompletionCheck | None = None,
     ) -> LLMResponse:
         self.calls.append(
             ChatCompletionCall(
@@ -353,6 +412,7 @@ class FakeLLMClient:
                 max_tokens=max_tokens,
                 response_format=response_format,
                 approved_prompt_artifact_hash=approved_prompt_artifact_hash,
+                completion_check=completion_check,
             )
         )
         if self.error is not None:
@@ -434,6 +494,80 @@ def _make_llm_response(
 
 class TestExecuteQuery:
     """Tests for execute_query method."""
+
+    @respx.mock
+    def test_native_sdk_unrepresentable_token_count_keeps_the_rejection_receipt(self) -> None:
+        from tests.fixtures.landscape import make_recorder_with_run
+
+        setup = make_recorder_with_run()
+        with closing(setup.db):
+            op = setup.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+            provider = AzureLLMProvider(
+                endpoint="https://test.openai.azure.com/",
+                api_key="test-key",
+                api_version="2024-10-21",
+                deployment_name="gpt-4o",
+                recorder=setup.factory.plugin_audit_writer(),
+                run_id=setup.run_id,
+                telemetry_emit=FakeTelemetryEmit(),
+            )
+            route = respx.post(
+                "https://test.openai.azure.com/openai/deployments/gpt-4o/chat/completions", params={"api-version": "2024-10-21"}
+            ).respond(
+                200,
+                json={
+                    "id": "token-usage",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gpt-4o",
+                    "choices": [],
+                    "usage": {"prompt_tokens": 2**63, "completion_tokens": 1, "total_tokens": 2**63 + 1, "cost": 0.125},
+                },
+            )
+            with closing(provider), pytest.raises(MalformedGenerationError) as caught:
+                provider.execute_query(
+                    [ChatMessage(role="user", content="hello")],
+                    model="gpt-4o",
+                    temperature=None,
+                    max_tokens=32,
+                    audit_parent=LLMAuditParent.for_operation(operation_id=op.operation_id, coordination_token=setup.coordination_token),
+                )
+            assert route.call_count == 1
+            [call] = setup.execution.get_operation_calls(op.operation_id)
+            assert call.status is CallStatus.ERROR and call.call_id == caught.value.call_id
+            assert caught.value.retryable and caught.value.reason == "malformed_response"
+            assert (call.prompt_tokens, call.completion_tokens) == (None, 1)
+            assert call.error_json is not None and json.loads(call.error_json)["provider_cost"] == 0.125
+
+    @pytest.mark.parametrize("preflight", [False, True], ids=["query", "preflight"])
+    @respx.mock
+    def test_native_sdk_invalid_json_preserves_one_retryable_receipt(self, preflight: bool) -> None:
+        recorder = FakeAuditRecorder()
+        provider = _make_provider(recorder)
+        route = respx.post(
+            "https://test.openai.azure.com/openai/deployments/gpt-4o/chat/completions", params={"api-version": "2024-10-21"}
+        ).respond(200, headers={"content-type": "application/json"}, content=b"{")
+        try:
+            with pytest.raises(MalformedGenerationError) as caught:
+                if preflight:
+                    provider.runtime_preflight(operation_id="op-1", temperature=None, model="gpt-4o", coordination_token=_LEADER_TOKEN)
+                else:
+                    provider.execute_query(
+                        [ChatMessage(role="user", content="hello")],
+                        model="gpt-4o",
+                        temperature=None,
+                        max_tokens=32,
+                        audit_parent=LLMAuditParent.for_row(
+                            member_token=_MEMBER_TOKEN, work_item=_WORK_ITEM, state_id="state-1", token_id="tok-1"
+                        ),
+                    )
+            assert route.call_count == 1
+            [record] = recorder.operation_calls if preflight else recorder.calls
+            assert record["status"] is CallStatus.ERROR
+            assert caught.value.reason == "malformed_response" and record["error"].retryable
+            assert caught.value.call_id == ("operation-call-1" if preflight else "call-1")
+        finally:
+            provider.close()
 
     @respx.mock
     def test_nullable_number_and_enum_schema_survive_the_native_sdk_wire(self, provider: AzureLLMProvider) -> None:
@@ -731,9 +865,9 @@ class TestExecuteQuery:
         ("content", "finish_reason", "error_type", "category", "diagnostic"),
         [
             ("", "content_filter", FilteredCompletionError, "content_policy", "filtered"),
-            ("   ", "stop", EmptyCompletionError, "client", "without an explicit refusal"),
+            ("   ", "stop", MalformedGenerationError, "response_processing", "without an explicit refusal"),
             ("", "length", EmptyCompletionError, "client", "output token budget"),
-            ("", "tool_calls", UnsupportedResponseError, "response_processing", "tool_calls"),
+            ("", "tool_calls", MalformedGenerationError, "response_processing", "tool_calls"),
         ],
     )
     def test_empty_content_is_recorded_and_raised_with_its_classification(
@@ -768,7 +902,7 @@ class TestExecuteQuery:
                 audit_parent=LLMAuditParent.for_operation(operation_id="op-1", coordination_token=_LEADER_TOKEN),
             )
         assert type(exc_info.value) is error_type
-        assert exc_info.value.retryable is False
+        assert exc_info.value.retryable is (error_type is MalformedGenerationError)
         assert len(audit_recorder.operation_calls) == 1
         recorded = audit_recorder.operation_calls[0]
         assert recorded["status"] is CallStatus.ERROR

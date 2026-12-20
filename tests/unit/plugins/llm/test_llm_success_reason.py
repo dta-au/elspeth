@@ -17,6 +17,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.engine import BufferEntry
 from elspeth.contracts.errors import CapacityError
 from elspeth.contracts.identity import TokenInfo
@@ -133,6 +134,7 @@ def _make_mock_provider(responses: list[dict[str, Any]] | None = None) -> Mock:
         max_tokens: int | None,
         audit_parent: LLMAuditParent,
         response_format: dict[str, Any] | None = None,
+        completion_check: CompletionCheck | None = None,
     ) -> LLMQueryResult:
         return LLMQueryResult(
             content=json.dumps(next(cycle)),

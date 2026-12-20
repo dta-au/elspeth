@@ -23,10 +23,11 @@ from tests.fixtures.mock_audit import mock_item_audit_authority
 from tests.fixtures.plugins import CollectSink, ListSource
 from tests.unit.engine.orchestrator.test_call_mode_session import _CURRENT_TOKEN
 from tests.unit.engine.orchestrator.test_call_mode_session import _factory as _session_factory
+from tests.unit.plugins.transforms.aws.test_textract_client import make_poll
 
 from elspeth.contracts import CallType, RunMode, RunStatus
 from elspeth.contracts.audit import NodeStateCompleted, NodeStateFailed
-from elspeth.contracts.call_mode import ArchivedCallRequestEvidence, CallModeSession
+from elspeth.contracts.call_mode import ArchivedCallRequestEvidence, CallModeSession, VerificationDecision
 from elspeth.contracts.enums import NodeStateStatus
 from elspeth.contracts.errors import AuditIntegrityError, PluginRetryableError
 from elspeth.contracts.payload_store import PayloadStore
@@ -52,13 +53,15 @@ from elspeth.plugins.transforms.aws.textract_bucket_region import (
 from elspeth.plugins.transforms.aws.textract_client import (
     AnalysisResultPage,
     InlineAnalysisResult,
+    ParsedAnalysisPage,
     StartAnalysisReceipt,
     TextractClient,
     TextractInlineClient,
+    TextractPoll,
     TextractSDKClient,
     TextractServiceError,
 )
-from elspeth.plugins.transforms.aws.textract_document_analysis import AWSTextractDocumentAnalysis
+from elspeth.plugins.transforms.aws.textract_document_analysis import AWSTextractDocumentAnalysis, _SourceRow
 from elspeth.plugins.transforms.aws.textract_inline_analysis import AWSTextractInlineAnalysis
 from elspeth.testing import make_pipeline_row
 
@@ -112,12 +115,14 @@ class _FakeAsyncClient:
             raise self.start_result
         return self.start_result
 
-    def get_document_analysis(self, **kwargs: object) -> AnalysisResultPage:
+    def get_document_analysis(self, *, poll: TextractPoll, **kwargs: object) -> ParsedAnalysisPage:
         self.get_calls.append(kwargs)
         result = self.pages.pop(0)
         if isinstance(result, Exception):
             raise result
-        return result
+        job_id = kwargs["job_id"]
+        assert isinstance(job_id, str)
+        return ParsedAnalysisPage(result.semantic_response, result.next_token, poll.admit(result, job_id=job_id))
 
 
 class _FakeCoordinator:
@@ -520,8 +525,9 @@ class _VerifySession:
             raise AuditIntegrityError("No exact source http call at parent-local index")
         return f"source-{kwargs['current_call_index']}"
 
-    def verify_call(self, **kwargs: Any) -> None:
+    def verify_call(self, **kwargs: Any) -> VerificationDecision:
         self.verifications.append(kwargs)
+        return VerificationDecision(kwargs["current_call_id"], f"source-{kwargs['current_call_index']}", True)
 
 
 class _PollSDK:
@@ -564,7 +570,13 @@ def _poll_request(*, job_id: str, next_token: str | None) -> dict[str, Any]:
 
 
 def _sdk_page(*, status: str = "SUCCEEDED", next_token: str | None = None) -> dict[str, Any]:
-    page: dict[str, Any] = {"JobStatus": status, "Blocks": [], "ResponseMetadata": {"RetryAttempts": 0, "RequestId": "req"}}
+    page: dict[str, Any] = {
+        "JobStatus": status,
+        "DocumentMetadata": {"Pages": 1},
+        "AnalyzeDocumentModelVersion": "1.0",
+        "Blocks": [] if next_token else _blocks(),
+        "ResponseMetadata": {"RetryAttempts": 0, "RequestId": "req"},
+    }
     if next_token is not None:
         page["NextToken"] = next_token
     return page
@@ -580,9 +592,10 @@ def test_f2_verify_poll_admission_substitutes_the_source_job_id_and_next_token_f
     recorder = _Recorder()
     client = _textract_client(session, _PollSDK(_sdk_page(next_token="live-token"), _sdk_page()), recorder)
 
-    first = _outcome(lambda: client.get_document_analysis(job_id="live-job", next_token=None))
+    poll = make_poll()
+    first = _outcome(lambda: client.get_document_analysis(poll=poll, job_id="live-job", next_token=None))
     assert not isinstance(first, Exception), first
-    second = _outcome(lambda: client.get_document_analysis(job_id="live-job", next_token="live-token"))
+    second = _outcome(lambda: client.get_document_analysis(poll=poll, job_id="live-job", next_token="live-token"))
     assert not isinstance(second, Exception), second
 
     assert [admission["request_data"] for admission in session.admissions] == [session.archive[0], session.archive[1]]
@@ -600,9 +613,9 @@ def test_f2_verify_poll_refuses_a_source_job_id_that_changes_within_the_row() ->
     )
     client = _textract_client(session, _PollSDK(_sdk_page(status="IN_PROGRESS"), _sdk_page()), _Recorder())
 
-    first = _outcome(lambda: client.get_document_analysis(job_id="live-job", next_token=None))
+    first = _outcome(lambda: client.get_document_analysis(poll=make_poll(), job_id="live-job", next_token=None))
     assert not isinstance(first, Exception), first
-    second = _outcome(lambda: client.get_document_analysis(job_id="live-job", next_token=None))
+    second = _outcome(lambda: client.get_document_analysis(poll=make_poll(), job_id="live-job", next_token=None))
 
     assert isinstance(second, AuditIntegrityError), second
     assert len(session.admissions) == 1
@@ -614,7 +627,7 @@ def test_f2_verify_poll_refuses_an_archived_request_of_another_operation() -> No
     session = _VerifySession({0: archived})
     client = _textract_client(session, _PollSDK(_sdk_page()), _Recorder())
 
-    outcome = _outcome(lambda: client.get_document_analysis(job_id="live-job", next_token=None))
+    outcome = _outcome(lambda: client.get_document_analysis(poll=make_poll(), job_id="live-job", next_token=None))
 
     assert isinstance(outcome, AuditIntegrityError), outcome
     assert session.admissions == []
@@ -714,6 +727,7 @@ def _run_replay_verified(transform: AWSTextractDocumentAnalysis) -> object:
             version=None,
             verification=verification,
             ctx=make_context(run_id="run-1"),
+            replay=_SourceRow(flight_id="source-state", poll_timed_out=False),
         )
     )
 
@@ -926,7 +940,7 @@ def test_f3_legacy_source_follower_without_flight_binding_fails_closed() -> None
         success_reason_json='{"action":"enriched","metadata":{"bucket_region_verification":{"cache_status":"cached"}}}',
     )
     with pytest.raises(AuditIntegrityError, match="flight binding"):
-        AWSTextractDocumentAnalysis._source_bucket_region_flight_id(source_state)
+        AWSTextractDocumentAnalysis._source_row(source_state)
 
 
 def test_f3_retryable_follower_flight_survives_failed_state_context() -> None:
@@ -967,10 +981,12 @@ def test_f3_retryable_follower_flight_survives_failed_state_context() -> None:
         duration_ms=1.0,
         error_json='{"type":"BucketRegionRetryableError","context":{"flight_id":"source-leader","inherited":true}}',
     )
-    assert AWSTextractDocumentAnalysis._source_bucket_region_flight_id(failed_state) == "source-leader"
+    assert AWSTextractDocumentAnalysis._source_row(failed_state) == _SourceRow(flight_id="source-leader", poll_timed_out=False)
 
 
 def test_f3_verified_bucket_failure_reads_flight_from_error_reason() -> None:
+    from dataclasses import replace
+
     now = datetime.now(UTC)
     failed_state = NodeStateFailed(
         state_id="source-follower",
@@ -985,7 +1001,12 @@ def test_f3_verified_bucket_failure_reads_flight_from_error_reason() -> None:
         duration_ms=1.0,
         error_json='{"reason":"submit_failed","bucket_region_verification":{"cache_status":"cached","flight_id":"source-leader"}}',
     )
-    assert AWSTextractDocumentAnalysis._source_bucket_region_flight_id(failed_state) == "source-leader"
+    assert AWSTextractDocumentAnalysis._source_row(failed_state) == _SourceRow(flight_id="source-leader", poll_timed_out=False)
+    timeout = replace(failed_state, error_json='{"reason":"poll_timeout","bucket_region_verification":{"flight_id":"source-leader"}}')
+    assert AWSTextractDocumentAnalysis._source_row(timeout) == _SourceRow(flight_id="source-leader", poll_timed_out=True)
+    inconsistent = replace(failed_state, error_json='{"reason":"poll_timeout","context":{"flight_id":"source-leader"}}')
+    with pytest.raises(AuditIntegrityError, match="poll timeout"):
+        AWSTextractDocumentAnalysis._source_row(inconsistent)
 
 
 def test_f3_head_bucket_client_reads_the_leader_role_from_the_archive() -> None:
@@ -1045,7 +1066,7 @@ def test_f6_textract_ssl_error_records_every_observed_attempt_and_is_retryable()
     client = _textract_client(None, sdk, recorder)
 
     with pytest.raises(TextractServiceError) as exc_info:
-        client.get_document_analysis(job_id="job-1", next_token=None)
+        client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
 
     assert len(sends) == 3
     assert exc_info.value.retryable is True

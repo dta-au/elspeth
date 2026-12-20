@@ -19,6 +19,7 @@ import pytest
 from pydantic import ValidationError
 
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.errors import RuntimePreflightFailedError
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
@@ -885,7 +886,7 @@ class TestTruncationDetection:
         assert result.reason["reason"] == "content_filtered"
         assert result.reason["finish_reason"] == "content_filter"
 
-    def test_tool_calls_finish_reason_returns_error(self) -> None:
+    def test_tool_calls_finish_reason_raises_for_retry(self) -> None:
         """TOOL_CALLS finish reason must not be treated as successful text output."""
         transform, mock_provider = _make_transform_with_mock_provider()
         mock_provider.execute_query.return_value = LLMQueryResult(
@@ -895,12 +896,12 @@ class TestTruncationDetection:
             finish_reason=FinishReason.TOOL_CALLS,
         )
 
-        result = transform._process_row(_make_row(), _make_ctx())
-        assert result.status == "error"
-        assert result.reason is not None
-        assert result.reason["reason"] == "unexpected_finish_reason"
-        assert result.reason["finish_reason"] == "tool_calls"
-        assert result.retryable is False
+        from elspeth.contracts.generation import MalformedGenerationError
+
+        with pytest.raises(MalformedGenerationError) as caught:
+            transform._process_row(_make_row(), _make_ctx())
+        assert caught.value.reason == "unexpected_tool_calls"
+        assert caught.value.retryable
 
     def test_missing_finish_reason_accepted_as_success(self) -> None:
         """Absent finish_reason (None) is accepted — provider already validated content.
@@ -953,7 +954,9 @@ class TestTruncationDetection:
 
         call_count = [0]
 
-        def mock_execute_query(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def mock_execute_query(
+            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+        ):
             call_count[0] += 1
             if call_count[0] == 2:
                 return LLMQueryResult(
@@ -1202,7 +1205,9 @@ class TestMultiQueryPartialFailure:
         # Mock provider: queries 1,2 succeed, query 3 fails, query 4 would succeed
         call_count = [0]
 
-        def mock_execute_query(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def mock_execute_query(
+            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+        ):
             call_count[0] += 1
             if call_count[0] == 3:
                 raise LLMClientError("Bad response for query 3", retryable=False)
@@ -1246,7 +1251,9 @@ class TestMultiQueryPartialFailure:
 
         call_count = [0]
 
-        def mock_execute_query(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def mock_execute_query(
+            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+        ):
             call_count[0] += 1
             if call_count[0] == 2:
                 return LLMQueryResult(
@@ -1404,6 +1411,7 @@ class TestMultiQueryJSONExtraction:
         transform = LLMTransform(config)
         mock_provider = Mock(spec=LLMProvider)
         mock_provider.execute_query.return_value = LLMQueryResult(
+            call_id="structured-call",
             content='{"score": 42}',
             usage=TokenUsage.known(10, 5),
             model="gpt-4o",
@@ -1435,6 +1443,7 @@ class TestMultiQueryJSONExtraction:
         transform = LLMTransform(config)
         mock_provider = Mock(spec=LLMProvider)
         mock_provider.execute_query.return_value = LLMQueryResult(
+            call_id="structured-call",
             content="not valid json at all",
             usage=TokenUsage.known(10, 5),
             model="gpt-4o",
@@ -1464,6 +1473,7 @@ class TestMultiQueryJSONExtraction:
         transform = LLMTransform(config)
         mock_provider = Mock(spec=LLMProvider)
         mock_provider.execute_query.return_value = LLMQueryResult(
+            call_id="structured-call",
             content="[1, 2, 3]",
             usage=TokenUsage.known(10, 5),
             model="gpt-4o",
@@ -1525,7 +1535,9 @@ class TestMultiQueryContextLength:
         transform = LLMTransform(config)
         call_count = [0]
 
-        def mock_execute(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def mock_execute(
+            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+        ):
             call_count[0] += 1
             if call_count[0] == 2:
                 raise ContextLengthError("Context too long for q2")
@@ -1609,6 +1621,7 @@ class TestMultiQueryNonFiniteRejection:
         """LLM response containing NaN must be rejected, not silently accepted."""
         transform, mock_provider = self._make_structured_query_transform()
         mock_provider.execute_query.return_value = LLMQueryResult(
+            call_id="structured-call",
             content='{"score": NaN}',
             usage=TokenUsage.known(10, 5),
             model="gpt-4o",
@@ -1624,6 +1637,7 @@ class TestMultiQueryNonFiniteRejection:
         """LLM response containing Infinity must be rejected."""
         transform, mock_provider = self._make_structured_query_transform()
         mock_provider.execute_query.return_value = LLMQueryResult(
+            call_id="structured-call",
             content='{"score": Infinity}',
             usage=TokenUsage.known(10, 5),
             model="gpt-4o",
@@ -1639,6 +1653,7 @@ class TestMultiQueryNonFiniteRejection:
         """LLM response containing -Infinity must be rejected."""
         transform, mock_provider = self._make_structured_query_transform()
         mock_provider.execute_query.return_value = LLMQueryResult(
+            call_id="structured-call",
             content='{"score": -Infinity}',
             usage=TokenUsage.known(10, 5),
             model="gpt-4o",
@@ -2218,13 +2233,16 @@ class TestResponseFormatPassthrough:
         if isinstance(provider_outcome, Exception):
             mock_provider.execute_query.side_effect = provider_outcome
         else:
-            mock_provider.execute_query.return_value = provider_outcome
+            mock_provider.execute_query.side_effect = [replace(provider_outcome, call_id=f"truncated-{i}") for i in (1, 2)]
         mock_tracer = Mock(spec=LangfuseTracer)
         transform._provider = mock_provider
         transform._tracer = mock_tracer
 
-        result = transform._process_row(_make_row(), _make_ctx())
+        ctx = _make_ctx()
+        ctx.max_attempts = 2
+        result = transform._process_row(_make_row(), ctx)
 
+        assert mock_tracer.record_error.call_count == (2 if expected_reason == "response_truncated" else 1)
         provider_messages = mock_provider.execute_query.call_args.args[0]
         trace_kwargs = mock_tracer.record_error.call_args.kwargs
         traced_messages = []
@@ -2334,6 +2352,7 @@ class TestMultiQueryFieldTypeValidation:
     def _execute_with_content(self, transform: Any, mock_provider: Mock, content: str) -> Any:
         """Execute _process_row with given LLM response content."""
         mock_provider.execute_query.return_value = LLMQueryResult(
+            call_id="structured-call",
             content=content,
             usage=TokenUsage.known(10, 5),
             model="gpt-4o",
@@ -2476,16 +2495,20 @@ class TestMultiQueryFieldTypeValidation:
         mock_provider = Mock(spec=LLMProvider)
         call_count = [0]
 
-        def mock_execute(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def mock_execute(
+            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+        ):
             call_count[0] += 1
             if call_count[0] == 1:
                 return LLMQueryResult(
+                    call_id="structured-call",
                     content='{"ok": "good"}',
                     usage=TokenUsage.known(10, 5),
                     model="gpt-4o",
                     finish_reason=FinishReason.STOP,
                 )
             return LLMQueryResult(
+                call_id="structured-call",
                 content='{"score": "not_a_number"}',
                 usage=TokenUsage.known(10, 5),
                 model="gpt-4o",
@@ -2586,7 +2609,9 @@ class TestMultiQuerySequentialRetryBehavior:
         # Record (query order) of calls: q1 then q2 then q2-retry.
         q2_attempts = [0]
 
-        def mock_execute(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def mock_execute(
+            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+        ):
             call_count[0] += 1
             # Fail q2's first attempt only (call #2); its retry (call #3) succeeds.
             if call_count[0] == 2:
@@ -2673,7 +2698,9 @@ class TestMultiQuerySequentialReasonImmutability:
 
         call_count = [0]
 
-        def mock_execute(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def mock_execute(
+            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+        ):
             call_count[0] += 1
             if call_count[0] == 1:
                 return LLMQueryResult(
@@ -2685,6 +2712,7 @@ class TestMultiQuerySequentialReasonImmutability:
             # Query 2: non-JSON → json_parse_failed from _execute_one_query
             return LLMQueryResult(
                 content="not valid json at all",
+                call_id=f"call-{call_count[0]}",
                 usage=TokenUsage.known(10, 5),
                 model="gpt-4o",
                 finish_reason=FinishReason.STOP,
@@ -2778,7 +2806,9 @@ class TestMultiQueryParallelExecution:
         transform = LLMTransform(config)
         call_count = [0]
 
-        def mock_execute(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def mock_execute(
+            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+        ):
             call_count[0] += 1
             if call_count[0] == 2:
                 raise ContentPolicyError("Content blocked for q2")
@@ -2826,7 +2856,9 @@ class TestMultiQueryParallelExecution:
         )
         transform = LLMTransform(config)
 
-        def mock_execute(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def mock_execute(
+            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+        ):
             # Concurrent calls can arrive in either order. Match the response
             # to the output contract in the prompt sent for this query.
             prompt = messages[-1].content
@@ -2877,7 +2909,9 @@ class TestMultiQueryParallelExecution:
         transform = LLMTransform(config)
         call_count = [0]
 
-        def mock_execute(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def mock_execute(
+            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+        ):
             call_count[0] += 1
             # q2 (2nd call) fails non-retryable; q1 and q3 succeed
             if call_count[0] == 2:
@@ -2927,7 +2961,9 @@ class TestMultiQueryParallelExecution:
         transform = LLMTransform(config)
         call_count = [0]
 
-        def mock_execute(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def mock_execute(
+            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+        ):
             call_count[0] += 1
             # q1 succeeds, q2 and q3 both fail
             if call_count[0] == 1:
@@ -4223,7 +4259,7 @@ class TestSingleQueryStructuredOutputExecution:
         assert "no downstream parser is needed" in hints
         assert "unless another transform parses them" not in hints
 
-    def test_missing_output_field_returns_error(self) -> None:
+    def test_missing_output_field_raises_for_retry(self) -> None:
         transform, mock_provider = self._make_structured_transform()
         mock_provider.execute_query.return_value = LLMQueryResult(
             content='{"score": 42}',
@@ -4232,15 +4268,15 @@ class TestSingleQueryStructuredOutputExecution:
             finish_reason=FinishReason.STOP,
         )
 
-        result = transform._process_row(_make_row(), _make_ctx())
+        from elspeth.contracts.generation import MalformedGenerationError
 
-        assert result.status == "error"
-        assert result.retryable is False
-        assert result.reason is not None
-        assert result.reason["reason"] == "missing_output_field"
-        assert result.reason["field"] == "label"
+        with pytest.raises(MalformedGenerationError) as caught:
+            transform._process_row(_make_row(), _make_ctx())
+        assert caught.value.retryable
+        assert caught.value.details["reason"] == "missing_output_field"
+        assert caught.value.details["field"] == "label"
 
-    def test_field_type_mismatch_returns_error(self) -> None:
+    def test_field_type_mismatch_raises_for_retry(self) -> None:
         transform, mock_provider = self._make_structured_transform()
         mock_provider.execute_query.return_value = LLMQueryResult(
             content='{"score": "not-a-number", "label": "pass"}',
@@ -4249,14 +4285,15 @@ class TestSingleQueryStructuredOutputExecution:
             finish_reason=FinishReason.STOP,
         )
 
-        result = transform._process_row(_make_row(), _make_ctx())
+        from elspeth.contracts.generation import MalformedGenerationError
 
-        assert result.status == "error"
-        assert result.reason is not None
-        assert result.reason["reason"] == "field_type_mismatch"
-        assert result.reason["field"] == "score"
+        with pytest.raises(MalformedGenerationError) as caught:
+            transform._process_row(_make_row(), _make_ctx())
+        assert caught.value.retryable
+        assert caught.value.details["reason"] == "field_type_mismatch"
+        assert caught.value.details["field"] == "score"
 
-    def test_json_parse_failure_returns_error(self) -> None:
+    def test_json_parse_failure_raises_for_retry(self) -> None:
         transform, mock_provider = self._make_structured_transform()
         mock_provider.execute_query.return_value = LLMQueryResult(
             content="not json at all",
@@ -4265,13 +4302,14 @@ class TestSingleQueryStructuredOutputExecution:
             finish_reason=FinishReason.STOP,
         )
 
-        result = transform._process_row(_make_row(), _make_ctx())
+        from elspeth.contracts.generation import MalformedGenerationError
 
-        assert result.status == "error"
-        assert result.reason is not None
-        assert result.reason["reason"] == "json_parse_failed"
+        with pytest.raises(MalformedGenerationError) as caught:
+            transform._process_row(_make_row(), _make_ctx())
+        assert caught.value.retryable
+        assert caught.value.details["reason"] == "json_parse_failed"
 
-    def test_json_array_returns_error(self) -> None:
+    def test_json_array_raises_for_retry(self) -> None:
         transform, mock_provider = self._make_structured_transform()
         mock_provider.execute_query.return_value = LLMQueryResult(
             content='[{"score": 42}]',
@@ -4280,12 +4318,13 @@ class TestSingleQueryStructuredOutputExecution:
             finish_reason=FinishReason.STOP,
         )
 
-        result = transform._process_row(_make_row(), _make_ctx())
+        from elspeth.contracts.generation import MalformedGenerationError
 
-        assert result.status == "error"
-        assert result.reason is not None
-        assert result.reason["reason"] == "invalid_json_type"
-        assert result.reason["expected"] == "object"
+        with pytest.raises(MalformedGenerationError) as caught:
+            transform._process_row(_make_row(), _make_ctx())
+        assert caught.value.retryable
+        assert caught.value.details["reason"] == "invalid_json_type"
+        assert caught.value.details["expected"] == "object"
 
     def test_declared_output_fields_include_structured_suffixes(self) -> None:
         transform, _ = self._make_structured_transform()
@@ -4468,11 +4507,11 @@ class TestStructuredOutputTypeBinding:
         transform, provider = _make_transform_with_mock_provider(_make_config(output_fields=_STRUCTURED_FIELDS[:2]))
         provider.execute_query.return_value = _structured_query_result('{"score": 3.5, "confidence": 1}')
 
-        result = transform._process_row(_make_row(), _make_ctx())
+        from elspeth.contracts.generation import MalformedGenerationError
 
-        assert result.status == "error"
-        assert result.reason is not None
-        assert (result.reason["reason"], result.reason["field"]) == ("field_type_mismatch", "score")
+        with pytest.raises(MalformedGenerationError) as caught:
+            transform._process_row(_make_row(), _make_ctx())
+        assert (caught.value.reason, caught.value.details["field"]) == ("field_type_mismatch", "score")
 
     def test_a_parse_that_stops_converting_is_caught_by_the_value_check_as_the_plugin_s_fault(
         self, monkeypatch: pytest.MonkeyPatch
@@ -4603,3 +4642,444 @@ class TestTemplateSeesOnlyDeclaredFields:
             )
         )
         assert self._SENTINEL in sent
+
+
+def test_one_malformed_query_in_ten_keeps_siblings() -> None:
+    """L-34. Only the rejected query repeats, preserving nine siblings and its call identity."""
+    from dataclasses import dataclass
+
+    from elspeth.plugins.transforms.llm.transform import LLMTransform
+
+    @dataclass(frozen=True)
+    class RecordedReply(LLMQueryResult):
+        call_id: str = "rejected"
+
+    queries = {
+        f"q{i}": {"input_fields": {"item": f"text{i}"}, "output_fields": [{"suffix": "score", "type": "integer"}]} for i in range(10)
+    }
+    transform = LLMTransform(
+        _make_config(prompt_template="{{ row.item }}", queries=queries, pool_size=10, required_input_fields=[f"text{i}" for i in range(10)])
+    )
+    counts = [0] * 10
+    lock = threading.Lock()
+
+    def reply(messages, **kwargs):
+        i = int(messages[-1].content.splitlines()[0])
+        with lock:
+            counts[i] += 1
+            malformed = i == 4 and counts[i] == 1
+        return RecordedReply(content="{" if malformed else json.dumps({"score": i}), model="example", usage=TokenUsage.unknown())
+
+    provider = Mock(spec=LLMProvider)
+    provider.execute_query.side_effect = reply
+    transform._provider = provider
+    try:
+        result = transform._process_row(_make_row({f"text{i}": str(i) for i in range(10)}), _make_ctx())
+        assert result.status == "success"
+        assert counts == [1, 1, 1, 1, 2, 1, 1, 1, 1, 1]
+        assert [result.row.to_dict()[f"q{i}_score"] for i in range(10)] == list(range(10))
+        assert result.success_reason["metadata"]["rejected_attempts"] == [{"call_id": "rejected", "reason": "json_parse_failed"}]
+        assert result.context_after.pool_stats.capacity_retries == 0
+    finally:
+        transform.close()
+
+
+@pytest.mark.parametrize("pool_size", [1, 2], ids=["sequential", "pooled"])
+@pytest.mark.parametrize("scenario", ["recover", "exhaust", "deadline"])
+def test_query_retry_bounds(pool_size: int, scenario: str) -> None:
+    """Retry only the query with malformed structured output, within both limits and without capacity backoff."""
+    from elspeth.contracts.config import RuntimeRetryConfig
+    from elspeth.core.config import RetrySettings
+    from elspeth.plugins.infrastructure.pooling.throttle import AIMDThrottle
+
+    config = _make_config(
+        queries={
+            "first": {"input_fields": {"text": "text"}},
+            "second": {"input_fields": {"text": "text"}, "output_fields": [{"suffix": "score", "type": "integer"}]},
+        },
+        pool_size=pool_size,
+        max_capacity_retry_seconds=1 if scenario == "deadline" else 60,
+    )
+    transform, provider = _make_transform_with_mock_provider(config)
+    ctx = _make_ctx()
+    ctx.max_attempts = RuntimeRetryConfig.from_settings(RetrySettings(max_attempts=2)).max_attempts
+    counts = [0, 0]
+    elapsed = 0.0
+    from time import monotonic
+
+    clock = SimpleNamespace(monotonic=lambda: monotonic() + elapsed)
+
+    def reply(messages, **kwargs):
+        nonlocal elapsed
+        query = int(kwargs["response_format"] is not None)
+        counts[query] += 1
+        if not query:
+            content = "kept"
+        else:
+            if scenario == "deadline":
+                elapsed = 2.0
+            content = "I decline." if counts[query] <= (1 if scenario == "recover" else 2) else '{"score":7}'
+        return LLMQueryResult(content=content, model="example", usage=TokenUsage.unknown(), call_id=f"q{query}-{counts[query]}")
+
+    provider.execute_query.side_effect = reply
+    try:
+        with (
+            patch.object(AIMDThrottle, "on_capacity_error", autospec=True) as capacity,
+            patch("elspeth.plugins.transforms.llm.transform.time", clock),
+            patch("elspeth.plugins.infrastructure.pooling.executor.time", clock),
+        ):
+            result = transform._process_row(_make_row(), ctx)
+        capacity.assert_not_called()
+        attempts = 1 if scenario == "deadline" else 2
+        assert counts == [1, attempts]
+        rejected = [{"call_id": f"q1-{i + 1}", "reason": "json_parse_failed"} for i in range(1 if scenario == "recover" else attempts)]
+        if scenario == "recover":
+            assert result.status == "success"
+            assert result.row["second_score"] == 7
+            assert result.success_reason["metadata"]["rejected_attempts"] == rejected
+        else:
+            assert result.status == "error" and not result.retryable
+            assert result.reason["reason"] == "json_parse_failed"
+            assert result.reason["attempts"] == attempts
+            assert result.reason["rejected_attempts"] == rejected
+            assert result.reason["discarded_successful_queries"] == 1
+    finally:
+        transform.close()
+
+
+@pytest.mark.parametrize("pool_size", [1, 2], ids=["sequential", "pooled"])
+@pytest.mark.parametrize(
+    ("outcomes", "budget", "expected_calls", "failure_reason"),
+    [
+        pytest.param(("bad", "busy", "valid"), 2, 2, "json_parse_failed", id="bad-then-429"),
+        pytest.param(("busy", "bad", "valid"), 2, 2, "json_parse_failed", id="429-then-bad"),
+        pytest.param(("bad", "busy", "valid"), 3, 3, None, id="mixed-recovery"),
+        pytest.param(("busy", "busy", "valid"), 2, 3, None, id="capacity-only"),
+        pytest.param(("bad", "blocked", "valid"), 3, 2, "multi_query_failed", id="terminal-after-rejection"),
+    ],
+)
+def test_query_retry_mixed_failures(
+    pool_size: int, outcomes: tuple[str, ...], budget: int, expected_calls: int, failure_reason: str | None
+) -> None:
+    """A rejected generation bounds all attempts for its query. Capacity alone keeps the time-based policy."""
+    config = _make_config(
+        queries={
+            "sibling": {"input_fields": {"text": "text"}},
+            "target": {"input_fields": {"text": "text"}, "output_fields": [{"suffix": "score", "type": "integer"}]},
+        },
+        pool_size=pool_size,
+    )
+    transform, provider = _make_transform_with_mock_provider(config)
+    ctx = _make_ctx()
+    ctx.max_attempts = budget
+    counts = [0, 0]
+
+    def reply(messages, **kwargs):
+        query = int(kwargs["response_format"] is not None)
+        counts[query] += 1
+        index = counts[query] - 1
+        if not query:
+            assert kwargs["completion_check"] is None
+            return LLMQueryResult(content="kept", model="example", usage=TokenUsage.unknown(), call_id="sibling")
+        outcome = outcomes[index]
+        if outcome == "busy":
+            raise RateLimitError("429")
+        if outcome == "blocked":
+            raise ContentPolicyError("blocked")
+        return LLMQueryResult(
+            content="{" if outcome == "bad" else '{"score":7}', model="example", usage=TokenUsage.unknown(), call_id=f"target-{index}"
+        )
+
+    provider.execute_query.side_effect = reply
+    try:
+        result = transform._process_row(_make_row(), ctx)
+        assert counts == [1, expected_calls]
+        if failure_reason is None:
+            assert result.status == "success"
+            assert result.row["sibling_llm_response"] == "kept" and result.row["target_score"] == 7
+            evidence = result.success_reason["metadata"]
+        else:
+            assert result.status == "error" and not result.retryable
+            assert result.reason["reason"] == failure_reason
+            assert result.reason["failed_query_name"] == "target"
+            assert result.reason["discarded_successful_queries"] == 1
+            if failure_reason == "json_parse_failed":
+                assert result.reason["attempts"] == expected_calls
+            evidence = result.reason
+        if "bad" in outcomes:
+            assert evidence["rejected_attempts"] == [{"call_id": f"target-{outcomes.index('bad')}", "reason": "json_parse_failed"}]
+        else:
+            assert "rejected_attempts" not in evidence
+    finally:
+        transform.close()
+
+
+@pytest.mark.parametrize("pool_size", [1, 2], ids=["sequential", "pooled"])
+@pytest.mark.parametrize("scenario", ["recover", "exhaust", "shutdown"])
+def test_renderer_loss_has_an_independent_budget_and_reuses_prepared_image(pool_size: int, scenario: str) -> None:
+    from elspeth.plugins.infrastructure.pooling.throttle import AIMDThrottle
+    from elspeth.plugins.infrastructure.templates import TemplateWorkerLostError
+    from elspeth.plugins.transforms.llm.templates import PromptTemplate
+    from tests.unit.plugins.llm.test_image_binding_strategies import PNG_SHA256, FakePayloadStore
+
+    config = _make_config(
+        queries={"item": {"input_fields": {"text": "text"}, "output_fields": [{"suffix": "score", "type": "integer"}]}},
+        pool_size=pool_size,
+        image_inputs=[{"field": "pic", "format": "png"}],
+    )
+    transform, provider = _make_transform_with_mock_provider(config)
+    store = FakePayloadStore()
+    transform._payload_store = store
+    ctx = _make_ctx()
+    ctx.max_attempts = 2
+    ctx.shutdown_event = threading.Event()
+    render = PromptTemplate.render_with_metadata
+    renders = 0
+
+    def transient_loss(template, row, *, contract):
+        nonlocal renders
+        renders += 1
+        if scenario == "shutdown":
+            ctx.shutdown_event.set()
+        if renders == 1 or scenario == "exhaust":
+            raise TemplateWorkerLostError("worker unavailable")
+        return render(template, row, contract=contract)
+
+    provider.execute_query.side_effect = [
+        LLMQueryResult(content=content, model="example", usage=TokenUsage.unknown(), call_id=f"call-{i}")
+        for i, content in enumerate(["{", '{"score":7}'])
+    ]
+    try:
+        with (
+            patch.object(PromptTemplate, "render_with_metadata", transient_loss),
+            patch.object(AIMDThrottle, "on_capacity_error", autospec=True) as capacity,
+        ):
+            result = transform._process_row(_make_row({"text": "hello", "pic": PNG_SHA256}), ctx)
+        capacity.assert_not_called()
+        assert renders == (1 if scenario == "shutdown" else 2)
+        if scenario == "recover":
+            assert result.status == "success" and result.row["item_score"] == 7
+            assert store.retrieve_calls == [PNG_SHA256]
+            assert provider.execute_query.call_count == 2
+            assert provider.execute_query.call_args_list[0].args == provider.execute_query.call_args_list[1].args
+            assert result.success_reason["metadata"]["rejected_attempts"] == [{"call_id": "call-0", "reason": "json_parse_failed"}]
+        else:
+            provider.execute_query.assert_not_called()
+            assert store.retrieve_calls == []
+            assert result.status == "error" and not result.retryable
+            assert "rejected_attempts" not in result.reason
+            if scenario == "exhaust":
+                assert result.reason["reason"] == "retry_exhausted"
+                assert result.reason["error_type"] == "TemplateWorkerLostError" and result.reason["attempts"] == 2
+            else:
+                assert result.reason["reason"] == "shutdown_requested"
+    finally:
+        transform.close()
+
+
+@pytest.mark.parametrize("pool_size", [1, 2], ids=["sequential", "pooled"])
+@pytest.mark.parametrize("outcome", ["recover", "exhaust", "result-check"])
+def test_rejections_follow_query_order_through_row_disposition(pool_size: int, outcome: str) -> None:
+    """Retain every rejected call across queries, including a recovered sibling discarded by row policy."""
+    spec = {"input_fields": {"text": "text"}, "output_fields": [{"suffix": "score", "type": "integer"}]}
+    config = _make_config(
+        queries={"first": {**spec, "response_format": "standard"}, "second": {**spec, "response_format": "structured"}},
+        pool_size=pool_size,
+    )
+    if outcome == "result-check":
+        config["result_checks"] = [{"name": "accept", "expression": "row['second_score'] > 9"}]
+    transform, provider = _make_transform_with_mock_provider(config)
+    ctx = _make_ctx()
+    ctx.max_attempts = 2
+    counts = [0, 0]
+
+    def reply(messages, **kwargs):
+        query = int(kwargs["response_format"]["type"] == "json_schema")
+        counts[query] += 1
+        bad = counts[query] == 1 or (query == 1 and outcome == "exhaust")
+        return LLMQueryResult(
+            content="{}" if bad else '{"score":7}', model="example", usage=TokenUsage.unknown(), call_id=f"q{query}-{counts[query]}"
+        )
+
+    provider.execute_query.side_effect = reply
+    try:
+        result = transform._process_row(_make_row(), ctx)
+        assert counts == [2, 2]
+        rejected = [{"call_id": f"q{i}-1", "reason": "missing_output_field"} for i in (0, 1)]
+        if outcome == "recover":
+            assert result.status == "success"
+            assert result.row["first_score"] == result.row["second_score"] == 7
+            assert result.success_reason["metadata"]["rejected_attempts"] == rejected
+            assert "rejected_attempts" not in result.row
+        else:
+            assert result.status == "error" and not result.retryable and result.row is None
+            if outcome == "exhaust":
+                assert result.reason["failed_query_name"] == "second"
+                assert result.reason["discarded_successful_queries"] == 1
+                rejected.append({"call_id": "q1-2", "reason": "missing_output_field"})
+            else:
+                assert result.reason["reason"] == "validation_failed"
+            assert result.reason["rejected_attempts"] == rejected
+    finally:
+        transform.close()
+
+
+@pytest.mark.parametrize("multi", [False, True], ids=["single", "query"])
+@pytest.mark.parametrize("response_format", ["standard", "structured"])
+@pytest.mark.parametrize("valid", [True, False], ids=["accepted", "rejected"])
+def test_structured_completion_shares_one_parse_with_audit(multi: bool, response_format: str, valid: bool) -> None:
+    """The provider and transform agree on fenced JSON before reporting success to either audit channel."""
+    from elspeth.plugins.infrastructure.clients.llm import MalformedGenerationError
+    from elspeth.plugins.transforms.llm.langfuse import LangfuseTracer
+    from elspeth.plugins.transforms.llm.validation import extract_structured_fields
+
+    contract = {"response_format": response_format, "output_fields": [{"suffix": "score", "type": "integer"}]}
+    config = _make_config(queries={"item": {"input_fields": {"text": "text"}, **contract}}) if multi else _make_config(**contract)
+    transform, provider = _make_transform_with_mock_provider(config)
+    tracer = Mock(spec=LangfuseTracer)
+    transform._tracer = tracer
+    ctx = _make_ctx()
+    ctx.max_attempts = 1
+    payload = '{"score":7.0}' if valid else '{"score":false}'
+    content = f"```json\n{payload}\n```"
+
+    def reply(messages, *, completion_check: CompletionCheck, **kwargs) -> LLMQueryResult:
+        failure = completion_check(content)
+        if valid:
+            assert failure is None
+        else:
+            assert failure is not None and failure["reason"] == "field_type_mismatch"
+        return LLMQueryResult(content=content, model="example", usage=TokenUsage.unknown(), call_id="attempt")
+
+    provider.execute_query.side_effect = reply
+    try:
+        with patch("elspeth.plugins.transforms.llm.transform.extract_structured_fields", wraps=extract_structured_fields) as extract:
+            if valid:
+                result = transform._process_row(_make_row(), ctx)
+                assert result.status == "success"
+                assert result.row["item_score" if multi else "score"] == 7
+                assert result.row["item_llm_response" if multi else "llm_response"] == payload
+            elif multi:
+                result = transform._process_row(_make_row(), ctx)
+                assert result.status == "error" and not result.retryable
+                assert result.reason["reason"] == "field_type_mismatch"
+            else:
+                with pytest.raises(MalformedGenerationError) as caught:
+                    transform._process_row(_make_row(), ctx)
+                assert caught.value.rejection() == {"reason": "field_type_mismatch", "call_id": "attempt"}
+            assert extract.call_count == 1
+        assert tracer.record_success.call_count == int(valid)
+        assert tracer.record_error.call_count == int(not valid)
+    finally:
+        transform.close()
+
+
+@pytest.mark.parametrize("structured", [False, True], ids=["plain", "structured"])
+@pytest.mark.parametrize("blank", [False, True], ids=["partial", "empty"])
+def test_length_requires_structured_contract(structured: bool, blank: bool) -> None:
+    """K1. Length is repeatable only with declared output fields, including a blank completion."""
+    from elspeth.plugins.infrastructure.clients.llm import MalformedGenerationError, classify_empty_completion
+
+    config = _make_config()
+    if structured:
+        config["output_fields"] = [{"suffix": "score", "type": "integer"}]
+    transform, provider = _make_transform_with_mock_provider(config)
+    if blank:
+        error = classify_empty_completion("length", refused=False)
+        error.call_id = "length"
+        provider.execute_query.side_effect = error
+    else:
+        provider.execute_query.return_value = LLMQueryResult(
+            content="{", model="example", usage=TokenUsage.unknown(), finish_reason=FinishReason.LENGTH, call_id="length"
+        )
+    if structured:
+        with pytest.raises(MalformedGenerationError) as caught:
+            transform._process_row(_make_row(), _make_ctx())
+        assert caught.value.rejection() == {"call_id": "length", "reason": "response_truncated"}
+    else:
+        result = transform._process_row(_make_row(), _make_ctx())
+        assert result.status == "error" and not result.retryable
+
+
+@pytest.mark.parametrize("mode", ["single", "sequential", "pooled"])
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        ("wire", "malformed_response"),
+        ("empty", "empty_completion"),
+        ("tools", "unexpected_tool_calls"),
+        ("length", "response_truncated"),
+        ("empty_length", "response_truncated"),
+        ("plain_length", None),
+        ("plain_empty_length", None),
+        ("prose", "json_parse_failed"),
+        ("array", "invalid_json_type"),
+        ("missing", "missing_output_field"),
+        ("wrong_type", "field_type_mismatch"),
+        ("refusal", None),
+        ("filter", None),
+        ("unknown", None),
+    ],
+    ids=[
+        "wire",
+        "empty",
+        "tools",
+        "length",
+        "empty_length",
+        "plain_length",
+        "plain_empty_length",
+        "prose",
+        "array",
+        "missing",
+        "wrong_type",
+        "refusal",
+        "filter",
+        "unknown",
+    ],
+)
+def test_generation_policy_by_path(mode: str, kind: str, reason: str | None) -> None:
+    """Every strategy retries contract failures and stops on declared decisions and unstructured truncation."""
+    from elspeth.plugins.infrastructure.clients.llm import MalformedGenerationError, classify_empty_completion
+
+    fields = {} if kind.startswith("plain") or kind in ("empty", "tools") else {"output_fields": [{"suffix": "score", "type": "integer"}]}
+    config = (
+        _make_config(**fields)
+        if mode == "single"
+        else _make_config(queries={"item": {"input_fields": {"text": "text"}, **fields}}, pool_size=2 if mode == "pooled" else 1)
+    )
+    transform, provider = _make_transform_with_mock_provider(config)
+
+    def reply(content, finish=FinishReason.STOP):
+        return LLMQueryResult(content=content, model="example", usage=TokenUsage.unknown(), finish_reason=finish, call_id="initial")
+
+    if kind == "wire":
+        first = MalformedGenerationError("malformed_response", call_id="initial")
+    elif kind in ("empty", "empty_length", "plain_empty_length", "refusal"):
+        first = classify_empty_completion("length" if kind.endswith("length") else "stop", refused=kind == "refusal")
+        first.call_id = "initial"
+    else:
+        finish = {
+            "tools": FinishReason.TOOL_CALLS,
+            "length": FinishReason.LENGTH,
+            "plain_length": FinishReason.LENGTH,
+            "filter": FinishReason.CONTENT_FILTER,
+            "unknown": UnrecognizedFinishReason("unknown"),
+        }.get(kind, FinishReason.STOP)
+        first = reply({"array": "[]", "missing": "{}", "wrong_type": '{"score":false}'}.get(kind, "I decline."), finish)
+    provider.execute_query.side_effect = [first, reply('{"score":7}')]
+    try:
+        if mode == "single" and reason is not None:
+            with pytest.raises(MalformedGenerationError) as caught:
+                transform._process_row(_make_row(), _make_ctx())
+            assert caught.value.retryable and caught.value.rejection() == {"reason": reason, "call_id": "initial"}
+            return
+        result = transform._process_row(_make_row(), _make_ctx())
+        if reason is None:
+            assert provider.execute_query.call_count == 1
+            assert result.status == "error" and not result.retryable
+        else:
+            assert provider.execute_query.call_count == 2
+            assert result.status == "success"
+            assert result.success_reason["metadata"]["rejected_attempts"] == [{"reason": reason, "call_id": "initial"}]
+    finally:
+        transform.close()

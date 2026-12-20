@@ -31,7 +31,7 @@ import re
 import threading
 import time
 from abc import abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 from urllib.parse import urlparse
@@ -47,14 +47,21 @@ from elspeth.contracts.errors import FrameworkBugError, PluginRetryableError, Tr
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.malformed_response import (
+    MalformedResponseError,
+    MalformedResponseReason,
+    ServiceReportedFailureError,
+    ServiceReportedFailureReason,
+)
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
 from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
 from elspeth.plugins.infrastructure.clients.http import (
     AuditedHTTPClient,
-    HTTPResponseBodyTooLargeError,
-    HTTPResponseEncodingLimitError,
+    HTTPResponseBodyRefused,
+    ResponseClassifier,
+    ResponseParse,
 )
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
@@ -62,6 +69,7 @@ from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_
 from elspeth.plugins.transforms.azure.analyze_result import (
     AnalyzeStatus,
     MalformedPollBodyError,
+    PollOutcome,
     azure_error_codes,
     operation_location_host_matches,
     parse_poll_body,
@@ -69,6 +77,28 @@ from elspeth.plugins.transforms.azure.analyze_result import (
 
 logger = structlog.get_logger(__name__)
 _warn_telemetry_before_start = make_warn_telemetry_before_start(logger)
+
+
+@dataclass(frozen=True, slots=True)
+class AnalyzeProjection:
+    """Configured result fields and metadata admitted from a terminal poll."""
+
+    fields: Mapping[str, object]
+    reported_service_id: str | None
+    page_count: int
+    item_count: int
+    warnings: Sequence[str]
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "fields", "warnings")
+
+
+@dataclass(frozen=True, slots=True)
+class PollParse:
+    outcome: PollOutcome
+    projection: AnalyzeProjection | None
+    retry_after: float | None
+
 
 # Slack on top of the per-call request timeout when sizing the batch-mixin wait.
 _HTTP_TIMEOUT_HEADROOM_SECONDS = 30.0
@@ -282,7 +312,11 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
     _MISSING_RESULT_ERROR: ClassVar[str]
 
     @abstractmethod
-    def _build_enriched_result(self, row: PipelineRow, result: Mapping[str, Any], *, operation_url: str) -> TransformResult:
+    def _project_result(self, result: Mapping[str, Any]) -> AnalyzeProjection:
+        """Admit the result fields used by this service configuration."""
+
+    @abstractmethod
+    def _build_enriched_result(self, row: PipelineRow, result: AnalyzeProjection, *, operation_url: str) -> TransformResult:
         """Enrich the row from a succeeded result."""
 
     @abstractmethod
@@ -508,17 +542,10 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
                 response = do_call()
                 response.raise_for_status()
                 return response
-            except HTTPResponseBodyTooLargeError as e:
-                # Distinct exception class (subclass of httpx.HTTPError, NOT HTTPStatusError /
-                # RequestError). AuditedHTTPClient raises it when a response body exceeds
-                # max_response_body_bytes. If it escaped here it would propagate past the
-                # executor and cancel the WHOLE batch; convert to a per-row error instead.
-                raise self._row_failure({"reason": "body_too_large", "body_size": e.body_size, "max_body_bytes": e.max_body_bytes}) from e
-            except HTTPResponseEncodingLimitError as e:
-                # Sibling of the cap above (unsupported or invalid Content-Encoding,
-                # decompression-ratio breach): also an httpx.HTTPError that is neither a
-                # status nor a request error, and equally fatal to the batch if it escaped.
-                raise self._row_failure({"reason": "malformed_response", "error_type": "response_encoding_refused"}) from e
+            except HTTPResponseBodyRefused as e:
+                # A refused body ends this row. Retrying a poll or resubmitting
+                # the document cannot change our response policy.
+                raise self._row_failure(e.as_transform_reason()) from e
             except httpx.HTTPStatusError as e:
                 status_code = e.response.status_code
                 if not is_capacity_error(status_code):
@@ -561,18 +588,33 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         url = self._analyze_url()
         wire_body = deep_thaw(request.body)
         audit_body = deep_thaw(request.audit_body)
+        parse = ResponseParse(self._parse_submit_response)
 
         def do_call() -> Any:
-            return client.post(url, json=wire_body, audit_json=audit_body, timeout=self._request_timeout_seconds)
+            return client.post(
+                url, json=wire_body, audit_json=audit_body, timeout=self._request_timeout_seconds, response_classifier=parse.classify
+            )
 
         resp = self._http_call_with_capacity_retry(do_call, deadline=capacity_deadline, started_at=started_at, error_type="submit_rejected")
+        try:
+            return parse(resp)
+        except MalformedResponseError as exc:
+            if exc.reason is MalformedResponseReason.SUBMIT_STATUS:
+                raise self._row_failure({"reason": "api_error", "error_type": "submit_rejected", "status_code": resp.status_code}) from exc
+            if exc.reason is MalformedResponseReason.LOCATION_MISSING:
+                raise self._row_failure({"reason": "operation_location_missing"}) from exc
+            if exc.reason is MalformedResponseReason.LOCATION_UNTRUSTED:
+                raise self._row_failure({"reason": "operation_location_untrusted"}) from exc
+            raise
+
+    def _parse_submit_response(self, resp: httpx.Response) -> tuple[str, float | None]:
         if resp.status_code != 202:
-            raise self._row_failure({"reason": "api_error", "error_type": "submit_rejected", "status_code": resp.status_code})
+            raise MalformedResponseError("Submit requires HTTP 202", reason=MalformedResponseReason.SUBMIT_STATUS)
         operation_url = resp.headers["operation-location"] if "operation-location" in resp.headers else None
         if not operation_url:
-            raise self._row_failure({"reason": "operation_location_missing"})
-        if not operation_location_host_matches(operation_url, self._endpoint):
-            raise self._row_failure({"reason": "operation_location_untrusted"})
+            raise MalformedResponseError("Operation location is required", reason=MalformedResponseReason.LOCATION_MISSING)
+        if not operation_url.isascii() or not operation_location_host_matches(operation_url, self._endpoint):
+            raise MalformedResponseError("Operation location must match the service", reason=MalformedResponseReason.LOCATION_UNTRUSTED)
         retry_after = self._parse_retry_after(resp.headers["retry-after"] if "retry-after" in resp.headers else None)
         return operation_url, retry_after
 
@@ -585,7 +627,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         ctx: TransformContext,
         retry_after: float | None,
         started_at: float,
-    ) -> Mapping[str, Any]:
+    ) -> AnalyzeProjection:
         client = self._get_http_client(state_id, token_id=token_id, ctx=ctx)
         poll_deadline = started_at + self._poll_timeout_seconds
         # Wait before the first GET. Honor Azure's Retry-After when present;
@@ -611,8 +653,10 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
             if time.monotonic() >= poll_deadline:
                 raise _RowFailed(self._poll_timeout_result(started_at))
 
-            def do_call() -> Any:
-                return client.get(operation_url, timeout=self._request_timeout_seconds)
+            parse = ResponseParse(self._parse_poll_response)
+
+            def do_call(current_parse: ResponseParse[PollParse] = parse) -> Any:
+                return client.get(operation_url, timeout=self._request_timeout_seconds, response_classifier=current_parse.classify)
 
             call_capacity_deadline = time.monotonic() + float(self._max_capacity_retry_seconds)
             resp = self._http_call_with_capacity_retry(
@@ -626,51 +670,66 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
                 raise _RowFailed(self._poll_timeout_result(started_at))
 
             try:
-                outcome, result = parse_poll_body(
-                    self._parse_json_strict(resp),
-                    statuses=self._POLL_STATUSES,
-                    result_key=self._RESULT_KEY,
-                    missing_result_error=self._MISSING_RESULT_ERROR,
-                )
+                poll = parse(resp)
+            except ServiceReportedFailureError as failure:
+                status = AnalyzeStatus.CANCELED if failure.reason is ServiceReportedFailureReason.JOB_CANCELED else AnalyzeStatus.FAILED
+                raise self._row_failure(
+                    {"reason": "analysis_failed", "error_type": status.value, "cause": failure.cause or "unknown"}
+                ) from failure
             except MalformedPollBodyError as e:
                 raise self._row_failure({"reason": "malformed_response", "error_type": e.error_type}) from e
+            except MalformedResponseError as e:
+                raise self._row_failure({"reason": "malformed_response", "message": str(e)}) from e
+            outcome = poll.outcome
             if outcome.status is AnalyzeStatus.SUCCEEDED:
-                if result is None:
-                    raise FrameworkBugError(f"{self.name}: parse_poll_body returned a succeeded outcome without its result")
-                return result
-            if outcome.status in (AnalyzeStatus.FAILED, AnalyzeStatus.CANCELED):
-                # Carry only the bounded Azure error.code token; never the raw error.message (Tier-3 egress).
-                cause = outcome.cause if outcome.cause is not None else "unknown"
-                raise self._row_failure({"reason": "analysis_failed", "error_type": outcome.status.value, "cause": cause})
+                if poll.projection is None:
+                    raise FrameworkBugError(f"{self.name}: succeeded poll has no result projection")
+                return poll.projection
             now = time.monotonic()
             if now >= poll_deadline:
                 raise _RowFailed(self._poll_timeout_result(started_at))
             # A running poll's own Retry-After may ask for a longer wait than our
             # backoff; honour it up to the cap (and the poll deadline), never a shorter one.
-            poll_retry_after = self._parse_retry_after(resp.headers["retry-after"] if "retry-after" in resp.headers else None)
+            poll_retry_after = poll.retry_after
             wait = interval if poll_retry_after is None else max(interval, min(poll_retry_after, _MAX_HONOURED_POLL_RETRY_AFTER_SECONDS))
             sleep_seconds = min(wait, poll_deadline - now)
             if sleep_seconds > 0 and self._shutdown.wait(timeout=sleep_seconds):
                 raise _RowFailed(self._shutdown_result(started_at))
             interval = min(interval * self._poll_backoff_multiplier, self._poll_max_interval_seconds)
 
-    def _parse_json_strict(self, response: Any) -> Any:
-        """The response body as strict JSON; a non-text, too-deep or invalid body ends the row."""
+    def _parse_poll_response(self, response: httpx.Response) -> PollParse:
+        outcome, result = parse_poll_body(
+            self._parse_json_strict(response),
+            statuses=self._POLL_STATUSES,
+            result_key=self._RESULT_KEY,
+            missing_result_error=self._MISSING_RESULT_ERROR,
+        )
+        if outcome.status in (AnalyzeStatus.FAILED, AnalyzeStatus.CANCELED):
+            reason = (
+                ServiceReportedFailureReason.JOB_CANCELED
+                if outcome.status is AnalyzeStatus.CANCELED
+                else ServiceReportedFailureReason.JOB_FAILED
+            )
+            raise ServiceReportedFailureError("Analysis failed", reason=reason, cause=outcome.cause)
+        retry_after = None
+        if outcome.status is AnalyzeStatus.RUNNING and "retry-after" in response.headers:
+            retry_after = self._parse_retry_after(response.headers["retry-after"])
+        return PollParse(outcome, None if result is None else self._project_result(result), retry_after)
+
+    def _parse_json_strict(self, response: httpx.Response) -> Any:
+        """Admit the response body as strict JSON."""
         text = response.text
         if type(text) is not str:
-            raise self._row_failure({"reason": "malformed_response", "error_type": "non_text_body"})
-        try:
-            data, parse_error = parse_json_strict(text)
-        except RecursionError as e:
-            raise self._row_failure({"reason": "malformed_response", "error_type": "json_too_deep"}) from e
+            raise MalformedPollBodyError("non_text_body", reason=MalformedResponseReason.NON_TEXT_BODY)
+        data, parse_error = parse_json_strict(text)
         if parse_error is not None:
-            raise self._row_failure({"reason": "malformed_response", "error_type": "invalid_json"})
+            raise MalformedPollBodyError("invalid_json", reason=MalformedResponseReason.INVALID_JSON)
         return data
 
     @staticmethod
     def _parse_retry_after(value: str | None) -> float | None:
-        """Azure's Retry-After in seconds; None for an absent, non-numeric, negative or non-finite value."""
-        if value is None:
+        """Ignore unusable hints before float can accept Unicode digits or whitespace."""
+        if value is None or not value.isascii():
             return None
         try:
             seconds = float(value)
@@ -728,12 +787,20 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
                 return None
 
         class _ProbeClient:
-            def post(self, url: str, *, json: Any = None, audit_json: Any = None, timeout: float | None = None) -> Any:
-                del url, json, audit_json, timeout
+            def post(
+                self,
+                url: str,
+                *,
+                response_classifier: ResponseClassifier,
+                json: Any = None,
+                audit_json: Any = None,
+                timeout: float | None = None,
+            ) -> Any:
+                del url, json, audit_json, timeout, response_classifier
                 return _ProbeResponse(202, {"operation-location": op_url}, {})
 
-            def get(self, url: str, *, timeout: float | None = None) -> Any:
-                del url, timeout
+            def get(self, url: str, *, response_classifier: ResponseClassifier, timeout: float | None = None) -> Any:
+                del url, timeout, response_classifier
                 return _ProbeResponse(200, {}, succeeded_body)
 
             def close(self) -> None:

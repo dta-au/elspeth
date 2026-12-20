@@ -13,13 +13,14 @@ import math
 import re
 import time
 import zlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from ipaddress import IPv4Network, IPv6Network
 from threading import Lock
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Never, final
 
 import httpx
 import structlog
@@ -41,11 +42,23 @@ from elspeth.contracts.call_data import (
 )
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, TransformErrorReason
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.http_policy import HTTP_FAILURE_CODES, HTTPAuditPolicy, HTTPFailureCode
 from elspeth.contracts.json_parser import _reject_duplicate_keys, _reject_non_finite, check_json_depth, parse_json_bounded
+from elspeth.contracts.malformed_response import (
+    HTTP_BODY_POLICY_CODES,
+    HTTPBodyReason,
+    MalformedResponseError,
+    MalformedResponseReason,
+    ResponseReason,
+    ResponseRefusedError,
+    ResponseRefusedReason,
+    ServiceReportedFailureError,
+    ServiceReportedFailureReason,
+    response_error_type,
+)
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -82,19 +95,39 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     is_sensitive_header as _is_sensitive_header_fn,
 )
+from elspeth.plugins.infrastructure.clients.response_text import (
+    MediaType,
+    ResponseAdmissionError,
+    decode_representation,
+    has_no_content,
+    response_media_type,
+)
 
 logger = structlog.get_logger(__name__)
+
+LOGICAL_URL_EXTENSION = "elspeth_logical_url"
 
 _HTTP_URL_IN_TEXT = re.compile(r"https?://\S+", re.IGNORECASE)
 _FINGERPRINTED_AUTH = re.compile(r"<fingerprint:[0-9a-f]{64}>\Z")
 
 
 def _admit_raw_redirect_location(response: httpx.Response, *, manual_follow: bool) -> None:
-    """Refuse raw control bytes before httpx builds a redirect request."""
-    if (
-        response.has_redirect_location or (manual_follow and response.is_redirect and "location" in response.headers)
-    ) and contains_ascii_control_character(response.headers["location"]):
-        raise SSRFBlockedError("Redirect Location contains an ASCII control character", kind="malformed_url")
+    """Admit the raw URI reference before httpx builds a redirect request."""
+    if response.has_redirect_location or (manual_follow and response.is_redirect and "location" in response.headers):
+        location = response.headers["location"]
+        if not location.isascii():
+            raise SSRFBlockedError("Redirect Location is not ASCII", kind="malformed_url")
+        if contains_ascii_control_character(location):
+            raise SSRFBlockedError("Redirect Location contains an ASCII control character", kind="malformed_url")
+
+
+def _received_headers(response: httpx.Response) -> httpx.Headers:
+    if "elspeth_received_headers" not in response.extensions:
+        return response.headers
+    headers = response.extensions["elspeth_received_headers"]
+    if not isinstance(headers, httpx.Headers):
+        raise contract_errors.FrameworkBugError("invalid received HTTP headers")
+    return headers
 
 
 def _sanitize_http_error_message(message: str) -> str:
@@ -181,33 +214,239 @@ if TYPE_CHECKING:
     from elspeth.contracts.contexts import LimiterProtocol
 
 
-class HTTPResponseBodyTooLargeError(httpx.HTTPError):
-    """Raised when an audited HTTP response exceeds the configured streaming cap."""
+class HTTPResponseBodyRefused(httpx.HTTPError):
+    """A received representation failed a check before service classification."""
 
     def __init__(
         self,
         *,
-        url: str,
-        body_size: int,
-        max_body_bytes: int,
+        reason: HTTPBodyReason,
         response_payload: HTTPCallResponse,
+        body_size: int | None = None,
+        max_body_bytes: int | None = None,
     ) -> None:
-        super().__init__(f"response body {body_size} bytes exceeds max_response_body_bytes {max_body_bytes} for {url}")
-        self.url = url
+        if type(reason) not in (MalformedResponseReason, ResponseRefusedReason) or reason not in HTTP_BODY_POLICY_CODES:
+            raise ValueError("invalid HTTP body refusal classification")
+        if reason is ResponseRefusedReason.SIZE_LIMIT:
+            if type(body_size) is not int or type(max_body_bytes) is not int or not body_size > max_body_bytes > 0:
+                raise ValueError("HTTP size refusal requires the observed size and exceeded limit")
+        elif body_size is not None or max_body_bytes is not None:
+            raise ValueError("unexpected HTTP size refusal evidence")
+        super().__init__(reason.value)
+        self.reason = reason
         self.body_size = body_size
         self.max_body_bytes = max_body_bytes
         self.response_payload = response_payload
         self.response_data = response_payload.to_dict()
 
+    def as_transform_reason(self) -> TransformErrorReason:
+        """Preserve the owner of the refusal in the downstream row result."""
+        if self.reason is ResponseRefusedReason.SIZE_LIMIT:
+            if self.body_size is None or self.max_body_bytes is None:
+                raise contract_errors.FrameworkBugError("HTTP size refusal missing the exceeded limit or measured size")
+            return {
+                "reason": "body_too_large",
+                "error": f"response body {self.body_size} bytes exceeds max_body_bytes {self.max_body_bytes}",
+                "body_size": self.body_size,
+                "max_body_bytes": self.max_body_bytes,
+            }
+        return {
+            "reason": "malformed_response" if isinstance(self.reason, MalformedResponseReason) else "api_error",
+            "error": str(self),
+            "error_type": self.reason.value,
+        }
 
-class HTTPResponseEncodingLimitError(httpx.HTTPError):
-    """A streamed encoded response exceeded a declared transfer policy."""
 
-    def __init__(self, *, reason: str, response_payload: HTTPCallResponse) -> None:
-        super().__init__(f"HTTP response encoding policy refused: {reason}")
-        self.reason = reason
-        self.response_payload = response_payload
-        self.response_data = response_payload.to_dict()
+_DECODE_CHUNK_BYTES = 64 * 1024
+_DEFLATE_PREFIX_BYTES = 64 * 1024
+_MAX_CODING_LAYERS = 16
+_CODING_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9a-zA-Z-]+")
+
+
+@dataclass(slots=True, kw_only=True)
+class _ResponseBodyReader:
+    """Read encoded octets once, checking each coding before delivery.
+
+    The transport owns the lifetime of the stream. Each decompressor supplies
+    bounded chunks to the next, so a stacked response never needs a complete
+    intermediate buffer. Only wire bytes and final decoded bytes consume the
+    corresponding configured budgets.
+    """
+
+    response: httpx.Response
+    audit_headers: Callable[[httpx.Response], dict[str, str]]
+    policy: HTTPAuditPolicy
+    deadline: HTTPDeadline | None
+    decoded_cap: int | None
+    encoded_cap: int | None
+    ratio: int | None
+    captured: bytearray = field(default_factory=bytearray, init=False)
+    encoded_size: int = field(default=0, init=False)
+
+    def _check_deadline(self) -> None:
+        if self.deadline is not None:
+            self.deadline.remaining()
+
+    def evidence(self, failure: HTTPFailureCode | None = None) -> HTTPDecodedBodyEvidence:
+        return HTTPDecodedBodyEvidence(base64.b64encode(self.captured).decode("ascii"), len(self.captured), failure is None, failure)
+
+    def incomplete_payload(self, failure: HTTPFailureCode) -> HTTPCallResponse:
+        return HTTPCallResponse(
+            status_code=self.response.status_code,
+            headers=self.audit_headers(self.response),
+            body_size=len(self.captured),
+            body={"_incomplete": True, "_error": failure},
+            decoded_body=self.evidence(failure),
+        )
+
+    def _refuse(self, reason: HTTPBodyReason, *, size: int | None = None, limit: int | None = None) -> Never:
+        if self.policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
+            payload = self.incomplete_payload(HTTP_BODY_POLICY_CODES[reason])
+        else:
+            observed = len(self.captured) if size is None else size
+            payload = HTTPCallResponse(
+                status_code=self.response.status_code,
+                headers=self.audit_headers(self.response),
+                body_size=observed,
+                body={
+                    "_truncated": True,
+                    "_reason": reason.value,
+                    "_captured_body": False,
+                    "_observed_body_size": observed,
+                    "_max_body_bytes": self.decoded_cap if limit is None else limit,
+                },
+            )
+        raise HTTPResponseBodyRefused(reason=reason, response_payload=payload, body_size=size, max_body_bytes=limit)
+
+    def _codings(self) -> list[str]:
+        headers = self.response.headers
+        if "content-encoding" not in headers:
+            return []
+        # RFC 9110 list recipients ignore empty elements. Check token syntax
+        # before deciding whether the complete list is supported.
+        tokens = [item.strip(" \t") for item in headers["content-encoding"].split(",")]
+        if any(token and not _CODING_TOKEN.fullmatch(token) for token in tokens):
+            self._refuse(MalformedResponseReason.CONTENT_CODING_INVALID)
+        codings = [token.lower() for token in tokens if token and token.lower() != "identity"]
+        if len(codings) > _MAX_CODING_LAYERS or any(coding not in {"gzip", "x-gzip", "deflate"} for coding in codings):
+            self._refuse(ResponseRefusedReason.CONTENT_CODING_NOT_SUPPORTED)
+        return codings
+
+    def _encoded_chunks(self) -> Iterator[bytes]:
+        # Read the raw SyncByteStream directly. HTTPX's eager Response(content=)
+        # also retains the encoded ByteStream, but its .content may already be
+        # decoded and its iter_raw() is marked consumed. A decoded cache cannot
+        # prove a complete trailer or an encoded length.
+        stream = self.response.stream
+        if not isinstance(stream, httpx.SyncByteStream):
+            raise contract_errors.FrameworkBugError("expected a synchronous HTTP response stream")
+        headers = self.response.headers
+        length: str | None = None
+        if "content-length" in headers:
+            for item in headers["content-length"].split(","):
+                digits = item.strip(" \t")
+                if not digits.isascii() or not digits.isdecimal():
+                    self._refuse(MalformedResponseReason.CONTENT_INVALID)
+                normalized = digits.lstrip("0") or "0"
+                if length is not None and normalized != length:
+                    self._refuse(MalformedResponseReason.CONTENT_INVALID)
+                length = normalized
+        try:
+            for raw in stream:
+                self._check_deadline()
+                self.encoded_size += len(raw)
+                if self.encoded_cap is not None and self.encoded_size > self.encoded_cap:
+                    self._refuse(ResponseRefusedReason.SIZE_LIMIT, size=self.encoded_size, limit=self.encoded_cap)
+                for offset in range(0, len(raw), _DECODE_CHUNK_BYTES):
+                    yield raw[offset : offset + _DECODE_CHUNK_BYTES]
+                self._check_deadline()
+        except (httpx.StreamConsumed, httpx.StreamClosed):
+            self._refuse(ResponseRefusedReason.LENGTH_UNMEASURED)
+        except httpx.RequestError as error:
+            error.request = self.response.request
+            raise
+        if self.response.num_bytes_downloaded and self.response.num_bytes_downloaded != self.encoded_size:
+            self._refuse(ResponseRefusedReason.LENGTH_UNMEASURED)
+        if length is not None and length != str(self.encoded_size):
+            self._refuse(MalformedResponseReason.CONTENT_INVALID)
+
+    def _decode(self, chunks: Iterator[bytes], coding: str, *, final_layer: bool) -> Iterator[bytes]:
+        gzip = coding in {"gzip", "x-gzip"}
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS if gzip else zlib.MAX_WBITS)
+        # Some services use raw DEFLATE. Retry only before the wrapped
+        # decoder emits any bytes and only from a bounded encoded prefix.
+        prefix = None if gzip else bytearray()
+        retry_limited = False
+        for pending in chunks:
+            while True:
+                self._check_deadline()
+                if decoder.eof:
+                    if not gzip:
+                        self._refuse(MalformedResponseReason.CONTENT_CODING_INVALID)
+                    # A gzip file is a sequence of complete members. This
+                    # handles boundaries both within and between wire chunks.
+                    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                bound = _DECODE_CHUNK_BYTES
+                if final_layer and self.decoded_cap is not None:
+                    bound = min(bound, self.decoded_cap - len(self.captured) + 1)
+                # A valid wrapped stream can begin with many empty blocks.
+                # Commit to that stream at the retry boundary, independently
+                # of wire chunking. Only a later need to retry hits the cap.
+                if prefix is not None and len(prefix) == _DEFLATE_PREFIX_BYTES:
+                    prefix = None
+                    retry_limited = True
+                block = pending if prefix is None else pending[: _DEFLATE_PREFIX_BYTES - len(prefix)]
+                try:
+                    data = decoder.decompress(block, bound)
+                except zlib.error:
+                    if retry_limited:
+                        self._refuse(ResponseRefusedReason.SIZE_LIMIT, size=_DEFLATE_PREFIX_BYTES + 1, limit=_DEFLATE_PREFIX_BYTES)
+                    if prefix is None:
+                        self._refuse(MalformedResponseReason.CONTENT_CODING_INVALID)
+                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+                    pending = bytes(prefix) + pending
+                    prefix = None
+                    continue
+                remainder = decoder.unused_data if decoder.eof else decoder.unconsumed_tail
+                consumed = len(block) - len(remainder)
+                if block and not data and consumed == 0:
+                    self._refuse(ResponseRefusedReason.DECODER_STALLED)
+                if data or decoder.eof:
+                    prefix = None
+                    retry_limited = False
+                elif prefix is not None:
+                    prefix.extend(block[:consumed])
+                if data:
+                    yield data
+                pending = remainder if len(block) == len(pending) else pending[consumed:]
+                # A full output block can leave bytes buffered inside zlib
+                # even after it consumes the last input octet. Drain them
+                # under the same limit before asking for another wire chunk.
+                if not pending and (decoder.eof or len(data) < bound):
+                    break
+        # zlib sets eof only after the trailer has been consumed and verified.
+        # flush() alone can succeed for incomplete streams.
+        if not decoder.eof:
+            self._refuse(MalformedResponseReason.CONTENT_CODING_INVALID)
+
+    def read(self) -> None:
+        self._check_deadline()
+        if has_no_content(self.response):
+            return
+        codings = self._codings()
+        chunks = self._encoded_chunks()
+        for layer, coding in enumerate(reversed(codings), start=1):
+            chunks = self._decode(chunks, coding, final_layer=layer == len(codings))
+        for data in chunks:
+            if self.decoded_cap is not None and len(self.captured) + len(data) > self.decoded_cap:
+                size = len(self.captured) + len(data)
+                self.captured.extend(data[: self.decoded_cap - len(self.captured)])
+                self._refuse(ResponseRefusedReason.SIZE_LIMIT, size=size, limit=self.decoded_cap)
+            self.captured.extend(data)
+            self._check_deadline()
+        self._check_deadline()
+        if codings and self.ratio is not None and len(self.captured) > self.encoded_size * self.ratio:
+            self._refuse(ResponseRefusedReason.DECOMPRESSION_RATIO)
 
 
 class HTTPResponseAuditRejectedError(httpx.HTTPError):
@@ -237,11 +476,22 @@ class HTTPPolicyError(httpx.HTTPError):
         *,
         response_payload: HTTPCallResponse | None = None,
         wait_budget_seconds: float | None = None,
+        reason: HTTPBodyReason | None = None,
     ) -> None:
         if code not in HTTP_FAILURE_CODES:
             raise ValueError("HTTP policy error requires a closed failure code")
+        if reason is not None:
+            if (
+                type(reason) not in (MalformedResponseReason, ResponseRefusedReason)
+                or reason not in HTTP_BODY_POLICY_CODES
+                or HTTP_BODY_POLICY_CODES[reason] != code
+            ):
+                raise ValueError("invalid HTTP policy body classification")
+        elif code in HTTP_BODY_POLICY_CODES.values():
+            raise ValueError("HTTP policy body failure requires a classified reason")
         super().__init__(code)
         self.code = code
+        self.reason = reason
         self.response_payload = response_payload
         self.refusal_category = "rate_limiter" if wait_budget_seconds is not None else None
         self.wait_budget_seconds = wait_budget_seconds
@@ -259,10 +509,18 @@ class HTTPLimiterRefusal(httpx.ConnectTimeout):
 
 
 def _http_error_evidence(error: Exception, *, policy_code: HTTPFailureCode | None = None) -> HTTPCallError:
+    if isinstance(error, (HTTPResponseBodyRefused, HTTPPolicyError)) and error.reason is not None:
+        return HTTPCallError(
+            type=response_error_type(error.reason),
+            message=error.reason.value if policy_code is None else policy_code,
+            status_code=error.response_payload.status_code if error.response_payload is not None else None,
+            reason=error.reason,
+        )
     refusal = error if isinstance(error, HTTPLimiterRefusal) else None
+    message = policy_code if policy_code is not None else _sanitize_http_error_message(str(error))
     return HTTPCallError(
         type="HTTPPolicyError" if policy_code is not None else type(error).__name__,
-        message=policy_code if policy_code is not None else _sanitize_http_error_message(str(error)),
+        message=message if message.strip() else type(error).__name__,
         refusal_category=None if refusal is None else refusal.refusal_category,
         wait_budget_seconds=None if refusal is None else refusal.wait_budget_seconds,
         request_sent=None if refusal is None else refusal.request_sent,
@@ -274,10 +532,8 @@ def _policy_failure_code(error: Exception) -> HTTPFailureCode:
         return error.code
     if isinstance(error, (HTTPDeadlineExceeded, httpx.TimeoutException)):
         return "deadline_exceeded"
-    if isinstance(error, (HTTPResponseBodyTooLargeError,)):
-        return "response_too_large"
-    if isinstance(error, (HTTPResponseEncodingLimitError, httpx.DecodingError, UnicodeError, zlib.error)):
-        return "invalid_encoding"
+    if isinstance(error, HTTPResponseBodyRefused):
+        return HTTP_BODY_POLICY_CODES[error.reason]
     if isinstance(error, contract_errors.TIER_1_ERRORS):
         return "authority_refused"
     return "transport_failed"
@@ -289,11 +545,11 @@ def _policy_failure_code(error: Exception) -> HTTPFailureCode:
 GENERIC_JSON_MAX_DEPTH = 64
 
 
-def _policy_json_body(content: bytes) -> Any:
+def _policy_json_body(response: httpx.Response, media_type: MediaType) -> Any:
     """Apply the strict JSON hooks with fixed diagnostics and bounded depth."""
     try:
-        text = content.decode("utf-8", errors="strict")
-    except UnicodeError:
+        text, _ = decode_representation(response.content, media_type, media="json")
+    except (MalformedResponseError, ResponseRefusedError):
         return {"_json_parse_failed": True, "_error": "invalid_encoding"}
     try:
         check_json_depth(text, max_depth=64)
@@ -315,6 +571,107 @@ def _policy_json_body(content: bytes) -> Any:
         )
     except (ValueError, RecursionError):
         return {"_json_parse_failed": True, "_error": "invalid_json"}
+
+
+@final
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TransportOnly:
+    """A reviewed request whose call status depends only on HTTP status."""
+
+    rows: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.rows) is not tuple
+            or not self.rows
+            or any(type(row) is not str or re.fullmatch(r"Z-[0-9]+", row) is None for row in self.rows)
+        ):
+            raise ValueError("TransportOnly requires one or more intake row identifiers")
+
+
+type ResponseRejection = MalformedResponseError | ResponseRefusedError | ServiceReportedFailureError | ResponseAdmissionError
+type ResponseClassifier = Callable[[httpx.Response], ResponseReason | ServiceReportedFailureError | None] | TransportOnly
+
+
+def _require_response_classifier(classifier: ResponseClassifier) -> None:
+    if type(classifier) is not TransportOnly and not callable(classifier):
+        raise TypeError("response_classifier must be callable or TransportOnly")
+
+
+class ResponseParse[T]:
+    """Share one admitted value or owned response rejection for each response object."""
+
+    def __init__(self, parse: Callable[[httpx.Response], T]) -> None:
+        self._parse = parse
+        self._parsed: tuple[httpx.Response, T] | None = None
+        self._rejected: tuple[httpx.Response, ResponseRejection] | None = None
+
+    def __call__(self, response: httpx.Response) -> T:
+        if self._parsed is not None and self._parsed[0] is response:
+            return self._parsed[1]
+        if self._rejected is not None and self._rejected[0] is response:
+            raise self._rejected[1]
+        try:
+            value = self._parse(response)
+        except (MalformedResponseError, ResponseRefusedError, ServiceReportedFailureError, ResponseAdmissionError) as exc:
+            self._rejected = (response, exc)
+            raise
+        self._parsed = (response, value)
+        return value
+
+    def classify(self, response: httpx.Response) -> ResponseReason | ServiceReportedFailureError | None:
+        try:
+            self(response)
+        except (MalformedResponseError, ResponseRefusedError) as exc:
+            return exc.reason
+        except ServiceReportedFailureError as exc:
+            return exc
+        return None
+
+
+def _classify_response(
+    response: httpx.Response, classifier: Callable[[httpx.Response], ResponseReason | ServiceReportedFailureError | None]
+) -> ResponseReason | ServiceReportedFailureError | None:
+    try:
+        return classifier(response)
+    except (MalformedResponseError, ResponseRefusedError) as rejection:
+        return rejection.reason
+    except ServiceReportedFailureError as failure:
+        return failure
+
+
+def _response_verdict(
+    response: httpx.Response, classifier: ResponseClassifier, *, policy: HTTPAuditPolicy
+) -> tuple[CallStatus, HTTPCallError | None, Exception | None]:
+    status_code = response.status_code
+    if not 200 <= status_code < 300:
+        message = "transport_failed" if policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 else f"HTTP {status_code}"
+        return CallStatus.ERROR, HTTPCallError(type="HTTPError", message=message, status_code=status_code), None
+    if isinstance(classifier, TransportOnly):
+        return CallStatus.SUCCESS, None, None
+    try:
+        if has_no_content(response):
+            raise ResponseAdmissionError()
+        verdict = _classify_response(response, classifier)
+        if verdict is None:
+            return CallStatus.SUCCESS, None, None
+        reason: ResponseReason
+        if isinstance(verdict, ServiceReportedFailureError):
+            reason, cause = verdict.reason, verdict.cause
+        else:
+            reason, cause = verdict, None
+        if (
+            not isinstance(reason, (MalformedResponseReason, ResponseRefusedReason, ServiceReportedFailureReason))
+            or reason is MalformedResponseReason.CLASSIFIER_FAILED
+        ):
+            raise TypeError("invalid response classifier verdict")
+        error = HTTPCallError(type=response_error_type(reason), message=reason.value, status_code=status_code, reason=reason, cause=cause)
+    except ResponseAdmissionError as exc:
+        return CallStatus.ERROR, replace(_http_error_evidence(exc), status_code=status_code), None
+    except Exception as exc:
+        reason = MalformedResponseReason.CLASSIFIER_FAILED
+        return CallStatus.ERROR, HTTPCallError(type=type(exc).__name__, message=reason.value, status_code=status_code, reason=reason), exc
+    return CallStatus.ERROR, error, None
 
 
 class AuditedHTTPClient(AuditedClientBase):
@@ -340,8 +697,8 @@ class AuditedHTTPClient(AuditedClientBase):
             limiter=registry.get_limiter("api.example.com"),
         )
 
-        response = client.post("/v1/process", json={"data": "value"})
-        print(response.json())
+        response = client.post("/v1/process", json={"data": "value"}, response_classifier=parse_process_response.classify)
+        print(parse_process_response(response))
     """
 
     def __init__(
@@ -450,13 +807,20 @@ class AuditedHTTPClient(AuditedClientBase):
             honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC,
         )
 
-    def _filter_response_headers(self, headers: dict[str, str]) -> dict[str, str]:
+    def _audit_headers(self, response: httpx.Response) -> dict[str, str]:
+        return self._filter_response_headers(dict(_received_headers(response)), response=response)
+
+    def _filter_response_headers(self, headers: dict[str, str], *, response: httpx.Response | None = None) -> dict[str, str]:
         # h11 admits only ASCII token names, including for headers we exclude.
         if any(not name.isascii() for name in headers):
             raise contract_errors.FrameworkBugError("HTTP transport returned a non-ASCII response header name")
-        filtered = _filter_response_headers(headers, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC)
-        # Replay cannot recover the wire encoding from a decoded string.
-        return {name: value if value.isascii() else NOT_RETAINED_NON_ASCII_HEADER_VALUE for name, value in filtered.items()}
+        # Mark before URL fingerprinting can percent-encode a guessed charset.
+        # Link has its own shared parser which emits the same marker.
+        received = {
+            name: value if value.isascii() or name.lower() == "link" else NOT_RETAINED_NON_ASCII_HEADER_VALUE
+            for name, value in headers.items()
+        }
+        return _filter_response_headers(received, response=response, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC)
 
     def _record_call(
         self,
@@ -475,14 +839,7 @@ class AuditedHTTPClient(AuditedClientBase):
     ) -> Call:
         """Sanitize HTTP error URLs at the shared audit persistence boundary."""
         if type(error) is HTTPCallError:
-            error = HTTPCallError(
-                type=error.type,
-                message=_sanitize_http_error_message(error.message),
-                status_code=error.status_code,
-                refusal_category=error.refusal_category,
-                wait_budget_seconds=error.wait_budget_seconds,
-                request_sent=error.request_sent,
-            )
+            error = replace(error, message=_sanitize_http_error_message(error.message))
         return super()._record_call(
             call_index=call_index,
             call_type=call_type,
@@ -535,23 +892,32 @@ class AuditedHTTPClient(AuditedClientBase):
 
         Handles JSON (with NaN/Infinity rejection), text, and binary content.
         """
-        # Tier 3 external boundary: the content-type header is authored by the
-        # remote server and may be absent. Absence is recorded as "" (honest: we
-        # were told nothing about the type), which routes to the binary fallback
-        # below — never fabricated into a concrete type.
-        content_type = response.headers["content-type"] if "content-type" in response.headers else ""
+        if has_no_content(response):
+            return {"_binary": ""}
+        # Audit can retain bytes even when no media type is available. Service
+        # admission separately decides whether those bytes can be delivered.
+        try:
+            media_type = response_media_type(response)
+        except MalformedResponseError:
+            return {"_binary": base64.b64encode(response.content).decode("ascii")}
+        if media_type is None:
+            return {"_binary": base64.b64encode(response.content).decode("ascii")}
 
+        content_type = media_type.essence
         if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
-            content_type = content_type.partition(";")[0].strip().lower()
             if content_type == "application/json":
-                return _policy_json_body(response.content)
-        elif "application/json" in content_type:
+                return _policy_json_body(response, media_type)
+        elif media_type.is_json:
+            try:
+                text, _ = decode_representation(response.content, media_type, media="json")
+            except (MalformedResponseError, ResponseRefusedError) as exc:
+                return {"_json_parse_failed": True, "_error": exc.reason.value}
             # Bound depth and refuse overflow floats before decoding, then
             # require the canonical wire domain (e.g. integers within
             # ±(2**53-1)): the recorder hashes this body before any Call row
             # is written, so an inadmissible body must become the sentinel
             # here or the sent request would leave no audit record.
-            parsed, error = parse_json_bounded(response.text, max_depth=GENERIC_JSON_MAX_DEPTH)
+            parsed, error = parse_json_bounded(text, max_depth=GENERIC_JSON_MAX_DEPTH)
             if error is None:
                 try:
                     canonical_json(parsed)
@@ -563,14 +929,17 @@ class AuditedHTTPClient(AuditedClientBase):
                 return {
                     "_json_parse_failed": True,
                     "_error": error,
-                    "_raw_text": response.text[:10_000],
+                    "_raw_text": text[:10_000],
                 }
             return parsed
 
         # Text content types: text/*, application/xml, application/x-www-form-urlencoded
         is_text_content = content_type.startswith("text/") or "xml" in content_type or "form-urlencoded" in content_type
         if is_text_content:
-            return response.text
+            try:
+                return decode_representation(response.content, media_type, media="text")[0]
+            except (MalformedResponseError, ResponseRefusedError):
+                return {"_binary": base64.b64encode(response.content).decode("ascii")}
 
         # Binary content as base64 for JSON serialization
         return {"_binary": base64.b64encode(response.content).decode("ascii")}
@@ -581,7 +950,6 @@ class AuditedHTTPClient(AuditedClientBase):
         call_index: int,
         full_url: str,
         request_data: Mapping[str, Any],
-        response: httpx.Response | None,
         response_data: Mapping[str, Any] | None,
         error_data: CallPayload | None,
         latency_ms: float,
@@ -590,6 +958,9 @@ class AuditedHTTPClient(AuditedClientBase):
         response_payload: CallPayload | None = None,
         token_id_override: str | None = None,
         source_call_id: str | None = None,
+        classifier_failure: Exception | None = None,
+        telemetry_provider: str | None = None,
+        call_type_label: str = "http",
     ) -> Call:
         """Record call to audit trail and emit telemetry event.
 
@@ -604,14 +975,7 @@ class AuditedHTTPClient(AuditedClientBase):
             Call object from Landscape recording (contains request_ref and response_ref blob hashes).
         """
         if type(error_data) is HTTPCallError:
-            error_data = HTTPCallError(
-                type=error_data.type,
-                message=_sanitize_http_error_message(error_data.message),
-                status_code=error_data.status_code,
-                refusal_category=error_data.refusal_category,
-                wait_budget_seconds=error_data.wait_budget_seconds,
-                request_sent=error_data.request_sent,
-            )
+            error_data = replace(error_data, message=_sanitize_http_error_message(error_data.message))
         call = self._record_call(
             call_index=call_index,
             call_type=CallType.HTTP,
@@ -623,32 +987,48 @@ class AuditedHTTPClient(AuditedClientBase):
             source_call_id=source_call_id,
         )
 
-        # Telemetry emitted AFTER successful Landscape recording
-        self._emit_telemetry_after_audit(
-            provider=self._extract_provider(full_url),
-            call_status=call_status,
-            latency_ms=latency_ms,
-            request_data=request_data,
-            response_data=response_data,
-            request_payload=request_payload,
-            response_payload=response_payload,
-            token_id_override=token_id_override,
-            call_type_label="http",
-        )
-
-        if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.VERIFY:
-            self._call_mode_session.verify_call(
-                call_type=CallType.HTTP,
+        secondary: Exception | None = None
+        try:
+            self._emit_telemetry_after_audit(
+                provider=self._extract_provider(full_url) if telemetry_provider is None else telemetry_provider,
+                call_status=call_status,
+                latency_ms=latency_ms,
                 request_data=request_data,
-                current_state_id=self._state_id,
-                current_operation_id=self._operation_id,
-                current_call_index=call_index,
-                current_call_id=call.call_id,
-                live_status=call_status,
-                live_response_data=response_data,
-                live_error_data=error_data.to_dict() if error_data is not None else None,
+                response_data=response_data,
+                request_payload=request_payload,
+                response_payload=response_payload,
+                token_id_override=token_id_override,
+                call_type_label=call_type_label,
             )
+            if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.VERIFY:
+                self._call_mode_session.verify_call(
+                    call_type=CallType.HTTP,
+                    request_data=request_data,
+                    current_state_id=self._state_id,
+                    current_operation_id=self._operation_id,
+                    current_call_index=call_index,
+                    current_call_id=call.call_id,
+                    live_status=call_status,
+                    live_response_data=response_data,
+                    live_error_data=error_data.to_dict() if error_data is not None else None,
+                )
+        except Exception as exc:
+            if classifier_failure is None:
+                raise
+            secondary = exc
 
+        if classifier_failure is not None:
+            if secondary is not None:
+                # Keep a cause the classifier set itself; otherwise chain the secondary failure beneath it.
+                if classifier_failure.__cause__ is None:
+                    classifier_failure.__cause__ = secondary
+                else:
+                    classifier_failure.add_note(f"secondary failure after the audit write: {type(secondary).__name__}")
+            if source_call_id is not None:
+                raise AuditIntegrityError(
+                    f"HTTP replay call {source_call_id} classifier_failed: {type(classifier_failure).__name__}"
+                ) from classifier_failure
+            raise classifier_failure
         return call
 
     def _restore_replay_response(
@@ -690,7 +1070,12 @@ class AuditedHTTPClient(AuditedClientBase):
             if type(pair) not in (tuple, list) or len(pair) != 2 or type(pair[0]) is not str or type(pair[1]) is not str:
                 raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has invalid headers")
             name, value = pair
-            if self._filter_response_headers({name: value}) != {name: value} or name.lower() == "content-encoding":
+            if (
+                not name.isascii()
+                or not value.isascii()
+                or name.lower() == "content-encoding"
+                or (name.lower() != "link" and self._filter_response_headers({name: value}) != {name: value})
+            ):
                 raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unsafe transport headers")
             headers.append((name, value))
         try:
@@ -703,12 +1088,48 @@ class AuditedHTTPClient(AuditedClientBase):
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unsafe transport URL")
         request = httpx.Request(method, recorded_url, headers=request_headers)
         response = httpx.Response(status_code, headers=headers, content=body, request=request)
-        expected_status = (
-            CallStatus.SUCCESS if (200 <= status_code < 300 or (redirect_hop and 300 <= status_code < 400)) else CallStatus.ERROR
-        )
-        if evidence.status is not expected_status:
+        if body and has_no_content(response):
+            raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unexpected content")
+        response.headers = httpx.Headers(headers)
+        # Validate Link as one received field and reuse the parse during replay.
+        if "link" in response.headers and self._audit_headers(response) != dict(response.headers):
+            raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unsafe transport headers")
+        if redirect_hop and evidence.status is not (CallStatus.SUCCESS if status_code < 400 else CallStatus.ERROR):
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has contradictory status")
         return response
+
+    def _record_replayed_response(
+        self,
+        evidence: ReplayCallEvidence,
+        response: httpx.Response,
+        *,
+        response_classifier: ResponseClassifier,
+        call_index: int,
+        full_url: str,
+        request_payload: CallPayload,
+        token_id: str | None = None,
+    ) -> Call:
+        status, error, failure = _response_verdict(response, response_classifier, policy=self._audit_policy)
+        if failure is None and (
+            evidence.status is not status
+            or canonical_json(evidence.error_data) != canonical_json(None if error is None else error.to_dict())
+        ):
+            raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has contradictory usable-response classification")
+        recorded_error = RawCallPayload(evidence.error_data) if evidence.error_data is not None else None
+        return self._record_and_emit(
+            call_index=call_index,
+            full_url=full_url,
+            request_data=request_payload.to_dict(),
+            response_data=evidence.response_data,
+            error_data=error if failure is not None else recorded_error,
+            latency_ms=evidence.latency_ms or 0.0,
+            call_status=status,
+            request_payload=request_payload,
+            response_payload=RawCallPayload(evidence.response_data or {}),
+            token_id_override=token_id,
+            source_call_id=evidence.source_call_id,
+            classifier_failure=failure,
+        )
 
     def _replay_request(
         self,
@@ -720,6 +1141,7 @@ class AuditedHTTPClient(AuditedClientBase):
         params: dict[str, str | int | float] | None,
         call_index: int,
         token_id: str | None,
+        response_classifier: ResponseClassifier,
         response_admission: Callable[[CallPayload, bytes], bool] | None = None,
     ) -> httpx.Response:
         session = self._call_mode_session
@@ -746,7 +1168,6 @@ class AuditedHTTPClient(AuditedClientBase):
                 call_index=call_index,
                 full_url=full_url,
                 request_data=request_data,
-                response=None,
                 response_data=None,
                 error_data=failure_payload,
                 latency_ms=evidence.latency_ms or 0.0,
@@ -771,21 +1192,14 @@ class AuditedHTTPClient(AuditedClientBase):
                 or (evidence.error_data is not None and not response_admission(RawCallPayload(evidence.error_data), b""))
             ):
                 raise AuditIntegrityError("HTTP replay response violates the current audit admission policy")
-        response_payload = RawCallPayload(evidence.response_data or {})
-        error_payload = RawCallPayload(evidence.error_data) if evidence.error_data is not None else None
-        self._record_and_emit(
+        self._record_replayed_response(
+            evidence,
+            response,
+            response_classifier=response_classifier,
             call_index=call_index,
             full_url=full_url,
-            request_data=request_data,
-            response=response,
-            response_data=evidence.response_data,
-            error_data=error_payload,
-            latency_ms=evidence.latency_ms or 0.0,
-            call_status=evidence.status,
             request_payload=request_dto,
-            response_payload=response_payload,
-            token_id_override=token_id,
-            source_call_id=evidence.source_call_id,
+            token_id=token_id,
         )
         return response
 
@@ -794,6 +1208,7 @@ class AuditedHTTPClient(AuditedClientBase):
         *,
         method: str,
         request: SSRFSafeRequest,
+        logical_request_url: str,
         request_dto: HTTPCallRequest,
         request_headers: dict[str, str],
         params: dict[str, str | int | float] | None,
@@ -802,6 +1217,7 @@ class AuditedHTTPClient(AuditedClientBase):
         max_redirects: int,
         allowed_origins: Sequence[HTTPOrigin],
         bound_header_origin: HTTPOrigin | None,
+        response_classifier: ResponseClassifier,
     ) -> tuple[httpx.Response, str, Call]:
         session = self._call_mode_session
         if session is None or session.mode is not RunMode.REPLAY:
@@ -862,7 +1278,6 @@ class AuditedHTTPClient(AuditedClientBase):
                 call_index=call_index,
                 full_url=str(httpx.Request(method, request.original_url, params=params).url),
                 request_data=audit_request_data,
-                response=None,
                 response_data=None,
                 error_data=recorded_error,
                 latency_ms=evidence.latency_ms or 0.0,
@@ -965,8 +1380,7 @@ class AuditedHTTPClient(AuditedClientBase):
         validate_allowed_http_origin(logical_url, allowed_origins)
         if _fingerprint_url(logical_url) != logical_url:
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} has unsafe logical URL")
-        expected_logical_url = str(httpx.Request(method, request.original_url, params=params).url)
-        if redirect_count == 0 and logical_url != expected_logical_url:
+        if redirect_count == 0 and logical_url != logical_request_url:
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} changed URL")
         if redirect_count and (logical_url != last_hop_url or transport["request_url"] != last_hop_transport_url):
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} has inconsistent final redirect")
@@ -974,18 +1388,14 @@ class AuditedHTTPClient(AuditedClientBase):
         response = self._restore_replay_response(
             evidence, method=method if redirect_count == 0 else "GET", expected_url=expected_url, request_headers=request_headers
         )
-        call = self._record_and_emit(
+        response.extensions[LOGICAL_URL_EXTENSION] = logical_url
+        call = self._record_replayed_response(
+            evidence,
+            response,
+            response_classifier=response_classifier,
             call_index=call_index,
             full_url=logical_url,
-            request_data=audit_request_data,
-            response=response,
-            response_data=payload,
-            error_data=RawCallPayload(evidence.error_data) if evidence.error_data is not None else None,
-            latency_ms=evidence.latency_ms or 0.0,
-            call_status=evidence.status,
             request_payload=audit_request_payload,
-            response_payload=RawCallPayload(payload or {}),
-            source_call_id=evidence.source_call_id,
         )
         return response, logical_url, call
 
@@ -1120,7 +1530,7 @@ class AuditedHTTPClient(AuditedClientBase):
             incomplete = HTTPDecodedBodyEvidence(decoded_body.body_b64, decoded_body.decoded_size, False, "deadline_exceeded")
             payload = HTTPCallResponse(
                 response.status_code,
-                self._filter_response_headers(dict(response.headers)),
+                self._audit_headers(response),
                 body_size=len(response.content),
                 body={"_incomplete": True, "_error": "deadline_exceeded"},
                 decoded_body=incomplete,
@@ -1129,14 +1539,14 @@ class AuditedHTTPClient(AuditedClientBase):
         if invalid_representation:
             payload = HTTPCallResponse(
                 response.status_code,
-                self._filter_response_headers(dict(response.headers)),
+                self._audit_headers(response),
                 body_size=len(response.content),
                 decoded_body=decoded_body,
             )
-            raise HTTPPolicyError("invalid_json", response_payload=payload)
+            raise HTTPResponseBodyRefused(reason=ResponseRefusedReason.JSON_CANONICAL_LIMIT, response_payload=payload)
         response_dto = HTTPCallResponse(
             status_code=response.status_code,
-            headers=self._filter_response_headers(dict(response.headers)),
+            headers=self._audit_headers(response),
             body_size=len(response.content),
             body=response_body,
             redirect_count=redirect_count,
@@ -1150,18 +1560,21 @@ class AuditedHTTPClient(AuditedClientBase):
     ) -> HTTPResponseTransport | None:
         """Keep exact observable bytes and headers only when audit-safe.
 
-        A filtered header, fingerprinted URL or compressed wire response has
-        no exact reconstruction from the available httpx object. Such calls
-        remain valid live audit records but are ineligible for replay.
+        The audit records the received headers. Replay pairs the decoded
+        bytes with the headers observed by the caller. Both views must be
+        safe to retain, and the observable bytes must require no decoding.
         """
         if type(response.headers) is not httpx.Headers:
             return None
-        raw_headers = dict(response.headers)
         if any(hop.response.transport is None for hop in redirect_hops):
             return None
-        if self._filter_response_headers(raw_headers) != raw_headers:
-            return None
         if "content-encoding" in response.headers:
+            return None
+        received = dict(_received_headers(response))
+        if self._filter_response_headers(received, response=response) != received:
+            return None
+        observed = dict(response.headers)
+        if observed != received and self._filter_response_headers(observed, response=response) != observed:
             return None
         try:
             request_url = str(response.request.url)
@@ -1185,364 +1598,49 @@ class AuditedHTTPClient(AuditedClientBase):
             redirect_hops=redirect_hops,
         )
 
-    def _build_truncated_response_payload(
-        self,
-        response: httpx.Response,
-        *,
-        full_url: str,
-        observed_body_size: int,
-        redirect_count: int = 0,
-        reason: str = "body_too_large",
-    ) -> HTTPCallResponse:
-        """Build bounded audit metadata for a response aborted by the body cap."""
-        response_dto = HTTPCallResponse(
-            status_code=response.status_code,
-            headers=self._filter_response_headers(dict(response.headers)),
-            body_size=observed_body_size,
-            body={
-                "_truncated": True,
-                "_reason": reason,
-                "_captured_body": False,
-                "_observed_body_size": observed_body_size,
-                "_max_body_bytes": self._require_response_body_cap(full_url),
-            },
-            redirect_count=redirect_count,
+    def _consume_response(self, response: httpx.Response, *, deadline: HTTPDeadline | None = None) -> httpx.Response:
+        """Apply the same representation checks to both audit policies."""
+        policy_capture = self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1
+        if policy_capture and (deadline is None or self._max_response_body_bytes is None):
+            raise contract_errors.FrameworkBugError("Power Automate HTTP requires a deadline and body cap")
+        reader = _ResponseBodyReader(
+            response=response,
+            audit_headers=self._audit_headers,
+            policy=self._audit_policy,
+            deadline=deadline,
+            decoded_cap=self._max_response_body_bytes,
+            encoded_cap=self._max_encoded_response_bytes,
+            ratio=self._max_decompression_ratio,
         )
-        return response_dto
-
-    def _require_response_body_cap(self, full_url: str) -> int:
-        if self._max_response_body_bytes is None:
-            raise RuntimeError(f"response body cap requested for {full_url!r} but no cap is configured")
-        return self._max_response_body_bytes
-
-    def _consume_capped_response(
-        self,
-        response: httpx.Response,
-        *,
-        full_url: str,
-        redirect_count: int = 0,
-    ) -> httpx.Response:
-        """Read a streaming response, aborting as soon as it exceeds the cap."""
-        max_body_bytes = self._require_response_body_cap(full_url)
-        chunks: list[bytes] = []
-        observed_body_size = 0
-        observed_encoded_size = 0
-        encoding = (response.headers["content-encoding"] if "content-encoding" in response.headers else "identity").strip().lower()
-        if encoding not in {"identity", "gzip", "deflate"}:
-            raise HTTPResponseEncodingLimitError(
-                reason="unsupported_content_encoding",
-                response_payload=self._build_truncated_response_payload(
-                    response, full_url=full_url, observed_body_size=0, redirect_count=redirect_count, reason="unsupported_content_encoding"
-                ),
-            )
-        predecoded = response.is_stream_consumed
-        decoder = (
-            None
-            if predecoded or encoding == "identity"
-            else zlib.decompressobj(16 + zlib.MAX_WBITS)
-            if encoding == "gzip"
-            else zlib.decompressobj()
-        )
-        # HTTP's deflate label is used for both zlib-wrapped and raw DEFLATE
-        # streams. Retain only the bounded prefix until the wrapped decoder
-        # produces output, so a header failure can be retried from byte zero.
-        deflate_prefix: bytearray | None = bytearray() if encoding == "deflate" and not predecoded else None
-
-        def append_decoded(chunk: bytes) -> None:
-            nonlocal observed_body_size
-            observed_body_size += len(chunk)
-            if observed_body_size > max_body_bytes:
-                response_payload = self._build_truncated_response_payload(
-                    response,
-                    full_url=full_url,
-                    observed_body_size=observed_body_size,
-                    redirect_count=redirect_count,
-                )
-                raise HTTPResponseBodyTooLargeError(
-                    url=full_url,
-                    body_size=observed_body_size,
-                    max_body_bytes=max_body_bytes,
-                    response_payload=response_payload,
-                )
-            chunks.append(chunk)
-
-        def decode_pending(encoded: bytes) -> None:
-            if decoder is None:
-                raise RuntimeError("compressed decoder is absent")
-            pending = encoded
-            while pending:
-                previous = pending
-                decoded = decoder.decompress(pending, min(64 * 1024, max_body_bytes - observed_body_size + 1))
-                append_decoded(decoded)
-                pending = decoder.unconsumed_tail
-                if pending == previous and not decoded:
-                    raise zlib.error("compressed decoder made no progress")
-
-        if predecoded:
-            append_decoded(response.content)
-            if encoding == "identity":
-                observed_encoded_size = observed_body_size
-            else:
-                length_header = response.headers["content-length"] if "content-length" in response.headers else ""
-                if not length_header.isascii() or not length_header.isdecimal():
-                    raise HTTPResponseEncodingLimitError(
-                        reason="unmeasured_content_encoding",
-                        response_payload=self._build_truncated_response_payload(
-                            response,
-                            full_url=full_url,
-                            observed_body_size=observed_body_size,
-                            redirect_count=redirect_count,
-                            reason="unmeasured_content_encoding",
-                        ),
-                    )
-                observed_encoded_size = int(length_header)
-            if self._max_encoded_response_bytes is not None and observed_encoded_size > self._max_encoded_response_bytes:
-                raise HTTPResponseEncodingLimitError(
-                    reason="encoded_body_too_large",
-                    response_payload=self._build_truncated_response_payload(
-                        response,
-                        full_url=full_url,
-                        observed_body_size=observed_body_size,
-                        redirect_count=redirect_count,
-                        reason="encoded_body_too_large",
-                    ),
-                )
-
-        raw_chunk_size = min(max_body_bytes + 1, 64 * 1024)
-        if self._max_encoded_response_bytes is not None:
-            raw_chunk_size = min(raw_chunk_size, self._max_encoded_response_bytes + 1)
-        for raw_chunk in () if predecoded else response.iter_raw(chunk_size=raw_chunk_size):
-            observed_encoded_size += len(raw_chunk)
-            if self._max_encoded_response_bytes is not None and observed_encoded_size > self._max_encoded_response_bytes:
-                raise HTTPResponseEncodingLimitError(
-                    reason="encoded_body_too_large",
-                    response_payload=self._build_truncated_response_payload(
-                        response,
-                        full_url=full_url,
-                        observed_body_size=observed_body_size,
-                        redirect_count=redirect_count,
-                        reason="encoded_body_too_large",
-                    ),
-                )
-            if decoder is None:
-                append_decoded(raw_chunk)
-                continue
-            if deflate_prefix is not None:
-                prefix_cap = self._max_encoded_response_bytes or max_body_bytes
-                if len(deflate_prefix) + len(raw_chunk) > prefix_cap:
-                    raise HTTPResponseEncodingLimitError(
-                        reason="encoded_body_too_large",
-                        response_payload=self._build_truncated_response_payload(
-                            response,
-                            full_url=full_url,
-                            observed_body_size=observed_body_size,
-                            redirect_count=redirect_count,
-                            reason="encoded_body_too_large",
-                        ),
-                    )
-                deflate_prefix.extend(raw_chunk)
-            try:
-                decode_pending(raw_chunk)
-            except zlib.error as exc:
-                if deflate_prefix is not None and observed_body_size == 0:
-                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
-                    try:
-                        decode_pending(bytes(deflate_prefix))
-                    except zlib.error as raw_exc:
-                        raise HTTPResponseEncodingLimitError(
-                            reason="invalid_content_encoding",
-                            response_payload=self._build_truncated_response_payload(
-                                response,
-                                full_url=full_url,
-                                observed_body_size=observed_body_size,
-                                redirect_count=redirect_count,
-                                reason="invalid_content_encoding",
-                            ),
-                        ) from raw_exc
-                    deflate_prefix = None
-                else:
-                    raise HTTPResponseEncodingLimitError(
-                        reason="invalid_content_encoding",
-                        response_payload=self._build_truncated_response_payload(
-                            response,
-                            full_url=full_url,
-                            observed_body_size=observed_body_size,
-                            redirect_count=redirect_count,
-                            reason="invalid_content_encoding",
-                        ),
-                    ) from exc
-            if observed_body_size > 0:
-                deflate_prefix = None
-
-        if decoder is not None:
-            if not decoder.eof or decoder.unused_data:
-                raise HTTPResponseEncodingLimitError(
-                    reason="invalid_content_encoding",
-                    response_payload=self._build_truncated_response_payload(
-                        response,
-                        full_url=full_url,
-                        observed_body_size=observed_body_size,
-                        redirect_count=redirect_count,
-                        reason="invalid_content_encoding",
-                    ),
-                )
-            append_decoded(decoder.flush(max_body_bytes - observed_body_size + 1))
-
-        if (
-            encoding != "identity"
-            and self._max_decompression_ratio is not None
-            and observed_encoded_size > 0
-            and observed_body_size > observed_encoded_size * self._max_decompression_ratio
-        ):
-            raise HTTPResponseEncodingLimitError(
-                reason="decompression_ratio_exceeded",
-                response_payload=self._build_truncated_response_payload(
-                    response,
-                    full_url=full_url,
-                    observed_body_size=observed_body_size,
-                    redirect_count=redirect_count,
-                    reason="decompression_ratio_exceeded",
-                ),
-            )
-
-        return httpx.Response(
-            response.status_code,
-            headers=self._decoded_body_headers(response),
-            content=b"".join(chunks),
-            request=response.request,
-            extensions=response.extensions,
-        )
-
-    @staticmethod
-    def _decoded_body_headers(response: httpx.Response) -> httpx.Headers:
-        # The body is already decoded. Keep unrelated wire bytes intact until
-        # classification instead of asking httpx to encode decoded text as ASCII.
-        return httpx.Headers(
-            [(key, value) for key, value in response.headers.raw if key.lower() not in (b"content-encoding", b"content-length")]
-        )
-
-    def _consume_policy_response(self, response: httpx.Response, *, deadline: HTTPDeadline) -> httpx.Response:
-        """Retain decoded evidence under the cap and one absolute deadline."""
-        cap = self._max_response_body_bytes
-        if cap is None:
-            raise contract_errors.FrameworkBugError("Power Automate response cap is absent")
-        captured = bytearray()
-        encoded_size = 0
         failure: HTTPFailureCode | None = None
-        encoding = response.headers.get("content-encoding", "identity").strip().lower()
-        predecoded = response.is_stream_consumed
-        decoder = (
-            None
-            if predecoded or encoding == "identity"
-            else zlib.decompressobj(16 + zlib.MAX_WBITS)
-            if encoding == "gzip"
-            else zlib.decompressobj()
-        )
-        deflate_prefix = bytearray() if encoding == "deflate" and not predecoded else None
-
-        def append_decoded(chunk: bytes) -> None:
-            remaining = cap - len(captured)
-            captured.extend(chunk[:remaining])
-            if len(chunk) > remaining:
-                raise HTTPPolicyError("response_too_large")
-            deadline.remaining()
-
-        def decode_pending(encoded: bytes) -> None:
-            if decoder is None:
-                raise contract_errors.FrameworkBugError("Power Automate compressed decoder is absent")
-            pending = encoded
-            while pending:
-                deadline.remaining()
-                previous = pending
-                decoded = decoder.decompress(pending, min(64 * 1024, cap - len(captured) + 1))
-                append_decoded(decoded)
-                pending = decoder.unconsumed_tail
-                if pending == previous and not decoded:
-                    raise HTTPPolicyError("invalid_encoding")
-
         try:
-            deadline.remaining()
-            if encoding not in {"identity", "gzip", "deflate"}:
-                raise HTTPPolicyError("invalid_encoding")
-            if predecoded:
-                append_decoded(response.content)
-                if encoding == "identity":
-                    encoded_size = len(response.content)
-                else:
-                    header = response.headers.get("content-length", "")
-                    if not header.isascii() or not header.isdecimal():
-                        raise HTTPPolicyError("invalid_encoding")
-                    encoded_size = int(header)
-                if self._max_encoded_response_bytes is not None and encoded_size > self._max_encoded_response_bytes:
-                    raise HTTPPolicyError("response_too_large")
-            else:
-                raw_chunks = iter(response.iter_raw())
-                while True:
-                    deadline.remaining()
-                    try:
-                        raw_chunk = next(raw_chunks)
-                    except StopIteration:
-                        break
-                    deadline.remaining()
-                    encoded_size += len(raw_chunk)
-                    if self._max_encoded_response_bytes is not None and encoded_size > self._max_encoded_response_bytes:
-                        raise HTTPPolicyError("response_too_large")
-                    if decoder is None:
-                        append_decoded(raw_chunk)
-                        continue
-                    if deflate_prefix is not None:
-                        prefix_cap = self._max_encoded_response_bytes or cap
-                        if len(deflate_prefix) + len(raw_chunk) > prefix_cap:
-                            raise HTTPPolicyError("response_too_large")
-                        deflate_prefix.extend(raw_chunk)
-                    try:
-                        decode_pending(raw_chunk)
-                    except zlib.error:
-                        if deflate_prefix is None or captured:
-                            raise
-                        decoder = zlib.decompressobj(-zlib.MAX_WBITS)
-                        decode_pending(bytes(deflate_prefix))
-                        deflate_prefix = None
-                    if captured:
-                        deflate_prefix = None
-            if decoder is not None:
-                deadline.remaining()
-                if not decoder.eof or decoder.unused_data:
-                    raise HTTPPolicyError("invalid_encoding")
-                append_decoded(decoder.flush(cap - len(captured) + 1))
-            if (
-                encoding != "identity"
-                and self._max_decompression_ratio is not None
-                and encoded_size > 0
-                and len(captured) > encoded_size * self._max_decompression_ratio
-            ):
-                raise HTTPPolicyError("response_too_large")
-            deadline.remaining()
-        except (httpx.HTTPError, zlib.error, UnicodeError) as error:
+            reader.read()
+        except HTTPResponseBodyRefused:
+            raise
+        except httpx.HTTPError as error:
+            if not policy_capture:
+                if isinstance(error, HTTPDeadlineExceeded):
+                    raise httpx.ReadTimeout("HTTP response exceeded the remaining deadline", request=response.request) from error
+                raise
             failure = _policy_failure_code(error)
-
-        evidence = HTTPDecodedBodyEvidence(
-            base64.b64encode(captured).decode("ascii"),
-            len(captured),
-            failure is None,
-            failure,
-        )
         if failure is not None:
-            payload = HTTPCallResponse(
-                status_code=response.status_code,
-                headers=self._filter_response_headers(dict(response.headers)),
-                body_size=len(captured),
-                body={"_incomplete": True, "_error": failure},
-                decoded_body=evidence,
-            )
-            raise HTTPPolicyError(failure, response_payload=payload)
-        return httpx.Response(
-            response.status_code,
-            headers=self._decoded_body_headers(response),
-            content=bytes(captured),
-            request=response.request,
-            extensions={**response.extensions, "elspeth_decoded_body": evidence, "elspeth_http_deadline": deadline},
-        )
+            raise HTTPPolicyError(failure, response_payload=reader.incomplete_payload(failure))
+
+        extensions = {**response.extensions, "elspeth_received_headers": response.headers}
+        if policy_capture:
+            extensions["elspeth_decoded_body"] = reader.evidence()
+            extensions["elspeth_http_deadline"] = deadline
+        # Install the observable headers after HTTPX has read the decoded
+        # bytes. This prevents a second decode and a synthetic Content-Length
+        # on chunked responses. HEAD and 304 describe another representation.
+        headers = httpx.Headers(response.headers)
+        if "content-encoding" in headers:
+            del headers["content-encoding"]
+            if "content-length" in headers and not has_no_content(response):
+                headers["content-length"] = str(len(reader.captured))
+        decoded = httpx.Response(response.status_code, content=bytes(reader.captured), request=response.request, extensions=extensions)
+        decoded.headers = headers
+        return decoded
 
     def _request_with_optional_body_cap(
         self,
@@ -1559,7 +1657,7 @@ class AuditedHTTPClient(AuditedClientBase):
         extensions: dict[str, str] | None = None,
         deadline: HTTPDeadline | None = None,
     ) -> httpx.Response:
-        """Send one request, streaming only when a response body cap is configured."""
+        """Stream both capped and uncapped responses through the same completeness checks."""
         request_kwargs: dict[str, Any] = {"headers": headers}
         if timeout is not None:
             request_kwargs["timeout"] = timeout
@@ -1574,27 +1672,15 @@ class AuditedHTTPClient(AuditedClientBase):
         if extensions is not None:
             request_kwargs["extensions"] = extensions
 
-        if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
-            if deadline is None:
-                raise contract_errors.FrameworkBugError("Power Automate HTTP request requires a deadline")
-            with client.stream(method, full_url, **request_kwargs) as response:
-                return self._consume_policy_response(response, deadline=deadline)
-
-        if self._max_response_body_bytes is None:
-            if method == "GET":
-                return client.get(full_url, **request_kwargs)
-            if method == "POST":
-                return client.post(full_url, **request_kwargs)
-            return client.request(method, full_url, **request_kwargs)
-
-        with client.stream(method, full_url, **request_kwargs) as response:
-            return self._consume_capped_response(response, full_url=full_url)
+        with client.stream(method, full_url, **request_kwargs) as stream:
+            return self._consume_response(stream, deadline=deadline)
 
     def _execute_request(
         self,
         *,
         method: str,
         url: str,
+        response_classifier: ResponseClassifier,
         headers: dict[str, str] | None,
         timeout: float | None,
         json: Mapping[str, Any] | None = None,
@@ -1612,6 +1698,7 @@ class AuditedHTTPClient(AuditedClientBase):
         Args:
             method: HTTP method ("POST" or "GET")
             url: URL path (appended to base_url if configured)
+            response_classifier: Required service verdict for an admitted 2xx response.
             headers: Additional headers for this request
             timeout: Total-deadline override in seconds (uses client default if None)
             json: JSON body (POST only)
@@ -1633,6 +1720,7 @@ class AuditedHTTPClient(AuditedClientBase):
         Raises:
             httpx.HTTPError: For network/HTTP errors
         """
+        _require_response_classifier(response_classifier)
         if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
             raise contract_errors.FrameworkBugError("Power Automate HTTP policy requires IP-pinned requests")
         if self._semantic_managed_identity_verify:
@@ -1666,6 +1754,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 call_index=call_index,
                 token_id=token_id,
                 response_admission=response_admission,
+                response_classifier=response_classifier,
             )
 
         self._admit_verify_call(call_type=CallType.HTTP, request_data=request_data, call_index=call_index)
@@ -1690,7 +1779,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 raise AuditIntegrityError("HTTP client absent after verify admission")
             # Dispatch to the correct httpx method. The scope makes the
             # timeout the request's total wall time, body read included.
-            with http_deadline_scope(effective_timeout):
+            with http_deadline_scope(effective_timeout) as deadline:
                 response = self._request_with_optional_body_cap(
                     client,
                     method,
@@ -1699,6 +1788,7 @@ class AuditedHTTPClient(AuditedClientBase):
                     params=params,
                     headers=merged_headers,
                     timeout=effective_timeout,
+                    deadline=deadline,
                 )
         except Exception as e:
             latency_ms = (time.perf_counter() - start) * 1000
@@ -1706,7 +1796,7 @@ class AuditedHTTPClient(AuditedClientBase):
             response_data: Mapping[str, Any] | None = None
             error_payload = _http_error_evidence(e)
             error_refusal: HTTPResponseAuditRejectedError | None = None
-            if isinstance(e, (HTTPResponseBodyTooLargeError, HTTPResponseEncodingLimitError)):
+            if isinstance(e, HTTPResponseBodyRefused):
                 response_payload = e.response_payload
                 response_data = e.response_data
                 if response_admission is not None and not response_admission(response_payload, b""):
@@ -1722,7 +1812,6 @@ class AuditedHTTPClient(AuditedClientBase):
                 call_index=call_index,
                 full_url=full_url,
                 request_data=request_data,
-                response=None,
                 response_data=response_data,
                 error_data=error_payload,
                 latency_ms=latency_ms,
@@ -1745,26 +1834,20 @@ class AuditedHTTPClient(AuditedClientBase):
 
         latency_ms = (time.perf_counter() - start) * 1000
 
-        # 2xx = SUCCESS, 4xx/5xx = ERROR
-        is_success = refusal is None and 200 <= response.status_code < 300
-        call_status = CallStatus.SUCCESS if is_success else CallStatus.ERROR
         response_data = response_dto.to_dict()
 
-        error_data: CallPayload | None = None
+        classifier_failure: Exception | None = None
+        error_data: HTTPCallError | None
         if refusal is not None:
+            call_status = CallStatus.ERROR
             error_data = HTTPCallError(type=type(refusal).__name__, message=str(refusal))
-        elif not is_success:
-            error_data = HTTPCallError(
-                type="HTTPError",
-                message=f"HTTP {response.status_code}",
-                status_code=response.status_code,
-            )
+        else:
+            call_status, error_data, classifier_failure = _response_verdict(response, response_classifier, policy=self._audit_policy)
 
         self._record_and_emit(
             call_index=call_index,
             full_url=full_url,
             request_data=request_data,
-            response=response if refusal is None else None,
             response_data=response_data,
             error_data=error_data,
             latency_ms=latency_ms,
@@ -1772,6 +1855,7 @@ class AuditedHTTPClient(AuditedClientBase):
             request_payload=request_dto,
             response_payload=response_dto,
             token_id_override=token_id,
+            classifier_failure=classifier_failure,
         )
 
         if refusal is not None:
@@ -1782,6 +1866,7 @@ class AuditedHTTPClient(AuditedClientBase):
         self,
         url: str,
         *,
+        response_classifier: ResponseClassifier,
         json: Mapping[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
@@ -1816,6 +1901,7 @@ class AuditedHTTPClient(AuditedClientBase):
         return self._execute_request(
             method="POST",
             url=url,
+            response_classifier=response_classifier,
             headers=headers,
             timeout=timeout,
             json=json,
@@ -1829,6 +1915,7 @@ class AuditedHTTPClient(AuditedClientBase):
         self,
         url: str,
         *,
+        response_classifier: ResponseClassifier,
         headers: dict[str, str] | None = None,
         params: dict[str, str | int | float] | None = None,
         timeout: float | None = None,
@@ -1853,6 +1940,7 @@ class AuditedHTTPClient(AuditedClientBase):
         return self._execute_request(
             method="GET",
             url=url,
+            response_classifier=response_classifier,
             headers=headers,
             timeout=timeout,
             params=params,
@@ -1929,6 +2017,7 @@ class AuditedHTTPClient(AuditedClientBase):
             params=params,
             headers=headers,
             extensions=extensions,
+            deadline=deadline,
         )
 
     def request_ssrf_safe(
@@ -1936,6 +2025,7 @@ class AuditedHTTPClient(AuditedClientBase):
         method: str,
         request: SSRFSafeRequest,
         *,
+        response_classifier: ResponseClassifier,
         headers: dict[str, str] | None = None,
         fingerprinted_header_names: frozenset[str] = frozenset(),
         json: Mapping[str, Any] | None = None,
@@ -1986,6 +2076,7 @@ class AuditedHTTPClient(AuditedClientBase):
             httpx.HTTPError: For network/HTTP errors
             SSRFBlockedError: If redirect target resolves to blocked IP
         """
+        _require_response_classifier(response_classifier)
         method_upper = method.upper()
         if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 and follow_redirects:
             raise ValueError("Power Automate HTTP policy refuses redirects")
@@ -2060,6 +2151,7 @@ class AuditedHTTPClient(AuditedClientBase):
             return self._replay_ssrf_request(
                 method=method_upper,
                 request=request,
+                logical_request_url=logical_request_url,
                 request_dto=request_dto,
                 request_headers=merged_headers,
                 params=params,
@@ -2068,6 +2160,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 max_redirects=max_redirects,
                 allowed_origins=allowed_origins,
                 bound_header_origin=bound_header_origin,
+                response_classifier=response_classifier,
             )
 
         if self._semantic_managed_identity_verify:
@@ -2090,6 +2183,7 @@ class AuditedHTTPClient(AuditedClientBase):
         response: httpx.Response | None = None
         replay_hops: list[HTTPRedirectReplayHop] = []
         policy_failure: HTTPFailureCode | None = None
+        policy_reason: HTTPBodyReason | None = None
         policy_response: HTTPCallResponse | None = None
         policy_wait_budget: float | None = None
 
@@ -2147,9 +2241,6 @@ class AuditedHTTPClient(AuditedClientBase):
 
             latency_ms = (time.perf_counter() - start) * 1000
 
-            is_success = 200 <= response.status_code < 300
-            call_status = CallStatus.SUCCESS if is_success else CallStatus.ERROR
-
             response_dto, response_data = self._build_response_payload(
                 response,
                 final_hostname_url,
@@ -2157,16 +2248,6 @@ class AuditedHTTPClient(AuditedClientBase):
                 logical_url=final_hostname_url,
                 redirect_hops=tuple(replay_hops),
             )
-
-            error_data: CallPayload | None = None
-            if not is_success:
-                error_data = HTTPCallError(
-                    type="HTTPError",
-                    message="transport_failed"
-                    if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1
-                    else f"HTTP {response.status_code}",
-                    status_code=response.status_code,
-                )
 
         except Exception as e:
             latency_ms = (time.perf_counter() - start) * 1000
@@ -2176,7 +2257,7 @@ class AuditedHTTPClient(AuditedClientBase):
             if isinstance(e, HTTPPolicyError):
                 response_payload = e.response_payload
                 error_response_data = response_payload.to_dict() if response_payload is not None else None
-            elif isinstance(e, (HTTPResponseBodyTooLargeError, HTTPResponseEncodingLimitError)):
+            elif isinstance(e, HTTPResponseBodyRefused):
                 response_payload = e.response_payload
                 error_response_data = e.response_data
             elif response is not None and self._audit_policy is HTTPAuditPolicy.GENERIC:
@@ -2187,7 +2268,7 @@ class AuditedHTTPClient(AuditedClientBase):
                     raise contract_errors.FrameworkBugError("Failed HTTP parse has invalid owned capture") from None
                 response_payload = HTTPCallResponse(
                     response.status_code,
-                    self._filter_response_headers(dict(response.headers)),
+                    self._audit_headers(response),
                     body_size=len(response.content),
                     decoded_body=retained,
                 )
@@ -2203,14 +2284,7 @@ class AuditedHTTPClient(AuditedClientBase):
                     request_sent=True,
                 )
             if safe_code is not None and response_payload is not None:
-                error_payload = HTTPCallError(
-                    type=error_payload.type,
-                    message=error_payload.message,
-                    status_code=response_payload.status_code,
-                    refusal_category=error_payload.refusal_category,
-                    wait_budget_seconds=error_payload.wait_budget_seconds,
-                    request_sent=error_payload.request_sent,
-                )
+                error_payload = replace(error_payload, status_code=response_payload.status_code)
             failed_call = self._record_call(
                 call_index=call_index,
                 call_type=CallType.HTTP,
@@ -2250,66 +2324,48 @@ class AuditedHTTPClient(AuditedClientBase):
             ):
                 raise
             policy_failure = safe_code
+            policy_reason = e.reason if isinstance(e, (HTTPResponseBodyRefused, HTTPPolicyError)) else None
             policy_response = response_payload
             policy_wait_budget = e.wait_budget_seconds if isinstance(e, HTTPLimiterRefusal) else None
 
         if policy_failure is not None:
             # Raise after the exception handler so external context is absent,
             # including when callers inspect chains rather than rendering them.
-            raise HTTPPolicyError(policy_failure, response_payload=policy_response, wait_budget_seconds=policy_wait_budget)
+            raise HTTPPolicyError(
+                policy_failure, response_payload=policy_response, wait_budget_seconds=policy_wait_budget, reason=policy_reason
+            )
 
         if response is None:
             raise contract_errors.FrameworkBugError("HTTP dispatch completed without a response")
 
-        # Success path: record + emit OUTSIDE the network try block, mirroring
-        # _execute_request (post/get). _emit_telemetry_after_audit re-raises
-        # programmer bugs (TypeError/AttributeError/KeyError/NameError) and
-        # Tier-1 errors; keeping it inside the try would let `except Exception`
-        # record a SECOND ERROR call at the same call_index after the SUCCESS
-        # record already committed — a duplicate-index audit write that also
-        # misattributes a telemetry/programmer bug to the HTTP call
-        # (elspeth-affb35a660). Out here, that re-raise propagates cleanly with
-        # exactly one SUCCESS record written.
-        call = self._record_call(
-            call_index=call_index,
-            call_type=CallType.HTTP,
-            status=call_status,
-            request_data=request_dto,
-            response_data=response_dto,
-            error=error_data,
-            latency_ms=latency_ms,
-        )
+        # Classifiers resolving relative links need the final logical URL.
+        # The transport request URL carries the pinned IP.
+        response.extensions[LOGICAL_URL_EXTENSION] = final_hostname_url
+        call_status, error_data, classifier_failure = _response_verdict(response, response_classifier, policy=self._audit_policy)
 
-        self._emit_telemetry_after_audit(
-            provider=request.host_header,
+        # Settle outside the transport handlers so this response produces one
+        # final audit row, even if telemetry or verification later raises.
+        call = self._record_and_emit(
+            call_index=call_index,
+            full_url=final_hostname_url,
             call_status=call_status,
             latency_ms=latency_ms,
             request_data=request_data,
             response_data=response_data,
+            error_data=error_data,
             request_payload=request_dto,
             response_payload=response_dto,
+            classifier_failure=classifier_failure,
+            telemetry_provider=request.host_header,
             call_type_label="http_ssrf_safe",
         )
-
-        if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.VERIFY:
-            self._call_mode_session.verify_call(
-                call_type=CallType.HTTP,
-                request_data=request_data,
-                current_state_id=self._state_id,
-                current_operation_id=self._operation_id,
-                current_call_index=call_index,
-                current_call_id=call.call_id,
-                live_status=call_status,
-                live_response_data=response_data,
-                live_error_data=error_data.to_dict() if error_data is not None else None,
-            )
-
         return response, final_hostname_url, call
 
     def get_ssrf_safe(
         self,
         request: SSRFSafeRequest,
         *,
+        response_classifier: ResponseClassifier,
         headers: dict[str, str] | None = None,
         fingerprinted_header_names: frozenset[str] = frozenset(),
         follow_redirects: bool = False,
@@ -2326,6 +2382,7 @@ class AuditedHTTPClient(AuditedClientBase):
         return self.request_ssrf_safe(
             "GET",
             request,
+            response_classifier=response_classifier,
             headers=headers,
             fingerprinted_header_names=fingerprinted_header_names,
             follow_redirects=follow_redirects,
@@ -2520,14 +2577,11 @@ class AuditedHTTPClient(AuditedClientBase):
                         redirect_request.connection_url,
                         headers=hop_headers,
                         extensions=extensions if extensions else None,
+                        deadline=deadline,
                     )
             except Exception as hop_err:
                 hop_latency_ms = (time.perf_counter() - hop_start) * 1000
-                hop_response_payload = (
-                    hop_err.response_payload
-                    if isinstance(hop_err, (HTTPResponseBodyTooLargeError, HTTPResponseEncodingLimitError))
-                    else None
-                )
+                hop_response_payload = hop_err.response_payload if isinstance(hop_err, HTTPResponseBodyRefused) else None
                 # Record the failed hop in the audit trail so lineage is complete
                 error_data = _http_error_evidence(hop_err)
                 failed_hop_call = self._record_call(
@@ -2555,7 +2609,7 @@ class AuditedHTTPClient(AuditedClientBase):
             # Each hop is a real network call — it may hit a different server.
             hop_response_dto = HTTPCallResponse(
                 status_code=response.status_code,
-                headers=self._filter_response_headers(dict(response.headers)),
+                headers=self._audit_headers(response),
                 transport=self._build_replay_transport(response),
             )
             if replay_hops is not None:

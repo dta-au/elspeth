@@ -23,10 +23,11 @@ from elspeth.contracts import CallType
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.value_source import ValueSource
-from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient, LLMClientError, build_llm_call_request
+from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient, build_llm_call_request
 from elspeth.plugins.llm.config_validation import (
     AZURE_MODEL_VALUE_SOURCES,
     derive_azure_model,
@@ -34,7 +35,12 @@ from elspeth.plugins.llm.config_validation import (
     validate_azure_endpoint,
 )
 from elspeth.plugins.transforms.llm.base import LLMConfig
-from elspeth.plugins.transforms.llm.provider import FinishReason, LLMAuditParent, LLMQueryResult, finish_reason_from_raw_response
+from elspeth.plugins.transforms.llm.provider import (
+    LLMAuditParent,
+    LLMQueryResult,
+    check_smoke_finish,
+    finish_reason_from_raw_response,
+)
 from elspeth.plugins.transforms.llm.tracing import AzureAITracingConfig, TracingConfig
 
 if TYPE_CHECKING:
@@ -192,6 +198,7 @@ class AzureLLMProvider:
         max_tokens: int | None,
         audit_parent: LLMAuditParent,
         response_format: dict[str, Any] | None = None,
+        completion_check: CompletionCheck | None = None,
     ) -> LLMQueryResult:
         """Execute LLM query via Azure OpenAI SDK.
 
@@ -242,6 +249,7 @@ class AzureLLMProvider:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 response_format=response_format,
+                completion_check=completion_check,
                 approved_prompt_artifact_hash=self._approved_prompt_artifact_hash,
             )
 
@@ -252,6 +260,7 @@ class AzureLLMProvider:
             # declared boundary.
             return LLMQueryResult(
                 content=response.content,
+                call_id=response.call_id,
                 usage=response.usage,
                 model=response.model,
                 finish_reason=finish_reason_from_raw_response(response.raw_response),
@@ -309,8 +318,7 @@ class AzureLLMProvider:
             # An empty completion has already been recorded and raised by
             # AuditedLLMClient with its classification.
             finish_reason = finish_reason_from_raw_response(response.raw_response)
-            if finish_reason not in (None, FinishReason.STOP):
-                raise LLMClientError("Azure preflight returned an unusable finish reason", retryable=False)
+            check_smoke_finish(finish_reason, call_id=response.call_id)
         finally:
             client.close()
 

@@ -24,8 +24,10 @@ from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.aws.replay_sdk import DeferredAWSClient, ReplayOnlySDK
 from elspeth.plugins.transforms.aws.textract_client import (
     InlineAnalysisResult,
+    ParsedInlineResult,
     TextractResponseError,
     TextractServiceError,
+    admit_inline,
 )
 from elspeth.plugins.transforms.aws.textract_inline_analysis import (
     AWSTextractInlineAnalysis,
@@ -302,11 +304,12 @@ class FakeInlineClient:
         self.result = InlineAnalysisResult(semantic_response=_analyze_response(), sdk_attempts=1) if result is None else result
         self.calls: list[dict[str, object]] = []
 
-    def analyze_document(self, **kwargs: object) -> InlineAnalysisResult:
-        self.calls.append(kwargs)
+    def analyze_document(self, *, feature_types: tuple[str, ...], max_blocks: int, **kwargs: object) -> ParsedInlineResult:
+        self.calls.append({**kwargs, "feature_types": feature_types})
         if isinstance(self.result, Exception):
             raise self.result
-        return self.result
+        verdict = admit_inline(self.result, feature_types=feature_types, max_blocks=max_blocks, max_result_bytes=50_000_000)
+        return ParsedInlineResult(self.result.semantic_response, self.result.sdk_attempts, verdict)
 
 
 class FakePayloadStore:
@@ -900,3 +903,46 @@ def test_assistance_names_the_authority_boundaries_and_the_multipage_on_ramp() -
     assert len(on_ramp) == 1
     assert "blob_ref_field: page_blob_ref" in on_ramp[0] and "document_format: png" in on_ramp[0]
     assert AWSTextractInlineAnalysis.get_agent_assistance(issue_code="anything") is None
+
+
+@pytest.mark.parametrize("usable", [False, True], ids=["missing-blocks", "complete"])
+def test_inline_call_audits_normalization_before_row_output(usable: bool) -> None:
+    import json
+    from unittest.mock import patch
+
+    from botocore.stub import Stubber
+    from tests.unit.plugins.clients.test_http import recorded_row
+    from tests.unit.plugins.transforms.aws.test_textract_inline_client import _metadata
+
+    from elspeth.contracts import CallStatus
+    from elspeth.plugins.transforms.aws.textract_client import build_textract_sync_sdk_client
+
+    transform = AWSTextractInlineAnalysis(_config())
+    sdk = build_textract_sync_sdk_client(
+        region="ap-southeast-2", aws_access_key_id="test", aws_secret_access_key="test", aws_session_token=None, read_timeout=10.0
+    )
+    response = {**_analyze_response(), "ResponseMetadata": _metadata()}
+    if not usable:
+        del response["Blocks"]
+    with (
+        recorded_row() as (ctx, factory),
+        Stubber(sdk) as stub,
+        patch("elspeth.plugins.transforms.aws.textract_inline_analysis.build_textract_sync_sdk_client", return_value=sdk),
+    ):
+        ctx.payload_store = FakePayloadStore()
+        stub.add_response("analyze_document", response)
+        try:
+            transform.on_start(ctx)
+            result = transform._process_single_with_state(_row(), "state-1", ctx=ctx, token_id="tok-1")
+        finally:
+            transform.close()
+        stub.assert_no_pending_responses()
+        [call] = factory.execution.get_all_calls_for_run(ctx.run_id)
+        if usable:
+            assert call.status is CallStatus.SUCCESS and result.row is not None
+            assert result.row["textract_text"] == "Document text"
+        else:
+            assert call.status is CallStatus.ERROR and call.error_json is not None
+            assert json.loads(call.error_json) == {"type": "malformed_response", "reason": "result.inline_invalid", "retryable": False}
+            assert result.status == "error" and result.row is None and result.reason is not None
+            assert result.reason["error_type"] == "result_validation"

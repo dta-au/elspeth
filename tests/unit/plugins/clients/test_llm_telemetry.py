@@ -52,7 +52,8 @@ class ProviderResponse:
     def model_dump(self) -> dict[str, Any]:
         if self.model_dump_error is not None:
             raise self.model_dump_error
-        return self.raw_response
+        choices = [{"message": {"content": choice.message.content}, "finish_reason": choice.finish_reason} for choice in self.choices]
+        return {"choices": choices, **self.raw_response}
 
 
 def provider_response(

@@ -6,11 +6,15 @@ RetryManager, non-retryable errors return TransformResult.error().
 
 from collections.abc import Mapping
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
-from elspeth.contracts.errors import PluginRetryableError, TransformErrorReason
+from elspeth.contracts.errors import PluginRetryableError, TransformErrorCategory, TransformErrorReason
 from elspeth.core.security.web import DNSFailureKind, SSRFRefusalKind
 from elspeth.core.security.web import NetworkError as SSRFNetworkError
 from elspeth.core.security.web import SSRFBlockedError as PolicySSRFBlockedError
+
+if TYPE_CHECKING:
+    from elspeth.plugins.transforms.web_scrape_pagination import PageProvenance
 
 
 class WebScrapeError(PluginRetryableError):
@@ -18,6 +22,14 @@ class WebScrapeError(PluginRetryableError):
 
     def __init__(self, message: str, *, retryable: bool) -> None:
         super().__init__(message, retryable=retryable)
+        self.pagination_pages: tuple[PageProvenance, ...] = ()
+
+    def to_transform_error_reason(self, reason: TransformErrorCategory) -> TransformErrorReason:
+        """Carry this attempt's delivered pages through the engine's final routing decision."""
+        details = super().to_transform_error_reason(reason)
+        if self.pagination_pages:
+            details["response"] = {"pagination_pages": [page.to_audit() for page in self.pagination_pages]}
+        return details
 
 
 # Retryable errors (re-raise for engine retry)
@@ -91,15 +103,6 @@ class ClientError(WebScrapeError):
 
     def __init__(self, message: str, *, retryable: bool = False) -> None:
         super().__init__(message, retryable=retryable)
-
-
-class BodyTooLargeError(WebScrapeError):
-    """Response body exceeded web_scrape's configured max_body_bytes."""
-
-    def __init__(self, message: str, *, body_size: int, max_body_bytes: int) -> None:
-        super().__init__(message, retryable=False)
-        self.body_size = body_size
-        self.max_body_bytes = max_body_bytes
 
 
 # Value-free audit text for a row URL refused before any fetch. The refusing

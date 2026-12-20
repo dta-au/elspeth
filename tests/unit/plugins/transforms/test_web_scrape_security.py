@@ -282,7 +282,7 @@ def test_web_scrape_replay_uses_archived_pin_without_dns(transform, mock_ctx, mo
         request=httpx.Request("GET", "https://93.184.216.34/image"),
     )
 
-    def _fetch(safe: SSRFSafeRequest, _ctx: object) -> tuple[httpx.Response, str, None]:
+    def _fetch(safe: SSRFSafeRequest, _ctx: object, *args: object, **kwargs: object) -> tuple[httpx.Response, str, None]:
         captured.append(safe)
         return response, url, None
 

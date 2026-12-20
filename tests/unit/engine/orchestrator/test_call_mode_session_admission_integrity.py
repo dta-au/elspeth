@@ -413,6 +413,30 @@ def test_error_verification_distinguishes_exact_failure_from_live_drift(drift: s
     assert factory.query.get_all_calls_for_run.return_value == [call]
 
 
+@pytest.mark.parametrize("conflict", ["earlier_request", "same_index", "different_parent", "other_call_type"])
+def test_nested_transport_preflight_refuses_ambiguous_or_out_of_order_attempts(conflict: str) -> None:
+    factory, call = _archive()
+    first = replace(call, call_type=CallType.HTTP if conflict == "other_call_type" else CallType.LLM, call_index=1)
+    second = replace(first, call_id="second", call_index=3)
+    if conflict == "earlier_request":
+        first = replace(first, request_hash=stable_hash({"model": "earlier"}))
+    elif conflict == "same_index":
+        second = replace(second, call_index=first.call_index)
+    elif conflict == "different_parent":
+        second = replace(second, state_id="other-state")
+    _calls(factory, first)
+    factory.query.get_all_calls_for_run.return_value = [first, second]
+    factory.execution.list_source_calls_for_current_parent.return_value = [first, second]
+    session = _session(factory, RunMode.VERIFY)
+    factory.execution.get_call_request_data.reset_mock()
+    with pytest.raises(AuditIntegrityError, match="missing or ambiguous"):
+        session.preflight_verify_request(
+            call_type=first.call_type, request_data=_REQUEST, current_state_id="current-state", current_operation_id=None
+        )
+    factory.execution.get_call_request_data.assert_not_called()
+    factory.execution.record_verification_decision.assert_not_called()
+
+
 @pytest.mark.parametrize("changed", ["purged", "divergent"])
 def test_nested_transport_preflight_rechecks_retained_request(changed: str) -> None:
     factory, call = _archive()

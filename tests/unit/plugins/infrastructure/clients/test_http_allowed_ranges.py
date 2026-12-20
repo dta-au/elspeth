@@ -27,6 +27,7 @@ from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest, parse_http_origin
+from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
 
@@ -171,37 +172,6 @@ class TelemetrySink:
         self.events.append(event)
 
 
-@dataclass
-class FakeHTTPContextClient:
-    response: httpx.Response
-    get_calls: list[tuple[str, dict[str, object]]] = field(default_factory=list)
-
-    def __enter__(self) -> FakeHTTPContextClient:
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
-        return False
-
-    def get(self, url: str, **kwargs: object) -> httpx.Response:
-        self.get_calls.append((url, kwargs))
-        return self.response
-
-
-@dataclass
-class FakeHTTPClientFactory:
-    responses: list[httpx.Response]
-    clients: list[FakeHTTPContextClient] = field(default_factory=list)
-    calls: list[tuple[tuple[object, ...], dict[str, object]]] = field(default_factory=list)
-
-    def __call__(self, *args: object, **kwargs: object) -> FakeHTTPContextClient:
-        if not self.responses:
-            raise AssertionError("Unexpected httpx.Client construction")
-        self.calls.append((args, kwargs))
-        client = FakeHTTPContextClient(self.responses.pop(0))
-        self.clients.append(client)
-        return client
-
-
 class TestRedirectAllowedRangesThreading:
     """Verify allowed_ranges is threaded from get_ssrf_safe through _follow_redirects_safe
     to the validate_url_for_ssrf call at each redirect hop.
@@ -253,18 +223,15 @@ class TestRedirectAllowedRangesThreading:
 
         try:
             # Mock the initial HTTP request to return a 301 redirect
-            redirect_response = httpx.Response(
+            redirect_response = make_streaming_response(
                 301,
                 headers={"location": "http://localhost/redirected"},
-                request=httpx.Request("GET", "http://93.184.216.34:80/start"),
             )
             # Mock the follow-up request to return 200
-            final_response = httpx.Response(
+            final_response = make_streaming_response(
                 200,
-                text="OK",
-                request=httpx.Request("GET", "http://127.0.0.1:80/redirected"),
+                body=b"OK",
             )
-            http_client_factory = FakeHTTPClientFactory([redirect_response, final_response])
 
             with (
                 patch(
@@ -272,10 +239,11 @@ class TestRedirectAllowedRangesThreading:
                     autospec=True,
                     return_value=redirect_safe_request,
                 ) as mock_validate,
-                patch("httpx.Client", new=http_client_factory),
+                mock_http_stream(redirect_response, final_response),
             ):
                 client.get_ssrf_safe(
                     initial_request,
+                    response_classifier=accept_http_response,
                     follow_redirects=True,
                     allowed_ranges=allowed,
                 )
@@ -302,12 +270,10 @@ class TestRedirectAllowedRangesThreading:
             scheme="https",
             bare_hostname="example.gov.au",
         )
-        redirect_response = httpx.Response(
+        redirect_response = make_streaming_response(
             302,
             headers={"location": "https://other.gov.au/search"},
-            request=httpx.Request("GET", "https://203.0.113.10:443/start"),
         )
-        factory = FakeHTTPClientFactory([redirect_response])
         client = AuditedHTTPClient(
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,
@@ -318,17 +284,20 @@ class TestRedirectAllowedRangesThreading:
         try:
             with (
                 patch("elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf") as dns_validate,
-                patch("httpx.Client", new=factory),
+                patch("httpx.Client", wraps=httpx.Client) as factory,
+                mock_http_stream(redirect_response) as requests,
                 pytest.raises(SSRFBlockedError, match="origin") as exc,
             ):
                 client.get_ssrf_safe(
                     initial_request,
+                    response_classifier=accept_http_response,
                     follow_redirects=True,
                     allowed_origins=(parse_http_origin("https://example.gov.au"),),
                 )
             assert exc.value.kind == "origin_not_allowed"
             dns_validate.assert_not_called()
-            assert len(factory.clients) == 1
+            factory.assert_called_once()
+            assert len(requests) == 1
             assert [call.call_type.value for call in fake_execution.calls] == ["http_redirect", "http"]
             assert all(call.status.value == "error" for call in fake_execution.calls)
         finally:
@@ -367,17 +336,14 @@ class TestRedirectAllowedRangesThreading:
         )
 
         try:
-            redirect_response = httpx.Response(
+            redirect_response = make_streaming_response(
                 301,
                 headers={"location": "http://other.example.com/page"},
-                request=httpx.Request("GET", "http://93.184.216.34:80/start"),
             )
-            final_response = httpx.Response(
+            final_response = make_streaming_response(
                 200,
-                text="OK",
-                request=httpx.Request("GET", "http://93.184.216.35:80/page"),
+                body=b"OK",
             )
-            http_client_factory = FakeHTTPClientFactory([redirect_response, final_response])
 
             with (
                 patch(
@@ -385,11 +351,12 @@ class TestRedirectAllowedRangesThreading:
                     autospec=True,
                     return_value=redirect_safe_request,
                 ) as mock_validate,
-                patch("httpx.Client", new=http_client_factory),
+                mock_http_stream(redirect_response, final_response),
             ):
                 # Call WITHOUT allowed_ranges — should default to ()
                 client.get_ssrf_safe(
                     initial_request,
+                    response_classifier=accept_http_response,
                     follow_redirects=True,
                 )
 
@@ -425,23 +392,21 @@ class TestRedirectAllowedRangesThreading:
         )
 
         try:
-            ok_response = httpx.Response(
+            ok_response = make_streaming_response(
                 200,
-                text="<html>Content</html>",
-                request=httpx.Request("GET", "http://93.184.216.34:80/page"),
+                body=b"<html>Content</html>",
             )
-            http_client_factory = FakeHTTPClientFactory([ok_response])
 
-            # Patch httpx.Client globally — get_ssrf_safe uses an ephemeral client
             with (
                 patch(
                     "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
                     autospec=True,
                 ) as mock_validate,
-                patch("httpx.Client", new=http_client_factory),
+                mock_http_stream(ok_response),
             ):
                 client.get_ssrf_safe(
                     initial_request,
+                    response_classifier=accept_http_response,
                     follow_redirects=True,
                     allowed_ranges=allowed,
                 )

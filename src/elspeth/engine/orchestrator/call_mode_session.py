@@ -22,8 +22,10 @@ from elspeth.contracts.errors import AuditIntegrityError, VerificationMismatchEr
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.row_data import CallDataState
+from elspeth.core.security.web import SSRFBlockedError, parse_http_target
 from elspeth.engine.orchestrator.source_read_verification import canonical_source_read_response, source_read_verification_policy
 
 if TYPE_CHECKING:
@@ -353,14 +355,24 @@ class AuditedCallModeSession:
         if call.status is CallStatus.ERROR and response.state not in (CallDataState.AVAILABLE, CallDataState.NEVER_STORED):
             raise AuditIntegrityError(f"Source error call {call.call_id} has incomplete retained response")
         error_data = _retained_error_evidence(call)
-        self._consumed.add(call.call_id)
-        return ReplayCallEvidence(
+        usage = UNKNOWN_TOKEN_USAGE
+        if call_type is CallType.LLM:
+            usage = TokenUsage(
+                prompt_tokens=call.prompt_tokens,
+                completion_tokens=call.completion_tokens,
+                cached_prompt_tokens=call.cached_prompt_tokens,
+                reasoning_tokens=call.reasoning_tokens,
+            )
+        evidence = ReplayCallEvidence(
             source_call_id=call.call_id,
             status=call.status,
             response_data=response.data,
             error_data=error_data,
             latency_ms=call.latency_ms,
+            token_usage=usage,
         )
+        self._consumed.add(call.call_id)
+        return evidence
 
     def replay_ssrf_request(
         self,
@@ -394,29 +406,19 @@ class AuditedCallModeSession:
                     raise AuditIntegrityError(f"Source call {call.call_id} lacks a DNS pin")
                 matches.add(pin)
         if len(matches) != 1:
-            raise AuditIntegrityError(f"Archived DNS pin for {original_url!r} is missing or ambiguous")
-        parsed = urlsplit(original_url)
-        hostname = parsed.hostname
-        if hostname is None:
-            raise AuditIntegrityError("Archived DNS URL has no hostname")
-        scheme = parsed.scheme.lower()
-        port = parsed.port or (443 if scheme == "https" else 80)
-        default_port = 443 if scheme == "https" else 80
-        host_for_header = f"[{hostname}]" if ":" in hostname else hostname
-        host_header = f"{host_for_header}:{port}" if port != default_port else host_for_header
-        path = parsed.path or "/"
-        if parsed.query:
-            path = f"{path}?{parsed.query}"
-        if parsed.fragment:
-            path = f"{path}#{parsed.fragment}"
+            raise AuditIntegrityError("Archived DNS pin is missing or ambiguous")
+        try:
+            target = parse_http_target(original_url)
+        except SSRFBlockedError as exc:
+            raise AuditIntegrityError(f"Archived DNS URL is invalid ({exc.kind})") from exc
         return ReplaySSRFRequest(
             original_url=original_url,
             resolved_ip=next(iter(matches)),
-            host_header=host_header,
-            port=port,
-            path=path,
-            scheme=scheme,
-            bare_hostname=hostname,
+            host_header=target.host_header,
+            port=target.port,
+            path=target.path,
+            scheme=target.scheme,
+            bare_hostname=target.hostname,
         )
 
     def source_parent_identity(
@@ -567,7 +569,7 @@ class AuditedCallModeSession:
         current_state_id: str | None,
         current_operation_id: str | None,
     ) -> str:
-        """Find one semantic source request without allocating a current call index."""
+        """Check the semantic request before its nested transport allocates an index."""
         if self._mode is not RunMode.VERIFY:
             raise AuditIntegrityError("Verification preflight requested outside verify mode")
         request_hash = stable_hash(request_data)
@@ -579,11 +581,21 @@ class AuditedCallModeSession:
                 current_state_id=current_state_id,
                 current_operation_id=current_operation_id,
             )
-            if call.request_hash == request_hash and call.call_id not in self._consumed
+            if call.call_id not in self._consumed
         ]
-        if len(candidates) != 1:
+        if call_type is CallType.LLM:
+            # Generation retries can have identical requests. The recorded parent-local
+            # order distinguishes attempts, including intervening HTTP calls. Never
+            # search ahead past a different request or choose between source parents.
+            parents = {(call.state_id, call.operation_id) for call in candidates}
+            indices = {call.call_index for call in candidates}
+            if len(parents) != 1 or len(indices) != len(candidates):
+                raise AuditIntegrityError("Verification source request is missing or ambiguous before nested transport")
+            candidates = [min(candidates, key=lambda call: call.call_index)]
+        matches = [call for call in candidates if call.request_hash == request_hash]
+        if len(matches) != 1:
             raise AuditIntegrityError("Verification source request is missing or ambiguous before nested transport")
-        candidate = candidates[0]
+        candidate = matches[0]
         archived = self._factory.execution.get_call_request_data(candidate.call_id)
         if archived.state is not CallDataState.AVAILABLE or archived.data is None:
             raise AuditIntegrityError("Verification source request payload is unavailable before nested transport")

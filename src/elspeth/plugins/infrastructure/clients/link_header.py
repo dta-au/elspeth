@@ -78,7 +78,7 @@ def _scan(raw: str) -> LinkHeader:
         if raw[pos] != "<":
             raise LinkGrammarError("missing target")
         end = raw.index(">", pos + 1)
-        target = parse_uri_reference(raw[pos + 1 : end])
+        target = parse_uri_reference(raw[pos + 1 : end], allow_scoped_host=True)
         pos = end + 1
         params = []
         relations: tuple[RelationType, ...] = ()

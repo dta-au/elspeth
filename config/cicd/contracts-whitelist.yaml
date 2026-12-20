@@ -524,12 +524,9 @@ allowed_dict_patterns:
 
   # ═══════════════════════════════════════════════════════════════════════════
   # RETRIEVAL CLIENTS - External search API trust boundary
-  # Azure AI Search API returns untyped JSON; response_data and body are
-  # inherently dict[str, Any] at the Tier 3 boundary before validation.
+  # Azure AI Search request body contains the API's configured query fields.
   # ═══════════════════════════════════════════════════════════════════════════
-  - "src/elspeth/plugins/infrastructure/clients/retrieval/azure_search.py:AzureSearchProvider._execute_search:return"
   - "src/elspeth/plugins/infrastructure/clients/retrieval/azure_search.py:AzureSearchProvider._build_request_body:return"
-  - "src/elspeth/plugins/infrastructure/clients/retrieval/azure_search.py:AzureSearchProvider._parse_response:response_data"
 
   # ═══════════════════════════════════════════════════════════════════════════
   # HTTP CLIENTS - External API trust boundary
@@ -538,14 +535,12 @@ allowed_dict_patterns:
   # provider JSON are dynamic API payload shapes. LLMCallRequest and
   # LLMCallResponse are the typed audit contracts around these mappings.
   - "src/elspeth/plugins/transforms/llm/providers/openrouter.py:OpenRouterLLMProvider._build_llm_request_payload:response_format"
-  - "src/elspeth/plugins/transforms/llm/providers/openrouter.py:OpenRouterLLMProvider._record_logical_llm_success:raw_response"
 
   # ELSPETH LLM Gateway provider — same OpenAI-compatible wire shapes as
   # OpenRouter above (request_body IS the JSON POST body sent verbatim;
   # raw_response is the gateway's parsed chat-completion JSON kept for audit).
   - "src/elspeth/plugins/transforms/llm/providers/gateway.py:GatewayLLMProvider._post_chat_completion:request_body"
   - "src/elspeth/plugins/transforms/llm/providers/gateway.py:GatewayLLMProvider._build_llm_request_payload:response_format"
-  - "src/elspeth/plugins/transforms/llm/providers/gateway.py:GatewayLLMProvider._record_logical_llm_success:raw_response"
 
   # ═══════════════════════════════════════════════════════════════════════════
   # TUI - Display of dynamic audit data

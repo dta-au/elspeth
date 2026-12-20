@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import httpx
+
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.plugins.infrastructure.clients.link_header import LinkGrammarError, LinkHeader, LinkParseLimit, LinkValue, parse_link_header
 
@@ -126,8 +128,8 @@ def is_capability_query_param(name: str) -> bool:
     return name.lower() in _CAPABILITY_QUERY_KEYS
 
 
-def retain_link(item: LinkValue, *, honor_development_mode: bool = True) -> Retained | NotRetained:
-    """Require both the client's URL fingerprint and exact replay spelling."""
+def retain_link(item: LinkValue) -> Retained | NotRetained:
+    """A navigable target must survive audit unchanged, in either client mode."""
     # Only the first rel was screened. Never retain an ignored later parameter.
     if len(item.params) != 1 or item.params[0].name != "rel" or not item.ascii_only:
         return NotRetained(LinkRetention.LINK_PARAMETERS)
@@ -136,41 +138,49 @@ def retain_link(item: LinkValue, *, honor_development_mode: bool = True) -> Reta
     if item.has_tab:
         return NotRetained(LinkRetention.LINK_WHITESPACE)
     uri = item.target
+    if uri.host_kind == "scoped":
+        return NotRetained(LinkRetention.REPLAY_UNSAFE)
     if len(item.raw) > MAX_AUDIT_QUERY_CHARS:
         return NotRetained(LinkRetention.AUDIT_BOUND)
     if uri.field_count > MAX_AUDIT_QUERY_FIELDS:
         return NotRetained(LinkRetention.QUERY_FIELDS)
-    try:
-        fingerprint = fingerprint_url(uri.raw, honor_development_mode=honor_development_mode)
-    except (ValueError, UnicodeError, FrameworkBugError):
+    # RFC 3986 allows either case. The replay URL reader accepts only lowercase v.
+    if uri.host_kind == "future" and uri.host is not None and uri.host.startswith("V"):
         return NotRetained(LinkRetention.REPLAY_UNSAFE)
+    # These values are never navigable after fingerprinting. Classify them from the
+    # parsed fields, independently of whether the client has a fingerprint key.
     if any(is_sensitive_query_param(key) or is_capability_query_param(key) for key, _ in uri.fields):
         return NotRetained(LinkRetention.CAPABILITY_QUERY)
     if any(not key for key, _ in uri.fields):
         return NotRetained(LinkRetention.EMPTY_QUERY_KEY)
-    authority = uri.host or ""
-    if uri.host_kind in ("ipv6", "future"):
-        authority = f"[{authority}]"
-    if uri.port is not None:
-        authority += ":" + uri.port
-    if fingerprint != uri.raw or urlunsplit((uri.scheme.lower(), authority, uri.path, urlencode(uri.fields), "")) != uri.raw:
+    if uri.userinfo is not None or urlunsplit((uri.scheme.lower(), uri.authority or "", uri.path, urlencode(uri.fields), "")) != uri.raw:
         return NotRetained(LinkRetention.REPLAY_UNSAFE, request_side=not uri.query_has_comma)
     return Retained(item.raw)
 
 
-def assess_links(raw: str, *, honor_development_mode: bool = True) -> LinkAssessment:
+def assess_links(raw: str, response: httpx.Response | None = None, *, honor_development_mode: bool = True) -> LinkAssessment:
+    """Reuse only the same field assessment under the same client policy."""
+    key = "elspeth_link_assessment" if honor_development_mode else "elspeth_link_assessment_strict"
+    if response is not None and key in response.extensions:
+        cached = response.extensions[key]
+        if isinstance(cached, LinkAssessment) and cached.raw == raw:
+            return cached
     try:
         header = parse_link_header(raw)
     except (LinkGrammarError, LinkParseLimit) as error:
-        return LinkAssessment(raw, type(error)(), ())
-    evidence = tuple(retain_link(item, honor_development_mode=honor_development_mode) for item in header.values)
-    return LinkAssessment(raw, header, evidence)
+        assessment = LinkAssessment(raw, type(error)(), ())
+    else:
+        evidence = tuple(retain_link(item) for item in header.values)
+        assessment = LinkAssessment(raw, header, evidence)
+    if response is not None:
+        response.extensions[key] = assessment
+    return assessment
 
 
-def safe_link_header_for_audit(value: str, *, honor_development_mode: bool = True) -> str:
-    if assess_links(value, honor_development_mode=honor_development_mode).exact:
+def safe_link_header_for_audit(value: str, *, response: httpx.Response | None = None, honor_development_mode: bool = True) -> str:
+    if assess_links(value, response, honor_development_mode=honor_development_mode).exact:
         return value
-    return "<redacted-http-link>"
+    return "<redacted-http-link>" if value.isascii() else NOT_RETAINED_NON_ASCII_HEADER_VALUE
 
 
 def _query_redaction_sentinel() -> dict[str, str | int | float]:
@@ -295,7 +305,9 @@ def fingerprint_headers(
 NOT_RETAINED_NON_ASCII_HEADER_VALUE = "<not-retained-non-ascii-header-value>"
 
 
-def filter_response_headers(headers: dict[str, str], *, honor_development_mode: bool = True) -> dict[str, str]:
+def filter_response_headers(
+    headers: dict[str, str], *, response: httpx.Response | None = None, honor_development_mode: bool = True
+) -> dict[str, str]:
     """Filter out sensitive response headers from audit recording.
 
     Response headers that may contain secrets (cookies, auth challenges)
@@ -313,7 +325,7 @@ def filter_response_headers(headers: dict[str, str], *, honor_development_mode: 
         if is_sensitive_header(key):
             continue
         if key.lower() == "link":
-            result[key] = safe_link_header_for_audit(value, honor_development_mode=honor_development_mode)
+            result[key] = safe_link_header_for_audit(value, response=response, honor_development_mode=honor_development_mode)
             continue
         if key.lower() in _URL_BEARING_RESPONSE_HEADERS:
             try:

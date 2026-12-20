@@ -19,6 +19,7 @@ from typing import Any, cast
 import pytest
 from botocore.stub import Stubber
 from tests.fixtures.mock_audit import mock_item_audit_authority
+from tests.unit.plugins.transforms.aws.test_textract_client import make_poll
 
 from elspeth.contracts import CallStatus
 from elspeth.contracts.audit_protocols import CallRecorder
@@ -47,7 +48,7 @@ class RecordingExecution:
 
     def record_call(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)
-        return SimpleNamespace(id=f"call-{len(self.calls)}")
+        return SimpleNamespace(call_id=f"call-{len(self.calls)}")
 
 
 def _sdk() -> Any:
@@ -247,12 +248,13 @@ def test_get_document_analysis_request_and_block_response_match_the_service_mode
                 "JobStatus": "SUCCEEDED",
                 "DocumentMetadata": {"Pages": 1},
                 "Blocks": blocks,
+                "AnalyzeDocumentModelVersion": "1.0",
                 "NextToken": "page-2",
                 "ResponseMetadata": _metadata(),
             },
             expected_params={"JobId": "job-1", "MaxResults": 1000},
         )
-        page = client.get_document_analysis(job_id="job-1", next_token=None)
+        page = client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
         stubber.assert_no_pending_responses()
 
     assert page.next_token == "page-2"
@@ -268,10 +270,16 @@ def test_get_document_analysis_continuation_sends_the_next_token() -> None:
     with Stubber(sdk) as stubber:
         stubber.add_response(
             "get_document_analysis",
-            {"JobStatus": "SUCCEEDED", "Blocks": [], "ResponseMetadata": _metadata()},
+            {
+                "JobStatus": "SUCCEEDED",
+                "DocumentMetadata": {"Pages": 1},
+                "AnalyzeDocumentModelVersion": "1.0",
+                "Blocks": [{"BlockType": "PAGE", "Id": "p", "Page": 1}],
+                "ResponseMetadata": _metadata(),
+            },
             expected_params={"JobId": "job-1", "MaxResults": 1000, "NextToken": "page-2"},
         )
-        page = client.get_document_analysis(job_id="job-1", next_token="page-2")
+        page = client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token="page-2")
         stubber.assert_no_pending_responses()
 
     assert page.next_token is None

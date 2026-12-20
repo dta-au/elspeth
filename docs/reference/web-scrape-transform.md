@@ -157,8 +157,10 @@ UTF-8 when none is declared. Supported charsets are UTF-8, ASCII, ISO-8859-1,
 Windows-1252 and UTF-16 variants. `charset_policy: utf8_only` rejects other
 declared charsets. `accepted_mime_types` narrows the response mode to a list of
 exact MIME types. Missing, binary, or unaccepted content types fail the row.
-The HTTP client accepts identity, gzip and deflate transfer encodings, bounds
-encoded and decoded bytes separately, and rejects excessive expansion. Empty,
+The HTTP client accepts identity, gzip and deflate content codings, bounds
+encoded and decoded bytes separately, and rejects excessive expansion. It
+checks each gzip member and applies the decoded byte cap across all members.
+It refuses more than 16 non-identity coding layers. Empty,
 partial (206), no-content (204/205), and 304 responses do not become page
 fingerprints. A 304 cannot be used until conditional content reuse has a
 versioned cache and audit contract.
@@ -290,10 +292,22 @@ joined with newlines. Paginated JSON emits an array of the admitted page
 documents. Paginated XML emits a `pages` element with one `page` child per
 response; each child's text preserves the original XML document. These
 envelopes also apply to a single page, and their size counts against the
-aggregate content limit. Audit metadata records every page and the stop reason.
-Repeated URLs and `max_pages` stop before another fetch; elapsed or aggregate
-limits fail the row. POST pagination and opaque credential or cursor links
-are refused.
+aggregate content limit. Repeated URLs and `max_pages` stop before another
+fetch. Elapsed or aggregate limits fail the row. POST pagination and opaque
+credential or cursor links are refused.
+
+On success, inspect `success_reason.metadata.pagination_pages` and
+`pagination_stop_reason`. A failed page walk records delivered pages under
+`reason.response.pagination_pages`. Each page records its own `stop` and
+`link_evidence`. For example, a page that advertises another page at the
+configured cap records `max_pages`. If a separate aggregate limit fails
+the row, the page keeps its own outcome.
+
+A well-formed `Link` field can contain a previous link the audit record
+cannot retain and a public next link the transform can follow. Each link
+gets either its retained value or a reason such as
+`not_retained.capability_query`. Multiple next targets stop pagination.
+Exact replay requires the entire original header to be retained.
 
 ### Unavailable authenticated and browser execution
 

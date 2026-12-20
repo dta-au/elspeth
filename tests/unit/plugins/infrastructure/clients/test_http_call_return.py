@@ -1,13 +1,10 @@
 """Tests for AuditedHTTPClient.get_ssrf_safe() Call return."""
 
-from unittest.mock import patch
-
-import httpx
-
 from elspeth.contracts import CallStatus
 from elspeth.contracts.audit import Call
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
 
@@ -37,17 +34,6 @@ class _ExecutionRecorderDouble:
     def __init__(self, call: Call) -> None:
         self.record_call = _CallRecorder(call)
         self.allocate_call_index = _CallRecorder(0)
-
-
-class _HTTPClientDouble:
-    def __init__(self, response: httpx.Response) -> None:
-        self.get = _CallRecorder(response)
-
-    def __enter__(self) -> "_HTTPClientDouble":
-        return self
-
-    def __exit__(self, *_args: object) -> bool:
-        return False
 
 
 class TestGetSsrfSafeCallReturn:
@@ -96,11 +82,10 @@ class TestGetSsrfSafeCallReturn:
         """get_ssrf_safe() returns (Response, str, Call) on success."""
         client, _recorder = self._make_client_with_recorder()
 
-        response = httpx.Response(
+        response = make_streaming_response(
             200,
             headers={"content-type": "text/html"},
-            content=b"<html>test</html>",
-            request=httpx.Request("GET", "http://93.184.216.34/"),
+            body=b"<html>test</html>",
         )
 
         safe_request = SSRFSafeRequest(
@@ -113,13 +98,14 @@ class TestGetSsrfSafeCallReturn:
             bare_hostname="example.com",
         )
 
-        with patch("httpx.Client") as mock_client_class:
-            mock_client_class.return_value = _HTTPClientDouble(response)
-
-            result = client.get_ssrf_safe(safe_request)
+        with mock_http_stream(response):
+            result = client.get_ssrf_safe(safe_request, response_classifier=accept_http_response)
 
         assert len(result) == 3, f"Expected 3-tuple, got {len(result)}-tuple"
-        _response, final_url, call = result
+        received, final_url, call = result
+        assert received.request is response.request
+        assert received.content == b"<html>test</html>"
+        assert received.headers["content-type"] == "text/html"
         assert isinstance(final_url, str)
         assert isinstance(call, Call)
         assert call.request_ref == "test-request-ref-hash"
@@ -141,7 +127,6 @@ class TestGetSsrfSafeCallReturn:
             call_index=0,
             full_url="http://example.com/",
             request_data=request_dto.to_dict(),
-            response=None,
             response_data=None,
             error_data=None,
             latency_ms=10.0,
@@ -155,17 +140,17 @@ class TestGetSsrfSafeCallReturn:
     def test_nonstandard_three_digit_status_is_recorded(self):
         """Remote 6xx/9xx statuses must not crash before audit recording."""
         client, recorder = self._make_client_with_recorder()
-        response = httpx.Response(
+        response = make_streaming_response(
             999,
             headers={"content-type": "text/plain"},
-            text="nonstandard",
-            request=httpx.Request("GET", "https://example.com/nonstandard"),
+            body=b"nonstandard",
         )
-        client._client.get = _CallRecorder(response)
+        with mock_http_stream(response):
+            result = client.get("https://example.com/nonstandard", response_classifier=accept_http_response)
 
-        result = client.get("https://example.com/nonstandard")
-
-        assert result is response
+        assert result.request is response.request
+        assert result.status_code == 999
+        assert result.text == "nonstandard"
         recorder.record_call.assert_called_once()
         assert recorder.record_call.call_args is not None
         record_kwargs = recorder.record_call.call_args.kwargs
@@ -176,11 +161,10 @@ class TestGetSsrfSafeCallReturn:
     def test_ssrf_safe_nonstandard_three_digit_status_is_recorded(self):
         """SSRF-safe requests also preserve non-standard three-digit statuses in audit."""
         client, recorder = self._make_client_with_recorder()
-        response = httpx.Response(
+        response = make_streaming_response(
             999,
             headers={"content-type": "text/plain"},
-            text="nonstandard",
-            request=httpx.Request("GET", "http://93.184.216.34/"),
+            body=b"nonstandard",
         )
         safe_request = SSRFSafeRequest(
             original_url="http://example.com/",
@@ -192,12 +176,12 @@ class TestGetSsrfSafeCallReturn:
             bare_hostname="example.com",
         )
 
-        with patch("httpx.Client") as mock_client_class:
-            mock_client_class.return_value = _HTTPClientDouble(response)
+        with mock_http_stream(response):
+            result, _final_url, call = client.get_ssrf_safe(safe_request, response_classifier=accept_http_response)
 
-            result, _final_url, call = client.get_ssrf_safe(safe_request)
-
-        assert result is response
+        assert result.request is response.request
+        assert result.status_code == 999
+        assert result.text == "nonstandard"
         assert isinstance(call, Call)
         recorder.record_call.assert_called_once()
         assert recorder.record_call.call_args is not None

@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import structlog
 
@@ -18,16 +19,25 @@ from elspeth.contracts import CallStatus, CallType, RunMode
 from elspeth.contracts.call_data import CallPayload, LLMCallError, LLMCallRequest, LLMCallResponse, LLMErrorCategory, RawCallPayload
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage, audit_messages, image_response_is_audit_safe, wire_messages
+from elspeth.contracts.completion_verdict import (
+    MALFORMED_COMPLETION_ERROR_TYPE,
+    CompletionCheck,
+    CompletionVerdict,
+    completion_error,
+    read_completion_finish_reason,
+)
 from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.errors import PluginRetryableError
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.freeze import deep_freeze
+from elspeth.contracts.generation import LLMClientError as LLMClientError
+from elspeth.contracts.generation import MalformedGenerationError as MalformedGenerationError
+from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.contracts.trust_boundary import trust_boundary
-from elspeth.core.canonical import stable_hash
-from elspeth.core.llm_pricing import provider_cost_from_captured_usage
+from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.llm_pricing import calculate_missing_provider_cost, provider_cost_from_captured_usage
 from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, TelemetryEmitCallback
 
 if TYPE_CHECKING:
@@ -40,6 +50,15 @@ logger = structlog.get_logger(__name__)
 
 _AUDIT_SAFE_PROVIDER_ERROR = "LLM provider request failed"
 _AUDIT_SAFE_IMAGE_ERROR = "LLM response refused by image audit policy"
+_INVALID_RESPONSE_JSON = "LLM provider returned invalid JSON"
+_CONVERSION_FAILED = "SDK could not convert the provider response"
+_SERIALIZATION_FAILED = "Failed to serialize LLM response"
+_EMPTY_CHOICES = "LLM returned empty choices array"
+_INVALID_MODEL_OR_CHOICES = "Invalid model or choices in LLM response at Tier 3 boundary."
+_MISSING_ATTRIBUTE = "LLM response missing expected attribute at Tier-3 boundary"
+_INVALID_CONTENT = "LLM response content has unexpected type, expected str"
+_INVALID_EVIDENCE = "SDK completion evidence does not match the returned completion"
+_UNKNOWN_FINISH = "Unrecognized completion finish reason"
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +81,7 @@ class LLMResponse:
     usage: TokenUsage = field(default_factory=TokenUsage.unknown)
     latency_ms: float = 0.0
     raw_response: Mapping[str, Any] | None = None
+    call_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.latency_ms < 0 or not math.isfinite(self.latency_ms):
@@ -75,20 +95,13 @@ class LLMResponse:
         return self.usage.total_tokens
 
 
-class LLMClientError(PluginRetryableError):
-    """Error from LLM client.
+class ProviderConversionError(Exception):
+    """A successful provider reply failed SDK conversion after the adapter observed its stop and usage."""
 
-    Base exception for all LLM client errors. Includes retryable
-    flag to indicate if the operation might succeed on retry.
-
-    Attributes:
-        retryable: Whether the error is likely transient and retryable
-    """
-
-    category: LLMErrorCategory = "client"
-
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
-        super().__init__(message, retryable=retryable)
+    def __init__(self, finish_reason: str | None, *, usage: TokenUsage = UNKNOWN_TOKEN_USAGE) -> None:
+        super().__init__(_CONVERSION_FAILED)
+        self.finish_reason = finish_reason
+        self.usage = usage
 
 
 class RateLimitError(LLMClientError):
@@ -164,11 +177,7 @@ class ContextLengthError(LLMClientError):
 
 
 class EmptyCompletionError(LLMClientError):
-    """The provider completed without usable text and without a refusal - not retryable.
-
-    The message is owned ELSPETH text naming why (output-token budget
-    exhausted, or unexplained); it never carries provider-controlled text.
-    """
+    """The provider exhausted its budget before producing text."""
 
     def __init__(self, message: str) -> None:
         super().__init__(message, retryable=False)
@@ -181,18 +190,6 @@ class FilteredCompletionError(ContentPolicyError):
     """
 
 
-class UnsupportedResponseError(LLMClientError):
-    """The provider answered with tool calls, which ELSPETH does not support - not retryable.
-
-    The message is owned ELSPETH text; it never carries provider-controlled text.
-    """
-
-    category: LLMErrorCategory = "response_processing"
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message, retryable=False)
-
-
 # These ELSPETH-owned messages are persisted replay values. Changing their exact
 # text requires a compatibility decision for previously recorded call rows.
 EMPTY_COMPLETION_FILTERED_MESSAGE: Final = "LLM returned empty content: provider refused or filtered the response"
@@ -201,41 +198,24 @@ EMPTY_COMPLETION_UNEXPLAINED_MESSAGE: Final = "LLM returned empty content withou
 UNSUPPORTED_TOOL_CALLS_MESSAGE: Final = "LLM returned tool_calls response (not supported by ELSPETH)"
 
 
-def classify_empty_completion(finish_reason: object, *, refused: bool) -> EmptyCompletionError | FilteredCompletionError:
-    """Classify a null, empty or whitespace-only completion by why it is empty.
-
-    The single authority for every LLM provider: the call row records this
-    classification and the row fails with it. Missing content alone does not
-    establish a content-policy refusal; a reasoning deployment that spends its
-    output budget before replying stops with ``finish_reason="length"``. A
-    ``tool_calls`` completion is not an empty completion and is classified by
-    the caller as an unsupported response.
-    """
+def classify_empty_completion(finish_reason: object, *, refused: bool) -> LLMClientError:
+    """Classify before parsing. Only an unexplained blank or unexpected tools warrant another generation."""
     if refused or finish_reason == "content_filter":
         return FilteredCompletionError(EMPTY_COMPLETION_FILTERED_MESSAGE)
     if finish_reason == "length":
         return EmptyCompletionError(EMPTY_COMPLETION_LENGTH_MESSAGE)
-    return EmptyCompletionError(EMPTY_COMPLETION_UNEXPLAINED_MESSAGE)
+    if finish_reason == "tool_calls":
+        return MalformedGenerationError("unexpected_tool_calls", message=UNSUPPORTED_TOOL_CALLS_MESSAGE)
+    if finish_reason not in (None, "stop"):
+        return LLMClientError(_UNKNOWN_FINISH)
+    return MalformedGenerationError("empty_completion", message=EMPTY_COMPLETION_UNEXPLAINED_MESSAGE)
 
 
-def _recorded_empty_completion(error_type: str, category: str, message: str) -> EmptyCompletionError | FilteredCompletionError | None:
-    """Return the empty-completion verdict a recorded error names, or None."""
-    for verdict in (
-        classify_empty_completion("content_filter", refused=False),
-        classify_empty_completion("length", refused=False),
-        classify_empty_completion(None, refused=False),
-    ):
-        if type(verdict).__name__ == error_type and verdict.category == category and str(verdict) == message:
-            return verdict
-    return None
-
-
-def _recorded_tool_calls(error_type: str, category: str, message: str) -> UnsupportedResponseError | None:
-    """Recognize the one ELSPETH-owned replayable response-processing verdict."""
-    verdict = UnsupportedResponseError(UNSUPPORTED_TOOL_CALLS_MESSAGE)
-    if type(verdict).__name__ == error_type and verdict.category == category and str(verdict) == message:
-        return verdict
-    return None
+def apply_output_contract(error: LLMClientError, completion_check: CompletionCheck | None) -> LLMClientError:
+    """Only a query with a declared output contract can request another truncated reply."""
+    if isinstance(error, EmptyCompletionError) and completion_check is not None:
+        return MalformedGenerationError("response_truncated")
+    return error
 
 
 @trust_boundary(
@@ -264,6 +244,61 @@ def _completion_declares_refusal(raw_response: object) -> bool:
         return False
     refusal = message.get("refusal")
     return isinstance(refusal, str) and bool(refusal.strip())
+
+
+def completion_declares_tools(envelope: object) -> bool:
+    """Some providers set tool_calls on the message while reporting an ordinary stop."""
+    match envelope:
+        case {"choices": [{"message": {"tool_calls": [_, *_]}}, *_]}:
+            return True
+    return False
+
+
+def _malformed_reply(finish_reason: object, message: str) -> LLMClientError:
+    if finish_reason not in (None, "stop", "tool_calls"):
+        return classify_empty_completion(finish_reason, refused=False)
+    return MalformedGenerationError("malformed_response", message=message)
+
+
+def wire_failure(envelope: object, message: str) -> LLMClientError:
+    """A malformed envelope cannot override a visible stop or refusal."""
+    if _completion_declares_refusal(envelope):
+        return FilteredCompletionError(EMPTY_COMPLETION_FILTERED_MESSAGE)
+    match envelope:
+        case {"choices": [{"finish_reason": finish}, *_]}:
+            return _malformed_reply(finish, message)
+    return _malformed_reply(None, message)
+
+
+def _unsafe_image_diagnostic(messages: Sequence[ChatMessage], exc: Exception) -> bool:
+    """Check unretained diagnostics locally. Never format an SDK error into a call row."""
+    if isinstance(exc, UnicodeDecodeError):
+        return not image_response_is_audit_safe(messages, RawCallPayload({}), body=exc.object)
+    values = (exc.doc, *exc.args) if isinstance(exc, json.JSONDecodeError) else exc.args
+    return any(
+        not image_response_is_audit_safe(messages, RawCallPayload({}), body=value.encode("utf-8", errors="surrogatepass"))
+        for value in values
+        if isinstance(value, str)
+    )
+
+
+def _unretained_stop(response: object, snapshot: object) -> LLMClientError | None:
+    """An incomplete SDK dump must not turn a declared stop into a usable or repeatable reply."""
+    # A message can declare a refusal even when its finish field is absent.
+    match response:
+        case object(choices=[object(message=object(refusal=str() as refusal)), *_]) if refusal.strip():
+            declared: LLMClientError = FilteredCompletionError(EMPTY_COMPLETION_FILTERED_MESSAGE)
+        case object(choices=[object(finish_reason=finish), *_]) if finish not in (None, "stop", "tool_calls"):
+            declared = classify_empty_completion(finish, refused=False)
+        case _:
+            return None
+    retained = wire_failure(snapshot, _SERIALIZATION_FAILED)
+    if isinstance(retained, MalformedGenerationError):
+        return declared
+    if isinstance(retained, EmptyCompletionError) and not isinstance(declared, EmptyCompletionError):
+        # A declared output contract can retry length but never a policy stop.
+        return declared
+    return None
 
 
 def public_llm_error_category(error: LLMClientError) -> LLMErrorCategory:
@@ -403,7 +438,7 @@ def _extract_usage_from_provider_response(usage: Any) -> TokenUsage:
 
 def _validate_provider_response_model(model: Any) -> str:
     """Require provider model metadata to be a non-empty string."""
-    if not isinstance(model, str):
+    if type(model) is not str:
         raise ValueError(f"LLM response model is {type(model).__name__}, expected non-empty str")
     if not model.strip():
         raise ValueError("LLM response model must be non-empty")
@@ -465,6 +500,188 @@ def _rebuild_recorded_response(evidence: ReplayCallEvidence) -> LLMCallResponse:
         provider_cost=response_data["provider_cost"],
         provider_cost_source=response_data["provider_cost_source"],
     )
+
+
+def _rebuild_recorded_error(evidence: ReplayCallEvidence) -> LLMCallError:
+    """Require precisely the current public error shape, including a boolean retry flag."""
+    error = evidence.error_data
+    if error is None or set(error) != {
+        "type",
+        "message",
+        "retryable",
+        "pricing_model",
+        "provider_cost",
+        "provider_cost_source",
+        "category",
+    }:
+        raise ValueError("Recorded LLM error lacks a complete public classification")
+    if error["category"] is None:
+        raise ValueError("Recorded LLM error has no replayable public classification")
+    return LLMCallError(
+        type=error["type"],
+        message=error["message"],
+        retryable=error["retryable"],
+        pricing_model=error["pricing_model"],
+        provider_cost=error["provider_cost"],
+        provider_cost_source=error["provider_cost_source"],
+        category=error["category"],
+    )
+
+
+def _provider_error(category: LLMErrorCategory) -> LLMClientError:
+    """Expose only the bounded provider failure, for both dispatch and replay."""
+    if category == "rate_limit":
+        return RateLimitError(_AUDIT_SAFE_PROVIDER_ERROR)
+    if category == "content_policy":
+        return ContentPolicyError(_AUDIT_SAFE_PROVIDER_ERROR)
+    if category == "context_length":
+        return ContextLengthError(_AUDIT_SAFE_PROVIDER_ERROR)
+    if category == "server":
+        return ServerError(_AUDIT_SAFE_PROVIDER_ERROR)
+    if category == "network":
+        return NetworkError(_AUDIT_SAFE_PROVIDER_ERROR)
+    return LLMClientError(_AUDIT_SAFE_PROVIDER_ERROR)
+
+
+def _retained_finish(response: LLMCallResponse) -> str | None:
+    """Require a reproducible first choice, including the distinction between missing and null content."""
+    if response.content.strip():
+        return read_completion_finish_reason(response.raw_response, response.content)
+    match response.raw_response:
+        case {"choices": [{"message": {"content": content}, "finish_reason": finish}, *_]}:
+            if (
+                (content is None or isinstance(content, str))
+                and (content or "") == response.content
+                and (finish is None or isinstance(finish, str))
+            ):
+                return finish
+    raise MalformedResponseError(_INVALID_EVIDENCE, reason=MalformedResponseReason.COMPLETION_ENVELOPE)
+
+
+def _completion_rejection(response: LLMCallResponse, finish: str | None, completion_check: CompletionCheck | None) -> LLMClientError | None:
+    """Failures raised by the SDK client. Nonblank finish decisions go to the caller."""
+    if _completion_declares_refusal(response.raw_response):
+        return classify_empty_completion(finish, refused=True)
+    if finish == "tool_calls" or (finish in (None, "stop") and completion_declares_tools(response.raw_response)):
+        return classify_empty_completion("tool_calls", refused=False)
+    if not response.content.strip():
+        return apply_output_contract(classify_empty_completion(finish, refused=False), completion_check)
+    return None
+
+
+def _check_replayed_rejection(error: LLMCallError, rejection: LLMClientError, *, wire_type: str | None = None) -> None:
+    """Check the exact owned verdict. A generic response-processing record is insufficient."""
+    if (
+        error.type != (wire_type or type(rejection).__name__)
+        or error.message != str(rejection)
+        or error.category != rejection.category
+        or error.retryable is not rejection.retryable
+    ):
+        raise ValueError("Recorded LLM response-processing classification disagrees with its evidence")
+
+
+def _replay_without_response(error: LLMCallError, completion_check: CompletionCheck | None) -> LLMClientError:
+    """Only dispatch, decoding, serialization and image-policy errors may lack a response."""
+    if error.type == "ResponseProcessingError":
+        if error.message in (_INVALID_RESPONSE_JSON, _SERIALIZATION_FAILED, _CONVERSION_FAILED):
+            rejection: LLMClientError = MalformedGenerationError("malformed_response", message=error.message)
+        elif error.message == EMPTY_COMPLETION_FILTERED_MESSAGE:
+            rejection = classify_empty_completion("content_filter", refused=False)
+        elif error.message == _UNKNOWN_FINISH:
+            rejection = LLMClientError(_UNKNOWN_FINISH)
+        elif error.message in (EMPTY_COMPLETION_LENGTH_MESSAGE, "response_truncated"):
+            rejection = apply_output_contract(EmptyCompletionError(EMPTY_COMPLETION_LENGTH_MESSAGE), completion_check)
+        else:
+            raise ValueError("Recorded LLM response-processing error has no replayable classification")
+        _check_replayed_rejection(error, rejection, wire_type="ResponseProcessingError")
+        return rejection
+    if error.type == "ImageResponsePolicyError":
+        if error.message != _AUDIT_SAFE_IMAGE_ERROR or error.retryable or error.category != "response_processing":
+            raise ValueError("Recorded LLM image-policy classification is invalid")
+        return LLMClientError(_AUDIT_SAFE_IMAGE_ERROR)
+    if error.message != _AUDIT_SAFE_PROVIDER_ERROR or error.category is None or error.category == "response_processing":
+        raise ValueError("Recorded LLM classification requires a response payload")
+    provider_error = _provider_error(error.category)
+    if error.retryable is not provider_error.retryable:
+        raise ValueError("Recorded LLM error classification disagrees with retryability")
+    return provider_error
+
+
+def _read_replay_outcome(
+    evidence: ReplayCallEvidence, completion_check: CompletionCheck | None
+) -> tuple[LLMCallResponse | RawCallPayload | None, LLMCallError | None, LLMClientError | None]:
+    """Recover what to record and whether to raise, before copying any source evidence."""
+    error = None
+    if evidence.status is CallStatus.ERROR:
+        try:
+            error = _rebuild_recorded_error(evidence)
+        except (TypeError, ValueError) as exc:
+            if evidence.response_data is not None:
+                raise contract_errors.AuditIntegrityError("Replayed LLM call has invalid terminal error evidence") from exc
+            raise
+        if evidence.response_data is None:
+            rejection = _replay_without_response(error, completion_check)
+            # Only conversion, serialization and image rejection can occur
+            # after the SDK has supplied usage, including a measured zero.
+            if error.message in (_AUDIT_SAFE_PROVIDER_ERROR, _INVALID_RESPONSE_JSON) and (
+                error.provider_cost is not None or evidence.token_usage.has_data
+            ):
+                raise contract_errors.AuditIntegrityError("Replayed LLM error has usage from before a response was observed")
+            return None, error, rejection
+        if error.type == "ResponseProcessingError":
+            raise ValueError("Recorded LLM response-processing classification cannot include a response")
+        if error.type == MALFORMED_COMPLETION_ERROR_TYPE and error.message != CompletionVerdict.UNEXPECTED_FINISH.value:
+            if set(evidence.response_data) == _RECORDED_RESPONSE_FIELDS:
+                raise ValueError("Recorded wire failure has a typed completion payload")
+            raw = RawCallPayload(evidence.response_data)
+            # A malformed envelope retains the provider snapshot, including any
+            # explicit stop. Only the writer's bounded wire diagnoses are valid.
+            diagnostic = (
+                error.message
+                if error.message in (_INVALID_MODEL_OR_CHOICES, _MISSING_ATTRIBUTE, _INVALID_CONTENT, _INVALID_EVIDENCE)
+                else _INVALID_EVIDENCE
+            )
+            rejection = apply_output_contract(wire_failure(raw.data, diagnostic), completion_check)
+            _check_replayed_rejection(error, rejection, wire_type=MALFORMED_COMPLETION_ERROR_TYPE)
+            return raw, error, rejection
+    elif evidence.status is not CallStatus.SUCCESS or evidence.error_data is not None:
+        raise ValueError("Recorded LLM call has an unsupported status or error payload")
+
+    try:
+        response = _rebuild_recorded_response(evidence)
+        if error is not None and (
+            error.pricing_model != response.pricing_model
+            or error.provider_cost != response.provider_cost
+            or error.provider_cost_source != response.provider_cost_source
+        ):
+            raise contract_errors.AuditIntegrityError("Replayed LLM error pricing differs from the retained response")
+        if error is not None and error.type == "EmptyChoicesError":
+            match response.raw_response:
+                case {"choices": []} if response.content == "":
+                    rejection = MalformedGenerationError("malformed_response", message=_EMPTY_CHOICES)
+                    _check_replayed_rejection(error, rejection, wire_type="EmptyChoicesError")
+                    return response, error, rejection
+            raise ValueError("Recorded empty choices classification disagrees with the response")
+        finish = _retained_finish(response)
+    except (TypeError, ValueError, MalformedResponseError) as exc:
+        if evidence.status is CallStatus.SUCCESS:
+            raise contract_errors.AuditIntegrityError("Replayed LLM call has unreadable completion evidence") from exc
+        raise ValueError("Recorded LLM error has unreadable completion evidence") from exc
+    if not response.content.strip() and error is None:
+        raise ValueError("Recorded LLM success has empty content")
+    failure = _completion_rejection(response, finish, completion_check)
+    if failure is not None:
+        if error is None:
+            raise contract_errors.AuditIntegrityError("Replayed LLM call has contradictory usable-response classification")
+        _check_replayed_rejection(error, failure)
+        return response, error, failure
+
+    expected = completion_error(finish, response, completion_check)
+    if canonical_json(None if error is None else error.to_dict()) != canonical_json(None if expected is None else expected.to_dict()):
+        if error is not None and error.type in {"EmptyCompletionError", "FilteredCompletionError"}:
+            raise ValueError("Recorded empty completion disagrees with a nonblank response")
+        raise contract_errors.AuditIntegrityError("Replayed LLM call has contradictory usable-response classification")
+    return response, error, None
 
 
 class AuditedLLMClient(AuditedClientBase):
@@ -560,170 +777,71 @@ class AuditedLLMClient(AuditedClientBase):
         request_dto: LLMCallRequest,
         call_index: int,
         approved_prompt_artifact_hash: str | None,
+        completion_check: CompletionCheck | None,
     ) -> LLMResponse:
-        """Rebuild the exact audited response before any provider dispatch."""
+        """Recompute the semantic decision before appending a linked replay call."""
         session = self._call_mode_session
         if session is None or session.mode is not RunMode.REPLAY:
             raise RuntimeError("LLM replay requested without a replay session")
-        evidence: ReplayCallEvidence = session.replay_call(
+        evidence = session.replay_call(
             call_type=CallType.LLM,
             request_data=request_dto.to_dict(),
             current_state_id=self._state_id,
             current_operation_id=self._operation_id,
             current_call_index=call_index,
         )
-        if evidence.status is CallStatus.ERROR:
-            error = evidence.error_data
-            if error is None:
-                raise ValueError("Recorded LLM error has no error payload")
-            if set(error) != {"type", "message", "retryable", "pricing_model", "provider_cost", "provider_cost_source", "category"}:
-                raise ValueError("Recorded LLM error lacks a complete public classification")
-            retryable = error["retryable"]
-            error_type = error["type"]
-            error_message = error["message"]
-            pricing_model = error["pricing_model"]
-            if type(retryable) is not bool or type(error_type) is not str or type(error_message) is not str:
-                raise ValueError("Recorded LLM error has invalid fields")
-            raw_cost_source = error["provider_cost_source"]
-            if raw_cost_source not in get_args(ComposerLLMProviderCostSource):
-                raise ValueError("Recorded LLM error has invalid provider cost source")
-            raw_category = error["category"]
-            if raw_category not in get_args(LLMErrorCategory):
-                raise ValueError("Recorded LLM error has no replayable public classification")
-            category = cast(LLMErrorCategory, raw_category)
-            if retryable is not (category in {"rate_limit", "server", "network"}):
-                raise ValueError("Recorded LLM error classification disagrees with retryability")
-            error_dto = LLMCallError(
-                type=error_type,
-                message=error_message,
-                retryable=retryable,
-                pricing_model=pricing_model,
-                provider_cost=error["provider_cost"],
-                provider_cost_source=cast(ComposerLLMProviderCostSource, raw_cost_source),
-                category=category,
+        # Check retained input before parsing, including malformed error evidence.
+        for payload in (evidence.response_data, evidence.error_data):
+            if payload is not None and not image_response_is_audit_safe(messages, RawCallPayload(payload)):
+                raise contract_errors.AuditIntegrityError("Recorded LLM evidence violates image audit policy")
+        response, error, rejection = _read_replay_outcome(evidence, completion_check)
+        usage = response.usage if isinstance(response, LLMCallResponse) else evidence.token_usage
+        if isinstance(response, RawCallPayload) and "usage" in response.data:
+            # A malformed snapshot can omit or change counters captured by the
+            # SDK before serialization. Only recover fields absent from the row.
+            extra = TokenUsage.from_dict(response.data["usage"])
+            usage = replace(
+                usage,
+                reported_total=extra.reported_total,
+                cache_creation_input_tokens=extra.cache_creation_input_tokens,
+                cache_read_input_tokens=extra.cache_read_input_tokens,
             )
-            # Owned blank-completion and tool-call verdicts retain response
-            # evidence. Other response-processing errors cannot be replayed.
-            recorded_response: LLMCallResponse | None = None
-            empty_verdict = _recorded_empty_completion(error_type, category, error_message)
-            tool_calls_verdict = _recorded_tool_calls(error_type, category, error_message)
-            if category == "response_processing" and tool_calls_verdict is None:
-                raise ValueError("Recorded LLM response-processing error has no replayable public classification")
-            if (empty_verdict is not None or tool_calls_verdict is not None) and evidence.response_data is None:
-                raise ValueError("Recorded LLM verdict has no response payload")
-            if evidence.response_data is not None:
-                if empty_verdict is None and tool_calls_verdict is None:
-                    raise ValueError("Recorded LLM error with a response payload has no replayable classification")
-                recorded_response = _rebuild_recorded_response(evidence)
-                if recorded_response.content.strip():
-                    raise ValueError("Recorded empty-completion LLM response has non-empty content")
-                raw_choices = recorded_response.raw_response["choices"] if "choices" in recorded_response.raw_response else None
-                if (
-                    not isinstance(raw_choices, Sequence)
-                    or isinstance(raw_choices, (str, bytes))
-                    or not raw_choices
-                    or not isinstance(raw_choices[0], Mapping)
-                ):
-                    raise ValueError("Recorded LLM verdict has no valid first choice")
-                first_choice = raw_choices[0]
-                raw_message = first_choice["message"] if "message" in first_choice else None
-                if not isinstance(raw_message, Mapping) or "content" not in raw_message:
-                    raise ValueError("Recorded LLM verdict has no raw message content")
-                raw_content = raw_message["content"]
-                if raw_content is not None and (not isinstance(raw_content, str) or raw_content.strip()):
-                    raise ValueError("Recorded empty-completion LLM response conflicts with raw content")
-                if "finish_reason" not in first_choice:
-                    raise ValueError("Recorded LLM verdict has no finish reason")
-                if tool_calls_verdict is not None:
-                    if first_choice["finish_reason"] != "tool_calls":
-                        raise ValueError("Recorded unsupported LLM response has no tool_calls finish reason")
-                else:
-                    raw_verdict = classify_empty_completion(
-                        first_choice["finish_reason"], refused=_completion_declares_refusal(recorded_response.raw_response)
-                    )
-                    if (
-                        first_choice["finish_reason"] == "tool_calls"
-                        or type(raw_verdict) is not type(empty_verdict)
-                        or str(raw_verdict) != str(empty_verdict)
-                    ):
-                        raise ValueError("Recorded empty-completion verdict conflicts with raw finish or refusal")
-            replay_usage = UNKNOWN_TOKEN_USAGE if recorded_response is None else recorded_response.usage
-            self._record_image_call(
-                messages=messages,
-                call_index=call_index,
-                call_type=CallType.LLM,
-                status=CallStatus.ERROR,
-                request_data=request_dto,
-                response_data=recorded_response,
-                error=error_dto,
-                latency_ms=evidence.latency_ms,
-                approved_prompt_artifact_hash=approved_prompt_artifact_hash,
-                token_usage=replay_usage,
-                source_call_id=evidence.source_call_id,
-            )
-            self._emit_telemetry_after_audit(
-                call_status=CallStatus.ERROR,
-                latency_ms=0.0 if evidence.latency_ms is None else evidence.latency_ms,
-                request_data=request_dto.to_dict(),
-                request_payload=request_dto,
-                response_data=None if recorded_response is None else recorded_response.to_dict(),
-                response_payload=recorded_response,
-                token_usage=replay_usage if replay_usage.has_data else None,
-            )
-            if empty_verdict is not None:
-                raise empty_verdict
-            if tool_calls_verdict is not None:
-                raise tool_calls_verdict
-            if category == "rate_limit":
-                raise RateLimitError(error_dto.message)
-            if category == "content_policy":
-                raise ContentPolicyError(error_dto.message)
-            if category == "context_length":
-                raise ContextLengthError(error_dto.message)
-            if category == "server":
-                raise ServerError(error_dto.message)
-            if category == "network":
-                raise NetworkError(error_dto.message)
-            raise LLMClientError(error_dto.message, retryable=False)
-        if evidence.status is not CallStatus.SUCCESS or evidence.error_data is not None:
-            raise ValueError("Recorded LLM call has an unsupported status or error payload")
-        if evidence.response_data is None:
-            raise ValueError("Recorded LLM success has no response payload")
-        response_dto = _rebuild_recorded_response(evidence)
-        if not response_dto.content.strip():
-            # A live run records an empty completion as its classified ERROR,
-            # never SUCCESS, so this record cannot be reproduced.
-            raise ValueError("Recorded LLM success has empty content")
-        usage = response_dto.usage
-        response = LLMResponse(
-            content=response_dto.content,
-            model=response_dto.model,
-            usage=usage,
-            latency_ms=0.0 if evidence.latency_ms is None else evidence.latency_ms,
-            raw_response=response_dto.raw_response,
-        )
-        self._record_image_call(
+        call = self._record_image_call(
             messages=messages,
             call_index=call_index,
             call_type=CallType.LLM,
-            status=CallStatus.SUCCESS,
+            status=evidence.status,
             request_data=request_dto,
-            response_data=response_dto,
+            response_data=response,
+            error=error,
             latency_ms=evidence.latency_ms,
             approved_prompt_artifact_hash=approved_prompt_artifact_hash,
             token_usage=usage,
             source_call_id=evidence.source_call_id,
         )
+        latency_ms = 0.0 if evidence.latency_ms is None else evidence.latency_ms
         self._emit_telemetry_after_audit(
-            call_status=CallStatus.SUCCESS,
-            latency_ms=response.latency_ms,
+            call_status=evidence.status,
+            latency_ms=latency_ms,
             request_data=request_dto.to_dict(),
             request_payload=request_dto,
-            response_data=response_dto.to_dict(),
-            response_payload=response_dto,
+            response_data=None if response is None else response.to_dict(),
+            response_payload=response,
             token_usage=usage if usage.has_data else None,
         )
-        return response
+        if rejection is not None:
+            rejection.call_id = call.call_id
+            raise rejection
+        if not isinstance(response, LLMCallResponse):
+            raise contract_errors.AuditIntegrityError("Replayed completion lacks its typed response")
+        return LLMResponse(
+            content=response.content,
+            model=response.model,
+            usage=usage,
+            latency_ms=latency_ms,
+            raw_response=response.raw_response,
+            call_id=call.call_id,
+        )
 
     def _record_image_call(
         self,
@@ -740,8 +858,9 @@ class AuditedLLMClient(AuditedClientBase):
         token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE,
         llm_call_attempt: str | None = None,
         source_call_id: str | None = None,
+        image_rejected: bool = False,
     ) -> Call:
-        image_rejected = any(
+        image_rejected = image_rejected or any(
             payload is not None and not image_response_is_audit_safe(messages, payload) for payload in (response_data, error)
         )
         if image_rejected:
@@ -798,7 +917,9 @@ class AuditedLLMClient(AuditedClientBase):
                 response_payload=None,
                 token_usage=token_usage if token_usage.has_data else None,
             )
-            raise LLMClientError(_AUDIT_SAFE_IMAGE_ERROR, retryable=False)
+            image_error = LLMClientError(_AUDIT_SAFE_IMAGE_ERROR)
+            image_error.call_id = call.call_id
+            raise image_error from None
         return call
 
     def _emit_telemetry_after_audit(
@@ -869,6 +990,7 @@ class AuditedLLMClient(AuditedClientBase):
         temperature: float | None = 0.0,
         max_tokens: int | None = None,
         approved_prompt_artifact_hash: str | None = None,
+        completion_check: CompletionCheck | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
         """Make chat completion call with automatic audit recording.
@@ -892,6 +1014,8 @@ class AuditedLLMClient(AuditedClientBase):
                 method records (SUCCESS or ERROR), making the cross-DB
                 hash join discoverable from any LLM-call audit row.
                 ``None`` for non-interpretation LLM transforms.
+            completion_check: Validate declared output before recording the
+                semantic call. This is local and never sent to the SDK.
             **kwargs: Additional arguments passed to the underlying client
 
         Returns:
@@ -923,6 +1047,7 @@ class AuditedLLMClient(AuditedClientBase):
                 request_dto=request_dto,
                 call_index=call_index,
                 approved_prompt_artifact_hash=approved_prompt_artifact_hash,
+                completion_check=completion_check,
             )
 
         if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.VERIFY:
@@ -950,377 +1075,176 @@ class AuditedLLMClient(AuditedClientBase):
             sdk_kwargs[self._max_tokens_param] = max_tokens
 
         llm_call_attempt = self._before_llm_call()
-        start = time.perf_counter()
         usage = TokenUsage.unknown()
 
-        try:
-            response = self._client.chat.completions.create(**sdk_kwargs)
-        except Exception as e:
-            latency_ms = (time.perf_counter() - start) * 1000
-            error_type = type(e).__name__
-            error_class = _classify_llm_error(e)
-
-            # Classify error for retry decision
-            is_retryable = error_class in {"rate_limit", "server", "network"}
-
-            self._record_image_call(
-                messages=messages,
-                llm_call_attempt=llm_call_attempt,
-                call_index=call_index,
-                call_type=CallType.LLM,
-                status=CallStatus.ERROR,
-                request_data=request_dto,
-                error=LLMCallError(
-                    type=error_type,
-                    pricing_model=self._pricing_model or model,
-                    message=_AUDIT_SAFE_PROVIDER_ERROR,
-                    retryable=is_retryable,
-                    category=error_class,
-                ),
-                latency_ms=latency_ms,
-                approved_prompt_artifact_hash=approved_prompt_artifact_hash,
-                token_usage=usage,
-            )
-
-            # Telemetry emitted AFTER successful Landscape recording (even for call errors)
-            self._emit_telemetry_after_audit(
-                call_status=CallStatus.ERROR,
-                latency_ms=latency_ms,
-                request_data=request_data,
-                request_payload=request_dto,
-                response_data=None,  # No response on error
-                response_payload=None,  # No response on error
-                token_usage=None,
-            )
-
-            # Raise specific exception type based on error classification.
-            # Message is the audit-safe constant, not str(e): callers persist
-            # caught exception text into transform_errors.error_details_json,
-            # so raw SDK error text (endpoints, ARNs, presigned URLs) must not
-            # leave this boundary. The original exception stays reachable via
-            # __cause__ for in-process diagnostics (elspeth-5d17bcff15).
-            if error_class == "rate_limit":
-                raise RateLimitError(_AUDIT_SAFE_PROVIDER_ERROR) from e
-            elif error_class == "content_policy":
-                raise ContentPolicyError(_AUDIT_SAFE_PROVIDER_ERROR) from e
-            elif error_class == "context_length":
-                raise ContextLengthError(_AUDIT_SAFE_PROVIDER_ERROR) from e
-            elif error_class == "server":
-                raise ServerError(_AUDIT_SAFE_PROVIDER_ERROR) from e
-            elif error_class == "network":
-                raise NetworkError(_AUDIT_SAFE_PROVIDER_ERROR) from e
-            else:
-                # Client error or unknown - not retryable
-                raise LLMClientError(_AUDIT_SAFE_PROVIDER_ERROR, retryable=False) from e
-
-        # Success path — OUTSIDE the SDK-call try/except so genuine internal logic
-        # bugs crash instead of being misclassified as LLM errors. Tier-3 boundary
-        # reads taken from the response snapshot below (usage, model_dump, content,
-        # finish_reason) are each individually guarded and RECORDED on failure, so a
-        # malformed provider response is audited rather than crashing (B4.1).
-        latency_ms = (time.perf_counter() - start) * 1000
-
-        # Capture the provider response once, then validate/normalize the Tier 3
-        # fields from that snapshot. This keeps malformed responses on the
-        # audited path instead of letting them leak into success handling.
-        # Both the usage read and model_dump() are Tier-3 attribute accesses: an
-        # OpenAI-compatible provider whose response omits .usage would raise
-        # AttributeError here, so they share the guard. usage defaults to
-        # unknown() so the error handler can still run if the usage read is what
-        # failed (the LLM call happened — it must be recorded, not vanish).
         pricing_model = self._pricing_model or model
         provider_cost: float | None = None
         provider_cost_source: ComposerLLMProviderCostSource = "not_available"
-        try:
-            provider_usage = response.usage
-            usage = _extract_usage_from_provider_response(provider_usage)
-            provider_cost, provider_cost_source = provider_cost_from_captured_usage(response, provider_usage, pricing_model=pricing_model)
-            raw_response = response.model_dump()
-        except (TypeError, ValueError, RecursionError, AttributeError) as dump_exc:
-            # The LLM call happened — record it before re-raising so the
-            # audit trail reflects the consumed tokens even though we can't
-            # fully read/serialize the response.
-            self._record_image_call(
+
+        def record(payload: CallPayload | None, error: LLMCallError | None, *, image_rejected: bool = False) -> str:
+            status = CallStatus.SUCCESS if error is None else CallStatus.ERROR
+            call = self._record_image_call(
                 messages=messages,
                 llm_call_attempt=llm_call_attempt,
                 call_index=call_index,
                 call_type=CallType.LLM,
-                status=CallStatus.ERROR,
+                status=status,
                 request_data=request_dto,
-                error=LLMCallError(
-                    type="ResponseProcessingError",
-                    pricing_model=pricing_model,
-                    provider_cost=provider_cost,
-                    provider_cost_source=provider_cost_source,
-                    message=f"Failed to read LLM response: {dump_exc}",
-                    retryable=False,
-                    category="response_processing",
-                ),
+                response_data=payload,
+                error=error,
                 latency_ms=latency_ms,
                 approved_prompt_artifact_hash=approved_prompt_artifact_hash,
                 token_usage=usage,
+                image_rejected=image_rejected,
             )
-            # Telemetry emitted AFTER successful Landscape recording — without
-            # this, serialization failures undercount in dashboards relative to
-            # the SDK-error/null-content branches (elspeth-a960d22540). No
-            # response payload: model_dump() failed, so there is nothing to hash.
             self._emit_telemetry_after_audit(
-                call_status=CallStatus.ERROR,
+                call_status=status,
                 latency_ms=latency_ms,
                 request_data=request_data,
                 request_payload=request_dto,
-                response_data=None,
-                response_payload=None,
+                response_data=None if payload is None else payload.to_dict(),
+                response_payload=payload,
                 token_usage=usage if usage.has_data else None,
             )
-            raise LLMClientError(
-                f"Failed to serialize LLM response: {dump_exc}",
-                retryable=False,
-            ) from dump_exc
+            return call.call_id
+
+        def record_rejection(
+            error: LLMClientError,
+            payload: CallPayload | None,
+            *,
+            wire_type: str | None = None,
+            image_rejected: bool = False,
+        ) -> LLMClientError:
+            error = apply_output_contract(error, completion_check)
+            error.call_id = record(
+                payload,
+                LLMCallError(
+                    type=wire_type or type(error).__name__,
+                    pricing_model=pricing_model,
+                    provider_cost=provider_cost,
+                    provider_cost_source=provider_cost_source,
+                    message=str(error),
+                    retryable=error.retryable,
+                    category=error.category,
+                ),
+                image_rejected=image_rejected,
+            )
+            return error
+
+        start = time.perf_counter()
+        try:
+            response = self._client.chat.completions.create(**sdk_kwargs)
+        except ProviderConversionError as conversion_error:
+            latency_ms = (time.perf_counter() - start) * 1000
+            usage = conversion_error.usage
+            provider_cost, provider_cost_source = calculate_missing_provider_cost(usage.to_dict(), pricing_model=pricing_model)
+            raise record_rejection(
+                _malformed_reply(conversion_error.finish_reason, _CONVERSION_FAILED),
+                None,
+                wire_type="ResponseProcessingError",
+            ) from None
+        except (json.JSONDecodeError, UnicodeDecodeError) as decoding_error:
+            # Azure raises while decoding the HTTP 200 body, before exposing any usage.
+            latency_ms = (time.perf_counter() - start) * 1000
+            raise record_rejection(
+                MalformedGenerationError("malformed_response", message=_INVALID_RESPONSE_JSON),
+                None,
+                wire_type="ResponseProcessingError",
+                image_rejected=_unsafe_image_diagnostic(messages, decoding_error),
+            ) from None
+        except Exception as exc:
+            latency_ms = (time.perf_counter() - start) * 1000
+            category = _classify_llm_error(exc)
+            provider_error = _provider_error(category)
+            provider_error.call_id = record(
+                None,
+                LLMCallError(
+                    type=type(exc).__name__,
+                    pricing_model=pricing_model,
+                    message=_AUDIT_SAFE_PROVIDER_ERROR,
+                    retryable=provider_error.retryable,
+                    category=category,
+                ),
+            )
+            # External details remain in the cause for diagnostics only.
+            raise provider_error from exc
+
+        latency_ms = (time.perf_counter() - start) * 1000
+        # The SDK call consumed a call index and possibly tokens. Capture
+        # usage once, even if serialization or admission subsequently fails.
+        raw_response = None
+        try:
+            try:
+                provider_usage = response.usage
+                usage = _extract_usage_from_provider_response(provider_usage)
+                provider_cost, provider_cost_source = provider_cost_from_captured_usage(
+                    response, provider_usage, pricing_model=pricing_model
+                )
+            finally:
+                raw_response = response.model_dump()
+            if not isinstance(raw_response, Mapping):
+                raise ValueError("Expected a provider response object")
+            # A snapshot with non-finite values cannot reach Landscape hashing.
+            canonical_json(raw_response)
+        except (TypeError, ValueError, RecursionError, AttributeError) as serialization_error:
+            raise record_rejection(
+                _unretained_stop(response, raw_response) or wire_failure(raw_response, _SERIALIZATION_FAILED),
+                None,
+                wire_type="ResponseProcessingError",
+                image_rejected=_unsafe_image_diagnostic(messages, serialization_error),
+            ) from None
+
+        unretained_stop = _unretained_stop(response, raw_response)
+        if unretained_stop is not None:
+            # The SDK failed to serialize the decision. As for a failed dump,
+            # retain the bounded diagnosis and costs, never a contradictory snapshot.
+            raise record_rejection(
+                unretained_stop,
+                None,
+                wire_type="ResponseProcessingError",
+                image_rejected=not image_response_is_audit_safe(messages, RawCallPayload(raw_response)),
+            )
+
+        def record_invalid_envelope(message: str) -> LLMClientError:
+            return record_rejection(
+                wire_failure(raw_response, message), RawCallPayload(raw_response), wire_type=MALFORMED_COMPLETION_ERROR_TYPE
+            )
 
         try:
             response_model = _validate_provider_response_model(response.model)
-            # The SDK constructs responses without strict field validation.
-            # Admit the array before indexing: malformed Azure envelopes must
-            # retain their call record, just like malformed model metadata.
-            if not isinstance(response.choices, list):
-                raise ValueError("LLM response choices must be an array")
-        except (ValueError, AttributeError) as model_exc:
-            error_msg = f"{model_exc}. Provider returned malformed data at Tier 3 boundary."
-            response_payload = RawCallPayload(raw_response)
-            self._record_image_call(
-                messages=messages,
-                llm_call_attempt=llm_call_attempt,
-                call_index=call_index,
-                call_type=CallType.LLM,
-                status=CallStatus.ERROR,
-                request_data=request_dto,
-                response_data=response_payload,
-                error=LLMCallError(
+            choices = response.choices
+            if not isinstance(choices, list):
+                raise ValueError("Expected choices array")
+        except (ValueError, AttributeError):
+            raise record_invalid_envelope(_INVALID_MODEL_OR_CHOICES) from None
+
+        if not choices:
+            if "choices" not in raw_response or raw_response["choices"] != []:
+                raise record_invalid_envelope(_INVALID_EVIDENCE)
+            raise record_rejection(
+                MalformedGenerationError("malformed_response", message=_EMPTY_CHOICES),
+                LLMCallResponse(
+                    content="",
+                    model=response_model,
                     pricing_model=pricing_model,
                     provider_cost=provider_cost,
                     provider_cost_source=provider_cost_source,
-                    type="MalformedResponseError",
-                    message=error_msg,
-                    retryable=False,
-                    category="response_processing",
+                    usage=usage,
+                    raw_response=raw_response,
                 ),
-                latency_ms=latency_ms,
-                approved_prompt_artifact_hash=approved_prompt_artifact_hash,
-                token_usage=usage,
+                wire_type="EmptyChoicesError",
             )
 
-            response_data = response_payload.to_dict()
-            self._emit_telemetry_after_audit(
-                call_status=CallStatus.ERROR,
-                latency_ms=latency_ms,
-                request_data=request_data,
-                request_payload=request_dto,
-                response_data=response_data,
-                response_payload=response_payload,
-                token_usage=usage if usage.has_data else None,
-            )
-
-            raise LLMClientError(error_msg, retryable=False) from model_exc
-
-        # Tier 3 boundary: validate LLM response structure immediately.
-        if not response.choices:
-            error_msg = "LLM returned empty choices array — abnormal response"
-            response_dto = LLMCallResponse(
-                content="",  # No content available
-                model=response_model,
-                pricing_model=pricing_model,
-                provider_cost=provider_cost,
-                provider_cost_source=provider_cost_source,
-                usage=usage,
-                raw_response=raw_response,
-            )
-            self._record_image_call(
-                messages=messages,
-                llm_call_attempt=llm_call_attempt,
-                call_index=call_index,
-                call_type=CallType.LLM,
-                status=CallStatus.ERROR,
-                request_data=request_dto,
-                response_data=response_dto,
-                error=LLMCallError(
-                    pricing_model=pricing_model,
-                    provider_cost=provider_cost,
-                    provider_cost_source=provider_cost_source,
-                    type="EmptyChoicesError",
-                    message=error_msg,
-                    retryable=False,
-                    category="response_processing",
-                ),
-                latency_ms=latency_ms,
-                approved_prompt_artifact_hash=approved_prompt_artifact_hash,
-                token_usage=usage,
-            )
-            # Telemetry emitted AFTER successful Landscape recording — keeps
-            # empty-choices failures counted alongside the other error branches
-            # (elspeth-a960d22540).
-            self._emit_telemetry_after_audit(
-                call_status=CallStatus.ERROR,
-                latency_ms=latency_ms,
-                request_data=request_data,
-                request_payload=request_dto,
-                response_data=response_dto.to_dict(),
-                response_payload=response_dto,
-                token_usage=usage if usage.has_data else None,
-            )
-            raise LLMClientError(error_msg, retryable=False)
-
-        # B4.1 (operator decision 2026-06-14): wrap the Tier-3 content/finish_reason
-        # reads so that a malformed response (e.g. missing .message/.content due to
-        # SDK drift) is RECORDED in the audit trail before re-raising. The LLM call
-        # consumed a call_index and provider tokens, so it must appear in the audit
-        # trail even if the response shape is unexpected. Supersedes the prior
-        # direct-crash doctrine (Bug-4.6 / TestBug4_6_SuccessPathOutsideTryExcept).
-        # Mirror: the malformed-model branch (lines ~512-543) which uses RawCallPayload
-        # and raises LLMClientError(retryable=False) from the original exception.
         try:
-            content = response.choices[0].message.content
-            finish_reason = response.choices[0].finish_reason
-        except AttributeError as attr_exc:
-            error_msg = f"LLM response missing expected attribute at Tier-3 boundary: {attr_exc}"
-            response_payload = RawCallPayload(raw_response)
-            self._record_image_call(
-                messages=messages,
-                llm_call_attempt=llm_call_attempt,
-                call_index=call_index,
-                call_type=CallType.LLM,
-                status=CallStatus.ERROR,
-                request_data=request_dto,
-                response_data=response_payload,
-                error=LLMCallError(
-                    type="MalformedResponseError",
-                    pricing_model=pricing_model,
-                    provider_cost=provider_cost,
-                    provider_cost_source=provider_cost_source,
-                    message=error_msg,
-                    retryable=False,
-                    category="response_processing",
-                ),
-                latency_ms=latency_ms,
-                approved_prompt_artifact_hash=approved_prompt_artifact_hash,
-                token_usage=usage,
-            )
-            # Telemetry emitted AFTER successful Landscape recording -- keeps
-            # content-extraction failures counted alongside the other error
-            # branches (elspeth-a960d22540).
-            self._emit_telemetry_after_audit(
-                call_status=CallStatus.ERROR,
-                latency_ms=latency_ms,
-                request_data=request_data,
-                request_payload=request_dto,
-                response_data=response_payload.to_dict(),
-                response_payload=response_payload,
-                token_usage=usage if usage.has_data else None,
-            )
-            raise LLMClientError(error_msg, retryable=False) from attr_exc
-
-        if content is None or (isinstance(content, str) and not content.strip()):
-            # An empty completion (null, empty or whitespace-only content) is
-            # unusable. Record the call BEFORE raising, with the SAME
-            # classification the row fails with: the call row must never say
-            # SUCCESS for a completion every provider rejects (#123). Tool
-            # calls are an unsupported response, not an empty completion.
-            response_dto = LLMCallResponse(
-                content="" if content is None else content,
-                model=response_model,
-                pricing_model=pricing_model,
-                provider_cost=provider_cost,
-                provider_cost_source=provider_cost_source,
-                usage=usage,
-                raw_response=raw_response,
-            )
-            empty_error: LLMClientError
-            if finish_reason == "tool_calls":
-                empty_error = UnsupportedResponseError(UNSUPPORTED_TOOL_CALLS_MESSAGE)
-            else:
-                empty_error = classify_empty_completion(finish_reason, refused=_completion_declares_refusal(raw_response))
-            self._record_image_call(
-                messages=messages,
-                llm_call_attempt=llm_call_attempt,
-                call_index=call_index,
-                call_type=CallType.LLM,
-                status=CallStatus.ERROR,
-                request_data=request_dto,
-                response_data=response_dto,
-                error=LLMCallError(
-                    pricing_model=pricing_model,
-                    provider_cost=provider_cost,
-                    provider_cost_source=provider_cost_source,
-                    type=type(empty_error).__name__,
-                    message=str(empty_error),
-                    retryable=False,
-                    category=empty_error.category,
-                ),
-                latency_ms=latency_ms,
-                approved_prompt_artifact_hash=approved_prompt_artifact_hash,
-                token_usage=usage,
-            )
-            # Telemetry emitted AFTER successful Landscape recording — keeps
-            # empty completions counted alongside the other error branches
-            # (elspeth-a960d22540).
-            self._emit_telemetry_after_audit(
-                call_status=CallStatus.ERROR,
-                latency_ms=latency_ms,
-                request_data=request_data,
-                request_payload=request_dto,
-                response_data=response_dto.to_dict(),
-                response_payload=response_dto,
-                token_usage=usage if usage.has_data else None,
-            )
-            raise empty_error
-
-        # Tier 3 boundary: validate content is actually str.
-        # Provider bugs or SDK schema drift could return non-str content
-        # (e.g., list for multi-part, int, dict). Recording non-str as SUCCESS
-        # would violate the response contract and crash downstream .strip() calls.
-        if not isinstance(content, str):
-            error_msg = (
-                f"LLM response content is {type(content).__name__}, expected str. Provider returned malformed data at Tier 3 boundary."
-            )
-            response_payload = RawCallPayload(raw_response)
-            self._record_image_call(
-                messages=messages,
-                llm_call_attempt=llm_call_attempt,
-                call_index=call_index,
-                call_type=CallType.LLM,
-                status=CallStatus.ERROR,
-                request_data=request_dto,
-                response_data=response_payload,
-                error=LLMCallError(
-                    type="MalformedResponseError",
-                    message=error_msg,
-                    pricing_model=pricing_model,
-                    provider_cost=provider_cost,
-                    provider_cost_source=provider_cost_source,
-                    retryable=False,
-                    category="response_processing",
-                ),
-                latency_ms=latency_ms,
-                approved_prompt_artifact_hash=approved_prompt_artifact_hash,
-                token_usage=usage,
-            )
-            # Telemetry emitted AFTER successful Landscape recording — keeps
-            # non-str content failures counted alongside the other error
-            # branches (elspeth-a960d22540). Mirrors the malformed-model branch:
-            # response payload is the raw provider response.
-            self._emit_telemetry_after_audit(
-                call_status=CallStatus.ERROR,
-                latency_ms=latency_ms,
-                request_data=request_data,
-                request_payload=request_dto,
-                response_data=response_payload.to_dict(),
-                response_payload=response_payload,
-                token_usage=usage if usage.has_data else None,
-            )
-            raise LLMClientError(error_msg, retryable=False)
+            content = choices[0].message.content
+            finish_reason = choices[0].finish_reason
+        except AttributeError:
+            raise record_invalid_envelope(_MISSING_ATTRIBUTE) from None
+        if content is not None and type(content) is not str:
+            raise record_invalid_envelope(_INVALID_CONTENT)
 
         response_dto = LLMCallResponse(
-            content=content,
+            content="" if content is None else content,
             model=response_model,
             pricing_model=pricing_model,
             provider_cost=provider_cost,
@@ -1328,37 +1252,23 @@ class AuditedLLMClient(AuditedClientBase):
             usage=usage,
             raw_response=raw_response,
         )
-        response_data = response_dto.to_dict()
+        try:
+            retained_finish = _retained_finish(response_dto)
+        except MalformedResponseError:
+            raise record_invalid_envelope(_INVALID_EVIDENCE) from None
+        if retained_finish != finish_reason:
+            raise record_invalid_envelope(_INVALID_EVIDENCE)
 
-        self._record_image_call(
-            messages=messages,
-            llm_call_attempt=llm_call_attempt,
-            call_index=call_index,
-            call_type=CallType.LLM,
-            status=CallStatus.SUCCESS,
-            request_data=request_dto,
-            response_data=response_dto,
-            latency_ms=latency_ms,
-            approved_prompt_artifact_hash=approved_prompt_artifact_hash,
-            token_usage=usage,
-        )
-
-        # Telemetry emitted AFTER successful Landscape recording
-        usage_snapshot = usage if usage.has_data else None
-        self._emit_telemetry_after_audit(
-            call_status=CallStatus.SUCCESS,
-            latency_ms=latency_ms,
-            request_data=request_data,
-            request_payload=request_dto,
-            response_data=response_data,
-            response_payload=response_dto,
-            token_usage=usage_snapshot,
-        )
-
+        rejection = _completion_rejection(response_dto, retained_finish, completion_check)
+        if rejection is not None:
+            raise record_rejection(rejection, response_dto)
+        verdict_error = completion_error(retained_finish, response_dto, completion_check)
+        call_id = record(response_dto, verdict_error)
         return LLMResponse(
-            content=content,
+            content=response_dto.content,
             model=response_model,
             usage=usage,
             latency_ms=latency_ms,
-            raw_response=raw_response,  # Reuse captured response from audit recording
+            raw_response=response_dto.raw_response,
+            call_id=call_id,
         )

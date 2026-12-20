@@ -37,6 +37,17 @@ from typing import Any, Literal, Protocol, cast, get_args, runtime_checkable
 from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource
 from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields, require_int
 from elspeth.contracts.http_policy import HTTP_FAILURE_CODES, HTTPFailureCode
+from elspeth.contracts.malformed_response import (
+    CAUSE_TOKEN,
+    HTTP_BODY_POLICY_CODES,
+    MalformedResponseError,
+    MalformedResponseReason,
+    ResponseReason,
+    ResponseRefusedError,
+    ServiceReportedFailureError,
+    ServiceReportedFailureReason,
+    response_error_type,
+)
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.contracts.token_usage import TokenUsage
 
@@ -739,6 +750,9 @@ class HTTPRedirectReplayHop:
         return {"request": self.request.to_dict(), "response": self.response.to_dict()}
 
 
+_CLASSIFIED_HTTP_ERRORS = frozenset((MalformedResponseError.__name__, ResponseRefusedError.__name__, ServiceReportedFailureError.__name__))
+
+
 @dataclass(frozen=True, slots=True)
 class HTTPCallError:
     """Audit record for an HTTP error.
@@ -753,11 +767,35 @@ class HTTPCallError:
     refusal_category: str | None = None
     wait_budget_seconds: float | None = None
     request_sent: bool | None = None
+    reason: ResponseReason | None = None
+    cause: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.type, "HTTPCallError.type")
         _require_non_empty_str(self.message, "HTTPCallError.message")
         _require_http_status_code(self.status_code, "status_code", optional=True)
+        if self.type == "HTTPPolicyError" and self.message not in HTTP_FAILURE_CODES:
+            raise ValueError("HTTP policy error requires a closed failure code")
+        # The transport carrier is never the audit classification. A response
+        # failure identifies its owner even when no downstream parser ran.
+        if (
+            self.type == "HTTPResponseBodyRefused"
+            or (self.type == "HTTPPolicyError" and self.message in HTTP_BODY_POLICY_CODES.values())
+            or (self.type in _CLASSIFIED_HTTP_ERRORS and (self.reason is None or self.reason is MalformedResponseReason.CLASSIFIER_FAILED))
+        ):
+            raise ValueError("HTTP response failure requires a classified reason")
+        if (
+            self.reason is not None
+            and self.reason is not MalformedResponseReason.CLASSIFIER_FAILED
+            and self.type != response_error_type(self.reason)
+        ):
+            raise ValueError("invalid HTTP response classification")
+        if self.cause is not None and (
+            not isinstance(self.reason, ServiceReportedFailureReason)
+            or type(self.cause) is not str
+            or CAUSE_TOKEN.fullmatch(self.cause) is None
+        ):
+            raise ValueError("invalid HTTP service cause")
         if self.request_sent is True and self.refusal_category is None and self.wait_budget_seconds is None:
             return
         if (self.refusal_category is not None or self.wait_budget_seconds is not None or self.request_sent is not None) and (
@@ -780,6 +818,10 @@ class HTTPCallError:
         }
         if self.status_code is not None:
             d["status_code"] = self.status_code
+        if self.reason is not None:
+            d["reason"] = self.reason.value
+        if self.cause is not None:
+            d["cause"] = self.cause
         if self.refusal_category is not None:
             d["refusal_category"] = self.refusal_category
             d["wait_budget_seconds"] = self.wait_budget_seconds

@@ -16,7 +16,9 @@ import respx
 from elspeth.contracts.call_mode import ArchivedCallRequestEvidence, CallModeSession, ReplayCallEvidence, ReplaySSRFRequest
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallStatus, CallType, RunMode
+from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedReason
 from elspeth.contracts.scheduler import TokenWorkItem
+from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE
 from elspeth.plugins.infrastructure.clients.retrieval.azure_search import (
     AzureSearchProvider,
     AzureSearchProviderConfig,
@@ -194,7 +196,7 @@ class TestAzureSearchProviderSearch:
                 {"@search.score": 3.0, "content": "Result 2", "id": "doc2"},
             ]
         }
-        with patch.object(provider, "_execute_search", return_value=mock_response):
+        with patch.object(provider, "_execute_search", return_value=provider._parse_response(mock_response, min_score=0.0)):
             chunks = provider.search(
                 "test query",
                 top_k=5,
@@ -216,7 +218,7 @@ class TestAzureSearchProviderSearch:
                 {"@search.score": 2.0, "content": "Low", "id": "doc2"},
             ]
         }
-        with patch.object(provider, "_execute_search", return_value=mock_response):
+        with patch.object(provider, "_execute_search", return_value=provider._parse_response(mock_response, min_score=0.5)) as execute:
             chunks = provider.search(
                 "test",
                 top_k=5,
@@ -227,6 +229,7 @@ class TestAzureSearchProviderSearch:
             )
         assert len(chunks) == 1
         assert chunks[0].content == "High"
+        assert execute.call_args.kwargs["min_score"] == 0.5
 
     def test_malformed_json_raises_retrieval_error(self):
         provider = self._make_provider()
@@ -303,19 +306,19 @@ class TestScoreNormalization:
         )
         assert provider._normalize_score(2.0) == pytest.approx(0.5)
 
-    def test_nan_score_raises_retrieval_error(self):
+    def test_nan_score_is_malformed(self):
         provider = self._make_provider("keyword")
-        with pytest.raises(RetrievalError, match="non-finite"):
+        with pytest.raises(MalformedResponseError, match="non-finite"):
             provider._normalize_score(float("nan"))
 
-    def test_infinity_score_raises_retrieval_error(self):
+    def test_infinity_score_is_malformed(self):
         provider = self._make_provider("keyword")
-        with pytest.raises(RetrievalError, match="non-finite"):
+        with pytest.raises(MalformedResponseError, match="non-finite"):
             provider._normalize_score(float("inf"))
 
-    def test_negative_infinity_raises_retrieval_error(self):
+    def test_negative_infinity_score_is_malformed(self):
         provider = self._make_provider("keyword")
-        with pytest.raises(RetrievalError, match="non-finite"):
+        with pytest.raises(MalformedResponseError, match="non-finite"):
             provider._normalize_score(float("-inf"))
 
 
@@ -381,7 +384,7 @@ class TestParseResponse:
 
     def test_missing_value_key_raises(self):
         provider = self._make_provider()
-        with pytest.raises(RetrievalError, match="missing 'value'"):
+        with pytest.raises(MalformedResponseError, match="missing 'value'"):
             provider._parse_response({}, min_score=0.0)
 
     def test_skips_items_without_score(self):
@@ -462,14 +465,14 @@ class TestParseResponse:
         ],
     )
     def test_non_list_value_raises(self, bad_value, desc):
-        """Tier 3: top-level 'value' present but not an array → RetrievalError, not AttributeError.
+        """Tier 3: top-level 'value' present but not an array is malformed.
 
         Regression for elspeth-1b138841d3: a non-array 'value' (object/string)
         previously iterated into `item.get(...)` and raised raw AttributeError,
         bypassing the transform's RetrievalError handling.
         """
         provider = self._make_provider()
-        with pytest.raises(RetrievalError, match="must be an array"):
+        with pytest.raises(MalformedResponseError, match="must be an array"):
             provider._parse_response({"value": bad_value}, min_score=0.0)
 
     def test_non_dict_array_members_skipped_at_tier3_boundary(self):
@@ -510,13 +513,13 @@ class TestExecuteSearchHTTP:
         with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]):
             yield
 
-    def _make_provider(self) -> AzureSearchProvider:
+    def _make_provider(self, execution: _FakeExecutionRecorder | None = None) -> AzureSearchProvider:
         config = AzureSearchProviderConfig(
             endpoint="https://test.search.windows.net",
             index="test-index",
             api_key="test-key",
         )
-        execution = _FakeExecutionRecorder()
+        execution = execution if execution is not None else _FakeExecutionRecorder()
         telemetry_emit = _TelemetrySink()
         return AzureSearchProvider(
             config=config,
@@ -524,6 +527,172 @@ class TestExecuteSearchHTTP:
             run_id="run-1",
             telemetry_emit=telemetry_emit,
         )
+
+    @pytest.mark.parametrize(
+        ("body", "reason", "expected_ids"),
+        [
+            pytest.param("plain text", "json.invalid", [], id="invalid-json"),
+            pytest.param("[]", "search.invalid_results", [], id="non-object"),
+            pytest.param("{}", "search.invalid_results", [], id="missing-value"),
+            pytest.param('{"value":{}}', "search.invalid_results", [], id="non-list-value"),
+            pytest.param('{"value":[{"@search.score":5,"content":"first","id":"doc1"}]}', None, ["doc1"], id="usable"),
+            pytest.param('{"value":[false,{"@search.score":5,"content":"first","id":"doc1"}]}', None, ["doc1"], id="mixed"),
+            pytest.param(
+                '{"value":[{"@search.score":5,"content":"first","@search.documentId":""}]}', "search.invalid_chunk", [], id="empty-id"
+            ),
+            pytest.param(
+                json.dumps({"value": [{"@search.score": 10**309, "content": "first", "id": "doc1"}]}),
+                "search.non_finite_score",
+                [],
+                id="overflow-score",
+            ),
+        ],
+    )
+    @respx.mock
+    def test_search_audits_response_envelope(self, body: str, reason: str | None, expected_ids: list[str]) -> None:
+        execution = _FakeExecutionRecorder()
+        provider = self._make_provider(execution)
+        respx.post(self.PINNED_SEARCH_URL).respond(200, text=body, headers={"content-type": "application/json"})
+
+        def search() -> list[RetrievalChunk]:
+            return provider.search("test", 5, 0.0, state_id="s1", token_id=None, **mock_item_audit_authority())
+
+        try:
+            if reason is None:
+                assert [chunk.source_id for chunk in search()] == expected_ids
+                if body.startswith('{"value":[false,'):
+                    assert provider.last_skipped_count == 1
+                    assert provider.last_skipped_reasons == [{"reason": "invalid_item_type", "type": "bool"}]
+            else:
+                with pytest.raises(RetrievalError) as caught:
+                    search()
+                assert caught.value.retryable is False
+        finally:
+            provider.close()
+        [call] = execution.recorded_calls
+        assert call["status"] is (CallStatus.SUCCESS if reason is None else CallStatus.ERROR)
+        if reason is not None:
+            assert call["error"].type == "MalformedResponseError"
+            assert call["error"].to_dict()["reason"] == reason
+            assert call["error"].status_code == 200
+
+    @pytest.mark.parametrize(
+        ("media", "encoding", "reason"),
+        [
+            (b"application/json; x=\xe9; charset=iso-8859-1", "latin-1", "media_type.invalid"),
+            (b"application/json; x=\xe9; charset=utf-16", "utf-8", "media_type.invalid"),
+            (b"application/json; charset=utf-16", "utf-8", "charset_not_allowed"),
+            (b'application/json; x="\xff";', "utf-8", None),
+            (b"application/\xff", "utf-8", "media_type.invalid"),
+            (b"application/json; charset=utf-8", "latin-1", "content.invalid"),
+            (b"application/json; charset", "utf-8", "media_type.invalid"),
+            (b"application/json; charset=utf-8;", "utf-8", None),
+            (b'application/json; x="a;b"; charset="utf-8"', "utf-8", None),
+        ],
+    )
+    @respx.mock
+    def test_search_charset(self, media: bytes, encoding: str, reason: str | None) -> None:
+        execution = _FakeExecutionRecorder()
+        provider = self._make_provider(execution)
+        body = '{"value":[{"@search.score":5,"content":"café","id":"doc1"}]}'.encode(encoding)
+        respx.post(self.PINNED_SEARCH_URL).mock(return_value=httpx.Response(200, content=body, headers=[(b"content-type", media)]))
+        try:
+            with patch.object(provider, "_parse_response", wraps=provider._parse_response) as emit:
+                if reason is None:
+                    chunks = provider.search("test", 5, 0.0, state_id="s1", token_id=None, **mock_item_audit_authority())
+                    assert [chunk.content for chunk in chunks] == ["café"]
+                else:
+                    with pytest.raises(RetrievalError):
+                        provider.search("test", 5, 0.0, state_id="s1", token_id=None, **mock_item_audit_authority())
+                    emit.assert_not_called()
+        finally:
+            provider.close()
+        [call] = execution.recorded_calls
+        assert call["status"] is (CallStatus.SUCCESS if reason is None else CallStatus.ERROR)
+        if reason:
+            assert call["error"].reason.value == reason
+        payload = call["response_data"]
+        assert payload.headers["content-type"] == (media.decode() if media.isascii() else NOT_RETAINED_NON_ASCII_HEADER_VALUE)
+        if not media.isascii():
+            assert payload.transport is None
+        # A valid quoted parameter may contain non-ASCII bytes. It changes
+        # header retention, while the JSON remains readable in the audit.
+        if reason is None:
+            assert payload.to_dict()["body"] == json.loads(body)
+        elif reason == "media_type.invalid":
+            assert payload.body == {"_binary": base64.b64encode(body).decode("ascii")}
+        else:
+            assert payload.body == {"_json_parse_failed": True, "_error": reason}
+
+    @pytest.mark.parametrize(
+        ("body", "reason"),
+        [
+            pytest.param(b"{", MalformedResponseReason.INVALID_JSON, id="syntax"),
+            pytest.param(b'{"value":[],"value":[]}', ResponseRefusedReason.JSON_LIMIT, id="duplicate"),
+            pytest.param(b"1" * 5000, ResponseRefusedReason.JSON_LIMIT, id="integer"),
+            pytest.param(b"[" * 1100 + b"]" * 1100, ResponseRefusedReason.JSON_LIMIT, id="depth"),
+            pytest.param(
+                b'{"value":[{"@search.score":1e999,"content":"first","id":"doc1"}]}', ResponseRefusedReason.JSON_LIMIT, id="overflow"
+            ),
+            pytest.param('{"value":[]}'.encode("utf-16"), MalformedResponseReason.CONTENT_INVALID, id="encoding"),
+        ],
+    )
+    @respx.mock
+    def test_search_records_body_error_owner(self, body: bytes, reason: ResponseRefusedReason | MalformedResponseReason) -> None:
+        execution = _FakeExecutionRecorder()
+        provider = self._make_provider(execution)
+        media = "application/json; charset=utf-16" if body.startswith((b"\xff\xfe", b"\xfe\xff")) else "application/json"
+        respx.post(self.PINNED_SEARCH_URL).respond(200, content=body, headers={"content-type": media})
+        try:
+            with pytest.raises(RetrievalError) as caught:
+                provider.search("test", 5, 0.0, state_id="s1", token_id=None, **mock_item_audit_authority())
+            assert not caught.value.retryable
+        finally:
+            provider.close()
+        [call] = execution.recorded_calls
+        assert call["status"] is CallStatus.ERROR and call["error"].status_code == 200
+        assert call["error"].reason is reason
+        assert call["error"].to_dict()["reason"] == reason.value
+        assert call["error"].type == ("ResponseRefusedError" if isinstance(reason, ResponseRefusedReason) else "MalformedResponseError")
+
+    @pytest.mark.parametrize("readiness", [False, True])
+    @respx.mock
+    def test_body_refusal_is_permanent(self, readiness: bool) -> None:
+        execution = _FakeExecutionRecorder()
+        provider = self._make_provider(execution)
+        route = respx.get(host="93.184.216.34") if readiness else respx.post(self.PINNED_SEARCH_URL)
+        route.respond(200, content=b"42" if readiness else b'{"value":[]}', headers={"content-encoding": "unsupported"})
+        try:
+            with pytest.raises(RetrievalError) as caught:
+                if readiness:
+                    provider.runtime_preflight(operation_id="op-1", coordination_token=mock_audit_authority()["coordination_token"])
+                else:
+                    provider.search("test", 5, 0.0, state_id="s1", token_id=None, **mock_item_audit_authority())
+            assert not caught.value.retryable
+            assert caught.value.status_code == 200
+        finally:
+            provider.close()
+        [call] = execution.recorded_calls
+        assert call["status"] is CallStatus.ERROR
+        assert call["error"].reason is ResponseRefusedReason.CONTENT_CODING_NOT_SUPPORTED
+
+    @pytest.mark.parametrize("status", [301, 302, 304])
+    @respx.mock
+    def test_search_refuses_non_success_body(self, status: int) -> None:
+        execution = _FakeExecutionRecorder()
+        provider = self._make_provider(execution)
+        respx.post(self.PINNED_SEARCH_URL).respond(status, json={"value": [{"@search.score": 5, "content": "first", "id": "doc1"}]})
+        try:
+            with pytest.raises(RetrievalError) as caught:
+                provider.search("test", 5, 0.0, state_id="s1", token_id=None, **mock_item_audit_authority())
+            assert caught.value.status_code == status
+            assert not caught.value.retryable
+        finally:
+            provider.close()
+        [call] = execution.recorded_calls
+        assert call["status"] is CallStatus.ERROR
+        assert call["error"].status_code == status
+        assert call["error"].type == "HTTPError"
 
     def _make_managed_identity_provider(self) -> AzureSearchProvider:
         config = AzureSearchProviderConfig(
@@ -583,7 +752,7 @@ class TestExecuteSearchHTTP:
             respx.post(self.PINNED_SEARCH_URL).respond(status_code=status_code, json={"error": "Auth failed"})
 
             with pytest.raises(RetrievalError) as exc_info:
-                provider._execute_search("test query", top_k=5, **mock_item_audit_authority(), state_id="s1", token_id=None)
+                provider.search("test query", top_k=5, min_score=0.0, **mock_item_audit_authority(), state_id="s1", token_id=None)
 
             assert not exc_info.value.retryable
             assert exc_info.value.status_code == status_code
@@ -597,7 +766,7 @@ class TestExecuteSearchHTTP:
             respx.post(self.PINNED_SEARCH_URL).respond(status_code=429, json={"error": "Rate limited"})
 
             with pytest.raises(RetrievalError) as exc_info:
-                provider._execute_search("test query", top_k=5, **mock_item_audit_authority(), state_id="s1", token_id=None)
+                provider.search("test query", top_k=5, min_score=0.0, **mock_item_audit_authority(), state_id="s1", token_id=None)
 
             assert exc_info.value.retryable
             assert exc_info.value.status_code == 429
@@ -611,13 +780,13 @@ class TestExecuteSearchHTTP:
             respx.post(self.PINNED_SEARCH_URL).respond(status_code=500, json={"error": "Internal Server Error"})
 
             with pytest.raises(RetrievalError) as exc_info:
-                provider._execute_search("test query", top_k=5, **mock_item_audit_authority(), state_id="s1", token_id=None)
+                provider.search("test query", top_k=5, min_score=0.0, **mock_item_audit_authority(), state_id="s1", token_id=None)
 
             assert exc_info.value.retryable
             assert exc_info.value.status_code == 500
 
-    def test_200_valid_json_returns_parsed_dict(self) -> None:
-        """HTTP 200 with valid JSON returns the parsed response dict."""
+    def test_200_valid_json_returns_admitted_chunks(self) -> None:
+        """HTTP 200 with valid JSON returns the admitted chunks."""
 
         provider = self._make_provider()
         response_body = {
@@ -629,9 +798,9 @@ class TestExecuteSearchHTTP:
         with respx.mock:
             respx.post(self.PINNED_SEARCH_URL).respond(status_code=200, json=response_body)
 
-            result = provider._execute_search("test query", top_k=5, **mock_item_audit_authority(), state_id="s1", token_id="t1")
+            result = provider.search("test query", top_k=5, min_score=0.0, **mock_item_audit_authority(), state_id="s1", token_id="t1")
 
-        assert result == response_body
+        assert [(chunk.source_id, chunk.content) for chunk in result] == [("doc1", "Result 1")]
 
     def test_execute_search_managed_identity_sends_bearer_token(self) -> None:
         provider = self._make_managed_identity_provider()
@@ -648,9 +817,9 @@ class TestExecuteSearchHTTP:
         ):
             route = respx.post(self.PINNED_SEARCH_URL).mock(return_value=httpx.Response(200, json=response_body))
 
-            result = provider._execute_search("test query", top_k=5, **mock_item_audit_authority(), state_id="s1", token_id="t1")
+            result = provider.search("test query", top_k=5, min_score=0.0, **mock_item_audit_authority(), state_id="s1", token_id="t1")
 
-        assert result == response_body
+        assert [chunk.source_id for chunk in result] == ["doc1"]
         assert credential.scopes == [("https://search.azure.com/.default",)]
         assert route.calls.last is not None
         request_headers = route.calls.last.request.headers
@@ -671,7 +840,7 @@ class TestExecuteSearchHTTP:
             route = respx.post(self.PINNED_SEARCH_URL).mock(return_value=httpx.Response(200, json={"value": []}))
 
             with pytest.raises(RetrievalError, match="Azure managed identity token acquisition failed") as exc_info:
-                provider._execute_search("test query", top_k=5, **mock_item_audit_authority(), state_id="s1", token_id="t1")
+                provider.search("test query", top_k=5, min_score=0.0, **mock_item_audit_authority(), state_id="s1", token_id="t1")
 
         assert not exc_info.value.retryable
         assert exc_info.value.__cause__ is auth_error
@@ -692,8 +861,8 @@ class TestExecuteSearchHTTP:
         ):
             respx.post(self.PINNED_SEARCH_URL).mock(return_value=httpx.Response(200, json=response_body))
 
-            provider._execute_search("first query", top_k=5, **mock_item_audit_authority(), state_id="s1", token_id="t1")
-            provider._execute_search("second query", top_k=5, **mock_item_audit_authority(), state_id="s2", token_id="t2")
+            provider.search("first query", top_k=5, min_score=0.0, **mock_item_audit_authority(), state_id="s1", token_id="t1")
+            provider.search("second query", top_k=5, min_score=0.0, **mock_item_audit_authority(), state_id="s2", token_id="t2")
             provider.close()
 
         credential_cls.assert_called_once_with()
@@ -722,9 +891,9 @@ class TestExecuteSearchHTTP:
         ):
             respx.post(self.PINNED_SEARCH_URL).respond(status_code=200, json=response_body)
 
-            result = provider._execute_search("test query", top_k=5, **authority, state_id="state-99", token_id="token-99")
+            result = provider.search("test query", top_k=5, min_score=0.0, **authority, state_id="state-99", token_id="token-99")
 
-        assert result == response_body
+        assert [chunk.source_id for chunk in result] == ["doc1"]
         update_context.assert_called_once_with("state-99", "token-99", **authority)
 
     def test_execute_search_uses_ssrf_pinned_post_connection(self) -> None:
@@ -742,9 +911,9 @@ class TestExecuteSearchHTTP:
             ip_route = respx.post(self.PINNED_SEARCH_URL).mock(return_value=httpx.Response(200, json=response_body))
             hostname_route = respx.post(self.SEARCH_URL).mock(return_value=httpx.Response(200, json={"value": []}))
 
-            result = provider._execute_search("test query", top_k=5, **mock_item_audit_authority(), state_id="s1", token_id=None)
+            result = provider.search("test query", top_k=5, min_score=0.0, **mock_item_audit_authority(), state_id="s1", token_id=None)
 
-        assert result == response_body
+        assert [chunk.source_id for chunk in result] == ["doc1"]
         assert ip_route.called, "Search POST must connect to the validated pinned IP"
         assert not hostname_route.called, "Search POST must not re-resolve/request the hostname URL"
 
@@ -756,7 +925,7 @@ class TestExecuteSearchHTTP:
             patch.object(provider._http_client, "request_ssrf_safe") as mock_request,
             pytest.raises(RetrievalError, match="blocked by SSRF validation") as exc_info,
         ):
-            provider._execute_search("test query", top_k=5, **mock_item_audit_authority(), state_id="s1", token_id=None)
+            provider.search("test query", top_k=5, min_score=0.0, **mock_item_audit_authority(), state_id="s1", token_id=None)
 
         assert not exc_info.value.retryable
         mock_request.assert_not_called()
@@ -776,7 +945,7 @@ class TestExecuteSearchHTTP:
             respx.post(self.PINNED_SEARCH_URL).mock(side_effect=transport_error)
 
             with pytest.raises(RetrievalError, match="Search request failed") as exc_info:
-                provider._execute_search("test query", top_k=5, **mock_item_audit_authority(), state_id="s1", token_id=None)
+                provider.search("test query", top_k=5, min_score=0.0, **mock_item_audit_authority(), state_id="s1", token_id=None)
 
         assert exc_info.value.retryable
         assert exc_info.value.__cause__ is transport_error
@@ -817,7 +986,7 @@ class TestExecuteSearchHTTP:
             )
 
             with pytest.raises(RetrievalError, match="Malformed JSON") as exc_info:
-                provider._execute_search("test query", top_k=5, **mock_item_audit_authority(), state_id="s1", token_id=None)
+                provider.search("test query", top_k=5, min_score=0.0, **mock_item_audit_authority(), state_id="s1", token_id=None)
 
             assert not exc_info.value.retryable
 
@@ -1020,6 +1189,16 @@ class TestRuntimePreflightProbe:
             with pytest.raises(RetrievalError) as exc_info:
                 self._probe(provider)
         assert exc_info.value.retryable is retryable
+        assert exc_info.value.status_code == status
+
+    @pytest.mark.parametrize("status", [301, 302, 304])
+    def test_probe_refuses_non_success_count(self, status: int) -> None:
+        provider = _provider()
+        with patch("socket.getaddrinfo", return_value=self._PUBLIC), respx.mock:
+            respx.get(host="93.184.216.34").respond(status_code=status, text="5")
+            with pytest.raises(RetrievalError, match=f"HTTP {status}") as exc_info:
+                self._probe(provider)
+        assert exc_info.value.retryable is False
         assert exc_info.value.status_code == status
 
     def test_probe_missing_index_is_reachable_with_unknown_count(self) -> None:

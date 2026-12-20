@@ -52,7 +52,7 @@ from elspeth.engine.orchestrator.preflight import (
     require_sink_effect_admission,
     validate_pipeline_sink_effect_capabilities,
 )
-from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, ResponseParse
 from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_members
 from tests.unit.engine.test_sink_effect_executor import _CumulativeObservableSink, _CumulativeTarget, _execution_request
@@ -187,6 +187,7 @@ class _GuardedPost(SinkEffectHTTPPost):
             status_code=200,
             content_type="application/json",
             body=b"{}",
+            parsed=request.parse_response(b"{}"),
             call_id="controlled-call",
             request_ref="a" * 64,
             response_ref="b" * 64,
@@ -233,10 +234,10 @@ class _HTTPMemberSink(_CumulativeObservableSink, MemberSinkEffectCapability, HTT
             # The same effect lease remains valid while a new member callback
             # runs; the earlier callback's authority must nevertheless be dead.
             with pytest.raises(FrameworkBugError, match="authority was revoked"):
-                self.posts[-1].post_json(SinkEffectHTTPPostRequest({"retained": True}))
+                self.posts[-1].post_json(SinkEffectHTTPPostRequest({"retained": True}, parse_response=bytes))
             self.revoked_during_next_callback += 1
         self.posts.append(ctx.http_post)
-        ctx.http_post.post_json(SinkEffectHTTPPostRequest({"action": action}))
+        ctx.http_post.post_json(SinkEffectHTTPPostRequest({"action": action}, parse_response=bytes))
         if self.fail_action == action:
             raise RuntimeError("controlled callback failure")
 
@@ -294,7 +295,7 @@ def test_each_durable_member_attempt_gets_fresh_transport_and_revokes_previous_a
         ]
         for post in http_factory.posts:
             with pytest.raises(FrameworkBugError, match="authority was revoked"):
-                post.post_json(SinkEffectHTTPPostRequest({"retained": True}))
+                post.post_json(SinkEffectHTTPPostRequest({"retained": True}, parse_response=bytes))
         assert [post.sends for post in http_factory.posts] == [1, 1, 1, 1]
     finally:
         db.close()
@@ -319,7 +320,7 @@ def test_callback_failure_revokes_capability_and_marks_durable_attempt_response_
         post = http_factory.posts[-1]
         assert post.sends == 1
         with pytest.raises(FrameworkBugError, match="authority was revoked"):
-            post.post_json(SinkEffectHTTPPostRequest({"retained": True}))
+            post.post_json(SinkEffectHTTPPostRequest({"retained": True}, parse_response=bytes))
         assert post.sends == 1
     finally:
         db.close()
@@ -491,9 +492,11 @@ class _AuditedPost(SinkEffectHTTPPost):
                 max_response_body_bytes=1024,
             )
         ) as client:
+            parse = ResponseParse(lambda candidate: request.parse_response(candidate.content))
             response, _, call = client.request_ssrf_safe(
                 "POST",
                 target,
+                response_classifier=parse.classify,
                 json=deep_thaw(request.json_body),
                 before_send=self.context.before_send,
             )
@@ -504,6 +507,7 @@ class _AuditedPost(SinkEffectHTTPPost):
             status_code=response.status_code,
             content_type=response.headers["content-type"],
             body=response.content,
+            parsed=parse(response),
             call_id=call.call_id,
             request_ref=call.request_ref,
             response_ref=call.response_ref,

@@ -117,8 +117,12 @@ safe by assumption. A refusal identifies the unsupported capability and
 performs no live provider or sink effect.
 
 Remote Key Vault resolution, dependency runs, collection probes,
-commencement gates, audit export, remote telemetry, and concurrency above one
-are currently refused for both non-live modes. An admitted built-in adapter
+commencement gates, audit export, and remote telemetry are currently refused
+for both non-live modes. Both require `concurrency.max_workers: 1`. An LLM
+transform with two or more queries must also use an effective `pool_size` of
+one. Concurrent query transports and completions share the same row's call
+indices and can interleave differently on each run. Admission rejects these
+configurations before provider preflight. An admitted built-in adapter
 may still refuse an older source run whose audit lacks the transport bytes,
 error category, renderer receipt, or unambiguous parent identity it needs.
 

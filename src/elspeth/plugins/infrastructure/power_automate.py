@@ -7,6 +7,7 @@ source applies its ordinary row validation policy.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Mapping
@@ -29,7 +30,7 @@ from pydantic import (
 
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.identifiers import validate_field_names
-from elspeth.contracts.json_parser import check_json_depth, parse_json_strict
+from elspeth.contracts.json_parser import DuplicateJSONKeyError, _reject_duplicate_keys, check_json_depth
 from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.secrets import is_deferred_secret_value
@@ -90,6 +91,10 @@ class PowerAutomateProtocolError(ValueError):
     def __init__(self, code: PowerAutomateErrorCode) -> None:
         super().__init__(code)
         self.code = code
+
+
+class PowerAutomateJSONLimitError(PowerAutomateProtocolError):
+    """A local JSON limit with the flow's existing diagnostic code."""
 
 
 def _bounded_identifier(value: object, limit: int) -> str:
@@ -260,11 +265,11 @@ class _PowerAutomateOptions(DataPluginConfig):
 
 
 def _check_json_depth(text: str) -> None:
-    """Resource bound before decoding; JSON grammar remains the shared parser's job."""
+    """Bound nesting before the JSON decoder validates the grammar."""
     try:
         check_json_depth(text, max_depth=MAX_JSON_DEPTH)
     except ValueError:
-        raise PowerAutomateProtocolError("depth_exceeded") from None
+        raise PowerAutomateJSONLimitError("depth_exceeded") from None
 
 
 def _query_has_credentials(value: JsonValue) -> bool:
@@ -468,21 +473,30 @@ class PowerAutomateRejected:
 PowerAutomateEffectResponse = PowerAutomateApplied | PowerAutomateNotApplied | PowerAutomateUnknown | PowerAutomateRejected
 
 
+def _reject_json_constant(_constant: str) -> None:
+    raise PowerAutomateProtocolError("non_finite")
+
+
 def _parse_envelope(body: bytes) -> dict[str, JsonValue]:
     try:
         text = body.decode("utf-8")
     except UnicodeDecodeError:
         raise PowerAutomateProtocolError("invalid_encoding") from None
     _check_json_depth(text)
-    parsed, error = parse_json_strict(text)
-    if error is not None:
-        if error.startswith("Duplicate JSON key:"):
-            raise PowerAutomateProtocolError("duplicate_key")
-        if error.startswith("JSON contains non-finite value:"):
-            raise PowerAutomateProtocolError("non_finite")
-        raise PowerAutomateProtocolError("invalid_json")
+    try:
+        parsed = json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_json_constant)
+    except PowerAutomateProtocolError:
+        raise
+    except DuplicateJSONKeyError:
+        raise PowerAutomateJSONLimitError("duplicate_key") from None
+    except json.JSONDecodeError:
+        raise PowerAutomateProtocolError("invalid_json") from None
+    except (ValueError, RecursionError):
+        # The decoder's integer-digit and recursion limits are local policy.
+        raise PowerAutomateJSONLimitError("invalid_json") from None
     if contains_non_finite(parsed):
-        raise PowerAutomateProtocolError("non_finite")
+        # Non-JSON constants were rejected above. This is a numeric overflow.
+        raise PowerAutomateJSONLimitError("non_finite")
     if not isinstance(parsed, dict):
         raise PowerAutomateProtocolError("invalid_envelope")
     if "protocol" not in parsed or parsed["protocol"] != PROTOCOL:

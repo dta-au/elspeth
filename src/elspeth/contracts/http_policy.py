@@ -9,13 +9,14 @@ class HTTPAuditPolicy(Enum):
     POWER_AUTOMATE_V1 = "power_automate_v1"
 
 
+# Failures of HTTP delivery. JSON parse diagnostics such as depth_exceeded
+# belong to the retained body and the service adapter after delivery.
 HTTPFailureCode = Literal[
     "transport_failed",
     "deadline_exceeded",
     "response_too_large",
     "invalid_encoding",
     "invalid_json",
-    "depth_exceeded",
     "authority_refused",
 ]
 HTTP_FAILURE_CODES: frozenset[str] = frozenset(get_args(HTTPFailureCode))

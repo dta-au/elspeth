@@ -159,33 +159,19 @@ def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
     # row enters as Tier 2 (pipeline data - trust the schema)
     customer_id = row["customer_id"]  # Direct access OK - it's Tier 2
 
-    # External call creates Tier 3 boundary
-    try:
-        llm_response = self._llm_client.query(prompt)  # EXTERNAL DATA - zero trust
-    except Exception as e:
-        return TransformResult.error({"reason": "llm_call_failed", "error": str(e)})
-
-    # IMMEDIATELY validate at the boundary - don't let "their data" travel
+    # The client checks for a declared refusal or filter before parsing.
+    llm_response = self._llm_client.query(prompt)
+    call_id = llm_response.call_id
     try:
         parsed = json.loads(llm_response.content)
     except json.JSONDecodeError:
-        return TransformResult.error({"reason": "invalid_json", "raw": llm_response.content[:200]})
-
-    # Validate structure type IMMEDIATELY
+        raise MalformedGenerationError("json_parse_failed", call_id=call_id) from None
     if not isinstance(parsed, dict):
-        return TransformResult.error({
-            "reason": "invalid_json_type",
-            "expected": "object",
-            "actual": type(parsed).__name__
-        })
-
-    # Validate required fields exist
+        raise MalformedGenerationError("invalid_json_type", call_id=call_id)
     if "category" not in parsed:
-        return TransformResult.error({
-            "reason": "missing_field",
-            "field": "category",
-            "received_keys": list(parsed.keys())
-        })
+        raise MalformedGenerationError("missing_output_field", call_id=call_id)
+    if not isinstance(parsed["category"], str):
+        raise MalformedGenerationError("field_type_mismatch", call_id=call_id)
 
     # NOW it's our data (Tier 2) - add to row and continue
     output = row.to_dict()
@@ -217,57 +203,43 @@ def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
 
 ### Real Example from LLMTransform (Multi-Query Strategy)
 
-This is the correct pattern as implemented in production, in
-`MultiQueryStrategy._execute_one_query`
-(`src/elspeth/plugins/transforms/llm/transform.py`):
+An LLM reply crosses a Tier 3 boundary. A declared refusal or content filter ends
+the query even if the provider supplies text. An unknown finish reason also stops
+the query. A `length` finish warrants another request only when the query declares
+`output_fields`, including when the reply is empty. Unexplained empty content,
+unexpected tool calls and malformed provider envelopes warrant another request.
+
+Both transform strategies use `extract_structured_fields` in
+`src/elspeth/plugins/transforms/llm/validation.py`. It rejects invalid JSON,
+non-object values, missing fields and field type mismatches immediately.
+The caller decides how to act on that verdict. The LLM source retains its own
+validation policy. Here is the multi-query transform's decision in simplified form.
 
 ```python
-# External call (Tier 3 boundary created)
-try:
-    result = provider.execute_query(messages, model=self.model, ...)
-except ContextLengthError as e:
-    return TransformResult.error({"reason": "context_length_exceeded", ...}, retryable=False)
-except LLMClientError as e:
-    if e.retryable:
-        raise  # Pool catches with AIMD; sequential catches and returns error
-    return TransformResult.error({"reason": "multi_query_failed", ...}, retryable=False)
-
-# Normalize the envelope the model actually returned
 content = strip_markdown_fences(result.content)
+extracted, error = extract_structured_fields(content, spec.output_fields)
+if error is not None:
+    error["query_name"] = spec.name
+    error["query_index"] = query_idx
+    raise MalformedGenerationError(error["reason"], details=error, call_id=result.call_id)
 
-# IMMEDIATE validation at boundary - parse and type-check in one step
-extracted, extraction_error = extract_structured_fields(content, spec.output_fields)
-if extraction_error is not None:
-    extraction_error["query_name"] = spec.name
-    extraction_error["query_index"] = query_idx
-    return TransformResult.error(extraction_error, retryable=False)
-
-# NOW safe to use - it's validated Tier 2 data
+# Only validated values enter the row as Tier 2 data.
 for suffix, value in extracted.items():
-    partial[f"{spec.name}_{suffix}"] = value  # No defensive .get() needed
+    partial[spec.structured_field_name(suffix)] = value
 ```
 
-The parse and the structure check live in the shared boundary helper
-`extract_structured_fields` (`src/elspeth/plugins/transforms/llm/validation.py`),
-so single-prompt mode, multi-query mode, and the LLM source all reject the same
-malformed payloads the same way:
+The processor retries a single query. Sequential and pooled multi-query loops
+repeat just the affected query and retain completed siblings. Each query has at
+most `retry.max_attempts` attempts for malformed replies, including the first.
+The existing time limit can stop retries sooner. A malformed reply causes no
+capacity backoff. Prose alone does not establish a refusal. If it fails the
+declared contract, the same limits apply.
 
-```python
-try:
-    parsed = json.loads(content, parse_constant=reject_nonfinite_constant)
-except (json.JSONDecodeError, ValueError) as e:
-    return {}, {"reason": "json_parse_failed", "error": str(e), ...}  # Can't parse - reject immediately
-
-# Structure type validation (defense against non-dict JSON)
-if not isinstance(parsed, dict):
-    return {}, {
-        "reason": "invalid_json_type",
-        "expected": "object",
-        "actual": type(parsed).__name__,
-    }
-```
-
-From this point forward, `extracted` is treated as Tier 2 pipeline data. No more validation. No `.get()` calls. We trust it because we validated it at the boundary.
+The row records each rejected attempt as `{"call_id": "...", "reason": "..."}`
+in `success_reason.metadata.rejected_attempts` on recovery or
+`reason.rejected_attempts` on failure. Exhaustion names the contract failure
+and the attempt count. A failed multi-query row discards sibling outputs.
+The recorded call remains intact.
 
 ## Coercion Rules by Plugin Type
 

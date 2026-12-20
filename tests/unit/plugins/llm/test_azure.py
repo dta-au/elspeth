@@ -223,7 +223,7 @@ def _make_azure_sdk_response(
 ) -> SimpleNamespace:
     """Create the Azure SDK response shape consumed by AuditedLLMClient."""
 
-    response_data = {} if raw_response is None else raw_response
+    response_data = {"choices": [{"message": {"content": content}, "finish_reason": "stop"}], **(raw_response or {})}
 
     def model_dump(*_args: object, **_kwargs: object) -> dict[str, object]:
         return response_data

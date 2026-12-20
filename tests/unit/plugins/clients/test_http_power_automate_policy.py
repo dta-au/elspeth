@@ -14,11 +14,13 @@ import respx
 from elspeth.contracts.call_data import HTTPCallResponse, HTTPDecodedBodyEvidence
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.core.canonical import canonical_json
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients import http as http_module
 from elspeth.plugins.infrastructure.clients.deadline import HTTPDeadline
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPPolicyError
+from tests.fixtures.factories import accept_http_response
 from tests.fixtures.mock_audit import mock_audit_authority
 from tests.unit.plugins.clients.test_http import _CallRecorder, _ExecutionRepositoryFake
 
@@ -66,14 +68,16 @@ def test_limiter_refusal_preserves_budget_and_no_send_in_policy_audit(monkeypatc
 
     monkeypatch.setattr(instance, "_acquire_rate_limit", refuse)
     with pytest.raises(HTTPPolicyError) as raised:
-        instance.request_ssrf_safe("GET", request())
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert raised.value.code == "deadline_exceeded"
+    assert raised.value.reason is None
     assert raised.value.refusal_category == "rate_limiter"
     assert raised.value.wait_budget_seconds == 30.0
     assert raised.value.request_sent is False
     assert execution.record_call.call_count == 1
     evidence = execution.record_call.call_args.kwargs["error"].to_dict()
     assert evidence["type"] == "HTTPPolicyError"
+    assert "reason" not in evidence
     assert evidence["refusal_category"] == "rate_limiter"
     assert evidence["wait_budget_seconds"] == 30.0
     assert evidence["request_sent"] is False
@@ -112,7 +116,7 @@ def test_sas_and_filtered_headers_retain_decoded_body_without_transport(body):
             headers={"content-type": "application/json", "set-cookie": "secret-cookie"},
         )
     )
-    instance.request_ssrf_safe("GET", request())
+    instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     payload = captured(execution)
     assert "transport" not in payload
     assert payload["decoded_body"] == {
@@ -144,7 +148,7 @@ def test_compressed_capture_is_exact():
             headers={"content-type": "application/json", "content-encoding": "gzip"},
         )
     )
-    instance.request_ssrf_safe("GET", request())
+    instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert base64.b64decode(captured(execution)["decoded_body"]["body_b64"]) == body
 
 
@@ -153,13 +157,39 @@ def test_body_cap_retains_bounded_incomplete_prefix():
     instance, execution, _ = client(cap=5)
     respx.get(request().connection_url).mock(return_value=httpx.Response(200, stream=Chunks([b"abc", b"defgh"])))
     with pytest.raises(HTTPPolicyError, match="response_too_large") as raised:
-        instance.request_ssrf_safe("GET", request())
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert raised.value.__context__ is None
     evidence = captured(execution)["decoded_body"]
     assert base64.b64decode(evidence["body_b64"]) == b"abcde"
     assert evidence["complete"] is False
     assert evidence["incomplete_reason"] == "response_too_large"
     assert execution.record_call.call_count == 1
+    assert raised.value.reason is ResponseRefusedReason.SIZE_LIMIT
+    error = execution.record_call.call_args.kwargs["error"].to_dict()
+    assert (error["type"], error["reason"], error["message"]) == ("ResponseRefusedError", "response.size_limit", "response_too_large")
+
+
+@pytest.mark.parametrize(
+    "encoding, reason, error_type",
+    [
+        ("br", ResponseRefusedReason.CONTENT_CODING_NOT_SUPPORTED, "ResponseRefusedError"),
+        ("gzip", MalformedResponseReason.CONTENT_CODING_INVALID, "MalformedResponseError"),
+    ],
+)
+@respx.mock
+def test_coding_failure_preserves_policy_code_and_audit_owner(encoding, reason, error_type):
+    instance, execution, telemetry = client()
+    respx.get(request().connection_url).mock(
+        return_value=httpx.Response(200, stream=Chunks([b"not compressed"]), headers={"content-encoding": encoding})
+    )
+    with pytest.raises(HTTPPolicyError, match="invalid_encoding") as raised:
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
+    assert raised.value.__context__ is None
+    assert raised.value.reason is reason
+    assert execution.record_call.call_count == telemetry.call_count == 1
+    error = execution.record_call.call_args.kwargs["error"].to_dict()
+    assert (error["type"], error["reason"], error["message"]) == (error_type, reason.value, "invalid_encoding")
+    assert captured(execution)["decoded_body"]["incomplete_reason"] == "invalid_encoding"
 
 
 @respx.mock
@@ -168,7 +198,7 @@ def test_transport_exception_is_sanitized_before_audit():
     instance, execution, telemetry = client()
     route = respx.get(request().connection_url).mock(side_effect=httpx.ConnectError(secret))
     with pytest.raises(HTTPPolicyError, match="transport_failed") as raised:
-        instance.request_ssrf_safe("GET", request())
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert route.call_count == 1
     assert raised.value.__context__ is None
     assert raised.value.__cause__ is None
@@ -176,6 +206,8 @@ def test_transport_exception_is_sanitized_before_audit():
     assert secret not in repr(execution.record_call.call_args.kwargs)
     assert secret not in repr(telemetry.call_args.args)
     assert execution.record_call.call_count == 1
+    assert raised.value.reason is None
+    assert "reason" not in execution.record_call.call_args.kwargs["error"].to_dict()
 
 
 @respx.mock
@@ -183,7 +215,7 @@ def test_generic_client_policy_is_unchanged():
     instance, execution, _ = client(HTTPAuditPolicy.GENERIC)
     respx.get(request().connection_url).mock(side_effect=httpx.ConnectError("generic-detail"))
     with pytest.raises(httpx.ConnectError, match="generic-detail"):
-        instance.request_ssrf_safe("GET", request())
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert execution.record_call.call_args.kwargs["error"].message == "generic-detail"
 
 
@@ -204,7 +236,7 @@ def test_guard_runs_after_limiter_and_prevents_dispatch():
         raise PermissionError("fake-guard-secret")
 
     with pytest.raises(HTTPPolicyError, match="authority_refused"):
-        instance.request_ssrf_safe("GET", request(), before_send=guard)
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response, before_send=guard)
     assert order == ["limiter", "guard"]
     assert route.call_count == 0
     assert execution.record_call.call_count == 1
@@ -235,13 +267,13 @@ def test_slow_trickle_obeys_total_deadline(monkeypatch, step, fails):
     respx.get(request().connection_url).mock(return_value=httpx.Response(200, stream=Trickle()))
     if fails:
         with pytest.raises(HTTPPolicyError, match="deadline_exceeded"):
-            instance.request_ssrf_safe("GET", request())
+            instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
         evidence = captured(execution)["decoded_body"]
         assert evidence["complete"] is False
         assert evidence["incomplete_reason"] == "deadline_exceeded"
         assert base64.b64decode(evidence["body_b64"]) == b"ab"
     else:
-        instance.request_ssrf_safe("GET", request())
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
         assert captured(execution)["decoded_body"]["complete"] is True
     assert execution.record_call.call_count == 1
 
@@ -257,7 +289,7 @@ def test_invalid_encoding_and_partial_read_keep_safe_evidence():
 
     respx.get(request().connection_url).mock(return_value=httpx.Response(200, stream=Broken()))
     with pytest.raises(HTTPPolicyError, match="transport_failed") as raised:
-        instance.request_ssrf_safe("GET", request())
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert raised.value.__context__ is None
     evidence = captured(execution)["decoded_body"]
     assert base64.b64decode(evidence["body_b64"]) == b"prefix"
@@ -272,7 +304,7 @@ def test_invalid_encoding_and_partial_read_keep_safe_evidence():
 def test_json_diagnostics_are_closed(body, code):
     instance, execution, _ = client()
     respx.get(request().connection_url).mock(return_value=httpx.Response(200, content=body, headers={"content-type": "application/json"}))
-    instance.request_ssrf_safe("GET", request())
+    instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert captured(execution)["body"] == {"_json_parse_failed": True, "_error": code}
     assert captured(execution)["decoded_body"]["complete"] is True
 
@@ -289,7 +321,7 @@ def test_configured_debug_logging_keeps_http_library_urls_quiet(caplog):
         caplog.clear()
         instance, _, _ = client()
         respx.get(request().connection_url).mock(return_value=httpx.Response(200, content=b"{}"))
-        instance.request_ssrf_safe("GET", request())
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
         logging.getLogger("elspeth.http-policy-control").warning("capture_positive_control")
         assert "capture_positive_control" in caplog.text
         assert "fake-SAS-secret" not in caplog.text
@@ -309,7 +341,7 @@ def test_development_switch_preserves_pa_fingerprint_identity(monkeypatch):
             headers={"location": "https://example.com/?sig=fake-response-SAS"},
         )
     )
-    instance.request_ssrf_safe("GET", request(), headers={"Authorization": "Bearer fake-token"})
+    instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response, headers={"Authorization": "Bearer fake-token"})
     payload = execution.record_call.call_args.kwargs["request_data"].to_dict()
     assert "%3Cfingerprint%3A" in payload["url"]
     assert payload["headers"]["Authorization"].startswith("<fingerprint:")
@@ -331,7 +363,7 @@ def test_parse_work_is_inside_total_deadline(monkeypatch):
     monkeypatch.setattr(instance, "_parse_response_body", expensive_parse)
     respx.get(request().connection_url).mock(return_value=httpx.Response(200, content=b"{}"))
     with pytest.raises(HTTPPolicyError, match="deadline_exceeded"):
-        instance.request_ssrf_safe("GET", request())
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert captured(execution)["decoded_body"]["complete"] is False
     assert captured(execution)["decoded_body"]["incomplete_reason"] == "deadline_exceeded"
 
@@ -354,7 +386,7 @@ def test_final_guard_runs_after_transport_preparation(monkeypatch):
         raise PermissionError("refused")
 
     with pytest.raises(HTTPPolicyError, match="authority_refused"):
-        instance.request_ssrf_safe("GET", request(), before_send=guard)
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response, before_send=guard)
     assert order == ["transport", "guard"]
     assert execution.record_call.call_count == 1
 
@@ -401,12 +433,12 @@ def test_decode_work_obeys_total_budget(monkeypatch, step, fails):
     with closing(response):
         if fails:
             with pytest.raises(HTTPPolicyError, match="deadline_exceeded") as raised:
-                instance._consume_policy_response(response, deadline=deadline)
+                instance._consume_response(response, deadline=deadline)
             evidence = raised.value.response_payload.decoded_body
             assert evidence.complete is False
             assert 0 < evidence.decoded_size <= len(body)
         else:
-            result = instance._consume_policy_response(response, deadline=deadline)
+            result = instance._consume_response(response, deadline=deadline)
             assert result.content == body
             assert result.extensions["elspeth_decoded_body"].complete is True
 
@@ -422,7 +454,7 @@ def test_owned_parse_bug_propagates_with_one_failed_audit_and_capture(monkeypatc
     monkeypatch.setattr(instance, "_parse_response_body", broken_parse)
     respx.get(request().connection_url).mock(return_value=httpx.Response(200, content=b"{}"))
     with pytest.raises(FrameworkBugError) as raised:
-        instance.request_ssrf_safe("GET", request())
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert raised.value is failure
     assert execution.record_call.call_count == 1
     assert captured(execution)["decoded_body"]["complete"] is True
@@ -437,7 +469,7 @@ def test_power_automate_ignores_ambient_proxy(monkeypatch, proxy):
     if proxy is not None:
         monkeypatch.setenv("HTTPS_PROXY", proxy)
     route = respx.get(request().connection_url).mock(return_value=httpx.Response(200, content=b"{}"))
-    response, _, _ = instance.request_ssrf_safe("GET", request())
+    response, _, _ = instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert response.status_code == 200
     assert route.call_count == 1
     assert execution.record_call.call_count == 1
@@ -452,7 +484,7 @@ def test_generic_policy_still_consumes_ambient_proxy(monkeypatch):
     with respx.mock(assert_all_called=False) as routes:
         route = routes.get(request().connection_url).mock(return_value=httpx.Response(200, content=b"{}"))
         with pytest.raises(ValueError, match="Unknown scheme"):
-            instance.request_ssrf_safe("GET", request())
+            instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
         assert route.call_count == 0
     assert execution.record_call.call_count == 1
     assert "unsupported" in execution.record_call.call_args.kwargs["error"].message
@@ -469,14 +501,16 @@ def test_uncanonical_json_is_refused_before_audit_with_complete_capture(body, me
     instance, execution, telemetry = client()
     respx.get(request().connection_url).mock(return_value=httpx.Response(200, content=body, headers={"content-type": media_type}))
     with pytest.raises(HTTPPolicyError, match="invalid_json") as raised:
-        instance.request_ssrf_safe("GET", request())
+        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert execution.record_call.call_count == 1
     assert telemetry.call_count == 1
     payload = captured(execution)
     assert payload["body"] is None
     assert payload["decoded_body"]["complete"] is True
     assert base64.b64decode(payload["decoded_body"]["body_b64"]) == body
-    assert execution.record_call.call_args.kwargs["error"].message == "invalid_json"
+    assert raised.value.reason is ResponseRefusedReason.JSON_CANONICAL_LIMIT
+    error = execution.record_call.call_args.kwargs["error"].to_dict()
+    assert (error["type"], error["reason"], error["message"]) == ("ResponseRefusedError", "json.canonical_limit", "invalid_json")
     assert raised.value.__context__ is None
     assert raised.value.__cause__ is None
     assert "9007199254740992" not in "".join(traceback.format_exception(raised.value))
@@ -489,22 +523,23 @@ def test_canonical_pa_json_positive_control(media_type):
     instance, execution, _ = client()
     body = b'{"rows":[42,{"record_id":"A"}]}'
     respx.get(request().connection_url).mock(return_value=httpx.Response(200, content=body, headers={"content-type": media_type}))
-    instance.request_ssrf_safe("GET", request())
+    instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert captured(execution)["body"] == {"rows": [42, {"record_id": "A"}]}
     canonical_json(captured(execution))
 
 
+@pytest.mark.parametrize("media_type", ["application/json", "APPLICATION/JSON", "Application/Json ; charset=UTF-8"])
 @respx.mock
-def test_generic_unsafe_integer_is_recorded_as_parse_failure():
+def test_generic_unsafe_integer_is_recorded_as_parse_failure(media_type):
     # An integer outside ±(2**53-1) cannot be canonicalized, so the real
     # recorder's stable_hash would refuse it and no Call row would be written
     # (sweep finding #21, 20261111-plugins-review). GENERIC now records the
     # _json_parse_failed sentinel instead of the inadmissible parsed body.
     instance, execution, _ = client(HTTPAuditPolicy.GENERIC)
     respx.get(request().connection_url).mock(
-        return_value=httpx.Response(200, content=b'{"rows":[9007199254740992]}', headers={"content-type": "application/json"})
+        return_value=httpx.Response(200, content=b'{"rows":[9007199254740992]}', headers={"content-type": media_type})
     )
-    instance.request_ssrf_safe("GET", request())
+    instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     body = captured(execution)["body"]
     assert body["_json_parse_failed"] is True
     assert body["_raw_text"] == '{"rows":[9007199254740992]}'
@@ -517,14 +552,5 @@ def test_pa_json_media_selection_is_exact(media_type):
     instance, execution, _ = client()
     body = b'{"rows":[9007199254740992]}'
     respx.get(request().connection_url).mock(return_value=httpx.Response(200, content=body, headers={"content-type": media_type}))
-    instance.request_ssrf_safe("GET", request())
-    assert captured(execution)["body"] == {"_binary": base64.b64encode(body).decode("ascii")}
-
-
-@respx.mock
-def test_generic_uppercase_json_media_keeps_legacy_binary_body():
-    instance, execution, _ = client(HTTPAuditPolicy.GENERIC)
-    body = b'{"rows":[9007199254740992]}'
-    respx.get(request().connection_url).mock(return_value=httpx.Response(200, content=body, headers={"content-type": "APPLICATION/JSON"}))
-    instance.request_ssrf_safe("GET", request())
+    instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
     assert captured(execution)["body"] == {"_binary": base64.b64encode(body).decode("ascii")}

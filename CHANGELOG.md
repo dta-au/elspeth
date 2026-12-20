@@ -46,6 +46,32 @@ or an image.
   Drain in-flight web runs. Keep the earlier application available to read the
   original conversations.
 
+- **Check LLM request budgets.** An unusable generation can now consume another
+  provider request. The `retry.max_attempts` limit includes the first attempt
+  and defaults to three, including for programmatic runs that omit settings.
+  Set it to one to disable generation retries. Check call counts and charges
+  before scaling up. A multi-query transform repeats only the affected query.
+- **Use sequential queries for runs you plan to replay or verify.** Select
+  `pool_size: 1` for multi-query LLM transforms and `concurrency.max_workers: 1`
+  for the run. Replay and Verify refuse concurrent query pools before provider
+  contact. Keep the original application for inspecting earlier captures.
+- **Update call and page audit readers.** HTTP and LLM calls can have different
+  outcomes for one request. A response can arrive successfully and its
+  completion can still fail the declared output contract. Read each call's
+  error category, reason and retry decision. Web scrape page records include
+  `stop` and `link_evidence`, with specific `not_retained.*` reasons.
+  On a failed walk, read the last attempt's delivered pages from
+  `reason.response.pagination_pages`.
+  A retained response header with non-ASCII bytes uses the marker
+  `<not-retained-non-ascii-header-value>`. A call that loses exact header
+  evidence cannot supply an exact replay. Existing records are unchanged.
+  Recapture the run with the current application when the required evidence
+  is missing.
+- **Update HTTP client integrations.** Catch `HTTPResponseBodyRefused` for
+  body limits and decoding failures in place of `HTTPResponseBodyTooLargeError`
+  and `HTTPResponseEncodingLimitError`. Its reason distinguishes a malformed
+  response from a local limit or policy refusal.
+
 - ELSPETH checks individual session records only after the Sessions store passes the startup checks.
 - Composer reads saved graphs using the current snapshot format. Sources are stored in the plural `sources` object. The reserved `source` column must decode to null. The single-source authoring form still writes a named entry in `sources`.
 - Restore checks the snapshot's fields and their types, including the positive integer version, text metadata, and component records. An optional field whose writer omits `None` must be absent when it has no value. Required nullable fields still accept `null`. Partially configured graphs can still be saved and reopened when their fields have the current shapes.
@@ -105,6 +131,15 @@ or an image.
 
 ### Changed
 
+- LLM transforms record rejected attempts by call ID and reason on recovery
+  and failure. Empty or malformed replies and invalid structured output can
+  be retried. A length stop is retryable only for declared structured output.
+  A provider refusal or content filter ends the query. See the
+  [retry and audit examples](docs/guides/data-trust-and-error-handling.md#real-example-from-llmtransform-multi-query-strategy).
+- HTTP clients check the complete encoded body, including each gzip member.
+  A response without content by HTTP definition skips body decoding.
+  Blob fetch requires a content-bearing success status, even for an empty blob.
+
 - CI: release branches run CI on demand (ready for review, or the `ci:run-release` label on a pull request into main); `CI Success` requires every gating job to succeed; required checks run on the exact commit they report on.
 - CI: an update to a draft release pull request into main (a push, an edit, or a label other than `ci:run-release`) starts no CI, CodeQL or judge-gates job, and its checks show as skipped. Ready for review or the `ci:run-release` label still runs release CI. A push to a draft release pull request still cancels a release CI run in progress for an earlier head; its other updates do not.
 - CI: when a full CI run passes, `CI Success` posts the commit status `release-qualified` on the commit it tested.
@@ -151,6 +186,11 @@ or an image.
 - Composer: the never-emitted plugin-schema projection-failure and closed provider-discovery responses.
 
 ### Fixed
+
+- Verification matches repeated LLM requests to the recorded attempts in
+  order. The original request must still match before transport starts.
+- Web scrape validates the record source before address resolution or replay
+  lookup and preserves the page that caused pagination to stop.
 
 - Resolving an interpretation for a plugin with composer hints no longer fails with a server error.
 - In an admitted Sessions store, the YAML export action on a refused conversation's banner now opens the YAML view and uses the session name for the file.

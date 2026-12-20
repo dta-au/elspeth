@@ -13,13 +13,14 @@ import pytest
 import respx
 
 import elspeth.plugins.transforms.azure.analyze_lro as analyze_lro_module
-from elspeth.contracts import CallType, Determinism
+from elspeth.contracts import CallStatus, CallType, Determinism
 from elspeth.contracts.call_data import HTTPCallResponse
 from elspeth.contracts.events import ExternalCallCompleted
+from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.engine.executors.declared_output_types import verify_produced_output_types
-from elspeth.plugins.infrastructure.clients.http import HTTPResponseBodyTooLargeError, HTTPResponseEncodingLimitError
+from elspeth.plugins.infrastructure.clients.http import HTTPResponseBodyRefused, ResponseClassifier
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.azure.document_intelligence import (
@@ -341,13 +342,15 @@ class _FakeClient:
         self.posts: list[tuple[Any, Any]] = []
         self.closed = False
 
-    def post(self, url: str, *, json: Any = None, audit_json: Any = None, timeout: float | None = None) -> Any:
-        del url, timeout
+    def post(
+        self, url: str, *, response_classifier: ResponseClassifier, json: Any = None, audit_json: Any = None, timeout: float | None = None
+    ) -> Any:
+        del url, timeout, response_classifier
         self.posts.append((json, audit_json))
         return self._post_resps.pop(0)
 
-    def get(self, url: str, *, timeout: float | None = None) -> Any:
-        del url, timeout
+    def get(self, url: str, *, response_classifier: ResponseClassifier, timeout: float | None = None) -> Any:
+        del url, timeout, response_classifier
         self.get_calls += 1
         return self._get_resps.pop(0)
 
@@ -585,9 +588,9 @@ def test_poll_deadline_expired_during_get_does_not_accept_success(monkeypatch: p
     clock = [0.0]
 
     class _SlowGetClient(_FakeClient):
-        def get(self, url: str, *, timeout: float | None = None) -> Any:
+        def get(self, url: str, *, response_classifier: ResponseClassifier, timeout: float | None = None) -> Any:
             clock[0] = 2.0
-            return super().get(url, timeout=timeout)
+            return super().get(url, timeout=timeout, response_classifier=response_classifier)
 
     fake = _SlowGetClient(_post_202(), [_Resp(200, body={"status": "succeeded", "analyzeResult": {"content": "late"}})])
     with t._http_clients_lock:
@@ -629,7 +632,8 @@ def test_first_poll_waits_for_interval_or_retry_after(
         with t._http_clients_lock:
             t._http_clients.pop("s1", None)
 
-    assert result == {"content": "ok"}
+    assert isinstance(result, analyze_lro_module.AnalyzeProjection)
+    assert result.fields == {"di_content": "ok"}
     assert waits == [expected_wait]
     assert fake.get_calls == 1
 
@@ -739,10 +743,12 @@ def test_body_too_large_is_per_row_not_batch_cancel() -> None:
     payload = HTTPCallResponse(status_code=200, headers={}, body_size=999, body={"_truncated": True})
 
     class _BodyTooLargeClient(_FakeClient):
-        def get(self, url: str, *, timeout: float | None = None) -> Any:
-            del url, timeout
+        def get(self, url: str, *, response_classifier: ResponseClassifier, timeout: float | None = None) -> Any:
+            del url, timeout, response_classifier
             self.get_calls += 1
-            raise HTTPResponseBodyTooLargeError(url="https://x", body_size=999, max_body_bytes=10, response_payload=payload)
+            raise HTTPResponseBodyRefused(
+                reason=ResponseRefusedReason.SIZE_LIMIT, body_size=999, max_body_bytes=10, response_payload=payload
+            )
 
     result = _run_with_fake(t, _BodyTooLargeClient(_post_202(), []))
     assert result.reason["reason"] == "body_too_large"
@@ -822,6 +828,70 @@ def test_real_client_streaming_lro_sends_apikey_and_overload() -> None:
 
 
 # ── Audit projection: SAS credentials are fingerprinted, never stored raw ──
+
+
+@pytest.mark.parametrize(
+    ("submit_status", "location", "poll_bodies", "reason", "row_status"),
+    [
+        pytest.param(200, OP, [], "lro.submit_status", "error", id="submit-status"),
+        pytest.param(202, None, [], "lro.operation_location_missing", "error", id="submit-location"),
+        pytest.param(202, "https://other.example/jobs/1", [], "lro.operation_location_untrusted", "error", id="untrusted-location"),
+        pytest.param(202, OP, [{}], "lro.poll_status", "error", id="poll-envelope"),
+        pytest.param(202, OP, [{"status": "succeeded", "analyzeResult": {"content": 5}}], "lro.invalid_result", "error", id="poll-result"),
+        pytest.param(202, OP, [{"status": "failed"}], "job.failed", "error", id="provider-failed"),
+        pytest.param(202, OP, [{"status": "skipped"}], "job.failed", "error", id="provider-skipped"),
+        pytest.param(202, OP, [{"status": "failed", "error": {"code": "BadInput"}}], "job.failed", "error", id="provider-code"),
+        pytest.param(
+            202,
+            OP,
+            [{"status": "running"}, {"status": "succeeded", "analyzeResult": {"content": "ok"}}],
+            None,
+            "success",
+            id="running-then-succeeded",
+        ),
+    ],
+)
+@respx.mock
+def test_document_intelligence_classifies_each_lro_response(submit_status, location, poll_bodies, reason, row_status) -> None:
+    transform = _t_for_lro()
+    from tests.unit.plugins.clients.test_http import recorded_row
+
+    transform._telemetry_emit = lambda _event: None
+    transform._poll_interval_seconds = 0.0
+    transform._poll_max_interval_seconds = 0.0
+    respx.post(url__regex=r".*/documentModels/prebuilt-layout:analyze.*").respond(
+        submit_status, headers={} if location is None else {"operation-location": location}
+    )
+    if poll_bodies:
+        respx.get(OP).mock(side_effect=[httpx.Response(200, json=body) for body in poll_bodies])
+
+    with recorded_row() as (ctx, factory):
+        transform._recorder = ctx.landscape
+        transform._run_id = ctx.run_id
+        try:
+            result = transform._process_single_with_state(_row(), "state-1", ctx=ctx, token_id="tok-1")
+        finally:
+            for client in transform._http_clients.values():
+                client.close()
+        calls = sorted(factory.execution.get_all_calls_for_run(ctx.run_id), key=lambda call: call.call_index)
+    assert result.status == row_status
+    assert len(calls) == 1 + len(poll_bodies)
+    assert all(call.status is CallStatus.SUCCESS and call.error_json is None for call in calls[:-1])
+    final = calls[-1]
+    assert final.status is (CallStatus.SUCCESS if reason is None else CallStatus.ERROR)
+    if reason is not None:
+        assert final.error_json is not None
+        error = json.loads(final.error_json)
+        assert error["reason"] == reason
+        assert error["status_code"] == (200 if poll_bodies else submit_status)
+        if reason.startswith("job."):
+            assert error["type"] == "ServiceReportedFailureError"
+            expected_cause = (
+                "BadInput" if "error" in poll_bodies[-1] else ("skipped" if poll_bodies[-1]["status"] == "skipped" else "unknown")
+            )
+            assert error["cause"] == expected_cause
+            assert result.reason == {"reason": "analysis_failed", "error_type": "failed", "cause": expected_cause}
+
 
 _SAS_URL = "https://acct.blob.core.windows.net/docs/a.pdf?sv=2024-11-04&sp=r&sig=SECRETSIGVALUE%3D"
 
@@ -1126,17 +1196,27 @@ def test_url_with_a_malformed_authority_fails_the_row_not_the_run(url: str) -> N
     assert fake.posts == []
 
 
-def test_refused_response_encoding_is_per_row_not_batch_cancel() -> None:
+@pytest.mark.parametrize(
+    ("reason", "category"),
+    [
+        (ResponseRefusedReason.CONTENT_CODING_NOT_SUPPORTED, "api_error"),
+        (MalformedResponseReason.CONTENT_CODING_INVALID, "malformed_response"),
+    ],
+)
+def test_refused_response_encoding_is_per_row_not_batch_cancel(
+    reason: ResponseRefusedReason | MalformedResponseReason, category: str
+) -> None:
     t = _t_for_lro()
     payload = HTTPCallResponse(status_code=200, headers={}, body_size=0, body={"_truncated": True})
 
     class _EncodingRefusedClient(_FakeClient):
-        def get(self, url: str, *, timeout: float | None = None) -> Any:
-            del url, timeout
-            raise HTTPResponseEncodingLimitError(reason="unsupported_content_encoding", response_payload=payload)
+        def get(self, url: str, *, response_classifier: ResponseClassifier, timeout: float | None = None) -> Any:
+            del url, timeout, response_classifier
+            raise HTTPResponseBodyRefused(reason=reason, response_payload=payload)
 
     result = _run_with_fake(t, _EncodingRefusedClient(_post_202(), []))
-    assert result.reason == {"reason": "malformed_response", "error_type": "response_encoding_refused"}
+    assert result.reason == {"reason": category, "error_type": reason.value, "error": reason.value}
+    assert not result.retryable
 
 
 def _run_clocked(t: AzureDocumentIntelligence, fake: _FakeClient) -> Any:

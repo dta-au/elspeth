@@ -36,6 +36,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.events import PhaseCompleted, PipelinePhase
 from elspeth.contracts.types import NodeID
+from elspeth.core.config import RetrySettings
 from elspeth.engine.admission import record_work_prevented, shutdown_requested, work_was_prevented
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.orchestrator.aggregation import flush_remaining_aggregation_buffers
@@ -165,7 +166,9 @@ class LeaderDrainCoordinator:
             shutdown_event=shutdown_event,
             coordination_token=coordination_token,
         )
-        preflight_retry_manager = RetryManager(RuntimeRetryConfig.from_settings(settings.retry)) if settings is not None else None
+        preflight_retry_manager = RetryManager(
+            RuntimeRetryConfig.from_settings(settings.retry if settings is not None else RetrySettings())
+        )
         try:
             run_transform_runtime_preflights(
                 factory,

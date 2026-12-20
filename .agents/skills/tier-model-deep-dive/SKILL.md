@@ -22,20 +22,22 @@ Transforms that make external calls (LLM APIs, HTTP requests, database queries) 
 def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
     # row enters as Tier 2 (pipeline data - trust the schema)
 
-    # 1. External call creates Tier 3 boundary — wrap it
-    try:
-        llm_response = self._llm_client.query(prompt)  # EXTERNAL DATA - zero trust
-    except Exception as e:
-        return TransformResult.error({"reason": "llm_call_failed", "error": str(e)}, retryable=True)
+    # The client checks declared refusals and filters first. Both are terminal.
+    llm_response = self._llm_client.query(prompt)
 
-    # 2. IMMEDIATELY validate at the boundary — retryable=False (bad data, not transient)
+    # Validate Tier 3 replies immediately. The retry loop bounds requests
+    # by retry.max_attempts and records rejected_attempts on the row outcome,
+    # including eventual success. Malformation warrants no capacity backoff.
     try:
         parsed = json.loads(llm_response.content)
     except json.JSONDecodeError:
-        return TransformResult.error({"reason": "invalid_json", "raw": llm_response.content[:200]}, retryable=False)
-
+        raise MalformedGenerationError("json_parse_failed", call_id=llm_response.call_id) from None
     if not isinstance(parsed, dict):
-        return TransformResult.error({"reason": "invalid_json_type", "expected": "dict", "actual": type(parsed).__name__}, retryable=False)
+        raise MalformedGenerationError("invalid_json_type", call_id=llm_response.call_id)
+    if "category" not in parsed:
+        raise MalformedGenerationError("missing_output_field", call_id=llm_response.call_id)
+    if not isinstance(parsed["category"], str):
+        raise MalformedGenerationError("field_type_mismatch", call_id=llm_response.call_id)
 
     # 3. NOW it's our data (Tier 2) — validated, trust it
     output = {**row.to_dict(), "llm_classification": parsed["category"]}

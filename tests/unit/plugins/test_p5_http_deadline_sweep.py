@@ -19,7 +19,7 @@ import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -34,6 +34,7 @@ from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients import deadline as deadline_module
 from elspeth.plugins.infrastructure.clients.dataverse import DataverseClient, DataverseClientError
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+from tests.fixtures.factories import accept_http_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_audit_authority
 from tests.unit.plugins.clients.test_http import _CallRecorder, _ExecutionRepositoryFake
 
@@ -389,8 +390,9 @@ def test_initial_limiter_timeout_is_audited_before_dispatch(monkeypatch: pytest.
         raise TimeoutError("no permit")
 
     monkeypatch.setattr(client, "_acquire_rate_limit", refuse)
-    with pytest.raises(Exception) as caught:
-        client.get("https://example.com")
+    with closing(client), mock_http_stream() as requests, pytest.raises(Exception) as caught:
+        client.get("https://example.com", response_classifier=accept_http_response)
+    assert requests == []
     assert isinstance(caught.value, httpx.ConnectTimeout), type(caught.value).__name__
     assert "no request was sent" in str(caught.value)
     assert waits == [1.0]
@@ -426,7 +428,7 @@ def test_sqlite_limiter_contention_refuses_before_http_send(tmp_path: Path, monk
             blocker.execute("BEGIN EXCLUSIVE")
             started = time.monotonic()
             with pytest.raises(Exception) as caught:
-                client.get("https://example.com")
+                client.get("https://example.com", response_classifier=accept_http_response)
             assert isinstance(caught.value, httpx.ConnectTimeout), type(caught.value).__name__
             assert time.monotonic() - started < 0.15
         assert sends == []
@@ -455,24 +457,31 @@ def test_limiter_refusal_replay_reconstructs_structured_no_send_outcome() -> Non
     assert payload.to_dict() == evidence.error_data
 
 
-def test_limiter_wait_does_not_consume_request_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("cap", [None, 2], ids=["uncapped", "exact-cap"])
+def test_limiter_wait_does_not_consume_request_deadline(monkeypatch: pytest.MonkeyPatch, cap: int | None) -> None:
     clock = [10.0]
     monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    client = _client()
+    client = _client(cap=cap)
 
     def acquire(*, timeout: float | None = None) -> None:
         assert timeout == TOTAL_SECONDS
         clock[0] += 0.8 * TOTAL_SECONDS
 
-    def send(*_args: object, **_kwargs: object) -> httpx.Response:
-        clock[0] += 0.8 * TOTAL_SECONDS
-        assert deadline_module._scoped_timeout(None, httpcore.ReadTimeout) == pytest.approx(0.2 * TOTAL_SECONDS)
-        return httpx.Response(200, request=httpx.Request("GET", "https://example.com"), content=b"ok")
+    class TimedBody(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            assert deadline_module._scoped_timeout(None, httpcore.ReadTimeout) == pytest.approx(TOTAL_SECONDS)
+            yield b"o"
+            clock[0] += 0.8 * TOTAL_SECONDS
+            assert deadline_module._scoped_timeout(None, httpcore.ReadTimeout) == pytest.approx(0.2 * TOTAL_SECONDS)
+            yield b"k"
 
     monkeypatch.setattr(client, "_acquire_rate_limit", acquire)
-    monkeypatch.setattr(client, "_request_with_optional_body_cap", send)
-    response = client.get("https://example.com")
+    wire = httpx.Response(200, headers={"content-length": "2"}, stream=TimedBody())
+    with closing(client), mock_http_stream(wire):
+        response = client.get("https://example.com", response_classifier=accept_http_response)
+    assert wire.is_closed
     assert response.status_code == 200
+    assert response.content == b"ok"
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
@@ -484,7 +493,11 @@ def test_get_and_post_are_cut_off_at_the_configured_total(method: str, drip: Cal
     with _server([drip]) as port:
         client = _client(cap=cap)
         url = f"http://127.0.0.1:{port}/"
-        call = (lambda: client.get(url)) if method == "GET" else (lambda: client.post(url, json={"q": 1}))
+        call = (
+            (lambda: client.get(url, response_classifier=accept_http_response))
+            if method == "GET"
+            else (lambda: client.post(url, response_classifier=accept_http_response, json={"q": 1}))
+        )
         elapsed, error = _timed(call)
         client.close()
     _assert_cut_off(elapsed, error, httpx.TimeoutException)
@@ -496,7 +509,9 @@ def test_ssrf_safe_request_is_cut_off_at_the_configured_total(drip: Callable[[so
     """web_scrape, blob_fetch and Azure DI/CU use the IP-pinned path."""
     with _server([drip]) as port:
         client = _client(cap=1024)
-        elapsed, error = _timed(lambda: client.request_ssrf_safe("GET", _pinned(port), allowed_ranges=_LOOPBACK))
+        elapsed, error = _timed(
+            lambda: client.request_ssrf_safe("GET", _pinned(port), response_classifier=accept_http_response, allowed_ranges=_LOOPBACK)
+        )
         client.close()
     _assert_cut_off(elapsed, error, httpx.TimeoutException)
 
@@ -513,7 +528,11 @@ def test_redirect_hops_share_one_budget() -> None:
 
         with _server([slow_redirect]) as port:
             client = _client(cap=1024)
-            elapsed, error = _timed(lambda: client.request_ssrf_safe("GET", _pinned(port), follow_redirects=True, allowed_ranges=_LOOPBACK))
+            elapsed, error = _timed(
+                lambda: client.request_ssrf_safe(
+                    "GET", _pinned(port), response_classifier=accept_http_response, follow_redirects=True, allowed_ranges=_LOOPBACK
+                )
+            )
             client.close()
     _assert_cut_off(elapsed, error, httpx.TimeoutException)
 
@@ -534,7 +553,7 @@ def test_outer_scope_bounds_a_longer_client_timeout() -> None:
 
         def fetch() -> None:
             with deadline_module.http_deadline_scope(TOTAL_SECONDS):
-                client.request_ssrf_safe("GET", _pinned(port), allowed_ranges=_LOOPBACK)
+                client.request_ssrf_safe("GET", _pinned(port), response_classifier=accept_http_response, allowed_ranges=_LOOPBACK)
 
         elapsed, error = _timed(fetch)
         client.close()

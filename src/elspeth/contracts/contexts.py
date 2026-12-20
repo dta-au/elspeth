@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig
     from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
     from elspeth.contracts.enums import RunMode
+    from elspeth.contracts.errors import RejectedAttempt
     from elspeth.contracts.identity import TokenInfo
     from elspeth.contracts.node_state_context import AggregationBatchContext
     from elspeth.contracts.payload_store import PayloadStore
@@ -152,6 +153,12 @@ class TransformContext(Protocol):
     def require_member_token(self) -> WorkerMembershipToken: ...
 
     def require_work_item(self) -> TokenWorkItem: ...
+
+    @property
+    def max_attempts(self) -> int: ...
+
+    @property
+    def rejected_attempts(self) -> tuple[RejectedAttempt, ...]: ...
 
     def allocate_call_index(self) -> int: ...
 

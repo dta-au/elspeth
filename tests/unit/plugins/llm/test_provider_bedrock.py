@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import httpx
@@ -23,9 +23,11 @@ from litellm.exceptions import (
     Timeout as LiteLLMTimeout,
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.types.utils import ModelResponse, Usage
 
-from elspeth.contracts import CallType
+from elspeth.contracts import CallStatus, CallType
+from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
@@ -35,14 +37,14 @@ from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.plugins.infrastructure.clients.llm import (
     ContentPolicyError,
     ContextLengthError,
-    EmptyCompletionError,
     LLMClientError,
+    MalformedGenerationError,
     NetworkError,
     RateLimitError,
     ServerError,
 )
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
-from elspeth.plugins.transforms.llm.provider import FinishReason, LLMAuditParent, LLMProvider
+from elspeth.plugins.transforms.llm.provider import FinishReason, LLMAuditParent, LLMProvider, UnrecognizedFinishReason
 from elspeth.plugins.transforms.llm.providers.bedrock import BedrockConfig, BedrockCredentials, BedrockLLMProvider
 
 
@@ -134,7 +136,11 @@ class FakeAuditRecorder:
 
     def record_call(self, **call: Any) -> SimpleNamespace:
         self.calls.append(call)
-        return SimpleNamespace(request_ref=f"request-{len(self.calls)}", response_ref=f"response-{len(self.calls)}")
+        return SimpleNamespace(
+            call_id=call.get("call_id") or f"call-{len(self.calls)}",
+            request_ref=f"request-{len(self.calls)}",
+            response_ref=f"response-{len(self.calls)}",
+        )
 
     def record_operation_call(self, **call: Any) -> SimpleNamespace:
         self.operation_calls.append(call)
@@ -184,6 +190,41 @@ def test_governance_guards_bedrock_and_settles_once(preflight: bool, refused: bo
             _execute_for_operation(provider)
         assert completion.call_count == (0 if refused else 1)
     assert events == (["before"] if refused else ["before", "after"])
+
+
+@pytest.mark.parametrize("finish_reason", ["stop", "length", "content_filter"])
+@pytest.mark.parametrize("preflight", [False, True], ids=["query", "preflight"])
+def test_bedrock_audits_returned_completion_before_row_or_preflight_classification(finish_reason: str, preflight: bool) -> None:
+    recorder = FakeAuditRecorder()
+    provider = BedrockLLMProvider(
+        region_name=None,
+        credentials=DEFAULT_CHAIN,
+        recorder=cast(PluginAuditWriter, recorder),
+        run_id="run-1",
+        telemetry_emit=FakeTelemetryEmit(),
+    )
+
+    def smoke() -> None:
+        provider.runtime_preflight(operation_id="op-1", temperature=0.0, model=MODEL, coordination_token=_LEADER_TOKEN)
+
+    with patch("litellm.completion", return_value=_response(finish_reason=finish_reason)) as completion:
+        if preflight and finish_reason != "stop":
+            with pytest.raises(LLMClientError, match="unusable finish reason") as caught:
+                smoke()
+            assert caught.value.retryable is False
+        elif preflight:
+            smoke()
+        else:
+            result = _execute(provider)
+            assert result.content == "Hello" and result.finish_reason == finish_reason
+    completion.assert_called_once()
+    [record] = recorder.operation_calls if preflight else recorder.calls
+    assert record["call_type"] is CallType.LLM
+    assert record["status"] is (CallStatus.SUCCESS if finish_reason == "stop" else CallStatus.ERROR)
+    assert record["response_data"].content == "Hello"
+    assert record["token_usage"].completion_tokens == 7
+    if finish_reason != "stop":
+        assert record["error"].retryable is False
 
 
 @dataclass
@@ -367,6 +408,95 @@ class TestBedrockConfig:
 
 
 class TestBedrockAdapter:
+    @pytest.mark.parametrize("stop", ["unfamiliar", "guardrail_intervened", "content_filtered"])
+    def test_malformed_converse_document_keeps_its_terminal_stop_and_known_usage(self, stop: str) -> None:
+        recorder = FakeAuditRecorder()
+        provider = _provider(region_name="us-east-1", credentials=BedrockCredentials(api_key=API_KEY), recorder=recorder)
+        response = httpx.Response(
+            200,
+            json={"stopReason": stop, "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}},
+            request=httpx.Request("POST", "https://example.invalid/converse"),
+        )
+        with patch.object(HTTPHandler, "post", return_value=response) as request, pytest.raises(LLMClientError) as caught:
+            _execute(provider)
+        request.assert_called_once()
+        assert isinstance(caught.value, ContentPolicyError) is (stop != "unfamiliar")
+        assert not caught.value.retryable and caught.value.call_id == "call-1"
+        [call] = recorder.calls
+        assert call["status"] is CallStatus.ERROR
+        assert call["token_usage"].to_dict() == {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+
+    @pytest.mark.parametrize("status", [200, 422], ids=["success", "request-rejected"])
+    @pytest.mark.parametrize("body", [b"[]", b"null", b"{}"])
+    def test_only_a_malformed_success_can_retry_after_converse_conversion(self, status: int, body: bytes) -> None:
+        recorder = FakeAuditRecorder()
+        provider = _provider(region_name="us-east-1", credentials=BedrockCredentials(api_key=API_KEY), recorder=recorder)
+        response = httpx.Response(
+            status,
+            content=body,
+            headers={"Content-Type": "application/json"},
+            request=httpx.Request("POST", "https://example.invalid/converse"),
+        )
+        with patch.object(HTTPHandler, "post", return_value=response) as request, pytest.raises(LLMClientError) as caught:
+            _execute(provider)
+        request.assert_called_once()
+        assert isinstance(caught.value, MalformedGenerationError) is (status == 200)
+        assert caught.value.retryable is (status == 200)
+        assert caught.value.call_id == "call-1"
+        [call] = recorder.calls
+        assert call["status"] is CallStatus.ERROR and call["error"].retryable is caught.value.retryable
+
+    @pytest.mark.parametrize(
+        "stop,content,expected",
+        [
+            ("end_turn", "answer", FinishReason.STOP),
+            ("end_turn", "", "empty_completion"),
+            ("max_tokens", "partial", FinishReason.LENGTH),
+            ("guardrail_intervened", "", ContentPolicyError),
+            ("content_filtered", "partial", FinishReason.CONTENT_FILTER),
+            ("unfamiliar", "partial", UnrecognizedFinishReason("unfamiliar")),
+            ("unfamiliar", "", LLMClientError),
+            (None, "", "malformed_response"),
+        ],
+    )
+    def test_converse_retains_provider_stop_before_litellm_normalization(
+        self, stop: str | None, content: str, expected: FinishReason | UnrecognizedFinishReason | type[LLMClientError] | str
+    ) -> None:
+        """Converse maps unknown stops to stop before it constructs the SDK choices."""
+        recorder = FakeAuditRecorder()
+        provider = _provider(region_name="us-east-1", credentials=BedrockCredentials(api_key=API_KEY), recorder=recorder)
+        body = {
+            "output": {"message": {"role": "assistant", "content": [{"text": content}]}},
+            "stopReason": stop,
+            "usage": {"inputTokens": 4, "outputTokens": 3, "totalTokens": 7},
+            "metrics": {"latencyMs": 5},
+        }
+        response = httpx.Response(
+            200,
+            content=b"{" if stop is None else json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+            request=httpx.Request("POST", "https://example.invalid/converse"),
+        )
+        with patch.object(HTTPHandler, "post", return_value=response) as request:
+            if isinstance(expected, (FinishReason, UnrecognizedFinishReason)):
+                result = _execute(provider)
+                assert result.finish_reason == expected
+                assert result.call_id == "call-1"
+            elif isinstance(expected, str):
+                with pytest.raises(MalformedGenerationError) as malformed:
+                    _execute(provider)
+                assert malformed.value.reason == expected
+                assert malformed.value.call_id == "call-1"
+            else:
+                with pytest.raises(expected) as terminal:
+                    _execute(provider)
+                assert not terminal.value.retryable
+                assert terminal.value.call_id == "call-1"
+        request.assert_called_once()
+        [call] = recorder.calls
+        assert call["status"] is (CallStatus.SUCCESS if expected is FinishReason.STOP else CallStatus.ERROR)
+        assert "original_response" not in call["request_data"].to_dict()
+
     def test_nullable_number_and_enum_schema_reach_the_litellm_sdk(self) -> None:
         response_format = {
             "type": "json_schema",
@@ -573,14 +703,14 @@ class TestBedrockProvider:
 
         with (
             patch("litellm.completion", return_value=_response(content="", finish_reason=sentinel)),
-            pytest.raises(EmptyCompletionError) as exc_info,
+            pytest.raises(LLMClientError) as exc_info,
         ):
             _execute(provider)
 
-        assert str(exc_info.value) == "LLM returned empty content without an explicit refusal"
+        assert not exc_info.value.retryable
         assert sentinel not in str(exc_info.value)
         assert sentinel not in repr(exc_info.value)
-        assert recorder.calls[0]["error"].type == "EmptyCompletionError"
+        assert recorder.calls[0]["error"].type == "LLMClientError"
         assert sentinel not in recorder.calls[0]["error"].message
 
     @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ import io
 import itertools
 import json
 import logging
+import sys
 import threading
 import traceback
 from contextlib import redirect_stderr, redirect_stdout
@@ -20,17 +21,24 @@ from elspeth.contracts.audit import Call
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallStatus, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
+from elspeth.contracts.malformed_response import ResponseRefusedError, ResponseRefusedReason
 from elspeth.contracts.security import secret_fingerprint
 from elspeth.contracts.sink_effect_http import SinkEffectHTTPBindContext, SinkEffectHTTPPostRequest
 from elspeth.core.canonical import stable_hash
+from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE
 from elspeth.plugins.infrastructure.clients.power_automate import (
     PowerAutomateClientError,
     PowerAutomateHTTPPostFactory,
     PowerAutomateOperationClient,
 )
-from elspeth.plugins.infrastructure.power_automate import PowerAutomateSinkConfig, PowerAutomateSourceConfig
+from elspeth.plugins.infrastructure.power_automate import (
+    PowerAutomateProtocolError,
+    PowerAutomateSinkConfig,
+    PowerAutomateSourceConfig,
+    parse_read_response,
+)
 from elspeth.plugins.infrastructure.power_automate_nonlive import (
     ArchivedPowerAutomateSourceConfig,
     DeferredPowerAutomateCredential,
@@ -103,13 +111,136 @@ def public_dns(monkeypatch):
     monkeypatch.setattr("elspeth.core.security.web._resolve_hostname", lambda *args, **kwargs: [IP])
 
 
+@pytest.mark.parametrize(
+    "media", [b"application/json", b"application/json\t", b'Application/Json; charset="UTF-8";', b'application/json; name="cafe"']
+)
+@respx.mock
+def test_operation_admits_media(public_dns, media):
+    audit = recorder()
+    respx.post().mock(return_value=httpx.Response(200, headers=[(b"content-type", media)], content=b"{}"))
+    parsed = []
+    with client(audit=audit) as transport:
+        transport.post_json(BODY, parse_response=parsed.append)
+        assert parsed == [b"{}"]
+    audit.record_operation_call.assert_called_once()
+    call = audit.record_operation_call.call_args.kwargs
+    assert call["status"] is CallStatus.SUCCESS
+
+
+@pytest.mark.parametrize(
+    "media, error_type, reason",
+    [
+        (b'application/json; name="caf\xe9"', "ResponseRefusedError", "content_type_not_allowed"),
+        (b'application/json; name="caf\xc3\xa9"', "ResponseRefusedError", "content_type_not_allowed"),
+        (b"application/json; name=x\xa0", "MalformedResponseError", "media_type.invalid"),
+        (b'application/json; charset="caf\xe9"', "MalformedResponseError", "charset.label_invalid"),
+    ],
+)
+@respx.mock
+def test_unretained_flow_media_preserves_grammar_and_owner(public_dns, media, error_type, reason):
+    audit = recorder()
+    respx.post().mock(return_value=httpx.Response(200, headers=[(b"content-type", media)], content=b"{}"))
+    parsed = []
+    with client(audit=audit) as transport, pytest.raises(PowerAutomateClientError, match="media_type"):
+        transport.post_json(BODY, parse_response=parsed.append)
+    assert parsed == []
+    audit.record_operation_call.assert_called_once()
+    call = audit.record_operation_call.call_args.kwargs
+    assert call["status"] is CallStatus.ERROR
+    assert call["response_data"].headers["content-type"] == NOT_RETAINED_NON_ASCII_HEADER_VALUE
+    error = call["error"].to_dict()
+    assert (error["type"], error["reason"], error["status_code"]) == (error_type, reason, 200)
+
+
+@pytest.mark.parametrize(
+    "media, error_type, reason",
+    [
+        ("application/json\v", "MalformedResponseError", "media_type.invalid"),
+        ("application/json; charset", "MalformedResponseError", "media_type.invalid"),
+        ("application/json; charset=utf-8; charset=utf-8", "MalformedResponseError", "charset.label_invalid"),
+        ("application/json; charset=utf-16", "ResponseRefusedError", "charset_not_allowed"),
+    ],
+)
+@respx.mock
+def test_invalid_or_unsupported_json_media_precedes_flow_parser(public_dns, media, error_type, reason):
+    audit = recorder()
+    respx.post().mock(return_value=httpx.Response(200, headers={"content-type": media}, content=b"{}"))
+    parsed = []
+    with client(audit=audit) as transport, pytest.raises(PowerAutomateClientError, match="media_type"):
+        transport.post_json(BODY, parse_response=parsed.append)
+    assert parsed == []
+    audit.record_operation_call.assert_called_once()
+    call = audit.record_operation_call.call_args.kwargs
+    assert call["status"] is CallStatus.ERROR
+    error = call["error"].to_dict()
+    assert (error["type"], error["reason"], error["status_code"]) == (error_type, reason, 200)
+
+
+@respx.mock
+def test_invalid_utf8_is_a_body_error_even_with_conflicting_charset(public_dns):
+    audit = recorder()
+    respx.post().mock(return_value=httpx.Response(200, headers={"content-type": "application/json; charset=utf-16"}, content=b"\xff"))
+    with client(audit=audit) as transport, pytest.raises(PowerAutomateProtocolError, match="invalid_encoding"):
+        transport.post_json(BODY, parse_response=lambda data: parse_read_response(data, page_size=100))
+    audit.record_operation_call.assert_called_once()
+    call = audit.record_operation_call.call_args.kwargs
+    assert call["status"] is CallStatus.ERROR
+    error = call["error"].to_dict()
+    assert (error["type"], error["reason"]) == ("MalformedResponseError", "content.invalid")
+
+
+@respx.mock
+def test_flow_json_integer_limit_is_a_local_refusal(public_dns):
+    audit = recorder()
+    previous = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(640)
+        body = b'{"x":' + b"1" * 641 + b"}"
+        respx.post().mock(return_value=httpx.Response(200, headers={"content-type": "application/json"}, content=body))
+        with client(audit=audit) as transport, pytest.raises(PowerAutomateProtocolError, match="invalid_json"):
+            transport.post_json(BODY, parse_response=lambda data: parse_read_response(data, page_size=100))
+    finally:
+        sys.set_int_max_str_digits(previous)
+    audit.record_operation_call.assert_called_once()
+    call = audit.record_operation_call.call_args.kwargs
+    assert call["status"] is CallStatus.ERROR
+    error = call["error"].to_dict()
+    assert (error["type"], error["reason"]) == ("ResponseRefusedError", "json.local_limit")
+
+
+@pytest.mark.parametrize(
+    "body, code, error_type, reason",
+    [
+        (b"\xff", "invalid_encoding", "MalformedResponseError", "content.invalid"),
+        (b"{", "invalid_json", "MalformedResponseError", "json.invalid"),
+        (b'{"x":NaN}', "non_finite", "MalformedResponseError", "json.invalid"),
+        (b'{"x":1e999}', "non_finite", "ResponseRefusedError", "json.local_limit"),
+        (b'{"x":1,"x":2}', "duplicate_key", "ResponseRefusedError", "json.local_limit"),
+        (b"[" * 65 + b"0" + b"]" * 65, "depth_exceeded", "ResponseRefusedError", "json.local_limit"),
+    ],
+    ids=["encoding", "syntax", "non-json-constant", "float-overflow", "duplicates", "depth"],
+)
+@respx.mock
+def test_flow_json_errors_keep_public_code_and_record_owner(public_dns, body, code, error_type, reason):
+    audit = recorder()
+    respx.post().mock(return_value=httpx.Response(200, headers={"content-type": "application/json"}, content=body))
+    with client(audit=audit) as transport, pytest.raises(PowerAutomateProtocolError) as raised:
+        transport.post_json(BODY, parse_response=lambda data: parse_read_response(data, page_size=100))
+    assert raised.value.code == code
+    audit.record_operation_call.assert_called_once()
+    call = audit.record_operation_call.call_args.kwargs
+    assert call["status"] is CallStatus.ERROR
+    error = call["error"].to_dict()
+    assert (error["type"], error["reason"], error["status_code"]) == (error_type, reason, 200)
+
+
 @respx.mock
 def test_source_calls_have_operation_refs_and_original_url(public_dns):
     audit = recorder()
     route = respx.post(f"https://{IP}:443/encoded%2Fpath?sig=fake-SAS-capability").mock(return_value=httpx.Response(200, json={"ok": True}))
     guards = []
     with client(audit=audit, guard=lambda: guards.append("guard")) as transport:
-        response = transport.post_json(BODY)
+        response = transport.post_json(BODY, parse_response=bytes)
     assert response.call_id == "actual-call-0"
     assert len(response.request_ref) == len(response.response_ref) == 64
     assert guards == ["guard", "guard", "guard"]
@@ -122,6 +253,50 @@ def test_source_calls_have_operation_refs_and_original_url(public_dns):
     assert "fake-SAS-capability" not in repr(captured)
 
 
+@pytest.mark.parametrize("has_cause", [False, True])
+@respx.mock
+def test_caller_policy_refusal_is_recorded_as_refused_and_raised_unchanged(public_dns, has_cause):
+    class _Refused(ResponseRefusedError, RuntimeError):
+        pass
+
+    refusal = _Refused("power_automate_response_too_large", reason=ResponseRefusedReason.SIZE_LIMIT)
+
+    def refuse(_data: bytes) -> object:
+        if has_cause:
+            raise refusal from PowerAutomateProtocolError("invalid_envelope")
+        raise refusal
+
+    respx.post(f"https://{IP}:443/encoded%2Fpath?sig=fake-SAS-capability").mock(
+        return_value=httpx.Response(200, headers={"content-type": "application/json"}, content=b"{}")
+    )
+    audit = recorder()
+    with client(audit=audit) as transport, pytest.raises(RuntimeError) as caught:
+        transport.post_json(BODY, parse_response=refuse)
+    assert caught.value is refusal
+    recorded = audit.record_operation_call.call_args.kwargs
+    assert recorded["status"] is CallStatus.ERROR
+    error = recorded["error"].to_dict()
+    assert error["type"] == "ResponseRefusedError"
+    assert error["reason"] == "response.size_limit"
+
+
+@pytest.mark.parametrize("status", [100, 204, 205, 304])
+@respx.mock
+def test_no_content_reply_requires_no_flow_parse_or_body_reason(public_dns, status):
+    audit = recorder()
+    respx.post().mock(return_value=httpx.Response(status, headers={"content-type": "application/json"}, content=b""))
+    parsed = []
+    with client(audit=audit) as transport, pytest.raises(PowerAutomateClientError, match="http_status"):
+        transport.post_json(BODY, parse_response=parsed.append)
+    assert parsed == []
+    audit.record_operation_call.assert_called_once()
+    call = audit.record_operation_call.call_args.kwargs
+    assert call["status"] is CallStatus.ERROR
+    error = call["error"].to_dict()
+    assert error["status_code"] == status
+    assert "reason" not in error
+
+
 @respx.mock
 @pytest.mark.parametrize(
     "status,media,code",
@@ -131,9 +306,17 @@ def test_status_media_and_redirect_are_refused(public_dns, status, media, code):
     route = respx.post(f"https://{IP}:443/encoded%2Fpath?sig=fake-SAS-capability").mock(
         return_value=httpx.Response(status, headers={"content-type": media, "location": "https://flows.example.org/next"}, content=b"{}")
     )
-    with client() as transport, pytest.raises(PowerAutomateClientError, match=code):
-        transport.post_json(BODY)
+    audit = recorder()
+    with client(audit=audit) as transport, pytest.raises(PowerAutomateClientError, match=code):
+        transport.post_json(BODY, parse_response=bytes)
     assert route.call_count == 1
+    recorded = audit.record_operation_call.call_args.kwargs
+    assert recorded["status"] is CallStatus.ERROR
+    error = recorded["error"].to_dict()
+    if 200 <= status < 300:
+        assert error["type"] == "MalformedResponseError" and error["reason"] == "flow.invalid_http_response"
+    else:
+        assert error["type"] == "HTTPError"
 
 
 def test_constructor_and_factory_bind_perform_no_io(monkeypatch):
@@ -184,8 +367,8 @@ def test_oauth_is_lazy_uses_fixed_scope_and_closes(public_dns, monkeypatch, meth
     audit = recorder()
     with client(PowerAutomateSourceConfig.from_dict(options(method)), audit=audit) as transport:
         assert events == []
-        transport.post_json(BODY)
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
+        transport.post_json(BODY, parse_response=bytes)
     assert route.call_count == 2
     assert [e for e in events if e[0] == "token"] == [("token", "https://service.flow.microsoft.com/.default")] * 2
     assert events[0][1]["client_id"] == "fake-user-client"
@@ -204,7 +387,7 @@ def test_private_ip_precedes_auth(monkeypatch):
         client(PowerAutomateSourceConfig.from_dict(options("managed_identity"))) as transport,
         pytest.raises(PowerAutomateClientError, match="authority_refused"),
     ):
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
     assert touched == []
 
 
@@ -221,7 +404,7 @@ def test_sdk_error_has_no_value_bearing_context(public_dns, monkeypatch):
         client(PowerAutomateSourceConfig.from_dict(options("service_principal"))) as transport,
         pytest.raises(PowerAutomateClientError, match="authentication_failed") as raised,
     ):
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
     assert raised.value.__context__ is None
     assert secret not in "".join(traceback.format_exception(raised.value))
 
@@ -230,14 +413,14 @@ def test_actual_serialized_body_limit_precedes_dns(monkeypatch):
     monkeypatch.setattr("elspeth.core.security.web._resolve_hostname", lambda *a, **k: pytest.fail("DNS before body admission"))
     config = PowerAutomateSourceConfig.from_dict({**options(), "max_request_body_bytes": 10})
     with client(config) as transport, pytest.raises(PowerAutomateClientError, match="request_too_large"):
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
 
 
 def test_fingerprint_key_required_even_in_dev_mode(monkeypatch):
     monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
     monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
     with client() as transport, pytest.raises(PowerAutomateClientError, match="fingerprint_key_required"):
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
 
 
 def test_revoked_guard_precedes_dns_and_sdk(monkeypatch):
@@ -246,7 +429,7 @@ def test_revoked_guard_precedes_dns_and_sdk(monkeypatch):
 
     monkeypatch.setattr("elspeth.core.security.web._resolve_hostname", lambda *a, **k: pytest.fail("DNS under revoked authority"))
     with client(guard=guard) as transport, pytest.raises(FrameworkBugError, match="attempt revoked"):
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
 
 
 def test_verify_oauth_preflight_precedes_dns_and_sdk(monkeypatch):
@@ -258,7 +441,7 @@ def test_verify_oauth_preflight_precedes_dns_and_sdk(monkeypatch):
         client(PowerAutomateSourceConfig.from_dict(options("managed_identity")), session=session) as transport,
         pytest.raises(FrameworkBugError, match="preflight refusal"),
     ):
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
     session.preflight_verify_http_managed_identity.assert_called_once()
 
 
@@ -288,7 +471,7 @@ def test_bound_sink_capability_has_exact_audited_refs(public_dns):
         )
     )
     route = respx.post(f"https://{IP}:443/encoded%2Fpath?sig=fake-SAS-capability").mock(return_value=httpx.Response(200, json={"ok": True}))
-    result = capability.post_json(SinkEffectHTTPPostRequest({"operation": "status"}))
+    result = capability.post_json(SinkEffectHTTPPostRequest({"operation": "status"}, parse_response=bytes))
     captured = audit.record_operation_call.call_args.kwargs
     assert captured["operation_id"] == "member-status"
     assert result.call_id == "actual-call-0"
@@ -324,9 +507,9 @@ def test_limiter_wait_cannot_send_under_revoked_authority(public_dns, revoke):
     with client(guard=guard, registry=Registry()) as transport:
         if revoke:
             with pytest.raises(FrameworkBugError, match="attempt revoked"):
-                transport.post_json(BODY)
+                transport.post_json(BODY, parse_response=bytes)
         else:
-            transport.post_json(BODY)
+            transport.post_json(BODY, parse_response=bytes)
     assert route.call_count == (0 if revoke else 1)
     assert events[:3] == ["guard", "wait", "guard"]
 
@@ -344,7 +527,7 @@ def test_post_return_fence_failure_does_not_return_receipt(public_dns):
     audit = recorder()
     route = respx.post(f"https://{IP}:443/encoded%2Fpath?sig=fake-SAS-capability").mock(return_value=httpx.Response(200, json={"ok": True}))
     with client(audit=audit, guard=guard) as transport, pytest.raises(FrameworkBugError, match="post-send fence lost"):
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
     assert route.call_count == 1
     assert audit.record_operation_call.call_count == 1
 
@@ -355,7 +538,7 @@ def test_audit_failure_after_remote_response_never_returns_receipt(public_dns):
     audit.record_operation_call.side_effect = AuditIntegrityError("payload-store write failed")
     route = respx.post(f"https://{IP}:443/encoded%2Fpath?sig=fake-SAS-capability").mock(return_value=httpx.Response(200, json={"ok": True}))
     with client(audit=audit) as transport, pytest.raises(AuditIntegrityError, match="payload-store write failed"):
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
     assert route.call_count == 1
 
 
@@ -365,7 +548,7 @@ def test_global_raw_secret_switch_keeps_power_automate_fingerprints(public_dns, 
     audit = recorder()
     respx.post(f"https://{IP}:443/encoded%2Fpath?sig=fake-SAS-capability").mock(return_value=httpx.Response(200, json={"ok": True}))
     with client(audit=audit) as transport:
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
     recorded = audit.record_operation_call.call_args.kwargs["request_data"].to_dict()
     assert "fingerprint" in recorded["url"]
     assert "fake-SAS-capability" not in repr(recorded)
@@ -403,7 +586,7 @@ def test_archived_oauth_admission_precedes_deferred_resolution(monkeypatch):
         ) as transport,
         pytest.raises(AuditIntegrityError, match="preflight refused"),
     ):
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
 
 
 def test_archived_sas_rotation_refused_before_dns(monkeypatch):
@@ -426,7 +609,7 @@ def test_archived_sas_rotation_refused_before_dns(monkeypatch):
         ) as transport,
         pytest.raises(PowerAutomateClientError, match="authentication_failed") as raised,
     ):
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
     assert raised.value.__context__ is None
     session.preflight_verify_http_request.assert_not_called()
 
@@ -443,7 +626,7 @@ def test_closed_client_refuses_all_operations(public_dns):
     transport.close()
     transport.close()
     with pytest.raises(PowerAutomateClientError, match="client_closed"):
-        transport.post_json(BODY)
+        transport.post_json(BODY, parse_response=bytes)
 
 
 @respx.mock
@@ -455,9 +638,9 @@ def test_request_bound_measures_httpx_wire_serialization(public_dns, below_limit
     with client(config) as transport:
         if below_limit:
             with pytest.raises(PowerAutomateClientError, match="request_too_large"):
-                transport.post_json(BODY)
+                transport.post_json(BODY, parse_response=bytes)
         else:
-            transport.post_json(BODY)
+            transport.post_json(BODY, parse_response=bytes)
     assert route.call_count == (0 if below_limit else 1)
 
 
@@ -662,3 +845,19 @@ def test_foreign_token_attribute_failure_is_closed_at_sdk_boundary(monkeypatch):
         transport._bearer()
     assert raised.value.__context__ is None
     assert secret not in "".join(traceback.format_exception(raised.value))
+
+
+def offline_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Credential:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def get_token(self, scope: str) -> AccessToken:
+            return AccessToken("test-bearer", 9999999999)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+    monkeypatch.setattr("elspeth.core.security.web._resolve_hostname", lambda *args, **kwargs: [IP])
+    monkeypatch.setattr("azure.identity.ManagedIdentityCredential", Credential)

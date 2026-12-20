@@ -10,6 +10,37 @@ from elspeth.contracts.errors import MaxRetriesExceeded
 from elspeth.engine.retry import RetryManager
 
 
+@pytest.mark.parametrize("preflight", [False, True], ids=["row", "preflight"])
+def test_rejected_generations_do_not_advance_capacity_wait(monkeypatch: pytest.MonkeyPatch, preflight: bool) -> None:
+    from elspeth.contracts.errors import PluginRetryableError, RuntimePreflightFailedError
+    from elspeth.contracts.generation import MalformedGenerationError
+
+    waits: list[float] = []
+    retries: list[int] = []
+    monkeypatch.setattr("elspeth.engine.retry.time.sleep", waits.append)
+    manager = RetryManager(RuntimeRetryConfig(max_attempts=5, base_delay=1.0, max_delay=60.0, jitter=0.0, exponential_base=2.0))
+    outcomes = iter(
+        [
+            MalformedGenerationError("json_parse_failed"),
+            PluginRetryableError("busy", retryable=True),
+            MalformedGenerationError("empty_completion"),
+            PluginRetryableError("busy", retryable=True),
+            None,
+        ]
+    )
+
+    def dispatch() -> None:
+        error = next(outcomes)
+        if error is not None:
+            if preflight:
+                raise RuntimePreflightFailedError(plugin_name="llm", provider="test", cause=error)
+            raise error
+
+    manager.execute_with_retry(dispatch, is_retryable=lambda _: True, on_retry=lambda index, _: retries.append(index))
+    assert retries == [0, 1, 2, 3]
+    assert waits == [1.0, 2.0]
+
+
 class TestRetryManager:
     """Retry logic with tenacity."""
 

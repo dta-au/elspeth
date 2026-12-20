@@ -109,6 +109,13 @@ and a `verification_mismatch` event. Replay and verify must run with
 `concurrency.max_workers: 1`; the source live run may use a different worker
 count, including the default of 4.
 
+If you plan to replay or verify an LLM transform with two or more queries,
+use `pool_size: 1` for the original live run and keep that setting for later
+runs. Set it in the profile for a profile-bound transform. Ordered queries
+already run sequentially. Concurrent queries can finish in a different
+order on each run, so replay and verify refuse them before contacting the
+provider. A live run with concurrent queries remains available for inspection.
+
 Verification uses a fixed, non-configurable response comparison policy. It
 ignores only these fields:
 

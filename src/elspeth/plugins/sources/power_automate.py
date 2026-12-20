@@ -12,6 +12,7 @@ from elspeth.contracts.contexts import LifecycleContext, RateLimitRegistryProtoc
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.contracts.source_cancellation import SourceShutdownRequested
@@ -19,7 +20,7 @@ from elspeth.contracts.source_read_verification import CanonicalJSONSourceReadCa
 from elspeth.core.config import sanitize_node_config_for_audit
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.clients.power_automate import PowerAutomateOperationClient
-from elspeth.plugins.infrastructure.power_automate import PROTOCOL, PowerAutomateSourceConfig, parse_read_response
+from elspeth.plugins.infrastructure.power_automate import PROTOCOL, PowerAutomateReadPage, PowerAutomateSourceConfig, parse_read_response
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
@@ -71,7 +72,7 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
     name = "power_automate"
     plugin_version = "1.0.0"
     determinism = Determinism.EXTERNAL_CALL
-    source_file_hash: str | None = "sha256:09cfdc9a4d586746"
+    source_file_hash: str | None = "sha256:05859bd87f96c443"
     config_model = PowerAutomateSourceConfig
     _normalizes_external_names = True
     observed_value_type: ClassVar[str | None] = None
@@ -182,29 +183,42 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
             cursor: str | None = None
             cursors: set[str] = set()
             row_index = 0
+
+            def admit_page(body: bytes) -> PowerAutomateReadPage:
+                candidate = parse_read_response(body, page_size=self._cfg.page_size)
+                if snapshot is not None and candidate.snapshot_id != snapshot:
+                    raise MalformedResponseError(
+                        "Snapshot changed", reason=MalformedResponseReason.FLOW_PAGE
+                    ) from PowerAutomateSourceError("snapshot_mismatch")
+                if candidate.next_cursor is not None and candidate.next_cursor in cursors:
+                    raise MalformedResponseError("Cursor repeated", reason=MalformedResponseReason.FLOW_PAGE) from PowerAutomateSourceError(
+                        "cursor_cycle"
+                    )
+                return candidate
+
             for page_index in range(self._cfg.max_pages):
                 self._check_shutdown(ctx)
-                response = self._client.post_json(
-                    {
-                        "protocol": PROTOCOL,
-                        "operation": "read",
-                        "query": deep_thaw(self._cfg.query),
-                        "snapshot_id": snapshot,
-                        "cursor": cursor,
-                        "page_size": self._cfg.page_size,
-                    }
-                )
+                try:
+                    response = self._client.post_json(
+                        {
+                            "protocol": PROTOCOL,
+                            "operation": "read",
+                            "query": deep_thaw(self._cfg.query),
+                            "snapshot_id": snapshot,
+                            "cursor": cursor,
+                            "page_size": self._cfg.page_size,
+                        },
+                        parse_response=admit_page,
+                    )
+                except MalformedResponseError as exc:
+                    if isinstance(exc.__cause__, PowerAutomateSourceError):
+                        raise exc.__cause__ from None
+                    raise
                 self._check_shutdown(ctx)
-                if response.status_code != 200:
-                    raise PowerAutomateSourceError("http_status")
-                if response.content_type is None or response.content_type.split(";", 1)[0].strip().lower() != "application/json":
-                    raise PowerAutomateSourceError("media_type")
-                page = parse_read_response(response.body, page_size=self._cfg.page_size)
-                if snapshot is not None and page.snapshot_id != snapshot:
-                    raise PowerAutomateSourceError("snapshot_mismatch")
+                page = response.parsed
+                if not isinstance(page, PowerAutomateReadPage):
+                    raise FrameworkBugError("Power Automate read did not return an admitted page")
                 snapshot = page.snapshot_id
-                if page.next_cursor is not None and page.next_cursor in cursors:
-                    raise PowerAutomateSourceError("cursor_cycle")
                 if page_index + 1 == self._cfg.max_pages and page.next_cursor is not None:
                     raise PowerAutomateSourceError("page_limit")
                 if row_index + len(page.rows) > self._cfg.max_rows or (

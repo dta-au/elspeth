@@ -59,7 +59,7 @@ def test_130_archived_sas_without_fingerprint_key_reports_fingerprint_key_requir
     monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
     code: str | None = None
     try:
-        transport.post_json(_PA_BODY)
+        transport.post_json(_PA_BODY, parse_response=bytes)
     except PowerAutomateClientError as exc:
         code = exc.code
     finally:
