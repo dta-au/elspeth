@@ -11,7 +11,6 @@ import binascii
 import json as json_module
 import math
 import re
-import time
 import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -42,7 +41,7 @@ from elspeth.contracts.call_data import (
 )
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import AuditIntegrityError, TransformErrorReason
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted, TransformErrorReason
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.http_policy import HTTP_FAILURE_CODES, HTTPAuditPolicy, HTTPFailureCode
@@ -71,7 +70,7 @@ from elspeth.core.security.web import (
     validate_allowed_http_origin,
     validate_url_for_ssrf,
 )
-from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, TelemetryEmitCallback
+from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, CallTiming, TelemetryEmitCallback
 from elspeth.plugins.infrastructure.clients.deadline import (
     DeadlineHTTPTransport,
     HTTPDeadline,
@@ -79,7 +78,7 @@ from elspeth.plugins.infrastructure.clients.deadline import (
     deadline_bound_client,
     http_deadline_scope,
 )
-from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE
+from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE, assess_links
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     filter_response_headers as _filter_response_headers,
 )
@@ -172,9 +171,40 @@ _REPLAYABLE_TRANSPORT_ERRORS: Mapping[str, type[httpx.TransportError]] = Mapping
 )
 
 
+def _redirect_refusal_error(status_code: int) -> HTTPCallError:
+    """A sent parent keeps its own status. Only the refused hop is unsent."""
+    return HTTPCallError(type="HTTPRedirectError", message="Redirect permit wait exceeded", status_code=status_code, request_sent=True)
+
+
+def _replayed_redirect_target(response: httpx.Response, logical_url: str) -> str:
+    """Resolve retained Location against the hostname URL, as for a live hop."""
+    if not response.is_redirect or "location" not in response.headers or not response.headers["location"]:
+        raise AuditIntegrityError("Missing retained redirect destination")
+    try:
+        return str(httpx.URL(logical_url).join(response.headers["location"]))
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise AuditIntegrityError("Invalid retained redirect destination") from exc
+
+
+def _retained_limiter_refusal(evidence: ReplayCallEvidence) -> LimiterWaitExceeded:
+    error = evidence.error_data
+    if (
+        evidence.status is not CallStatus.ERROR
+        or evidence.response_data is not None
+        or error is None
+        or evidence.latency_ms is not None
+        or evidence.limiter_wait_ms is None
+    ):
+        raise AuditIntegrityError("Invalid HTTP limiter refusal")
+    refusal = LimiterWaitExceeded.from_audit_dict(error)
+    if error != refusal.to_audit_dict():
+        raise AuditIntegrityError("Invalid HTTP limiter refusal")
+    return refusal
+
+
 def _recorded_transport_failure(
     evidence: ReplayCallEvidence, *, request: httpx.Request
-) -> tuple[httpx.TransportError, RawCallPayload] | None:
+) -> tuple[httpx.TransportError | LimiterWaitExceeded, RawCallPayload] | None:
     """Rebuild a recorded transport failure and its error evidence, or None when the evidence is not one.
 
     A transport failure is an ERROR call with no response payload whose error
@@ -185,19 +215,8 @@ def _recorded_transport_failure(
     if evidence.status is not CallStatus.ERROR or evidence.response_data is not None or evidence.error_data is None:
         return None
     error = evidence.error_data
-    if set(error) == {"type", "message", "refusal_category", "wait_budget_seconds", "request_sent"}:
-        budget = error["wait_budget_seconds"]
-        if (
-            error["type"] == "HTTPLimiterRefusal"
-            and error["refusal_category"] == "rate_limiter"
-            and type(budget) in (int, float)
-            and math.isfinite(budget)
-            and budget > 0
-            and error["request_sent"] is False
-            and type(error["message"]) is str
-        ):
-            return HTTPLimiterRefusal(float(budget), request=request), RawCallPayload(error)
-        return None
+    if "type" in error and error["type"] == LimiterWaitExceeded.__name__:
+        return _retained_limiter_refusal(evidence), RawCallPayload(error)
     if set(error) != {"type", "message"}:
         return None
     error_type = error["type"]
@@ -475,11 +494,16 @@ class HTTPPolicyError(httpx.HTTPError):
         code: HTTPFailureCode,
         *,
         response_payload: HTTPCallResponse | None = None,
-        wait_budget_seconds: float | None = None,
+        limiter_refusal: LimiterWaitExceeded | None = None,
         reason: HTTPBodyReason | None = None,
     ) -> None:
         if code not in HTTP_FAILURE_CODES:
             raise ValueError("HTTP policy error requires a closed failure code")
+        if code == "limiter_wait_exceeded":
+            if type(limiter_refusal) is not LimiterWaitExceeded or response_payload is not None:
+                raise ValueError("HTTP policy requires a no-send limiter refusal")
+        elif limiter_refusal is not None:
+            raise ValueError("unexpected HTTP limiter refusal")
         if reason is not None:
             if (
                 type(reason) not in (MalformedResponseReason, ResponseRefusedReason)
@@ -493,22 +517,16 @@ class HTTPPolicyError(httpx.HTTPError):
         self.code = code
         self.reason = reason
         self.response_payload = response_payload
-        self.refusal_category = "rate_limiter" if wait_budget_seconds is not None else None
-        self.wait_budget_seconds = wait_budget_seconds
-        self.request_sent = False if wait_budget_seconds is not None else None
-
-
-class HTTPLimiterRefusal(httpx.ConnectTimeout):
-    """A permit was refused before an HTTP request reached the transport."""
-
-    def __init__(self, wait_budget_seconds: float, *, request: httpx.Request | None = None) -> None:
-        super().__init__(f"Rate-limiter wait exceeded {wait_budget_seconds}s; no request was sent", request=request)
-        self.refusal_category = "rate_limiter"
-        self.wait_budget_seconds = wait_budget_seconds
-        self.request_sent = False
+        self.limiter_refusal = limiter_refusal
 
 
 def _http_error_evidence(error: Exception, *, policy_code: HTTPFailureCode | None = None) -> HTTPCallError:
+    if isinstance(error, LimiterWaitInterrupted):
+        return HTTPCallError.interrupted_before_send()
+    if isinstance(error, LimiterWaitExceeded):
+        return HTTPCallError.from_limiter_refusal(error)
+    if isinstance(error, HTTPPolicyError) and error.limiter_refusal is not None:
+        return HTTPCallError.from_limiter_refusal(error.limiter_refusal)
     if isinstance(error, (HTTPResponseBodyRefused, HTTPPolicyError)) and error.reason is not None:
         return HTTPCallError(
             type=response_error_type(error.reason),
@@ -516,20 +534,18 @@ def _http_error_evidence(error: Exception, *, policy_code: HTTPFailureCode | Non
             status_code=error.response_payload.status_code if error.response_payload is not None else None,
             reason=error.reason,
         )
-    refusal = error if isinstance(error, HTTPLimiterRefusal) else None
     message = policy_code if policy_code is not None else _sanitize_http_error_message(str(error))
     return HTTPCallError(
         type="HTTPPolicyError" if policy_code is not None else type(error).__name__,
         message=message if message.strip() else type(error).__name__,
-        refusal_category=None if refusal is None else refusal.refusal_category,
-        wait_budget_seconds=None if refusal is None else refusal.wait_budget_seconds,
-        request_sent=None if refusal is None else refusal.request_sent,
     )
 
 
 def _policy_failure_code(error: Exception) -> HTTPFailureCode:
     if isinstance(error, HTTPPolicyError):
         return error.code
+    if isinstance(error, LimiterWaitExceeded):
+        return "limiter_wait_exceeded"
     if isinstance(error, (HTTPDeadlineExceeded, httpx.TimeoutException)):
         return "deadline_exceeded"
     if isinstance(error, HTTPResponseBodyRefused):
@@ -593,6 +609,15 @@ type ResponseRejection = MalformedResponseError | ResponseRefusedError | Service
 type ResponseClassifier = Callable[[httpx.Response], ResponseReason | ServiceReportedFailureError | None] | TransportOnly
 
 
+def _begin_request_timing(timing: CallTiming | None) -> CallTiming:
+    """Clear both measurements before validation or admission can fail."""
+    if timing is None:
+        return CallTiming()
+    timing.latency_ms = None
+    timing.limiter_wait_ms = None
+    return timing
+
+
 def _require_response_classifier(classifier: ResponseClassifier) -> None:
     if type(classifier) is not TransportOnly and not callable(classifier):
         raise TypeError("response_classifier must be callable or TransportOnly")
@@ -640,13 +665,24 @@ def _classify_response(
         return failure
 
 
+def _http_status_error(status_code: int, policy: HTTPAuditPolicy) -> HTTPCallError:
+    message = "transport_failed" if policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 else f"HTTP {status_code}"
+    return HTTPCallError(type="HTTPError", message=message, status_code=status_code)
+
+
+def _redirect_hop_verdict(status_code: int, policy: HTTPAuditPolicy) -> tuple[CallStatus, HTTPCallError | None]:
+    """A hop records transport status. Service classification belongs to the parent."""
+    if status_code < 400:
+        return CallStatus.SUCCESS, None
+    return CallStatus.ERROR, _http_status_error(status_code, policy)
+
+
 def _response_verdict(
     response: httpx.Response, classifier: ResponseClassifier, *, policy: HTTPAuditPolicy
 ) -> tuple[CallStatus, HTTPCallError | None, Exception | None]:
     status_code = response.status_code
     if not 200 <= status_code < 300:
-        message = "transport_failed" if policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 else f"HTTP {status_code}"
-        return CallStatus.ERROR, HTTPCallError(type="HTTPError", message=message, status_code=status_code), None
+        return CallStatus.ERROR, _http_status_error(status_code, policy), None
     if isinstance(classifier, TransportOnly):
         return CallStatus.SUCCESS, None, None
     try:
@@ -734,8 +770,8 @@ class AuditedHTTPClient(AuditedClientBase):
             telemetry_emit: Callback to emit telemetry events
             timeout: Total wall-clock seconds from dispatch for one request
                 (default: 30.0), including DNS, connect, TLS, send, headers,
-                body, and every redirect hop. Rate-limiter waits are bounded
-                separately by the same number of seconds.
+                body, and every redirect hop. The service's optional limiter
+                cap controls admission separately.
             base_url: Optional base URL to prepend to all requests
             headers: Default headers for all requests
             limiter: Optional rate limiter for throttling requests
@@ -810,6 +846,17 @@ class AuditedHTTPClient(AuditedClientBase):
     def _audit_headers(self, response: httpx.Response) -> dict[str, str]:
         return self._filter_response_headers(dict(_received_headers(response)), response=response)
 
+    def _headers_replayable(self, headers: httpx.Headers, response: httpx.Response) -> bool:
+        # A literal Link field can equal the redaction marker. Admission
+        # requires the parser's decision even when rendering changed no bytes.
+        if (
+            "link" in headers
+            and not assess_links(headers["link"], response, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC).exact
+        ):
+            return False
+        fields = dict(headers)
+        return self._filter_response_headers(fields, response=response) == fields
+
     def _filter_response_headers(self, headers: dict[str, str], *, response: httpx.Response | None = None) -> dict[str, str]:
         # h11 admits only ASCII token names, including for headers we exclude.
         if any(not name.isascii() for name in headers):
@@ -832,6 +879,7 @@ class AuditedHTTPClient(AuditedClientBase):
         response_data: CallPayload | None = None,
         error: CallPayload | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         approved_prompt_artifact_hash: str | None = None,
         token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE,
         llm_call_attempt: str | None = None,
@@ -848,6 +896,7 @@ class AuditedHTTPClient(AuditedClientBase):
             response_data=response_data,
             error=error,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             approved_prompt_artifact_hash=approved_prompt_artifact_hash,
             token_usage=token_usage,
             llm_call_attempt=llm_call_attempt,
@@ -952,7 +1001,8 @@ class AuditedHTTPClient(AuditedClientBase):
         request_data: Mapping[str, Any],
         response_data: Mapping[str, Any] | None,
         error_data: CallPayload | None,
-        latency_ms: float,
+        latency_ms: float | None,
+        limiter_wait_ms: float | None = None,
         call_status: CallStatus,
         request_payload: CallPayload,
         response_payload: CallPayload | None = None,
@@ -984,6 +1034,7 @@ class AuditedHTTPClient(AuditedClientBase):
             response_data=response_payload,
             error=error_data,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             source_call_id=source_call_id,
         )
 
@@ -993,6 +1044,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 provider=self._extract_provider(full_url) if telemetry_provider is None else telemetry_provider,
                 call_status=call_status,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_data=request_data,
                 response_data=response_data,
                 request_payload=request_payload,
@@ -1092,10 +1144,13 @@ class AuditedHTTPClient(AuditedClientBase):
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unexpected content")
         response.headers = httpx.Headers(headers)
         # Validate Link as one received field and reuse the parse during replay.
-        if "link" in response.headers and self._audit_headers(response) != dict(response.headers):
+        if "link" in response.headers and not self._headers_replayable(response.headers, response):
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unsafe transport headers")
-        if redirect_hop and evidence.status is not (CallStatus.SUCCESS if status_code < 400 else CallStatus.ERROR):
-            raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has contradictory status")
+        if redirect_hop:
+            status, error = _redirect_hop_verdict(status_code, self._audit_policy)
+            expected_error = error.to_dict() if error is not None else None
+            if evidence.status is not status or canonical_json(evidence.error_data) != canonical_json(expected_error):
+                raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has contradictory status")
         return response
 
     def _record_replayed_response(
@@ -1122,7 +1177,8 @@ class AuditedHTTPClient(AuditedClientBase):
             request_data=request_payload.to_dict(),
             response_data=evidence.response_data,
             error_data=error if failure is not None else recorded_error,
-            latency_ms=evidence.latency_ms or 0.0,
+            latency_ms=evidence.latency_ms,
+            limiter_wait_ms=evidence.limiter_wait_ms,
             call_status=status,
             request_payload=request_payload,
             response_payload=RawCallPayload(evidence.response_data or {}),
@@ -1134,6 +1190,7 @@ class AuditedHTTPClient(AuditedClientBase):
     def _replay_request(
         self,
         *,
+        timing: CallTiming,
         method: str,
         full_url: str,
         request_dto: HTTPCallRequest,
@@ -1157,6 +1214,8 @@ class AuditedHTTPClient(AuditedClientBase):
             current_operation_id=self._operation_id,
             current_call_index=call_index,
         )
+        timing.latency_ms = evidence.latency_ms
+        timing.limiter_wait_ms = evidence.limiter_wait_ms
         expected_url = str(httpx.Request(method, full_url, params=params).url)
         recorded_failure = _recorded_transport_failure(evidence, request=httpx.Request(method, expected_url))
         if recorded_failure is not None:
@@ -1170,7 +1229,8 @@ class AuditedHTTPClient(AuditedClientBase):
                 request_data=request_data,
                 response_data=None,
                 error_data=failure_payload,
-                latency_ms=evidence.latency_ms or 0.0,
+                latency_ms=evidence.latency_ms,
+                limiter_wait_ms=evidence.limiter_wait_ms,
                 call_status=evidence.status,
                 request_payload=request_dto,
                 token_id_override=token_id,
@@ -1206,6 +1266,7 @@ class AuditedHTTPClient(AuditedClientBase):
     def _replay_ssrf_request(
         self,
         *,
+        timing: CallTiming,
         method: str,
         request: SSRFSafeRequest,
         logical_request_url: str,
@@ -1271,6 +1332,8 @@ class AuditedHTTPClient(AuditedClientBase):
         )
         if archived_request_id is not None and evidence.source_call_id != archived_request_id:
             raise AuditIntegrityError("Archived HTTP credential does not belong to the replayed source call")
+        timing.latency_ms = evidence.latency_ms
+        timing.limiter_wait_ms = evidence.limiter_wait_ms
         recorded_failure = _recorded_transport_failure(evidence, request=httpx.Request(method, request.connection_url, params=params))
         if recorded_failure is not None:
             transport_failure, recorded_error = recorded_failure
@@ -1280,11 +1343,14 @@ class AuditedHTTPClient(AuditedClientBase):
                 request_data=audit_request_data,
                 response_data=None,
                 error_data=recorded_error,
-                latency_ms=evidence.latency_ms or 0.0,
+                latency_ms=evidence.latency_ms,
+                limiter_wait_ms=evidence.limiter_wait_ms,
                 call_status=evidence.status,
                 request_payload=audit_request_payload,
                 source_call_id=evidence.source_call_id,
             )
+            if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 and isinstance(transport_failure, LimiterWaitExceeded):
+                raise HTTPPolicyError("limiter_wait_exceeded", limiter_refusal=transport_failure)
             raise transport_failure
         payload = evidence.response_data
         if payload is None or "transport" not in payload:
@@ -1298,16 +1364,19 @@ class AuditedHTTPClient(AuditedClientBase):
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} has incomplete redirects")
         if (not follow_redirects and redirect_count) or redirect_count > max_redirects:
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} exceeds requested redirect policy")
+        pending_hops: list[tuple[int, ReplayCallEvidence, Mapping[str, Any]]] = []
+        first_hop_url: str | None = None
+        next_hop_url: str | None = None
         last_hop_url: str | None = None
         last_hop_transport_url: str | None = None
-        for raw_hop in raw_hops:
+        refusal: LimiterWaitExceeded | None = None
+        for hop_number, raw_hop in enumerate(raw_hops, start=1):
             if type(raw_hop) not in (dict, MappingProxyType):
                 raise AuditIntegrityError("SSRF-safe HTTP replay has malformed redirect evidence")
-            if "request" not in raw_hop or "response" not in raw_hop:
+            if set(raw_hop) not in ({"request", "response"}, {"request", "error"}):
                 raise AuditIntegrityError("SSRF-safe HTTP replay has missing redirect payloads")
             hop_request = raw_hop["request"]
-            hop_response = raw_hop["response"]
-            if type(hop_request) not in (dict, MappingProxyType) or type(hop_response) not in (dict, MappingProxyType):
+            if type(hop_request) not in (dict, MappingProxyType):
                 raise AuditIntegrityError("SSRF-safe HTTP replay has missing redirect payloads")
             hop_index = self._next_call_index()
             hop_evidence = session.replay_call(
@@ -1317,30 +1386,56 @@ class AuditedHTTPClient(AuditedClientBase):
                 current_operation_id=self._operation_id,
                 current_call_index=hop_index,
             )
-            if hop_evidence.response_data != hop_response:
-                raise AuditIntegrityError(f"SSRF-safe HTTP replay hop {hop_evidence.source_call_id} differs from parent archive")
-            if "method" not in hop_request or "transport" not in hop_response:
+            if "method" not in hop_request or hop_request["method"] != "GET":
                 raise AuditIntegrityError(f"SSRF-safe HTTP replay hop {hop_evidence.source_call_id} lacks required fields")
-            hop_method = hop_request["method"]
-            hop_transport = hop_response["transport"]
-            if type(hop_transport) not in (dict, MappingProxyType) or "request_url" not in hop_transport:
-                raise AuditIntegrityError(f"SSRF-safe HTTP replay hop {hop_evidence.source_call_id} lacks transport URL")
-            hop_url = hop_transport["request_url"]
-            if type(hop_method) is not str or type(hop_url) is not str:
-                raise AuditIntegrityError(f"SSRF-safe HTTP replay hop {hop_evidence.source_call_id} lacks transport URL")
             if "url" not in hop_request:
                 raise AuditIntegrityError(f"SSRF-safe HTTP replay hop {hop_evidence.source_call_id} lacks logical URL")
             archived_hop_url = hop_request["url"]
             if type(archived_hop_url) is not str:
                 raise AuditIntegrityError(f"SSRF-safe HTTP replay hop {hop_evidence.source_call_id} lacks logical URL")
+            if hop_number == 1:
+                first_hop_url = archived_hop_url
+            elif archived_hop_url != next_hop_url:
+                raise AuditIntegrityError("Inconsistent retained redirect destination")
             validate_allowed_http_origin(archived_hop_url, allowed_origins)
             if bound_header_origin is not None:
                 validate_allowed_http_origin(archived_hop_url, (bound_header_origin,))
-            last_hop_url = archived_hop_url
-            last_hop_transport_url = hop_url
-            self._restore_replay_response(
-                hop_evidence, method=hop_method, expected_url=hop_url, request_headers=request_headers, redirect_hop=True
-            )
+            hop_response = hop_evidence.response_data
+            if "error" in raw_hop:
+                if (
+                    hop_number != redirect_count
+                    or "hop_number" not in hop_request
+                    or type(hop_request["hop_number"]) is not int
+                    or hop_request["hop_number"] != hop_number
+                    or canonical_json(hop_evidence.error_data) != canonical_json(raw_hop["error"])
+                ):
+                    raise AuditIntegrityError("Invalid retained redirect refusal")
+                refusal = _retained_limiter_refusal(hop_evidence)
+            else:
+                if hop_response is None or hop_response != raw_hop["response"]:
+                    raise AuditIntegrityError(f"SSRF-safe HTTP replay hop {hop_evidence.source_call_id} differs from parent archive")
+                if "transport" not in hop_response:
+                    raise AuditIntegrityError(f"SSRF-safe HTTP replay hop {hop_evidence.source_call_id} lacks required fields")
+                hop_transport = hop_response["transport"]
+                if type(hop_transport) not in (dict, MappingProxyType) or "request_url" not in hop_transport:
+                    raise AuditIntegrityError(f"SSRF-safe HTTP replay hop {hop_evidence.source_call_id} lacks transport URL")
+                hop_url = hop_transport["request_url"]
+                if type(hop_url) is not str:
+                    raise AuditIntegrityError(f"SSRF-safe HTTP replay hop {hop_evidence.source_call_id} lacks transport URL")
+                last_hop_url = archived_hop_url
+                last_hop_transport_url = hop_url
+                restored_hop = self._restore_replay_response(
+                    hop_evidence, method="GET", expected_url=hop_url, request_headers=request_headers, redirect_hop=True
+                )
+                if hop_number < redirect_count:
+                    next_hop_url = _replayed_redirect_target(restored_hop, archived_hop_url)
+                elif "status_code" not in payload or restored_hop.status_code != payload["status_code"]:
+                    raise AuditIntegrityError("HTTP redirect final status differs from the parent")
+                elif hop_evidence.status is CallStatus.ERROR and (
+                    evidence.status is not CallStatus.ERROR
+                    or canonical_json(evidence.error_data) != canonical_json(hop_evidence.error_data)
+                ):
+                    raise AuditIntegrityError("HTTP redirect final error differs from the parent")
             hop_audit_request: Mapping[str, Any] = hop_request
             if self._archived_auth_for_replay:
                 if "headers" not in hop_request:
@@ -1362,16 +1457,7 @@ class AuditedHTTPClient(AuditedClientBase):
                             "identity": "archived_fingerprint",
                         },
                     }
-            self._record_call(
-                call_index=hop_index,
-                call_type=CallType.HTTP_REDIRECT,
-                status=hop_evidence.status,
-                request_data=RawCallPayload(hop_audit_request),
-                response_data=RawCallPayload(hop_response),
-                error=RawCallPayload(hop_evidence.error_data) if hop_evidence.error_data is not None else None,
-                latency_ms=hop_evidence.latency_ms,
-                source_call_id=hop_evidence.source_call_id,
-            )
+            pending_hops.append((hop_index, hop_evidence, hop_audit_request))
         if "logical_url" not in transport or "request_url" not in transport:
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} lacks redirect URLs")
         logical_url = transport["logical_url"]
@@ -1380,14 +1466,54 @@ class AuditedHTTPClient(AuditedClientBase):
         validate_allowed_http_origin(logical_url, allowed_origins)
         if _fingerprint_url(logical_url) != logical_url:
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} has unsafe logical URL")
-        if redirect_count == 0 and logical_url != logical_request_url:
+        # A refused hop never supplied a response. The parent retained the
+        # initial redirect, with each completed hop archived independently.
+        initial_response = redirect_count == 0 or refusal is not None
+        if initial_response and logical_url != logical_request_url:
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} changed URL")
-        if redirect_count and (logical_url != last_hop_url or transport["request_url"] != last_hop_transport_url):
+        if not initial_response and (logical_url != last_hop_url or transport["request_url"] != last_hop_transport_url):
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} has inconsistent final redirect")
-        expected_url = str(httpx.Request(method, request.connection_url, params=params).url) if redirect_count == 0 else None
+        expected_url = str(httpx.Request(method, request.connection_url, params=params).url) if initial_response else None
         response = self._restore_replay_response(
-            evidence, method=method if redirect_count == 0 else "GET", expected_url=expected_url, request_headers=request_headers
+            evidence, method=method if initial_response else "GET", expected_url=expected_url, request_headers=request_headers
         )
+        parent_error = _redirect_refusal_error(response.status_code) if refusal is not None else None
+        if parent_error is not None and (
+            evidence.status is not CallStatus.ERROR
+            or canonical_json(evidence.error_data) != canonical_json(parent_error.to_dict())
+            or _replayed_redirect_target(response, logical_url) != first_hop_url
+        ):
+            raise AuditIntegrityError("Contradictory HTTP redirect refusal")
+
+        # A later malformed refusal or inconsistent parent invalidates the
+        # chain. Validate every hop before writing any of its replay records.
+        for hop_index, hop_evidence, hop_audit_request in pending_hops:
+            self._record_call(
+                call_index=hop_index,
+                call_type=CallType.HTTP_REDIRECT,
+                status=hop_evidence.status,
+                request_data=RawCallPayload(hop_audit_request),
+                response_data=RawCallPayload(hop_evidence.response_data) if hop_evidence.response_data is not None else None,
+                error=RawCallPayload(hop_evidence.error_data) if hop_evidence.error_data is not None else None,
+                latency_ms=hop_evidence.latency_ms,
+                limiter_wait_ms=hop_evidence.limiter_wait_ms,
+                source_call_id=hop_evidence.source_call_id,
+            )
+        if refusal is not None:
+            self._record_and_emit(
+                call_index=call_index,
+                full_url=logical_url,
+                request_data=audit_request_data,
+                response_data=payload,
+                error_data=parent_error,
+                latency_ms=evidence.latency_ms,
+                limiter_wait_ms=evidence.limiter_wait_ms,
+                call_status=evidence.status,
+                request_payload=audit_request_payload,
+                response_payload=RawCallPayload(payload),
+                source_call_id=evidence.source_call_id,
+            )
+            raise refusal
         response.extensions[LOGICAL_URL_EXTENSION] = logical_url
         call = self._record_replayed_response(
             evidence,
@@ -1404,7 +1530,8 @@ class AuditedHTTPClient(AuditedClientBase):
         *,
         provider: str,
         call_status: CallStatus,
-        latency_ms: float,
+        latency_ms: float | None,
+        limiter_wait_ms: float | None,
         request_data: Mapping[str, Any],
         response_data: Mapping[str, Any] | None,
         request_payload: CallPayload,
@@ -1424,6 +1551,7 @@ class AuditedHTTPClient(AuditedClientBase):
                     provider=provider,
                     status=call_status,
                     latency_ms=latency_ms,
+                    limiter_wait_ms=limiter_wait_ms,
                     state_id=self._telemetry_state_id(),
                     operation_id=self._telemetry_operation_id(),
                     token_id=effective_token_id,
@@ -1566,15 +1694,14 @@ class AuditedHTTPClient(AuditedClientBase):
         """
         if type(response.headers) is not httpx.Headers:
             return None
-        if any(hop.response.transport is None for hop in redirect_hops):
+        if any(hop.response is not None and hop.response.transport is None for hop in redirect_hops):
             return None
         if "content-encoding" in response.headers:
             return None
-        received = dict(_received_headers(response))
-        if self._filter_response_headers(received, response=response) != received:
+        received = _received_headers(response)
+        if not self._headers_replayable(received, response):
             return None
-        observed = dict(response.headers)
-        if observed != received and self._filter_response_headers(observed, response=response) != observed:
+        if response.headers.raw != received.raw and not self._headers_replayable(response.headers, response):
             return None
         try:
             request_url = str(response.request.url)
@@ -1678,6 +1805,7 @@ class AuditedHTTPClient(AuditedClientBase):
     def _execute_request(
         self,
         *,
+        timing: CallTiming | None = None,
         method: str,
         url: str,
         response_classifier: ResponseClassifier,
@@ -1720,6 +1848,7 @@ class AuditedHTTPClient(AuditedClientBase):
         Raises:
             httpx.HTTPError: For network/HTTP errors
         """
+        timing = _begin_request_timing(timing)
         _require_response_classifier(response_classifier)
         if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
             raise contract_errors.FrameworkBugError("Power Automate HTTP policy requires IP-pinned requests")
@@ -1746,6 +1875,7 @@ class AuditedHTTPClient(AuditedClientBase):
 
         if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.REPLAY:
             return self._replay_request(
+                timing=timing,
                 method=method,
                 full_url=full_url,
                 request_dto=request_dto,
@@ -1759,15 +1889,10 @@ class AuditedHTTPClient(AuditedClientBase):
 
         self._admit_verify_call(call_type=CallType.HTTP, request_data=request_data, call_index=call_index)
 
-        start = time.perf_counter()
         response: httpx.Response | None = None
 
         try:
-            if self._call_mode_session is None or self._call_mode_session.mode is not RunMode.REPLAY:
-                try:
-                    self._acquire_rate_limit(timeout=effective_timeout)
-                except TimeoutError as exc:
-                    raise HTTPLimiterRefusal(effective_timeout) from exc
+            self._acquire_rate_limit(timing=timing)
             if self._client is None:
                 with self._client_init_lock:
                     if self._client is None:
@@ -1779,7 +1904,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 raise AuditIntegrityError("HTTP client absent after verify admission")
             # Dispatch to the correct httpx method. The scope makes the
             # timeout the request's total wall time, body read included.
-            with http_deadline_scope(effective_timeout) as deadline:
+            with http_deadline_scope(effective_timeout) as deadline, timing.provider_call():
                 response = self._request_with_optional_body_cap(
                     client,
                     method,
@@ -1791,7 +1916,6 @@ class AuditedHTTPClient(AuditedClientBase):
                     deadline=deadline,
                 )
         except Exception as e:
-            latency_ms = (time.perf_counter() - start) * 1000
             response_payload: HTTPCallResponse | None = None
             response_data: Mapping[str, Any] | None = None
             error_payload = _http_error_evidence(e)
@@ -1814,7 +1938,8 @@ class AuditedHTTPClient(AuditedClientBase):
                 request_data=request_data,
                 response_data=response_data,
                 error_data=error_payload,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
                 call_status=CallStatus.ERROR,
                 request_payload=request_dto,
                 response_payload=response_payload,
@@ -1832,8 +1957,6 @@ class AuditedHTTPClient(AuditedClientBase):
             assert refusal.response_payload is not None
             response_dto = refusal.response_payload
 
-        latency_ms = (time.perf_counter() - start) * 1000
-
         response_data = response_dto.to_dict()
 
         classifier_failure: Exception | None = None
@@ -1850,7 +1973,8 @@ class AuditedHTTPClient(AuditedClientBase):
             request_data=request_data,
             response_data=response_data,
             error_data=error_data,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             call_status=call_status,
             request_payload=request_dto,
             response_payload=response_dto,
@@ -1866,6 +1990,7 @@ class AuditedHTTPClient(AuditedClientBase):
         self,
         url: str,
         *,
+        timing: CallTiming | None = None,
         response_classifier: ResponseClassifier,
         json: Mapping[str, Any] | None = None,
         headers: dict[str, str] | None = None,
@@ -1879,6 +2004,7 @@ class AuditedHTTPClient(AuditedClientBase):
 
         Args:
             url: URL path (appended to base_url if configured)
+            timing: Optional output for this call's dispatch and permit wait measurements.
             json: JSON body to send (optional)
             headers: Additional headers for this request
             timeout: Total wall-clock deadline in seconds for this request (uses client default if None)
@@ -1900,6 +2026,7 @@ class AuditedHTTPClient(AuditedClientBase):
         """
         return self._execute_request(
             method="POST",
+            timing=timing,
             url=url,
             response_classifier=response_classifier,
             headers=headers,
@@ -1915,6 +2042,7 @@ class AuditedHTTPClient(AuditedClientBase):
         self,
         url: str,
         *,
+        timing: CallTiming | None = None,
         response_classifier: ResponseClassifier,
         headers: dict[str, str] | None = None,
         params: dict[str, str | int | float] | None = None,
@@ -1925,6 +2053,7 @@ class AuditedHTTPClient(AuditedClientBase):
 
         Args:
             url: URL path (appended to base_url if configured)
+            timing: Optional output for this call's dispatch and permit wait measurements.
             headers: Additional headers for this request
             params: Query parameters to append to URL
             timeout: Total wall-clock deadline in seconds for this request (uses client default if None)
@@ -1939,6 +2068,7 @@ class AuditedHTTPClient(AuditedClientBase):
         """
         return self._execute_request(
             method="GET",
+            timing=timing,
             url=url,
             response_classifier=response_classifier,
             headers=headers,
@@ -1955,7 +2085,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 before_send()
             except contract_errors.TIER_1_ERRORS:
                 raise
-            except (TypeError, AttributeError, KeyError, NameError):
+            except (InterruptedError, TypeError, AttributeError, KeyError, NameError):
                 raise
             except Exception:
                 if self._audit_policy is HTTPAuditPolicy.GENERIC:
@@ -1978,6 +2108,7 @@ class AuditedHTTPClient(AuditedClientBase):
         params: dict[str, str | int | float] | None,
         deadline: HTTPDeadline,
         follow_redirects: bool,
+        timing: CallTiming,
         before_send: Callable[[], None] | None = None,
     ) -> httpx.Response:
         """Send one IP-pinned request with method-specific httpx handling.
@@ -1985,17 +2116,12 @@ class AuditedHTTPClient(AuditedClientBase):
         ``deadline`` is the request's scoped total deadline; the Power
         Automate policy's literal-IP transport is bound to the same one.
         """
-        if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
-            with httpx.Client(
-                timeout=self._timeout,
-                follow_redirects=False,
-                trust_env=False,
-                transport=DeadlineHTTPTransport(deadline),
-                event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=follow_redirects)]},
-            ) as deadline_client:
-                self._run_before_send(before_send)
+
+        def send(transport: httpx.Client) -> httpx.Response:
+            self._run_before_send(before_send)
+            with timing.provider_call():
                 return self._request_with_optional_body_cap(
-                    deadline_client,
+                    transport,
                     method,
                     connection_url,
                     json=json,
@@ -2006,25 +2132,24 @@ class AuditedHTTPClient(AuditedClientBase):
                     extensions=extensions,
                     deadline=deadline,
                 )
-        self._run_before_send(before_send)
-        return self._request_with_optional_body_cap(
-            client,
-            method,
-            connection_url,
-            json=json,
-            form=form,
-            multipart_body=multipart_body,
-            params=params,
-            headers=headers,
-            extensions=extensions,
-            deadline=deadline,
-        )
+
+        if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
+            with httpx.Client(
+                timeout=self._timeout,
+                follow_redirects=False,
+                trust_env=False,
+                transport=DeadlineHTTPTransport(deadline),
+                event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=follow_redirects)]},
+            ) as deadline_client:
+                return send(deadline_client)
+        return send(client)
 
     def request_ssrf_safe(
         self,
         method: str,
         request: SSRFSafeRequest,
         *,
+        timing: CallTiming | None = None,
         response_classifier: ResponseClassifier,
         headers: dict[str, str] | None = None,
         fingerprinted_header_names: frozenset[str] = frozenset(),
@@ -2049,6 +2174,8 @@ class AuditedHTTPClient(AuditedClientBase):
         Args:
             method: HTTP method to send for the initial request.
             request: SSRFSafeRequest from validate_url_for_ssrf()
+            timing: Optional output for total dispatch time and the initial permit wait.
+                Each redirect's permit wait is recorded on that hop.
             headers: Additional headers for this request
             json: JSON body for POST requests.
             params: Query parameters for the request.
@@ -2076,6 +2203,7 @@ class AuditedHTTPClient(AuditedClientBase):
             httpx.HTTPError: For network/HTTP errors
             SSRFBlockedError: If redirect target resolves to blocked IP
         """
+        timing = _begin_request_timing(timing)
         _require_response_classifier(response_classifier)
         method_upper = method.upper()
         if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 and follow_redirects:
@@ -2149,6 +2277,7 @@ class AuditedHTTPClient(AuditedClientBase):
 
         if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.REPLAY:
             return self._replay_ssrf_request(
+                timing=timing,
                 method=method_upper,
                 request=request,
                 logical_request_url=logical_request_url,
@@ -2179,27 +2308,21 @@ class AuditedHTTPClient(AuditedClientBase):
         else:
             self._admit_verify_call(call_type=CallType.HTTP, request_data=request_data, call_index=call_index)
 
-        start = time.perf_counter()
         response: httpx.Response | None = None
         replay_hops: list[HTTPRedirectReplayHop] = []
         policy_failure: HTTPFailureCode | None = None
         policy_reason: HTTPBodyReason | None = None
         policy_response: HTTPCallResponse | None = None
-        policy_wait_budget: float | None = None
+        policy_limiter_refusal: LimiterWaitExceeded | None = None
 
         try:
-            if self._call_mode_session is None or self._call_mode_session.mode is not RunMode.REPLAY:
-                try:
-                    self._acquire_rate_limit(timeout=effective_timeout)
-                except TimeoutError as exc:
-                    raise HTTPLimiterRefusal(effective_timeout) from exc
+            self._acquire_rate_limit(timing=timing)
             # Ephemeral client for SSRF-safe requests: connection_url uses the
             # resolved IP (e.g. https://1.2.3.4:443/path), so all hostnames sharing
             # an IP would map to the same pool key. A shared client would reuse a
             # TLS connection established for hostname-A when requesting hostname-B,
             # silently skipping SNI negotiation and certificate verification.
-            # One deadline scope covers the request and every redirect hop, so
-            # the configured timeout is the logical request's total wall time.
+            # All hops share the same budget, paused during local permit waits.
             with http_deadline_scope(effective_timeout) as deadline:
                 with deadline_bound_client(
                     timeout=effective_timeout,
@@ -2219,6 +2342,7 @@ class AuditedHTTPClient(AuditedClientBase):
                         deadline=deadline,
                         follow_redirects=follow_redirects,
                         before_send=before_send,
+                        timing=timing,
                     )
 
                 # Handle redirects with SSRF validation at each hop
@@ -2237,9 +2361,8 @@ class AuditedHTTPClient(AuditedClientBase):
                         bound_header_origin=bound_header_origin,
                         fingerprinted_header_names=fingerprinted_header_names,
                         replay_hops=replay_hops,
+                        parent_timing=timing,
                     )
-
-            latency_ms = (time.perf_counter() - start) * 1000
 
             response_dto, response_data = self._build_response_payload(
                 response,
@@ -2250,8 +2373,6 @@ class AuditedHTTPClient(AuditedClientBase):
             )
 
         except Exception as e:
-            latency_ms = (time.perf_counter() - start) * 1000
-
             response_payload: HTTPCallResponse | None = None
             error_response_data: Mapping[str, Any] | None = None
             if isinstance(e, HTTPPolicyError):
@@ -2260,6 +2381,14 @@ class AuditedHTTPClient(AuditedClientBase):
             elif isinstance(e, HTTPResponseBodyRefused):
                 response_payload = e.response_payload
                 error_response_data = e.response_data
+            elif isinstance(e, LimiterWaitExceeded) and response is not None:
+                response_payload, error_response_data = self._build_response_payload(
+                    response,
+                    logical_request_url,
+                    logical_url=logical_request_url,
+                    redirect_count=len(replay_hops),
+                    redirect_hops=tuple(replay_hops),
+                )
             elif response is not None and self._audit_policy is HTTPAuditPolicy.GENERIC:
                 response_payload, error_response_data = self._build_response_payload(response, request.original_url)
             elif response is not None:
@@ -2276,12 +2405,11 @@ class AuditedHTTPClient(AuditedClientBase):
 
             safe_code = _policy_failure_code(e) if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 else None
             error_payload = _http_error_evidence(e, policy_code=safe_code)
-            if isinstance(e, HTTPLimiterRefusal) and response is not None:
+            if isinstance(e, LimiterWaitExceeded) and response is not None:
+                error_payload = _redirect_refusal_error(response.status_code)
+            elif isinstance(e, InterruptedError) and response is not None:
                 error_payload = HTTPCallError(
-                    type=error_payload.type,
-                    message=f"Redirect hop refused: {e.wait_budget_seconds}s rate-limiter wait exceeded; initial request was sent",
-                    status_code=response.status_code,
-                    request_sent=True,
+                    type="InterruptedError", message="Redirect interrupted", status_code=response.status_code, request_sent=True
                 )
             if safe_code is not None and response_payload is not None:
                 error_payload = replace(error_payload, status_code=response_payload.status_code)
@@ -2292,13 +2420,15 @@ class AuditedHTTPClient(AuditedClientBase):
                 request_data=request_dto,
                 response_data=response_payload,
                 error=error_payload,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
             )
 
             self._emit_telemetry_after_audit(
                 provider=request.host_header,
                 call_status=CallStatus.ERROR,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
                 request_data=request_data,
                 response_data=error_response_data,
                 request_payload=request_dto,
@@ -2320,19 +2450,20 @@ class AuditedHTTPClient(AuditedClientBase):
                 )
 
             if safe_code is None or isinstance(
-                e, (*contract_errors.TIER_1_ERRORS, TypeError, AttributeError, KeyError, NameError, AssertionError)
+                e, (*contract_errors.TIER_1_ERRORS, InterruptedError, TypeError, AttributeError, KeyError, NameError, AssertionError)
             ):
                 raise
             policy_failure = safe_code
             policy_reason = e.reason if isinstance(e, (HTTPResponseBodyRefused, HTTPPolicyError)) else None
             policy_response = response_payload
-            policy_wait_budget = e.wait_budget_seconds if isinstance(e, HTTPLimiterRefusal) else None
+            if safe_code == "limiter_wait_exceeded":
+                policy_limiter_refusal = error_payload.to_limiter_refusal()
 
         if policy_failure is not None:
             # Raise after the exception handler so external context is absent,
             # including when callers inspect chains rather than rendering them.
             raise HTTPPolicyError(
-                policy_failure, response_payload=policy_response, wait_budget_seconds=policy_wait_budget, reason=policy_reason
+                policy_failure, response_payload=policy_response, limiter_refusal=policy_limiter_refusal, reason=policy_reason
             )
 
         if response is None:
@@ -2349,7 +2480,8 @@ class AuditedHTTPClient(AuditedClientBase):
             call_index=call_index,
             full_url=final_hostname_url,
             call_status=call_status,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             request_data=request_data,
             response_data=response_data,
             error_data=error_data,
@@ -2365,6 +2497,7 @@ class AuditedHTTPClient(AuditedClientBase):
         self,
         request: SSRFSafeRequest,
         *,
+        timing: CallTiming | None = None,
         response_classifier: ResponseClassifier,
         headers: dict[str, str] | None = None,
         fingerprinted_header_names: frozenset[str] = frozenset(),
@@ -2382,6 +2515,7 @@ class AuditedHTTPClient(AuditedClientBase):
         return self.request_ssrf_safe(
             "GET",
             request,
+            timing=timing,
             response_classifier=response_classifier,
             headers=headers,
             fingerprinted_header_names=fingerprinted_header_names,
@@ -2406,6 +2540,7 @@ class AuditedHTTPClient(AuditedClientBase):
         fingerprinted_header_names: frozenset[str] = frozenset(),
         bound_header_origin: HTTPOrigin | None = None,
         replay_hops: list[HTTPRedirectReplayHop] | None = None,
+        parent_timing: CallTiming | None = None,
     ) -> tuple[httpx.Response, int, str]:
         """Follow HTTP redirects with SSRF validation at each hop.
 
@@ -2461,7 +2596,7 @@ class AuditedHTTPClient(AuditedClientBase):
 
             hop_call_index = self._next_call_index()
             hop_number = redirects_followed + 1
-            hop_start = time.perf_counter()
+            hop_timing = CallTiming()
 
             # Before admission, a blocked hop's evidence must not claim that
             # origin-bound values were sent. Restore them only after the
@@ -2505,7 +2640,6 @@ class AuditedHTTPClient(AuditedClientBase):
                     request_data=blocked_hop_request_dto.to_dict(),
                     call_index=hop_call_index,
                 )
-                hop_latency_ms = (time.perf_counter() - hop_start) * 1000
                 error_data = HTTPCallError(
                     type=type(redirect_err).__name__,
                     message=_sanitize_http_error_message(str(redirect_err)),
@@ -2516,7 +2650,8 @@ class AuditedHTTPClient(AuditedClientBase):
                     status=CallStatus.ERROR,
                     request_data=blocked_hop_request_dto,
                     error=error_data,
-                    latency_ms=hop_latency_ms,
+                    latency_ms=hop_timing.latency_ms,
+                    limiter_wait_ms=hop_timing.limiter_wait_ms,
                 )
                 self._verify_redirect_call(
                     call=blocked_call,
@@ -2559,18 +2694,22 @@ class AuditedHTTPClient(AuditedClientBase):
             # cause the pool to reuse connections across different hostnames.
             try:
                 try:
-                    wait_budget = deadline.remaining() if deadline is not None else timeout
-                    self._acquire_rate_limit(timeout=wait_budget)
-                except TimeoutError as exc:
-                    raise HTTPLimiterRefusal(wait_budget) from exc
+                    if deadline is not None:
+                        deadline.remaining()
+                    self._acquire_rate_limit(timing=hop_timing)
+                    if deadline is not None:
+                        deadline.remaining()
                 except HTTPDeadlineExceeded as exc:
                     if self._audit_policy is HTTPAuditPolicy.GENERIC:
                         raise httpx.ConnectTimeout("HTTP redirect exceeded its remaining deadline") from exc
                     raise
-                with deadline_bound_client(
-                    timeout=timeout,
-                    event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=True)]},
-                ) as hop_client:
+                with (
+                    deadline_bound_client(
+                        timeout=timeout,
+                        event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=True)]},
+                    ) as hop_client,
+                    hop_timing.provider_call(parent=parent_timing),
+                ):
                     response = self._request_with_optional_body_cap(
                         hop_client,
                         "GET",
@@ -2580,10 +2719,11 @@ class AuditedHTTPClient(AuditedClientBase):
                         deadline=deadline,
                     )
             except Exception as hop_err:
-                hop_latency_ms = (time.perf_counter() - hop_start) * 1000
                 hop_response_payload = hop_err.response_payload if isinstance(hop_err, HTTPResponseBodyRefused) else None
                 # Record the failed hop in the audit trail so lineage is complete
                 error_data = _http_error_evidence(hop_err)
+                if replay_hops is not None and isinstance(hop_err, LimiterWaitExceeded):
+                    replay_hops.append(HTTPRedirectReplayHop(request=hop_request_dto, error=error_data))
                 failed_hop_call = self._record_call(
                     call_index=hop_call_index,
                     call_type=CallType.HTTP_REDIRECT,
@@ -2591,7 +2731,8 @@ class AuditedHTTPClient(AuditedClientBase):
                     request_data=hop_request_dto,
                     response_data=hop_response_payload,
                     error=error_data,
-                    latency_ms=hop_latency_ms,
+                    latency_ms=hop_timing.latency_ms,
+                    limiter_wait_ms=hop_timing.limiter_wait_ms,
                 )
                 self._verify_redirect_call(
                     call=failed_hop_call,
@@ -2603,8 +2744,6 @@ class AuditedHTTPClient(AuditedClientBase):
                 )
                 raise
 
-            hop_latency_ms = (time.perf_counter() - hop_start) * 1000
-
             # Record this redirect hop in the audit trail.
             # Each hop is a real network call — it may hit a different server.
             hop_response_dto = HTTPCallResponse(
@@ -2615,14 +2754,16 @@ class AuditedHTTPClient(AuditedClientBase):
             if replay_hops is not None:
                 replay_hops.append(HTTPRedirectReplayHop(request=hop_request_dto, response=hop_response_dto))
 
-            hop_status = CallStatus.SUCCESS if response.status_code < 400 else CallStatus.ERROR
+            hop_status, hop_error = _redirect_hop_verdict(response.status_code, self._audit_policy)
             hop_call = self._record_call(
                 call_index=hop_call_index,
                 call_type=CallType.HTTP_REDIRECT,
                 status=hop_status,
                 request_data=hop_request_dto,
                 response_data=hop_response_dto,
-                latency_ms=hop_latency_ms,
+                error=hop_error,
+                latency_ms=hop_timing.latency_ms,
+                limiter_wait_ms=hop_timing.limiter_wait_ms,
             )
             self._verify_redirect_call(
                 call=hop_call,
@@ -2630,6 +2771,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 request_data=hop_request_dto,
                 status=hop_status,
                 response_data=hop_response_dto,
+                error_data=hop_error,
             )
 
         if response.is_redirect and redirects_followed >= max_redirects:

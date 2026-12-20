@@ -29,6 +29,7 @@ from elspeth.contracts.config.protocols import (
     ConcurrencySettingsProtocol,
     RateLimitSettingsProtocol,
     RetrySettingsProtocol,
+    ServiceRateLimitSettingsProtocol,
     TelemetrySettingsProtocol,
 )
 from elspeth.contracts.engine import RetryPolicy
@@ -370,20 +371,42 @@ class RuntimeRetryConfig:
         )
 
 
+def _validate_wait_cap(value: float | None, field_name: str) -> None:
+    if value is not None and (type(value) not in (float, int) or not math.isfinite(value) or value <= 0):
+        raise ValueError(f"{field_name} must be finite and positive")
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeServiceRateLimit:
-    """Runtime rate limit for a single service.
+    """A configured override. Preserve missing values until service resolution."""
 
-    Implements ServiceRateLimitProtocol. This is the Runtime-layer counterpart
-    of ServiceRateLimit (Pydantic model in core/config.py), following the
-    standard Settings→Runtime conversion pattern.
-    """
-
-    requests_per_minute: int
+    requests_per_minute: int | None = None
+    limiter_wait_seconds: float | None = None
 
     def __post_init__(self) -> None:
-        """Validate rate limit is positive."""
-        require_int(self.requests_per_minute, "requests_per_minute", min_value=1)
+        require_int(self.requests_per_minute, "requests_per_minute", optional=True, min_value=1)
+        _validate_wait_cap(self.limiter_wait_seconds, "limiter_wait_seconds")
+
+    @classmethod
+    def from_settings(cls, settings: ServiceRateLimitSettingsProtocol) -> "RuntimeServiceRateLimit":
+        return cls(requests_per_minute=settings.requests_per_minute, limiter_wait_seconds=settings.limiter_wait_seconds)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedServiceRateLimit:
+    """Effective service values shared by settings and runtime lookups."""
+
+    requests_per_minute: int
+    limiter_wait_seconds: float | None
+
+    @classmethod
+    def resolve(
+        cls, entry: ServiceRateLimitSettingsProtocol | None, default_rpm: int, default_wait: float | None
+    ) -> "ResolvedServiceRateLimit":
+        return cls(
+            requests_per_minute=default_rpm if entry is None or entry.requests_per_minute is None else entry.requests_per_minute,
+            limiter_wait_seconds=default_wait if entry is None or entry.limiter_wait_seconds is None else entry.limiter_wait_seconds,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,14 +418,9 @@ class RuntimeRateLimitConfig:
     Field Origins (all from RateLimitSettings, direct mapping):
         - enabled: RateLimitSettings.enabled
         - default_requests_per_minute: RateLimitSettings.default_requests_per_minute
+        - default_limiter_wait_seconds: RateLimitSettings.default_limiter_wait_seconds
         - persistence_path: RateLimitSettings.persistence_path
         - services: RateLimitSettings.services (converted to RuntimeServiceRateLimit)
-
-    Protocol Coverage:
-        RuntimeRateLimitProtocol requires: enabled, default_requests_per_minute,
-        persistence_path, and get_service_config(service_name).
-        services remains a concrete RuntimeRateLimitConfig field used to
-        implement get_service_config().
 
     Note: Unlike RetryConfig, there are no plugin-level rate limit overrides.
     Rate limiting is configured globally in Settings only.
@@ -412,11 +430,13 @@ class RuntimeRateLimitConfig:
     default_requests_per_minute: int
     persistence_path: str | None
     services: Mapping[str, RuntimeServiceRateLimit]
+    default_limiter_wait_seconds: float | None = None
 
     def __post_init__(self) -> None:
         """Validate rate limit config and freeze mutable services mapping."""
         require_bool(self.enabled, "enabled")
         require_int(self.default_requests_per_minute, "default_requests_per_minute", min_value=1)
+        _validate_wait_cap(self.default_limiter_wait_seconds, "default_limiter_wait_seconds")
         if self.persistence_path is not None and type(self.persistence_path) is not str:
             raise TypeError(
                 f"rate_limit.persistence_path must be str or None, got {type(self.persistence_path).__name__}: {self.persistence_path!r}"
@@ -430,23 +450,11 @@ class RuntimeRateLimitConfig:
         # Freeze services mapping to prevent external mutation
         object.__setattr__(self, "services", MappingProxyType(dict(self.services)))
 
-    def get_service_config(self, service_name: str) -> RuntimeServiceRateLimit:
-        """Get rate limit config for a service, with fallback to defaults.
-
-        This mirrors RateLimitSettings.get_service_config() behavior, providing
-        the same interface for RateLimitRegistry to use.
-
-        Args:
-            service_name: Name of the service to get config for
-
-        Returns:
-            RuntimeServiceRateLimit for the service (specific config if available,
-            otherwise constructed from defaults)
-        """
-        if service_name in self.services:
-            return self.services[service_name]
-
-        return RuntimeServiceRateLimit(requests_per_minute=self.default_requests_per_minute)
+    def get_service_config(self, service_name: str) -> ResolvedServiceRateLimit:
+        """Resolve rate and wait cap independently."""
+        return ResolvedServiceRateLimit.resolve(
+            self.services.get(service_name), self.default_requests_per_minute, self.default_limiter_wait_seconds
+        )
 
     @classmethod
     def default(cls) -> "RuntimeRateLimitConfig":
@@ -457,6 +465,7 @@ class RuntimeRateLimitConfig:
         return cls(
             enabled=False,
             default_requests_per_minute=60,
+            default_limiter_wait_seconds=None,
             persistence_path=None,
             services=MappingProxyType({}),
         )
@@ -468,6 +477,7 @@ class RuntimeRateLimitConfig:
         Field Mapping (all direct, no renames):
             settings.enabled -> enabled
             settings.default_requests_per_minute -> default_requests_per_minute
+            settings.default_limiter_wait_seconds -> default_limiter_wait_seconds
             settings.persistence_path -> persistence_path
             settings.services -> services (converted to RuntimeServiceRateLimit)
 
@@ -484,10 +494,9 @@ class RuntimeRateLimitConfig:
         return cls(
             enabled=settings.enabled,
             default_requests_per_minute=settings.default_requests_per_minute,
+            default_limiter_wait_seconds=settings.default_limiter_wait_seconds,
             persistence_path=_resolve_rate_limit_persistence_path(settings.persistence_path, state_dir=state_dir),
-            services=MappingProxyType(
-                {k: RuntimeServiceRateLimit(requests_per_minute=v.requests_per_minute) for k, v in settings.services.items()}
-            ),
+            services={name: RuntimeServiceRateLimit.from_settings(entry) for name, entry in settings.services.items()},
         )
 
 

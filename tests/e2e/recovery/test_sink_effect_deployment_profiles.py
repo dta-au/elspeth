@@ -8,6 +8,7 @@ import os
 import sqlite3
 import time
 from concurrent.futures import Future
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +22,7 @@ from sqlalchemy.exc import OperationalError
 from typer.testing import CliRunner
 
 from elspeth.config_loading import load_settings_from_yaml_string
-from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
+from elspeth.contracts.config.runtime import RuntimeCheckpointConfig, RuntimeRateLimitConfig
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_HEARTBEAT_SECONDS,
     DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
@@ -42,6 +43,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
 )
 from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.rate_limit import RateLimitRegistry
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
@@ -306,19 +308,21 @@ def _run_same_host_leader_to_sink_seam(
         sink_effect_admission=admission,
     )
     checkpoint_config = RuntimeCheckpointConfig.from_settings(settings.checkpoint)
-    Orchestrator(
-        db,
-        checkpoint_manager=CheckpointManager(db),
-        checkpoint_config=checkpoint_config,
-    ).run(
-        config,
-        graph=graph,
-        settings=settings,
-        payload_store=FilesystemPayloadStore(settings.payload_store.base_path),
-        run_id=run_id,
-        openrouter_catalog_sha256="0" * 64,
-        openrouter_catalog_source="bundled",
-    )
+    with closing(RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))) as registry:
+        Orchestrator(
+            db,
+            checkpoint_manager=CheckpointManager(db),
+            checkpoint_config=checkpoint_config,
+            rate_limit_registry=registry,
+        ).run(
+            config,
+            graph=graph,
+            settings=settings,
+            payload_store=FilesystemPayloadStore(settings.payload_store.base_path),
+            run_id=run_id,
+            openrouter_catalog_sha256="0" * 64,
+            openrouter_catalog_source="bundled",
+        )
 
 
 def _web_composition_state(*, session_id: UUID, state_id: UUID) -> CompositionStateRecord:
@@ -452,6 +456,7 @@ async def _execute_web_leader(run_id: str, settings_path: str) -> None:
 
         service._authoritative_state_preflight = accept_state_preflight  # type: ignore[method-assign]
         submitted: list[Future[Any]] = []
+        assert service._executor is not None
         real_submit = service._executor.submit
 
         def capture_submit(*args: Any, **kwargs: Any) -> Future[Any]:

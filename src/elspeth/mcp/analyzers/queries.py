@@ -29,6 +29,8 @@ from elspeth.mcp.types import (
     OPERATION_TYPE_VALUES,
     ArtifactRecord,
     CallDetail,
+    CallStatusValue,
+    CallTypeValue,
     CollisionFieldRecord,
     CollisionRecord,
     CollisionValueFingerprint,
@@ -495,28 +497,22 @@ def get_operation_calls(db: LandscapeDB, factory: AnalyzerRepositories, operatio
     Returns:
         List of call records (HTTP, SQL, etc.)
     """
-    from sqlalchemy import select
-
-    from elspeth.core.landscape.schema import calls_table
-
-    with db.connection() as conn:
-        query = select(calls_table).where(calls_table.c.operation_id == operation_id).order_by(calls_table.c.call_index)
-        rows = conn.execute(query).fetchall()
-
     return [
         {
-            "call_id": row.call_id,
-            "operation_id": row.operation_id,
-            "call_index": row.call_index,
-            "call_type": row.call_type,
-            "status": row.status,
-            "latency_ms": row.latency_ms,
-            "request_hash": row.request_hash,
-            "response_hash": row.response_hash,
-            "approved_prompt_artifact_hash": row.approved_prompt_artifact_hash,
-            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "call_id": call.call_id,
+            "operation_id": operation_id,
+            "call_index": call.call_index,
+            # CallLoader validated the enums. StrEnum.value is typed as str.
+            "call_type": cast(CallTypeValue, call.call_type.value),
+            "status": cast(CallStatusValue, call.status.value),
+            "latency_ms": call.latency_ms,
+            "limiter_wait_ms": call.limiter_wait_ms,
+            "request_hash": call.request_hash,
+            "response_hash": call.response_hash,
+            "approved_prompt_artifact_hash": call.approved_prompt_artifact_hash,
+            "created_at": call.created_at.isoformat(),
         }
-        for row in rows
+        for call in factory.execution.get_operation_calls(operation_id)
     ]
 
 

@@ -26,6 +26,7 @@ from elspeth.contracts.coordination import (
     WorkerMembershipToken,
     mint_worker_id,
 )
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape import run_coordination_repository as coordination_module
 from elspeth.core.landscape.database import LandscapeDB
@@ -52,6 +53,7 @@ def _seed_run(db: LandscapeDB, *, run_id: str, now: datetime, status: str = "run
                 started_at=now,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=status,
                 openrouter_catalog_sha256="0" * 64,
@@ -488,6 +490,7 @@ def test_release_and_takeover_share_seat_then_membership_lock_order(postgres_url
                 started_at=NOW,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="failed",
                 openrouter_catalog_sha256="0" * 64,

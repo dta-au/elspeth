@@ -6,7 +6,8 @@ without limit. Every audited HTTP request therefore runs inside one
 ``http_deadline_scope``: an absolute expiration that every network operation
 of every connection made by a ``deadline_bound_client`` shrinks its own
 timeout to, including redirect hops of the same logical request. The
-configured timeout is thus the request's total wall time.
+configured timeout bounds request time across all hops. Time spent waiting
+for local rate-limit admission is tracked separately.
 
 The public HTTPCore backend seam lets each blocking syscall use the remaining
 budget, including short TLS writes hidden beneath HTTP response buffering.
@@ -38,6 +39,7 @@ import httpx
 from httpx._utils import get_environment_proxies
 
 import elspeth.contracts.errors as contract_errors
+from elspeth.contracts.limiter_wait import exclude_limiter_waits
 
 _HTTP_DNS_CAPACITY = threading.BoundedSemaphore(8)
 
@@ -327,21 +329,25 @@ _DEFAULT_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20
 def http_deadline_scope(total_seconds: float) -> Iterator[HTTPDeadline]:
     """Bind one absolute deadline to every network operation in this context.
 
-    ``total_seconds`` is the request's total wall time: connect, request
-    write, response headers and the full response body. A nested scope never
-    extends an outer one: the earlier expiration wins, so redirect hops and
-    helper calls share the caller's budget.
+    ``total_seconds`` covers connection, request write, response headers
+    and the full body across all hops. The clock pauses during local permit
+    waits. A nested scope can shorten the caller's budget.
     """
     if not math.isfinite(total_seconds) or total_seconds <= 0:
         raise ValueError("HTTP deadline must be a finite, positive number of seconds")
-    candidate = HTTPDeadline(time.monotonic() + total_seconds, clock=time.monotonic)
-    outer = _ACTIVE_HTTP_DEADLINE.get()
-    deadline = outer if outer is not None and outer.expires_at <= candidate.expires_at else candidate
-    token = _ACTIVE_HTTP_DEADLINE.set(deadline)
-    try:
-        yield deadline
-    finally:
-        _ACTIVE_HTTP_DEADLINE.reset(token)
+    with exclude_limiter_waits() as waits:
+        outer = _ACTIVE_HTTP_DEADLINE.get()
+        # A parent may have paused before this scope began. Compare remaining
+        # durations, because the two clocks can have different origins.
+        if outer is not None and outer.expires_at - outer.clock() <= total_seconds:
+            deadline = outer
+        else:
+            deadline = HTTPDeadline(waits.monotonic() + total_seconds, clock=waits.monotonic)
+        token = _ACTIVE_HTTP_DEADLINE.set(deadline)
+        try:
+            yield deadline
+        finally:
+            _ACTIVE_HTTP_DEADLINE.reset(token)
 
 
 def _scoped_timeout(phase_timeout: float | None, expired: type[httpcore.TimeoutException]) -> float:
@@ -662,7 +668,7 @@ def deadline_bound_client(
     Every request made with the returned client must run inside
     ``http_deadline_scope``; a network operation outside one is a framework
     bug and fails closed. ``timeout`` stays the per-phase ceiling; the scope
-    bounds the request's total wall time. Redirects are never followed by
+    bounds total request time excluding permit waits. Redirects are never followed by
     httpx (callers validate every hop for SSRF themselves).
 
     With ``trust_env`` httpx still selects proxies from ``HTTP(S)_PROXY`` /

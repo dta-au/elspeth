@@ -3,27 +3,37 @@
 
 import base64
 import json
+import time
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import litellm
 import pytest
 from litellm.types.utils import ModelResponse
 
-from elspeth.contracts import CallStatus, CallType
+from elspeth.contracts import CallStatus, CallType, NodeType
+from elspeth.contracts.call_data import LLMCallError
+from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.chat_parts import ChatMessage, ImagePart
 from elspeth.contracts.completion_verdict import CompletionCheck
+from elspeth.contracts.contexts import LimiterProtocol
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.events import ExternalCallCompleted
+from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
     ContentPolicyError,
@@ -37,6 +47,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
     ServerError,
     public_llm_error_category,
 )
+from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.fixtures.mock_audit import mock_audit_authority
 
 _DEFAULT_USAGE = object()
@@ -58,16 +69,18 @@ def test_public_llm_error_category_tracks_owned_retry_semantics(error: LLMClient
     assert error.retryable is retryable
 
 
-def test_replay_llm_call_returns_recorded_typed_response_without_sdk_dispatch() -> None:
+@pytest.mark.parametrize(("latency", "wait"), [(12.5, None), (None, None), (0.0, 0.0), (12.5, 437.5)])
+def test_replay_llm_call_returns_recorded_typed_response_without_sdk_dispatch(latency: float | None, wait: float | None) -> None:
     """Replay must intercept the SDK, preserve response fields, and audit lineage."""
 
     class ReplaySession:
         mode = RunMode.REPLAY
 
-        def replay_call(self, **kwargs: Any) -> SimpleNamespace:
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
             assert kwargs["call_type"] is CallType.LLM
             assert kwargs["request_data"]["model"] == "gpt-4"
-            return SimpleNamespace(
+            assert "timing" not in kwargs["request_data"]
+            return ReplayCallEvidence(
                 source_call_id="source-call-1",
                 status=CallStatus.SUCCESS,
                 response_data={
@@ -80,8 +93,13 @@ def test_replay_llm_call_returns_recorded_typed_response_without_sdk_dispatch() 
                     "provider_cost_source": "not_available",
                 },
                 error_data=None,
-                latency_ms=12.5,
+                latency_ms=latency,
+                limiter_wait_ms=wait,
             )
+
+    class ReplayLimiter:
+        def acquire(self) -> None:
+            raise AssertionError("Replay must not acquire")
 
     sdk = FakeOpenAIClient(exception=AssertionError("SDK must not be called in replay"))
     execution = FakeExecutionRepository()
@@ -93,22 +111,276 @@ def test_replay_llm_call_returns_recorded_typed_response_without_sdk_dispatch() 
         run_id="run_replay",
         telemetry_emit=emitted.append,
         underlying_client=sdk,
+        limiter=ReplayLimiter(),
         call_mode_session=ReplaySession(),
     )
 
-    response = client.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="Hello")])
+    timing = CallTiming()
+    response = client.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="Hello")], timing=timing)
 
     assert sdk.create_calls == []
     assert response.content == "recorded answer"
     assert response.model == "recorded-model"
     assert response.usage == TokenUsage.known(10, 5)
-    assert response.latency_ms == 12.5
+    assert response.latency_ms == latency
+    assert (timing.latency_ms, timing.limiter_wait_ms) == (latency, wait)
+    assert execution.last_record_call_kwargs["latency_ms"] == latency
+    assert execution.last_record_call_kwargs["limiter_wait_ms"] == wait
     assert response.raw_response is not None
     assert response.raw_response["choices"][0]["finish_reason"] == "stop"
     assert execution.last_record_call_kwargs["source_call_id"] == "source-call-1"
     assert execution.last_record_call_kwargs["status"] is CallStatus.SUCCESS
     assert len(emitted) == 1
     assert emitted[0].status is CallStatus.SUCCESS
+    assert (emitted[0].latency_ms, emitted[0].limiter_wait_ms) == (latency, wait)
+
+
+@pytest.mark.parametrize(
+    ("failure", "error_type"),
+    [
+        (ConnectionError("connection refused"), NetworkError),
+        (json.JSONDecodeError("bad JSON", "{", 1), MalformedGenerationError),
+        (ProviderConversionError(None, usage=TokenUsage.known(2, 1)), MalformedGenerationError),
+    ],
+)
+def test_sdk_retry_times_each_dispatch_and_acquire_once(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception, error_type: type[LLMClientError]
+) -> None:
+    """A failed attempt and the retried request each own one pair of measurements."""
+    now = 0.0
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    waits = iter([2.0, 0.0])
+    settlements: list[tuple[str, str]] = []
+    sent: list[dict[str, Any]] = []
+    execution = FakeExecutionRepository()
+    emitted: list[ExternalCallCompleted] = []
+
+    def acquire() -> None:
+        nonlocal now
+        now += next(waits)
+
+    def admit() -> str:
+        nonlocal now
+        now += 1
+        return f"attempt-{len(sent) + 1}"
+
+    def create(**kwargs: Any) -> ProviderResponse:
+        nonlocal now
+        sent.append(kwargs)
+        now += len(sent) * 0.125
+        if len(sent) == 1:
+            raise failure
+        return provider_response()
+
+    def check(content: str) -> None:
+        nonlocal now
+        now += 10
+
+    sdk = FakeOpenAIClient()
+    monkeypatch.setattr(sdk.chat.completions, "create", create)
+    limiter = Mock(spec=LimiterProtocol)
+    limiter.acquire.side_effect = acquire
+    client = AuditedLLMClient(
+        **mock_audit_authority(),
+        execution=execution,
+        state_id="state",
+        run_id="run",
+        telemetry_emit=emitted.append,
+        underlying_client=sdk,
+        limiter=limiter,
+        llm_call_governance=LLMCallGovernance(admit, lambda attempt, call_id: settlements.append((attempt, call_id))),
+    )
+    first, second = CallTiming(), CallTiming()
+    messages = [ChatMessage(role="user", content="Hello")]
+    with pytest.raises(error_type) as raised:
+        client.chat_completion(model="gpt-4", messages=messages, timing=first, completion_check=check)
+    response = client.chat_completion(model="gpt-4", messages=messages, timing=second, completion_check=check)
+
+    assert raised.value.call_id == "attempt-1"
+    assert response.call_id == "attempt-2"
+    assert response.latency_ms == 250.0
+    assert settlements == [("attempt-1", "attempt-1"), ("attempt-2", "attempt-2")]
+    assert limiter.acquire.call_count == len(sent) == 2
+    assert all("timing" not in kwargs for kwargs in sent)
+    assert all("timing" not in call["request_data"].to_dict() for call in execution.recorded_calls)
+    assert [call["status"] for call in execution.recorded_calls] == [CallStatus.ERROR, CallStatus.SUCCESS]
+    assert [event.status for event in emitted] == [CallStatus.ERROR, CallStatus.SUCCESS]
+    expected = [(125.0, 2000.0), (250.0, 0.0)]
+    assert [(t.latency_ms, t.limiter_wait_ms) for t in (first, second)] == expected
+    assert [(call["latency_ms"], call["limiter_wait_ms"]) for call in execution.recorded_calls] == expected
+    assert [(event.latency_ms, event.limiter_wait_ms) for event in emitted] == expected
+
+
+def test_sdk_shutdown_preserves_interruption_without_recording_a_refusal() -> None:
+    limiter = Mock(spec=LimiterProtocol)
+    interruption = InterruptedError("shutdown requested during rate-limit acquisition")
+    limiter.acquire.side_effect = interruption
+    execution = FakeExecutionRepository()
+    sdk = FakeOpenAIClient(response=provider_response())
+    client = AuditedLLMClient(
+        **mock_audit_authority(),
+        execution=execution,
+        state_id="state",
+        run_id="run",
+        telemetry_emit=lambda _: pytest.fail("shutdown emitted a completed call"),
+        underlying_client=sdk,
+        limiter=limiter,
+    )
+    timing = CallTiming()
+    with pytest.raises(LimiterWaitInterrupted) as interrupted:
+        client.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="Hello")], timing=timing)
+    assert interrupted.value.__cause__ is interruption
+    assert timing.latency_ms is None and timing.limiter_wait_ms is not None
+    assert execution.recorded_calls == [] and sdk.create_calls == []
+
+
+@pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+def test_sdk_limiter_refusal_is_audited_and_reproduced_without_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: RunMode
+) -> None:
+    """A refusal keeps its wait outside verification hashes and never settles quota."""
+    source = make_recorder_with_run(run_id="source", payload_store=FilesystemPayloadStore(tmp_path / "payloads"))
+    execution = source.execution
+    now = 0.0
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    emitted: list[ExternalCallCompleted] = []
+    sdk = FakeOpenAIClient(response=provider_response())
+    messages = [ChatMessage(role="user", content="Hello")]
+    limiter = Mock(spec=LimiterProtocol)
+    governance = LLMCallGovernance(
+        before_call=lambda: pytest.fail("admission without dispatch"),
+        after_call=lambda *_: pytest.fail("unadmitted settlement"),
+        outcome_timestamp=lambda _: pytest.fail("unadmitted timestamp"),
+    )
+
+    def refuse() -> None:
+        nonlocal now
+        now += 1.25 * limiter.acquire.call_count
+        raise LimiterWaitExceeded("azure", 1.0)
+
+    limiter.acquire.side_effect = refuse
+    with closing(source.db):
+        source_op = execution.begin_operation(source.source_node_id, "runtime_preflight", coordination_token=source.coordination_token)
+        live = AuditedLLMClient(
+            execution=execution,
+            state_id=None,
+            operation_id=source_op.operation_id,
+            run_id=source.run_id,
+            coordination_token=source.coordination_token,
+            telemetry_emit=emitted.append,
+            underlying_client=sdk,
+            limiter=limiter,
+            llm_call_governance=governance,
+        )
+        with pytest.raises(LimiterWaitExceeded) as raised:
+            live.chat_completion(model="gpt-4", messages=messages, approved_prompt_artifact_hash="a" * 64)
+        [call] = execution.get_operation_calls(source_op.operation_id)
+        assert call.status is CallStatus.ERROR
+        assert call.response_ref is None and call.prompt_tokens is None and call.completion_tokens is None
+        assert call.approved_prompt_artifact_hash == "a" * 64
+        assert (call.latency_ms, call.limiter_wait_ms) == (None, 1250.0)
+        assert call.error_json is not None
+        error = json.loads(call.error_json)
+        assert error == LLMCallError.from_limiter_refusal(raised.value).to_dict()
+        assert error["request_sent"] is False and error["retryable"] is False
+        assert error["wait_budget_seconds"] == 1.0
+        assert "limiter_wait_ms" not in error
+
+        current = source.run_lifecycle.begin_run(
+            config={},
+            canonical_version=CANONICAL_VERSION,
+            run_id="current",
+            run_mode=mode,
+            replay_from_run_id=source.run_id,
+            openrouter_catalog_sha256="0" * 64,
+            openrouter_catalog_source="bundled",
+        )
+        register_test_node(source.data_flow, current.run_id, source.source_node_id, node_type=NodeType.SOURCE, plugin_name="source")
+        token = leader_coordination_token(source.factory, current.run_id)
+        op = execution.begin_operation(source.source_node_id, "runtime_preflight", coordination_token=token)
+        session = AuditedCallModeSession(
+            source.factory,
+            current_run_id=current.run_id,
+            source_run_id=source.run_id,
+            mode=mode,
+            coordination_token=token,
+        )
+        client = AuditedLLMClient(
+            execution=execution,
+            state_id=None,
+            operation_id=op.operation_id,
+            run_id=current.run_id,
+            coordination_token=token,
+            telemetry_emit=emitted.append,
+            underlying_client=sdk,
+            limiter=limiter,
+            llm_call_governance=governance,
+            call_mode_session=session,
+        )
+        timing = CallTiming()
+        with pytest.raises(LimiterWaitExceeded) as reproduced:
+            client.chat_completion(model="gpt-4", messages=messages, timing=timing, approved_prompt_artifact_hash="a" * 64)
+        assert reproduced.value.to_audit_dict() == raised.value.to_audit_dict()
+        assert sdk.create_calls == []
+        [record] = execution.get_operation_calls(op.operation_id)
+        assert record.status is CallStatus.ERROR and record.response_ref is None
+        assert record.request_hash == call.request_hash and record.error_json == call.error_json
+        wait = 1250.0 if mode is RunMode.REPLAY else 2500.0
+        assert (timing.latency_ms, timing.limiter_wait_ms) == (None, wait)
+        assert (record.latency_ms, record.limiter_wait_ms) == (None, wait)
+        if mode is RunMode.REPLAY:
+            limiter.acquire.assert_called_once()
+            assert record.source_call_id == call.call_id
+        else:
+            assert limiter.acquire.call_count == 2
+            [decision] = execution.get_verification_decisions_for_run(current.run_id)
+            assert decision.is_match is True
+            assert (decision.source_call_id, decision.current_call_id) == (call.call_id, record.call_id)
+        session.assert_complete()
+    assert [event.limiter_wait_ms for event in emitted] == [1250.0, wait]
+    for event in emitted:
+        assert event.status is CallStatus.ERROR and event.latency_ms is None
+        assert event.response_payload is None and event.token_usage is None
+
+
+@pytest.mark.parametrize("change", ["response", "usage", "latency", "wait", "http", "retryable", "extra"])
+def test_replay_sdk_refuses_contradictory_no_send_before_copy(change: str) -> None:
+    execution = FakeExecutionRepository()
+    refusal = LimiterWaitExceeded("azure", 1.0)
+    error = LLMCallError.from_limiter_refusal(refusal).to_dict()
+    if change == "http":
+        error = dict(refusal.to_audit_dict())
+    if change == "retryable":
+        error["retryable"] = True
+    if change == "extra":
+        error["limiter_wait_ms"] = 0.0
+
+    class ReplaySession:
+        mode = RunMode.REPLAY
+
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
+            return ReplayCallEvidence(
+                source_call_id="source-call",
+                status=CallStatus.ERROR,
+                response_data={} if change == "response" else None,
+                error_data=error,
+                latency_ms=0.0 if change == "latency" else None,
+                limiter_wait_ms=None if change == "wait" else 0.0,
+                token_usage=TokenUsage.known(0, 0) if change == "usage" else TokenUsage.unknown(),
+            )
+
+    replay = AuditedLLMClient(
+        **mock_audit_authority(),
+        execution=execution,
+        state_id="state",
+        run_id="run",
+        telemetry_emit=lambda _: pytest.fail("corrupt evidence reached telemetry"),
+        underlying_client=None,
+        call_mode_session=ReplaySession(),
+    )
+    with pytest.raises(AuditIntegrityError):
+        replay.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="Hello")])
+    assert execution.recorded_calls == []
 
 
 def test_verify_llm_call_submits_audited_response_for_persisted_comparison() -> None:
@@ -168,6 +440,7 @@ def test_verify_llm_refuses_unmatched_source_request_before_sdk(source_problem: 
 
     sdk = FakeOpenAIClient(response=provider_response())
     execution = FakeExecutionRepository()
+    limiter = Mock(spec=LimiterProtocol)
     client = AuditedLLMClient(
         **mock_audit_authority(),
         execution=execution,
@@ -176,11 +449,13 @@ def test_verify_llm_refuses_unmatched_source_request_before_sdk(source_problem: 
         telemetry_emit=lambda event: None,
         underlying_client=sdk,
         call_mode_session=VerifySession(),
+        limiter=limiter,
     )
 
     with pytest.raises(AuditIntegrityError, match=source_problem):
         client.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="Hello")])
 
+    limiter.acquire.assert_not_called()
     assert sdk.create_calls == []
     assert execution.recorded_calls == []
 
@@ -237,8 +512,8 @@ def test_replay_llm_legacy_error_without_category_fails_before_sdk() -> None:
     class ReplaySession:
         mode = RunMode.REPLAY
 
-        def replay_call(self, **kwargs: Any) -> SimpleNamespace:
-            return SimpleNamespace(
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
+            return ReplayCallEvidence(
                 source_call_id="legacy-error-call",
                 status=CallStatus.ERROR,
                 response_data=None,
@@ -894,8 +1169,8 @@ def test_sdk_image_echo_cannot_be_copied_by_replay_or_verify(mode: RunMode, echo
         def __init__(self) -> None:
             self.mode = mode
 
-        def replay_call(self, **kwargs: Any) -> SimpleNamespace:
-            return SimpleNamespace(
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
+            return ReplayCallEvidence(
                 source_call_id="source",
                 status=CallStatus.ERROR if echo_location == "error" else CallStatus.SUCCESS,
                 response_data=None
@@ -1123,7 +1398,7 @@ class TestLLMResponse:
         response = LLMResponse(content="test", model="gpt-4")
 
         assert response.usage == TokenUsage.unknown()
-        assert response.latency_ms == 0.0
+        assert response.latency_ms is None
         assert response.raw_response is None
 
 
@@ -1200,7 +1475,7 @@ class TestAuditedLLMClient:
         assert response.content == "Hello!"
         assert response.model == "gpt-4"
         assert response.usage == TokenUsage.known(10, 5)
-        assert response.latency_ms > 0
+        assert response.latency_ms is not None and response.latency_ms > 0
 
         # Verify audit record
         execution.assert_recorded_once()
@@ -2483,8 +2758,6 @@ class TestTier3UsageBoundary:
 
 
 def test_quota_refusal_precedes_provider_dispatch() -> None:
-    from elspeth.contracts.call_governance import LLMCallGovernance
-
     execution = FakeExecutionRepository()
     provider = FakeOpenAIClient(response=provider_response())
     completions: list[None] = []
@@ -2510,8 +2783,6 @@ def test_quota_refusal_precedes_provider_dispatch() -> None:
 
 @pytest.mark.parametrize("provider_fails", [False, True])
 def test_each_attempt_accounts_once_after_its_audit_outcome(provider_fails: bool) -> None:
-    from elspeth.contracts.call_governance import LLMCallGovernance
-
     execution = FakeExecutionRepository()
     provider = (
         FakeOpenAIClient(exception=RuntimeError("network failure")) if provider_fails else FakeOpenAIClient(response=provider_response())
@@ -2551,8 +2822,6 @@ def test_each_attempt_accounts_once_after_its_audit_outcome(provider_fails: bool
 
 
 def test_accounting_hook_failure_propagates_after_successful_audit() -> None:
-    from elspeth.contracts.call_governance import LLMCallGovernance
-
     execution = FakeExecutionRepository()
     provider = FakeOpenAIClient(response=provider_response())
 

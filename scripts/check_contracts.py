@@ -1009,6 +1009,12 @@ class HardcodeLiteralVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _is_runtime_mapping(name: str) -> bool:
+    from elspeth.contracts.config.alignment import NESTED_SETTINGS_TO_RUNTIME
+
+    return (name.startswith("Runtime") and name.endswith("Config")) or name in NESTED_SETTINGS_TO_RUNTIME.values()
+
+
 def extract_from_settings_accesses(runtime_path: Path) -> dict[str, set[str]]:
     """Extract all settings.X accesses from from_settings() methods in a file.
 
@@ -1030,7 +1036,7 @@ def extract_from_settings_accesses(runtime_path: Path) -> dict[str, set[str]]:
     result: dict[str, set[str]] = {}
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name.startswith("Runtime") and node.name.endswith("Config"):
+        if isinstance(node, ast.ClassDef) and _is_runtime_mapping(node.name):
             # Find from_settings() method in this class
             for item in node.body:
                 if isinstance(item, ast.FunctionDef) and item.name == "from_settings":
@@ -1072,7 +1078,7 @@ def extract_from_settings_field_mappings(runtime_path: Path) -> dict[str, list[t
     result: dict[str, list[tuple[str, str]]] = {}
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name.startswith("Runtime") and node.name.endswith("Config"):
+        if isinstance(node, ast.ClassDef) and _is_runtime_mapping(node.name):
             # Find from_settings() method in this class
             for item in node.body:
                 if isinstance(item, ast.FunctionDef) and item.name == "from_settings":
@@ -1111,7 +1117,7 @@ def check_field_name_mappings(runtime_path: Path) -> list[FieldMappingViolation]
     Returns:
         List of FieldMappingViolation for misrouted fields
     """
-    from elspeth.contracts.config.alignment import FIELD_MAPPINGS, SETTINGS_TO_RUNTIME
+    from elspeth.contracts.config.alignment import FIELD_MAPPINGS, NESTED_SETTINGS_TO_RUNTIME, SETTINGS_TO_RUNTIME
 
     # Get all runtime_field=settings.X mappings from from_settings() methods
     runtime_mappings = extract_from_settings_field_mappings(runtime_path)
@@ -1119,7 +1125,7 @@ def check_field_name_mappings(runtime_path: Path) -> list[FieldMappingViolation]
     violations: list[FieldMappingViolation] = []
 
     # For each Settings -> Runtime mapping that has field renames
-    for settings_class, runtime_class in SETTINGS_TO_RUNTIME.items():
+    for settings_class, runtime_class in (SETTINGS_TO_RUNTIME | NESTED_SETTINGS_TO_RUNTIME).items():
         if settings_class not in FIELD_MAPPINGS:
             # No renamed fields for this class - skip
             continue
@@ -1178,7 +1184,7 @@ def extract_from_settings_hardcodes(runtime_path: Path) -> dict[str, list[tuple[
     result: dict[str, list[tuple[str, object]]] = {}
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name.startswith("Runtime") and node.name.endswith("Config"):
+        if isinstance(node, ast.ClassDef) and _is_runtime_mapping(node.name):
             # Find from_settings() method in this class
             for item in node.body:
                 if isinstance(item, ast.FunctionDef) and item.name == "from_settings":
@@ -1343,7 +1349,7 @@ def check_from_settings_coverage(
     Returns:
         List of FieldCoverageViolation for orphaned fields
     """
-    from elspeth.contracts.config.alignment import SETTINGS_TO_RUNTIME
+    from elspeth.contracts.config.alignment import NESTED_SETTINGS_TO_RUNTIME, SETTINGS_TO_RUNTIME
 
     # Get all settings.X accesses from from_settings() methods
     runtime_accesses = extract_from_settings_accesses(runtime_path)
@@ -1351,7 +1357,7 @@ def check_from_settings_coverage(
     violations: list[FieldCoverageViolation] = []
 
     # For each Settings -> Runtime mapping, check coverage
-    for settings_class, runtime_class in SETTINGS_TO_RUNTIME.items():
+    for settings_class, runtime_class in (SETTINGS_TO_RUNTIME | NESTED_SETTINGS_TO_RUNTIME).items():
         if runtime_class not in runtime_accesses:
             # No from_settings() method found - skip (different check handles this)
             continue

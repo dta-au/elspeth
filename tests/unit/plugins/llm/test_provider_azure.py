@@ -21,11 +21,13 @@ from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import CompletionCheck
+from elspeth.contracts.contexts import LimiterProtocol
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
     ContentPolicyError,
@@ -191,6 +193,39 @@ def test_governance_guards_sdk_and_settles_error_once(preflight: bool, refused: 
                 audit_parent=LLMAuditParent.for_operation(operation_id="op-1", coordination_token=_LEADER_TOKEN),
             )
     assert events == (["before"] if refused else ["before", "sdk", "after"])
+
+
+def test_azure_preflight_reports_local_refusal_before_governed_dispatch() -> None:
+    recorder = FakeAuditRecorder()
+    limiter = Mock(spec=LimiterProtocol)
+    refusal = LimiterWaitExceeded("azure", 3.5)
+    limiter.acquire.side_effect = refusal
+    provider = AzureLLMProvider(
+        endpoint="https://test.openai.azure.com/",
+        api_key="test-key",
+        api_version="2024-10-21",
+        deployment_name="gpt-4o",
+        recorder=recorder,
+        run_id="run-1",
+        telemetry_emit=FakeTelemetryEmit(),
+        limiter=limiter,
+        llm_call_governance=LLMCallGovernance(
+            before_call=lambda: pytest.fail("unexpected admission"),
+            after_call=lambda *_: pytest.fail("unexpected settlement"),
+        ),
+    )
+
+    def create(**kwargs: Any) -> None:
+        pytest.fail("unexpected SDK dispatch")
+
+    provider._underlying_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    with pytest.raises(LimiterWaitExceeded) as caught:
+        provider.runtime_preflight(operation_id="op-1", temperature=None, model="gpt-4o", coordination_token=_LEADER_TOKEN)
+    assert caught.value is refusal
+    limiter.acquire.assert_called_once()
+    [call] = recorder.operation_calls
+    assert call["error"].request_sent is False
+    assert call["latency_ms"] is None and call["limiter_wait_ms"] is not None
 
 
 @pytest.mark.parametrize(
@@ -403,6 +438,7 @@ class FakeLLMClient:
         response_format: dict[str, Any] | None = None,
         approved_prompt_artifact_hash: str | None = None,
         completion_check: CompletionCheck | None = None,
+        timing: CallTiming | None = None,
     ) -> LLMResponse:
         self.calls.append(
             ChatCompletionCall(
@@ -544,6 +580,7 @@ class TestExecuteQuery:
     def test_native_sdk_invalid_json_preserves_one_retryable_receipt(self, preflight: bool) -> None:
         recorder = FakeAuditRecorder()
         provider = _make_provider(recorder)
+        timing = CallTiming()
         route = respx.post(
             "https://test.openai.azure.com/openai/deployments/gpt-4o/chat/completions", params={"api-version": "2024-10-21"}
         ).respond(200, headers={"content-type": "application/json"}, content=b"{")
@@ -560,12 +597,16 @@ class TestExecuteQuery:
                         audit_parent=LLMAuditParent.for_row(
                             member_token=_MEMBER_TOKEN, work_item=_WORK_ITEM, state_id="state-1", token_id="tok-1"
                         ),
+                        timing=timing,
                     )
             assert route.call_count == 1
             [record] = recorder.operation_calls if preflight else recorder.calls
             assert record["status"] is CallStatus.ERROR
             assert caught.value.reason == "malformed_response" and record["error"].retryable
             assert caught.value.call_id == ("operation-call-1" if preflight else "call-1")
+            if not preflight:
+                assert timing.latency_ms == record["latency_ms"] and timing.latency_ms is not None
+                assert timing.limiter_wait_ms is record["limiter_wait_ms"] is None
         finally:
             provider.close()
 

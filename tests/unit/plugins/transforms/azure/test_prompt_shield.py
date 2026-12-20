@@ -1302,8 +1302,8 @@ class TestPromptShieldInternalProcessing:
         assert result.status == "success"
         assert mock_httpx_client.post.call_count == 2
 
-    def test_connect_output_waits_longer_than_capacity_limiter_and_http_budgets(self) -> None:
-        """Batch waiter covers row capacity retries, limiter wait and HTTP dispatch."""
+    def test_connect_output_covers_capacity_and_http_budgets(self) -> None:
+        """The batch wait covers row retries and the final HTTP dispatch."""
         from elspeth.plugins.transforms.azure.base import _AZURE_HTTP_TIMEOUT_SECONDS
         from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
 
@@ -1321,7 +1321,7 @@ class TestPromptShieldInternalProcessing:
         collector = CollectorOutputPort()
         transform.connect_output(collector, max_pending=1)
         try:
-            assert transform._batch_wait_timeout == 1.0 + 2 * _AZURE_HTTP_TIMEOUT_SECONDS
+            assert transform._batch_wait_timeout == 1.0 + _AZURE_HTTP_TIMEOUT_SECONDS
         finally:
             transform.close()
 
@@ -1464,7 +1464,7 @@ class TestPromptShieldInternalProcessing:
         monkeypatch.setattr("elspeth.plugins.transforms.azure.base.time", _NoSleepAllowedTime())
         monkeypatch.setattr(transform, "_analyze_field_once", fake_analyze_once)
 
-        result = transform._analyze_field_with_capacity_retry("text", "prompt", "state-id", ctx=make_context())
+        result = transform._process_single_with_state(make_pipeline_row({"prompt": "text"}), "state-id", ctx=make_context())
 
         assert result is not None
         assert result.status == "error"

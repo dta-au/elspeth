@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import re
 import threading
+import time
+from dataclasses import dataclass
 from types import TracebackType
 from typing import TYPE_CHECKING
 
+from elspeth.contracts.rate_limit import RateLimitPolicy, ServiceRateLimitPolicy
 from elspeth.core.rate_limit.limiter import RateLimiter, validate_limiter_timeout, validate_limiter_weight
 
 # Mirror of RateLimiter's accepted-name grammar (limiter.py _VALID_NAME_PATTERN).
@@ -52,6 +55,38 @@ if TYPE_CHECKING:
     from elspeth.contracts.contexts import LimiterProtocol
 
 
+class _CombinedShutdownEvent(threading.Event):
+    """A per-acquire view of two signals. Neither owner can cancel the other."""
+
+    def __init__(self, first: threading.Event, second: threading.Event) -> None:
+        super().__init__()
+        self._first = first
+        self._second = second
+
+    def is_set(self) -> bool:
+        return self._first.is_set() or self._second.is_set() or super().is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        # Event has no wait-any operation. Poll the second signal at the
+        # limiter's cadence without creating a watcher thread per acquisition.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            delay = 0.01 if deadline is None else min(0.01, deadline - time.monotonic())
+            if delay <= 0:
+                return False
+            self._first.wait(delay)
+        return True
+
+
+def combine_shutdown_events(first: threading.Event | None, second: threading.Event | None) -> threading.Event | None:
+    """Wake on either cancellation, retaining the original signal when possible."""
+    if first is None:
+        return second
+    if second is None or first is second:
+        return first
+    return _CombinedShutdownEvent(first, second)
+
+
 class NoOpLimiter:
     """No-op limiter when rate limiting is disabled.
 
@@ -59,7 +94,7 @@ class NoOpLimiter:
     All operations succeed instantly without any rate limiting.
     """
 
-    def acquire(self, weight: int = 1, timeout: float | None = None) -> None:
+    def acquire(self, weight: int = 1, timeout: float | None = None, *, shutdown_event: threading.Event | None = None) -> None:
         """No-op acquire (always succeeds instantly).
 
         Args:
@@ -89,6 +124,43 @@ class NoOpLimiter:
     ) -> None:
         """Exit context manager."""
         self.close()
+
+
+@dataclass(frozen=True, slots=True)
+class RunLimiter:
+    """Bind cancellation to a run without changing a shared service bucket."""
+
+    limiter: LimiterProtocol
+    shutdown_event: threading.Event
+
+    def acquire(self, weight: int = 1, timeout: float | None = None, *, shutdown_event: threading.Event | None = None) -> None:
+        self.limiter.acquire(weight, timeout, shutdown_event=combine_shutdown_events(self.shutdown_event, shutdown_event))
+
+    def try_acquire(self, weight: int = 1) -> bool:
+        return self.limiter.try_acquire(weight)
+
+    def close(self) -> None:
+        self.limiter.close()
+
+    def __enter__(self) -> RunLimiter:
+        return self
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
+        self.close()
+
+
+@dataclass(frozen=True, slots=True)
+class RunRateLimitRegistry:
+    """Give all clients (including pooled workers) the run's shutdown signal."""
+
+    registry: RateLimitRegistry
+    shutdown_event: threading.Event
+
+    def get_limiter(self, service_name: str) -> LimiterProtocol:
+        limiter = self.registry.get_limiter(service_name)
+        if isinstance(limiter, NoOpLimiter):
+            return limiter
+        return RunLimiter(limiter, self.shutdown_event)
 
 
 class RateLimitRegistry:
@@ -124,6 +196,35 @@ class RateLimitRegistry:
         self._lock = threading.Lock()
         self._noop_limiter = NoOpLimiter()
 
+    def for_run(self, shutdown_event: threading.Event) -> RunRateLimitRegistry:
+        """Return a view whose limiters wake when this run shuts down."""
+        return RunRateLimitRegistry(self, shutdown_event)
+
+    def policy(self) -> RateLimitPolicy:
+        """Snapshot the injected configuration independently of lazy bucket creation."""
+        config = self._config
+        services = []
+        if config.enabled:
+            for name, entry in sorted(config.services.items()):
+                resolved = config.get_service_config(name)
+                services.append(
+                    ServiceRateLimitPolicy(
+                        name=name,
+                        requests_per_minute=resolved.requests_per_minute,
+                        requests_per_minute_source="default" if entry.requests_per_minute is None else "entry",
+                        limiter_wait_seconds=resolved.limiter_wait_seconds,
+                        limiter_wait_seconds_source="default" if entry.limiter_wait_seconds is None else "entry",
+                    )
+                )
+        return RateLimitPolicy(
+            version=1,
+            enabled=config.enabled,
+            default_requests_per_minute=config.default_requests_per_minute,
+            default_limiter_wait_seconds=config.default_limiter_wait_seconds,
+            persistence_enabled=config.persistence_path is not None,
+            services=tuple(services),
+        )
+
     def get_limiter(self, service_name: str) -> LimiterProtocol:
         """Get or create a rate limiter for a service.
 
@@ -143,7 +244,9 @@ class RateLimitRegistry:
                 service_config = self._config.get_service_config(service_name)
                 self._limiters[service_name] = RateLimiter(
                     name=_sanitize_limiter_name(service_name),
+                    service_name=service_name,
                     requests_per_minute=service_config.requests_per_minute,
+                    limiter_wait_seconds=service_config.limiter_wait_seconds,
                     persistence_path=self._config.persistence_path,
                 )
 

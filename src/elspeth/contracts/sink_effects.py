@@ -6,7 +6,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
@@ -16,11 +16,13 @@ from urllib.parse import parse_qsl, urlsplit
 
 from elspeth.contracts.credential_material import CredentialTraversalPolicy, find_credential_material
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, CallType, TerminalOutcome, TerminalPath
+from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields, require_int
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.results import ArtifactDescriptor, require_no_artifact_uri_credentials
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
 from elspeth.contracts.sink_effect_http import SinkEffectHTTPPost, SinkEffectHTTPPostFactory
+from elspeth.contracts.sink_effect_timing import MemberCallTiming
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.url import SENSITIVE_PARAMS
 
@@ -41,7 +43,7 @@ _AUDIT_EXPORT_MAX_TOTAL_BYTES: Final = 1024 * 1024 * 1024 * 1024
 _AUDIT_EXPORT_MAX_TOTAL_RECORDS: Final = 100_000_000
 _AUDIT_EXPORT_MANIFEST_SCHEMA: Final = "elspeth.audit-export-manifest.v2"
 _AUDIT_EXPORT_DERIVATION_VERSION: Final = "audit-export-derivation-v1"
-_AUDIT_EXPORT_SERIALIZATION_VERSION: Final = "audit-export-v3"
+_AUDIT_EXPORT_SERIALIZATION_VERSION: Final = "audit-export-v4"
 _UNSIGNED_RECORD_CHAIN: Final = "sha256_concat_record_sha256_v1"
 _HMAC_RECORD_CHAIN: Final = "sha256_concat_hmac_sha256_signatures_v1"
 _LOWER_HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -753,11 +755,32 @@ class SinkEffectAttemptRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class SinkEffectAttemptRefusal:
+    """A locally stopped dispatch, retaining earlier sends in the same member attempt."""
+
+    attempt_id: str
+    refusal: InitVar[LimiterWaitExceeded | LimiterWaitInterrupted]
+    member_timing: MemberCallTiming
+    evidence: Mapping[str, object] = field(init=False)
+    member_scoped: bool = field(init=False, default=True)
+    latency_ms: float | None = field(init=False)
+
+    def __post_init__(self, refusal: LimiterWaitExceeded | LimiterWaitInterrupted) -> None:
+        _require_lower_hex_64(self.attempt_id, "attempt_id")
+        if type(self.member_timing) is not MemberCallTiming:
+            raise TypeError("Member refusal requires exact transport measurements")
+        evidence = self.member_timing.admission_failure(refusal)
+        object.__setattr__(self, "evidence", _freeze_bounded_evidence(evidence, "member refusal"))
+        object.__setattr__(self, "latency_ms", self.member_timing.latency_ms)
+
+
+@dataclass(frozen=True, slots=True)
 class SinkEffectAttemptResult:
     attempt_id: str
     evidence: Mapping[str, object]
     latency_ms: float
     member_scoped: bool = field(kw_only=True)
+    member_timing: MemberCallTiming | None = field(default=None, kw_only=True)
     # The effect's member ordinals. An effect-level envelope that carries
     # top-level ordinals must state them: those ordinals are exempt from the
     # 64 KiB bound only because they must name distinct members of the effect.
@@ -769,6 +792,8 @@ class SinkEffectAttemptResult:
             raise TypeError("latency_ms must be a finite number")
         if not math.isfinite(self.latency_ms) or self.latency_ms < 0:
             raise ValueError("latency_ms must be finite and non-negative")
+        if self.member_timing is not None and (type(self.member_timing) is not MemberCallTiming or not self.member_scoped):
+            raise TypeError("Member transport measurements require a member-scoped attempt")
         if type(self.member_scoped) is not bool:
             raise TypeError("member_scoped must be an exact bool")
         if self.effect_member_ordinals is not None and type(self.effect_member_ordinals) is not frozenset:
@@ -1648,6 +1673,18 @@ class SinkEffectCommitResult:
         if set(accepted) & set(diverted):
             raise ValueError("accepted_ordinals and diverted_ordinals must not overlap")
 
+    def member_limiter_refusal(self, ordinal: int) -> LimiterWaitExceeded | None:
+        """A valid diversion may close a member even when dispatch was refused."""
+        if "limiter_refusal" not in self.evidence:
+            return None
+        refusal = self.evidence["limiter_refusal"]
+        if not isinstance(refusal, Mapping) or ordinal not in self.diverted_ordinals:
+            raise ValueError("A member limiter refusal requires a diverted ordinal")
+        failure = LimiterWaitExceeded.from_audit_dict(refusal)
+        if failure.to_audit_dict() != refusal:
+            raise ValueError("Divergent member limiter refusal")
+        return failure
+
 
 @dataclass(frozen=True, slots=True)
 class SinkEffectReconcileResult:
@@ -1717,6 +1754,7 @@ class RestrictedSinkEffectContext:
     operation_id: str
     sink_node_id: str
     http_post: SinkEffectHTTPPost | None = field(default=None, repr=False, compare=False)
+    before_send: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _require_nonempty_string(self.run_id, "run_id")
@@ -1726,6 +1764,8 @@ class RestrictedSinkEffectContext:
             raise TypeError("run_started_at must be datetime")
         if self.http_post is not None and not isinstance(self.http_post, SinkEffectHTTPPost):
             raise TypeError("http_post must be a nominal SinkEffectHTTPPost")
+        if self.before_send is not None and not callable(self.before_send):
+            raise TypeError("before_send must be callable")
 
 
 class SinkEffectContract:
@@ -1831,6 +1871,7 @@ __all__ = [
     "RestrictedAuditExportSnapshotReader",
     "RestrictedSinkEffectContext",
     "SinkEffectAttemptAction",
+    "SinkEffectAttemptRefusal",
     "SinkEffectAttemptRequest",
     "SinkEffectAttemptResult",
     "SinkEffectAttemptState",

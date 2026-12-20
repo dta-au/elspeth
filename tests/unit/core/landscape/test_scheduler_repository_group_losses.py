@@ -34,6 +34,7 @@ from elspeth.contracts import NodeStateStatus, NodeType, RunStatus
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.core.landscape import execution_repository
 from elspeth.core.landscape.database import LandscapeDB
@@ -102,6 +103,7 @@ def _seed_run_and_nodes(db: LandscapeDB) -> None:
                 started_at=_NOW,
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=RunStatus.RUNNING.value,
                 openrouter_catalog_sha256="0" * 64,

@@ -8,6 +8,7 @@ fix is to the orchestrator, not to these assertions.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any
 from unittest.mock import patch
@@ -191,6 +192,7 @@ class TestExecuteRunCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
         )
 
@@ -219,6 +221,7 @@ class TestExecuteRunCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
         )
 
@@ -255,6 +258,7 @@ class TestExecuteRunCharacterization:
                 config=config,
                 graph=graph,
                 payload_store=payload_store,
+                shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
             )
 
@@ -285,6 +289,7 @@ class TestExecuteRunCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
         )
 
@@ -319,6 +324,7 @@ class TestExecuteRunCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
         )
 
@@ -379,6 +385,7 @@ class TestExecuteRunCharacterization:
                 config=config,
                 graph=graph,
                 payload_store=payload_store,
+                shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
             )
         assert isinstance(exc_info.value.original_error, RuntimeError)
@@ -464,6 +471,7 @@ class TestResumePathCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
         )
 
@@ -489,6 +497,7 @@ class TestResumePathCharacterization:
                 graph=graph,
                 barrier_restore=None,
                 payload_store=payload_store,
+                shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
             )
 
@@ -624,6 +633,7 @@ class TestAggregationCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             # Slice 3 (ADR-030 §E.2): journal-first barrier intake requires
             # the run's leader token (begin_run minted the epoch-1 seat).
             coordination_token=leader_coordination_token(factory, run_id),
@@ -649,6 +659,7 @@ class TestAggregationCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
         )
 
@@ -681,6 +692,7 @@ class TestAggregationCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
         )
 

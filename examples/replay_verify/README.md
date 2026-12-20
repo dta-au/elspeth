@@ -141,7 +141,9 @@ examples/replay_verify/runs/audit.db` includes that token's
 The interactive TUI shows all run verdicts when its Run summary is selected.
 The read-only Landscape MCP `list_verification_decisions` tool returns all
 verdicts for a run, including operation-scoped calls. Audit exports include
-`call_verification` records under serialization version `audit-export-v3`.
+`call_verification` records under serialization version `audit-export-v4`.
+Replay uses the recorded provider latency and rate limiter wait without
+acquiring capacity. Verify measures both again on live calls.
 `run.sh` asserts the explain and export results as well as the stored rows.
 For direct inspection, use SQL or the read-only `query` tool:
 

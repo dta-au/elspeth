@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Generator, Iterator, Mapping
 from dataclasses import replace
 from functools import reduce
@@ -20,7 +19,7 @@ from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.contexts import LifecycleContext, SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, PluginCapability, WebConfigAuthority
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
@@ -31,7 +30,7 @@ from elspeth.contracts.value_source import register_value_source_plugin
 from elspeth.core.landscape.plugin_audit_writer import PluginAuditWriterAdapter
 from elspeth.core.llm_profiles import require_lowered_llm_profile_alias
 from elspeth.plugins.infrastructure.base import BaseSource
-from elspeth.plugins.infrastructure.clients.base import TelemetryEmitCallback
+from elspeth.plugins.infrastructure.clients.base import CallTiming, TelemetryEmitCallback
 from elspeth.plugins.infrastructure.clients.llm import LLMClientError, build_llm_call_request
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.telemetry import emit_resource_cleanup_failed, make_warn_telemetry_before_start
@@ -126,7 +125,7 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f3f3d16dfbdfbe3c"
+    source_file_hash: str | None = "sha256:eee2c61d8ae57639"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
@@ -404,7 +403,7 @@ class LLMSource(BaseSource):
         if provider is None:
             raise FrameworkBugError("LLMSource provider disappeared after load admission")
         trace_parent = LLMAuditParent.for_operation(operation_id=operation_id, coordination_token=ctx.require_coordination_token())
-        started_at = time.monotonic()
+        timing = CallTiming()
         try:
             result = provider.execute_query(
                 messages,
@@ -413,24 +412,23 @@ class LLMSource(BaseSource):
                 max_tokens=self._max_tokens,
                 audit_parent=trace_parent,
                 response_format=response_format,
+                timing=timing,
             )
-        except LLMClientError as exc:
-            latency_ms = (time.monotonic() - started_at) * 1000
+        except (LLMClientError, LimiterWaitExceeded) as exc:
             self._trace_error(
                 parent=trace_parent,
                 prompt=provider_prompt,
                 error_message=str(exc),
                 model=self._model,
-                latency_ms=latency_ms,
+                timing=timing,
             )
             raise
-        latency_ms = (time.monotonic() - started_at) * 1000
         yield from self._validated_result_rows(
             result,
             ctx,
             trace_parent=trace_parent,
             prompt=provider_prompt,
-            latency_ms=latency_ms,
+            timing=timing,
         )
 
     def _validated_result_rows(
@@ -440,7 +438,7 @@ class LLMSource(BaseSource):
         *,
         trace_parent: LLMAuditParent,
         prompt: str,
-        latency_ms: float,
+        timing: CallTiming,
     ) -> Iterator[SourceRow]:
         failure = classify_finish_reason_failure(result.finish_reason)
         if failure is not None:
@@ -449,7 +447,7 @@ class LLMSource(BaseSource):
                 prompt=prompt,
                 error_message=failure.error_message,
                 model=result.model,
-                latency_ms=latency_ms,
+                timing=timing,
             )
             raise LLMClientError(failure.error_message, retryable=False)
 
@@ -460,7 +458,7 @@ class LLMSource(BaseSource):
                 prompt=prompt,
                 error_message="LLM source returned empty content after markdown fence cleanup",
                 model=result.model,
-                latency_ms=latency_ms,
+                timing=timing,
             )
             raise LLMClientError("LLM source returned empty content after markdown fence cleanup", retryable=False)
 
@@ -490,7 +488,7 @@ class LLMSource(BaseSource):
             response_content=content,
             model=result.model,
             usage=result.usage,
-            latency_ms=latency_ms,
+            timing=timing,
         )
 
         try:
@@ -540,7 +538,7 @@ class LLMSource(BaseSource):
         response_content: str,
         model: str,
         usage: TokenUsage,
-        latency_ms: float,
+        timing: CallTiming,
     ) -> None:
         tracer = self._tracer
         if tracer is None:
@@ -554,7 +552,8 @@ class LLMSource(BaseSource):
             response_content=response_content,
             model=model,
             usage=usage,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             extra_metadata=None,
             system_prompt=self._system_prompt,
         )
@@ -566,7 +565,7 @@ class LLMSource(BaseSource):
         prompt: str,
         error_message: str,
         model: str,
-        latency_ms: float,
+        timing: CallTiming,
     ) -> None:
         tracer = self._tracer
         if tracer is None:
@@ -577,7 +576,8 @@ class LLMSource(BaseSource):
             prompt=prompt,
             error_message=error_message,
             model=model,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             extra_metadata=None,
             system_prompt=self._system_prompt,
         )

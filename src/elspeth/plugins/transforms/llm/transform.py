@@ -35,9 +35,10 @@ from elspeth.contracts.chat_parts import ChatMessage, ContentPart, ImagePart, Te
 from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.errors import FrameworkBugError, RejectedAttempt, RuntimePreflightFailedError
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, RejectedAttempt, RuntimePreflightFailedError
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.limiter_wait import exclude_limiter_waits
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance, PluginAssistanceExample
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ContentTrust, PluginCapability, WebConfigAuthority
 from elspeth.contracts.schema import FieldDefinition
@@ -50,6 +51,7 @@ from elspeth.core.llm_provider_validation import LLM_PROVIDER_NAMES
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
 from elspeth.plugins.infrastructure.batching.mixin import DEFAULT_BATCH_WAIT_TIMEOUT_SECONDS
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.llm import ContextLengthError, EmptyCompletionError, LLMClientError, MalformedGenerationError
 from elspeth.plugins.infrastructure.pooling import PooledExecutor, RowContext
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
@@ -446,7 +448,7 @@ class SingleQueryStrategy:
             state_id=state_id, token_id=token_id, member_token=ctx.require_member_token(), work_item=ctx.require_work_item()
         )
         completion_check = _StructuredCompletion(self.output_fields) if self.output_fields else None
-        start_time = time.monotonic()
+        timing = CallTiming()
         try:
             result = provider.execute_query(
                 messages,
@@ -456,36 +458,25 @@ class SingleQueryStrategy:
                 audit_parent=trace_parent,
                 response_format=response_format,
                 completion_check=completion_check,
+                timing=timing,
             )
             finish_reason_error = _check_completion(result, completion_check)
-        except ContextLengthError as e:
-            latency_ms = (time.monotonic() - start_time) * 1000
+        except (LLMClientError, LimiterWaitExceeded) as e:
             tracer.record_error(
                 parent=trace_parent,
                 query_name="single",
                 prompt=provider_prompt,
                 error_message=str(e),
                 model=self.model,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
                 extra_metadata=tracer_extra_metadata,
                 system_prompt=tracer_system_prompt,
             )
-            return TransformResult.error(
-                {"reason": "context_length_exceeded", "error": str(e)},
-                retryable=False,
-            )
-        except LLMClientError as e:
-            latency_ms = (time.monotonic() - start_time) * 1000
-            tracer.record_error(
-                parent=trace_parent,
-                query_name="single",
-                prompt=provider_prompt,
-                error_message=str(e),
-                model=self.model,
-                latency_ms=latency_ms,
-                extra_metadata=tracer_extra_metadata,
-                system_prompt=tracer_system_prompt,
-            )
+            if isinstance(e, LimiterWaitExceeded):
+                return TransformResult.error(e.to_transform_error_reason(), retryable=False)
+            if isinstance(e, ContextLengthError):
+                return TransformResult.error({"reason": "context_length_exceeded", "error": str(e)}, retryable=False)
             if isinstance(e, EmptyCompletionError) and self.output_fields:
                 raise MalformedGenerationError("response_truncated", call_id=e.call_id) from e
             if e.retryable:
@@ -495,8 +486,6 @@ class SingleQueryStrategy:
                 retryable=False,
             )
 
-        latency_ms = (time.monotonic() - start_time) * 1000
-
         # 4. Fail closed on provider-signaled terminal finish reasons.
         if finish_reason_error is not None:
             tracer.record_error(
@@ -505,7 +494,8 @@ class SingleQueryStrategy:
                 prompt=provider_prompt,
                 error_message=finish_reason_error.error_message,
                 model=self.model,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
                 extra_metadata=tracer_extra_metadata,
                 system_prompt=tracer_system_prompt,
             )
@@ -522,7 +512,8 @@ class SingleQueryStrategy:
             response_content=content,
             model=result.model,
             usage=result.usage,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             extra_metadata=tracer_extra_metadata,
             system_prompt=tracer_system_prompt,
         )
@@ -853,7 +844,7 @@ class MultiQueryStrategy:
 
         trace_parent = audit_parent
         completion_check = _StructuredCompletion(spec.output_fields) if spec.output_fields else None
-        start_time = time.monotonic()
+        timing = CallTiming()
         try:
             result = provider.execute_query(
                 request.messages,
@@ -863,56 +854,37 @@ class MultiQueryStrategy:
                 audit_parent=trace_parent,
                 response_format=request.response_format,
                 completion_check=completion_check,
+                timing=timing,
             )
             finish_reason_error = _check_completion(result, completion_check, query_name=spec.name, query_index=query_idx)
-        except ContextLengthError as e:
-            latency_ms = (time.monotonic() - start_time) * 1000
+        except (LLMClientError, LimiterWaitExceeded) as e:
             tracer.record_error(
                 parent=trace_parent,
                 query_name=spec.name,
                 prompt=provider_prompt,
                 error_message=str(e),
                 model=self.model,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
                 extra_metadata=tracer_extra_metadata,
                 system_prompt=tracer_system_prompt,
             )
-            return TransformResult.error(
-                {
-                    "reason": "context_length_exceeded",
-                    "failed_query_name": spec.name,
-                    "failed_query_index": query_idx,
-                    "error": str(e),
-                },
-                retryable=False,
-            )
-        except LLMClientError as e:
-            latency_ms = (time.monotonic() - start_time) * 1000
-            tracer.record_error(
-                parent=trace_parent,
-                query_name=spec.name,
-                prompt=provider_prompt,
-                error_message=str(e),
-                model=self.model,
-                latency_ms=latency_ms,
-                extra_metadata=tracer_extra_metadata,
-                system_prompt=tracer_system_prompt,
-            )
+            if isinstance(e, LimiterWaitExceeded):
+                # The retry owner routes this refusal without feeding AIMD.
+                raise
             if isinstance(e, EmptyCompletionError) and spec.output_fields:
                 raise MalformedGenerationError("response_truncated", call_id=e.call_id) from e
             if e.retryable:
                 raise
             return TransformResult.error(
                 {
-                    "reason": "multi_query_failed",
+                    "reason": "context_length_exceeded" if isinstance(e, ContextLengthError) else "multi_query_failed",
                     "failed_query_name": spec.name,
                     "failed_query_index": query_idx,
                     "error": str(e),
                 },
                 retryable=False,
             )
-
-        latency_ms = (time.monotonic() - start_time) * 1000
 
         # Fail closed on provider-signaled terminal finish reasons.
         if finish_reason_error is not None:
@@ -922,7 +894,8 @@ class MultiQueryStrategy:
                 prompt=provider_prompt,
                 error_message=finish_reason_error.error_message,
                 model=self.model,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
                 extra_metadata=tracer_extra_metadata,
                 system_prompt=tracer_system_prompt,
             )
@@ -938,7 +911,8 @@ class MultiQueryStrategy:
             response_content=content,
             model=result.model,
             usage=result.usage,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             extra_metadata=tracer_extra_metadata,
             system_prompt=tracer_system_prompt,
         )
@@ -1051,7 +1025,6 @@ class MultiQueryStrategy:
         accumulated_audit: dict[str, object] = {}
 
         retry_budget_started_at = time.monotonic()
-        retry_deadline = retry_budget_started_at + float(self.max_capacity_retry_seconds)
 
         for query_idx, spec in enumerate(self.query_specs):
             retry_delay = _SEQUENTIAL_RETRY_INITIAL_DELAY_SECONDS
@@ -1080,16 +1053,27 @@ class MultiQueryStrategy:
                     break
                 attempts += 1
                 try:
-                    result = self._execute_one_query(
-                        query_idx,
-                        spec,
-                        request,
-                        provider,
-                        tracer,
-                        shutdown_event,
-                        audit_parent=audit_parent,
-                    )
+                    with exclude_limiter_waits() as waits:
+                        try:
+                            result = self._execute_one_query(
+                                query_idx,
+                                spec,
+                                request,
+                                provider,
+                                tracer,
+                                shutdown_event,
+                                audit_parent=audit_parent,
+                            )
+                        finally:
+                            # The sequential budget spans earlier successful queries too.
+                            retry_budget_started_at += waits.waited_seconds()
                     break  # success or non-retryable error result - exit retry loop
+                except LimiterWaitExceeded as refusal:
+                    reason = refusal.to_transform_error_reason()
+                    reason["failed_query_name"] = spec.name
+                    reason["failed_query_index"] = query_idx
+                    result = TransformResult.error(reason, retryable=False)
+                    break
                 except LLMClientError as e:
                     if not e.retryable:
                         # Non-retryable (ContextLength, ContentPolicy) - fail immediately
@@ -1112,6 +1096,7 @@ class MultiQueryStrategy:
 
                     # A generation rejection caps the query's total dispatches,
                     # even if a later retry encounters a capacity error.
+                    retry_deadline = retry_budget_started_at + self.max_capacity_retry_seconds
                     capped = generation_failure is not None and attempts >= max_attempts
                     if not capped and not isinstance(e, MalformedGenerationError):
                         sleep_seconds = min(retry_delay, retry_deadline - time.monotonic())
@@ -1416,7 +1401,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:56ad861b64755eda"
+    source_file_hash: str | None = "sha256:7be0bf536e2a3be2"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -1593,8 +1578,9 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                 audit_parent: LLMAuditParent,
                 response_format: object | None = None,
                 completion_check: CompletionCheck | None = None,
+                timing: CallTiming | None = None,
             ) -> LLMQueryResult:
-                del messages, model, temperature, max_tokens, audit_parent, response_format, completion_check
+                del messages, model, temperature, max_tokens, audit_parent, response_format, completion_check, timing
                 return LLMQueryResult(
                     content="probe response",
                     usage=TokenUsage.known(1, 1),

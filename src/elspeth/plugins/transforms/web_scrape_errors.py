@@ -110,11 +110,15 @@ class ClientError(WebScrapeError):
 # resolved to — row data, which stays in the row carrier and never enters the
 # reason. The policy's structured ``kind`` travels as ``cause`` (which check
 # refused: always-blocked vs blocked range, malformed, forbidden scheme, ...)
-# with one fixed sentence per kind.
+# with fixed instructions per kind.
 URL_POLICY_REFUSAL_TEXT: Mapping[SSRFRefusalKind | DNSFailureKind, str] = MappingProxyType(
     {
         "origin_not_allowed": "the row's URL origin is not allowed",
-        "malformed_url": "the row's URL is malformed",
+        "malformed_url": (
+            "Malformed row URL. Remove surrounding whitespace and control characters. "
+            "Use / between path segments. Encode spaces as %20, literal backslashes as %5C "
+            "and literal percent signs as %25. Keep valid escapes unchanged."
+        ),
         "invalid_port": "the row's URL has an invalid port",
         "missing_scheme": "the row's URL has no scheme (expected http:// or https://)",
         "credentials_in_url": "the row's URL carries credentials, which are not allowed",

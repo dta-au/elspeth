@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Protocol, TypedDict, runtime_checkable
@@ -29,12 +29,13 @@ import httpx
 
 from elspeth.contracts import Call, CallStatus, CallType, RunMode
 from elspeth.contracts.audit_protocols import CallRecorder
-from elspeth.contracts.call_data import CallPayload
+from elspeth.contracts.call_data import CallPayload, LLMCallError, LLMCallRequest, LLMCallResponse
+from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.chat_parts import ChatMessage
-from elspeth.contracts.completion_verdict import CompletionCheck, accepts_finish_reason
+from elspeth.contracts.completion_verdict import CompletionCheck, accepts_finish_reason, completion_error
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
 from elspeth.contracts.malformed_response import (
@@ -47,8 +48,10 @@ from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.canonical import canonical_json
+from elspeth.core.llm_pricing import provider_cost_from_response
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.http import ResponseParse
-from elspeth.plugins.infrastructure.clients.llm import EmptyCompletionError, wire_failure
+from elspeth.plugins.infrastructure.clients.llm import EmptyCompletionError, public_llm_error_category, wire_failure
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text, parse_response_json
 
 
@@ -252,6 +255,39 @@ class LLMAuditParent:
             raise RuntimeError("validated row parent lost state_id")
         return recorder.allocate_call_index(self.state_id, member_token=self._require_member_token(), work_item=self._require_work_item())
 
+    def admit_http_completion(
+        self,
+        recorder: CallRecorder,
+        *,
+        request: LLMCallRequest,
+        timing: CallTiming | None,
+        pricing_model: str | None,
+        approved_prompt_artifact_hash: str | None,
+        call_mode_session: CallModeSession | None,
+        governance: LLMCallGovernance | None,
+    ) -> HTTPCompletionAudit:
+        """Admit the semantic attempt before HTTP acquires capacity."""
+        if call_mode_session is not None and call_mode_session.mode is RunMode.VERIFY:
+            call_mode_session.preflight_verify_request(
+                call_type=CallType.LLM,
+                request_data=request.to_dict(),
+                current_state_id=self.state_id,
+                current_operation_id=self.operation_id,
+            )
+        if call_mode_session is not None and call_mode_session.mode is RunMode.REPLAY:
+            governance = None
+        return HTTPCompletionAudit(
+            parent=self,
+            recorder=recorder,
+            request=request,
+            timing=CallTiming() if timing is None else timing,
+            pricing_model=pricing_model or request.model,
+            approved_prompt_artifact_hash=approved_prompt_artifact_hash,
+            call_mode_session=call_mode_session,
+            governance=governance,
+            attempt_id=governance.before_call() if governance is not None else None,
+        )
+
     def record_call(
         self,
         recorder: CallRecorder,
@@ -263,6 +299,7 @@ class LLMAuditParent:
         response_data: CallPayload | None = None,
         error: CallPayload | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         approved_prompt_artifact_hash: str | None = None,
         token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE,
         call_mode_session: CallModeSession | None = None,
@@ -288,6 +325,8 @@ class LLMAuditParent:
             ) != canonical_json(actual_error):
                 raise AuditIntegrityError("Replayed semantic LLM response differs from its source call")
             source_call_id = evidence.source_call_id
+            latency_ms = evidence.latency_ms
+            limiter_wait_ms = evidence.limiter_wait_ms
         if call_mode_session is not None and call_mode_session.mode is RunMode.VERIFY:
             call_mode_session.admit_verify_call(
                 call_type=call_type,
@@ -307,6 +346,7 @@ class LLMAuditParent:
                 response_data=response_data,
                 error=error,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 approved_prompt_artifact_hash=approved_prompt_artifact_hash,
                 token_usage=token_usage,
                 source_call_id=source_call_id,
@@ -327,6 +367,7 @@ class LLMAuditParent:
                 response_data=response_data,
                 error=error,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 approved_prompt_artifact_hash=approved_prompt_artifact_hash,
                 token_usage=token_usage,
                 source_call_id=source_call_id,
@@ -534,6 +575,80 @@ class LLMQueryResult:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class HTTPCompletionAudit:
+    """One logical attempt paired with one HTTP dispatch or local refusal."""
+
+    parent: LLMAuditParent
+    recorder: CallRecorder
+    request: LLMCallRequest
+    timing: CallTiming
+    pricing_model: str
+    approved_prompt_artifact_hash: str | None
+    call_mode_session: CallModeSession | None
+    governance: LLMCallGovernance | None
+    attempt_id: str | None
+
+    def record_completion(
+        self, result: LLMQueryResult, raw_response: Mapping[str, object], completion_check: CompletionCheck | None
+    ) -> LLMQueryResult:
+        cost, source = provider_cost_from_response(raw_response, pricing_model=self.pricing_model)
+        response = LLMCallResponse(
+            content=result.content,
+            model=result.model,
+            pricing_model=self.pricing_model,
+            provider_cost=cost,
+            provider_cost_source=source,
+            usage=result.usage,
+            raw_response=raw_response,
+        )
+        error = completion_error(result.finish_reason, response, completion_check)
+        call_id = self._record(result.usage, response=response, error=error)
+        return replace(result, call_id=call_id)
+
+    def record_failure(self, exc: LLMClientError | LimiterWaitExceeded | LimiterWaitInterrupted, parser: CompletionParser) -> None:
+        if isinstance(exc, LimiterWaitInterrupted):
+            self._record(UNKNOWN_TOKEN_USAGE, error=LLMCallError.interrupted_before_send())
+            return
+        if isinstance(exc, LimiterWaitExceeded):
+            self._record(UNKNOWN_TOKEN_USAGE, error=LLMCallError.from_limiter_refusal(exc))
+            return
+        cost, source = provider_cost_from_response(parser.data, pricing_model=self.pricing_model)
+        error = LLMCallError(
+            type=type(exc).__name__,
+            message=str(exc) or type(exc).__name__,
+            retryable=exc.retryable,
+            category=public_llm_error_category(exc),
+            pricing_model=self.pricing_model,
+            provider_cost=cost,
+            provider_cost_source=source,
+        )
+        exc.call_id = self._record(parser.usage, error=error)
+
+    def _record(self, usage: TokenUsage, *, error: LLMCallError | None, response: LLMCallResponse | None = None) -> str:
+        call = self.parent.record_call(
+            self.recorder,
+            call_index=self.parent.allocate_call_index(self.recorder),
+            call_type=CallType.LLM,
+            status=CallStatus.SUCCESS if error is None else CallStatus.ERROR,
+            request_data=self.request,
+            response_data=response,
+            error=error,
+            token_usage=usage,
+            latency_ms=self.timing.latency_ms,
+            limiter_wait_ms=self.timing.limiter_wait_ms,
+            approved_prompt_artifact_hash=self.approved_prompt_artifact_hash,
+            call_mode_session=self.call_mode_session,
+            call_id=self.attempt_id,
+            created_at=self.governance.timestamp_for_outcome(self.attempt_id) if self.governance is not None else None,
+        )
+        if self.governance is not None:
+            if self.attempt_id is None:
+                raise RuntimeError("Governed LLM call has no admission attempt")
+            self.governance.after_call(self.attempt_id, call.call_id)
+        return call.call_id
+
+
 @runtime_checkable
 class LLMProvider(Protocol):
     """What LLMTransform needs from a provider. Narrow interface.
@@ -545,6 +660,9 @@ class LLMProvider(Protocol):
     - ContentPolicyError: content filtering (not retryable)
     - ContextLengthError: context too long (not retryable)
     - LLMClientError: other failures (not retryable)
+
+    Local limiter refusals raise LimiterWaitExceeded before any request is sent.
+    Callers can provide a fresh CallTiming to observe either outcome.
 
     Note: LLMClientError (exception in plugins/clients/llm.py) is NOT the
     same as LLMCallError (frozen dataclass in contracts/call_data.py for
@@ -561,6 +679,7 @@ class LLMProvider(Protocol):
         audit_parent: LLMAuditParent,
         response_format: dict[str, Any] | None = None,
         completion_check: CompletionCheck | None = None,
+        timing: CallTiming | None = None,
     ) -> LLMQueryResult: ...
 
     def runtime_preflight(self, *, operation_id: str, model: str, temperature: float | None, coordination_token: CoordinationToken) -> None:

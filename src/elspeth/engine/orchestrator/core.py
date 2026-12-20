@@ -35,6 +35,7 @@ from elspeth.contracts import hashing
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.sink_effects import SinkEffectInputKind
 from elspeth.engine.orchestrator.bootstrap import prepare_for_run as prepare_for_run
 from elspeth.engine.orchestrator.ceremony import RunCeremony
@@ -132,6 +133,7 @@ class Orchestrator:
         self._checkpoint_manager = checkpoint_manager
         self._clock = clock if clock is not None else DEFAULT_CLOCK
         self._rate_limit_registry = rate_limit_registry
+        rate_limit_policy = rate_limit_registry.policy() if rate_limit_registry is not None else NO_RATE_LIMIT_REGISTRY
         self._concurrency_config = concurrency_config
         self._coalesce_completed_keys_limit = coalesce_completed_keys_limit
         self._call_mode_session_factory = call_mode_session_factory
@@ -163,6 +165,7 @@ class Orchestrator:
         )
         self._resume_coordinator = ResumeCoordinator(
             db=self._db,
+            rate_limit_policy=rate_limit_policy,
             events=self._events,
             ceremony=self._ceremony,
             checkpoints=self._checkpoints,
@@ -183,6 +186,7 @@ class Orchestrator:
             source_driver=self._source_driver,
         )
         self._run_lifecycle = RunLifecycleCoordinator(
+            rate_limit_policy=rate_limit_policy,
             issued_runs=self._run_mode_admissions.issued,
             db=self._db,
             events=self._events,
@@ -191,7 +195,7 @@ class Orchestrator:
             span_factory=self._span_factory,
             canonical_version=self._canonical_version,
         )
-        self._join_admission = JoinAdmissionService(db=self._db)
+        self._join_admission = JoinAdmissionService(db=self._db, rate_limit_policy=rate_limit_policy)
 
     def _initialize_database_phase(
         self,
@@ -346,7 +350,7 @@ class Orchestrator:
         *,
         admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
-        shutdown_event: threading.Event | None = None,
+        shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None = None,
         before_plugin_effects: Callable[[], None] | None = None,

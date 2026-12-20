@@ -28,6 +28,7 @@ from sqlalchemy import CheckConstraint, delete, insert, select, update
 from elspeth.contracts import NodeType, PipelineRow, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, RunMembershipLostError, RunWorkerEvictedError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.landscape.database import LandscapeDB, begin_write
@@ -84,6 +85,7 @@ def _insert_run(db: LandscapeDB, run_id: str) -> None:
                 started_at=NOW,
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=RunStatus.RUNNING.value,
                 openrouter_catalog_sha256="0" * 64,

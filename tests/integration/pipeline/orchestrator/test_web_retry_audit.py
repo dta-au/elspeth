@@ -1,4 +1,4 @@
-"""Terminal plugin retry evidence belongs to the final attempt and its named route."""
+"""Web request validation and terminal retry evidence reach the configured row route."""
 
 import json
 from contextlib import closing
@@ -69,13 +69,7 @@ def _settings(tmp_path: Path) -> ElspethSettings:
     )
 
 
-@pytest.mark.parametrize("failure", ["429", "transport", "wide-links"])
-def test_paginated_get_exhaustion_routes_the_last_walk(
-    tmp_path: Path, landscape_db: LandscapeDB, payload_store: PayloadStore, monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
-    """A failed GET with no response retains the prior page. A delivered 429 retains both pages."""
-    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "web-scrape-test-key")
-    settings = _settings(tmp_path)
+def _pipeline(settings: ElspethSettings) -> tuple[PipelineConfig, ExecutionGraph]:
     plugins = instantiate_plugins_from_config(settings)
     graph = ExecutionGraph.from_plugin_instances(
         sources=plugins.sources,
@@ -84,6 +78,55 @@ def test_paginated_get_exhaustion_routes_the_last_walk(
         sinks=plugins.sinks,
     )
     config = PipelineConfig(sources=plugins.sources, transforms=[item.plugin for item in plugins.transforms], sinks=plugins.sinks)
+    return config, graph
+
+
+def test_malformed_urls_preserve_input_and_correction_instructions_without_stopping_the_next_row(
+    tmp_path: Path, landscape_db: LandscapeDB, payload_store: PayloadStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "web-scrape-test-key")
+    settings = _settings(tmp_path)
+    bad_rows = ["https://example.com/private name", r"https://example.com/private\path"]
+    corrected = "https://example.com/public%20name"
+    (tmp_path / "input.csv").write_text("\n".join(["url", *bad_rows, corrected, ""]))
+    config, graph = _pipeline(settings)
+    with (
+        respx.mock(assert_all_mocked=True) as router,
+        patch("socket.getaddrinfo", side_effect=_dns) as dns,
+        closing(RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))) as registry,
+    ):
+        good = router.get(f"https://{_IP}:443/public%20name").respond(200, headers={"content-type": "text/html"}, text="<p>ok</p>")
+        run = Orchestrator(landscape_db, rate_limit_registry=registry).run(
+            config, graph=graph, payload_store=payload_store, settings=settings
+        )
+        assert good.call_count == 1
+        dns.assert_called_once()
+    with landscape_db.engine.connect() as conn:
+        failures = conn.execute(select(transform_errors_table).where(transform_errors_table.c.run_id == run.run_id)).all()
+        calls = conn.execute(
+            select(calls_table)
+            .join(node_states_table)
+            .where(node_states_table.c.run_id == run.run_id, calls_table.c.call_type == CallType.HTTP)
+        ).all()
+    assert [call.status for call in calls] == [CallStatus.SUCCESS]
+    assert sorted(json.loads(row.row_data_json)["url"] for row in failures) == sorted(bad_rows)
+    for row in failures:
+        assert row.destination == "quarantine"
+        reason = json.loads(row.error_details_json)
+        assert (reason["reason"], reason["cause"]) == ("validation_failed", "malformed_url")
+        assert "private" not in row.error_details_json
+        assert "%20" in reason["error"] and "%5C" in reason["error"]
+    assert corrected in (tmp_path / "output.json").read_text()
+
+
+@pytest.mark.parametrize("failure", ["429", "transport", "wide-links"])
+def test_paginated_get_exhaustion_routes_the_last_walk(
+    tmp_path: Path, landscape_db: LandscapeDB, payload_store: PayloadStore, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A failed GET with no response retains the prior page. A delivered 429 retains both pages."""
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "web-scrape-test-key")
+    settings = _settings(tmp_path)
+    config, graph = _pipeline(settings)
     links = ["</page-2>; rel=next"]
     if failure == "wide-links":
         links.extend(f"</earlier-{i}>; rel=prev" for i in range(512))

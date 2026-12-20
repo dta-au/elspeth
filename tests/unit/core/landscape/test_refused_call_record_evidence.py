@@ -130,7 +130,58 @@ def _assert_refused_call(refused: object, *, call_id: str, state_id: str | None,
         "cached_prompt_tokens": 7,
         "reasoning_tokens": 3,
         "latency_ms": 12.5,
+        "limiter_wait_ms": None,
     }
+
+
+def test_refused_call_normalizes_and_serializes_limiter_wait() -> None:
+    record = run_coordination_repository.RefusedCallRecord(
+        call_id="attempt",
+        state_id="state",
+        operation_id=None,
+        call_index=0,
+        call_type=CallType.HTTP,
+        status=CallStatus.SUCCESS,
+        request_hash=stable_hash(_REQUEST),
+        response_hash=None,
+        prompt_tokens=None,
+        completion_tokens=None,
+        cached_prompt_tokens=None,
+        reasoning_tokens=None,
+        latency_ms=12.5,
+        limiter_wait_ms=_HostileFloat(375.0),
+    )
+    assert type(record.limiter_wait_ms) is float
+    assert record.event_context()["limiter_wait_ms"] == 375.0
+
+
+def test_wait_survives_state_call_and_fence_refusal() -> None:
+    setup = _setup()
+    writer = setup.recorder.factory.plugin_audit_writer()
+
+    def write(index: int) -> None:
+        call = writer.record_call(
+            setup.state_id,
+            index,
+            CallType.HTTP,
+            CallStatus.SUCCESS,
+            RawCallPayload(_REQUEST),
+            latency_ms=12.5,
+            limiter_wait_ms=375.0,
+            member_token=setup.member,
+            work_item=setup.item,
+        )
+        assert call.limiter_wait_ms == 375.0
+
+    write(0)
+    [stored] = setup.recorder.query.get_calls(setup.state_id)
+    assert (stored.latency_ms, stored.limiter_wait_ms) == (12.5, 375.0)
+    _terminate_item(setup)
+    with pytest.raises(SchedulerLeaseLostError):
+        write(1)
+    refused = _fence_refusals(setup)[-1]["refused_call"]
+    assert isinstance(refused, dict)
+    assert refused["limiter_wait_ms"] == 375.0
 
 
 def test_call_record_refused_by_item_lease_records_the_call() -> None:
@@ -256,7 +307,9 @@ def test_source_call_refused_at_index_allocation_records_the_call_without_an_ind
     before = len(_fence_refusals(setup))
 
     with pytest.raises(RunLeadershipLostError):
-        ctx.record_call(CallType.HTTP, CallStatus.SUCCESS, {"url": "https://example.test/object"}, {"status": 200}, latency_ms=8.0)
+        ctx.record_call(
+            CallType.HTTP, CallStatus.SUCCESS, {"url": "https://example.test/object"}, {"status": 200}, latency_ms=8.0, limiter_wait_ms=23.0
+        )
 
     assert _call_count(setup) == 0
     refusals = _fence_refusals(setup)[before:]
@@ -277,6 +330,7 @@ def test_source_call_refused_at_index_allocation_records_the_call_without_an_ind
     assert refused["request_hash"] == stable_hash({"url": "https://example.test/object"})
     assert refused["response_hash"] == stable_hash({"status": 200})
     assert refused["latency_ms"] == 8.0
+    assert refused["limiter_wait_ms"] == 23.0
 
 
 def test_refused_call_index_allocation_adds_no_item_refusal() -> None:

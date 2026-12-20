@@ -1428,7 +1428,7 @@ credential chain. See [AWS Bedrock LLM](#aws-bedrock-llm).
 | `model` | string | **Yes** | — | Model identifier such as `anthropic/claude-sonnet-4.6`; must appear in the OpenRouter catalog while `base_url` is the canonical endpoint |
 | `api_key` | string | **Yes** | — | OpenRouter API key |
 | `base_url` | string | No | `https://openrouter.ai/api/v1` | API base URL; HTTPS is required except for loopback hosts |
-| `timeout_seconds` | float | No | `60.0` | Total wall-clock seconds from dispatch for each provider HTTP request, including DNS, connect, TLS, send, headers, body, and redirects. Rate-limiter waits have a separate budget of the same length; must be > 0 |
+| `timeout_seconds` | float | No | `60.0` | Positive wall-clock limit in seconds for the provider HTTP request only, including DNS, connect, TLS, send, headers, body, and redirects. Configure limiter waits under `rate_limit`. |
 | `tracing` | mapping | No | (none) | Optional plugin-internal tracing (`langfuse` only; `azure_ai` is not supported for OpenRouter) |
 
 ```yaml
@@ -2871,29 +2871,42 @@ Concurrent drains for one path are serialized across processes.
 | `dump_to_jsonl_include_payloads` | bool | `false` | Include request/response bodies in journal |
 | `dump_to_jsonl_payload_base_path` | string | (from payload_store) | Payload store path for inlining |
 
-### Landscape schema epoch 51
+### Landscape schema epoch 52
 
-Epoch 51 adds `run_prompt_inputs`. When a Web run starts, in the same
+Epoch 52 records the [rate limit policy](#rate-limit-settings) in
+`runs.rate_limit_policy_json`, separate from `settings_json` and `config_hash`.
+This required field captures the policy in force at run start, including for
+Web runs where the operator supplies it. The policy records `enabled`, the
+default rate and wait cap, `persistence_enabled` and configured services.
+It omits the persistence path. Each service records the resolved rate and
+cap, with `requests_per_minute_source` and `limiter_wait_seconds_source` set
+independently to `entry` or `default`. Unlisted services use the defaults.
+
+`calls.limiter_wait_ms` measures time spent acquiring capacity.
+`calls.latency_ms` measures provider time and excludes that wait. In either
+field, zero is a measurement and null means no measurement. A call refused
+before dispatch has no provider latency. A call with rate limiting disabled
+has no measured wait. Replay uses archived timings without acquiring
+capacity. Verify records fresh timings for live calls.
+
+This release refuses earlier Landscape stores, including epoch 51. Preserve
+each store with its compatible application. Provision an explicitly new,
+object-free target for a fresh installation. There is no in-place upgrade.
+Do not delete, recreate, restamp or downgrade an existing store, or roll an
+older application back over an epoch-52 store. PostgreSQL schema-owner and
+runtime/DML roles remain separate.
+
+#### Earlier Landscape schema epochs (26 to 51)
+
+Epoch 51 added `run_prompt_inputs`. When a Web run starts, in the same
 transaction that creates its `runs` row and before any provider call, it
 records each approved prompt file the run admitted (each row references its
 run through a foreign key to `runs`): the node and option path,
 the session file's blob ID, the SHA-256 of the bytes the run read, the review
 anchor and the effective artifact hash. The run reads each file once and is
-admitted only when those bytes equal the approved review snapshot. The table is
-additive; no existing table changes. It pairs with Sessions epoch 79, which adds
-the prompt review snapshots and approval evidence.
-
-ELSPETH is pre-1.0. It does not transform an older Landscape schema into epoch
-51, either automatically at startup or through an operator migration command.
-Preserve incompatible stores, including epoch-50 stores, and their compatible
-prior application access; this candidate refuses them before incompatible
-writes. Provision an explicitly new, object-free target for a fresh
-installation. This grants no authority to delete, recreate, restamp or
-downgrade existing stores. PostgreSQL schema-owner and runtime/DML roles remain
-separate. Code that understands only an older epoch must not be rolled back
-over an epoch-51 database.
-
-#### Earlier Landscape schema epochs (26 to 50)
+admitted only when those bytes equal the approved review snapshot. Sessions
+epoch 79 introduced the corresponding prompt review snapshots and approval
+evidence.
 
 Landscape epoch 26 added durable sink-effect streams, effects, ordered members,
 attempts, and sealed audit-export snapshots. Epoch 27 adds durable coalesce
@@ -3041,7 +3054,7 @@ compatibility record rather than relying on a structural probe alone.
 | `signer_rotation_policy` | string | `multi_version` | `multi_version` allows a new signer identity for a new snapshot; `single_export` refuses a different signer identity for the same export lineage |
 | `exporter_version` | string | `landscape-exporter-auth-v2` | The only supported closed export format |
 | `compartment_id` | string | required when enabled | Deployment marking matching `[a-z0-9][a-z0-9-]{0,62}`, required for every enabled export, signed or unsigned, including resume. Web execution uses the operator's `WebSettings.compartment_id`, overriding pipeline-authored values; CLI export settings must supply it explicitly |
-| `serialization_version` | string | `audit-export-v3` | Canonical record serialization identity |
+| `serialization_version` | string | `audit-export-v4` | Only supported serialization for audit records |
 | `chunking_algorithm_version` | string | `record-framing-v1` | Chunk-boundary algorithm identity |
 | `include_raw_error_rows` | bool | `false` | Include bounded raw error rows when policy permits |
 | `total_record_limit` | int | required when enabled | Maximum records derived for one snapshot |
@@ -3058,6 +3071,15 @@ compatibility record rather than relying on a structural probe alone.
 | `content_store.retention_days` | int | required | Retention period |
 | `content_store.durability` | string | required | `fsync` or `replicated` |
 
+`audit-export-v4` includes the decoded `rate_limit_policy` object on the run
+record. Both operation and state call records contain nullable `latency_ms`
+and `limiter_wait_ms` fields. Their meanings match the [Landscape
+columns](#landscape-schema-epoch-52). The extra fields change record hashes.
+Use the earlier application to finish pending exports and verify archived
+bundles. This release refuses `audit-export-v3` settings, bundles and pending
+exports. For new runs, remove an explicit `landscape.export.serialization_version`
+or set it to `audit-export-v4`.
+
 Auth-v2 binds `compartment_id` into the `audit_export_config.public_config` record and its public configuration hash for every export. With `signing_mode: hmac_sha256`, the marking is also covered by the signed manifest and record signatures. `landscape-exporter-auth-v1` is not accepted for new exports, verification, or resume. The cryptographic derivation algorithm label remains `audit-export-derivation-v1`; it is a separate version domain.
 
 Enabled export is deliberately all-explicit: `signing_mode` must be present,
@@ -3070,9 +3092,9 @@ objects.
 **Signing and rotation:** `signer_key_id` is a public, credential-free identity
 that includes the operator's key version. It participates in snapshot identity,
 so rotating a key means selecting a new key ID and secret reference together.
-`multi_version` preserves verification of prior auth-v2 snapshots under their
-recorded signer IDs; `single_export` refuses an identity change within that
-export lineage.
+For auth-v2 snapshots that use the current serialization, `multi_version`
+allows verification with each snapshot's recorded signer ID.
+`single_export` refuses an identity change within that export lineage.
 The value of `signing_secret_ref` is only the environment variable name. Key
 bytes, secret values, hashes of weak key material, and low-entropy key-derived identifiers
 are never persisted. See [Environment
@@ -3084,7 +3106,7 @@ Variables](environment-variables.md) for secret provisioning.
 for delivered JSON and CSV exports. It rederives the canonical manifest,
 record chain, chunk boundaries, snapshot identity, content hashes and HMAC
 authentication. A CSV delivery is a directory containing
-`audit_records.v3.jsonl`, `audit_manifest.v2.json`, and one deterministic CSV
+`audit_records.v4.jsonl`, `audit_manifest.v2.json`, and one deterministic CSV
 projection per record type; verification authenticates the portable record
 stream and then checks every delivered CSV byte and the exact file set against
 that stream.
@@ -3247,21 +3269,24 @@ Limit external API calls to avoid throttling. Rate limits are applied at the **s
 ```yaml
 rate_limit:
   enabled: true
-  default_requests_per_minute: 60
+  default_requests_per_minute: 120
+  default_limiter_wait_seconds: 30
   persistence_path: ./rate_limits.db
   services:
     azure_openai:
-      requests_per_minute: 100
+      limiter_wait_seconds: 10
     azure_content_safety:
       requests_per_minute: 50
     azure_prompt_shield:
       requests_per_minute: 50
+      limiter_wait_seconds: null
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | Enable rate limiting |
-| `default_requests_per_minute` | int | `60` | Default per-minute limit for unconfigured services |
+| `default_requests_per_minute` | int | `60` | Positive rate for any service without its own rate |
+| `default_limiter_wait_seconds` | float | `null` | Maximum seconds a call may wait for capacity. Use a finite positive value or leave unset for no cap. |
 | `persistence_path` | string | - | SQLite path for cross-process rate limit state |
 | `services` | object | `{}` | Per-service rate limit configurations |
 
@@ -3269,7 +3294,20 @@ rate_limit:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `requests_per_minute` | int | **Yes** | Maximum requests per minute for this service |
+| `requests_per_minute` | int | No | Positive rate for this service. Inherits `default_requests_per_minute` when unset. |
+| `limiter_wait_seconds` | float | No | Finite positive wait cap in seconds. Inherits `default_limiter_wait_seconds` when unset. |
+
+Services inherit each value independently. In the example, `azure_openai`
+inherits 120 requests per minute and waits up to 10 seconds per acquisition.
+The other two services each get 50 requests per minute and inherit the
+30-second wait cap. A service value of `null` inherits the global cap just
+like an omitted value. Omitting the global cap or setting it to `null`
+allows an unlimited wait unless the service sets a cap. Use a positive,
+finite number of seconds for a cap. Zero and quoted numbers are invalid.
+
+Before 0.8.21 a service entry without a rate used 60 requests per minute.
+Set `requests_per_minute: 60` on that service to preserve the old rate if
+your default differs.
 
 ### Built-in Service Names
 
@@ -3278,19 +3316,39 @@ ELSPETH's built-in plugins use these service names for rate limiting:
 | Service Name | Used By | Description |
 |--------------|---------|-------------|
 | `azure_openai` | `llm` (provider: azure) | Azure OpenAI API calls |
+| `openrouter` | `llm` (provider: openrouter) | OpenRouter API calls |
+| `bedrock` | `llm` (provider: bedrock) | Amazon Bedrock model calls |
+| `gateway` | `llm` (provider: gateway) | Model gateway calls |
 | `azure_content_safety` | `azure_content_safety` | Azure Content Safety API |
 | `azure_prompt_shield` | `azure_prompt_shield` | Azure Prompt Shield API |
 
-**Important:** Service names must use **underscores**, not hyphens (e.g., `azure_openai`, not `azure-openai`). This follows the internal validation pattern `^[a-zA-Z][a-zA-Z0-9_]*`.
+Match the plugin's service name exactly. For example, an entry named
+`azure-openai` leaves `azure_openai` on the defaults.
 
 ### How Rate Limiting Works
 
-1. **Configuration**: Define service limits in your pipeline YAML
-2. **Registry**: The `RateLimitRegistry` creates limiters for each configured service
-3. **Acquisition**: Plugins acquire rate limit tokens before making external calls
-4. **Blocking**: When the limit is reached, calls block until capacity is available
+1. CLI runs use the pipeline's `rate_limit` settings. Web runs use the operator's `execution_rate_limit` settings.
+2. The registry creates a limiter when a service first requests one.
+3. Plugins acquire tokens before making external calls.
+4. When a service reaches its limit, calls wait for capacity up to any configured wait cap.
 
 Rate limits apply per-service across all uses in a pipeline. For example, if you have two `llm` transforms (provider: azure), they share the `azure_openai` rate limit.
+
+The CLI announces the defaults and service count at run start when rate
+limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
+summary in the `run_started` event.
+See [Landscape](#landscape-schema-epoch-52) for the complete policy.
+
+The request timeout covers the provider call. Waiting for capacity can
+extend wall time beyond that timeout. A run shutdown interrupts a pending
+wait. Textract's request and polling timeouts no longer cap waits.
+
+If capacity is unavailable within the cap, the current request is never
+sent. The refusal records `request_sent=false`, `refusal_category=rate_limiter`,
+`service` and `wait_budget_seconds`. A transform routes `limiter_wait_exceeded`
+through `on_error` without retrying. A preflight or source refusal fails
+the run. Sinks apply their existing failure handling. A provider HTTP 429
+is a separate response to a request that reached the provider.
 
 ### Example: Azure LLM Pipeline with Rate Limits
 
@@ -3400,7 +3458,7 @@ These are **defense-in-depth**, not competing systems.
                                ▼  (for each query)
               ┌────────────────────────────────┐
               │      AuditedLLMClient          │
-              │  1. _acquire_rate_limit() ◄────┼── Blocks until RPM available
+              │  1. _acquire_rate_limit() ◄────┼── Waits for capacity up to any cap
               │  2. Make API call              │
               │  3. Record to audit trail      │
               └────────────────────────────────┘
@@ -3412,10 +3470,10 @@ These are **defense-in-depth**, not competing systems.
 **How each layer works:**
 
 1. **RateLimiter (Proactive)** - Configured in YAML under `rate_limit.services`:
-   - Blocks each API call until the configured RPM limit has capacity
+   - Waits for capacity up to any configured cap before sending a request
    - Uses a sliding window (per minute)
    - Shared across all uses of the same service (e.g., `azure_openai`)
-   - **Prevents** 429s through smooth, predictable throttling
+   - Reduces 429s by throttling local requests
 
 2. **PooledExecutor AIMD (Reactive)** - Configured in plugin options:
    - Handles 429 errors that slip through (bursts, quota changes, shared quotas)
@@ -3460,6 +3518,7 @@ transforms:
 |---------|-----------|-----|
 | Getting 429s frequently | `rate_limit.services.<name>.requests_per_minute` | Lower the RPM |
 | Queries too slow (blocking unnecessarily) | `rate_limit.services.<name>.requests_per_minute` | Raise RPM (if quota allows) |
+| `limiter_wait_exceeded` before dispatch | `rate_limit.services.<name>.limiter_wait_seconds` | Check the inherited cap and raise the wait budget if appropriate |
 | 429 recovery too aggressive | Plugin `max_dispatch_delay_ms` | Increase max backoff |
 | 429s causing row failures | Plugin `max_capacity_retry_seconds` | Increase retry timeout |
 

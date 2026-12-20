@@ -5,16 +5,45 @@ from __future__ import annotations
 from typing import Literal
 
 from elspeth.contracts import Artifact, NodeStateCompleted, NodeStateFailed, NodeStateOpen, NodeStatePending
-from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, SinkEffectStream
+from elspeth.contracts.audit import Call, SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, SinkEffectStream
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.export_records import (
     ArtifactExportRecord,
+    CallExportRecord,
     NodeStateExportRecord,
     SinkEffectAttemptExportRecord,
     SinkEffectExportRecord,
     SinkEffectMemberExportRecord,
     SinkEffectStreamExportRecord,
 )
+
+
+def call_to_export_record(run_id: str, call: Call) -> CallExportRecord:
+    """Project operation and state calls with independent timing evidence."""
+    return {
+        "record_type": "call",
+        "run_id": run_id,
+        "call_id": call.call_id,
+        "state_id": call.state_id,
+        "operation_id": call.operation_id,
+        "call_index": call.call_index,
+        "call_type": call.call_type.value,
+        "status": call.status.value,
+        "request_hash": call.request_hash,
+        "response_hash": call.response_hash,
+        "approved_prompt_artifact_hash": call.approved_prompt_artifact_hash,
+        "prompt_tokens": call.prompt_tokens,
+        "completion_tokens": call.completion_tokens,
+        "cached_prompt_tokens": call.cached_prompt_tokens,
+        "reasoning_tokens": call.reasoning_tokens,
+        "returned_model": call.returned_model,
+        "latency_ms": call.latency_ms,
+        "limiter_wait_ms": call.limiter_wait_ms,
+        "request_ref": call.request_ref,
+        "response_ref": call.response_ref,
+        "error_json": call.error_json,
+        "created_at": call.created_at.isoformat(),
+    }
 
 
 def artifact_producer_kind(

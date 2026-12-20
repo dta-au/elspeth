@@ -59,6 +59,7 @@ from elspeth.contracts.enums import (
 )
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame, path_branch_name, path_fork_group_id
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.execution.node_states import NodeStateRepository
 from elspeth.core.landscape.model_loaders import (
     ArtifactLoader,
@@ -109,6 +110,7 @@ class TestRunLoader:
             "started_at": NOW,
             "config_hash": "abc123",
             "settings_json": "{}",
+            "rate_limit_policy_json": NO_RATE_LIMIT_REGISTRY.to_json(),
             "canonical_version": "v2",
             "status": "running",
             "run_mode": "live",
@@ -130,6 +132,22 @@ class TestRunLoader:
         }
         defaults.update(overrides)
         return _make_sa_row(**defaults)
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            None,
+            "{",
+            "null",
+            "{}",
+            "[]",
+            '{"version":1,"enabled":false}',
+            NO_RATE_LIMIT_REGISTRY.to_json().replace('"version":1', '"version":true'),
+        ],
+    )
+    def test_corrupt_rate_limit_policy_is_rejected(self, bad: object) -> None:
+        with pytest.raises(AuditIntegrityError, match="rate_limit_policy_json"):
+            RunLoader().load(self._make_run_row(rate_limit_policy_json=bad))
 
     def test_valid_load_all_fields(self) -> None:
         sa_row = self._make_run_row(
@@ -584,6 +602,7 @@ class TestCallLoader:
             "source_call_id": None,
             "error_json": None,
             "latency_ms": None,
+            "limiter_wait_ms": None,
             "approved_prompt_artifact_hash": None,
             "prompt_tokens": None,
             "completion_tokens": None,
@@ -593,6 +612,11 @@ class TestCallLoader:
         }
         defaults.update(overrides)
         return _make_sa_row(**defaults)
+
+    @pytest.mark.parametrize("value", [-0.1, True, "1.0", float("nan"), float("inf")])
+    def test_invalid_limiter_wait_is_corrupt_evidence(self, value: object) -> None:
+        with pytest.raises(AuditIntegrityError, match="limiter_wait_ms"):
+            CallLoader().load(self._make_call_row(limiter_wait_ms=value))
 
     def test_valid_load_state_parented(self) -> None:
         sa_row = self._make_call_row(state_id="state-1", operation_id=None)

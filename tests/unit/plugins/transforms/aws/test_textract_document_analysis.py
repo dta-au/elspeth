@@ -1177,7 +1177,9 @@ def test_on_start_builds_with_resolved_secrets_and_close_closes_sdk_once(monkeyp
         return s3_sdk
 
     limiter = object()
-    registry = SimpleNamespace(get_limiter=lambda name: limiter if name == "aws_textract_document_analysis" else None)
+    registry = SimpleNamespace(
+        get_limiter=lambda name: limiter if name == "aws_textract_document_analysis" else None,
+    )
     monkeypatch.setattr(
         "elspeth.plugins.transforms.aws.textract_document_analysis.build_textract_sdk_client",
         build_textract,

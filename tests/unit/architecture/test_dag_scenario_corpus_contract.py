@@ -1097,7 +1097,11 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # reopen-resume projection (271723c6... -> e6aa920f...) was measured by the
 # production harness first, then this pin was captured from this file's
 # parity failure on that manifest (previous pin c6db9aca...).
-EXPECTED_CASE_REGISTRY_SHA256 = "cfb2c41293ff0c74a8bc7b3aa157181ce72da164b9af248690de2793d5ab70d6"
+# 0.8.21 records audit-export-v4 and default_limiter_wait_seconds=null.
+# Restoring v3 and omitting that field reproduces all fourteen prior exact
+# settings hashes and the checkpoint history (e6aa920f... -> c3b61d32...).
+# All fifteen frozen runtime projections match their original bytes.
+EXPECTED_CASE_REGISTRY_SHA256 = "1ebb61e3582912108fbb115a05c5f780f1280573a9e01b09d305d003cd34e7d3"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

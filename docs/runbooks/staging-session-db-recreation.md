@@ -9,15 +9,16 @@ The current guidance below supersedes every legacy reset procedure later in
 this document. Those procedures are historical reference only and do not
 apply to the current candidate. They do not authorize a deployment or a reset.
 
-## Current Cutover: 0.8.21 candidate (session epoch 81, Landscape epoch 51)
+## Current Cutover: 0.8.21 candidate (session epoch 81, Landscape epoch 52)
 
 Sessions epoch 81 adds two indexed keys for replaying private Composer
 evidence. It retains the Composer tool effect receipt table introduced in
 epoch 80. ELSPETH refuses Sessions stores from earlier releases on open. It
 also refuses epoch-80 stores from earlier 0.8.21 builds. Preserve the old store
 and its compatible application. Provision a new epoch-81 Sessions store.
-There is no migration. Landscape remains at epoch 51. Use a separate epoch-51
-Landscape target for staging. Drain and isolate old and new deployments.
+There is no migration. Preserve epoch-51 Landscape stores and finish pending
+exports with the earlier application. Use a separate epoch-52 Landscape target
+for staging. Drain and isolate old and new deployments.
 They must not share either store, and compatibility keys do not automatically
 evict existing replicas.
 A run interrupted before upgrading cannot be resumed after it.
@@ -66,11 +67,11 @@ store automatically.
 
 ```bash
 sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 81 (== SESSION_SCHEMA_EPOCH)
-sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 51 (== SQLITE_SCHEMA_EPOCH)
+sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 52 (== SQLITE_SCHEMA_EPOCH)
 ```
 
 These epoch probes supplement exact shape admission; they do not replace it.
-Record the session-epoch-81/Landscape-epoch-51 result for the candidate. On a
+Record the session-epoch-81/Landscape-epoch-52 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
 After separately authorized startup, a fresh test session can complete the
 freeform Build step, run the pipeline, and inspect its recorded audit story.

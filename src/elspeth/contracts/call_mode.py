@@ -14,6 +14,7 @@ from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 if TYPE_CHECKING:
     from elspeth.contracts import SourceProtocol
     from elspeth.contracts.audit import NodeState
+    from elspeth.contracts.errors import LimiterWaitExceeded
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +28,7 @@ class ReplayCallEvidence:
     latency_ms: float | None
     # The LLM call row retains these counters even when no response can be stored.
     token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE
+    limiter_wait_ms: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not self.source_call_id:
@@ -260,6 +262,7 @@ class CallModeSession(Protocol):
         current_operation_id: str,
         current_call_index: int,
         source_call_id: str,
+        limiter_refusal: LimiterWaitExceeded | None = None,
     ) -> str:
         """Bind the recorded source-load call to its pre-token identity."""
         ...

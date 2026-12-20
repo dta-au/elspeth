@@ -52,8 +52,9 @@ _CHARSETS = {
 class ResponseAdmissionError(Exception):
     """A response whose status or request method precludes a body."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, status_code: int | None = None) -> None:
         super().__init__("unaccepted_status")
+        self.status_code = status_code
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +130,7 @@ def has_no_content(response: httpx.Response) -> bool:
 
 def decode_response_text(response: httpx.Response, *, media: Literal["json", "text", "utf8_only"]) -> str:
     if has_no_content(response):
-        raise ResponseAdmissionError()
+        raise ResponseAdmissionError(status_code=response.status_code)
     return decode_representation(response.content, response_media_type(response), media=media)[0]
 
 

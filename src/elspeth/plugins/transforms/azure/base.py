@@ -25,15 +25,26 @@ from pydantic import Field, field_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, TransformContext
-from elspeth.contracts.errors import CapacityError, FrameworkBugError, PluginRetryableError, TransformSuccessReason, is_capacity_error
+from elspeth.contracts.errors import (
+    CapacityError,
+    FrameworkBugError,
+    LimiterWaitExceeded,
+    PluginRetryableError,
+    TransformErrorReason,
+    TransformSuccessReason,
+    is_capacity_error,
+)
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.json_parser import parse_json_strict
-from elspeth.contracts.malformed_response import MalformedResponseReason
+from elspeth.contracts.limiter_wait import exclude_limiter_waits
+from elspeth.contracts.malformed_response import MalformedResponseError as ContractResponseError
+from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedError
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.url_validation import validate_credential_safe_https_url
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
 from elspeth.plugins.infrastructure.clients.http import HTTPResponseBodyRefused
+from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
@@ -46,9 +57,7 @@ logger = structlog.get_logger(__name__)
 
 _CAPACITY_RETRY_INITIAL_DELAY_SECONDS = 0.05
 _CAPACITY_RETRY_MAX_DELAY_SECONDS = 1.0
-# One Azure HTTP call can spend this budget waiting for a limiter permit and
-# another from dispatch through response completion. Account for both when
-# bounding the batch worker's release time.
+# The batch deadline excludes limiter admission and covers one final HTTP call.
 _AZURE_HTTP_TIMEOUT_SECONDS = 30.0
 _AZURE_CONTENT_SAFETY_ENDPOINT_SUFFIXES = (
     ".cognitiveservices.azure.com",
@@ -169,7 +178,7 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         self._batch_wait_timeout_seconds = cfg.batch_wait_timeout_seconds
         self._effective_batch_wait_timeout_seconds = max(
             float(self._batch_wait_timeout_seconds),
-            float(self._max_capacity_retry_seconds) + 2 * _AZURE_HTTP_TIMEOUT_SECONDS,
+            float(self._max_capacity_retry_seconds) + _AZURE_HTTP_TIMEOUT_SECONDS,
         )
 
         schema = create_schema_from_config(cfg.schema_config, schema_name, allow_coercion=False)
@@ -386,28 +395,23 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
                 retryable=False,
             )
 
-        capacity_retry_started_at = time.monotonic()
-        capacity_retry_deadline = capacity_retry_started_at + float(self._max_capacity_retry_seconds)
+        with exclude_limiter_waits() as waits:
+            started_at = time.monotonic()
 
-        for field_name, value in validated_fields:
-            # The batch waiter allows the capacity budget plus ONE HTTP call
-            # (``_effective_batch_wait_timeout_seconds``). Every field shares
-            # this row deadline, so no field's call may start once it has
-            # passed; otherwise each remaining field adds another HTTP timeout
-            # and the waiter evicts a row whose worker is still calling Azure.
-            if time.monotonic() >= capacity_retry_deadline:
-                return self._row_deadline_result(field_name, capacity_retry_started_at)
-            violation = self._analyze_field_with_capacity_retry(
-                value,
-                field_name,
-                state_id,
-                token_id=token_id,
-                retry_started_at=capacity_retry_started_at,
-                retry_deadline=capacity_retry_deadline,
-                ctx=ctx,
-            )
-            if violation is not None:
-                return violation
+            def elapsed() -> float:
+                return time.monotonic() - started_at - waits.waited_seconds()
+
+            for field_name, value in validated_fields:
+                # All fields share one row budget. Only the last in-flight call
+                # may run beyond it, up to its own HTTP timeout.
+                now = elapsed()
+                if now >= self._max_capacity_retry_seconds:
+                    return self._row_deadline_result(field_name, now)
+                violation = self._analyze_field_with_capacity_retry(
+                    value, field_name, state_id, token_id=token_id, elapsed=elapsed, ctx=ctx
+                )
+                if violation is not None:
+                    return violation
 
         # Pass through unchanged, under the node's declared contract. In
         # "all" mode, name the non-string fields that were never sent for
@@ -433,6 +437,8 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         """Run one Azure field analysis attempt and classify non-capacity failures."""
         try:
             return self._analyze_field(value, field_name, state_id, token_id=token_id, ctx=ctx)
+        except LimiterWaitExceeded as e:
+            return TransformResult.error(e.to_transform_error_reason(), retryable=False)
         except httpx.HTTPStatusError as e:
             status_code = e.response.status_code
             if is_capacity_error(status_code):
@@ -453,7 +459,14 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
             raise PluginRetryableError(f"Azure API network error: {e}", retryable=True) from e
         except HTTPResponseBodyRefused as e:
             return TransformResult.error(e.as_transform_reason(), retryable=False)
-        except MalformedResponseError as e:
+        except ResponseAdmissionError as e:
+            reason: TransformErrorReason = {"reason": "api_error", "error_type": str(e)}
+            if e.status_code is not None:
+                reason["status_code"] = e.status_code
+            return TransformResult.error(reason, retryable=False)
+        except ResponseRefusedError as e:
+            return TransformResult.error({"reason": "api_error", "error_type": e.reason.value}, retryable=False)
+        except ContractResponseError as e:
             # Malformed API response — fail CLOSED, non-retryable
             # (response structure won't improve on retry)
             return TransformResult.error(
@@ -473,39 +486,37 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         *,
         token_id: str | None = None,
         ctx: TransformContext,
-        retry_started_at: float | None = None,
-        retry_deadline: float | None = None,
+        elapsed: Callable[[], float],
     ) -> TransformResult | None:
         """Retry Azure capacity responses within the row-scoped retry budget."""
-        started_at = retry_started_at if retry_started_at is not None else time.monotonic()
-        deadline = retry_deadline if retry_deadline is not None else started_at + float(self._max_capacity_retry_seconds)
+        deadline = self._max_capacity_retry_seconds
         retry_delay = _CAPACITY_RETRY_INITIAL_DELAY_SECONDS
 
         while True:
             if self._capacity_retry_shutdown.is_set():
-                return self._capacity_retry_shutdown_result(started_at)
+                return self._capacity_retry_shutdown_result(elapsed())
 
             try:
                 return self._analyze_field_once(value, field_name, state_id, token_id=token_id, ctx=ctx)
             except CapacityError as e:
                 if self._capacity_retry_shutdown.is_set():
-                    return self._capacity_retry_shutdown_result(started_at)
+                    return self._capacity_retry_shutdown_result(elapsed())
 
-                now = time.monotonic()
+                now = elapsed()
                 if now >= deadline:
-                    return self._capacity_retry_timeout_result(e, started_at)
+                    return self._capacity_retry_timeout_result(e, now)
 
                 sleep_seconds = min(retry_delay, deadline - now)
                 if sleep_seconds > 0 and self._capacity_retry_shutdown.wait(timeout=sleep_seconds):
-                    return self._capacity_retry_shutdown_result(started_at)
-                if time.monotonic() >= deadline:
-                    return self._capacity_retry_timeout_result(e, started_at)
+                    return self._capacity_retry_shutdown_result(elapsed())
+                now = elapsed()
+                if now >= deadline:
+                    return self._capacity_retry_timeout_result(e, now)
 
                 retry_delay = min(retry_delay * 2.0, _CAPACITY_RETRY_MAX_DELAY_SECONDS)
 
-    def _capacity_retry_shutdown_result(self, started_at: float) -> TransformResult:
+    def _capacity_retry_shutdown_result(self, elapsed: float) -> TransformResult:
         """Build a row result for transform shutdown during capacity backoff."""
-        elapsed = time.monotonic() - started_at
         return TransformResult.error(
             {
                 "reason": "shutdown_requested",
@@ -516,9 +527,8 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
             retryable=False,
         )
 
-    def _row_deadline_result(self, field_name: str, started_at: float) -> TransformResult:
+    def _row_deadline_result(self, field_name: str, elapsed: float) -> TransformResult:
         """Build the row result for a field left unscanned because the row deadline passed."""
-        elapsed = time.monotonic() - started_at
         return TransformResult.error(
             {
                 "reason": "retry_timeout",
@@ -534,10 +544,9 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
     def _capacity_retry_timeout_result(
         self,
         capacity_error: CapacityError,
-        started_at: float,
+        elapsed: float,
     ) -> TransformResult:
         """Build the same retry_timeout row result shape as the pooled executor."""
-        elapsed = time.monotonic() - started_at
         return TransformResult.error(
             {
                 "reason": "retry_timeout",
@@ -568,13 +577,9 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         """
         raise NotImplementedError
 
-    def _parse_external_json_response(self, response: Any, *, label: str) -> Any:
+    def _parse_external_json_response(self, response: httpx.Response, *, label: str) -> Any:
         """Parse an Azure JSON response body with the Tier-3 strict parser."""
-        text = response.text
-        if type(text) is not str:
-            raise MalformedResponseError(
-                f"{label} body must be text, got {type(text).__name__}", reason=MalformedResponseReason.NON_TEXT_BODY
-            )
+        text = decode_response_text(response, media="json")
         data, parse_error = parse_json_strict(text)
         if parse_error is not None:
             raise MalformedResponseError(f"Invalid JSON in {label}: {parse_error}", reason=MalformedResponseReason.INVALID_JSON)

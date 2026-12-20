@@ -67,7 +67,9 @@ files:
     Mapping[str, Any]: 1
   src/elspeth/contracts/errors.py:
     Mapping[str, Any]: 3
+    Mapping[str, object]: 1
     dict[str, Any]: 21
+    dict[str, object]: 1
   src/elspeth/contracts/events.py:
     dict[str, Any]: 4
   src/elspeth/contracts/export_records.py:
@@ -115,8 +117,11 @@ files:
     dict[str, object]: 1
   src/elspeth/contracts/sink_effect_http.py:
     Mapping[str, object]: 1
+  src/elspeth/contracts/sink_effect_timing.py:
+    Mapping[str, object]: 2
+    dict[str, object]: 2
   src/elspeth/contracts/sink_effects.py:
-    Mapping[str, object]: 15
+    Mapping[str, object]: 16
     boundary: 1
     dict[str, object]: 4
   src/elspeth/contracts/transform_contract.py:
@@ -292,8 +297,6 @@ files:
     dict[str, Any]: 2
   src/elspeth/mcp/analyzers/queries.py:
     dict[str, Any]: 8
-  src/elspeth/mcp/analyzers/reports.py:
-    dict[str, Any]: 1
   src/elspeth/mcp/server.py:
     Mapping[str, Any]: 3
     dict[str, Any]: 8
@@ -311,9 +314,10 @@ files:
   src/elspeth/plugins/infrastructure/batching/row_reorder_buffer.py:
     dict[str, Any]: 1
   src/elspeth/plugins/infrastructure/clients/dataverse.py:
-    dict[str, Any]: 4
+    dict[str, Any]: 2
+    dict[str, object]: 3
   src/elspeth/plugins/infrastructure/clients/http.py:
-    Mapping[str, Any]: 18
+    Mapping[str, Any]: 19
     dict[str, Any]: 2
   src/elspeth/plugins/infrastructure/clients/llm.py:
     Mapping[str, Any]: 3
@@ -390,7 +394,7 @@ files:
   src/elspeth/plugins/sinks/dataverse.py:
     Mapping[str, object]: 1
     dict[str, Any]: 5
-    dict[str, object]: 5
+    dict[str, object]: 6
   src/elspeth/plugins/sinks/document_sink.py:
     Mapping[str, object]: 1
     dict[str, Any]: 4
@@ -465,7 +469,7 @@ files:
   src/elspeth/plugins/transforms/azure/ai_search.py:
     dict[str, Any]: 2
   src/elspeth/plugins/transforms/azure/analyze_lro.py:
-    Mapping[str, Any]: 5
+    Mapping[str, Any]: 4
     Mapping[str, object]: 1
     dict[str, Any]: 1
   src/elspeth/plugins/transforms/azure/analyze_result.py:
@@ -559,7 +563,7 @@ files:
   src/elspeth/plugins/transforms/llm/multi_query.py:
     dict[str, Any]: 3
   src/elspeth/plugins/transforms/llm/provider.py:
-    Mapping[str, object]: 4
+    Mapping[str, object]: 5
     boundary: 1
     dict[str, Any]: 1
   src/elspeth/plugins/transforms/llm/providers/azure.py:
@@ -567,10 +571,10 @@ files:
   src/elspeth/plugins/transforms/llm/providers/bedrock.py:
     dict[str, Any]: 2
   src/elspeth/plugins/transforms/llm/providers/gateway.py:
-    Mapping[str, object]: 2
+    Mapping[str, object]: 1
     dict[str, Any]: 6
   src/elspeth/plugins/transforms/llm/providers/openrouter.py:
-    Mapping[str, object]: 2
+    Mapping[str, object]: 1
     dict[str, Any]: 5
   src/elspeth/plugins/transforms/llm/templates.py:
     dict[str, Any]: 4
@@ -1073,9 +1077,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 752
-  Mapping[str, object]: 320
+  Mapping[str, object]: 323
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 951
-  dict[str, object]: 388
-  soft: 2420
+  dict[str, Any]: 948
+  dict[str, object]: 395
+  soft: 2427

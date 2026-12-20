@@ -205,7 +205,7 @@
       },
       {
         "default": 30.0,
-        "description": "Total wall-clock seconds from dispatch for each search request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        "description": "Total seconds per search request, including DNS lookup, connection, TLS, sending the request and reading the response. Local rate-limiter waits are excluded. These waits have no time limit unless the operator sets a default or per-service cap.",
         "kind": "number-float",
         "label": "Request Timeout",
         "name": "request_timeout",

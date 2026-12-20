@@ -35,12 +35,15 @@ from sqlalchemy import insert, select, update
 
 from elspeth.contracts import ResumeCheck, RoutingMode
 from elspeth.contracts.audit import Edge
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.coordination import WorkerMembershipToken, mint_worker_id
 from elspeth.contracts.enums import NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, JoinNotReadyError, JoinRefusedError, OrchestrationInvariantError
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.routing import EdgeInfo
 from elspeth.contracts.types import NodeID
+from elspeth.core.config import RateLimitSettings
 from elspeth.core.landscape import run_coordination_repository as coordination_module
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time, read_landscape_transaction_time
@@ -52,6 +55,7 @@ from elspeth.core.landscape.schema import (
     run_workers_table,
     runs_table,
 )
+from elspeth.core.rate_limit import RateLimitRegistry
 from elspeth.engine.orchestrator.core import Orchestrator
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import expire_leader_seat, make_landscape_db, make_recorder_with_run
@@ -111,7 +115,9 @@ def _orchestrator(db: LandscapeDB) -> Orchestrator:
     return Orchestrator(db)
 
 
-def _begin_run_with_leader(db: LandscapeDB, *, run_id: str = RUN_ID, config_hash: str = _SENTINEL_HASH) -> str:
+def _begin_run_with_leader(
+    db: LandscapeDB, *, run_id: str = RUN_ID, config_hash: str = _SENTINEL_HASH, policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY
+) -> str:
     """Seed a RUNNING run via raw INSERT whose seat is live for WINDOW seconds of database time.
 
     Returns the minted leader worker_id.  Uses raw INSERT (not begin_run) so
@@ -127,6 +133,7 @@ def _begin_run_with_leader(db: LandscapeDB, *, run_id: str = RUN_ID, config_hash
                 started_at=NOW,
                 config_hash=config_hash,
                 settings_json="{}",
+                rate_limit_policy_json=policy.to_json(),
                 canonical_version=CANONICAL_VERSION,
                 status="running",
                 openrouter_catalog_sha256="0" * 64,
@@ -273,6 +280,42 @@ class TestJoinSourceLifecycleEvidence:
 class TestJoinAdmissionHappyPath:
     """§H contract (b): join_run attaches a follower to a RUNNING run."""
 
+    def test_join_requires_the_leaders_injected_rate_limit_policy(self) -> None:
+        db = make_landscape_db()
+        original = RuntimeRateLimitConfig.from_settings(RateLimitSettings())
+        capped = RuntimeRateLimitConfig.from_settings(RateLimitSettings(default_limiter_wait_seconds=2.5))
+        _begin_run_with_leader(db, policy=RateLimitRegistry(original).policy())
+        settings = make_worker_settings()
+        before = capture_state_engine_image(db, run_id=RUN_ID)
+        with _PATCH_RESOLVE, _PATCH_HASH_SENTINEL:
+            for registry in (RateLimitRegistry(capped), None):
+                joiner = Orchestrator(db, rate_limit_registry=registry)
+                with pytest.raises(JoinRefusedError, match="rate limit policy"):
+                    joiner.join_run(RUN_ID, settings, **_JOIN_INPUTS)
+                assert capture_state_engine_image(db, run_id=RUN_ID) == before
+            matching = Orchestrator(db, rate_limit_registry=RateLimitRegistry(original))
+            token = matching.join_run(RUN_ID, settings, **_JOIN_INPUTS)
+        assert token.worker_id in {row["worker_id"] for row in _worker_rows(db)}
+
+    @pytest.mark.parametrize("corrupt", [False, True])
+    def test_policy_is_checked_when_the_run_appears_after_preflight(self, corrupt: bool) -> None:
+        db = make_landscape_db()
+        _begin_run_with_leader(db, policy=RateLimitRegistry(RuntimeRateLimitConfig.from_settings(RateLimitSettings())).policy())
+        if corrupt:
+            with db.write_connection() as conn:
+                conn.execute(update(runs_table).where(runs_table.c.run_id == RUN_ID).values(rate_limit_policy_json="{}"))
+        before = capture_state_engine_image(db, run_id=RUN_ID)
+        with (
+            _PATCH_RESOLVE,
+            _PATCH_HASH_SENTINEL,
+            patch.object(RunLifecycleReadRepository, "get_run", return_value=None),
+            pytest.raises(
+                AuditIntegrityError if corrupt else JoinRefusedError, match="rate_limit_policy_json" if corrupt else "rate limit policy"
+            ),
+        ):
+            _orchestrator(db).join_run(RUN_ID, make_worker_settings(), **_JOIN_INPUTS)
+        assert capture_state_engine_image(db, run_id=RUN_ID) == before
+
     def test_join_attaches_follower_to_running_run(self) -> None:
         """Happy path: returns worker_id; follower row active; event in ledger."""
         db = make_landscape_db()
@@ -370,6 +413,7 @@ class TestJoinAdmissionRefusals:
                     started_at=NOW,
                     config_hash=_SENTINEL_HASH,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status="completed",
                     completed_at=NOW,
@@ -405,6 +449,7 @@ class TestJoinAdmissionRefusals:
                     started_at=NOW,
                     config_hash=_SENTINEL_HASH,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status="failed",
                     openrouter_catalog_sha256="0" * 64,
@@ -485,6 +530,7 @@ class TestJoinAdmissionRefusals:
                     started_at=NOW,
                     config_hash=_SENTINEL_HASH,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status="running",
                     openrouter_catalog_sha256="0" * 64,

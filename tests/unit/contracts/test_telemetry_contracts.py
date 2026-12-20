@@ -42,17 +42,21 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.enums import RunStatus, TelemetryGranularity
-from elspeth.contracts.events import ExternalCallCompleted
+from elspeth.contracts.events import ExternalCallCompleted, RateLimitSummary, RunStarted
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.canonical import stable_hash
+from elspeth.core.config import RateLimitSettings, ServiceRateLimit
+from elspeth.core.events import EventBus
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.rate_limit import RateLimitRegistry
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from elspeth.telemetry import TelemetryManager
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
 from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
-from tests.fixtures.landscape import make_landscape_db
+from tests.fixtures.landscape import make_factory, make_landscape_db
 from tests.fixtures.mock_audit import mock_item_audit_authority
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink, ListSource, PassTransform
@@ -77,6 +81,7 @@ def _assert_audited_event(execution: Any, event: ExternalCallCompleted) -> None:
     assert event.call_type is recorded["call_type"]
     assert event.status is recorded["status"]
     assert event.latency_ms == recorded["latency_ms"]
+    assert event.limiter_wait_ms == recorded["limiter_wait_ms"]
     assert event.request_payload == recorded["request_data"]
     assert event.response_payload == recorded["response_data"]
     assert event.request_hash == stable_hash(recorded["request_data"].to_dict())
@@ -210,7 +215,7 @@ class TestAuditedLLMClientTelemetryContract:
         assert event.state_id == "state_123"
 
         # CONTRACT: Must have latency
-        assert event.latency_ms > 0
+        assert event.latency_ms is not None and event.latency_ms > 0
 
         # CONTRACT: Must have hashes
         assert event.request_hash is not None
@@ -467,7 +472,22 @@ class TestOrchestratorTelemetryWiringContract:
             sinks={"output": as_sink(sink)},
         )
 
-        orchestrator = Orchestrator(landscape_db, telemetry_manager=telemetry_manager)
+        registry = RateLimitRegistry(
+            RuntimeRateLimitConfig.from_settings(
+                RateLimitSettings(default_requests_per_minute=177, services={"api": ServiceRateLimit(limiter_wait_seconds=2.75)})
+            )
+        )
+        bus = EventBus()
+        starts: list[RunStarted] = []
+
+        def observe_start(event: RunStarted) -> None:
+            stored = make_factory(landscape_db).run_lifecycle.get_run(event.run_id)
+            assert stored is not None
+            assert stored.rate_limit_policy_json == registry.policy().to_json()
+            starts.append(event)
+
+        bus.subscribe(RunStarted, observe_start)
+        orchestrator = Orchestrator(landscape_db, telemetry_manager=telemetry_manager, rate_limit_registry=registry, event_bus=bus)
         result = orchestrator.run(
             pipeline_config,
             graph=build_production_graph(pipeline_config),
@@ -485,6 +505,10 @@ class TestOrchestratorTelemetryWiringContract:
 
         # CONTRACT: Events must have matching run_id
         run_started = exporter.get_events_of_type("RunStarted")[0]
+        assert isinstance(run_started, RunStarted)
+        assert starts == [run_started]
+        assert run_started.rate_limit_policy == RateLimitSummary.from_policy(registry.policy())
+        assert run_started.rate_limit_policy.services[0].requests_per_minute == 177
         run_finished = exporter.get_events_of_type("RunFinished")[0]
         assert run_started.run_id == result.run_id
         assert run_finished.run_id == result.run_id

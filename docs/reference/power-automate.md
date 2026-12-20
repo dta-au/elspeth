@@ -354,7 +354,10 @@ any row; a codec failure is a page failure rather than a row quarantine.
 
 The timeout is one absolute dispatch-to-decode budget covering connect,
 TLS, write and streamed reads. Credential acquisition, DNS and rate-limiter
-waits precede it and have their existing lifecycle limits. No automatic POST
+waits precede it. By default the wait for capacity has no cap. Configure
+[rate limits](configuration.md#rate-limit-settings) to bound each wait.
+The `limiter_wait_exceeded` failure code means this request was never sent.
+The status of any earlier write still requires reconciliation. No automatic POST
 retry is performed. A timeout cannot cancel a packet already dispatched;
 remote deduplication remains necessary. Power Automate allows a 120-second
 inbound response window and can continue actions after Response. The lower

@@ -184,7 +184,7 @@ For real-time plugins (llm with provider: azure, llm with provider: openrouter, 
 - Full prompt content
 - Full response content
 - Token usage (input, output, total)
-- Latency per call
+- Provider latency (`latency_ms`) and wait for rate limit capacity (`limiter_wait_ms`) in Langfuse metadata when measured
 - Model information
 - Token ID for correlation with Landscape
 

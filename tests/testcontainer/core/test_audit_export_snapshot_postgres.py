@@ -23,6 +23,7 @@ from elspeth.contracts.audit_export import (
     derive_audit_export_bundle,
 )
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.sink_effects import AuditExportFormat, AuditExportSigningMode
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.execution.audit_export_snapshots import (
@@ -63,6 +64,7 @@ def _seed_run(db: LandscapeDB) -> None:
                 completed_at=COMPLETED_AT,
                 config_hash="0" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="completed",
                 openrouter_catalog_sha256="1" * 64,
@@ -113,7 +115,7 @@ def _candidate(store: _MemoryContentStore) -> AuditExportSnapshotCandidate:
         export_format="json",
         exporter_version="landscape-exporter-auth-v2",
         compartment_id="test-compartment",
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         chunking_algorithm_version="complete-frame-v1",
         include_raw_error_rows=False,
         per_chunk_record_limit=100,
@@ -162,7 +164,7 @@ def _candidate(store: _MemoryContentStore) -> AuditExportSnapshotCandidate:
         exported_at=COMPLETED_AT,
         registry_key_hash=bundle.registry_key_hash,
         exporter_version=config.exporter_version,
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         export_format=AuditExportFormat.JSON,
         signing_mode=AuditExportSigningMode.UNSIGNED,
         signer_key_id="UNSIGNED",

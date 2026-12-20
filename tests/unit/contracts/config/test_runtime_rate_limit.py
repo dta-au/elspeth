@@ -25,10 +25,10 @@ class TestRuntimeRateLimitAllFields:
 
     def test_has_all_settings_fields(self) -> None:
         """RuntimeRateLimitConfig must have all RateLimitSettings fields."""
-        # All 4 fields from RateLimitSettings (simplified to per-minute only)
         expected_fields = {
             "enabled",
             "default_requests_per_minute",
+            "default_limiter_wait_seconds",
             "persistence_path",
             "services",
         }
@@ -59,6 +59,39 @@ class TestRateLimitFieldNameMapping:
 class TestRuntimeRateLimitFromSettings:
     """Test from_settings() factory method."""
 
+    def test_independent_service_inheritance(self) -> None:
+        settings = RateLimitSettings(
+            default_requests_per_minute=137,
+            default_limiter_wait_seconds=4.25,
+            services={
+                "empty": ServiceRateLimit(),
+                "cap": ServiceRateLimit(limiter_wait_seconds=1.5),
+                "rate": ServiceRateLimit(requests_per_minute=24),
+                "both": ServiceRateLimit(requests_per_minute=71, limiter_wait_seconds=9),
+            },
+        )
+        runtime = RuntimeRateLimitConfig.from_settings(settings)
+        for name, rate, cap in (("other", 137, 4.25), ("empty", 137, 4.25), ("cap", 137, 1.5), ("rate", 24, 4.25), ("both", 71, 9.0)):
+            resolved = runtime.get_service_config(name)
+            assert settings.get_service_config(name) == resolved
+            assert resolved.requests_per_minute == rate
+            assert resolved.limiter_wait_seconds == cap
+        assert runtime.services["cap"].requests_per_minute is None
+        assert runtime.services["rate"].limiter_wait_seconds is None
+
+    @pytest.mark.parametrize("cap", [0.0, -1.0, float("nan"), float("inf"), float("-inf"), True])
+    def test_invalid_wait_caps(self, cap: float) -> None:
+        with pytest.raises(ValueError, match="limiter_wait_seconds"):
+            ServiceRateLimit(limiter_wait_seconds=cap)
+        with pytest.raises(ValueError, match="default_limiter_wait_seconds"):
+            RateLimitSettings(default_limiter_wait_seconds=cap)
+        with pytest.raises(ValueError, match="limiter_wait_seconds"):
+            RuntimeServiceRateLimit(limiter_wait_seconds=cap)
+        with pytest.raises(ValueError, match="default_limiter_wait_seconds"):
+            RuntimeRateLimitConfig(
+                enabled=True, default_requests_per_minute=1, persistence_path=None, services={}, default_limiter_wait_seconds=cap
+            )
+
     def test_from_settings_maps_all_fields(self) -> None:
         """from_settings() must map all Settings fields correctly."""
         # Create settings with non-default values
@@ -88,6 +121,7 @@ class TestRuntimeRateLimitFromSettings:
         # RateLimitSettings defaults: enabled=True, default_requests_per_minute=60
         assert config.enabled is True
         assert config.default_requests_per_minute == 60
+        assert config.default_limiter_wait_seconds is None
         assert config.persistence_path is None
         assert config.services == {}
 
@@ -102,6 +136,7 @@ class TestRuntimeRateLimitConvenienceFactories:
         # Default should be disabled (no rate limiting by default)
         assert config.enabled is False
         assert config.default_requests_per_minute == 60
+        assert config.default_limiter_wait_seconds is None
         assert config.persistence_path is None
         assert config.services == {}
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -23,6 +24,7 @@ import httpx
 import pytest
 
 from elspeth.contracts import CallStatus
+from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.contracts.sink_effects import (
     SinkEffectInspectionRequest,
     SinkEffectPipelineMembersInput,
@@ -210,14 +212,23 @@ class TestClientHonoursRetryAfter:
 
 
 class TestSourceRecordsThrottledCalls:
-    def test_throttled_metadata_call_is_recorded_with_its_wait(self) -> None:
+    @pytest.mark.parametrize("refuse_retry", [False, True])
+    def test_throttled_metadata_call_is_recorded_with_its_wait(self, refuse_retry: bool) -> None:
         _assert_throttle_api()
         from elspeth.plugins.sources.dataverse import DataverseSource
 
         event = _RecordingShutdownEvent()
+        refusal = LimiterWaitExceeded("dataverse_source", 0.5)
+
+        def acquire(*, shutdown_event: _RecordingShutdownEvent) -> None:
+            assert shutdown_event is event
+            if event.waits and refuse_retry:
+                raise refusal
+
+        registry = SimpleNamespace(get_limiter=lambda service: SimpleNamespace(acquire=acquire))
         source = DataverseSource(_base_config())
         with patch("azure.identity.ClientSecretCredential", new=_client_secret_credential_factory):
-            source.on_start(cast(Any, _LifecycleContextFake(shutdown_event=event)))
+            source.on_start(cast(Any, _LifecycleContextFake(shutdown_event=event, rate_limit_registry=registry)))
         transport = MockTransport(
             [
                 _throttled(429, "3"),
@@ -229,38 +240,65 @@ class TestSourceRecordsThrottledCalls:
         source._client._client = httpx.Client(transport=transport, timeout=30.0)
         ctx = _SourceContextFake()
 
-        rows = list(source.load(cast(Any, ctx)))
-
-        assert len(rows) == 1
+        try:
+            if refuse_retry:
+                with pytest.raises(LimiterWaitExceeded) as raised:
+                    list(source.load(cast(Any, ctx)))
+                assert raised.value is refusal
+            else:
+                assert len(list(source.load(cast(Any, ctx)))) == 1
+        finally:
+            source.close()
         assert event.waits == [3.0]
-        statuses = [call.kwargs["status"] for call in ctx.record_call.call_args_list]
-        assert statuses == [CallStatus.ERROR, CallStatus.SUCCESS, CallStatus.SUCCESS]
-        throttled = ctx.record_call.call_args_list[0].kwargs["error"]
-        assert throttled["status_code"] == 429
-        assert throttled["retry_wait_ms"] == 3000
-        source.close()
+        calls = [call.kwargs for call in ctx.record_call.call_args_list]
+        assert calls[0]["status"] is CallStatus.ERROR and calls[0]["error"]["status_code"] == 429
+        assert calls[0]["latency_ms"] is not None and calls[0]["error"]["retry_wait_ms"] == 3000
+        assert all(call["limiter_wait_ms"] is not None for call in calls)
+        if refuse_retry:
+            assert len(transport.requests) == 1 and len(calls) == 2
+            assert calls[1]["status"] is CallStatus.ERROR and calls[1]["error"] == refusal.to_audit_dict()
+            assert calls[1]["latency_ms"] is None and "Authorization" not in calls[1]["request_data"]["headers"]
+        else:
+            assert [call["status"] for call in calls[1:]] == [CallStatus.SUCCESS, CallStatus.SUCCESS]
 
 
 class TestSinkCommitEvidenceNamesThrottleWaits:
+    @pytest.mark.parametrize("refuse_retry", [False, True])
     @patch("elspeth.plugins.sinks.dataverse.create_schema_from_config", return_value=FakeDataverseRowSchema)
-    def test_committed_member_evidence_carries_waits(self, _mock_schema: Any) -> None:
+    def test_committed_member_evidence_carries_waits(self, _mock_schema: Any, refuse_retry: bool) -> None:
         _assert_throttle_api()
         from elspeth.plugins.sinks.dataverse import DataverseSink
 
         event = _RecordingShutdownEvent()
         transport = MockTransport([_throttled(429, "2"), _make_empty_response(204)])
+
+        def acquire(*, shutdown_event: _RecordingShutdownEvent) -> None:
+            assert shutdown_event is event
+            if event.waits and refuse_retry:
+                raise LimiterWaitExceeded("dataverse_sink", 0.5)
+
         sink = inject_write_failure(DataverseSink(_sink_config()))
-        sink._client = _client(transport, event)
+        sink._client = _client(transport, event, limiter=SimpleNamespace(acquire=acquire))
         member = _effect_member(0, {"email": "a", "name": "Alice"})
         effect_input = SinkEffectPipelineMembersInput((member,), (member,), 1)
         ctx = _restricted_effect_context()
         inspection = sink.inspect_effect(SinkEffectInspectionRequest(effect_id="a" * 64, target="{}", predecessor_descriptor=None), ctx)
         plan = sink.prepare_effect(SinkEffectPrepareRequest(effect_id="a" * 64, effect_input=effect_input, inspection=inspection), ctx)
 
-        result = sink.commit_member_effect(plan, member, effect_input, ctx)
+        try:
+            result = sink.commit_member_effect(plan, member, effect_input, ctx)
+        finally:
+            sink.close()
 
         assert event.waits == [2.0]
-        assert result.evidence["classification"] == "committed"
+        if refuse_retry:
+            assert len(transport.requests) == 1
+            assert result.evidence["classification"] == "diverted" and result.diverted_ordinals == (0,)
+            refusal = LimiterWaitExceeded.from_audit_dict(result.evidence["limiter_refusal"])
+            assert refusal.wait_budget_seconds == 0.5
+        else:
+            assert len(transport.requests) == 2
+            assert result.evidence["classification"] == "committed"
         assert list(result.evidence["throttle_wait_ms"]) == [2000]
 
     def test_on_start_passes_the_run_shutdown_event(self) -> None:

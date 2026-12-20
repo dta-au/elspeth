@@ -66,13 +66,15 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     assert "retains the Composer tool effect receipt table introduced in epoch 80" in text
     assert "refuses Sessions stores from earlier releases on open" in text
     assert f"Preserve the old store and provision a new epoch-{SESSION_SCHEMA_EPOCH} Sessions store" in text
-    assert f"There is no migration. Landscape remains at epoch {SQLITE_SCHEMA_EPOCH}" in text
-    assert "A 0.8.20 Landscape store is refused on open until the index statements its refusal names have been run" in text
-    assert "a store created or upgraded by 0.8.21 is refused by earlier releases" in text
+    assert "There is no migration" in text
+    assert "ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20" in text
+    assert f"Preserve the old Landscape store and provision a new epoch-{SQLITE_SCHEMA_EPOCH} Landscape store" in text
+    assert "Earlier releases refuse stores created by 0.8.21" in text
+    assert "`audit-export-v4`" in text
     assert "Resuming a run across a release is not supported; finish or abandon interrupted runs before upgrading" in text
     assert "Upgrading from 0.8.19 or earlier means applying the 0.8.20 and 0.8.19 upgrade notes first" in text
     assert "There is no backwards compatibility before 1.0; 1.0 will carry full backwards compatibility" in text
-    assert "Apart from the index statements in the release notes, this release authorizes no in-place migration, reset or downgrade" in text
+    assert "This release authorizes no in-place migration, reset or downgrade" in text
     assert f"Package metadata is {version};" in text
     assert "the package version alone does not establish qualification or image publication" in text
     assert "Automatic image publication from main is held" in text

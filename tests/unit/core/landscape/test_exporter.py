@@ -14,8 +14,9 @@ from __future__ import annotations
 import inspect
 from collections import defaultdict as collections_defaultdict
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 from unittest.mock import patch
@@ -45,6 +46,7 @@ from elspeth.contracts.audit import (
     TransformErrorRecord,
     ValidationErrorRecord,
 )
+from elspeth.contracts.call_data import LLMCallError
 from elspeth.contracts.enums import (
     BatchStatus,
     CallStatus,
@@ -59,8 +61,10 @@ from elspeth.contracts.enums import (
     TerminalPath,
     TriggerType,
 )
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded
+from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy, ServiceRateLimitPolicy
 from elspeth.contracts.scheduler import SchedulerEvent, SchedulerEventType, TokenWorkStatus
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.exporter import LandscapeExporter, RecorderFactoryExportReadModel
@@ -77,6 +81,7 @@ _RUN = Run(
     started_at=_DT,
     config_hash="cfg-hash",
     settings_json='{"key": "value"}',
+    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
     canonical_version="v1",
     status=RunStatus.COMPLETED,
     completed_at=_DT2,
@@ -844,6 +849,14 @@ class TestConstructor:
                 "initiated_by_user_id": None,
                 "auth_provider_type": None,
                 "settings": {"key": "value"},
+                "rate_limit_policy": {
+                    "version": 1,
+                    "enabled": False,
+                    "default_requests_per_minute": 60,
+                    "default_limiter_wait_seconds": None,
+                    "persistence_enabled": False,
+                    "services": [],
+                },
                 "reproducibility_grade": "full_reproducible",
             },
             {
@@ -857,7 +870,7 @@ class TestConstructor:
                     "include_raw_error_rows": False,
                     "per_chunk_byte_limit": 64 * 1024 * 1024,
                     "per_chunk_record_limit": 1_000_000,
-                    "serialization_version": "audit-export-v3",
+                    "serialization_version": "audit-export-v4",
                     "signer_key_id": "UNSIGNED",
                     "signing_mode": "unsigned",
                 },
@@ -938,6 +951,55 @@ class TestExportRunUnsigned:
         exporter = _make_exporter()
         records = list(exporter.export_run("run-1"))
         assert records[0]["settings"] == {"key": "value"}
+
+    def test_run_record_includes_registry_policy_separately_from_pipeline_settings(self, tmp_path: Path) -> None:
+        import json
+
+        from elspeth.core.audit_export_verifier import MappingAuditExportVerificationKeyResolver, verify_audit_export
+
+        policy = RateLimitPolicy(
+            version=1,
+            enabled=True,
+            default_requests_per_minute=120,
+            default_limiter_wait_seconds=None,
+            persistence_enabled=True,
+            services=(
+                ServiceRateLimitPolicy(
+                    name="documents",
+                    requests_per_minute=120,
+                    requests_per_minute_source="default",
+                    limiter_wait_seconds=2.5,
+                    limiter_wait_seconds_source="entry",
+                ),
+            ),
+        )
+        exporter = _make_exporter(
+            signing_key=b"test-key",
+            run=replace(_RUN, rate_limit_policy_json=policy.to_json()),
+            operations=[_OPERATION],
+            operation_calls=[replace(_OP_CALL, limiter_wait_ms=12.75)],
+            rows=[_ROW],
+            tokens=[_TOKEN],
+            node_states=[_NODE_STATE_COMPLETED],
+            state_calls=[replace(_STATE_CALL, latency_ms=None, limiter_wait_ms=0.0)],
+        )
+        bundle = exporter.derive_run_bundle("run-1", sign=True)
+        target = tmp_path / "audit.jsonl"
+        target.write_bytes(bundle.json_target_bytes)
+        resolver = MappingAuditExportVerificationKeyResolver({"test-signer-v1": b"test-key"})
+        verified = verify_audit_export(target, key_resolver=resolver)
+        assert verified.authenticated and verified.record_count == len(bundle.record_frames)
+
+        records = [json.loads(line) for line in target.read_bytes().splitlines()]
+        run = records[0]
+        assert run["record_type"] == "run"
+        assert run["rate_limit_policy"] == policy.model_dump(mode="json")
+        assert run["config_hash"] == "cfg-hash"
+        assert run["settings"] == {"key": "value"}
+        calls = {record["call_id"]: record for record in records if record["record_type"] == "call"}
+        assert calls["call-op-1"]["limiter_wait_ms"] == 12.75
+        assert calls["call-st-1"]["limiter_wait_ms"] == 0.0
+        assert calls["call-st-1"]["latency_ms"] is None
 
     def test_run_record_contains_web_attribution_when_present(self) -> None:
         exporter = _make_exporter(run_attribution=("alice", "local"))
@@ -1030,6 +1092,7 @@ class TestExportRunUnsigned:
             started_at=_DT,
             config_hash="cfg-hash",
             settings_json='{"key": "value"}',
+            rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version="v1",
             status=RunStatus.COMPLETED,
             completed_at=_DT2,
@@ -1660,7 +1723,7 @@ class TestOperationRecords:
     def test_operation_call_follows_operation(self) -> None:
         exporter = _make_exporter(
             operations=[_OPERATION],
-            operation_calls=[_OP_CALL],
+            operation_calls=[replace(_OP_CALL, limiter_wait_ms=0.0)],
         )
         records = list(exporter.export_run("run-1"))
         calls = [r for r in records if r["record_type"] == "call"]
@@ -1671,6 +1734,7 @@ class TestOperationRecords:
         assert c["state_id"] is None  # Operation calls don't have state_id
         assert c["call_type"] == "http"
         assert c["status"] == "success"
+        assert (c["latency_ms"], c["limiter_wait_ms"]) == (50.0, 0.0)
 
 
 class TestRowRecords:
@@ -1950,6 +2014,23 @@ class TestStateCallRecords:
         assert c["state_id"] == "state-completed"
         assert c["operation_id"] is None  # State calls don't have operation_id
         assert c["call_type"] == "llm"
+        assert (c["latency_ms"], c["limiter_wait_ms"]) == (200.0, None)
+
+    def test_refused_state_call_exports_wait_without_provider_latency(self) -> None:
+        refusal = LLMCallError.from_limiter_refusal(LimiterWaitExceeded("documents", 0.375))
+        refused = replace(
+            _STATE_CALL,
+            status=CallStatus.ERROR,
+            response_hash=None,
+            response_ref=None,
+            error_json=canonical_json(refusal.to_dict()),
+            latency_ms=None,
+            limiter_wait_ms=375.0,
+        )
+        exporter = _make_exporter(rows=[_ROW], tokens=[_TOKEN], node_states=[_NODE_STATE_COMPLETED], state_calls=[refused])
+        [call] = [record for record in exporter.export_run("run-1") if record["record_type"] == "call"]
+        assert (call["latency_ms"], call["limiter_wait_ms"]) == (None, 375.0)
+        assert call["error_json"] == refused.error_json
 
     def test_call_summary_exports_payload_reference_without_provider_response(self) -> None:
         """Opaque SDK pagination tokens stay in the protected call payload."""

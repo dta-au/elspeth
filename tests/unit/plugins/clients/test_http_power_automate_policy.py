@@ -6,17 +6,20 @@ import logging
 import traceback
 from collections.abc import Iterator
 from contextlib import closing
+from types import SimpleNamespace
 
 import httpx
 import pytest
 import respx
 
-from elspeth.contracts.call_data import HTTPCallResponse, HTTPDecodedBodyEvidence
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts import limiter_wait
+from elspeth.contracts.call_data import HTTPCallError, HTTPCallResponse, HTTPDecodedBodyEvidence
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.core.canonical import canonical_json
 from elspeth.core.security.web import SSRFSafeRequest
+from elspeth.plugins.infrastructure.clients import base as base_module
 from elspeth.plugins.infrastructure.clients import http as http_module
 from elspeth.plugins.infrastructure.clients.deadline import HTTPDeadline
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPPolicyError
@@ -59,28 +62,41 @@ def request():
     )
 
 
-def test_limiter_refusal_preserves_budget_and_no_send_in_policy_audit(monkeypatch: pytest.MonkeyPatch) -> None:
-    instance, execution, _telemetry = client()
+@respx.mock
+def test_limiter_refusal_preserves_budget_and_no_send_in_policy_audit() -> None:
+    refusal = LimiterWaitExceeded("power_automate", 1.75)
 
     def refuse(*, timeout: float | None = None) -> None:
-        assert timeout == 30.0
-        raise TimeoutError("permit unavailable")
+        assert timeout is None
+        raise refusal
 
-    monkeypatch.setattr(instance, "_acquire_rate_limit", refuse)
+    instance, execution, _telemetry = client(limiter=SimpleNamespace(acquire=refuse))
+    route = respx.get(request().connection_url).mock(return_value=httpx.Response(200))
     with pytest.raises(HTTPPolicyError) as raised:
         instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
-    assert raised.value.code == "deadline_exceeded"
+    assert route.call_count == 0
+    assert raised.value.code == "limiter_wait_exceeded"
     assert raised.value.reason is None
-    assert raised.value.refusal_category == "rate_limiter"
-    assert raised.value.wait_budget_seconds == 30.0
-    assert raised.value.request_sent is False
+    assert raised.value.limiter_refusal is not None
+    assert raised.value.limiter_refusal.to_audit_dict() == refusal.to_audit_dict()
     assert execution.record_call.call_count == 1
-    evidence = execution.record_call.call_args.kwargs["error"].to_dict()
-    assert evidence["type"] == "HTTPPolicyError"
-    assert "reason" not in evidence
-    assert evidence["refusal_category"] == "rate_limiter"
-    assert evidence["wait_budget_seconds"] == 30.0
-    assert evidence["request_sent"] is False
+    captured_call = execution.record_call.call_args.kwargs
+    evidence = captured_call["error"].to_dict()
+    assert evidence == refusal.to_audit_dict()
+    assert captured_call["limiter_wait_ms"] >= 0
+    assert captured_call["latency_ms"] is None
+    assert captured_call["response_data"] is None
+
+
+def test_limiter_policy_cannot_erase_or_mislabel_no_send_evidence() -> None:
+    refusal = LimiterWaitExceeded("power_automate", 1.75)
+    with pytest.raises(ValueError):
+        HTTPPolicyError("limiter_wait_exceeded")
+    with pytest.raises(ValueError):
+        HTTPPolicyError("deadline_exceeded", limiter_refusal=refusal)
+    with pytest.raises(ValueError):
+        HTTPCallError(type="HTTPPolicyError", message="limiter_wait_exceeded")
+    assert HTTPPolicyError("deadline_exceeded").limiter_refusal is None
 
 
 def captured(execution):
@@ -225,7 +241,7 @@ def test_guard_runs_after_limiter_and_prevents_dispatch():
 
     class Limiter:
         def acquire(self, *, timeout=None):
-            assert timeout == 30.0
+            assert timeout is None
             order.append("limiter")
 
     instance, execution, _ = client(limiter=Limiter())
@@ -254,9 +270,14 @@ class Clock:
 @pytest.mark.parametrize("step, fails", [(0.2, False), (0.4, True)])
 def test_slow_trickle_obeys_total_deadline(monkeypatch, step, fails):
     clock = Clock()
-    instance, execution, _ = client()
+
+    def wait_for_grant() -> None:
+        clock.now += 120.0
+
+    instance, execution, _ = client(limiter=SimpleNamespace(acquire=wait_for_grant))
     instance._timeout = 1.0
-    monkeypatch.setattr(http_module.time, "monotonic", clock)
+    monkeypatch.setattr(limiter_wait, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(base_module, "time", SimpleNamespace(perf_counter=clock))
 
     class Trickle(httpx.SyncByteStream):
         def __iter__(self):
@@ -276,6 +297,9 @@ def test_slow_trickle_obeys_total_deadline(monkeypatch, step, fails):
         instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
         assert captured(execution)["decoded_body"]["complete"] is True
     assert execution.record_call.call_count == 1
+    measured = execution.record_call.call_args.kwargs
+    assert measured["limiter_wait_ms"] == 120_000.0
+    assert measured["latency_ms"] == pytest.approx(3 * step * 1000)
 
 
 @respx.mock
@@ -353,7 +377,7 @@ def test_parse_work_is_inside_total_deadline(monkeypatch):
     clock = Clock()
     instance, execution, _ = client()
     instance._timeout = 1.0
-    monkeypatch.setattr(http_module.time, "monotonic", clock)
+    monkeypatch.setattr(limiter_wait, "time", SimpleNamespace(monotonic=clock))
     original = instance._parse_response_body
 
     def expensive_parse(response, url):

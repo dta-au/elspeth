@@ -353,6 +353,7 @@ class PluginContext:
         request_data: CallPayload,
         response_data: CallPayload | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         source_call_id: str | None = None,
     ) -> Call:
         """Record a row call under this context's exact node state and claim."""
@@ -366,6 +367,7 @@ class PluginContext:
             request_data=request_data,
             response_data=response_data,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             source_call_id=source_call_id,
             member_token=self.require_member_token(),
             work_item=self.require_work_item(),
@@ -433,6 +435,7 @@ class PluginContext:
         error: dict[str, Any] | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         provider: str = "unknown",
     ) -> Call | None:
         """Record an external API call to the audit trail and emit telemetry.
@@ -450,7 +453,8 @@ class PluginContext:
             request_data: Request payload (will be hashed)
             response_data: Response payload (optional for errors)
             error: Error details if status is ERROR
-            latency_ms: Call duration in milliseconds
+            latency_ms: Provider duration in milliseconds
+            limiter_wait_ms: Time in rate-limit acquisition, if measured
             provider: Provider name for telemetry (e.g., "openrouter", "azure")
 
         Returns:
@@ -480,6 +484,7 @@ class PluginContext:
             response_data=RawCallPayload(response_data) if response_data is not None else None,
             error=RawCallPayload(error) if error is not None else None,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             coordination_token=self.require_coordination_token(),
             token_usage=token_usage if token_usage is not None else TokenUsage.unknown(),
         )
@@ -519,6 +524,7 @@ class PluginContext:
                     provider=provider,
                     status=status,
                     latency_ms=latency_ms,
+                    limiter_wait_ms=limiter_wait_ms,
                     request_hash=recorded_call.request_hash,
                     response_hash=recorded_call.response_hash,
                     request_payload=request_payload,

@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import Engine, event
 from sqlalchemy.engine.interfaces import DBAPIConnection
 
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.sqlite_sync import assert_planted, set_normal_sync
 
@@ -120,6 +121,7 @@ class TestSQLCipherCreateAndRead:
                         started_at=datetime.now(UTC),
                         config_hash=fake_sha256("abc123"),
                         settings_json="{}",
+                        rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                         canonical_version="1.0.0",
                         openrouter_catalog_sha256="0" * 64,
                         openrouter_catalog_source="bundled",
@@ -323,6 +325,7 @@ class TestSQLCipherReadOnly:
                         started_at=datetime.now(UTC),
                         config_hash=fake_sha256("abc123"),
                         settings_json="{}",
+                        rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                         canonical_version="1.0.0",
                         openrouter_catalog_sha256="0" * 64,
                         openrouter_catalog_source="bundled",
@@ -518,6 +521,7 @@ class TestSQLCipherPassphraseEscaping:
                         started_at=datetime.now(UTC),
                         config_hash=fake_sha256("abc"),
                         settings_json="{}",
+                        rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                         canonical_version="1.0.0",
                         openrouter_catalog_sha256="0" * 64,
                         openrouter_catalog_source="bundled",

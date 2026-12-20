@@ -524,7 +524,7 @@ def test_page_loop_errors_preserve_the_walk() -> None:
             )
         ]
 
-    source = ast.parse(textwrap.dedent(inspect.getsource(WebScrapeTransform.process)))
+    source = ast.parse(textwrap.dedent(inspect.getsource(WebScrapeTransform._process_url)))
     [walk] = [node for node in ast.walk(source) if isinstance(node, ast.While)]
     assert not bypasses_recorder(walk)
     walk.body.extend(ast.parse("return TransformResult.error(reason)").body)
@@ -1471,6 +1471,8 @@ def _record_transform(
         ("https:///upload", "missing_hostname"),
         ("https://example.com:99999/upload", "invalid_port"),
         ("https://example.com:0/upload", "port_zero"),
+        ("https://example.com/a b", "malformed_url"),
+        (r"https://example.com/a\b", "malformed_url"),
         ("https://example.com/upload", None),
         ("https://example.com/" + "x" * 2050, "source"),
     ],

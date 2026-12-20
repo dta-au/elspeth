@@ -24,7 +24,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts import Call, CallStatus, CallType, FrameworkBugError
-from elspeth.contracts.audit import CallVerification, validate_approved_prompt_artifact_hash
+from elspeth.contracts.audit import CallVerification, validate_approved_prompt_artifact_hash, validate_call_limiter_outcome
 from elspeth.contracts.call_data import CallPayload, LLMCallResponse
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunMode, RunStatus
@@ -116,6 +116,7 @@ def _refused_call_record(
     prepared: _PreparedCallData,
     token_usage: TokenUsage,
     latency_ms: float | None,
+    limiter_wait_ms: float | None,
 ) -> RefusedCallRecord:
     """The call's identity and usage, kept by the refusal event if a fence refuses its row."""
     return RefusedCallRecord(
@@ -132,6 +133,7 @@ def _refused_call_record(
         cached_prompt_tokens=token_usage.cached_prompt_tokens,
         reasoning_tokens=token_usage.reasoning_tokens,
         latency_ms=latency_ms,
+        limiter_wait_ms=limiter_wait_ms,
     )
 
 
@@ -404,6 +406,12 @@ class CallAuditRepository:
         error: CallPayload | None,
         request_ref: str | None,
         response_ref: str | None,
+        *,
+        call_type: CallType,
+        status: CallStatus,
+        latency_ms: float | None,
+        limiter_wait_ms: float | None,
+        token_usage: TokenUsage,
     ) -> _PreparedCallData:
         """Serialize, hash, and stage call payloads for post-insert storage.
 
@@ -412,6 +420,19 @@ class CallAuditRepository:
         payload bytes that still need storing after the call row exists, and
         serializes the error payload.
         """
+        # Validate exactly the error snapshot that will be written. The Call
+        # returned by either writer is constructed after the insert commits.
+        error_data = error.to_dict() if error is not None else None
+        validate_call_limiter_outcome(
+            call_type=call_type,
+            status=status,
+            error_data=error_data,
+            latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
+            has_response=response_data is not None or response_ref is not None,
+            has_provider_usage=token_usage != UNKNOWN_TOKEN_USAGE,
+        )
+        error_json = canonical_json(error_data) if error_data is not None else None
         request_dict = request_data.to_dict()
         response_dict = response_data.to_dict() if response_data is not None else None
 
@@ -424,8 +445,6 @@ class CallAuditRepository:
             request_bytes = canonical_json(request_dict).encode("utf-8")
         if response_dict is not None and response_ref is None and self._payload_store is not None:
             response_bytes = canonical_json(response_dict).encode("utf-8")
-
-        error_json = canonical_json(error.to_dict()) if error is not None else None
 
         return _PreparedCallData(
             request_hash=request_hash,
@@ -589,6 +608,7 @@ class CallAuditRepository:
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
         request_ref: str | None = None,
@@ -609,7 +629,8 @@ class CallAuditRepository:
             request_data: Request payload (CallPayload — serialized internally)
             response_data: Response payload (CallPayload — serialized internally, optional for errors)
             error: Error payload if status is ERROR (CallPayload — serialized internally)
-            latency_ms: Call duration in milliseconds
+            latency_ms: Provider duration in milliseconds
+            limiter_wait_ms: Time in rate-limit acquisition, if measured
             token_usage: Admitted provider usage. Unreported measures stay NULL,
                 including failed calls. Only prompt, completion, cached prompt,
                 and reasoning measures have durable columns; provider totals
@@ -668,6 +689,11 @@ class CallAuditRepository:
                 error,
                 request_ref,
                 response_ref,
+                call_type=call_type,
+                status=status,
+                latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
+                token_usage=token_usage,
             )
             # Built before the fence: a value the refused record cannot hold fails
             # here, where no refusal exists yet to be replaced.
@@ -681,6 +707,7 @@ class CallAuditRepository:
                 prepared=prepared,
                 token_usage=token_usage,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
             )
             refused_work_item = RefusedCallWorkItem(work_item_id=work_item.work_item_id, attempt=work_item.attempt)
 
@@ -704,6 +731,7 @@ class CallAuditRepository:
                 "reasoning_tokens": token_usage.reasoning_tokens,
                 "error_json": prepared.error_json,
                 "latency_ms": latency_ms,
+                "limiter_wait_ms": limiter_wait_ms,
                 "created_at": timestamp,
             }
 
@@ -780,6 +808,7 @@ class CallAuditRepository:
             source_call_id=source_call_id,
             error_json=prepared.error_json,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             approved_prompt_artifact_hash=approved_prompt_artifact_hash,
             prompt_tokens=token_usage.prompt_tokens,
             completion_tokens=token_usage.completion_tokens,
@@ -816,6 +845,7 @@ class CallAuditRepository:
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         coordination_token: CoordinationToken,
         call_index: int | None = None,
         request_ref: str | None = None,
@@ -838,7 +868,8 @@ class CallAuditRepository:
             request_data: Request payload (CallPayload — serialized internally)
             response_data: Response payload (CallPayload — serialized internally, optional for errors)
             error: Error details if status is ERROR (stored as JSON)
-            latency_ms: Call duration in milliseconds
+            latency_ms: Provider duration in milliseconds
+            limiter_wait_ms: Time in rate-limit acquisition, if measured
             token_usage: Admitted provider usage with unknown measures stored
                 as NULL. Provider-specific additional measures remain in the
                 response payload, rather than being inferred or normalized.
@@ -876,6 +907,11 @@ class CallAuditRepository:
                 error,
                 request_ref,
                 response_ref,
+                call_type=call_type,
+                status=status,
+                latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
+                token_usage=token_usage,
             )
             # Built before the index allocation and the fence: a value the refused
             # record cannot hold fails here, where no refusal exists yet to be
@@ -891,6 +927,7 @@ class CallAuditRepository:
                 prepared=prepared,
                 token_usage=token_usage,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
             )
             if call_index is None:
                 try:
@@ -935,6 +972,7 @@ class CallAuditRepository:
                 "reasoning_tokens": token_usage.reasoning_tokens,
                 "error_json": prepared.error_json,
                 "latency_ms": latency_ms,
+                "limiter_wait_ms": limiter_wait_ms,
                 "created_at": timestamp,
             }
 
@@ -1020,6 +1058,7 @@ class CallAuditRepository:
             source_call_id=source_call_id,
             error_json=prepared.error_json,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             approved_prompt_artifact_hash=approved_prompt_artifact_hash,
             prompt_tokens=token_usage.prompt_tokens,
             completion_tokens=token_usage.completion_tokens,

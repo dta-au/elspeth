@@ -71,19 +71,22 @@ def test_replay_mode_reaches_openrouter_http_transport() -> None:
     assert transport.call_args.kwargs["call_mode_session"] is session
 
 
-def test_replay_semantic_llm_record_binds_source_call() -> None:
+@pytest.mark.parametrize("latency,wait", [(None, None), (0.0, 0.0), (125.0, 2500.0)])
+def test_replay_semantic_llm_record_binds_source_call(latency: float | None, wait: float | None) -> None:
     response = RawCallPayload({"content": "answer"})
 
     class ReplaySession:
         mode = RunMode.REPLAY
 
-        def replay_call(self, **kwargs: Any) -> SimpleNamespace:
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
             assert kwargs["call_type"] is CallType.LLM
-            return SimpleNamespace(
+            return ReplayCallEvidence(
                 source_call_id="original-semantic-call",
                 status=CallStatus.SUCCESS,
                 response_data=response.to_dict(),
                 error_data=None,
+                latency_ms=latency,
+                limiter_wait_ms=wait,
             )
 
     recorder = FakeAuditRecorder()
@@ -96,9 +99,13 @@ def test_replay_semantic_llm_record_binds_source_call() -> None:
         request_data=RawCallPayload({"model": "gpt-4"}),
         response_data=response,
         call_mode_session=ReplaySession(),
+        latency_ms=42.0,
+        limiter_wait_ms=3.0,
     )
 
-    assert recorder.operation_calls[0]["source_call_id"] == "original-semantic-call"
+    [recorded] = recorder.operation_calls
+    assert recorded["source_call_id"] == "original-semantic-call"
+    assert (recorded["latency_ms"], recorded["limiter_wait_ms"]) == (latency, wait)
 
 
 def test_replay_semantic_llm_record_accepts_frozen_nested_response() -> None:
@@ -130,13 +137,15 @@ def test_replay_semantic_llm_row_record_keeps_claim_authority() -> None:
     class ReplaySession:
         mode = RunMode.REPLAY
 
-        def replay_call(self, **kwargs: Any) -> SimpleNamespace:
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
             assert kwargs["current_state_id"] == "state-1"
-            return SimpleNamespace(
+            return ReplayCallEvidence(
                 source_call_id="original-row-call",
                 status=CallStatus.SUCCESS,
                 response_data=response.to_dict(),
                 error_data=None,
+                latency_ms=12.5,
+                limiter_wait_ms=25.0,
             )
 
     recorder = FakeAuditRecorder()
@@ -153,6 +162,7 @@ def test_replay_semantic_llm_row_record_keeps_claim_authority() -> None:
 
     recorded = recorder.calls[0]
     assert recorded["source_call_id"] == "original-row-call"
+    assert (recorded["latency_ms"], recorded["limiter_wait_ms"]) == (12.5, 25.0)
     assert recorded["member_token"] is _MEMBER_TOKEN
     assert recorded["work_item"] is _WORK_ITEM
 

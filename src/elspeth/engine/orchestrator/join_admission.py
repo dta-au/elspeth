@@ -38,6 +38,7 @@ from elspeth.engine.orchestrator.run_mode_policy import configured_run_mode
 
 if TYPE_CHECKING:
     from elspeth.contracts.audit import Run
+    from elspeth.contracts.rate_limit import RateLimitPolicy
     from elspeth.core.config import ElspethSettings
     from elspeth.core.dag import ExecutionGraph
     from elspeth.core.landscape import LandscapeDB
@@ -61,8 +62,9 @@ def _departure_summary(error: Exception) -> str:
 class JoinAdmissionService:
     """Owns the cooperative follower attach path (NOT a ``resume()`` variant)."""
 
-    def __init__(self, *, db: LandscapeDB) -> None:
+    def __init__(self, *, db: LandscapeDB, rate_limit_policy: RateLimitPolicy) -> None:
         self._db = db
+        self._rate_limit_policy = rate_limit_policy
 
     def _check_join_compatibility(
         self,
@@ -210,11 +212,12 @@ class JoinAdmissionService:
         3. Atomic admission (one ``BEGIN IMMEDIATE`` transaction via
            :meth:`RunCoordinationRepository.admit_follower`):
 
-           - ``SELECT runs.status, runs.config_hash`` — status must be
+           - read the run header — status must be
              ``RUNNING``, else :class:`JoinRefusedError`;
            - joiner's resolved settings hash must equal ``config_hash``,
              else refused (different pipeline ⇒ different graph + barrier
              keys);
+           - the injected rate limit policy must match the run header;
            - ``run_coordination`` seat must be live against the Landscape
              database clock (``leader_heartbeat_expires_at >= database_now``,
              ADR-047), else refused ("no live leader — use ``elspeth resume``");
@@ -277,6 +280,7 @@ class JoinAdmissionService:
             run_id=run_id,
             worker_id=worker_id,
             config_hash=joiner_config_hash,
+            rate_limit_policy=self._rate_limit_policy,
             window_seconds=_window,
         )
         try:

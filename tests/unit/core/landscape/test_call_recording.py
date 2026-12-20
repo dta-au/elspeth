@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import closing
+from functools import partial
+
 import pytest
 from sqlalchemy import select
 
-from elspeth.contracts import CallStatus, CallType, FrameworkBugError, NodeType
-from elspeth.contracts.call_data import RawCallPayload
+from elspeth.contracts import Call, CallStatus, CallType, FrameworkBugError, NodeType
+from elspeth.contracts.call_data import HTTPCallError, LLMCallError, RawCallPayload
 from elspeth.contracts.coordination import WorkerMembershipToken
-from elspeth.contracts.errors import AuditIntegrityError, SchedulerLeaseLostError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, SchedulerLeaseLostError
 from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
 from elspeth.contracts.scheduler import TokenWorkItem
-from elspeth.core.canonical import stable_hash
+from elspeth.contracts.sink_effect_timing import MemberCallTiming
+from elspeth.contracts.token_usage import TokenUsage
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.row_data import CallDataResult, CallDataState
@@ -115,6 +121,197 @@ def _setup_with_operation(
     db, factory, state_id = _setup(run_id=run_id)
     op = factory.execution.begin_operation("source-0", "source_load", coordination_token=leader_coordination_token(factory, run_id))
     return db, factory, state_id, op.operation_id
+
+
+type _CallAccess = tuple[LandscapeDB, Callable[..., Call], Callable[[], list[Call]]]
+
+
+@pytest.fixture(params=["state", "operation"])
+def limiter_calls(request: pytest.FixtureRequest) -> Iterator[_CallAccess]:
+    """Use the real writers, claims and loaders for both parent types."""
+    db, factory, state_id, operation_id = _setup_with_operation()
+    with closing(db):
+        leader = leader_coordination_token(factory, "run-1")
+        if request.param == "state":
+            record = partial(
+                factory.execution.record_call,
+                state_id=state_id,
+                call_index=0,
+                member_token=leader.membership,
+                work_item=_claim_state(factory, state_id, member_token=leader.membership),
+            )
+            read = partial(factory.query.get_calls, state_id)
+        else:
+            record = partial(factory.execution.record_operation_call, operation_id=operation_id, coordination_token=leader)
+            read = partial(factory.execution.get_operation_calls, operation_id)
+        yield db, partial(record, request_data=RawCallPayload({"model": "test"}), status=CallStatus.ERROR), read
+
+
+class TestCallLimiterOutcome:
+    @pytest.mark.parametrize(
+        "defect",
+        [
+            "missing_wait",
+            "zero_latency",
+            "reported_zero",
+            "aggregate_usage",
+            "response_data",
+            "response_ref",
+            "success",
+            "http_shape",
+            "wrong_type",
+            "interrupted_wait",
+            "interrupted_usage",
+            "interrupted_flag",
+            "interrupted_sent_flag",
+        ],
+    )
+    def test_inconsistent_outcome_rejected_before_insert(self, limiter_calls: _CallAccess, defect: str) -> None:
+        db, record, _ = limiter_calls
+        refusal = LimiterWaitExceeded("provider", 0.125)
+        error = LLMCallError.from_limiter_refusal(refusal)
+        changes: dict[str, object] = {
+            "missing_wait": {"limiter_wait_ms": None},
+            "zero_latency": {"latency_ms": 0.0},
+            "reported_zero": {"token_usage": TokenUsage(prompt_tokens=0)},
+            "aggregate_usage": {"token_usage": TokenUsage(reported_total=1)},
+            "response_data": {"response_data": RawCallPayload({"choices": []})},
+            "response_ref": {"response_ref": "response"},
+            "success": {"status": CallStatus.SUCCESS},
+            "http_shape": {"error": HTTPCallError.from_limiter_refusal(refusal)},
+            "wrong_type": {"call_type": CallType.SQL, "error": HTTPCallError.from_limiter_refusal(refusal)},
+            "interrupted_wait": {"error": LLMCallError.interrupted_before_send(), "limiter_wait_ms": None},
+            "interrupted_usage": {"error": LLMCallError.interrupted_before_send(), "token_usage": TokenUsage(reasoning_tokens=0)},
+            "interrupted_flag": {"error": RawCallPayload({**LLMCallError.interrupted_before_send().to_dict(), "retryable": 0})},
+            "interrupted_sent_flag": {"error": RawCallPayload({**LLMCallError.interrupted_before_send().to_dict(), "request_sent": 0})},
+        }[defect]
+        kwargs = {"call_type": CallType.LLM, "error": error, "limiter_wait_ms": 0.0, **changes}
+        with pytest.raises(AuditIntegrityError, match="limiter"):
+            record(**kwargs)
+        # Read SQL directly to distinguish rejection before insert from a
+        # returned Call enforcing its invariant after the transaction committed.
+        with db.read_only_connection() as conn:
+            assert conn.execute(select(calls_table.c.call_id)).all() == []
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("limiter_wait_ms", None),
+            ("latency_ms", 0.0),
+            ("prompt_tokens", 0),
+            ("completion_tokens", 0),
+            ("reasoning_tokens", 0),
+            ("cached_prompt_tokens", 0),
+            ("returned_model", "observed"),
+            ("response_ref", "response"),
+            ("response_hash", "a" * 64),
+            ("status", CallStatus.SUCCESS),
+            ("error_json", canonical_json(HTTPCallError.from_limiter_refusal(LimiterWaitExceeded("provider", 0.125)).to_dict())),
+        ],
+    )
+    def test_corrupt_stored_refusal_rejected_on_load(self, limiter_calls: _CallAccess, field: str, value: object) -> None:
+        db, record, read = limiter_calls
+        call = record(
+            call_type=CallType.LLM,
+            error=LLMCallError.from_limiter_refusal(LimiterWaitExceeded("provider", 0.125)),
+            limiter_wait_ms=0.0,
+        )
+        [loaded] = read()
+        assert (loaded.limiter_wait_ms, loaded.latency_ms) == (0.0, None)
+        with db.write_connection() as conn:
+            conn.execute(calls_table.update().where(calls_table.c.call_id == call.call_id).values({field: value}))
+        with pytest.raises(AuditIntegrityError, match="limiter"):
+            read()
+
+    @pytest.mark.parametrize("error_json", ['{"type":"LimiterWaitExceeded","type":"other"}', "[]", "{"])
+    def test_malformed_stored_error_cannot_hide_refusal(self, limiter_calls: _CallAccess, error_json: str) -> None:
+        db, record, read = limiter_calls
+        call = record(
+            call_type=CallType.HTTP,
+            error=HTTPCallError.from_limiter_refusal(LimiterWaitExceeded("provider", 0.125)),
+            limiter_wait_ms=0.0,
+        )
+        with db.write_connection() as conn:
+            conn.execute(calls_table.update().where(calls_table.c.call_id == call.call_id).values(error_json=error_json))
+        with pytest.raises(AuditIntegrityError, match="Stored call error evidence"):
+            read()
+
+    @pytest.mark.parametrize(
+        ("call_type", "error"),
+        [
+            (CallType.HTTP, HTTPCallError.interrupted_before_send()),
+            (CallType.HTTP_REDIRECT, HTTPCallError.interrupted_before_send()),
+            (CallType.HTTP_REDIRECT, HTTPCallError.from_limiter_refusal(LimiterWaitExceeded("provider", 0.125))),
+        ],
+    )
+    def test_unsent_http_cannot_retain_response(self, limiter_calls: _CallAccess, call_type: CallType, error: HTTPCallError) -> None:
+        db, record, read = limiter_calls
+        write = partial(record, call_type=call_type, error=error, limiter_wait_ms=0.0)
+        with pytest.raises(AuditIntegrityError, match="limiter"):
+            write(response_data=RawCallPayload({"status_code": 200}))
+        with db.read_only_connection() as conn:
+            assert conn.execute(select(calls_table.c.call_id)).all() == []
+        call = write()
+        with db.write_connection() as conn:
+            conn.execute(calls_table.update().where(calls_table.c.call_id == call.call_id).values(response_ref="response"))
+        with pytest.raises(AuditIntegrityError, match="limiter"):
+            read()
+
+    @pytest.mark.parametrize("call_type", [CallType.LLM, CallType.HTTP, CallType.HTTP_REDIRECT])
+    @pytest.mark.parametrize("interrupted", [False, True])
+    def test_zero_wait_no_send_round_trip(self, limiter_calls: _CallAccess, call_type: CallType, interrupted: bool) -> None:
+        _, record, read = limiter_calls
+        error_type = LLMCallError if call_type is CallType.LLM else HTTPCallError
+        error = (
+            error_type.interrupted_before_send() if interrupted else error_type.from_limiter_refusal(LimiterWaitExceeded("provider", 0.125))
+        )
+        call = record(call_type=call_type, error=error, limiter_wait_ms=0.0)
+        [loaded] = read()
+        assert loaded.error_json == call.error_json == canonical_json(error.to_dict())
+        assert (loaded.limiter_wait_ms, loaded.latency_ms) == (0.0, None)
+
+    def test_textract_local_zero_attempt_metadata_is_retained(self, limiter_calls: _CallAccess) -> None:
+        _, record, read = limiter_calls
+        metadata = RawCallPayload({"operation": "start_document_analysis", "status": "rate_limiter_refusal", "attempts": 0})
+        record(
+            call_type=CallType.HTTP,
+            error=HTTPCallError.from_limiter_refusal(LimiterWaitExceeded("textract", 0.125)),
+            limiter_wait_ms=125.0,
+            response_data=metadata,
+        )
+        [loaded] = read()
+        assert loaded.response_hash == stable_hash(metadata.to_dict())
+        assert (loaded.limiter_wait_ms, loaded.latency_ms) == (125.0, None)
+
+    def test_interrupted_send_is_a_provider_attempt(self, limiter_calls: _CallAccess) -> None:
+        _, record, read = limiter_calls
+        error = HTTPCallError(type="InterruptedError", message="Redirect interrupted", status_code=302, request_sent=True)
+        record(call_type=CallType.HTTP, error=error, latency_ms=32.0)
+        [loaded] = read()
+        assert (loaded.limiter_wait_ms, loaded.latency_ms) == (None, 32.0)
+
+    @pytest.mark.parametrize("defect", [None, "latency", "wait", "statuses"])
+    def test_prior_provider_attempts_require_both_measurements(self, limiter_calls: _CallAccess, defect: str | None) -> None:
+        _, record, read = limiter_calls
+        measured = MemberCallTiming(latency_ms=75.0, limiter_wait_ms=125.0, statuses=(429,))
+        error = measured.admission_failure(LimiterWaitExceeded("dataverse", 0.125))
+        if defect == "statuses":
+            error["prior_statuses"] = []
+        write = partial(
+            record,
+            call_type=CallType.HTTP,
+            error=RawCallPayload(error),
+            latency_ms=None if defect == "latency" else measured.latency_ms,
+            limiter_wait_ms=None if defect == "wait" else measured.limiter_wait_ms,
+        )
+        if defect is None:
+            write()
+            [loaded] = read()
+            assert (loaded.limiter_wait_ms, loaded.latency_ms) == (125.0, 75.0)
+        else:
+            with pytest.raises(AuditIntegrityError):
+                write()
+            assert read() == []
 
 
 class TestAllocateCallIndex:

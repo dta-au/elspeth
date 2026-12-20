@@ -14,6 +14,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 import elspeth.core.landscape.database as database_module
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, runs_table, schema_identity_table, token_work_items_table
 from elspeth.core.schema_identity import insert_schema_identity
@@ -195,6 +196,7 @@ class TestSyncSchemaEpochDirectionalGuard:
                     started_at=datetime(2026, 7, 14, tzinfo=UTC),
                     config_hash="a" * 64,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="completed",
                     seeded_from_cache=False,

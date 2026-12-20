@@ -56,6 +56,7 @@ class RecordedCall:
     response_data: object | None = None
     error: object | None = None
     latency_ms: float | None = None
+    limiter_wait_ms: float | None = None
     request_ref: str | None = None
     response_ref: str | None = None
     token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE
@@ -87,6 +88,7 @@ class FakeCallRecorder:
         error: object | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
         request_ref: str | None = None,
@@ -112,6 +114,7 @@ class FakeCallRecorder:
             response_data=response_data,
             error=error,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             request_ref=request_ref or f"request-{call_index}",
             response_ref=response_ref or f"response-{call_index}",
             token_usage=token_usage,
@@ -130,6 +133,7 @@ class FakeCallRecorder:
         error: object | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         call_index: int | None = None,
         request_ref: str | None = None,
         response_ref: str | None = None,
@@ -155,6 +159,7 @@ class FakeCallRecorder:
             response_data=response_data,
             error=error,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             request_ref=request_ref or f"operation-request-{index}",
             response_ref=response_ref or f"operation-response-{index}",
             token_usage=token_usage,

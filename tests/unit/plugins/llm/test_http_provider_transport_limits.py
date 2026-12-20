@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import gzip
 import json
+import threading
 import zlib
 from collections.abc import Iterator
 from contextlib import nullcontext
@@ -24,16 +25,34 @@ from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.chat_parts import ChatMessage, ImagePart, audit_messages, image_response_is_audit_safe, wire_messages
 from elspeth.contracts.config import RuntimeRetryConfig
-from elspeth.contracts.errors import AuditIntegrityError, TransformErrorReason, VerificationMismatchError
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
+from elspeth.contracts.contexts import LimiterProtocol
+from elspeth.contracts.errors import (
+    AuditIntegrityError,
+    LimiterWaitExceeded,
+    LimiterWaitInterrupted,
+    TransformErrorReason,
+    VerificationMismatchError,
+)
 from elspeth.contracts.events import ExternalCallCompleted, TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.core.canonical import stable_hash
 from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.rate_limit import RateLimitRegistry
+from elspeth.core.rate_limit.registry import RunRateLimitRegistry
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.engine.retry import RetryManager
+from elspeth.plugins.infrastructure.clients import base as client_base
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseAuditRejectedError
-from elspeth.plugins.infrastructure.clients.llm import ContentPolicyError, EmptyCompletionError, LLMClientError, MalformedGenerationError
+from elspeth.plugins.infrastructure.clients.llm import (
+    ContentPolicyError,
+    ContextLengthError,
+    EmptyCompletionError,
+    LLMClientError,
+    MalformedGenerationError,
+)
 from elspeth.plugins.transforms.llm.provider import LLMAuditParent, UnrecognizedFinishReason
 from elspeth.plugins.transforms.llm.providers import gateway, openrouter
 from tests.fixtures.factories import accept_http_response
@@ -96,6 +115,75 @@ def _response(status: int = 200) -> httpx.Response:
 
 def _query(harness: _Harness, messages: list[ChatMessage]) -> None:
     harness.provider.execute_query(messages, model="test-model", temperature=0.0, max_tokens=32, audit_parent=harness.parent)
+
+
+@pytest.mark.parametrize("status", [103, 204, 205, 304])
+@respx.mock
+def test_status_without_completion_has_no_usage_or_price(harness: _Harness, status: int) -> None:
+    assert harness.parent.operation_id is not None
+    respx.post(harness.url).respond(status, headers={"content-type": "application/json", "X-ELSPETH-LLM-Gateway-Contract": "1"})
+    with pytest.raises(LLMClientError) as caught:
+        _query(harness, [ChatMessage(role="user", content="hello")])
+    http, llm = harness.setup.factory.execution.get_operation_calls(harness.parent.operation_id)
+    assert (http.call_type, llm.call_type) == (CallType.HTTP, CallType.LLM)
+    assert llm.status is CallStatus.ERROR
+    assert llm.error_json is not None
+    assert (llm.prompt_tokens, llm.completion_tokens, json.loads(llm.error_json)["provider_cost"]) == (None, None, None)
+    assert llm.call_id == caught.value.call_id
+    assert http.status is CallStatus.ERROR
+    assert http.error_json is not None and json.loads(http.error_json)["status_code"] == status
+    assert caught.value.retryable == (status in {204, 205})
+    assert isinstance(caught.value, MalformedGenerationError) == (status in {204, 205})
+
+
+@respx.mock
+def test_completion_price_is_observed_when_reported(harness: _Harness) -> None:
+    assert harness.parent.operation_id is not None
+    body = _response().json()
+    body["usage"] = {"prompt_tokens": 3, "completion_tokens": 1, "cost": 0.125}
+    respx.post(harness.url).respond(200, json=body, headers={"X-ELSPETH-LLM-Gateway-Contract": "1"})
+    _query(harness, [ChatMessage(role="user", content="hello")])
+    http, llm = harness.setup.factory.execution.get_operation_calls(harness.parent.operation_id)
+    assert http.status is llm.status is CallStatus.SUCCESS
+    assert llm.response_ref is not None
+    assert (llm.prompt_tokens, llm.completion_tokens) == (3, 1)
+    assert json.loads(harness.store.retrieve(llm.response_ref))["provider_cost"] == 0.125
+
+
+@pytest.mark.parametrize("harness", ["gateway"], indirect=True)
+@pytest.mark.parametrize("status", [103, 204, 205, 304])
+@respx.mock
+def test_gateway_status_without_readiness_document(harness: _Harness, status: int) -> None:
+    assert harness.parent.operation_id is not None
+    assert isinstance(harness.provider, gateway.GatewayLLMProvider)
+    respx.get("https://gateway.example/api/llm/readyz").respond(
+        status, headers={"content-type": "application/json", "X-ELSPETH-LLM-Gateway-Contract": "1"}
+    )
+    with pytest.raises(LLMClientError) as caught:
+        harness.provider._check_readyz(
+            operation_id=harness.parent.operation_id, model="test-model", coordination_token=harness.setup.coordination_token
+        )
+    [http] = harness.setup.factory.execution.get_operation_calls(harness.parent.operation_id)
+    assert (http.call_type, http.status) == (CallType.HTTP, CallStatus.ERROR)
+    assert http.error_json is not None and json.loads(http.error_json)["status_code"] == status
+    assert caught.value.retryable == (status in {204, 205})
+    assert isinstance(caught.value, MalformedGenerationError) == (status in {204, 205})
+
+
+@pytest.mark.parametrize("harness", ["openrouter"], indirect=True)
+@pytest.mark.parametrize("prefix", [b"", b"\xff"])
+@respx.mock
+def test_openrouter_context_error_requires_valid_error_text(harness: _Harness, prefix: bytes) -> None:
+    assert harness.parent.operation_id is not None
+    respx.post(harness.url).respond(400, content=prefix + b"maximum context length", headers={"content-type": "text/plain"})
+    with pytest.raises(LLMClientError) as caught:
+        _query(harness, [ChatMessage(role="user", content="hello")])
+    http, llm = harness.setup.factory.execution.get_operation_calls(harness.parent.operation_id)
+    assert http.status is llm.status is CallStatus.ERROR
+    assert http.error_json is not None and json.loads(http.error_json)["status_code"] == 400
+    assert isinstance(caught.value, ContextLengthError) == (not prefix)
+    assert "maximum context length" not in str(caught.value)
+    assert llm.error_json is not None and "maximum context length" not in llm.error_json
 
 
 @pytest.mark.parametrize(
@@ -401,9 +489,218 @@ def _begin_comparison(harness: _Harness, mode: RunMode) -> AuditedCallModeSessio
     )
 
 
+@respx.mock
+def test_cancelled_acquire_settles_admitted_attempt_before_propagating_shutdown(harness: _Harness) -> None:
+    """A real, occupied bucket sees shutdown at the first wait, after admission."""
+
+    class ShutdownOnWait(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            self.set()
+            return True
+
+    assert harness.parent.operation_id is not None
+    shutdown = ShutdownOnWait()
+    registry = RateLimitRegistry(RuntimeRateLimitConfig(enabled=True, default_requests_per_minute=1, persistence_path=None, services={}))
+    governance = Mock(spec=LLMCallGovernance)
+    governance.before_call.return_value = "admitted"
+    governance.timestamp_for_outcome.return_value = None
+    harness.provider._llm_call_governance = governance
+    try:
+        limiter = RunRateLimitRegistry(registry, shutdown).get_limiter("chat")
+        assert limiter.try_acquire()
+        harness.provider._limiter = limiter
+        with pytest.raises(InterruptedError) as interrupted:
+            _query(harness, [ChatMessage(role="user", content="hello")])
+    finally:
+        registry.close()
+    assert isinstance(interrupted.value, LimiterWaitInterrupted)
+    assert isinstance(interrupted.value.__cause__, InterruptedError)
+    assert shutdown.is_set() and not respx.calls.called
+    governance.before_call.assert_called_once_with()
+    governance.after_call.assert_called_once_with("admitted", "admitted")
+    http, llm = harness.setup.execution.get_operation_calls(harness.parent.operation_id)
+    assert (http.call_type, llm.call_type, llm.call_id) == (CallType.HTTP, CallType.LLM, "admitted")
+    assert http.status is llm.status is CallStatus.ERROR
+    assert http.latency_ms is llm.latency_ms is None
+    assert http.limiter_wait_ms is not None and http.limiter_wait_ms == llm.limiter_wait_ms
+    assert http.response_ref is llm.response_ref is None
+    assert llm.prompt_tokens is llm.completion_tokens is None
+    assert http.error_json is not None and llm.error_json is not None
+    transport = json.loads(http.error_json)
+    semantic = json.loads(llm.error_json)
+    assert transport == {
+        "type": "InterruptedError",
+        "message": "Limiter wait interrupted before dispatch",
+        "request_sent": False,
+    }
+    assert semantic == {
+        **transport,
+        "retryable": False,
+        "pricing_model": None,
+        "provider_cost": None,
+        "provider_cost_source": "not_available",
+    }
+    [event] = harness.events
+    assert isinstance(event, ExternalCallCompleted) and event.call_type is CallType.HTTP and event.status is CallStatus.ERROR
+    assert (event.latency_ms, event.limiter_wait_ms) == (None, http.limiter_wait_ms)
+
+
+@dataclass
+class _AttemptClock:
+    """Advance only inside acquisition or dispatch, without sleeping."""
+
+    now: float = 16.0
+    wait: float = 2.0
+    latency: float = 0.125
+    refuse: bool = False
+
+    def perf_counter(self) -> float:
+        return self.now
+
+    def acquire(self) -> None:
+        self.now += self.wait
+        if self.refuse:
+            raise LimiterWaitExceeded("chat", 2.0)
+
+
+@pytest.fixture
+def attempt_clock(harness: _Harness, monkeypatch: pytest.MonkeyPatch) -> _AttemptClock:
+    clock = _AttemptClock()
+    monkeypatch.setattr(client_base, "time", clock)
+    limiter = Mock(spec=LimiterProtocol)
+    limiter.acquire.side_effect = clock.acquire
+    harness.provider._limiter = limiter
+    return clock
+
+
+@pytest.mark.parametrize(
+    "mode,source_refused,current_refused",
+    [
+        (RunMode.REPLAY, True, True),
+        (RunMode.VERIFY, True, True),
+        (RunMode.VERIFY, True, False),
+        (RunMode.VERIFY, False, True),
+    ],
+)
+@respx.mock
+def test_limiter_refusal_settles_both_calls_and_replays_without_admission(
+    harness: _Harness, attempt_clock: _AttemptClock, mode: RunMode, source_refused: bool, current_refused: bool
+) -> None:
+    admissions: list[str] = []
+    settlements: list[tuple[str, str]] = []
+
+    def admit() -> str:
+        attempt = f"attempt-{len(admissions) + 1}"
+        admissions.append(attempt)
+        return attempt
+
+    def settle(attempt: str, call_id: str) -> None:
+        # The physical and semantic records must both be durable before settlement.
+        assert harness.parent.operation_id is not None
+        http, llm = harness.setup.execution.get_operation_calls(harness.parent.operation_id)
+        assert (http.call_type, llm.call_type, llm.call_id) == (CallType.HTTP, CallType.LLM, call_id)
+        settlements.append((attempt, call_id))
+
+    harness.provider._llm_call_governance = LLMCallGovernance(before_call=admit, after_call=settle)
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        attempt_clock.now += attempt_clock.latency
+        return _response()
+
+    if not (source_refused and current_refused):
+        respx.post(harness.url).mock(side_effect=dispatch)
+
+    def invoke(refused: bool, expected_wait: float) -> list[Call]:
+        assert harness.parent.operation_id is not None
+        attempt_clock.refuse = refused
+        timing = CallTiming()
+        with pytest.raises(LimiterWaitExceeded) if refused else nullcontext():
+            harness.provider.execute_query(
+                [ChatMessage(role="user", content="hello")],
+                model="test-model",
+                temperature=0.0,
+                max_tokens=32,
+                audit_parent=harness.parent,
+                timing=timing,
+            )
+        calls = harness.setup.execution.get_operation_calls(harness.parent.operation_id)
+        http, llm = calls
+        assert (http.call_type, llm.call_type) == (CallType.HTTP, CallType.LLM)
+        assert http.call_id != llm.call_id
+        assert http.status is llm.status is (CallStatus.ERROR if refused else CallStatus.SUCCESS)
+        assert timing.limiter_wait_ms == http.limiter_wait_ms == llm.limiter_wait_ms == expected_wait
+        assert timing.latency_ms == http.latency_ms == llm.latency_ms == (None if refused else 125.0)
+        [event] = harness.events
+        assert isinstance(event, ExternalCallCompleted) and event.call_type is CallType.HTTP and event.status is http.status
+        assert (event.latency_ms, event.limiter_wait_ms) == (timing.latency_ms, timing.limiter_wait_ms)
+        harness.events.clear()
+        if refused:
+            assert http.response_ref is llm.response_ref is None
+            assert llm.prompt_tokens is llm.completion_tokens is None
+            assert http.error_json is not None and llm.error_json is not None
+            expected = LimiterWaitExceeded("chat", 2.0).to_audit_dict()
+            assert json.loads(http.error_json) == expected
+            assert json.loads(llm.error_json) == {
+                **expected,
+                "retryable": False,
+                "pricing_model": None,
+                "provider_cost": None,
+                "provider_cost_source": "not_available",
+            }
+        return calls
+
+    source = invoke(source_refused, 2000.0)
+    assert admissions == ["attempt-1"] and settlements == [("attempt-1", source[1].call_id)]
+    assert source[1].call_id == "attempt-1"
+    session = _begin_comparison(harness, mode)
+    harness.provider._call_mode_session = session
+    attempt_clock.wait = 3.0 if current_refused else 0.0
+    replaying = mode is RunMode.REPLAY
+    current = invoke(current_refused, 2000.0 if replaying else attempt_clock.wait * 1000)
+    assert respx.calls.call_count == int(not source_refused) + int(not current_refused)
+    assert attempt_clock.now == 16.0 + 2.0 + (0.0 if replaying else attempt_clock.wait) + 0.125 * respx.calls.call_count
+    if replaying:
+        assert admissions == ["attempt-1"] and settlements == [("attempt-1", source[1].call_id)]
+        assert [call.source_call_id for call in current] == [call.call_id for call in source]
+    else:
+        assert admissions == ["attempt-1", "attempt-2"] and settlements == [(attempt, attempt) for attempt in admissions]
+        assert current[1].call_id == "attempt-2"
+        decisions = harness.setup.execution.get_verification_decisions_for_run(harness.provider._run_id)
+        assert {decision.current_call_id: decision.is_match for decision in decisions} == {
+            call.call_id: source_refused == current_refused for call in current
+        }
+    with pytest.raises(VerificationMismatchError, match="2 mismatches") if source_refused != current_refused else nullcontext():
+        session.assert_complete()
+
+
+@pytest.mark.parametrize("harness", ["gateway"], indirect=True)
+@respx.mock
+def test_gateway_readiness_refusal_stops_before_chat_admission(harness: _Harness, attempt_clock: _AttemptClock) -> None:
+    assert harness.parent.operation_id is not None
+    attempt_clock.refuse = True
+    governance = Mock(spec=LLMCallGovernance)
+    harness.provider._llm_call_governance = governance
+    with pytest.raises(LimiterWaitExceeded):
+        harness.provider.runtime_preflight(
+            operation_id=harness.parent.operation_id,
+            model="test-model",
+            coordination_token=harness.setup.coordination_token,
+            temperature=0.0,
+        )
+    assert not respx.calls.called
+    governance.before_call.assert_not_called()
+    governance.after_call.assert_not_called()
+    [http] = harness.setup.execution.get_operation_calls(harness.parent.operation_id)
+    assert (http.call_type, http.status) == (CallType.HTTP, CallStatus.ERROR)
+    assert (http.latency_ms, http.limiter_wait_ms) == (None, 2000.0)
+    assert http.error_json is not None and json.loads(http.error_json) == LimiterWaitExceeded("chat", 2.0).to_audit_dict()
+
+
 @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
 @respx.mock
-def test_recovered_http_envelope_keeps_each_semantic_receipt_and_reported_usage(harness: _Harness, mode: RunMode) -> None:
+def test_recovered_http_envelope_keeps_each_semantic_receipt_and_reported_usage(
+    harness: _Harness, mode: RunMode, attempt_clock: _AttemptClock
+) -> None:
     """A malformed envelope makes both call rows errors. The next request is identical."""
     bad = _response().json()
     bad["choices"] = []
@@ -412,7 +709,15 @@ def test_recovered_http_envelope_keeps_each_semantic_receipt_and_reported_usage(
     def malformed() -> httpx.Response:
         return httpx.Response(200, json=bad, headers={"X-ELSPETH-LLM-Gateway-Contract": "1"})
 
-    route = respx.post(harness.url).mock(side_effect=[malformed(), _response(), malformed(), _response()])
+    responses = iter([malformed(), _response(), malformed(), _response()])
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        attempt_clock.now += attempt_clock.latency
+        attempt_clock.wait += 0.25
+        attempt_clock.latency += 0.125
+        return next(responses)
+
+    route = respx.post(harness.url).mock(side_effect=dispatch)
     manager = RetryManager(RuntimeRetryConfig(max_attempts=2, base_delay=1.0, max_delay=2.0, jitter=0.0, exponential_base=2.0))
 
     def two_attempts() -> list[Call]:
@@ -438,9 +743,13 @@ def test_recovered_http_envelope_keeps_each_semantic_receipt_and_reported_usage(
         return calls
 
     source = two_attempts()
+    source_timings = [(125.0, 2000.0)] * 2 + [(250.0, 2250.0)] * 2
+    assert [(call.latency_ms, call.limiter_wait_ms) for call in source] == source_timings
     session = _begin_comparison(harness, mode)
     harness.provider._call_mode_session = session
     current = two_attempts()
+    expected_timings = source_timings if mode is RunMode.REPLAY else [(375.0, 2500.0)] * 2 + [(500.0, 2750.0)] * 2
+    assert [(call.latency_ms, call.limiter_wait_ms) for call in current] == expected_timings
     session.assert_complete()
     assert {call.call_id for call in source}.isdisjoint(call.call_id for call in current)
     if mode is RunMode.REPLAY:

@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from elspeth.contracts import CallType
+from elspeth.contracts import CallStatus, CallType
+from elspeth.contracts.call_data import LLMCallError
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitInterrupted
+from elspeth.contracts.limiter_wait import limiter_cancellations, measuring_limiter_wait
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
+from elspeth.core.rate_limit.registry import NoOpLimiter, combine_shutdown_events
 
 if TYPE_CHECKING:
-    from elspeth.contracts import Call, CallStatus
+    from elspeth.contracts import Call
     from elspeth.contracts.audit_protocols import CallRecorder
     from elspeth.contracts.call_data import CallPayload
     from elspeth.contracts.contexts import LimiterProtocol
@@ -23,6 +30,49 @@ if TYPE_CHECKING:
 # When telemetry is disabled, orchestrator provides a no-op function.
 # Clients always call this - never check for None.
 TelemetryEmitCallback = Callable[["TelemetryEvent"], None]
+
+
+@dataclass(slots=True)
+class CallTiming:
+    """One invocation's measurements, available even when dispatch raises."""
+
+    latency_ms: float | None = None
+    limiter_wait_ms: float | None = None
+
+    @contextmanager
+    def provider_call(self, *, parent: CallTiming | None = None) -> Iterator[None]:
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.latency_ms = (time.perf_counter() - started) * 1000
+            # A redirect parent covers all sends. Each hop owns its own wait.
+            if parent is not None and parent.latency_ms is not None:
+                parent.latency_ms += self.latency_ms
+
+
+def acquire_rate_limit(
+    limiter: LimiterProtocol | None,
+    shutdown_event: threading.Event | None = None,
+    *,
+    timing: CallTiming,
+) -> None:
+    """Measure acquisition and distinguish its cancellation from an interrupted send."""
+    if limiter is None or isinstance(limiter, NoOpLimiter):
+        return
+    for cancellation in limiter_cancellations():
+        shutdown_event = combine_shutdown_events(shutdown_event, cancellation)
+    with measuring_limiter_wait():
+        started = time.perf_counter()
+        try:
+            if shutdown_event is None:
+                limiter.acquire()
+            else:
+                limiter.acquire(shutdown_event=shutdown_event)
+        except InterruptedError as exc:
+            raise LimiterWaitInterrupted() from exc
+        finally:
+            timing.limiter_wait_ms = (time.perf_counter() - started) * 1000
 
 
 class AuditedClientBase:
@@ -162,6 +212,7 @@ class AuditedClientBase:
         response_data: CallPayload | None = None,
         error: CallPayload | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         approved_prompt_artifact_hash: str | None = None,
         token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE,
         llm_call_attempt: str | None = None,
@@ -176,11 +227,22 @@ class AuditedClientBase:
         forwards it here. ``None`` for non-LLM calls and for LLM transforms
         that never went through an interpretation surface.
         """
-        created_at = (
-            self._llm_call_governance.timestamp_for_outcome(llm_call_attempt)
-            if call_type is CallType.LLM and self._llm_call_governance is not None and source_call_id is None
-            else None
-        )
+        governance = self._llm_call_governance if call_type is CallType.LLM and source_call_id is None else None
+        if governance is not None and llm_call_attempt is None:
+            # SDK clients acquire before admission. HTTP-backed providers have
+            # already admitted and must settle even a local refusal.
+            if not (
+                status is CallStatus.ERROR
+                and isinstance(error, LLMCallError)
+                and error.request_sent is False
+                and latency_ms is None
+                and limiter_wait_ms is not None
+                and response_data is None
+                and token_usage == UNKNOWN_TOKEN_USAGE
+            ):
+                raise FrameworkBugError("Governed LLM audit outcome has no admitted attempt")
+            governance = None
+        created_at = governance.timestamp_for_outcome(llm_call_attempt) if governance is not None else None
         if self._operation_id is not None:
             call = self._execution.record_operation_call(
                 coordination_token=self._require_coordination_token(),
@@ -192,16 +254,15 @@ class AuditedClientBase:
                 response_data=response_data,
                 error=error,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 approved_prompt_artifact_hash=approved_prompt_artifact_hash,
                 token_usage=token_usage,
                 source_call_id=source_call_id,
                 call_id=llm_call_attempt if source_call_id is None and call_type is CallType.LLM else None,
                 created_at=created_at,
             )
-            if call_type is CallType.LLM and self._llm_call_governance is not None and source_call_id is None:
-                if llm_call_attempt is None:
-                    raise FrameworkBugError("Governed LLM audit outcome has no admitted attempt")
-                self._llm_call_governance.after_call(llm_call_attempt, call.call_id)
+            if governance is not None and llm_call_attempt is not None:
+                governance.after_call(llm_call_attempt, call.call_id)
             return call
         if self._state_id is None:
             raise FrameworkBugError("Audited client has neither state_id nor operation_id")
@@ -216,32 +277,20 @@ class AuditedClientBase:
             response_data=response_data,
             error=error,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             approved_prompt_artifact_hash=approved_prompt_artifact_hash,
             token_usage=token_usage,
             source_call_id=source_call_id,
             call_id=llm_call_attempt if source_call_id is None and call_type is CallType.LLM else None,
             created_at=created_at,
         )
-        if call_type is CallType.LLM and self._llm_call_governance is not None and source_call_id is None:
-            if llm_call_attempt is None:
-                raise FrameworkBugError("Governed LLM audit outcome has no admitted attempt")
-            self._llm_call_governance.after_call(llm_call_attempt, call.call_id)
+        if governance is not None and llm_call_attempt is not None:
+            governance.after_call(llm_call_attempt, call.call_id)
         return call
 
-    def _acquire_rate_limit(self, timeout: float | None = None) -> None:
-        """Acquire rate limit permission before making external call.
-
-        Waits at most ``timeout`` seconds for permission. If no limiter is
-        configured, returns immediately (no throttling).
-
-        Subclasses should call this at the start of their external call
-        methods (e.g., chat_completion, post) before making the actual request.
-        """
-        if self._limiter is not None:
-            if timeout is None:
-                self._limiter.acquire()
-            else:
-                self._limiter.acquire(timeout=timeout)
+    def _acquire_rate_limit(self, *, timing: CallTiming) -> None:
+        """The registry binds the operator's wait cap and the run's shutdown signal."""
+        acquire_rate_limit(self._limiter, timing=timing)
 
     def update_call_context(
         self, state_id: str, token_id: str | None = None, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem

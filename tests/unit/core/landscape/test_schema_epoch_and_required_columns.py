@@ -60,7 +60,11 @@ def test_epoch_is_forty_seven() -> None:
     # Epoch 49 adds the pending-identity purge event to the closed auth trail.
     # Epoch 50 retains provider-returned model attribution with call outcomes.
     # Epoch 51 adds exact admitted file prompt inputs.
-    assert SQLITE_SCHEMA_EPOCH == 51
+    # Epoch 52 separates limiter wait from provider latency and records the run policy.
+    assert SQLITE_SCHEMA_EPOCH == 52
+    assert ("runs", "rate_limit_policy_json") in set(_REQUIRED_COLUMNS)
+    assert ("calls", "limiter_wait_ms") in set(_REQUIRED_COLUMNS)
+    assert ("calls", "calls_limiter_wait_nonnegative") in set(_REQUIRED_CHECK_CONSTRAINTS)
     assert ("run_prompt_inputs", "content_sha256") in set(_REQUIRED_COLUMNS)
     assert ("calls", "returned_model") in set(_REQUIRED_COLUMNS)
     assert ("rows", "source_contract_json") in set(_REQUIRED_COLUMNS)

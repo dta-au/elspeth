@@ -24,7 +24,7 @@ from elspeth.contracts import Call, CallStatus, CallType, Determinism, PluginSch
 from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
+from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.events import DataverseLoadStatistics
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
@@ -39,7 +39,9 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseAuthConfig,
     DataverseClient,
     DataverseClientError,
+    DataverseLimiterRefusal,
     DataversePageResponse,
+    dataverse_request_headers,
     validate_additional_domain,
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
@@ -304,7 +306,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:3ef6dbeef08aa94c"
+    source_file_hash: str | None = "sha256:b667e178dd368f90"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -460,12 +462,7 @@ class DataverseSource(BaseSource):
         return {
             "method": "GET",
             "url": fingerprint_url(url),
-            "headers": {
-                "Accept": "application/json",
-                "OData-MaxVersion": "4.0",
-                "OData-Version": "4.0",
-                **extra_headers,
-            },
+            "headers": {**dataverse_request_headers(), **extra_headers},
         }
 
     def _preflight_verify_request(self, ctx: SourceContext, url: str, extra_headers: Mapping[str, str]) -> None:
@@ -495,6 +492,7 @@ class DataverseSource(BaseSource):
                     retryable=False,
                     status_code=404,
                     latency_ms=e.latency_ms,
+                    limiter_wait_ms=e.limiter_wait_ms,
                     error_category=e.error_category,
                     request_url=e.request_url,
                     request_headers=e.request_headers,
@@ -521,6 +519,7 @@ class DataverseSource(BaseSource):
                     retryable=False,
                     status_code=403,
                     latency_ms=e.latency_ms,
+                    limiter_wait_ms=e.limiter_wait_ms,
                     error_category="metadata_access_forbidden",
                     request_url=e.request_url,
                     request_headers=e.request_headers,
@@ -611,6 +610,7 @@ class DataverseSource(BaseSource):
                 retryable=False,
                 status_code=page.status_code,
                 latency_ms=page.latency_ms,
+                limiter_wait_ms=page.limiter_wait_ms,
                 error_category=metadata_error_category,
                 request_url=page.request_url,
                 request_headers=page.request_headers,
@@ -773,7 +773,8 @@ class DataverseSource(BaseSource):
         request_data: Mapping[str, str | dict[str, str] | None],
         status: CallStatus,
         response_data: Mapping[str, int | bool | str | dict[str, str] | None] | None = None,
-        error_data: Mapping[str, int | str | None] | None = None,
+        error_data: Mapping[str, int | float | str | None] | None = None,
+        limiter_refusal: LimiterWaitExceeded | None = None,
     ) -> None:
         session = ctx.call_mode_session
         if session is None or session.mode is not RunMode.VERIFY:
@@ -787,6 +788,7 @@ class DataverseSource(BaseSource):
             current_operation_id=operation_id,
             current_call_index=call.call_index,
             source_call_id=source_call_id,
+            **({"limiter_refusal": limiter_refusal} if limiter_refusal is not None else {}),
         )
         if admitted_call_id != source_call_id:
             raise AuditIntegrityError("Dataverse source call changed after pre-token admission")
@@ -852,6 +854,7 @@ class DataverseSource(BaseSource):
                     request_data=request_data,
                     response_data=response_data,
                     latency_ms=page.latency_ms,
+                    limiter_wait_ms=page.limiter_wait_ms,
                     provider="dataverse",
                 )
                 self._verify_recorded_page_call(
@@ -875,14 +878,19 @@ class DataverseSource(BaseSource):
                 "url": safe_url,
                 "headers": error.request_headers,  # Fingerprinted by client; mirrors the success path
             }
-            error_data: dict[str, int | str | None] = {
-                "error_type": type(error).__name__,
-                "message": str(error),
-                "status_code": error.status_code,
-                "reason": error_reason,
-            }
-            if retry_wait_ms is not None:
-                error_data["retry_wait_ms"] = retry_wait_ms
+            refusal = error.refusal if isinstance(error, DataverseLimiterRefusal) else None
+            error_data: dict[str, int | float | str | None]
+            if refusal is not None:
+                error_data = dict(refusal.to_audit_dict())
+            else:
+                error_data = {
+                    "error_type": type(error).__name__,
+                    "message": str(error),
+                    "status_code": error.status_code,
+                    "reason": error_reason,
+                }
+                if retry_wait_ms is not None:
+                    error_data["retry_wait_ms"] = retry_wait_ms
             try:
                 recorded_call = ctx.record_call(
                     call_type=CallType.HTTP,
@@ -890,6 +898,7 @@ class DataverseSource(BaseSource):
                     request_data=request_data,
                     error=error_data,
                     latency_ms=error.latency_ms,
+                    limiter_wait_ms=error.limiter_wait_ms,
                     provider="dataverse",
                 )
                 self._verify_recorded_page_call(
@@ -898,6 +907,7 @@ class DataverseSource(BaseSource):
                     request_data=request_data,
                     status=CallStatus.ERROR,
                     error_data=error_data,
+                    limiter_refusal=refusal,
                 )
             except contract_errors.TIER_1_ERRORS:
                 raise
@@ -913,6 +923,10 @@ class DataverseSource(BaseSource):
         self._load_state = "partial"
         try:
             yield from self._load_rows(ctx)
+        except DataverseLimiterRefusal as exc:
+            # Metadata and page fetches have recorded the attempt by this point.
+            self._load_state = "failed"
+            raise exc.refusal from None
         except GeneratorExit:
             raise
         except BaseException:

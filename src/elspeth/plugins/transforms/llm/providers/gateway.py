@@ -35,9 +35,7 @@ document alone is never accepted as proof of health.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -45,14 +43,13 @@ import httpx
 import structlog
 from pydantic import Field, field_validator, model_validator
 
-from elspeth.contracts import CallStatus, CallType, RunMode
 from elspeth.contracts.audit_protocols import PluginAuditWriter
-from elspeth.contracts.call_data import LLMCallError, LLMCallRequest, LLMCallResponse
+from elspeth.contracts.call_data import LLMCallRequest
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage, audit_messages, image_response_is_audit_safe, wire_messages
-from elspeth.contracts.completion_verdict import CompletionCheck, completion_error
-from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.malformed_response import (
     MalformedResponseError,
     MalformedResponseReason,
@@ -64,7 +61,7 @@ from elspeth.contracts.malformed_response import (
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.value_source import ValueSource
-from elspeth.core.llm_pricing import provider_cost_from_response
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.http import (
     AuditedHTTPClient,
     HTTPResponseAuditRejectedError,
@@ -84,7 +81,6 @@ from elspeth.plugins.infrastructure.clients.llm import (
     apply_output_contract,
     classify_empty_completion,
     completion_declares_tools,
-    public_llm_error_category,
     wire_failure,
 )
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text, parse_response_json
@@ -179,7 +175,11 @@ class GatewayConfig(LLMConfig):
         default=60.0,
         gt=GATEWAY_TIMEOUT_MIN_EXCLUSIVE,
         le=GATEWAY_TIMEOUT_MAX_SECONDS,
-        description="Total wall-clock seconds from dispatch for each provider HTTP request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description=(
+            "Total seconds per provider HTTP request, including DNS lookup, connection, TLS, sending the request "
+            "and reading the response. Local rate-limiter waits are excluded. "
+            "These waits have no time limit unless the operator sets a default or per-service cap."
+        ),
     )
     max_tokens: int | None = Field(
         default=None,
@@ -609,10 +609,12 @@ class GatewayLLMProvider:
         audit_parent: LLMAuditParent,
         response_format: dict[str, Any] | None = None,
         completion_check: CompletionCheck | None = None,
+        timing: CallTiming | None = None,
     ) -> LLMQueryResult:
         """Execute one gateway chat-completion request.
 
         Raises:
+            LimiterWaitExceeded: local wait budget exhausted before dispatch (not retryable)
             RateLimitError: gateway ``upstream_rate_limited`` (retryable)
             ServerError: gateway ``upstream_unavailable``/``oauth_token_unavailable`` (retryable)
             NetworkError: transport failure or gateway ``upstream_timeout`` (retryable)
@@ -629,17 +631,15 @@ class GatewayLLMProvider:
             max_tokens=max_tokens,
             response_format=response_format,
         )
-        if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.VERIFY:
-            self._call_mode_session.preflight_verify_request(
-                call_type=CallType.LLM,
-                request_data=llm_request_payload.to_dict(),
-                current_state_id=audit_parent.state_id,
-                current_operation_id=audit_parent.operation_id,
-            )
-        logical_start = time.perf_counter()
-
-        replaying = self._call_mode_session is not None and self._call_mode_session.mode is RunMode.REPLAY
-        attempt_id = self._llm_call_governance.before_call() if self._llm_call_governance is not None and not replaying else None
+        audit = audit_parent.admit_http_completion(
+            self._recorder,
+            request=llm_request_payload,
+            timing=timing,
+            pricing_model=self._pricing_model,
+            approved_prompt_artifact_hash=self._approved_prompt_artifact_hash,
+            call_mode_session=self._call_mode_session,
+            governance=self._llm_call_governance,
+        )
         http_client = self._get_http_client(audit_parent)
         primary_error: BaseException | None = None
         parser = _gateway_completion_parser(self._contract_major)
@@ -655,7 +655,9 @@ class GatewayLLMProvider:
             if response_format is not None:
                 request_body["response_format"] = response_format
 
-            response = self._post_chat_completion(http_client, request_body, messages, response_classifier=parser.transport.classify)
+            response = self._post_chat_completion(
+                http_client, request_body, messages, response_classifier=parser.transport.classify, timing=audit.timing
+            )
             if not response.is_success:
                 raise _classify_gateway_http_error(response, self._contract_major, parser)
 
@@ -669,33 +671,11 @@ class GatewayLLMProvider:
                 model=response_model,
                 finish_reason=finish_reason,
             )
-            call_id = self._record_logical_llm_completion(
-                audit_parent=audit_parent,
-                started_at=logical_start,
-                request_payload=llm_request_payload,
-                content=content,
-                model=response_model,
-                usage=usage,
-                raw_response=data,
-                finish_reason=finish_reason,
-                completion_check=completion_check,
-                attempt_id=attempt_id,
-            )
-            return replace(result, call_id=call_id)
-        except LLMClientError as failure:
-            exc = apply_output_contract(failure, completion_check)
+            return audit.record_completion(result, data, completion_check)
+        except (LLMClientError, LimiterWaitExceeded, LimiterWaitInterrupted) as failure:
+            exc = apply_output_contract(failure, completion_check) if isinstance(failure, LLMClientError) else failure
             primary_error = exc
-            observed_cost, observed_cost_source = provider_cost_from_response(parser.data, pricing_model=self._pricing_model or model)
-            self._record_logical_llm_error(
-                audit_parent=audit_parent,
-                started_at=logical_start,
-                request_payload=llm_request_payload,
-                exc=exc,
-                usage=parser.usage,
-                provider_cost=observed_cost,
-                provider_cost_source=observed_cost_source,
-                attempt_id=attempt_id,
-            )
+            audit.record_failure(exc, parser)
             if exc is failure:
                 raise
             raise exc from failure
@@ -729,6 +709,7 @@ class GatewayLLMProvider:
         messages: Sequence[ChatMessage],
         *,
         response_classifier: ResponseClassifier,
+        timing: CallTiming,
     ) -> httpx.Response:
         """POST one request, mapping transport failures.
 
@@ -742,6 +723,7 @@ class GatewayLLMProvider:
             response = http_client.post(
                 "/chat/completions",
                 response_classifier=response_classifier,
+                timing=timing,
                 json=request_body,
                 audit_json={**request_body, "messages": audit_messages(messages)},
                 response_admission=lambda response, body: image_response_is_audit_safe(messages, response, body=body),
@@ -780,105 +762,6 @@ class GatewayLLMProvider:
             max_tokens=max_tokens,
             extra_kwargs=extra_kwargs,
         )
-
-    def _record_logical_llm_completion(
-        self,
-        *,
-        audit_parent: LLMAuditParent,
-        started_at: float,
-        request_payload: LLMCallRequest,
-        content: str,
-        model: str,
-        usage: TokenUsage,
-        raw_response: Mapping[str, object],
-        finish_reason: ParsedFinishReason,
-        completion_check: CompletionCheck | None,
-        attempt_id: str | None,
-    ) -> str:
-        """Record the semantic LLM call that the HTTP transport fulfilled."""
-        pricing_model = self._pricing_model or request_payload.model
-        provider_cost, provider_cost_source = provider_cost_from_response(raw_response, pricing_model=pricing_model)
-        response = LLMCallResponse(
-            content=content,
-            model=model,
-            pricing_model=pricing_model,
-            provider_cost=provider_cost,
-            provider_cost_source=provider_cost_source,
-            usage=usage,
-            raw_response=raw_response,
-        )
-        error = completion_error(finish_reason, response, completion_check)
-        call_index = audit_parent.allocate_call_index(self._recorder)
-        call = audit_parent.record_call(
-            self._recorder,
-            call_index=call_index,
-            call_type=CallType.LLM,
-            status=CallStatus.SUCCESS if error is None else CallStatus.ERROR,
-            request_data=request_payload,
-            response_data=response,
-            error=error,
-            token_usage=usage,
-            latency_ms=(time.perf_counter() - started_at) * 1000,
-            approved_prompt_artifact_hash=self._approved_prompt_artifact_hash,
-            call_mode_session=self._call_mode_session,
-            call_id=attempt_id,
-            created_at=self._llm_call_governance.timestamp_for_outcome(attempt_id)
-            if self._llm_call_governance is not None and attempt_id is not None
-            else None,
-        )
-        if self._llm_call_governance is not None and (
-            self._call_mode_session is None or self._call_mode_session.mode is not RunMode.REPLAY
-        ):
-            if attempt_id is None:
-                raise RuntimeError("Governed LLM call has no admission attempt")
-            self._llm_call_governance.after_call(attempt_id, call.call_id)
-        return call.call_id
-
-    def _record_logical_llm_error(
-        self,
-        *,
-        audit_parent: LLMAuditParent,
-        started_at: float,
-        request_payload: LLMCallRequest,
-        exc: LLMClientError,
-        usage: TokenUsage,
-        provider_cost: float | None,
-        provider_cost_source: ComposerLLMProviderCostSource,
-        attempt_id: str | None,
-    ) -> None:
-        call_index = audit_parent.allocate_call_index(self._recorder)
-        message = str(exc) or type(exc).__name__
-        call = audit_parent.record_call(
-            self._recorder,
-            call_index=call_index,
-            call_type=CallType.LLM,
-            status=CallStatus.ERROR,
-            token_usage=usage,
-            request_data=request_payload,
-            error=LLMCallError(
-                type=type(exc).__name__,
-                message=message,
-                retryable=exc.retryable,
-                category=public_llm_error_category(exc),
-                pricing_model=self._pricing_model or request_payload.model,
-                provider_cost=provider_cost,
-                provider_cost_source=provider_cost_source,
-            ),
-            latency_ms=(time.perf_counter() - started_at) * 1000,
-            approved_prompt_artifact_hash=self._approved_prompt_artifact_hash,
-            call_mode_session=self._call_mode_session,
-            call_id=attempt_id,
-            created_at=self._llm_call_governance.timestamp_for_outcome(attempt_id)
-            if self._llm_call_governance is not None and attempt_id is not None
-            else None,
-        )
-        if self._llm_call_governance is not None and (
-            self._call_mode_session is None or self._call_mode_session.mode is not RunMode.REPLAY
-        ):
-            if attempt_id is None:
-                raise RuntimeError("Governed LLM call has no admission attempt")
-            self._llm_call_governance.after_call(attempt_id, call.call_id)
-        exc.call_id = call.call_id
 
     def runtime_preflight(self, *, operation_id: str, model: str, temperature: float | None, coordination_token: CoordinationToken) -> None:
         """Validate gateway readiness, THEN run one bounded real completion.

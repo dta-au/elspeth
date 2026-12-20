@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 class LimiterProtocol(Protocol):
     """Behavior-level limiter surface shared by concrete and no-op limiters."""
 
-    def acquire(self, weight: int = 1, timeout: float | None = None) -> None:
+    def acquire(self, weight: int = 1, timeout: float | None = None, *, shutdown_event: threading.Event | None = None) -> None:
         """Acquire rate-limit capacity, blocking until available or timeout."""
         ...
 
@@ -136,6 +136,7 @@ class SourceContext(Protocol):
         error: dict[str, Any] | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         provider: str = "unknown",
     ) -> Call | None: ...
 
@@ -171,6 +172,7 @@ class TransformContext(Protocol):
         request_data: CallPayload,
         response_data: CallPayload | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         source_call_id: str | None = None,
     ) -> Call: ...
 
@@ -216,6 +218,7 @@ class TransformContext(Protocol):
         error: dict[str, Any] | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         provider: str = "unknown",
     ) -> Call | None: ...
 
@@ -257,6 +260,7 @@ class SinkContext(Protocol):
         error: dict[str, Any] | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         provider: str = "unknown",
     ) -> Call | None: ...
 

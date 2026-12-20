@@ -1424,6 +1424,14 @@ sites:
   disposition: not_authorable
   note: Operational settings section (landscape/export/retry/rate-limit/telemetry/db/checkpoint/payload-store)
     the composer never emits; Field constraint enumerated 2026-08-17.
+- key: 020b1a792055848d
+  path: src/elspeth/core/config.py
+  qualname: RateLimitSettings
+  exception: FieldConstraint
+  message: 'default_limiter_wait_seconds: gt'
+  ordinal: 0
+  disposition: not_authorable
+  note: The Web operator sets the default wait cap. Composer declines the rate_limit section.
 - key: 4831a8e6ac294be8
   path: src/elspeth/core/config.py
   qualname: RateLimitSettings
@@ -1738,6 +1746,14 @@ sites:
   disposition: not_authorable
   note: config.py:391 (HTTPS required) guards SecretsConfig.vault_url; the composer emits no `secrets:`
     section (yaml_generator.py:197-354).
+- key: 26f25fd804d63cc4
+  path: src/elspeth/core/config.py
+  qualname: ServiceRateLimit
+  exception: FieldConstraint
+  message: 'limiter_wait_seconds: gt'
+  ordinal: 0
+  disposition: not_authorable
+  note: The Web operator sets service wait caps. Composer declines the rate_limit section.
 - key: 19130bc267504464
   path: src/elspeth/core/config.py
   qualname: ServiceRateLimit

@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError
 
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table
 from elspeth.core.schema_identity import insert_schema_identity
@@ -87,10 +88,10 @@ def _incomplete_landscape(path, kind):
         conn.execute(
             text(
                 "INSERT INTO runs (run_id, started_at, config_hash, settings_json, canonical_version, status, "
-                "openrouter_catalog_sha256, openrouter_catalog_source) VALUES "
-                "('retained-run', CURRENT_TIMESTAMP, :config_hash, '{}', 'v1', 'completed', :catalog_hash, 'bundled')"
+                "openrouter_catalog_sha256, openrouter_catalog_source, rate_limit_policy_json) VALUES "
+                "('retained-run', CURRENT_TIMESTAMP, :config_hash, '{}', 'v1', 'completed', :catalog_hash, 'bundled', :policy)"
             ),
-            {"config_hash": "a" * 64, "catalog_hash": "b" * 64},
+            {"config_hash": "a" * 64, "catalog_hash": "b" * 64, "policy": NO_RATE_LIMIT_REGISTRY.to_json()},
         )
         if kind == "zero-epoch":
             conn.exec_driver_sql("PRAGMA user_version = 0")

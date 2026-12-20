@@ -60,7 +60,7 @@ def _snapshot(
         export_format="csv",
         exporter_version="landscape-exporter-auth-v2",
         compartment_id="test-compartment",
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         chunking_algorithm_version="complete-frame-v1",
         include_raw_error_rows=False,
         per_chunk_byte_limit=1024 * 1024,
@@ -105,7 +105,7 @@ def _snapshot(
         signer_key_id="audit-key-v1" if signed else "UNSIGNED",
         record_count=len(bundle.record_frames),
         total_bytes=sum(len(frame) for frame in bundle.record_frames),
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         exported_at=COMPLETED_AT,
         source_completed_at=COMPLETED_AT,
         source_status="completed",
@@ -124,7 +124,7 @@ def _snapshot(
             registry_key_hash=bundle.registry_key_hash,
             manifest_hash=bundle.manifest_hash,
             snapshot_hash=bundle.snapshot_hash,
-            serialization_version="audit-export-v3",
+            serialization_version="audit-export-v4",
             export_format=AuditExportFormat.CSV,
             signing_mode=AuditExportSigningMode.HMAC_SHA256 if signed else AuditExportSigningMode.UNSIGNED,
             signer_key_id="audit-key-v1" if signed else "UNSIGNED",
@@ -198,7 +198,7 @@ def _forged_snapshot_frame(frame: bytes) -> tuple[SinkEffectAuditExportSnapshotI
         signer_key_id="UNSIGNED",
         record_count=1,
         total_bytes=len(chunk_bytes),
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         exported_at=COMPLETED_AT,
         source_completed_at=COMPLETED_AT,
         source_status="completed",
@@ -217,7 +217,7 @@ def _forged_snapshot_frame(frame: bytes) -> tuple[SinkEffectAuditExportSnapshotI
             registry_key_hash="2" * 64,
             manifest_hash="3" * 64,
             snapshot_hash="4" * 64,
-            serialization_version="audit-export-v3",
+            serialization_version="audit-export-v4",
             export_format=AuditExportFormat.CSV,
             signing_mode=AuditExportSigningMode.UNSIGNED,
             signer_key_id="UNSIGNED",
@@ -339,13 +339,13 @@ def test_prepare_pins_exact_csv_files_manifest_and_aggregate_hash(tmp_path: Path
     assert sorted(path.name for path in stage.iterdir()) == [
         "audit_export_config.csv",
         "audit_manifest.v2.json",
-        "audit_records.v3.jsonl",
+        "audit_records.v4.jsonl",
         "auth_event_coverage.csv",
         "node.csv",
         "run.csv",
     ]
     assert (stage / "audit_manifest.v2.json").read_bytes() == manifest_bytes
-    assert (stage / "audit_records.v3.jsonl").read_bytes() == (
+    assert (stage / "audit_records.v4.jsonl").read_bytes() == (
         b"".join(snapshot.reader.iter_verified_chunks()) + snapshot.reader.read_verified_signed_manifest()
     )
     assert not manifest_bytes.endswith(b"\n")
@@ -357,7 +357,7 @@ def test_prepare_pins_exact_csv_files_manifest_and_aggregate_hash(tmp_path: Path
     assert [entry["relative_path"] for entry in files] == [
         "audit_export_config.csv",
         "audit_manifest.v2.json",
-        "audit_records.v3.jsonl",
+        "audit_records.v4.jsonl",
         "auth_event_coverage.csv",
         "node.csv",
         "run.csv",
@@ -660,7 +660,7 @@ def test_portable_csv_bundle_refuses_file_set_and_type_mutations(tmp_path: Path,
         manifest = stage / "audit_manifest.v2.json"
         manifest.write_bytes(manifest.read_bytes() + b"changed")
     elif mutation == "portable_record":
-        records_path = stage / "audit_records.v3.jsonl"
+        records_path = stage / "audit_records.v4.jsonl"
         records_path.write_bytes(records_path.read_bytes().replace(b'"run-1"', b'"run-x"', 1))
     else:
         run_csv = stage / "run.csv"

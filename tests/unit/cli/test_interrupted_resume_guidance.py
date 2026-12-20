@@ -17,6 +17,7 @@ from sqlalchemy import Connection
 from elspeth.cli import _emit_interrupted_resume_guidance, _emit_interrupted_resume_guidance_from_url
 from elspeth.contracts import Determinism, NodeType, RunStatus
 from elspeth.contracts.enums import RunMode
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
@@ -38,6 +39,7 @@ def _insert_interrupted_run(conn: Connection, run_id: str, *, lifecycle_state: s
             started_at=datetime.now(UTC),
             config_hash=fake_sha256("cfg"),
             settings_json="{}",
+            rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version="sha256-rfc8785-v1",
             status=RunStatus.INTERRUPTED,
             openrouter_catalog_sha256="0" * 64,

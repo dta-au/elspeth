@@ -47,25 +47,35 @@ exercise the row-level rate-limited path.
 
 ## Rate Limit Configuration
 
+The example uses 30 requests per minute and no cap on waiting for capacity.
+The provider's 10-second timeout excludes that wait. To try a cap, replace
+the `rate_limit` section with the following settings. The `openrouter`
+service inherits 30 requests per minute and waits at most 15 seconds per
+acquisition.
+
 ```yaml
 rate_limit:
   enabled: true
-  default_requests_per_minute: 30    # Global default
-  services:                           # Optional per-service overrides
-    openai:
-      requests_per_minute: 100
-    slow_api:
-      requests_per_minute: 10
+  default_requests_per_minute: 30
+  services:
+    openrouter:
+      limiter_wait_seconds: 15
 ```
+
+If capacity is still unavailable, `limiter_wait_exceeded` routes a transform
+row to `quarantine` without retrying. A preflight refusal stops the run.
+Check `calls.limiter_wait_ms` and `calls.latency_ms` in the audit store to
+distinguish the wait from provider time.
 
 ### Options
 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Enable/disable rate limiting |
-| `default_requests_per_minute` | `60` | Default limit for unconfigured services |
+| `default_requests_per_minute` | `60` | Rate for services without an explicit rate |
+| `default_limiter_wait_seconds` | `null` | Positive finite wait cap in seconds, or no cap |
 | `persistence_path` | `null` | SQLite path for cross-process rate limits |
-| `services` | `{}` | Per-service overrides |
+| `services` | `{}` | Override `requests_per_minute` and `limiter_wait_seconds` independently |
 
 ### When to Use
 

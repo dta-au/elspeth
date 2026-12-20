@@ -52,6 +52,43 @@ class _FaultConnection(sqlite3.Connection):
         return super().execute(sql, *args, **kwargs)
 
 
+@pytest.mark.timing_sensitive
+@pytest.mark.parametrize("timeout", [None, 5.0])
+def test_blocked_acquire_wakes_on_shutdown(timeout: float | None) -> None:
+    from elspeth.core.rate_limit import RateLimiter
+
+    waiting = threading.Event()
+
+    class Shutdown(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            waiting.set()
+            return super().wait(timeout)
+
+    shutdown = Shutdown()
+    failures: list[Exception] = []
+    with RateLimiter("shutdown", requests_per_minute=1, window_ms=2000) as limiter:
+        limiter.acquire()
+
+        def acquire() -> None:
+            try:
+                limiter.acquire(timeout=timeout, shutdown_event=shutdown)
+            except Exception as exc:
+                failures.append(exc)
+
+        worker = threading.Thread(target=acquire, daemon=True)
+        worker.start()
+        try:
+            assert waiting.wait(1), "waiter never reached a full bucket"
+            shutdown.set()
+            worker.join(0.5)
+            assert not worker.is_alive()
+            [error] = failures
+            assert type(error) is InterruptedError
+        finally:
+            shutdown.set()
+            worker.join(3)
+
+
 class TestRateLimiterValidation:
     """Tests for rate limiter input validation."""
 
@@ -158,19 +195,24 @@ class TestRateLimiter:
             assert time.monotonic() - started < 0.2
             limiter.acquire(timeout=0.1)
 
-    def test_acquire_refuses_grant_returned_after_deadline(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("elapsed", [1.0, 1.25])
+    def test_acquire_keeps_grant_at_or_after_deadline(self, monkeypatch: pytest.MonkeyPatch, elapsed: float) -> None:
         from elspeth.core.rate_limit import RateLimiter
+        from elspeth.engine.clock import MockClock
 
-        with RateLimiter(name="slow_bucket", requests_per_minute=60) as limiter:
+        clock = MockClock()
+        with RateLimiter(name="slow_bucket", requests_per_minute=1, clock=clock, sleep=clock.sleep) as limiter:
             original = limiter._limiter.try_acquire
 
-            def slow_grant(name: str, *, weight: int) -> object:
-                time.sleep(0.05)
-                return original(name, weight=weight)
+            def slow_grant(name: str, *, weight: int) -> bool:
+                granted = bool(original(name, weight=weight))
+                clock.advance(elapsed)
+                return granted
 
             monkeypatch.setattr(limiter._limiter, "try_acquire", slow_grant)
-            with pytest.raises(TimeoutError, match="within"):
-                limiter.acquire(timeout=0.01)
+            limiter.acquire(timeout=1.0)
+            assert clock.monotonic() == elapsed
+            assert not limiter.try_acquire()
 
     @pytest.mark.timing_sensitive
     def test_persistent_acquire_bounds_sqlite_lock_wait(self, tmp_path: Path) -> None:
@@ -311,7 +353,7 @@ class TestRateLimiter:
             conn = limiter._conn
             assert conn is not None
             if operation != "try_acquire":
-                assert limiter.try_acquire()
+                limiter.acquire(timeout=1)
             conn.execute("PRAGMA busy_timeout = 25")
             bucket_lock = limiter._sqlite_bucket_lock
             assert bucket_lock is not None
@@ -319,22 +361,22 @@ class TestRateLimiter:
                 reader.execute("BEGIN")
                 reader.execute("SELECT COUNT(*) FROM ratelimit_bucket_write").fetchone()
                 try:
-                    with pytest.raises(sqlite3.OperationalError) as caught:
-                        if operation == "try_acquire":
-                            limiter.try_acquire()
-                        elif operation == "leak":
-                            limiter._bucket.leak(int(time.time() * 1000) + 100_000)
-                        else:
+                    if operation == "try_acquire":
+                        assert not limiter.try_acquire()
+                    elif operation == "leak":
+                        assert limiter._bucket.leak(int(time.time() * 1000) + 100_000) == 0
+                    else:
+                        with pytest.raises(sqlite3.OperationalError) as caught:
                             limiter._bucket.flush()
-                    assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                        assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
                 finally:
                     reader.rollback()
             assert conn.in_transaction is False
             writer.execute("INSERT INTO ratelimit_bucket_write (name, item_timestamp) VALUES ('other', 0)")
             writer.commit()
 
-    @pytest.mark.parametrize("timeout", [None, 0])
-    def test_special_timeout_waits_for_mutex_then_grants(self, timeout: float | None) -> None:
+    @pytest.mark.timing_sensitive
+    def test_unbounded_acquire_waits_for_mutex_then_grants(self) -> None:
         from elspeth.core.rate_limit import RateLimiter
 
         with RateLimiter(name="special_timeout", requests_per_minute=60) as limiter:
@@ -353,7 +395,7 @@ class TestRateLimiter:
             timer.start()
             try:
                 started = time.monotonic()
-                limiter.acquire(timeout=timeout)
+                limiter.acquire()
                 assert time.monotonic() - started >= 0.04
             finally:
                 release.set()

@@ -1887,7 +1887,7 @@ _DURABLE_EXPORT_PARITY_SCHEMA: tuple[tuple[str, tuple[str, ...], tuple[str, ...]
     (
         "run",
         ("run_id",),
-        ("status", "canonical_version", "config_hash", "settings", "reproducibility_grade"),
+        ("status", "canonical_version", "config_hash", "settings", "rate_limit_policy", "reproducibility_grade"),
     ),
     (
         "node",
@@ -1930,6 +1930,9 @@ _DURABLE_EXPORT_PARITY_SCHEMA: tuple[tuple[str, tuple[str, ...], tuple[str, ...]
             "call_index",
             "call_type",
             "status",
+            # Compare measured values for this run only. Wall time varies across runs.
+            "latency_ms",
+            "limiter_wait_ms",
             "request_hash",
             "response_hash",
             "approved_prompt_artifact_hash",
@@ -2261,7 +2264,15 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
     }
     records: list[dict[str, Any]] = [dict(export_config), dict(auth_coverage)]
     with db.connection() as connection:
-        run_fields = ("run_id", "status", "canonical_version", "config_hash", "settings_json", "reproducibility_grade")
+        run_fields = (
+            "run_id",
+            "status",
+            "canonical_version",
+            "config_hash",
+            "settings_json",
+            "rate_limit_policy_json",
+            "reproducibility_grade",
+        )
         run_rows = fetch(runs_table, run_fields)
         if len(run_rows) != 1:
             raise AssertionError(f"DAG corpus durable run integrity: expected one run, got {len(run_rows)}")
@@ -2274,6 +2285,7 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
                 "canonical_version": run_row["canonical_version"],
                 "config_hash": run_row["config_hash"],
                 "settings": decode_json(run_row["settings_json"], label="run.settings_json"),
+                "rate_limit_policy": decode_json(run_row["rate_limit_policy_json"], label="run.rate_limit_policy_json"),
                 "reproducibility_grade": run_row["reproducibility_grade"],
             }
         )
@@ -2356,6 +2368,8 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
             "call_index",
             "call_type",
             "status",
+            "latency_ms",
+            "limiter_wait_ms",
             "request_hash",
             "response_hash",
             "approved_prompt_artifact_hash",

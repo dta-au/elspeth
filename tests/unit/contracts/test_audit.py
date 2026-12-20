@@ -45,6 +45,7 @@ from elspeth.contracts import (
 from elspeth.contracts import audit as audit_contracts
 from elspeth.contracts.audit import validate_token_outcome_persisted_fields
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 
 
 class TestAuditEnumValidation:
@@ -58,6 +59,7 @@ class TestAuditEnumValidation:
                 started_at=datetime.now(UTC),
                 config_hash="a" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="1.0",
                 status=None,  # type: ignore[arg-type]
             )
@@ -69,6 +71,7 @@ class TestAuditEnumValidation:
             started_at=datetime.now(UTC),
             config_hash="a" * 64,
             settings_json="{}",
+            rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version="1.0",
             status=RunStatus.RUNNING,
             reproducibility_grade=None,
@@ -86,6 +89,7 @@ class TestAuditEnumValidation:
                 started_at=datetime.now(UTC),
                 config_hash="a" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="1.0",
                 status=RunStatus.COMPLETED,
                 seeded_from_cache=True,
@@ -1406,6 +1410,7 @@ class TestHashFields:
             started_at=datetime.now(UTC),
             config_hash=self.VALID_SHA256_REAL,
             settings_json="{}",
+            rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version="1.0",
             status=RunStatus.RUNNING,
         )
@@ -1552,6 +1557,7 @@ class TestRequiredFieldValidation:
                 started_at=datetime.now(UTC),
                 config_hash="a" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="1.0",
                 status=RunStatus.RUNNING,
             )
@@ -1564,6 +1570,7 @@ class TestRequiredFieldValidation:
                 # started_at missing
                 config_hash="a" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="1.0",
                 status=RunStatus.RUNNING,
             )
@@ -1576,6 +1583,7 @@ class TestRequiredFieldValidation:
                 started_at=datetime.now(UTC),
                 config_hash="a" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="1.0",
                 # status missing
             )
@@ -1768,6 +1776,7 @@ class TestPropertyBasedAuditContracts:
             started_at=datetime.now(UTC),
             config_hash=config_hash,
             settings_json=settings_json,
+            rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version=canonical_version,
             status=RunStatus.RUNNING,
         )

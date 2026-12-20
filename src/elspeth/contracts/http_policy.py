@@ -14,6 +14,7 @@ class HTTPAuditPolicy(Enum):
 HTTPFailureCode = Literal[
     "transport_failed",
     "deadline_exceeded",
+    "limiter_wait_exceeded",
     "response_too_large",
     "invalid_encoding",
     "invalid_json",

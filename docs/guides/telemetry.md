@@ -110,13 +110,13 @@ telemetry:
 
 **Example output (pretty format):**
 ```
-[2026-01-30T10:15:30.123456] RunStarted: run-abc123 (config_hash=def456, source_plugin=csv)
+[2026-01-30T10:15:30.123456] RunStarted: run-abc123 (config_hash=def456, rate_limit_policy=RateLimitSummary(enabled=True, default_requests_per_minute=60, default_limiter_wait_seconds=None, service_count=0, services=(), truncated=False), source_plugin=csv)
 [2026-01-30T10:15:30.234567] RowCreated: run-abc123 (row_id=row-001, token_id=tok-001)
 ```
 
 **Example output (json format):**
 ```json
-{"event_type": "RunStarted", "timestamp": "2026-01-30T10:15:30.123456", "run_id": "run-abc123", "config_hash": "def456", "source_plugin": "csv"}
+{"event_type": "RunStarted", "timestamp": "2026-01-30T10:15:30.123456", "run_id": "run-abc123", "config_hash": "def456", "source_plugin": "csv", "rate_limit_policy": {"enabled": true, "default_requests_per_minute": 60, "default_limiter_wait_seconds": null, "service_count": 0, "services": [], "truncated": false}}
 ```
 
 ### OTLP Exporter
@@ -490,11 +490,16 @@ These metrics are logged at pipeline shutdown and can be monitored via structure
 
 | Event | When Emitted | Key Fields |
 |-------|--------------|------------|
-| `RunStarted` | Pipeline begins | `config_hash`, `source_plugin` |
+| `RunStarted` | Pipeline begins | `config_hash`, `source_plugin`, `rate_limit_policy` |
 | `RunFinished` | Pipeline finishes | `status`, `row_count`, `duration_ms` |
 | `PhaseChanged` | Phase transition | `phase`, `action` |
 | `ResourceCleanupFailed` | Plugin resource cleanup fails | `component`, `resource`, `error_type`, `suppressed` |
 | `EngineSpanCompleted` | Engine span closes - `run` and `source` spans at `lifecycle`, the remaining span names at `rows` | `name`, `started_at`, `span_id`, `parent_span_id`, `status` |
+
+`rate_limit_policy` summarizes the defaults and configured services.
+If `truncated` is true, inspect `runs.rate_limit_policy_json` in Landscape
+for the full policy. The OTLP exporter uses separate `rate_limit_*`
+attributes, including `rate_limit_truncated`.
 
 ### Row-Level Events
 
@@ -510,4 +515,10 @@ These metrics are logged at pipeline shutdown and can be monitored via structure
 
 | Event | When Emitted | Key Fields |
 |-------|--------------|------------|
-| `ExternalCallCompleted` | LLM/HTTP/SQL call finishes | `call_type`, `provider`, `status`, `latency_ms`, `token_usage` |
+| `ExternalCallCompleted` | LLM/HTTP/SQL call finishes | `call_type`, `provider`, `status`, `latency_ms`, `limiter_wait_ms`, `token_usage` |
+
+`latency_ms` measures provider time. `limiter_wait_ms` measures time spent
+waiting for capacity, including a wait that ends in refusal. Unmeasured
+values are null. Zero is a measured value. The Web operator histograms
+`external_call.latency` and `external_call.limiter_wait` report seconds
+and omit unmeasured values.

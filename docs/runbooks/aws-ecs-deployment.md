@@ -1640,7 +1640,7 @@ approvals, not invented evidence:
   "rollback_doctor_task_definition": "",
   "previous_package_version": "",
   "schema_facts": {
-    "candidate": {"session_epoch": 81, "landscape_epoch": 51, "run_web_plugin_policy_present": true},
+    "candidate": {"session_epoch": 81, "landscape_epoch": 52, "run_web_plugin_policy_present": true},
     "previous": null,
     "structural_changes": "initial_create",
     "semantics_only_changes": "none",
@@ -1670,7 +1670,7 @@ v2 records/receipts do not satisfy the current v3 contract.
 
 The controller binds the record to the manifest, image digest, exact task
 and doctor definitions, candidate and previous package/image identities,
-session epoch 81, Landscape epoch 51 and `run_web_plugin_policy` presence,
+session epoch 81, Landscape epoch 52 and `run_web_plugin_policy` presence,
 change/reset facts, decision, two distinct approvals, and expiry. It
 stores only a sanitized receipt and document hash. Reopen and revalidate the
 raw record before init-capable doctor, ordinary doctor, candidate deploy, and
@@ -2571,9 +2571,13 @@ uses the task role.
 Publish the dashboard as version `elspeth-aws-operator-v1`. Every widget uses
 the exact service/environment/release/task-definition resource filters. Its
 panels cover run failures, run duration, external-call failures,
-external-call latency, existing non-sensitive LLM token and LLM cost totals,
+external-call latency, rate limiter wait, existing non-sensitive LLM token and LLM cost totals,
 composer/runtime failures, export failure and queue drop rate, stale export
 age, and missing sidecar signal.
+
+Compare `external_call.latency` with `external_call.limiter_wait` in seconds.
+Only the first measures provider time. A refusal before dispatch contributes
+to the wait histogram alone. Landscape records both measures in milliseconds.
 
 Create these alarms with an owner action and the matching Landscape workflow:
 
@@ -3361,7 +3365,7 @@ if test "$DEPLOYMENT_MODE" = upgrade; then
     .backward_compatible == false
     and .rollback_permitted == false
     and .schema_facts.previous.landscape_epoch == 29
-    and .schema_facts.candidate.landscape_epoch == 51
+    and .schema_facts.candidate.landscape_epoch == 52
   ' "$ROLLBACK_REFUSAL_RECEIPT" >/dev/null
   persist_sanitized_receipt "$ACTIVE_SCENARIO_ID" compatibility-record \
     "$COMPATIBILITY_RECORD_SHA256" "$ROLLBACK_REFUSAL_RECEIPT" >/dev/null

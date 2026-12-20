@@ -1809,11 +1809,18 @@ External call rate limits are engine configuration:
 
 ```yaml
 rate_limit:
-  calls_per_second: 10
-  burst: 20
+  default_requests_per_minute: 120
+  services:
+    openrouter:
+      limiter_wait_seconds: 10
 ```
 
-Plugins make calls; the engine throttles them.
+Use the registry's service limiter through the audited client. Here
+`openrouter` inherits the default rate and waits up to ten seconds for
+capacity. The provider timeout starts separately. If the client raises
+`LimiterWaitExceeded`, return a nonretryable `TransformResult.error` with
+the exception's `to_transform_error_reason()` so the executor can apply
+`on_error`. The refused request was never sent.
 
 ---
 

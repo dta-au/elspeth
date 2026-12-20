@@ -30,7 +30,7 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism, TransformResult, propagate_contract
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.emitted_option import EmittedToOutput
-from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, TransformErrorReason
 from elspeth.contracts.events import RAGRetrievalStatistics, TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -532,6 +532,9 @@ class RetrievalTransformBase(BaseTransform):
                 member_token=ctx.require_member_token(),
                 work_item=ctx.require_work_item(),
             )
+        except LimiterWaitExceeded as e:
+            self._quarantine_count += 1
+            return TransformResult.error(e.to_transform_error_reason(), retryable=False)
         except RetrievalError as e:
             if e.retryable:
                 raise  # Engine retry handles transient failures

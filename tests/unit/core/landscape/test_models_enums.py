@@ -9,6 +9,7 @@ from elspeth.contracts import (
     NodeType,
     Run,
 )
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 
 
 class TestModelEnumTier1Rejection:
@@ -79,6 +80,7 @@ class TestModelEnumTier1Rejection:
                 started_at=datetime.now(UTC),
                 config_hash="abc",
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="completed",  # type: ignore[arg-type]
             )

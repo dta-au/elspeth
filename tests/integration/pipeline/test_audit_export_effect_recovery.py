@@ -28,6 +28,7 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
@@ -186,6 +187,7 @@ def _insert_terminal_run(db: LandscapeDB, run_id: str = "run-export") -> None:
                 completed_at=_COMPLETED_AT,
                 config_hash="0" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="completed",
                 openrouter_catalog_sha256="1" * 64,
@@ -222,7 +224,7 @@ def _config(**overrides: object) -> LandscapeExportSettings:
         signer_key_id="UNSIGNED",
         exporter_version="landscape-exporter-auth-v2",
         compartment_id="test-compartment",
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         chunking_algorithm_version="record-framing-v1",
         total_record_limit=10_000,
         total_byte_limit=10 * 1024 * 1024,
@@ -1583,6 +1585,7 @@ def test_resume_audit_export_refuses_ineligible_runs(
                     completed_at=None,
                     config_hash="0" * 64,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="running",
                     openrouter_catalog_sha256="1" * 64,

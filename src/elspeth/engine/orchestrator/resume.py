@@ -50,6 +50,7 @@ from elspeth.contracts.errors import (
     OrchestrationInvariantError,
 )
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.runtime_val_manifest import build_runtime_val_manifest
 from elspeth.contracts.types import NodeID, SinkName
 from elspeth.core.canonical import canonical_json
@@ -487,6 +488,7 @@ class ResumeCoordinator:
         sink_flush: SinkFlushCoordinator,
         span_factory: SpanFactory,
         checkpoint_manager: CheckpointManager | None,
+        rate_limit_policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY,
     ) -> None:
         self._db = db
         self._events = events
@@ -496,6 +498,7 @@ class ResumeCoordinator:
         self._sink_flush = sink_flush
         self._span_factory = span_factory
         self._checkpoint_manager = checkpoint_manager
+        self._rate_limit_policy = rate_limit_policy
 
     def reconstruct_resume_state(
         self,
@@ -877,7 +880,7 @@ class ResumeCoordinator:
         # mutation. Check-then-act at THIS guard is therefore acceptable —
         # the leadership CAS is the arbiter (design §B.3).
         guarded_run_id = resume_point.checkpoint.run_id
-        run_status, status_check = check_run_status_resumable(self._db, guarded_run_id)
+        run_status, status_check = check_run_status_resumable(self._db, guarded_run_id, rate_limit_policy=self._rate_limit_policy)
         if not status_check.can_resume:
             assert status_check.reason is not None and status_check.cause is not None
             if status_check.cause is ResumeRefusalCause.NON_LIVE_RUN:
@@ -1274,7 +1277,7 @@ class ResumeCoordinator:
         settings: ElspethSettings | None = None,
         *,
         payload_store: PayloadStore,
-        shutdown_event: threading.Event | None = None,
+        shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None = None,
         source_snapshot_rows: tuple[tuple[str, NodeID, int, SourceRow], ...] = (),

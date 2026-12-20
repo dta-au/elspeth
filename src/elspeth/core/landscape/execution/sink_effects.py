@@ -9,7 +9,9 @@ from sqlalchemy import select
 
 from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, SinkEffectStream
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.sink_effect_timing import MemberCallTiming
 from elspeth.contracts.sink_effects import (
+    SinkEffectAttemptRefusal,
     SinkEffectAttemptRequest,
     SinkEffectAttemptResult,
     SinkEffectCommitResult,
@@ -203,7 +205,9 @@ class SinkEffectRepository:
     def get_attempts(self, effect_id: str) -> tuple[SinkEffectAttempt, ...]:
         return self._lifecycle.get_attempts(effect_id)
 
-    def record_attempt_result(self, result: SinkEffectAttemptResult, *, coordination_token: CoordinationToken) -> SinkEffectAttempt:
+    def record_attempt_result(
+        self, result: SinkEffectAttemptResult | SinkEffectAttemptRefusal, *, coordination_token: CoordinationToken
+    ) -> SinkEffectAttempt:
         return self._lifecycle.record_attempt_result(result, coordination_token=coordination_token)
 
     def complete_member_result(
@@ -224,6 +228,7 @@ class SinkEffectRepository:
         coordination_token: CoordinationToken,
         cause: SinkEffectResponseLostCause = SinkEffectResponseLostCause.UNRECORDED,
         refusal_type: str | None = None,
+        member_timing: MemberCallTiming | None = None,
     ) -> SinkEffectAttempt:
         return self._lifecycle.mark_response_lost(
             attempt_id,
@@ -231,6 +236,7 @@ class SinkEffectRepository:
             coordination_token=coordination_token,
             cause=cause,
             refusal_type=refusal_type,
+            member_timing=member_timing,
         )
 
     def finalize(self, request: SinkEffectFinalizeRequest, *, coordination_token: CoordinationToken) -> SinkEffectFinalizationResult:

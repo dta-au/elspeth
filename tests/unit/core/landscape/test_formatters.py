@@ -708,8 +708,16 @@ class TestLineageTextFormatter:
         assert "Terminal:" not in text
         assert "Sink: output" in text
 
-    def test_formats_missing_latency_as_na(self) -> None:
-        """Missing call latency should render as N/A."""
+    @pytest.mark.parametrize(
+        ("latency", "wait", "expected"),
+        [
+            (None, 42.0, "provider N/A, limiter wait 42.0ms"),
+            (0.0, None, "provider 0.0ms, limiter wait N/A"),
+            (15.25, 0.0, "provider 15.2ms, limiter wait 0.0ms"),
+        ],
+    )
+    def test_formats_provider_latency_and_limiter_wait(self, latency: float | None, wait: float | None, expected: str) -> None:
+        """Missing durations and measured zeroes are independent on each call."""
         from elspeth.contracts import Call, CallStatus, CallType, RowLineage, Token
         from elspeth.core.landscape.formatters import LineageTextFormatter
         from elspeth.core.landscape.lineage import LineageResult
@@ -740,7 +748,8 @@ class TestLineageTextFormatter:
                     status=CallStatus.SUCCESS,
                     request_hash="req-hash",
                     created_at=now,
-                    latency_ms=None,
+                    latency_ms=latency,
+                    limiter_wait_ms=wait,
                 ),
             ),
             parent_tokens=(),
@@ -749,7 +758,7 @@ class TestLineageTextFormatter:
         formatter = LineageTextFormatter()
         text = formatter.format(result)
 
-        assert "http: success (N/A)" in text
+        assert f"http: success ({expected})" in text
 
     def test_formats_none_gracefully(self) -> None:
         """Returns message for None result."""
@@ -908,7 +917,7 @@ class TestLineageTextFormatter:
         assert "[2] transform-1: completed" in text
         assert "[3] copy edge=edge-1 group=group-1 reason_hash=reason-hash" in text
         assert "claim_ready work_item=work-1 node=transform-1 from=ready to=leased attempt=1 owner=worker-1 caller=leader-1" in text
-        assert "http: success (7.2ms)" in text
+        assert "http: success (provider 7.2ms, limiter wait N/A)" in text
         assert "[fixed] missing field" in text
         assert "[transform-1] fail-sink" in text
         assert "tok-parent" in text

@@ -22,6 +22,7 @@ from tests.fixtures.mock_audit import mock_item_audit_authority
 from elspeth.contracts import CallStatus
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.plugins.transforms.aws.textract_client import (
     TextractInlineClient,
@@ -58,7 +59,7 @@ class FakeLimiter:
 
     def acquire(self, weight: int = 1, timeout: float | None = None) -> None:
         assert weight == 1
-        assert timeout == 30.0
+        assert timeout is None
         self.acquisitions += 1
 
 
@@ -145,22 +146,26 @@ def _analyze(client: TextractInlineClient, **overrides: Any):
 
 def test_limiter_refusal_is_audited_without_analyze_send(monkeypatch: pytest.MonkeyPatch) -> None:
     sdk = FakeSyncSDK()
-    client, recorder, _events, limiter = _client(sdk)
+    client, recorder, events, limiter = _client(sdk)
     waits: list[float | None] = []
 
     def refuse(weight: int = 1, timeout: float | None = None) -> None:
         waits.append(timeout)
-        raise TimeoutError("no permit")
+        raise LimiterWaitExceeded("aws_textract_inline_analysis", 1.25)
 
     monkeypatch.setattr(limiter, "acquire", refuse)
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(LimiterWaitExceeded) as caught:
         _analyze(client)
-    assert type(caught.value).__name__ == "TextractRateLimitTimeout"
-    assert waits == [30.0]
+    assert caught.value.retryable is False
+    assert waits == [None]
     assert sdk.analyze_requests == []
     assert len(recorder.calls) == 1
-    assert recorder.calls[0]["error"].to_dict()["wait_budget_seconds"] == 30.0
-    assert recorder.calls[0]["error"].to_dict()["request_sent"] is False
+    call = recorder.calls[0]
+    assert call["status"] is CallStatus.ERROR
+    assert call["error"].to_dict() == caught.value.to_audit_dict()
+    assert call["response_data"].to_dict() == {"operation": "analyze_document", "status": "rate_limiter_refusal", "attempts": 0}
+    assert call["latency_ms"] is events[0].latency_ms is None
+    assert call["limiter_wait_ms"] == events[0].limiter_wait_ms >= 0.0
 
 
 def test_analyze_records_before_telemetry_and_returns_frozen_semantic_response() -> None:

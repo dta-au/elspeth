@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from ipaddress import IPv4Network, IPv6Network
+from string import printable
 from typing import Final
+from urllib.parse import quote
 
 import httpx
 
@@ -27,6 +29,16 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
 )
 
 _MAX_DISCOVERED_URL_BYTES = 8192
+
+
+def validate_row_url_syntax(url: str) -> None:
+    """Check the row's original spelling before any URL normalization or dispatch."""
+    try:
+        # Escape only non-ASCII text for the grammar check. In particular a
+        # bare space or backslash must stay visible even in a Unicode URL.
+        parse_uri_reference(url if url.isascii() else quote(url, safe=printable))
+    except ValueError:
+        raise SSRFBlockedError("Malformed HTTP row URL", kind="malformed_url") from None
 
 
 def parse_html_reference(href: str) -> UriReference:

@@ -18,6 +18,7 @@ import pytest
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 
 runner = CliRunner()
 
@@ -109,6 +110,7 @@ def _make_landscape_db_with_run(
                     completed_at=_COMPLETED_AT if run_status != "running" else None,
                     config_hash="0" * 64,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status=run_status,
                     export_status=export_status,

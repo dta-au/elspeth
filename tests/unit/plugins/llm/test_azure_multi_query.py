@@ -21,6 +21,7 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.transforms.llm.provider import FinishReason, LLMAuditParent, LLMQueryResult
 from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.testing import make_pipeline_row
@@ -176,6 +177,7 @@ def _make_provider(
             audit_parent: LLMAuditParent,
             response_format: dict[str, Any] | None = None,
             completion_check: CompletionCheck | None = None,
+            timing: CallTiming | None = None,
         ) -> LLMQueryResult:
             return LLMQueryResult(
                 content='{"score": 85, "rationale": "Good"}',
@@ -189,7 +191,15 @@ def _make_provider(
         cycle = itertools.cycle(responses)
 
         def execute_from_list(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             if responses == ["not json"]:
                 assert provider.execute_query.call_count <= 12, "four queries exceeded three attempts each"
@@ -269,7 +279,15 @@ class TestSingleQueryProcessing:
         captured_messages: list[list[ChatMessage]] = []
 
         def capture_execute(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             captured_messages.append(messages)
             return LLMQueryResult(
@@ -610,7 +628,15 @@ class TestRowProcessingWithPipelining:
         call_count = [0]
 
         def fail_on_fourth(
-            messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None, completion_check=None
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
         ):
             call_count[0] += 1
             assert call_count[0] <= 6, "the fourth query exceeded three attempts"

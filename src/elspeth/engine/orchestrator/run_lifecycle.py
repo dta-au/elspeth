@@ -47,8 +47,10 @@ from elspeth.contracts.events import (
     PhaseCompleted,
     PhaseStarted,
     PipelinePhase,
+    RateLimitSummary,
     RunStarted,
 )
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.ids import generate_id
@@ -133,7 +135,7 @@ class ExecuteRun(Protocol):
         *,
         admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
-        shutdown_event: threading.Event | None = None,
+        shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None = None,
         before_plugin_effects: Callable[[], None] | None = None,
@@ -152,6 +154,7 @@ class RunLifecycleCoordinator:
         checkpoints: CheckpointCoordinator,
         span_factory: SpanFactory,
         canonical_version: str,
+        rate_limit_policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY,
         issued_runs: Mapping[int, AdmittedRun] | None = None,
     ) -> None:
         self._issued_runs = issued_runs if issued_runs is not None else {}
@@ -161,6 +164,7 @@ class RunLifecycleCoordinator:
         self._checkpoints = checkpoints
         self._span_factory = span_factory
         self._canonical_version = canonical_version
+        self._rate_limit_policy = rate_limit_policy
 
     def initialize_database_phase(
         self,
@@ -232,6 +236,7 @@ class RunLifecycleCoordinator:
             replay_from_run_id = config.config["replay_from"] if "replay_from" in config.config else None
             run = factory.run_lifecycle.begin_run(
                 config=config.config,
+                rate_limit_policy=self._rate_limit_policy,
                 run_mode=RunMode(configured_mode),
                 replay_from_run_id=replay_from_run_id,
                 canonical_version=self._canonical_version,
@@ -279,14 +284,15 @@ class RunLifecycleCoordinator:
             # Until the caller receives the token this phase owns the seat.
             try:
                 self._record_deferred_secret_resolutions(factory, secret_resolutions, coordination_token=coordination_token)
-                self._ceremony.emit_telemetry(
-                    RunStarted(
-                        timestamp=run.started_at,
-                        run_id=run.run_id,
-                        config_hash=run.config_hash,
-                        source_plugin=first_source.name,
-                    )
+                started = RunStarted(
+                    timestamp=run.started_at,
+                    run_id=run.run_id,
+                    config_hash=run.config_hash,
+                    source_plugin=first_source.name,
+                    rate_limit_policy=RateLimitSummary.from_policy(self._rate_limit_policy),
                 )
+                self._ceremony.emit_telemetry(started)
+                self._events.emit(started)
                 self._events.emit(PhaseCompleted(phase=PipelinePhase.DATABASE, duration_seconds=time.perf_counter() - phase_start))
             except BaseException:
                 finalization = RunFinalization()

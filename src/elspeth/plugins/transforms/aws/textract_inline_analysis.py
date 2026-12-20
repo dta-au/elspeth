@@ -31,7 +31,7 @@ from elspeth.contracts.binary_documents import (
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import AuditCharacteristic
-from elspeth.contracts.errors import FrameworkBugError, PluginRetryableError, TransformErrorCategory
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, PluginRetryableError, TransformErrorCategory
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
@@ -276,7 +276,7 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_inline_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:f052cfb36f886e61"
+    source_file_hash: str | None = "sha256:c5c81d0a7347f4b4"
     config_model = AWSTextractInlineAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -484,7 +484,6 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
                 region=self._region,
                 sdk_client=self._sdk_client,
                 max_response_bytes=self._max_result_bytes,
-                limiter_wait_seconds=self._request_timeout_seconds,
                 limiter=self._limiter,
                 token_id=token_id,
                 call_mode_session=ctx.call_mode_session,
@@ -599,6 +598,8 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
                 queries=self._query_requests,
                 max_blocks=self._max_blocks,
             )
+        except LimiterWaitExceeded as error:
+            return TransformResult.error(error.to_transform_error_reason(), retryable=False)
         except TextractServiceError as error:
             if error.retryable:
                 # The audited client has already recorded the failed call. The

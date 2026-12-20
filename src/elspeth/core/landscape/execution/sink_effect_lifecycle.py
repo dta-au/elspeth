@@ -11,12 +11,14 @@ from sqlalchemy import ColumnElement, Row, bindparam, func, select
 from sqlalchemy.engine import Connection
 
 from elspeth.contracts import CallStatus, CallType
-from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt
+from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, decode_call_error, validate_call_limiter_outcome
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.sink_effect_timing import MemberCallTiming
 from elspeth.contracts.sink_effects import (
     SinkEffectAttemptAction,
+    SinkEffectAttemptRefusal,
     SinkEffectAttemptRequest,
     SinkEffectAttemptResult,
     SinkEffectAttemptState,
@@ -699,10 +701,15 @@ class SinkEffectLifecycle:
             ).fetchall()
         return tuple(self._attempt_loader.load(row) for row in rows)
 
-    def record_attempt_result(self, result: SinkEffectAttemptResult, *, coordination_token: CoordinationToken) -> SinkEffectAttempt:
-        if type(result) is not SinkEffectAttemptResult:
-            raise TypeError("result must be exact SinkEffectAttemptResult")
+    def record_attempt_result(
+        self, result: SinkEffectAttemptResult | SinkEffectAttemptRefusal, *, coordination_token: CoordinationToken
+    ) -> SinkEffectAttempt:
+        if type(result) not in (SinkEffectAttemptResult, SinkEffectAttemptRefusal):
+            raise TypeError("result must be exact SinkEffectAttemptResult or SinkEffectAttemptRefusal")
+        refused = type(result) is SinkEffectAttemptRefusal
+        state = SinkEffectAttemptState.ERROR if refused else SinkEffectAttemptState.RETURNED
         evidence_json = canonical_json(deep_thaw(result.evidence))
+        error_json = evidence_json if refused else None
         evidence_hash = sha256(evidence_json.encode("utf-8")).hexdigest()
         with fenced_leader_transaction(
             self._db.engine,
@@ -720,7 +727,7 @@ class SinkEffectLifecycle:
             attempt = self._lock_attempt(conn, result.attempt_id)
             if result.member_scoped != (attempt.member_ordinal is not None):
                 raise LandscapeRecordError("attempt result scope disagrees with locked attempt")
-            if attempt.state == SinkEffectAttemptState.RETURNED.value:
+            if attempt.state == state.value:
                 if (
                     attempt.evidence_json == evidence_json
                     and attempt.evidence_hash == evidence_hash
@@ -732,9 +739,22 @@ class SinkEffectLifecycle:
                 raise LandscapeRecordError(f"attempt cannot return from state {attempt.state!r}")
             if effect.generation != attempt.generation:
                 raise LandscapeRecordError("attempt result has stale generation")
-            returned = decode_sink_effect_returned_result(SinkEffectAttemptAction(attempt.action), evidence_json)
-            if attempt.member_ordinal is None and (type(returned) is SinkEffectCommitResult or type(returned) is SinkEffectReconcileResult):
-                self._require_partition_within_members(conn, optimistic.effect_id, returned)
+            if refused:
+                if attempt.action == SinkEffectAttemptAction.INSPECT.value:
+                    raise LandscapeRecordError("A limiter refusal requires a member commit or reconciliation")
+            else:
+                returned = decode_sink_effect_returned_result(SinkEffectAttemptAction(attempt.action), evidence_json)
+                if type(returned) is SinkEffectCommitResult and attempt.member_ordinal is not None:
+                    # A diversion can be a valid sink result despite an unsent provider request.
+                    failure = returned.member_limiter_refusal(attempt.member_ordinal)
+                    if failure is not None:
+                        if result.member_timing is None:
+                            raise LandscapeRecordError("A limiter diversion requires member transport measurements")
+                        error_json = canonical_json(result.member_timing.admission_failure(failure))
+                if attempt.member_ordinal is None and (
+                    type(returned) is SinkEffectCommitResult or type(returned) is SinkEffectReconcileResult
+                ):
+                    self._require_partition_within_members(conn, optimistic.effect_id, returned)
             timestamp = now()
             conn.execute(
                 sink_effect_attempts_table.update()
@@ -743,7 +763,7 @@ class SinkEffectLifecycle:
                     sink_effect_attempts_table.c.state == SinkEffectAttemptState.INTENT.value,
                 )
                 .values(
-                    state=SinkEffectAttemptState.RETURNED.value,
+                    state=state.value,
                     evidence_json=evidence_json,
                     evidence_hash=evidence_hash,
                     completed_at=timestamp,
@@ -754,11 +774,12 @@ class SinkEffectLifecycle:
                 conn,
                 operation_id=operation.operation_id,
                 call_type=self._call_type(attempt.call_kind),
-                status=CallStatus.SUCCESS,
+                status=CallStatus.ERROR if error_json is not None else CallStatus.SUCCESS,
                 request_hash=attempt.request_hash,
-                response_hash=evidence_hash,
-                error_json=None,
-                latency_ms=result.latency_ms,
+                response_hash=None if error_json is not None else evidence_hash,
+                error_json=error_json,
+                latency_ms=result.latency_ms if result.member_timing is None else result.member_timing.latency_ms,
+                limiter_wait_ms=None if result.member_timing is None else result.member_timing.limiter_wait_ms,
             )
             winner = conn.execute(
                 select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == result.attempt_id)
@@ -941,10 +962,13 @@ class SinkEffectLifecycle:
         coordination_token: CoordinationToken,
         cause: SinkEffectResponseLostCause = SinkEffectResponseLostCause.UNRECORDED,
         refusal_type: str | None = None,
+        member_timing: MemberCallTiming | None = None,
     ) -> SinkEffectAttempt:
         _require_hash(attempt_id, "attempt_id")
         if recovery_lease is not None and type(recovery_lease) is not SinkEffectLease:
             raise TypeError("recovery_lease must be exact SinkEffectLease or None")
+        if member_timing is not None and type(member_timing) is not MemberCallTiming:
+            raise TypeError("member_timing must be exact MemberCallTiming or None")
         evidence = response_lost_evidence(cause, refusal_type)
         evidence_json = canonical_json(evidence)
         evidence_hash = sha256(evidence_json.encode("utf-8")).hexdigest()
@@ -981,7 +1005,17 @@ class SinkEffectLifecycle:
                 return self._attempt_loader.load(attempt)
             if attempt.state != SinkEffectAttemptState.INTENT.value:
                 raise LandscapeRecordError(f"attempt cannot become response-lost from state {attempt.state!r}")
-            latency_ms = max(0.0, (timestamp - _utc(attempt.started_at)).total_seconds() * 1_000)
+            if member_timing is not None and (attempt.member_ordinal is None or recovery_lease is not None):
+                raise LandscapeRecordError("Transport measurements require a current member attempt")
+            limiter_wait_ms = None if member_timing is None else member_timing.limiter_wait_ms
+            duration_ms = (timestamp - _utc(attempt.started_at)).total_seconds() * 1_000
+            latency_ms = max(0.0, duration_ms - (limiter_wait_ms if limiter_wait_ms is not None else 0.0))
+            call_latency_ms: float | None = latency_ms
+            if member_timing is not None:
+                call_latency_ms = member_timing.latency_ms
+            elif attempt.member_ordinal is not None and attempt.call_kind == CallType.HTTP.value:
+                # A recovered intent spans downtime. Only the lost worker could measure the send.
+                call_latency_ms = None
             conn.execute(
                 sink_effect_attempts_table.update()
                 .where(
@@ -1004,7 +1038,8 @@ class SinkEffectLifecycle:
                 request_hash=attempt.request_hash,
                 response_hash=None,
                 error_json=evidence_json,
-                latency_ms=latency_ms,
+                latency_ms=call_latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
             )
             winner = conn.execute(select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == attempt_id)).one()
             return self._attempt_loader.load(winner)
@@ -1093,8 +1128,18 @@ class SinkEffectLifecycle:
         request_hash: str,
         response_hash: str | None,
         error_json: str | None,
-        latency_ms: float,
+        latency_ms: float | None,
+        limiter_wait_ms: float | None,
     ) -> None:
+        validate_call_limiter_outcome(
+            call_type=call_type,
+            status=status,
+            error_data=decode_call_error(error_json),
+            latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
+            has_response=response_hash is not None,
+            has_provider_usage=False,
+        )
         current = conn.scalar(select(func.max(calls_table.c.call_index)).where(calls_table.c.operation_id == operation_id))
         call_index = 0 if current is None else int(current) + 1
         call_id = stable_hash({"call_index": call_index, "operation_id": operation_id, "schema": "sink-effect-call-v1"})
@@ -1113,6 +1158,7 @@ class SinkEffectLifecycle:
                 approved_prompt_artifact_hash=None,
                 error_json=error_json,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 created_at=now(),
             )
         )

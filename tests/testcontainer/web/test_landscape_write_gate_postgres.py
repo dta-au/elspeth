@@ -21,6 +21,7 @@ from sqlalchemy.exc import ProgrammingError
 from tests.fixtures.audit_hashing import fake_sha256
 
 from elspeth.contracts import NodeType
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import (
@@ -294,6 +295,7 @@ def test_postgres_scheduler_enqueue_and_accounting_projection_are_dialect_safe(
                     started_at=now,
                     config_hash=fake_sha256("config"),
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="running",
                     openrouter_catalog_sha256="0" * 64,
@@ -409,6 +411,7 @@ def test_postgres_group_loss_insert_is_dialect_safe(
                     started_at=now,
                     config_hash=fake_sha256("config"),
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="running",
                     openrouter_catalog_sha256="0" * 64,

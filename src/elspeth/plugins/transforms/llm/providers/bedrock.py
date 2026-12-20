@@ -59,7 +59,7 @@ from elspeth.plugins.transforms.llm.provider import (
 
 if TYPE_CHECKING:
     from elspeth.contracts.call_mode import CallModeSession
-    from elspeth.plugins.infrastructure.clients.base import TelemetryEmitCallback
+    from elspeth.plugins.infrastructure.clients.base import CallTiming, TelemetryEmitCallback
 
 __all__ = ["BedrockConfig", "BedrockCredentials", "BedrockLLMProvider"]
 
@@ -362,6 +362,7 @@ class BedrockLLMProvider:
         audit_parent: LLMAuditParent,
         response_format: dict[str, Any] | None = None,
         completion_check: CompletionCheck | None = None,
+        timing: CallTiming | None = None,
     ) -> LLMQueryResult:
         """Execute one Bedrock request through the authoritative audit client."""
         cache_key = audit_parent.cache_key
@@ -392,6 +393,7 @@ class BedrockLLMProvider:
                     max_tokens=max_tokens,
                     response_format=response_format,
                     completion_check=completion_check,
+                    timing=timing,
                     approved_prompt_artifact_hash=self._approved_prompt_artifact_hash,
                 )
             except LLMClientError as error:

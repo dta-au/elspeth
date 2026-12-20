@@ -42,6 +42,7 @@ from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence, decode_admission_decision
 from elspeth.contracts.preflight import PreflightResult
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.runtime_val_manifest import cached_frozen_runtime_val_manifest_json
@@ -304,6 +305,7 @@ class RunLifecycleRepository:
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
+        rate_limit_policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY,
         run_mode: RunMode = RunMode.LIVE,
         replay_from_run_id: str | None = None,
     ) -> Run:
@@ -311,6 +313,7 @@ class RunLifecycleRepository:
 
         Args:
             config: Resolved configuration dictionary
+            rate_limit_policy: Effective registry policy, independent of pipeline identity.
             canonical_version: Version of canonical hash algorithm
             run_id: Optional run ID (generated if not provided)
             reproducibility_grade: Optional grade (FULL_REPRODUCIBLE, etc.)
@@ -359,6 +362,8 @@ class RunLifecycleRepository:
             )
         if type(run_mode) is not RunMode:
             raise AuditIntegrityError("run_mode must be a RunMode")
+        if type(rate_limit_policy) is not RateLimitPolicy:
+            raise AuditIntegrityError("rate_limit_policy must be a RateLimitPolicy")
         if (run_mode is RunMode.LIVE) != (replay_from_run_id is None):
             raise AuditIntegrityError("live runs have no replay source; replay/verify runs require one")
         validate_run_attribution(initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type)
@@ -397,6 +402,7 @@ class RunLifecycleRepository:
             started_at=timestamp,
             config_hash=config_hash,
             settings_json=settings_json,
+            rate_limit_policy_json=rate_limit_policy.to_json(),
             canonical_version=canonical_version,
             status=status,
             run_mode=run_mode,
@@ -423,6 +429,7 @@ class RunLifecycleRepository:
                         conn,
                         run_start_permit,
                         config_hash=config_hash,
+                        rate_limit_policy_json=run.rate_limit_policy_json,
                         canonical_version=canonical_version,
                         openrouter_catalog_sha256=openrouter_catalog_sha256,
                         openrouter_catalog_source=openrouter_catalog_source,
@@ -441,6 +448,7 @@ class RunLifecycleRepository:
                         started_at=run.started_at,
                         config_hash=run.config_hash,
                         settings_json=run.settings_json,
+                        rate_limit_policy_json=run.rate_limit_policy_json,
                         canonical_version=run.canonical_version,
                         status=run.status.value,
                         run_mode=run.run_mode.value,
@@ -515,6 +523,7 @@ class RunLifecycleRepository:
                         conn,
                         run_start_permit,
                         config_hash=config_hash,
+                        rate_limit_policy_json=run.rate_limit_policy_json,
                         canonical_version=canonical_version,
                         openrouter_catalog_sha256=openrouter_catalog_sha256,
                         openrouter_catalog_source=openrouter_catalog_source,
@@ -540,6 +549,7 @@ class RunLifecycleRepository:
         binding: RunStartPermitBinding,
         *,
         config_hash: str,
+        rate_limit_policy_json: str,
         canonical_version: str,
         openrouter_catalog_sha256: str,
         openrouter_catalog_source: str,
@@ -568,6 +578,8 @@ class RunLifecycleRepository:
             openrouter_catalog_source,
         ):
             raise AuditIntegrityError("Permit retry changed immutable run configuration or catalog")
+        if row.rate_limit_policy_json != rate_limit_policy_json:
+            raise AuditIntegrityError("Permit retry changed rate limit policy")
         attribution = conn.execute(select(run_attributions_table).where(run_attributions_table.c.run_id == binding.run_id)).one_or_none()
         actual_attribution = (None, None) if attribution is None else (attribution.initiated_by_user_id, attribution.auth_provider_type)
         if actual_attribution != (initiated_by_user_id, auth_provider_type):
@@ -664,6 +676,7 @@ class RunLifecycleRepository:
                     conn,
                     binding,
                     config_hash=stable_hash(config),
+                    rate_limit_policy_json=header.rate_limit_policy_json,
                     canonical_version=canonical_version,
                     openrouter_catalog_sha256=openrouter_catalog_sha256,
                     openrouter_catalog_source=openrouter_catalog_source,
