@@ -57,7 +57,11 @@ def test_persistent_rate_limiter_connection_has_full_sync(tmp_path: Path, sqlite
     limiter = RateLimiter("sync_guard", 10, persistence_path=str(tmp_path / "limiter.db"))
     try:
         assert limiter._conn is not None
-        _check_full_sync_and_negative_control(sqlite_starts_at_normal_sync, limiter._conn)
+        # The bucket's cleanup thread starts transactions on this connection.
+        # SQLite permits changing synchronous only outside a transaction.
+        assert limiter._sqlite_bucket_lock is not None
+        with limiter._sqlite_bucket_lock:
+            _check_full_sync_and_negative_control(sqlite_starts_at_normal_sync, limiter._conn)
     finally:
         limiter.close()
 

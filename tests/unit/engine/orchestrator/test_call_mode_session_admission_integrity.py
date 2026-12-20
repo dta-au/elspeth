@@ -120,10 +120,14 @@ def test_error_archive_requires_retained_response_or_genuine_absence(state: Call
 
 @pytest.mark.parametrize("error_json", [None, "null", "[]", '"timeout"'])
 def test_preflight_requires_structured_error_envelope(error_json: str | None) -> None:
-    factory, call = _archive(status=CallStatus.ERROR, error_json=error_json)
+    factory, call = _archive(status=CallStatus.ERROR, error_json=canonical_json(_ERROR))
+    # Reconstruct on read so malformed JSON fails at the same boundary as
+    # persisted evidence. An absent envelope still reaches session preflight.
+    factory.query.get_all_calls_for_run.side_effect = lambda run_id: [replace(call, error_json=error_json)]
     factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.NEVER_STORED, data=None)
     with pytest.raises(AuditIntegrityError, match="error evidence"):
         _session(factory)
+    factory.query.get_all_calls_for_run.assert_called_once_with("source")
     factory.execution.find_call_for_current_parent.assert_not_called()
     factory.execution.record_verification_decision.assert_not_called()
     assert factory.query.get_all_calls_for_run.return_value == [call]
@@ -207,14 +211,13 @@ def test_replay_rechecks_response_retention_without_consuming_refused_call(statu
 def test_replay_rechecks_error_evidence_without_consuming_refused_call(error_json: str | None) -> None:
     factory, original = _archive(status=CallStatus.ERROR, error_json=canonical_json(_ERROR))
     session = _session(factory)
-    changed = replace(original, error_json=error_json)
-    factory.execution.find_call_for_current_parent.return_value = changed
+    factory.execution.find_call_for_current_parent.side_effect = lambda **kwargs: replace(original, error_json=error_json)
     with pytest.raises(AuditIntegrityError, match="error evidence"):
         _replay(session)
     with pytest.raises(AuditIntegrityError, match="unconsumed"):
         session.assert_complete()
     factory.execution.record_verification_decision.assert_not_called()
-    factory.execution.find_call_for_current_parent.return_value = original
+    factory.execution.find_call_for_current_parent.side_effect = None
     assert _replay(session).error_data == _ERROR
     session.assert_complete()
 
