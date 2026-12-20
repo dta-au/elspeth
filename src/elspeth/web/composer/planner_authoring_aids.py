@@ -401,8 +401,9 @@ _SOURCE_CUSTODY_RULES: Final[tuple[str, ...]] = (
     # said which slot it binds to; sims put it in blob_id (UUID-typed) and died.
     "A DISCOVERED operator file path (a blobs/<name> the session's discovery "
     "facts or blob metadata handed you) binds through source options.path, "
-    "copied verbatim. source.blob_id accepts ONLY the UUID a blob tool "
-    "returned this session — a path in blob_id is always rejected.",
+    "copied verbatim. A non-null source.blob_id must be a UUID returned "
+    "by a blob tool this session. A path in blob_id is always rejected.",
+    "For source.blob_id and source.inline_blob, null means absent. Two non-null bindings are ambiguous and rejected.",
     # Session 891b7b1e turn 2: the planner sent source: null intending
     # 'keep the existing source' and burned a repair turn on the rejection.
     "set_pipeline is a FULL replacement: source: null never means 'keep "
