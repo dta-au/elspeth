@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from functools import cache
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 from jsonschema import Draft202012Validator
 
-from elspeth.contracts import Determinism
+from elspeth.contracts import CallStatus, CallType, Determinism
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.config import load_bounded_pipeline_yaml
@@ -452,42 +454,38 @@ def test_document_intelligence_key_value_example_enables_the_required_analyze_fe
 
 
 def test_prompt_shield_both_documents_two_analyses_but_one_audited_http_call() -> None:
-    from tests.fixtures.factories import make_context
-
-    class _Response:
-        text = '{"userPromptAnalysis":{"attackDetected":false},"documentsAnalysis":[{"attackDetected":false}]}'
-
-        def raise_for_status(self) -> None:
-            return None
-
-    class _RecordingClient:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, Mapping[str, object]]] = []
-
-        def post(self, url: str, *, json: Mapping[str, object]) -> _Response:
-            self.calls.append((url, json))
-            return _Response()
-
-        def close(self) -> None:
-            return None
+    from tests.fixtures.factories import make_context, make_streaming_response, mock_http_stream
 
     reference = EXTERNAL_BY_NAME["azure_prompt_shield"]
     options = _runtime_options(reference)
     options["analysis_type"] = "both"
     with plugin_preflight_mode(True):
         transform = reference.plugin_cls(options)
-    client = _RecordingClient()
-    transform._http_clients["catalogue-state"] = client
+    ctx = make_context(state_id="catalogue-state")
+    response = make_streaming_response(
+        body=b'{"userPromptAnalysis":{"attackDetected":false},"documentsAnalysis":[{"attackDetected":false}]}',
+        headers={"Content-Type": "application/json"},
+    )
     try:
-        assert transform._analyze_prompt("retrieved text", "catalogue-state", ctx=make_context(state_id="catalogue-state")) == {
+        with mock_http_stream(response) as requests:
+            transform.on_start(ctx)
+            analysis = transform._analyze_prompt("retrieved text", "catalogue-state", ctx=ctx)
+        assert analysis == {
             "user_prompt_attack": False,
             "document_attack": False,
         }
-        assert len(client.calls) == 1
-        assert client.calls[0][1] == {
+        assert len(requests) == 1
+        assert requests[0].method == "POST"
+        assert json.loads(requests[0].content) == {
             "userPrompt": "retrieved text",
             "documents": ["retrieved text"],
         }
+        assert isinstance(ctx.landscape, Mock)
+        ctx.landscape.record_call.assert_called_once()
+        audit = ctx.landscape.record_call.call_args.kwargs
+        assert audit["state_id"] == "catalogue-state"
+        assert audit["call_type"] is CallType.HTTP
+        assert audit["status"] is CallStatus.SUCCESS
 
         guidance = (f"{reference.plugin_cls.usage_when_not_to_use} {_composer_hints('azure_prompt_shield')}").casefold()
         assert "two analyses" in guidance

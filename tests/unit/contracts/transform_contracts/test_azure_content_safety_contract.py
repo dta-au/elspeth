@@ -9,7 +9,6 @@ tests (name, schema, determinism) are now included in BatchTransformContractTest
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -17,8 +16,8 @@ from elspeth.plugins.infrastructure.batching.mixin import BatchTransformMixin
 from elspeth.plugins.transforms.azure.content_safety import AzureContentSafety
 
 from ._azure_batch_helpers import (
-    patch_httpx_client_with_default,
-    set_httpx_response,
+    AzureBatchResponse,
+    mock_azure_http,
     submit_and_collect_single_result,
 )
 from .test_batch_transform_protocol import BatchTransformContractTestBase, CollectingOutputPort
@@ -53,10 +52,8 @@ class TestAzureContentSafetyBatchContract(BatchTransformContractTestBase):
     """
 
     @pytest.fixture(autouse=True)
-    def mock_httpx_for_batch(self):
-        """Mock httpx.Client for all batch contract tests."""
-        with patch_httpx_client_with_default(_make_content_safety_response) as mock_client_class:
-            yield mock_client_class
+    def mock_httpx_for_batch(self, monkeypatch: pytest.MonkeyPatch) -> AzureBatchResponse:
+        return mock_azure_http(monkeypatch, _make_content_safety_response())
 
     @pytest.fixture
     def batch_transform(self) -> BatchTransformMixin:
@@ -83,11 +80,10 @@ class TestAzureContentSafetyBatchContract(BatchTransformContractTestBase):
         valid_input: dict[str, Any],
         mock_ctx_factory: Any,
         output_port: CollectingOutputPort,
-        mock_httpx_for_batch: MagicMock,
+        mock_httpx_for_batch: AzureBatchResponse,
     ) -> None:
         """Contract: threshold comparison is strictly greater-than, not greater-or-equal."""
-        set_httpx_response(
-            mock_httpx_for_batch,
+        mock_httpx_for_batch.set_response(
             _make_content_safety_response(hate=2, violence=2, sexual=2, self_harm=2),
         )
 
@@ -108,11 +104,10 @@ class TestAzureContentSafetyBatchContract(BatchTransformContractTestBase):
         valid_input: dict[str, Any],
         mock_ctx_factory: Any,
         output_port: CollectingOutputPort,
-        mock_httpx_for_batch: MagicMock,
+        mock_httpx_for_batch: AzureBatchResponse,
     ) -> None:
         """Contract: below-threshold content passes through unchanged."""
-        set_httpx_response(
-            mock_httpx_for_batch,
+        mock_httpx_for_batch.set_response(
             _make_content_safety_response(hate=1, violence=1, sexual=1, self_harm=1),
         )
 
@@ -133,11 +128,10 @@ class TestAzureContentSafetyBatchContract(BatchTransformContractTestBase):
         valid_input: dict[str, Any],
         mock_ctx_factory: Any,
         output_port: CollectingOutputPort,
-        mock_httpx_for_batch: MagicMock,
+        mock_httpx_for_batch: AzureBatchResponse,
     ) -> None:
         """Contract: harmful content produces a structured error for on_error routing."""
-        set_httpx_response(
-            mock_httpx_for_batch,
+        mock_httpx_for_batch.set_response(
             _make_content_safety_response(hate=3, violence=1, sexual=0, self_harm=0),
         )
 
@@ -166,11 +160,10 @@ class TestAzureContentSafetyBatchContract(BatchTransformContractTestBase):
         valid_input: dict[str, Any],
         mock_ctx_factory: Any,
         output_port: CollectingOutputPort,
-        mock_httpx_for_batch: MagicMock,
+        mock_httpx_for_batch: AzureBatchResponse,
     ) -> None:
         """Contract: non-capacity HTTP failures route to on_error, not success."""
-        set_httpx_response(
-            mock_httpx_for_batch,
+        mock_httpx_for_batch.set_response(
             {"error": {"message": "azure rejected request"}},
             status_code=status_code,
         )
@@ -195,11 +188,10 @@ class TestAzureContentSafetyBatchContract(BatchTransformContractTestBase):
         valid_input: dict[str, Any],
         mock_ctx_factory: Any,
         output_port: CollectingOutputPort,
-        mock_httpx_for_batch: MagicMock,
+        mock_httpx_for_batch: AzureBatchResponse,
     ) -> None:
         """Contract: category taxonomy drift cannot silently pass content."""
-        set_httpx_response(
-            mock_httpx_for_batch,
+        mock_httpx_for_batch.set_response(
             {
                 "categoriesAnalysis": [
                     {"category": "Hate", "severity": 0},
@@ -231,11 +223,10 @@ class TestAzureContentSafetyBatchContract(BatchTransformContractTestBase):
         valid_input: dict[str, Any],
         mock_ctx_factory: Any,
         output_port: CollectingOutputPort,
-        mock_httpx_for_batch: MagicMock,
+        mock_httpx_for_batch: AzureBatchResponse,
     ) -> None:
         """Contract: absent categories fail closed instead of defaulting to safe."""
-        set_httpx_response(
-            mock_httpx_for_batch,
+        mock_httpx_for_batch.set_response(
             {
                 "categoriesAnalysis": [
                     {"category": "Hate", "severity": 0},
