@@ -955,7 +955,7 @@ def test_release_image_bakes_the_reviewed_rds_trust_root() -> None:
     assert "!deploy/aws-ecs/trust/global-bundle.pem" in dockerignore
     assert "COPY deploy/aws-ecs/trust/global-bundle.pem " in dockerfile
     assert "/runtime-root/etc/elspeth/rds/global-bundle.pem" in dockerfile
-    assert "chmod 0444" in dockerfile
+    assert "find /runtime-root/etc/elspeth -type f -exec chmod 0444 {} +" in dockerfile
     assert RDS_BUNDLE_SHA256 in dockerfile
     assert "chown -R 0:0 /runtime-root/etc/elspeth" in dockerfile
     assert "find /runtime-root/etc/elspeth -type d -exec chmod 0755 {} +" in dockerfile
@@ -978,7 +978,48 @@ def test_release_workflow_verifies_trust_root_under_read_only_rootfs() -> None:
         assert "rds-ca-rsa2048-g1" in script
         assert "deploy/aws-ecs/trust/global-bundle.pem.sha256" in script
         assert "verify_aws_rds_trust_bundle" in script
-        assert "docker run --rm --read-only" in script
-        assert "stat -c" in script
-        assert "0:0:444" in script
+        # Pin the trust root's own lines: a bare 'docker run --read-only', 'stat'
+        # or '0:0:444' could be met by other image checks in the workflow, such
+        # as the licence-text check.
+        assert 'docker run --rm --read-only --entrypoint python "$image" -c' in script
+        assert 'docker run --rm --read-only --entrypoint /bin/sh "$image" -c' in script
+        for path in ("/etc/elspeth/rds/global-bundle.pem", "/etc/elspeth/rds/global-bundle.pem.sha256"):
+            assert f'test "$(stat -c "%u:%g:%a" {path})" = "0:0:444"' in script
         assert "sha256sum -c global-bundle.pem.sha256" in script
+
+
+# Each release image's licence check is a step of its own whose whole run is
+# the call, so nothing in the step's shell can pass the check over. What this
+# claims, and no more: each such step runs the script unconditionally, and its
+# failure fails the job. An edit that sets out to defeat the wiring is for
+# code review, as for any workflow.
+LICENCE_CHECK_SCRIPT = REPO_ROOT / "scripts" / "cicd" / "check_shipped_licences.sh"
+LICENCE_CHECK_STEPS = [
+    (
+        "build-push",
+        "Check shipped licence texts in the lean image",
+        'bash scripts/cicd/check_shipped_licences.sh "$LEAN_IMAGE"',
+    ),
+    (
+        "smoke-test",
+        "Check shipped licence texts in the published images",
+        'bash scripts/cicd/check_shipped_licences.sh "$GHCR_IMAGE" "$ACR_IMAGE"',
+    ),
+]
+
+
+@pytest.mark.parametrize(("job_name", "step_name", "call"), LICENCE_CHECK_STEPS)
+def test_release_image_licence_step_is_the_whole_call(job_name: str, step_name: str, call: str) -> None:
+    assert LICENCE_CHECK_SCRIPT.is_file()
+    job = _job(job_name)
+    step = _step(job, step_name)
+    run = step.get("run", "")
+    # Exactly the call: a plain scalar, or a block scalar with its one newline.
+    assert isinstance(run, str) and run in (call, call + "\n")
+    # Only a name and the call: any other key (if, continue-on-error, shell,
+    # env, working-directory, ...) could change what runs or what a failure does.
+    assert set(step) == {"name", "run"}
+    # Nor may the job or the workflow ignore the failure or change the shell.
+    assert "continue-on-error" not in job
+    assert "shell" not in job.get("defaults", {}).get("run", {})
+    assert "shell" not in _workflow().get("defaults", {}).get("run", {})
