@@ -3709,6 +3709,89 @@ describe("ChatPanel jump-to-latest pill (elspeth-4ad68a3769)", () => {
     expect(scroll.scrollTop).toBe(300);
   });
 
+  function renderPanelTrackingComposition() {
+    // Like the real hook, read the turn-in-progress flag from the store.
+    (useComposer as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      isComposing: useSessionStore((s) => s.isComposing),
+      sendMessage: vi.fn(),
+      retryMessage: vi.fn(),
+      compositionState: null,
+      error: null,
+    }));
+    return renderScrolledUpPanel();
+  }
+
+  it.each([
+    { change: "message", top: 560, follows: false },
+    { change: "message", top: 561, follows: true },
+    { change: "message", top: 600, follows: true },
+    { change: "composer resize", top: 300, follows: false },
+    { change: "composer resize", top: 600, follows: true },
+    { change: "viewport expansion", top: 500, follows: true },
+  ])("checks the reader's position when a $change beats the scroll event (scrollTop=$top)", ({
+    change, top, follows,
+  }) => {
+    const { scroll } = renderPanelTrackingComposition();
+    fireEvent.click(screen.getByRole("button", { name: "Scroll to bottom" }));
+    // jsdom does not clamp scrollTop to the last visible page as a browser does.
+    scroll.scrollTop = 600;
+    fireEvent.scroll(scroll);
+    expect(screen.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
+
+    // The browser has moved the viewport, but its scroll event is still queued.
+    scroll.scrollTop = top;
+    if (change === "message") {
+      vi.spyOn(scroll, "scrollHeight", "get").mockReturnValue(1400);
+      act(() => useSessionStore.setState(({ messages }) => ({
+        messages: [...messages, message("user-2", "user", "Check the pipeline")],
+      })));
+    } else {
+      // A taller viewport clamps the offset to the new end without user input.
+      vi.spyOn(scroll, "clientHeight", "get").mockReturnValue(change === "viewport expansion" ? 500 : 250);
+      act(() => useSessionStore.setState({ isComposing: true }));
+    }
+
+    if (follows) {
+      expect(scrollTo).toHaveBeenCalledWith({ top: scroll.scrollHeight, behavior: "smooth" });
+      expect(screen.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+    } else {
+      expect(scroll.scrollTop).toBe(top);
+      expect(scrollTo).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Scroll to bottom" })).toBeInTheDocument();
+      fireEvent.scroll(scroll);
+      expect(scroll.scrollTop).toBe(top);
+    }
+  });
+
+  it("preserves an upward move before the first scroll event after a session jump", () => {
+    const { scroll } = renderScrolledUpPanel();
+    const firstMessage = { ...message("user-2", "user", "Check the pipeline"), session_id: "session-2" };
+    act(() => useSessionStore.setState({
+      activeSessionId: "session-2",
+      sessions: [session, { ...session, id: "session-2" }],
+      messages: [firstMessage],
+    }));
+    expect(scroll.scrollTop).toBe(scroll.scrollHeight);
+    scroll.scrollTop = 300;
+    act(() => useSessionStore.setState({
+      messages: [firstMessage, { ...message("assistant-2", "assistant", "Done."), session_id: "session-2" }],
+    }));
+
+    expect(scroll.scrollTop).toBe(300);
+    expect(screen.getByRole("button", { name: "Scroll to bottom" })).toBeInTheDocument();
+  });
+
+  it("follows the first message even if the empty introduction moved while composing", () => {
+    const { scroll } = renderPanelTrackingComposition();
+    act(() => useSessionStore.setState({ messages: [], isComposing: true }));
+    scroll.scrollTop = 300;
+    act(() => useSessionStore.setState({ messages: [message("user-2", "user", "Check the pipeline")] }));
+
+    expect(scroll.scrollTop).toBe(scroll.scrollHeight);
+    expect(screen.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+  });
+
   it("follows instantly when switching from a scrolled-up transcript to a loaded one", () => {
     const { scroll } = renderScrolledUpPanel();
     expect(screen.getByRole("button", { name: "Scroll to bottom" })).toBeInTheDocument();
@@ -3770,15 +3853,7 @@ describe("ChatPanel jump-to-latest pill (elspeth-4ad68a3769)", () => {
   });
 
   it("follows instantly when a switched-to session with a turn in progress loads its messages", () => {
-    // Like the real hook, read the turn-in-progress flag from the store, so a store update reaches the panel.
-    (useComposer as ReturnType<typeof vi.fn>).mockImplementation(() => ({
-      sendMessage: vi.fn(),
-      retryMessage: vi.fn(),
-      isComposing: useSessionStore((s) => s.isComposing),
-      compositionState: null,
-      error: null,
-    }));
-    const { scroll } = renderScrolledUpPanel();
+    const { scroll } = renderPanelTrackingComposition();
     const scrollTo = vi.spyOn(scroll, "scrollTo");
 
     // The store publishes the switch, an empty transcript and the turn in progress in one update, then the messages.

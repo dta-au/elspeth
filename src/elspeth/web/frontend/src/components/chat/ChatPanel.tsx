@@ -68,6 +68,15 @@ import type {
   ToolCall,
 } from "@/types/api";
 
+const FOLLOW_THRESHOLD_PX = 40;
+
+function transcriptPosition(container: HTMLElement) {
+  return {
+    top: container.scrollTop,
+    end: container.scrollHeight - container.clientHeight,
+  };
+}
+
 function isTerminalComposerPhase(
   phase: string | null | undefined,
 ): boolean {
@@ -333,6 +342,7 @@ export function ChatPanelContent({
   } = composer;
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const lastFollowPositionRef = useRef<ReturnType<typeof transcriptPosition> | null>(null);
   const previousScrollSessionIdRef = useRef(activeSessionId);
   const instantFollowPendingRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -431,7 +441,9 @@ export function ChatPanelContent({
       top: container.scrollHeight,
       behavior,
     });
-  }, []);
+    // A smooth scroll can still be at its starting position.
+    lastFollowPositionRef.current = messages.length > 0 ? transcriptPosition(container) : null;
+  }, [messages.length]);
 
   function scrollToBottom() {
     scrollTranscriptToEnd(preferredScrollBehavior());
@@ -442,10 +454,9 @@ export function ChatPanelContent({
   function handleScroll() {
     const container = scrollContainerRef.current;
     if (!container || messages.length === 0) return;
-    const threshold = 40; // pixels from bottom
-    const atBottom =
-      container.scrollHeight - container.scrollTop - container.clientHeight <
-      threshold;
+    const position = transcriptPosition(container);
+    const atBottom = position.end - position.top < FOLLOW_THRESHOLD_PX;
+    if (atBottom) lastFollowPositionRef.current = position;
     setShowScrollButton(!atBottom);
   }
 
@@ -541,12 +552,16 @@ export function ChatPanelContent({
     }
     const container = scrollContainerRef.current;
     if (container) container.scrollTop = 0;
+    lastFollowPositionRef.current = null;
     setShowScrollButton(false);
   }, [activeSessionId]);
 
   // A refresh can clear the transcript without changing the active session.
   useEffect(() => {
-    if (messages.length === 0) setShowScrollButton(false);
+    if (messages.length === 0) {
+      lastFollowPositionRef.current = null;
+      setShowScrollButton(false);
+    }
   }, [messages.length]);
 
   // Follow messages unless the user scrolled up. Empty sessions render
@@ -556,6 +571,18 @@ export function ChatPanelContent({
   useEffect(() => {
     if (messages.length === 0 && !isComposing) return;
     if (showScrollButton) return;
+    // The viewport can move before the browser delivers its scroll event.
+    // Check for upward movement outside the old and current follow zones so
+    // extra content or a smaller viewport alone cannot interrupt following.
+    const container = scrollContainerRef.current;
+    const previous = lastFollowPositionRef.current;
+    if (container && previous) {
+      const { top, end } = transcriptPosition(container);
+      if (top < previous.top && Math.min(previous.end, end) - top >= FOLLOW_THRESHOLD_PX) {
+        setShowScrollButton(true);
+        return;
+      }
+    }
     // Jump on the first follow so scroll events never see an in-between offset.
     // A switch to a session with a turn in progress publishes an empty transcript
     // before its messages load, so only a follow with messages ends the jump.
