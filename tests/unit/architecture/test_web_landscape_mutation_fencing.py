@@ -699,7 +699,8 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # inside its runs-row transaction. The live scanner adds one identity and
 # one write shape; no existing identity changes.
 # Payload provisioning adds three bootstrap DML identities.
-_EXPECTED_DML_COUNT = 169
+# Digest transitions add insert and update, plus the audit decision insert.
+_EXPECTED_DML_COUNT = 172
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -834,7 +835,7 @@ _EXPECTED_DML_COUNT = 169
 # fenced_item_transaction's token_work_items update moves 604cf90ec1a6c2d4 ->
 # b9c5b2e0c7e8f6e8. Measured by the gate's scanner against git archives of
 # 9ef3350d9 and the fence change: one moved, no arrivals/departures, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "33c05bbd13bbfca40f9def016a025b84c9768fce1a1e34d1396a2ddd939481cc"
+_EXPECTED_DML_INVENTORY_SHA256 = "05231431d86730b41fac511beb3a045adb68aa63c8881cc90a7965f590923b25"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -869,6 +870,9 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
         ("nodes", "update"),
         ("operations", "insert"),
         ("operations", "update"),
+        ("payload_audit_events", "insert"),
+        ("payload_digests", "insert"),
+        ("payload_digests", "update"),
         ("payload_namespaces", "insert"),
         ("payload_namespaces", "update"),
         ("payload_store_identity", "insert"),

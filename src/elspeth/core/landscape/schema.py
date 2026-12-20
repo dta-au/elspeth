@@ -666,6 +666,13 @@ Index(
 )
 
 
+# Reservation and return to ACTIVE keep the exact receipt, including NULL.
+# A one-sided NULL must evaluate to FALSE even inside SQLite's WHEN NOT.
+_SAME_DIGEST_RECEIPT = (
+    "((NEW.byte_receipt IS NULL AND OLD.byte_receipt IS NULL) OR "
+    "(NEW.byte_receipt IS NOT NULL AND OLD.byte_receipt IS NOT NULL AND NEW.byte_receipt = OLD.byte_receipt))"
+)
+
 # UPDATE predicates use non-null keys and explicit tests for nullable evidence.
 # A retained row cannot be deleted and reinserted with an earlier counter.
 _PAYLOAD_UPDATE_RULES = (
@@ -678,7 +685,13 @@ _PAYLOAD_UPDATE_RULES = (
     (
         payload_digests_table,
         "NEW.namespace = OLD.namespace AND NEW.sha256 = OLD.sha256 AND "
-        "(NEW.incarnation = OLD.incarnation OR (NEW.incarnation > OLD.incarnation AND NEW.byte_receipt IS NULL))",
+        "((NEW.incarnation = OLD.incarnation AND ("
+        " (OLD.state IN ('ACTIVE', 'DELETED') AND NEW.state = OLD.state)"
+        f" OR (OLD.state IN ('ACTIVE', 'DELETED') AND NEW.state = 'DELETING' AND {_SAME_DIGEST_RECEIPT})"
+        f" OR (OLD.state = 'DELETING' AND NEW.state = 'ACTIVE' AND {_SAME_DIGEST_RECEIPT})"
+        " OR (OLD.state = 'DELETING' AND NEW.state = 'DELETED' AND NEW.byte_receipt IS NULL)"
+        ")) OR (OLD.state = 'DELETED' AND NEW.state = 'ACTIVE' "
+        "AND NEW.incarnation = OLD.incarnation + 1 AND NEW.byte_receipt IS NULL))",
     ),
     (
         payload_purge_intents_table,

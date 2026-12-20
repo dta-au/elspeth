@@ -336,6 +336,7 @@ class PayloadLedgerSchemaCases:
             _reject(ledger_db, statement.values(sha256="a" * 65), check, width=True)
 
     def test_digest_key_and_incarnation(self, ledger_db: LandscapeDB) -> None:
+        """Check retained keys and the ACTIVE counter across direct writes, without exercising CLOSED origin checks."""
         _register(ledger_db)
         with ledger_db.write_connection() as conn:
             conn.execute(_NAMESPACE.values(namespace="other", root_id="other", state="READY"))
@@ -346,15 +347,15 @@ class PayloadLedgerSchemaCases:
             digests.update().values(sha256="b" * 64),
             digests.update().values(incarnation=1, byte_receipt=None),
             digests.update().values(incarnation=3),
+            digests.update().values(incarnation=3, byte_receipt=None),
             digests.delete(),
         ):
             _reject(ledger_db, statement, "payload_digests transition refused")
         with ledger_db.write_connection() as conn:
-            conn.execute(digests.update().values(incarnation=3, byte_receipt=None))
             conn.execute(_DIGEST.values(namespace="other", state="DELETED"))
         with ledger_db.connection() as conn:
             assert conn.execute(select(digests).order_by(digests.c.namespace)).tuples().all() == [
-                ("ns", _SHA256, "ACTIVE", 3, None, 1),
+                ("ns", _SHA256, "ACTIVE", 2, "receipt", 1),
                 ("other", _SHA256, "DELETED", 1, None, 0),
             ]
 
