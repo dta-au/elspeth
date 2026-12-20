@@ -6,6 +6,7 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import pytest
 from sqlalchemy import create_engine, inspect, text
@@ -14,6 +15,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 import elspeth.core.landscape.database as database_module
+from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, runs_table, schema_identity_table, token_work_items_table
@@ -143,7 +145,7 @@ class TestExplicitEngineKwargs:
         )
 
         fake.assert_called_once_with(
-            "postgresql+psycopg://db.example/audit",
+            parse_database_url("postgresql+psycopg://db.example/audit"),
             echo=False,
             hide_parameters=True,
             pool_size=3,
@@ -165,7 +167,7 @@ class TestExplicitEngineKwargs:
         )
 
         fake.assert_called_once_with(
-            "postgresql+psycopg://db.example/audit",
+            parse_database_url("postgresql+psycopg://db.example/audit"),
             echo=False,
             hide_parameters=True,
             pool_size=3,
@@ -176,6 +178,20 @@ class TestExplicitEngineKwargs:
     def test_sqlcipher_rejects_engine_kwargs(self) -> None:
         with pytest.raises(ValueError, match="engine kwargs"):
             LandscapeDB("sqlite:///audit.db", passphrase="fake", pool_size=3)
+
+
+@pytest.mark.parametrize("driver", ["sqlite", "sqlite+pysqlite"])
+def test_sqlite_memory_admission_requires_a_memory_filename(driver: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    memory = f"{driver}:///:memory:?uri=true"
+    with pytest.raises(ValueError, match="URI parameters"):
+        LandscapeDB.from_url(f"{memory}&cache=shared").close()
+    with pytest.raises(ValueError, match="URI parameters"):
+        LandscapeDB(f"{memory}&mode=ro").close()
+    with LandscapeDB.from_url(f"{memory}&timeout=3") as db, db.connection() as conn:
+        main = conn.exec_driver_sql("PRAGMA database_list").first()
+        assert main is not None and main[2] == ""
+    assert not any(tmp_path.iterdir())
 
 
 class TestSyncSchemaEpochDirectionalGuard:
@@ -1118,6 +1134,7 @@ class TestSchemaCompatibilityGuards:
         instance = _make_instance(f"sqlite:///{tmp_path / 'safe_descriptor_shape.db'}")
         instance.connection_string = "postgresql://user:rawsecret@db.internal/audit?password=querysecret&sslmode=require"  # secret-scan: allow-this-line -- fake redaction-test sentinels
 
+        instance.engine.url = parse_database_url(instance.connection_string)
         inspector = _InspectorFake(
             table_names=["runs"],
             columns={"runs": [{"name": "run_id"}]},
@@ -1141,7 +1158,7 @@ class TestSchemaCompatibilityGuards:
             instance._validate_schema()
 
         msg = str(exc_info.value)
-        assert "Database: postgresql://user:***@db.internal/audit?sslmode=require" in msg
+        assert "Database: postgresql://user@db.internal/audit?sslmode=require" in msg
         assert "rawsecret" not in msg
         assert "querysecret" not in msg
         assert "password=" not in msg
@@ -1186,8 +1203,7 @@ class TestSchemaCompatibilityGuards:
         assert "second-secret" not in descriptor
         assert "PWD" not in descriptor
         assert "Password" not in descriptor
-        assert "UID%3Dsa" in descriptor
-        assert "Server%3Dhost" in descriptor
+        assert descriptor == "<unparseable database URL redacted (unsupported_driver)>"
 
     def test_validate_schema_reports_missing_required_columns(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Missing required columns must be listed deterministically in the error."""
@@ -1655,7 +1671,8 @@ class TestJournalPathGuards:
             LandscapeDB.from_url(f"sqlite:///{db_path}")
         assert "CREATE INDEX ix_tokens_run_id ON tokens (run_id);" in str(raised.value)
         assert "0.8.21 upgrade notes in CHANGELOG.md" in str(raised.value)
-        assert str(raised.value).endswith(f"\n\nDatabase: sqlite:///{db_path}")
+        # Admission inspects an existing file through a read-only SQLite URI.
+        assert str(raised.value).endswith(f"\n\nDatabase: sqlite:///file:{quote(str(db_path), safe='/:')}?mode=ro&uri=true")
         assert "configure an explicitly new Landscape database" not in str(raised.value)
         assert db_path.read_bytes() == before
         assert not Path(f"{db_path}-wal").exists()
@@ -1791,7 +1808,7 @@ class TestJournalPathGuards:
         assert str(raised.value).endswith(
             "\n\nPre-1.0 schemas are not migrated in place. Preserve this store unchanged\n"
             "and configure an explicitly new Landscape database.\n\n"
-            f"Database: {url}"
+            f"Database: sqlite:///file:{quote(str(db_path), safe='/:')}?mode=ro&uri=true"
         )
         assert "CREATE INDEX" not in str(raised.value)
         assert db_path.read_bytes() == before
@@ -1932,7 +1949,7 @@ class TestJournalPathGuards:
         with pytest.raises(ValueError, match="dump_to_jsonl requires dump_to_jsonl_path for non-SQLite databases"):
             LandscapeDB.from_url("postgresql://user@host/db", dump_to_jsonl=True)
 
-        create_engine_fake.assert_called_once_with("postgresql://user@host/db", echo=False, hide_parameters=True)
+        create_engine_fake.assert_called_once_with(parse_database_url("postgresql://user@host/db"), echo=False, hide_parameters=True)
 
     def test_from_url_dump_to_jsonl_rejects_in_memory_sqlite_without_path(self) -> None:
         """In-memory SQLite has no file path, so automatic journal derivation must fail."""
@@ -1947,7 +1964,7 @@ class TestJournalPathGuards:
         with pytest.raises(ValueError, match="dump_to_jsonl requires dump_to_jsonl_path for non-SQLite databases"):
             LandscapeDB.from_url("postgresql://user@host/db", dump_to_jsonl=True, dump_to_jsonl_path="")
 
-        create_engine_fake.assert_called_once_with("postgresql://user@host/db", echo=False, hide_parameters=True)
+        create_engine_fake.assert_called_once_with(parse_database_url("postgresql://user@host/db"), echo=False, hide_parameters=True)
 
     def test_from_url_dump_to_jsonl_rejects_explicit_path_outside_sqlite_db_dir(self, tmp_path: Path) -> None:
         """Explicit SQLite journal paths must not escape the database directory."""

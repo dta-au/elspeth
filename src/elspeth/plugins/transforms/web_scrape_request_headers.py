@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 
+from elspeth.contracts.http_header_values import require_http_header_value
 from elspeth.contracts.schema_contract import PipelineRow
 
 # This is deliberately a small allowlist. Authentication, cookies, body framing,
@@ -46,11 +47,12 @@ def canonical_request_header_name(name: object) -> str:
     return _CANONICAL_NAMES[lowered]
 
 
-def validate_request_header_value(value: object) -> str:
+def validate_request_header_value(value: object, *, name: str | None = None) -> str:
     """Reject HTTP control bytes and large values without reflecting row data."""
-    if type(value) is not str or not value or not value.isascii():
+    require_http_header_value(value, name, config_field="headers")
+    if type(value) is not str or not value:
         raise ValueError("request header value must be a nonempty ASCII string")
-    if len(value) > MAX_HEADER_VALUE_BYTES or any(ord(char) < 32 or ord(char) == 127 for char in value):
+    if len(value) > MAX_HEADER_VALUE_BYTES:
         raise ValueError("request header value contains control bytes or exceeds the size limit")
     return value
 
@@ -69,7 +71,7 @@ def build_request_headers(static: Mapping[str, str], row_fields: Mapping[str, st
                 value = row[candidate]
             else:
                 value = candidate
-            result[canonical] = validate_request_header_value(value)
+            result[canonical] = validate_request_header_value(value, name=canonical)
     if sum(len(name) + len(value) + 4 for name, value in result.items()) > MAX_HEADER_BLOCK_BYTES:
         raise ValueError("request headers exceed the size limit")
     return result

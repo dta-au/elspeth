@@ -44,6 +44,7 @@ from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, TransformErrorReason
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_http_header_value
 from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.contracts.limiter_wait import LimiterWaitClock, exclude_limiter_waits
 from elspeth.contracts.malformed_response import MalformedResponseError, ResponseRefusedError, ResponseRefusedReason
@@ -292,29 +293,14 @@ class WebScrapeHTTPConfig(BaseModel):
     @field_validator("abuse_contact", "scraping_reason")
     @classmethod
     def _validate_wire_visible_header(cls, v: str, info: Any) -> str:
-        if not v.strip():
+        name = "X-Abuse-Contact" if info.field_name == "abuse_contact" else "X-Scraping-Reason"
+        require_http_header_value(v, name, config_field=f"http.{info.field_name}")
+        if not v:
             raise ValueError(f"{info.field_name} must not be empty")
         if is_wire_visible_placeholder(v):
             raise ValueError(
                 f"{info.field_name} must be supplied by the operator or deployment identity; "
                 "placeholder values are not valid for wire-visible HTTP headers"
-            )
-        # This value is sent verbatim as an X-Abuse-Contact / X-Scraping-Reason
-        # request header. HTTP header values must be ASCII-encodable, so a
-        # typographic character (em dash, curly quote, ellipsis) — the kind an
-        # LLM composer routinely emits — would otherwise raise UnicodeEncodeError
-        # deep inside the HTTP client mid-request, escape on_error row handling,
-        # and abort the whole run. Reject it here so it surfaces as a clean
-        # configuration error at validate() preflight, before any fetch.
-        if not v.isascii():
-            bad_index = next(i for i, ch in enumerate(v) if not ch.isascii())
-            bad_char = v[bad_index]
-            raise ValueError(
-                f"{info.field_name} contains a non-ASCII character {bad_char!r} "
-                f"(U+{ord(bad_char):04X}) at position {bad_index}; this value is sent "
-                f"verbatim as an HTTP request header and must be ASCII-encodable. "
-                f"Replace typographic punctuation (em dashes, curly quotes, ellipses) "
-                f"with plain ASCII equivalents."
             )
         return v
 
@@ -917,7 +903,7 @@ class WebScrapeTransform(BaseTransform):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:f8d129a53e172893"
+    source_file_hash: str | None = "sha256:7fdd9d77996bc7d4"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1330,7 +1316,7 @@ class WebScrapeTransform(BaseTransform):
         request_params: dict[str, str | int | float] = dict(self._query)
         try:
             request_headers = build_request_headers(self._headers, self._header_fields, row)
-        except ValueError:
+        except (InvalidHTTPHeaderValue, ValueError):
             return TransformResult.error({"reason": "validation_failed", "error": "request headers are invalid"})
         audited_header_names = frozenset(name.casefold() for name in request_headers)
         if self._query_fields:

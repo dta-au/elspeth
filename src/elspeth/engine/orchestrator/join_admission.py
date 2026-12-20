@@ -142,11 +142,11 @@ class JoinAdmissionService:
             # Postgres / other backends: no filesystem sidecars to check.
             return
 
-        # Use SQLAlchemy's make_url to reliably extract the database path
+        # Extract the SQLite database path
         # (handles sqlite:///path, sqlite:////abs/path, and :memory: forms).
-        from sqlalchemy.engine.url import make_url as _make_url
+        from elspeth.contracts.database_url import parse_database_url
 
-        parsed_url = _make_url(url)
+        parsed_url = parse_database_url(url)
         db_file = parsed_url.database
         if db_file is None or db_file in ("", ":memory:"):
             return  # in-memory: no filesystem checks needed

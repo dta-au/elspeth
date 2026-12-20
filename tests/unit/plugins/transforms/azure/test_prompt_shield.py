@@ -1532,9 +1532,7 @@ class TestResourceCleanup:
         """close() properly shuts down batch processing."""
         from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
 
-        with patch("httpx.Client") as mock_client_class:
-            mock_client_class.return_value = _RecordingHTTPXClient()
-
+        with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", autospec=True, return_value=_RecordingHTTPXClient()):
             transform = AzurePromptShield(
                 {
                     "endpoint": "https://test.cognitiveservices.azure.com",

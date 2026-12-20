@@ -918,8 +918,16 @@ class TestLLMTransformAzurePipelining:
             transform.accept(make_pipeline_row({"text": "hello"}), ctx)
             transform.flush_batch_processing(timeout=10.0)
 
-            # Verify AzureOpenAI was called with correct args
+            from openai import DEFAULT_TIMEOUT
+
+            from elspeth.plugins.infrastructure.clients.deadline import GuardedClient
+
+            http_client = mock_azure_class.call_args.kwargs["http_client"]
+            assert isinstance(http_client, GuardedClient)
+            assert http_client.timeout == DEFAULT_TIMEOUT
+            assert http_client.follow_redirects
             mock_azure_class.assert_called_once_with(
+                http_client=http_client,
                 azure_endpoint="https://my-resource.openai.azure.com",
                 api_key="azure-api-key",
                 api_version="2024-10-21",

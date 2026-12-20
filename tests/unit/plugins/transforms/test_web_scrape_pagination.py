@@ -567,7 +567,7 @@ def test_css_query_spelling_live_and_replay(query: str) -> None:
         assert first["selected_next_url"] == last["request_url"] == expected_audit
         with (
             patch("socket.getaddrinfo", side_effect=AssertionError("replay DNS")),
-            patch("httpx.Client", side_effect=AssertionError("replay HTTP")),
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay HTTP")),
         ):
             if query != "?q=a+b":
                 assert expected_audit != "https://example.com" + raw
@@ -1706,7 +1706,7 @@ def test_post_logical_url_live_and_replay(port: str) -> None:
             live, recorded = _scrape_run(source, RunMode.LIVE, data=data, transform=_record_transform("css", post=True))
         with (
             patch("socket.getaddrinfo", side_effect=AssertionError("replay DNS")),
-            patch("httpx.Client", side_effect=AssertionError("replay HTTP")),
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay HTTP")),
         ):
             replayed, restored = _scrape_run(source, RunMode.REPLAY, data=data, transform=_record_transform("css", post=True))
     assert [call.source_call_id for call in restored] == [call.call_id for call in recorded]
@@ -1728,7 +1728,7 @@ def test_css_non_html_is_a_successful_delivery_live_and_replayed(page: int) -> N
             live, recorded = _scrape_run(source, RunMode.LIVE, data=data, transform=_transform("next_link_css"))
         with (
             patch("socket.getaddrinfo", side_effect=AssertionError("replay DNS")),
-            patch("httpx.Client", side_effect=AssertionError("replay HTTP")),
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay HTTP")),
         ):
             replayed, restored = _scrape_run(source, RunMode.REPLAY, data=data, transform=_transform("next_link_css"))
     assert [entry.source_call_id for entry in restored] == [entry.call_id for entry in recorded]
@@ -1775,7 +1775,7 @@ def test_replay_page_classification(multiple_next: bool) -> None:
             live, recorded = _scrape_run(source, RunMode.LIVE, data=data, transform=_transform("link_header"))
         with (
             patch("socket.getaddrinfo", side_effect=AssertionError("replay DNS")),
-            patch("httpx.Client", side_effect=AssertionError("replay HTTP")),
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay HTTP")),
         ):
             replayed, restored = _scrape_run(source, RunMode.REPLAY, data=data, transform=_transform("link_header"))
     assert [c.source_call_id for c in restored] == [c.call_id for c in recorded]

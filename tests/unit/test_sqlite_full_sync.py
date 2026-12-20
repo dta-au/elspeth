@@ -57,7 +57,11 @@ def test_persistent_rate_limiter_connection_has_full_sync(tmp_path: Path, sqlite
     limiter = RateLimiter("sync_guard", 10, persistence_path=str(tmp_path / "limiter.db"))
     try:
         assert limiter._conn is not None
-        _check_full_sync_and_negative_control(sqlite_starts_at_normal_sync, limiter._conn)
+        # The bucket's cleanup thread starts transactions on this connection.
+        # SQLite permits changing synchronous only outside a transaction.
+        assert limiter._sqlite_bucket_lock is not None
+        with limiter._sqlite_bucket_lock:
+            _check_full_sync_and_negative_control(sqlite_starts_at_normal_sync, limiter._conn)
     finally:
         limiter.close()
 
@@ -85,48 +89,58 @@ def test_local_auth_reference_catalogue_has_full_sync(
     assert checked == [None]
 
 
+@pytest.mark.parametrize("fail", [False, True])
 def test_cli_health_sqlite_connection_has_full_sync(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sqlite_starts_at_normal_sync: PlantedSQLiteConnections
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sqlite_starts_at_normal_sync: PlantedSQLiteConnections, fail: bool
 ) -> None:
     from elspeth.cli import app
 
     url = f"sqlite:///{tmp_path / 'health.db'}"
     engine = sqlalchemy.create_engine(url)
     checked: list[None] = []
+    disposed: list[Engine] = []
+    event.listen(engine, "engine_disposed", disposed.append)
 
     @event.listens_for(engine, "checkout")
     def check_health_connection(connection: sqlite3.Connection, record: object, proxy: object) -> None:
         _check_full_sync_and_negative_control(sqlite_starts_at_normal_sync, connection)
         checked.append(None)
+        if fail:
+            raise RuntimeError("synthetic checkout failure")
 
-    def health_engine(db_url: str) -> Engine:
-        assert db_url == url
+    def health_engine(db_url: sqlalchemy.URL) -> Engine:
+        assert db_url == engine.url
         return engine
 
     monkeypatch.setenv("DATABASE_URL", url)
     monkeypatch.setattr(sqlalchemy, "create_engine", health_engine)
     try:
         result = CliRunner().invoke(app, ["health", "--json", "--skip-web"])
-        assert json.loads(result.stdout)["checks"]["database"] == {"status": "ok", "value": "connected"}
+        expected = {"status": "error", "value": "RuntimeError"} if fail else {"status": "ok", "value": "connected"}
+        assert json.loads(result.stdout)["checks"]["database"] == expected
         assert checked == [None]
+        assert disposed == [engine]
     finally:
         engine.dispose()
 
 
-def test_readiness_landscape_sqlite_connection_has_full_sync(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sqlite_starts_at_normal_sync: PlantedSQLiteConnections
-) -> None:
+def test_readiness_landscape_sqlite_connection_is_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "readiness.db"
+    path.touch()
+
     def inspect_connection(conn: sqlalchemy.Connection) -> SchemaState:
         raw = conn.connection.driver_connection
         assert isinstance(raw, sqlite3.Connection)
-        _check_full_sync_and_negative_control(sqlite_starts_at_normal_sync, raw)
+        assert raw.execute("PRAGMA query_only").fetchone() == (1,)
+        raw.execute("PRAGMA query_only=OFF")
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            raw.execute("CREATE TABLE unexpected (value TEXT)")
         return SchemaState.CURRENT
 
     monkeypatch.setattr(readiness, "probe_landscape_schema", inspect_connection)
-    checks = readiness._owned_database_check(
-        f"sqlite:///{tmp_path / 'readiness.db'}", kind="landscape", schema_verdicts=readiness.SchemaShapeVerdicts()
-    )
+    checks = readiness._owned_database_check(f"sqlite:///{path}", kind="landscape", schema_verdicts=readiness.SchemaShapeVerdicts())
     assert checks[1].ok
+    assert path.read_bytes() == b""
 
 
 def _check_engine_connection(engine: Engine, planted: PlantedSQLiteConnections) -> None:

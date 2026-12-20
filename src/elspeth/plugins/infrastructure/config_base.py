@@ -29,8 +29,10 @@ from elspeth.contracts.emitted_option import (
     env_placeholders_in,
 )
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.schema import FIELD_TYPE_MAP, SchemaConfig
+from elspeth.core.provider_environment import ProviderCredentialConflictError, ProviderEnvironmentHeaderError
 
 WriteOutputCollisionPolicy = Literal["fail_if_exists", "auto_increment"]
 AppendOutputCollisionPolicy = Literal["append_or_create"]
@@ -158,12 +160,17 @@ class PluginConfigError(Exception):
         plugin_class: str | None = None,
         plugin_name: str | None = None,
         component_type: str | None = None,
+        field: str | None = None,
     ) -> None:
         super().__init__(message)
         self.cause: str | None = cause
         self.plugin_class: str | None = plugin_class
         self.plugin_name: str | None = plugin_name
         self.component_type: str | None = component_type
+        self.field = field
+
+
+HEADER_CONFIG_MESSAGE = f"{InvalidHTTPHeaderValue.message} Use visible ASCII only, no leading or trailing space."
 
 
 def _format_validation_error_location(loc: tuple[Any, ...]) -> str:
@@ -365,6 +372,17 @@ class PluginConfig(BaseModel):
         try:
             # model_validate handles the schema alias and field_validator parses dicts
             return cls.model_validate(config)
+        except ProviderCredentialConflictError as refusal:
+            field = refusal.field
+            _err_fields["cause"] = str(refusal)
+        except ProviderEnvironmentHeaderError as refusal:
+            field = refusal.variable
+            _err_fields["cause"] = f"{refusal}. {HEADER_CONFIG_MESSAGE}"
+        except InvalidHTTPHeaderValue as refusal:
+            if refusal.config_field is None:
+                raise
+            field = refusal.config_field
+            _err_fields["cause"] = f"{field}: {HEADER_CONFIG_MESSAGE}"
         except ValidationError as e:
             _err_fields["cause"] = _format_validation_error_cause(e)
             raise PluginConfigError(
@@ -377,6 +395,7 @@ class PluginConfig(BaseModel):
                 f"Invalid configuration for {cls.__name__}: {e}",
                 **_err_fields,
             ) from e
+        raise PluginConfigError(f"Invalid configuration for {cls.__name__}: {_err_fields['cause']}", field=field, **_err_fields) from None
 
 
 _VALID_PLUGIN_COMPONENT_TYPES: tuple[str, ...] = ("source", "sink", "transform")

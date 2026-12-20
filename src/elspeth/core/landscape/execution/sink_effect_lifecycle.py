@@ -11,7 +11,7 @@ from sqlalchemy import ColumnElement, Row, bindparam, func, select
 from sqlalchemy.engine import Connection
 
 from elspeth.contracts import CallStatus, CallType
-from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, decode_call_error, validate_call_limiter_outcome
+from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, decode_call_error, validate_call_admission_outcome
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
@@ -1131,7 +1131,7 @@ class SinkEffectLifecycle:
         latency_ms: float | None,
         limiter_wait_ms: float | None,
     ) -> None:
-        validate_call_limiter_outcome(
+        validate_call_admission_outcome(
             call_type=call_type,
             status=status,
             error_data=decode_call_error(error_json),

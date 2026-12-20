@@ -28,6 +28,7 @@ import litellm
 import pytest
 import structlog
 from litellm.exceptions import APIError as LiteLLMAPIError
+from pydantic import SecretStr
 from sqlalchemy import func, select
 
 from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
@@ -229,9 +230,11 @@ def _build_app(
     completion: Any,
     *,
     pending_llm_review: bool = False,
+    composer_model: str = "test/planner",
     context_max_prompt_tokens: int = 200_000,
     planner_max_request_bytes: int = 960 * 1024,
     expose_provider_errors: bool = False,
+    configure_endpoint: bool = False,
 ) -> tuple[SyncASGITestClient, Any, SessionServiceImpl]:
     """Wire a minimal real FastAPI app whose composer is a real ComposerServiceImpl.
 
@@ -254,7 +257,9 @@ def _build_app(
 
     settings = WebSettings(
         data_dir=tmp_path,
-        composer_model="test/planner",
+        composer_model=composer_model,
+        composer_endpoint_base_url="https://example.test/v1" if configure_endpoint else None,
+        composer_endpoint_api_key=SecretStr(uuid4().hex) if configure_endpoint else None,
         composer_boot_probe_enabled=False,
         composer_prompt_guard_mode="debug-when-unconfigured",
         llm_profiles={
@@ -278,9 +283,10 @@ def _build_app(
 
     monkeypatch.setattr(
         "elspeth.web.composer.service.compute_availability",
-        lambda **_kwargs: ComposerAvailability(available=True, provider="test", model="test/planner", reason=None),
+        lambda **_kwargs: ComposerAvailability(available=True, provider=composer_model.split("/", 1)[0], model=composer_model, reason=None),
     )
-    monkeypatch.setattr("litellm.acompletion", completion)
+    if completion is not None:
+        monkeypatch.setattr("litellm.acompletion", completion)
 
     composer = ComposerServiceImpl.for_trained_operator(
         create_catalog_service(),
@@ -1498,8 +1504,271 @@ def test_send_message_planner_context_budget_refusal_names_its_cause_on_the_oper
 _PROVIDER_CAPACITY_DETAIL = CONTEXT_BUDGET_PROVIDER_REFUSAL_DETAIL
 
 
+@pytest.mark.parametrize("control", [False, True], ids=["refusal", "ascii-control"])
+@pytest.mark.usefixtures("clean_provider_environment")
+def test_openrouter_environment_header_refusal_on_real_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, control: bool) -> None:
+    import httpx
+
+    marker = uuid4().hex
+    key = "OPENROUTER_API_KEY"
+    monkeypatch.setenv(key, "synthetic")  # secret-scan: allow-this-line
+    monkeypatch.setenv("OPENROUTER_API_BASE", "https://router.example.test/api/v1")
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "openrouter_key", None)
+    monkeypatch.setattr(litellm, "api_base", None)
+    client, engine, _ = _build_app(tmp_path, monkeypatch, None, composer_model="openrouter/openai/gpt-4o-mini")
+    dispatched: list[bool] = []
+    builds: list[str] = []
+    encoding_markers: list[bool] = []
+    build = httpx.AsyncClient.build_request
+    transport_for_url = httpx.AsyncClient._transport_for_url
+
+    def record_build(self: httpx.AsyncClient, method: str, url: str | httpx.URL, **kwargs: Any) -> httpx.Request:
+        if httpx.URL(url).host == "router.example.test":
+            builds.append(method)
+        try:
+            return build(self, method, url, **kwargs)
+        except UnicodeEncodeError as error:
+            encoding_markers.append(marker in error.object)
+            raise
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        dispatched.append(request.headers.get("authorization") == f"Bearer {marker}")
+        return httpx.Response(401, json={"error": {"message": "Control response", "code": 401}})
+
+    def transport(self: httpx.AsyncClient, url: httpx.URL) -> httpx.AsyncBaseTransport:
+        selected = transport_for_url(self, url)
+        return selected if isinstance(selected, httpx.ASGITransport) else httpx.MockTransport(respond)
+
+    monkeypatch.setattr(httpx.AsyncClient, "build_request", record_build)
+    monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", transport)
+    session_id = client.post("/api/sessions", json={"title": "header admission"}).json()["id"]
+    gateway = pipeline_planner._litellm_acompletion
+    failures: list[Exception] = []
+
+    async def observed(**kwargs: Any) -> Any:
+        assert kwargs.get("api_key") is None
+        try:
+            return await gateway(**kwargs)
+        except Exception as exc:
+            failures.append(exc)
+            raise
+
+    monkeypatch.setattr(pipeline_planner, "_litellm_acompletion", observed)
+    monkeypatch.setenv(key, marker if control else marker + "é")
+    try:
+        settled = settle_sync(
+            client,
+            client.app,
+            path=f"/api/sessions/{session_id}/messages",
+            body={"content": _EMPTY_INTENT, "operation_id": str(uuid4()), "state_id": None},
+        )
+        if control:
+            assert builds and dispatched and all(dispatched)
+            return
+
+        with engine.connect() as conn:
+            rows = conn.execute(select(chat_messages_table)).all()
+            operations = conn.execute(select(composer_async_operations_table)).all()
+        calls = _llm_call_records(engine)
+        pending: list[BaseException] = list(failures)
+        seen: set[int] = set()
+        chain = []
+        while pending:
+            error = pending.pop()
+            if id(error) in seen:
+                continue
+            seen.add(id(error))
+            chain.append((error, str(error), error.args, vars(error)))
+            pending.extend(link for link in (error.__cause__, error.__context__) if link is not None)
+        evidence = {
+            "chain": repr(chain),
+            "messages": repr([tuple(row) for row in rows]),
+            "operations": repr([tuple(row) for row in operations]),
+            "calls": repr(calls),
+        }
+        marked = [name for name, data in evidence.items() if marker in data]
+        assert not marked, f"Unexpected marker {marker} in {marked} (request builds {builds}, encoding markers {encoding_markers})"
+        assert not builds and not encoding_markers and not dispatched
+        (operation,) = operations
+        assert operation.status == "failed"
+        (failure,) = failures
+        assert key in str(failure)
+        assert failure.__cause__ is failure.__context__ is None
+        status, body = settled.error()
+        assert status == 503 and body["detail"]["planner_code"] == "PROVIDER_ERROR"
+        assert marker not in repr((body, settled.final.text))
+        (call,) = calls
+        assert call["call_id"] and call["status"] == "api_error"
+        assert call["error_class"] == "InvalidHTTPHeaderValue"
+        assert call["error_message"] == "Outbound HTTP header value rejected."
+        assert any(row.role == "user" and row.content == _EMPTY_INTENT for row in rows)
+        assert not any(
+            item.get("_kind") == "composer_diagnostic_evidence" and item["evidence"]["status"] == "provider_failure"
+            for row in rows
+            for item in row.tool_calls or ()
+        )
+    finally:
+        engine.dispose()
+
+
 def _llm_call_records(engine: Any) -> list[dict[str, Any]]:
     return [row.tool_calls[0]["call"] for row in _llm_audit_rows(engine)]
+
+
+@pytest.mark.usefixtures("clean_provider_environment")
+@pytest.mark.parametrize("route", ["messages", "recompose", "planner"])
+@pytest.mark.parametrize("failure", ["identity", "route"])
+def test_changed_provider_configuration_cancels_one_attempt_and_translates_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, failure: str
+) -> None:
+    provider = AsyncMock(spec=litellm.acompletion, side_effect=AssertionError("A cancelled attempt must not enter the SDK"))
+    client, engine, sessions = _build_app(
+        tmp_path, monkeypatch, provider, composer_model="azure/primary", configure_endpoint=True, expose_provider_errors=True
+    )
+    try:
+        if failure == "identity":
+            monkeypatch.setenv("AZURE_OPENAI_AD_TOKEN", _PROVIDER_LEAK_SENTINEL)
+        else:
+            monkeypatch.setattr(litellm, "get_llm_provider", lambda **_: ("primary", "openai", None, None))
+        session_id, status, body = _run_provider_failure_turn(client, sessions, tmp_path, route)
+        assert status == (503 if route == "planner" else 502), body
+        detail = body["detail"]
+        if route == "planner":
+            assert detail["error_type"] == "composer_planner_failure"
+            assert detail["planner_code"] == "PROVIDER_ERROR"
+            [disposition] = _disposition_rows(engine)
+            assert disposition.tool_calls[0]["planner_code"] == "PROVIDER_ERROR"
+        else:
+            assert detail["error_type"] == "llm_unavailable"
+            assert detail["detail"] == ("ProviderCredentialConflict" if failure == "identity" else "ProviderRouteMismatch")
+        assert "provider_detail" not in detail and "AZURE_OPENAI_AD_TOKEN" not in repr(body)
+        provider.assert_not_awaited()
+        assert _llm_call_records(engine) == []
+        rows = asyncio.run(sessions.get_messages(UUID(session_id), limit=None))
+        [cancelled] = [row for row in rows if row.role == "audit" and row.tool_calls is None]
+        assert json.loads(cancelled.content)["kind"] == "provider_attempt.cancelled_before_dispatch"
+        assert _PROVIDER_LEAK_SENTINEL not in repr((body, rows))
+    finally:
+        engine.dispose()
+
+
+def _run_provider_failure_turn(
+    client: SyncASGITestClient, sessions: SessionServiceImpl, tmp_path: Path, route: str
+) -> tuple[str, int, dict[str, Any]]:
+    session_id = client.post("/api/sessions", json={"title": "Provider response"}).json()["id"]
+    state_id = None
+    if route != "planner":
+        # An existing graph exercises the primary model without the empty-graph planner.
+        source_dir = tmp_path / "blobs" / session_id
+        source_dir.mkdir(parents=True)
+        (source_dir / "input.csv").write_text("name\nAlice\n", encoding="utf-8")
+        saved = asyncio.run(
+            sessions.save_composition_state(
+                UUID(session_id),
+                CompositionStateData(
+                    sources={
+                        "source": {
+                            "plugin": "csv",
+                            "on_success": "rows",
+                            "on_validation_failure": "discard",
+                            "options": {"path": str(source_dir / "input.csv"), "schema": {"mode": "observed"}},
+                        }
+                    },
+                    metadata_={"name": "Current", "description": ""},
+                ),
+                provenance="session_seed",
+            )
+        )
+        state_id = str(saved.id)
+    body: dict[str, Any] = {"operation_id": str(uuid4()), "state_id": state_id}
+    if route == "recompose":
+        user = asyncio.run(sessions.add_message(UUID(session_id), "user", _EMPTY_INTENT, writer_principal="route_user_message"))
+        body["expected_user_message_id"] = str(user.id)
+    else:
+        body["content"] = _EMPTY_INTENT
+    endpoint = "recompose" if route == "recompose" else "messages"
+    settled = settle_sync(client, client.app, path=f"/api/sessions/{session_id}/{endpoint}", body=body)
+    status, payload = settled.error()
+    return session_id, status, payload
+
+
+@pytest.mark.usefixtures("clean_provider_environment")
+@pytest.mark.parametrize("route", ["messages", "recompose"])
+@pytest.mark.parametrize("failure", ["transport", "header", "ordinary"])
+def test_primary_provider_failure_has_one_durable_receipt_and_safe_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, failure: str
+) -> None:
+    import httpx
+    from openai import APIConnectionError
+
+    async def dispatch(**kwargs: object) -> None:
+        if failure == "ordinary":
+            raise ValueError("ordinary callback error")
+        if failure == "transport":
+            raise APIConnectionError(request=httpx.Request("POST", "https://example.invalid")) from httpx.LocalProtocolError(
+                _PROVIDER_LEAK_SENTINEL
+            )
+        pytest.fail("header refusal reached the SDK")
+
+    provider = AsyncMock(spec=litellm.acompletion, side_effect=dispatch)
+    client, engine, sessions = _build_app(tmp_path, monkeypatch, provider, composer_model="openai/gpt-4o", expose_provider_errors=True)
+    try:
+        if failure == "header":
+            monkeypatch.setenv("OPENAI_ORG_ID", _PROVIDER_LEAK_SENTINEL + "é")
+        session_id, status, body = _run_provider_failure_turn(client, sessions, tmp_path, route)
+        assert status == (500 if failure == "ordinary" else 502), body
+        expected = {"transport": "ProviderTransportEncodingFailure", "header": "InvalidHTTPHeaderValue", "ordinary": "ValueError"}
+        assert provider.await_count == (0 if failure == "header" else 1)
+        [call] = _llm_call_records(engine)
+        assert call["status"] == "api_error" and call["error_class"] == expected[failure]
+        assert call["call_id"]
+        assert not _disposition_rows(engine)
+        if failure == "ordinary":
+            assert body["detail"]["error_type"] == "operation_failed"
+        else:
+            assert body["detail"]["error_type"] == "llm_unavailable"
+            assert body["detail"]["detail"] == expected[failure]
+            assert "provider_detail" not in body["detail"]
+            progress = client.get(f"/api/sessions/{session_id}/composer-progress").json()
+            assert progress["phase"] == "failed" and progress["reason"] == "provider_unavailable"
+        assert _PROVIDER_LEAK_SENTINEL not in repr((body, call))
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.usefixtures("clean_provider_environment")
+def test_planner_transport_encoding_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = AsyncMock(spec=litellm.acompletion, side_effect=UnicodeEncodeError("utf-8", "\ud800", 0, 1, _PROVIDER_LEAK_SENTINEL))
+    client, engine, _ = _build_app(tmp_path, monkeypatch, provider)
+    try:
+        session_id = client.post("/api/sessions", json={"title": "Planner transport"}).json()["id"]
+        settled = settle_sync(
+            client,
+            client.app,
+            path=f"/api/sessions/{session_id}/messages",
+            body={"content": _EMPTY_INTENT, "operation_id": str(uuid4()), "state_id": None},
+        )
+        status, body = settled.error()
+        assert status == 503 and body["detail"]["planner_code"] == "PROVIDER_ERROR"
+        provider.assert_awaited_once()
+        (call,) = _llm_call_records(engine)
+        assert call["status"] == "api_error" and call["error_class"] == "ProviderTransportEncodingFailure"
+        assert call["error_message"] == "Provider request encoding or framing failed."
+        with engine.connect() as conn:
+            rows = conn.execute(select(chat_messages_table)).all()
+        assert _PROVIDER_LEAK_SENTINEL not in repr((body, settled.final.text, [tuple(row) for row in rows]))
+        receipts = {
+            item["evidence"]["status"]: item["evidence"]
+            for row in rows
+            for item in row.tool_calls or ()
+            if item.get("_kind") == "composer_diagnostic_evidence" and item["evidence"]["tool_call_id"] == call["call_id"]
+        }
+        assert receipts["provider_request"]["arguments"]["disposition"] == "retained"
+        graph = json.loads(receipts["provider_failure"]["result"]["content"])
+        assert graph["nodes"][0] == {"class": "builtins.UnicodeEncodeError", "id": 0, "relation": "exception"}
+    finally:
+        engine.dispose()
 
 
 def test_send_message_planner_request_over_the_token_estimate_is_sent_and_its_record_says_so(

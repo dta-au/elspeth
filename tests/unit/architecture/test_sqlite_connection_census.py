@@ -46,7 +46,7 @@ _FACTORIES = {
 _LISTENER_APIS = {"sqlalchemy.event.listen", "sqlalchemy.event.listens_for"}
 _CAPTURE_LOCAL_AUTH = ("web/_aws_ecs_acceptance/capture.py", "verify_local_auth", "sqlite3.connect", 1)
 _LOCAL_AUTH_READ_ONLY = ("web/auth/local.py", "_connect_owner_only_database", "sqlite3.connect", 1)
-_LANDSCAPE_ADMISSION = ("core/landscape/database.py", "LandscapeDB.admit_existing_sqlite_store", "create_engine", 1)
+_LANDSCAPE_ADMISSION = ("core/landscape/database.py", "LandscapeDB.sqlite_inspection_engine", "create_engine", 1)
 
 
 @dataclass(frozen=True)
@@ -190,7 +190,7 @@ def _landscape_read_only_url(database: ast.expr, helper: ast.FunctionDef | ast.A
     path = _single_assignment(helper, "uri_path", first_return)
     return (
         parsed is not None
-        and ast.unparse(parsed) == "make_url(url)"
+        and ast.unparse(parsed) == "parse_database_url(url)"
         and path is not None
         and ast.unparse(path) == "quote(str(db_path), safe='/:')"
         and all(_pinned_read_only_uri(node.value, "parsed.drivername", "uri_path", engine_url=True) for node in sqlite_returns)
@@ -217,7 +217,14 @@ def _is_read_only(call: ast.Call, key: SiteKey, functions: dict[str, ast.Functio
             return False
         if key == _LANDSCAPE_ADMISSION:
             helper = functions.get("LandscapeDB._sqlite_read_only_url")
-            return helper is not None and _landscape_read_only_url(database, helper)
+            return (
+                helper is not None
+                and isinstance(database, ast.Call)
+                and _dotted(database.func) == "parse_database_url"
+                and len(database.args) == 1
+                and not database.keywords
+                and _landscape_read_only_url(database.args[0], helper)
+            )
         return _read_only_uri(_literal_uri(database), engine_url=True)
     return False
 
@@ -359,7 +366,10 @@ _PINNED: dict[SiteKey, tuple[Access, str]] = {
         "NOT-SQLITE",
         "_create_app enforces the external PostgreSQL contract before constructing these engines",
     ),
-    ("web/readiness.py", "_owned_database_check", "create_engine", 1): _BARE_FULL,
+    ("web/readiness.py", "_owned_database_check", "create_engine", 1): (
+        "NOT-SQLITE",
+        "SQLite Landscape uses sqlite_inspection_engine and Sessions uses create_session_engine",
+    ),
     ("web/sessions/engine.py", "create_session_engine", "create_engine", 1): _SESSION_FULL,
     ("web/sessions/engine.py", "create_session_engine", "FULL connect listener", 1): _SESSION_FULL,
 }
@@ -484,19 +494,19 @@ def test_landscape_read_only_pin_requires_quoted_path_in_both_returns() -> None:
     quoted_path = "quote(str(db_path), safe='/:')"
     source = (
         "from sqlalchemy import create_engine\n"
-        "from sqlalchemy.engine import make_url\n"
+        "from elspeth.contracts.database_url import parse_database_url\n"
         "from urllib.parse import quote\n"
         "class LandscapeDB:\n"
         "    def _sqlite_read_only_url(url, db_path, immutable):\n"
-        "        parsed = make_url(url)\n"
+        "        parsed = parse_database_url(url)\n"
         '        if not parsed.drivername.startswith("sqlite"):\n'
         "            return url\n"
         f"        uri_path = {quoted_path}\n"
         "        if immutable:\n"
         '            return f"{parsed.drivername}:///file:{uri_path}?mode=ro&immutable=1&uri=true"\n'
         '        return f"{parsed.drivername}:///file:{uri_path}?mode=ro&uri=true"\n'
-        "    def admit_existing_sqlite_store(cls, url):\n"
-        "        return create_engine(cls._sqlite_read_only_url(url))\n"
+        "    def sqlite_inspection_engine(cls, url):\n"
+        "        return create_engine(parse_database_url(cls._sqlite_read_only_url(url)))\n"
     )
     path = _LANDSCAPE_ADMISSION[0]
     pins = {_LANDSCAPE_ADMISSION: _PINNED[_LANDSCAPE_ADMISSION]}
@@ -504,7 +514,9 @@ def test_landscape_read_only_pin_requires_quoted_path_in_both_returns() -> None:
 
     variants = (
         source.replace(quoted_path, "str(db_path)"),
-        source.replace("make_url(url)", "make_url('sqlite:///alternate.db')"),
+        source.replace("parse_database_url(url)", "parse_database_url('sqlite:///alternate.db')"),
+        source.replace("parse_database_url(cls._sqlite_read_only_url(url))", "cls._sqlite_read_only_url(url)"),
+        source.replace("parse_database_url(cls.", "other_parser(cls."),
         source.replace("{uri_path}?mode=ro&immutable", "{db_path}?mode=ro&immutable"),
         source.replace("{uri_path}?mode=ro&uri=true", "{db_path}?mode=ro&uri=true"),
         source.replace("?mode=ro&immutable", "#fragment?mode=ro&immutable"),

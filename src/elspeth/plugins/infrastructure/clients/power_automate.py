@@ -24,6 +24,7 @@ from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
+from elspeth.contracts.http_header_values import is_admissible_http_header_value, require_http_headers
 from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.contracts.malformed_response import (
     MalformedResponseError,
@@ -147,7 +148,7 @@ def _admit_power_automate_token(raw_token: object) -> _AdmittedPowerAutomateToke
     """Read foreign SDK data once, then retain only an owned header-safe value."""
     missing = object()
     value = getattr(raw_token, "token", missing)
-    if type(value) is not str or not value or not value.isascii() or any(ord(char) <= 32 or ord(char) == 127 for char in value):
+    if type(value) is not str or not value or not is_admissible_http_header_value(value) or " " in value:
         raise PowerAutomateClientError("authentication_failed")
     return _AdmittedPowerAutomateToken(value)
 
@@ -367,6 +368,7 @@ class PowerAutomateOperationClient:
         if not sas:
             self._guard()
             headers["Authorization"] = self._bearer()
+        require_http_headers(headers)
         if self._http is None:
             limiter = self._rate_limit_registry.get_limiter("power_automate") if self._rate_limit_registry is not None else None
             self._http = AuditedHTTPClient(

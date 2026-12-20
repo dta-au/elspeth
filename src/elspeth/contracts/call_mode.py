@@ -14,6 +14,7 @@ from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 if TYPE_CHECKING:
     from elspeth.contracts import SourceProtocol
     from elspeth.contracts.audit import NodeState
+    from elspeth.contracts.call_data import HTTPCallError
     from elspeth.contracts.errors import LimiterWaitExceeded
 
 
@@ -262,7 +263,7 @@ class CallModeSession(Protocol):
         current_operation_id: str,
         current_call_index: int,
         source_call_id: str,
-        limiter_refusal: LimiterWaitExceeded | None = None,
+        refusal: LimiterWaitExceeded | HTTPCallError | None = None,
     ) -> str:
         """Bind the recorded source-load call to its pre-token identity."""
         ...

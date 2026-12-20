@@ -42,6 +42,7 @@ from elspeth.contracts.enums import (
     TerminalPath,
     TriggerType,
 )
+from elspeth.contracts.results import require_recorded_database_location
 from elspeth.contracts.sink_effects import (
     AuditExportFormat,
     AuditExportSigningMode,
@@ -573,7 +574,7 @@ def call_has_limiter_outcome(error_data: Mapping[str, JsonValue] | None) -> bool
     )
 
 
-def validate_call_limiter_outcome(
+def validate_call_admission_outcome(
     *,
     call_type: CallType,
     status: CallStatus,
@@ -583,15 +584,39 @@ def validate_call_limiter_outcome(
     has_response: bool,
     has_provider_usage: bool,
 ) -> bool:
-    """Check the measurements and error together. Return true only for a wholly unsent call."""
+    """Check measurements against the recorded outcome. True means the entire call was unsent."""
     validate_limiter_wait_ms(limiter_wait_ms)
-    if error_data is None or not call_has_limiter_outcome(error_data):
+    if error_data is None or "type" not in error_data:
         return False
     from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded
+    from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 
-    if status is not CallStatus.ERROR or limiter_wait_ms is None or has_provider_usage:
-        raise AuditIntegrityError("Inconsistent limiter outcome, usage or wait")
-    if error_data["type"] == "LimiterRetryNotSent":
+    if error_data["type"] in (InvalidHTTPHeaderValue.code, InvalidHTTPHeaderValue.__name__):
+        from elspeth.contracts.call_data import HTTPCallError, LLMCallError
+
+        # Configured headers can be checked before acquiring a permit. Final
+        # wire headers can also be refused after an entirely valid wait.
+        is_llm = call_type is CallType.LLM
+        expected = LLMCallError.invalid_header() if is_llm else HTTPCallError.invalid_header()
+        if (
+            status is not CallStatus.ERROR
+            or call_type not in (CallType.HTTP, CallType.HTTP_REDIRECT, CallType.LLM)
+            or latency_ms is not None
+            or has_response
+            or has_provider_usage
+            or error_data != expected.to_dict()
+            or error_data["request_sent"] is not False
+            or (is_llm and error_data["retryable"] is not False)
+        ):
+            raise AuditIntegrityError("Inconsistent header refusal evidence")
+        return True
+
+    header_retry = error_data["type"] == "HeaderRetryNotSent"
+    if not header_retry and not call_has_limiter_outcome(error_data):
+        return False
+    if status is not CallStatus.ERROR or (not header_retry and limiter_wait_ms is None) or has_provider_usage:
+        raise AuditIntegrityError("Inconsistent header or limiter outcome, usage or wait")
+    if header_retry or error_data["type"] == "LimiterRetryNotSent":
         from elspeth.contracts.sink_effect_timing import validate_retry_not_sent
 
         # Earlier throttled attempts were sent. Only the final retry was refused.
@@ -603,7 +628,7 @@ def validate_call_limiter_outcome(
             or not math.isfinite(latency_ms)
             or latency_ms < 0
         ):
-            raise AuditIntegrityError("Inconsistent limiter retry measurements")
+            raise AuditIntegrityError("Inconsistent header or limiter retry measurements")
         return False
 
     # Textract retains local zero-attempt metadata on HTTP admission refusal.
@@ -678,7 +703,7 @@ class Call:
         _validate_enum(self.call_type, CallType, "call_type")
         _validate_enum(self.status, CallStatus, "status")
         validate_approved_prompt_artifact_hash(self.call_type, self.approved_prompt_artifact_hash)
-        validate_call_limiter_outcome(
+        validate_call_admission_outcome(
             call_type=self.call_type,
             status=self.status,
             error_data=decode_call_error(self.error_json),
@@ -1213,6 +1238,7 @@ class Artifact:
         """Validate exclusive producer linkage and publication evidence."""
         if (self.produced_by_state_id is None) == (self.sink_effect_id is None):
             raise ValueError("Artifact requires exactly one producer link")
+        require_recorded_database_location(self.artifact_type, self.path_or_uri)
         require_int(self.size_bytes, "size_bytes", min_value=0)
         if type(self.publication_performed) is not bool:
             raise TypeError("publication_performed must be bool")

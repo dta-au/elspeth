@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from elspeth.contracts.freeze import freeze_fields, require_int
 from elspeth.contracts.url import SanitizedDatabaseUrl, SanitizedWebhookUrl, _extract_known_webhook_path_secret
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
+    AuditIntegrityError,
     FrameworkBugError,
     OrchestrationInvariantError,
     PluginContractViolation,
@@ -95,6 +96,7 @@ def _require_shared_contract_identity(rows: Sequence[PipelineRow], *, location: 
 
 
 _ARTIFACT_TYPES = frozenset({"file", "database", "webhook"})
+_DATABASE_ARTIFACT_PREFIXES = ("db://", "db+quoted://")
 _ARTIFACT_HASH_RE = re.compile(r"[0-9a-fA-F]+")
 _SENSITIVE_ARTIFACT_URI_PARAMS = frozenset(
     {
@@ -141,14 +143,32 @@ def _artifact_uri_candidates(path_or_uri: str) -> tuple[str, ...]:
     candidates = [path_or_uri]
     if path_or_uri.startswith("webhook://"):
         candidates.append(path_or_uri.removeprefix("webhook://"))
-    if path_or_uri.startswith("db://"):
-        _, separator, nested_uri = path_or_uri.removeprefix("db://").partition("@")
-        if separator:
-            candidates.append(nested_uri)
     return tuple(candidates)
 
 
-def _require_no_artifact_uri_credentials(path_or_uri: str) -> None:
+def _database_table_reference(table: str) -> str:
+    """Keep plain names stable and distinguish encoded names from literal percent sequences."""
+    encoded = quote(_require_non_empty_str(table, "table"), safe="")
+    return f"db://{table}" if encoded == table else f"db+quoted://{encoded}"
+
+
+def _require_no_artifact_uri_credentials(path_or_uri: str, *, artifact_type: str | None = None) -> None:
+    if path_or_uri.startswith(_DATABASE_ARTIFACT_PREFIXES):
+        reference, separator, nested_uri = path_or_uri.partition("@")
+        if not separator:
+            raise ValueError("path_or_uri must name a database target")
+        table = unquote(reference.partition("://")[2], errors="strict")
+        if _database_table_reference(table) != reference:
+            raise ValueError("path_or_uri must name a canonical database table")
+        try:
+            SanitizedDatabaseUrl(nested_uri, fingerprint=None)
+        except ValueError as error:
+            raise ValueError("path_or_uri must not contain raw URL credentials or an invalid database target") from error
+        # Apply the ordinary artifact rules to the outer table reference only.
+        path_or_uri = f"{reference}@"
+    elif artifact_type == "database" and "://" in path_or_uri:
+        SanitizedDatabaseUrl(path_or_uri, fingerprint=None)
+        return
     for candidate in _artifact_uri_candidates(path_or_uri):
         parsed = urlparse(candidate)
         if parsed.password is not None:
@@ -168,9 +188,18 @@ def _require_no_artifact_uri_credentials(path_or_uri: str) -> None:
             raise ValueError("path_or_uri must not contain known webhook path secrets")
 
 
-def require_no_artifact_uri_credentials(path_or_uri: str) -> None:
+def require_no_artifact_uri_credentials(path_or_uri: str, *, artifact_type: str | None = None) -> None:
     """Reject artifact paths/URIs that would persist raw credential material."""
-    _require_no_artifact_uri_credentials(path_or_uri)
+    _require_no_artifact_uri_credentials(path_or_uri, artifact_type=artifact_type)
+
+
+def require_recorded_database_location(artifact_type: str, path_or_uri: str) -> None:
+    """Check a stored database artifact before projecting it."""
+    if artifact_type == "database" or path_or_uri.startswith(_DATABASE_ARTIFACT_PREFIXES):
+        try:
+            _require_no_artifact_uri_credentials(path_or_uri, artifact_type=artifact_type)
+        except ValueError as error:
+            raise AuditIntegrityError("Invalid recorded database artifact location") from error
 
 
 def _require_artifact_hash(content_hash: object) -> None:
@@ -727,7 +756,7 @@ class ArtifactDescriptor:
         if artifact_type not in _ARTIFACT_TYPES:
             raise ValueError(f"artifact_type must be one of {sorted(_ARTIFACT_TYPES)}, got {artifact_type!r}")
         path_or_uri = _require_non_empty_str(self.path_or_uri, "path_or_uri")
-        _require_no_artifact_uri_credentials(path_or_uri)
+        _require_no_artifact_uri_credentials(path_or_uri, artifact_type=artifact_type)
         _require_artifact_hash(self.content_hash)
         require_int(self.size_bytes, "size_bytes", min_value=0)
         _require_artifact_metadata(self.metadata)
@@ -773,7 +802,7 @@ class ArtifactDescriptor:
 
         return cls(
             artifact_type="database",
-            path_or_uri=f"db://{table}@{url.sanitized_url}",
+            path_or_uri=f"{_database_table_reference(table)}@{url.sanitized_url}",
             content_hash=content_hash,
             size_bytes=payload_size,
             metadata=MappingProxyType(metadata),

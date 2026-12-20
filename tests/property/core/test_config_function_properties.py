@@ -458,8 +458,8 @@ class TestSanitizeDsnProperties:
         """Property: Password is removed from MySQL DSN."""
         url = "mysql://admin:p4ssw0rd@db.host.com/production"  # secret-scan: allow-this-line
         sanitized, _fingerprint, had_password = _sanitize_dsn_dev_mode(url)
-        assert "p4ssw0rd" not in sanitized
-        assert had_password is True
+        assert sanitized == "<invalid database URL (unsupported_driver)>"
+        assert had_password is False
 
     @given(
         password=st.text(
@@ -514,16 +514,15 @@ class TestSanitizeDsnProperties:
         assert sanitized1 == sanitized2
         assert had_password is False
 
-    def test_invalid_url_returned_as_is(self) -> None:
-        """Property: Non-SQLAlchemy URLs are returned unchanged."""
+    def test_invalid_url_category_in_dev_mode(self) -> None:
         url = "not-a-valid-dsn"
         sanitized, fingerprint, had_password = _sanitize_dsn_dev_mode(url)
-        assert sanitized == url
+        assert sanitized == "<invalid database URL (malformed)>"
         assert fingerprint is None
         assert had_password is False
 
     @given(
-        driver=st.sampled_from(["postgresql", "mysql", "mssql+pyodbc"]),
+        driver=st.sampled_from(["postgresql", "postgresql+psycopg", "postgresql+psycopg2"]),
         username=st.text(min_size=1, max_size=15, alphabet="abcdefghijklmnopqrstuvwxyz"),
     )
     @settings(max_examples=50)

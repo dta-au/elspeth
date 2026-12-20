@@ -22,6 +22,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.http_header_values import is_admissible_http_header_value
 from elspeth.plugins.infrastructure.clients.link_header import LinkGrammarError, LinkHeader, LinkParseLimit, LinkValue, parse_link_header
 
 # Well-known sensitive headers (exact match, case-insensitive).
@@ -228,6 +229,20 @@ def is_sensitive_header(header_name: str) -> bool:
     return lower_name.startswith("x") and lower_name[1:] in SENSITIVE_HEADER_WORDS
 
 
+def _refused_header_fingerprint(value: object) -> str:
+    """Use the standard credential identity where the input is UTF-8 text."""
+    from elspeth.core.security import secret_fingerprint
+
+    if type(value) is str:
+        if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+            material = value.encode("utf-8", "surrogatepass").hex()
+            return f"<surrogate-fingerprint:{secret_fingerprint(material)}>"
+        return f"<fingerprint:{secret_fingerprint(value)}>"
+    if type(value) is bytes:
+        return f"<bytes-fingerprint:{secret_fingerprint(value.hex())}>"
+    return "<invalid-header-type>"
+
+
 def fingerprint_headers(
     headers: dict[str, str],
     *,
@@ -274,6 +289,19 @@ def fingerprint_headers(
     result: dict[str, str] = {}
 
     for k, v in headers.items():
+        if not is_admissible_http_header_value(v):
+            # Bind refused fields to their request identity before dispatch.
+            forced = k.casefold() in force_fingerprint_names
+            sensitive = is_sensitive_header(k)
+            if sensitive and allow_raw and not forced:
+                continue
+            if have_key:
+                result[k] = _refused_header_fingerprint(v)
+            elif forced or sensitive:
+                raise FrameworkBugError("Configured request headers require ELSPETH_FINGERPRINT_KEY")
+            else:
+                result[k] = "<invalid-header-value>"
+            continue
         if k.casefold() in force_fingerprint_names:
             if have_key:
                 result[k] = f"<fingerprint:{secret_fingerprint(v)}>"

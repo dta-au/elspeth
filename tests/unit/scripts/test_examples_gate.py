@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -1379,18 +1380,26 @@ def test_socket_walk_refuses_a_source_outside_the_allowed_roots(source: str, rea
     assert capsys.readouterr().out.splitlines() == [f"REFUSE bind {source}: {reason}"]
 
 
-def test_a_mount_point_beneath_a_source_is_a_finding_and_is_not_entered() -> None:
-    mounts = []
-    for line in Path("/proc/self/mountinfo").read_text().splitlines():
-        point = line.split()[4]
-        if point.startswith("/dev/") and point.count("/") == 2:
-            mounts.append(point)
-    if not mounts:
-        pytest.skip("no mount point directly under /dev here")
-    findings, _ = examples_gate.sockets_under(Path("/dev"))
-    for point in mounts:
-        assert f"mount point {point}" in findings
-    assert not [finding for finding in findings if any(finding.startswith(f"socket {point}/") for point in mounts)]
+def test_a_mount_point_beneath_a_source_is_a_finding_and_is_not_entered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path.resolve()
+    child = source / "mounted"
+    planted = _plant_socket(child)
+    assert examples_gate.sockets_under(source) == ([f"socket {planted}"], 0)
+
+    # The walk uses visible device numbers. A mount table can also contain
+    # covered entries and same-device binds, checked separately below.
+    lstat = Path.lstat
+
+    def separate_source_device(path: Path) -> os.stat_result:
+        info = lstat(path)
+        if path != source:
+            return info
+        fields = list(info)
+        fields[stat.ST_DEV] = info.st_dev + 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", separate_source_device)
+    assert examples_gate.sockets_under(source) == ([f"mount point {child}"], 0)
 
 
 def _marking_bwrap(tmp_path: Path) -> tuple[dict[str, str], Path]:

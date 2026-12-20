@@ -125,18 +125,26 @@ Exports to any OpenTelemetry Protocol compatible backend (Jaeger, Tempo, Honeyco
 
 ```yaml
 telemetry:
+  enabled: true
   exporters:
     - name: otlp
       options:
         endpoint: ${OTEL_ENDPOINT}  # e.g., "http://localhost:4317"
         headers:
-          Authorization: "Bearer ${OTEL_TOKEN}"
+          authorization: "Bearer ${OTEL_TOKEN}"
         batch_size: 100  # Events per batch (default: 100)
         service_name: elspeth
         service_version: "0.8.0"  # optional
         deployment_environment: production  # optional
         cloud_provider: aws  # optional, explicit; the generic exporter is vendor-neutral
 ```
+
+Use unique gRPC text metadata names containing ASCII letters, digits, dots,
+underscores or hyphens. ELSPETH lowercases names and rejects duplicates after
+conversion. Names ending in `-bin` require binary metadata and are unsupported.
+Use printable ASCII strings for values, with spaces only inside the string.
+If `headers` is omitted, null or empty, the OpenTelemetry SDK checks
+`OTEL_EXPORTER_OTLP_TRACES_HEADERS` first, then `OTEL_EXPORTER_OTLP_HEADERS`.
 
 **Required dependency:**
 ```bash
@@ -297,12 +305,13 @@ ELSPETH uses `${ENV_VAR}` substitution in pipeline config values:
 ```yaml
 # settings.yaml - non-sensitive config only, secrets via env vars
 telemetry:
+  enabled: true
   exporters:
     - name: otlp
       options:
         endpoint: http://localhost:4317
         headers:
-          Authorization: "Bearer ${OTEL_TOKEN}"
+          authorization: "Bearer ${OTEL_TOKEN}"
 ```
 
 ```bash

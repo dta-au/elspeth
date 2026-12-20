@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+from contextlib import closing
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -16,6 +17,7 @@ import respx
 from elspeth.contracts.call_mode import ArchivedCallRequestEvidence, CallModeSession, ReplayCallEvidence, ReplaySSRFRequest
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallStatus, CallType, RunMode
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE
@@ -67,7 +69,7 @@ class _TelemetrySink:
 
 @dataclass
 class _FakeAzureCredential:
-    token: str = "managed-identity-token-123"
+    token: str | bytes = "managed-identity-token-123"
     error: BaseException | None = None
     scopes: list[tuple[str, ...]] = field(default_factory=list)
     close_calls: int = 0
@@ -802,14 +804,15 @@ class TestExecuteSearchHTTP:
 
         assert [(chunk.source_id, chunk.content) for chunk in result] == [("doc1", "Result 1")]
 
-    def test_execute_search_managed_identity_sends_bearer_token(self) -> None:
+    @pytest.mark.parametrize("token", ["managed-identity-token-123", "two words"])
+    def test_execute_search_managed_identity_sends_bearer_token(self, token: str) -> None:
         provider = self._make_managed_identity_provider()
         response_body = {
             "value": [
                 {"@search.score": 5.0, "content": "Result 1", "id": "doc1"},
             ]
         }
-        credential = _FakeAzureCredential()
+        credential = _FakeAzureCredential(token=token)
 
         with (
             patch("azure.identity.ManagedIdentityCredential", return_value=credential),
@@ -823,7 +826,7 @@ class TestExecuteSearchHTTP:
         assert credential.scopes == [("https://search.azure.com/.default",)]
         assert route.calls.last is not None
         request_headers = route.calls.last.request.headers
-        assert request_headers["Authorization"] == "Bearer managed-identity-token-123"
+        assert request_headers["Authorization"] == f"Bearer {token}"
         assert "api-key" not in request_headers
 
     def test_execute_search_managed_identity_token_failure_raises_retrieval_error(self) -> None:
@@ -1118,6 +1121,29 @@ class TestFieldMapping:
             )
 
 
+@pytest.mark.parametrize("readiness", [False, True], ids=["search", "readiness"])
+@pytest.mark.parametrize("token", ["example\tvalue", "", b"sample"], ids=["tab", "empty", "bytes"])
+def test_invalid_identity_header_is_a_permanent_retrieval_error_before_dispatch(readiness: bool, token: str | bytes) -> None:
+    credential = _FakeAzureCredential(token=token)
+    with (
+        closing(_provider(api_key=None, use_managed_identity=True)) as provider,
+        patch("azure.identity.ManagedIdentityCredential", return_value=credential),
+        patch("socket.getaddrinfo", return_value=_PUBLIC_ADDRINFO),
+        respx.mock,
+    ):
+        route = respx.route().respond(status_code=204)
+        with pytest.raises(RetrievalError) as raised:
+            if readiness:
+                provider.runtime_preflight(operation_id="op-1", coordination_token=mock_audit_authority()["coordination_token"])
+            else:
+                provider.search("query", top_k=1, min_score=0.0, **mock_item_audit_authority(), state_id="s1", token_id="t1")
+    assert raised.value.retryable is False
+    assert str(raised.value) == InvalidHTTPHeaderValue.message
+    assert raised.value.__cause__ is None
+    assert credential.scopes == [("https://search.azure.com/.default",)]
+    assert not route.called
+
+
 class TestManagedIdentityCredentialClass:
     """Managed identity means ManagedIdentityCredential, never the DefaultAzureCredential chain."""
 
@@ -1381,7 +1407,7 @@ def test_replay_search_restores_chunks_without_dns_or_http_client() -> None:
     recorder = _FakeExecutionRecorder()
     with (
         patch("socket.getaddrinfo", side_effect=AssertionError("replay resolved live DNS")),
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("HTTP client constructed")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("HTTP client constructed")),
     ):
         provider = AzureSearchProvider(
             config=config,
@@ -1452,7 +1478,7 @@ def test_replay_managed_identity_uses_archived_fingerprint_without_token_or_dns(
     with (
         patch("socket.getaddrinfo", side_effect=AssertionError("replay resolved live DNS")),
         patch("azure.identity.ManagedIdentityCredential", side_effect=AssertionError("replay constructed a credential")),
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("HTTP client constructed")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("HTTP client constructed")),
     ):
         provider = AzureSearchProvider(
             config=config,
@@ -1487,7 +1513,7 @@ def test_verify_missing_source_refuses_before_dns_token_or_http(managed_identity
     )
     with (
         patch(
-            "elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("HTTP client constructed")
+            "elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("HTTP client constructed")
         ) as client_cls,
         patch("socket.getaddrinfo", side_effect=AssertionError("verify resolved DNS before admission")),
         patch("azure.identity.ManagedIdentityCredential", side_effect=AssertionError("verify acquired token before admission")),
@@ -1522,7 +1548,7 @@ def test_verify_blocked_archived_pin_refuses_before_dns_or_token(managed_identit
     )
     with (
         patch(
-            "elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("HTTP client constructed")
+            "elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("HTTP client constructed")
         ) as client_cls,
         patch("socket.getaddrinfo", side_effect=AssertionError("verify resolved DNS after blocked archive")),
         patch("azure.identity.ManagedIdentityCredential", side_effect=AssertionError("verify acquired token after blocked archive")),

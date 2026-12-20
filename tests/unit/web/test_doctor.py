@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import Connection, create_engine
 
 import elspeth.web.doctor as doctor
+from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.plugin_capabilities import (
     CapabilityDeclaration,
     ControlRole,
@@ -1185,7 +1186,8 @@ def test_inspect_database_forwards_pool_and_timeout_and_uses_one_connection(
         "pool_pre_ping": True,
     }
     expected_factory = session_factory if label == "session_schema" else landscape_factory
-    expected_factory.assert_called_once_with(raw_url, **expected_kwargs)
+    expected_url = raw_url if label == "session_schema" else parse_database_url(raw_url)
+    expected_factory.assert_called_once_with(expected_url, **expected_kwargs)
     (landscape_factory if label == "session_schema" else session_factory).assert_not_called()
     probe.assert_called_once_with(connection)
     engine.dispose.assert_called_once_with()

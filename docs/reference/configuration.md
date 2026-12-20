@@ -619,6 +619,12 @@ their response parsing. A revoked policy suspends new chargeable work rather
 than granting an unlimited allowance; existing durable policies remain editable
 even after their issuance defaults are removed.
 
+If Composer refuses a request header before calling the provider SDK, the
+audit records the refusal without a provider measurement. The attempt uses
+zero tokens against the quota. Correct the header and retry. Once the SDK
+starts, an error without usage data leaves the daily total unknown. With an
+applicable token ceiling, that blocks further chargeable work for the UTC day.
+
 Storage usage includes retained run outputs and admitted output/stage reservations,
 as well as uploaded blobs, across the identity's sessions. The container ceiling
 uses the aggregate across identities. Archiving a session retains its run artifacts
@@ -1022,7 +1028,7 @@ For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can mak
 | `json` | Write to JSON file |
 | `text` | Write one configured string field per row as canonical LF-delimited text |
 | `aws_s3` | Write one bounded cumulative CSV, JSON, or JSONL object to AWS S3 |
-| `database` | Write to SQL database |
+| `database` | Write to PostgreSQL or, on the CLI, SQLite using a [supported database URL](#database-urls) |
 | `azure_blob` | Write to Azure Blob Storage |
 | `dataverse` | Write to Microsoft Dataverse via OData v4 REST API |
 
@@ -1400,13 +1406,17 @@ the template never reads `row`; under every declaration it refuses the row
 used as an object, as above. Declare only the fields the query uses: the
 query field needs no declaration.
 
+For `llm` sources and transforms, supply API keys sent as HTTP headers in
+printable ASCII with no leading or trailing spaces. Check the resolved value
+when a key comes from an environment variable or secret store.
+
 `provider: azure` adds:
 
 | Option | Type | Required | Default | Description |
 |--------|------|----------|---------|-------------|
 | `deployment_name` | string | **Yes** | — | Azure OpenAI deployment name; also the default `model` |
 | `endpoint` | string | **Yes** | — | Azure OpenAI endpoint URL |
-| `api_key` | string | **Yes** | — | Azure OpenAI API key |
+| `api_key` | string | **Yes** | — | Azure OpenAI API key. Unset `AZURE_OPENAI_AD_TOKEN` in the process running the source or transform. |
 | `api_version` | string | No | `2024-10-21` | Azure API version. A dated version must be `2024-09-01-preview` or later — the first to define `max_completion_tokens`, which the provider always sends |
 | `tracing` | mapping | No | (none) | Optional plugin-internal tracing (`langfuse` or `azure_ai`) |
 
@@ -1418,8 +1428,8 @@ query field needs no declaration.
 | `region_name` | string | No | (AWS default resolution) | AWS signing-region override |
 | `tracing` | mapping | No | (none) | Optional plugin-internal tracing (`langfuse` only) |
 
-Bedrock has no credential options at all — it uses the ordinary AWS default
-credential chain. See [AWS Bedrock LLM](#aws-bedrock-llm).
+Bedrock uses the AWS default credential chain unless you supply
+[explicit credentials](#aws-bedrock-llm).
 
 `provider: openrouter` adds:
 
@@ -1935,17 +1945,23 @@ transform and the `llm` source) accepts exactly one explicit credential:
 | ------ | ------- |
 | `api_key` | An Amazon Bedrock API key, sent as a bearer token. Mutually exclusive with the three options below. |
 | `aws_access_key_id`, `aws_secret_access_key` | A static IAM credential pair; required together. |
-| `aws_session_token` | Optional; only alongside the pair, for temporary credentials. |
+| `aws_session_token` | Supply alongside the pair for temporary credentials. An explicit pair does not inherit `AWS_SESSION_TOKEN`. |
 
 Supply these as references, never literals: `${AWS_BEARER_TOKEN_BEDROCK}`
 expansion in batch/CLI settings, or a `{secret_ref: NAME}` marker in the web
 Composer (each destination must be authorised by
 `ELSPETH_WEB__SECRET_WIRING_ALLOWLIST`). Credential values are fingerprinted,
 never stored, and never enter the recorded LLM call. A value beginning
-`os.environ/` is refused. See
-[LLM profiles](environment-variables.md) for the profile form, which supports
-the API key only, and for the caveat that a process-level
-`AWS_BEARER_TOKEN_BEDROCK` takes precedence over IAM signing.
+`os.environ/` is refused.
+
+An explicit IAM pair conflicts with a nonempty `AWS_BEARER_TOKEN_BEDROCK`.
+Unset that variable when using the pair. An explicit Bedrock `api_key`
+takes precedence over the environment token. [Web LLM profiles](environment-variables.md#web-llm-configuration)
+support the default credential chain or an API key reference.
+
+Bedrock also checks the environment settings LiteLLM can use for request
+headers. If validation reports an invalid header, correct or unset the named
+variable, including any shared `OPENAI_*` or `LITELLM_*` setting it identifies.
 
 ```yaml
 transforms:
@@ -2863,13 +2879,52 @@ Concurrent drains for one path are serialized across processes.
 | `enabled` | bool | `true` | Enable audit trail recording |
 | `backend` | string | `sqlite` | Database backend: `sqlite`, `sqlcipher`, `postgresql` |
 | `encryption_key_env` | string | `ELSPETH_AUDIT_KEY` | Environment variable holding the SQLCipher passphrase (`backend: sqlcipher` only) |
-| `url` | string | `sqlite:///./state/audit.db` | SQLAlchemy database URL |
+| `url` | string | `sqlite:///./data/audit.db` | [Database URL](#database-urls) matching the selected backend |
 | `export` | object | (disabled) | Post-run audit export configuration |
 | `dump_to_jsonl` | bool | `false` | Write append-only JSONL change journal |
 | `dump_to_jsonl_path` | string | (derived from url) | Path for JSONL journal file; SQLite resolves relative paths against the database directory |
 | `dump_to_jsonl_fail_on_error` | bool | `false` | Fail database startup if a committed outbox batch cannot be published during recovery |
 | `dump_to_jsonl_include_payloads` | bool | `false` | Include request/response bodies in journal |
 | `dump_to_jsonl_payload_base_path` | string | (from payload_store) | Payload store path for inlining |
+
+### Database URLs
+
+Use one of these lowercase SQLAlchemy prefixes for Landscape, Web sessions
+and `database` sinks. The deployment may require a specific backend.
+
+| Database | Accepted prefixes |
+|---|---|
+| SQLite | `sqlite://`, `sqlite+pysqlite://` |
+| PostgreSQL | `postgresql://`, `postgresql+psycopg2://`, `postgresql+psycopg://` |
+
+The `postgres` extra supplies both PostgreSQL drivers. Web runs require
+PostgreSQL for `database` sinks. Keep passwords out of SQLite URLs.
+An `unsupported_driver` error means the prefix must match an entry in the
+table. For `bad_port`, check that the port is a number.
+
+- **SQLite stores.** For a writable unencrypted Landscape file or a Web
+  session file, use a plain path such as `sqlite:///./data/audit.db`.
+  Omit all query options, including `timeout`. A `file:` URI or a symlink
+  as the target is refused. Give each store its own file.
+- **SQLCipher.** Set `backend: sqlcipher`, use a plain SQLite file path and
+  supply the passphrase through `encryption_key_env`. Local Web startup
+  requires a query-free Landscape URL even for an encrypted file.
+- **CLI SQLite sinks.** `sqlite:///out.db?timeout=3` sets a connection
+  option. It also works with `uri=true`. ELSPETH refuses URI parameters
+  that would become part of a plain filename. To apply them, use a
+  `file:` path with `uri=true`, such as
+  `sqlite:///file:out.db?uri=true&cache=shared`.
+
+Audit records derive the URL from the driver's connection arguments. They
+omit passwords and retain only public parameters. PostgreSQL uses libpq's
+public connection keywords. SQLite records URI parameters such as `mode`
+and `cache` only when it opens a `file:` URI with URI processing enabled.
+When SQLCipher constructs such a URI, the recorded URL includes it.
+
+Keep the original table name in sink settings. In artifact locations,
+`sales` uses `db://sales@sqlite:///out.db` and `sales@2026` uses
+`db+quoted://sales%402026@sqlite:///out.db`. Decode the table component
+once for `db+quoted://`. The artifact metadata retains the original name.
 
 ### Landscape schema epoch 52
 
@@ -3545,7 +3600,7 @@ telemetry:
       options:
         endpoint: http://localhost:4317
         headers:
-          Authorization: "Bearer ${OTEL_TOKEN}"
+          authorization: "Bearer ${OTEL_TOKEN}"
 ```
 
 | Field | Type | Default | Description |
@@ -3612,7 +3667,9 @@ Each exporter config has a required name and an `options` block. Exporter-specif
 | `name` | string | **Yes** | `console`, `otlp`, `azure_monitor`, `datadog` |
 | `options` | object | No | Exporter-specific settings (see below) |
 
-**Secrets convention:** keep non-sensitive values in YAML and secrets in `.env`, referenced with `${VAR}`. For example, `options.endpoint` can be set in YAML while `options.headers.Authorization` comes from `.env`.
+Keep non-sensitive values in YAML and reference secrets with `${VAR}`. For
+example, set `options.endpoint` in YAML and supply `OTEL_TOKEN` through the
+environment.
 
 ### Built-in Exporter Options
 
@@ -3628,9 +3685,15 @@ options:
 options:
   endpoint: http://localhost:4317   # required
   headers:
-    Authorization: "Bearer ${OTEL_TOKEN}"  # optional
+    authorization: "Bearer ${OTEL_TOKEN}"  # optional
   batch_size: 100                   # optional
 ```
+
+The [OTLP exporter](../guides/telemetry.md#otlp-exporter) accepts gRPC text
+metadata in `options.headers`. Use ASCII letters, digits, dots, underscores
+or hyphens in names. Names must be unique after lowercasing and cannot end
+in `-bin`. Values must be printable ASCII strings with no leading or trailing
+spaces.
 
 **Azure Monitor**
 ```yaml
@@ -4009,7 +4072,7 @@ telemetry:
       options:
         endpoint: http://localhost:4317
         headers:
-          Authorization: "Bearer ${OTEL_TOKEN}"
+          authorization: "Bearer ${OTEL_TOKEN}"
 ```
 
 ---

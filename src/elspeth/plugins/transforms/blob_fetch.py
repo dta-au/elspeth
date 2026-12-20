@@ -16,6 +16,7 @@ from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
+from elspeth.contracts.http_header_values import require_http_header_value
 from elspeth.contracts.malformed_response import (
     MalformedResponseError,
     ResponseRefusedError,
@@ -124,20 +125,14 @@ class BlobFetchHTTPConfig(BaseModel):
     @field_validator("abuse_contact", "fetch_reason")
     @classmethod
     def _validate_wire_visible_header(cls, value: str, info: Any) -> str:
-        if not value.strip():
+        name = "X-Abuse-Contact" if info.field_name == "abuse_contact" else "X-Fetch-Reason"
+        require_http_header_value(value, name, config_field=f"http.{info.field_name}")
+        if not value:
             raise ValueError(f"{info.field_name} must not be empty")
         if is_wire_visible_placeholder(value):
             raise ValueError(
                 f"{info.field_name} must be supplied by the operator or deployment identity; "
                 "placeholder values are not valid for wire-visible HTTP headers"
-            )
-        if not value.isascii():
-            bad_index = next(i for i, char in enumerate(value) if not char.isascii())
-            bad_char = value[bad_index]
-            raise ValueError(
-                f"{info.field_name} contains a non-ASCII character {bad_char!r} "
-                f"(U+{ord(bad_char):04X}) at position {bad_index}; this value is sent "
-                "verbatim as an HTTP request header and must be ASCII-encodable."
             )
         return value
 
@@ -321,7 +316,7 @@ class BlobFetch(BaseTransform):
     name = "blob_fetch"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:fb68d994f2845ba3"
+    source_file_hash: str | None = "sha256:9edcf4f1a7f5c75f"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True

@@ -13,10 +13,12 @@ from datetime import datetime
 from typing import Any, Final, Literal, get_args
 
 from sqlalchemy import and_, func, select
-from sqlalchemy.engine import Connection, make_url
+from sqlalchemy.engine import Connection
 
+from elspeth.contracts.database_url import database_url_location
 from elspeth.contracts.errors import TransformErrorCategory
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.results import require_recorded_database_location
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.landscape.database import LandscapeDB
@@ -133,11 +135,7 @@ class RunDiagnosticsAuditUnavailableError(RuntimeError):
     """
 
     def __init__(self, *, landscape_run_id: str, landscape_url: str) -> None:
-        parsed = make_url(landscape_url)
-        if parsed.drivername.startswith("sqlite"):
-            audit_location = parsed.database or landscape_url
-        else:
-            audit_location = parsed.render_as_string(hide_password=True)
+        audit_location = database_url_location(landscape_url, sqlite_path=True)
         self.landscape_run_id = landscape_run_id
         self.audit_location = audit_location
         super().__init__(f"Run diagnostics audit database is unavailable for landscape_run_id={landscape_run_id!r} at {audit_location!r}")
@@ -753,6 +751,7 @@ def load_run_diagnostics_from_db(
                 produced_by_state_id=row.produced_by_state_id,
                 sink_effect_id=row.sink_effect_id,
             )
+            require_recorded_database_location(row.artifact_type, row.path_or_uri)
             validate_artifact_publication_projection(
                 producer_kind=producer_kind,
                 publication_performed=row.publication_performed,

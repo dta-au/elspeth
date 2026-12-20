@@ -123,7 +123,7 @@ def load_nonlive_settings_from_yaml_string(
         "unrecognized container shapes are left for settings validation"
     ),
     test_ref="tests/unit/core/test_config.py::test_web_scrape_auth_requires_exact_env_reference_for_file_settings",
-    test_fingerprint="d0f87cf48029d688444c32adda8315a742df4df4939cead1d6c6596756f8cfb1",
+    test_fingerprint="0c015601d736f5b62258cca91814a3b739970abddd07ffae2b4d7648a50f8ffc",
 )
 def _reject_web_scrape_auth_literal(raw_config: Mapping[str, object]) -> None:
     """CLI credentials must come from named environment secrets, never YAML text."""

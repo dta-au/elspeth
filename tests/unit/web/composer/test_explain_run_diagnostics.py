@@ -318,6 +318,55 @@ async def test_explain_run_diagnostics_wraps_litellm_policy_exceptions(
     assert type(litellm_exception).__name__ in str(exc_info.value)
 
 
+@pytest.mark.parametrize("outcome", ["header", "transport", "identity", "route"])
+@pytest.mark.asyncio
+async def test_run_diagnostics_provider_request_failure_has_one_disposition(
+    composer_service_without_sessions_service: ComposerServiceImpl, admission_context: ProviderCallCustody, outcome: str
+) -> None:
+    import httpx
+
+    from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+    from elspeth.web.composer.provider_config import ProviderCredentialConflict, ProviderRouteMismatch
+
+    service = composer_service_without_sessions_service
+    sessions = service._sessions_service
+    assert sessions is not None
+    recorder = BufferingRecorder()
+    refusal = {
+        "identity": ProviderCredentialConflict("composer"),
+        "route": ProviderRouteMismatch("openai", "anthropic"),
+        "header": InvalidHTTPHeaderValue(),
+        "transport": None,
+    }[outcome]
+    expected = "ProviderTransportEncodingFailure" if refusal is None else type(refusal).__name__
+    with (
+        patch("elspeth.web.composer.provider_gateway.require_provider_environment", side_effect=refusal),
+        patch("litellm.acompletion", side_effect=httpx.LocalProtocolError("private marker")) as sdk,
+        patch.object(sessions, "finish_provider_attempt", wraps=sessions.finish_provider_attempt) as finish,
+        patch.object(sessions, "cancel_undispatched_provider_attempt", wraps=sessions.cancel_undispatched_provider_attempt) as cancel,
+        pytest.raises(ComposerServiceError) as caught,
+    ):
+        await service.explain_run_diagnostics(
+            {"run_id": "unit", "status": "failed", "rows": []},
+            recorder=recorder,
+            session_operation_context=admission_context.context,
+            provider_custody=admission_context,
+        )
+    assert str(caught.value) == f"LLM unavailable ({expected})"
+    assert sdk.call_count == int(outcome == "transport")
+    assert "private marker" not in repr(recorder.llm_calls)
+    if outcome in ("identity", "route"):
+        cancel.assert_awaited_once()
+        finish.assert_not_awaited()
+        assert not recorder.llm_calls
+    else:
+        cancel.assert_not_awaited()
+        finish.assert_awaited_once()
+        [call] = recorder.llm_calls
+        assert call.call_id == finish.await_args.kwargs["call"].call_id
+        assert call.error_class == expected and call.status is ComposerLLMCallStatus.API_ERROR
+
+
 @pytest.mark.parametrize("exc_cls", [RuntimeError, ValueError, asyncio.CancelledError])
 @pytest.mark.asyncio
 async def test_unrelated_exceptions_propagate(

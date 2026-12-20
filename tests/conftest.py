@@ -74,6 +74,17 @@ import elspeth.engine.executors.declaration_contract_bootstrap  # noqa: F401
 # local before any row runs.
 configure_litellm_pricing()
 
+
+@pytest.fixture
+def clean_provider_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate admission cases, including when run against earlier provider tables."""
+    prefixes = ("ANTHROPIC_", "AWS_", "AZURE_", "BEDROCK_", "BOTO_", "BOTOCORE_", "_X_AMZN_", "LITELLM_", "OPENAI_", "OPENROUTER_", "OR_")
+    for name in tuple(os.environ):
+        if name.startswith(prefixes) or name in {"ACTIONS_ID_TOKEN_REQUEST_TOKEN", "IDENTITY_HEADER", "MSI_SECRET", "USE_LITELLM_PROXY"}:
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+
 pytest_plugins = ["tests.fixtures.azurite"]
 
 # ---------------------------------------------------------------------------

@@ -17,87 +17,50 @@ Leading underscore on the module name marks it as a test-internal helper
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock, patch
 
 import httpx
+import pytest
 
 from elspeth.contracts import TransformResult
 from elspeth.plugins.infrastructure.batching.mixin import BatchTransformMixin
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.factories import make_streaming_response
 
 from .test_batch_transform_protocol import CollectingOutputPort
 
 if TYPE_CHECKING:
     from elspeth.contracts.plugin_context import PluginContext
 
-# Bound at import time so the spec_set target is the real httpx.Client class
-# rather than a string lookup against a possibly-patched module attribute.
-_HTTPX_CLIENT_CLASS = httpx.Client
+
+@dataclass(slots=True)
+class AzureBatchResponse:
+    """Serve a fresh, unread JSON response for every row and retry."""
+
+    data: dict[str, Any]
+    status_code: int = 200
+
+    def set_response(self, data: dict[str, Any], *, status_code: int = 200) -> None:
+        self.data = data
+        self.status_code = status_code
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        return make_streaming_response(
+            self.status_code,
+            body=json.dumps(self.data).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
 
 
-def create_http_response(
-    response_data: dict[str, Any],
-    *,
-    url: str,
-    status_code: int = 200,
-) -> httpx.Response:
-    """Build an httpx.Response(status, json=...) bound to a POST request at ``url``.
-
-    Used by tests that need to override the per-call response on the mocked
-    httpx.Client to exercise specific Azure-service response shapes.
-    """
-    return httpx.Response(
-        status_code,
-        json=response_data,
-        request=httpx.Request("POST", url),
-    )
-
-
-@contextmanager
-def patch_httpx_client_with_default(
-    default_response_factory: Callable[[], dict[str, Any]],
-) -> Iterator[MagicMock]:
-    """Patch httpx.Client; mocked client.post returns ``default_response_factory()``.
-
-    Yields the patched class (``mock_client_class``). Per-test overrides should
-    update ``mock_client_class.return_value.post.side_effect`` with a new
-    callable — typically built around :func:`create_http_response`.
-
-    The default factory is a callable rather than a precomputed dict so each
-    request returns a fresh response object (httpx.Response is single-use for
-    body-stream consumption in some integrations).
-    """
-    with patch("httpx.Client", autospec=True) as mock_client_class:
-        mock_client_instance = MagicMock(spec_set=_HTTPX_CLIENT_CLASS)
-
-        def _mocked_post(url: str, **_: object) -> httpx.Response:
-            return create_http_response(default_response_factory(), url=url)
-
-        mock_client_instance.post.side_effect = _mocked_post
-        mock_client_class.return_value = mock_client_instance
-        yield mock_client_class
-
-
-def set_httpx_response(
-    mock_client_class: MagicMock,
-    response_data: dict[str, Any],
-    *,
-    status_code: int = 200,
-) -> None:
-    """Override the mocked httpx.Client to return ``response_data`` for every POST.
-
-    Use inside a test after the autouse fixture has patched httpx.Client, when
-    the test wants a specific response shape rather than the fixture's default.
-    """
-    mock_client_instance = mock_client_class.return_value
-
-    def _mocked_post(url: str, **_: object) -> httpx.Response:
-        return create_http_response(response_data, url=url, status_code=status_code)
-
-    mock_client_instance.post.side_effect = _mocked_post
+def mock_azure_http(monkeypatch: pytest.MonkeyPatch, default_data: dict[str, Any]) -> AzureBatchResponse:
+    """Keep HTTPX request construction and streaming, replacing only network I/O."""
+    response = AzureBatchResponse(default_data)
+    transport = httpx.MockTransport(response.handle_request)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport.handle_request)
+    return response
 
 
 def submit_and_collect_single_result(

@@ -13,6 +13,7 @@ from sqlalchemy.exc import ArgumentError
 
 from elspeth.config_loading import load_settings_from_config_dict
 from elspeth.contracts.data import CompatibilityResult
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 from elspeth.contracts.errors import FrameworkBugError, SinkEffectCapabilityError
 from elspeth.contracts.secrets import (
     AdmittedSecretSite,
@@ -70,7 +71,7 @@ from elspeth.web.execution.schemas import (
     ValidationError,
     ValidationWarning,
 )
-from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 
 
 def _state(*, version: int = 1) -> CompositionState:
@@ -191,11 +192,11 @@ def _graphed(graph: ExecutionGraph | None = None) -> GraphedRuntime:
     return GraphedRuntime(instantiated=_instantiated(), graph=graph or _graph(), graph_warnings=())
 
 
-def _snapshot() -> PluginAvailabilitySnapshot:
+def _snapshot(*available: PluginId) -> PluginAvailabilitySnapshot:
     return PluginAvailabilitySnapshot.create(
         policy_hash="runtime-phase-test",
         principal_scope="local:test",
-        available=frozenset(),
+        available=frozenset(available),
         unavailable=(),
         selected=(),
         usable_profile_aliases=(),
@@ -465,6 +466,49 @@ def test_plugin_phase_discriminates_expected_construction_failures(error: Except
         assert "collision_policy='auto_increment'" in result.errors[0].suggestion
 
 
+@pytest.mark.usefixtures("clean_provider_environment")
+@pytest.mark.parametrize(
+    ("variable", "value", "guidance"),
+    [("OPENAI_ORG_ID", "ExampleValueé", "ASCII"), ("AZURE_OPENAI_AD_TOKEN", "ExampleValue", "Unset")],
+)
+def test_plugin_phase_reports_provider_environment_configuration(
+    monkeypatch: pytest.MonkeyPatch, variable: str, value: str, guidance: str
+) -> None:
+    config = {
+        "provider": "azure",
+        "deployment_name": "gpt-4o-mini",
+        "endpoint": "https://example.openai.azure.com",
+        "api_key": "ConfiguredExample",
+        "prompt_template": "Summarise the audit topic.",
+        "schema": {"mode": "observed"},
+        "on_validation_failure": "discard",
+    }
+    settings = load_settings_from_config_dict(
+        {
+            "sources": {"briefing": {"plugin": "llm", "options": config, "on_success": "output"}},
+            "sinks": {
+                "output": {
+                    "plugin": "json",
+                    "on_write_failure": "discard",
+                    "options": {"path": "report.json", "schema": {"mode": "observed"}},
+                }
+            },
+        }
+    )
+    monkeypatch.setenv(variable, value)
+    result = validate_runtime_plugins(
+        LoadedRuntime(materialized=_materialized(), settings=settings),
+        plugin_snapshot=_snapshot(PluginId("source", "llm"), PluginId("sink", "json")),
+        instantiate_plugins=instantiate_runtime_plugins,
+    )
+    assert isinstance(result, PhaseFailure)
+    assert result.failed_check.name == result.readiness.blockers[0].code == "plugin_instantiation"
+    (error,) = result.errors
+    assert (error.component_type, error.component_id) == ("source", "llm")
+    assert variable in error.message and guidance in error.message
+    assert "ConfiguredExample" not in repr(result) and "ExampleValue" not in repr(result)
+
+
 def test_plugin_phase_propagates_unexpected_exceptions() -> None:
     with pytest.raises(RuntimeError, match="plugin invariant"):
         validate_runtime_plugins(
@@ -497,6 +541,24 @@ def test_plugin_phase_input_errors_are_typed_and_scrubbed(error: Exception, capl
     assert result.errors[0].message == "A configured step could not be constructed during runtime validation."
     assert "DUMMYPASSWORDMARKER" not in repr(result)
     assert "DUMMYPASSWORDMARKER" not in caplog.text
+
+
+def test_plugin_phase_reports_database_url_category(caplog: pytest.LogCaptureFixture) -> None:
+    with pytest.raises(InvalidDatabaseURL) as caught:
+        parse_database_url("postgresql://RoleZ9:PhaseNeedleZ9@HostZ9:PhaseNeedleZ9/StoreZ9")  # secret-scan: allow-this-line
+    result = validate_runtime_plugins(
+        _loaded(),
+        plugin_snapshot=_snapshot(),
+        instantiate_plugins=_autospec_callable(instantiate_runtime_plugins, side_effect=caught.value),
+    )
+    assert isinstance(result, PhaseFailure)
+    assert result.failed_check.name == "plugin_instantiation"
+    assert result.errors[0].error_code == "runtime_plugin_instantiation_failed"
+    assert result.errors[0].message == result.failed_check.detail
+    assert "bad_port" in result.errors[0].message
+    for fragment in ("postgresql", "RoleZ9", "PhaseNeedleZ9", "HostZ9", "StoreZ9"):
+        assert fragment not in repr(result)
+        assert fragment not in caplog.text
 
 
 def test_plugin_phase_placement_refusal_preserves_authored_fix_and_node_attribution() -> None:

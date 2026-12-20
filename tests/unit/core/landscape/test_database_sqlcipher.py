@@ -22,6 +22,15 @@ sqlcipher3 = pytest.importorskip("sqlcipher3", reason="sqlcipher3 not installed 
 class TestSQLCipherCreateAndRead:
     """Basic CRUD operations on an encrypted database."""
 
+    def test_plain_path_with_uri_parameters_uses_the_sqlcipher_filename(self, tmp_path: Path) -> None:
+        from elspeth.core.landscape.database import LandscapeDB
+
+        path = tmp_path / "uri.db"
+        url = f"sqlite:///{path}?uri=true&cache=private"
+        with LandscapeDB.from_url(url, passphrase="test-query-options") as db, db.connection() as connection:
+            main = connection.exec_driver_sql("PRAGMA database_list").first()
+            assert main is not None and Path(main[2]) == path
+
     @pytest.mark.parametrize("option", ["check_same_thread", "uri"])
     @pytest.mark.parametrize("value", ["tru", "invalid", "2"])
     def test_malformed_boolean_query_rejected_before_database_creation(self, tmp_path: Path, option: str, value: str) -> None:
@@ -79,6 +88,35 @@ class TestSQLCipherCreateAndRead:
         with pytest.raises(ValueError, match="SQLCipher URL query parameters must occur exactly once"):
             LandscapeDB._create_sqlcipher_engine(f"sqlite:///{db_path}?timeout=1&timeout=2", "test-boundary-passphrase")
         assert not db_path.exists()
+
+    def test_sqlcipher_record_uses_creator_arguments(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.contracts.database_url import parse_database_url
+        from elspeth.core.config import _sanitize_dsn
+        from elspeth.core.landscape.database import LandscapeDB
+
+        raw = f"sqlite:///{tmp_path / 'audit.db'}?mode=rw&immutable=1&timeout=4&hexkey=FAKE"
+        audit = parse_database_url(_sanitize_dsn(raw, sqlcipher=True)[0])
+        assert audit.query == {"uri": "true", "mode": "rw", "immutable": "1", "timeout": "4.0"}
+        engine = LandscapeDB._create_sqlcipher_engine(raw, "FAKE", read_only=True)
+        descriptor = parse_database_url(engine.get_execution_options()["landscape_descriptor"])
+
+        class Captured(Exception):
+            pass
+
+        def capture(filename: str, **kwargs: object) -> None:
+            assert filename.endswith("?mode=ro&hexkey=FAKE")
+            assert kwargs == {"uri": True, "timeout": 4.0, "check_same_thread": False}
+            assert descriptor.query == {"uri": "true", "mode": "ro", "timeout": "4.0"}
+            # The record names the file: URI SQLCipher opens, so its parameters read back as applied.
+            assert descriptor.database == filename.partition("?")[0]
+            raise Captured
+
+        monkeypatch.setattr(sqlcipher3, "connect", capture)
+        try:
+            with pytest.raises(Captured):
+                engine.connect()
+        finally:
+            engine.dispose()
 
     def test_query_option_does_not_bypass_existing_store_admission(self, tmp_path: Path) -> None:
         from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
@@ -412,10 +450,13 @@ class TestSQLCipherRejectsNonSQLite:
             LandscapeDB.from_url("postgresql://user:pass@host/mydb", passphrase="test-key")  # secret-scan: allow-this-line
 
     def test_sqlcipher_rejects_mysql_url(self) -> None:
+        from elspeth.contracts.database_url import DatabaseURLRejection, InvalidDatabaseURL
         from elspeth.core.landscape.database import LandscapeDB
 
-        with pytest.raises(ValueError, match="requires a SQLite database URL"):
+        with pytest.raises(InvalidDatabaseURL) as caught:
             LandscapeDB.from_url("mysql://user:pass@host/mydb", passphrase="test-key")  # secret-scan: allow-this-line
+
+        assert caught.value.reason is DatabaseURLRejection.UNSUPPORTED_DRIVER
 
     def test_sqlcipher_rejects_postgresql_with_driver(self) -> None:
         """Driver variants like postgresql+psycopg2 are also rejected."""

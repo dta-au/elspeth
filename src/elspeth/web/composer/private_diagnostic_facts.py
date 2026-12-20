@@ -14,6 +14,7 @@ from elspeth.contracts.composer_audit import PrivateFailureFacts, PrivateReceive
 from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT, find_credential_material
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.diagnostic_evidence import _decode
+from elspeth.web.composer.provider_errors import ProviderTransportEncodingFailure
 
 
 def safe_failure_text(value: object, limit: int) -> str | None:
@@ -28,13 +29,16 @@ def safe_failure_text(value: object, limit: int) -> str | None:
     return REDACTED_CREDENTIAL_TEXT if find_credential_material(value, purpose="conservative") is not None else value
 
 
-def capture_failure_facts(exc: BaseException) -> PrivateFailureFacts:
+def capture_failure_facts(exc: BaseException, *, types_only: bool = False) -> PrivateFailureFacts:
     """Capture a bounded private graph from builtin exception storage only.
 
     Node relation is first discovery; explicit edges describe all captured
     relationships. Suppressed context and group membership are provenance,
     not a selection of the operative cause. Reserve topology before text.
+    In types-only mode exception arguments contribute edges only.
     """
+    if not types_only and type(exc) is ProviderTransportEncodingFailure:
+        return exc.facts
     nodes: list[JsonValue] = []
     edges: list[JsonValue] = []
     seen: dict[int, int] = {}
@@ -49,19 +53,21 @@ def capture_failure_facts(exc: BaseException) -> PrivateFailureFacts:
         seen[id(current)] = node_id
         active.add(id(current))
         name = type.__dict__["__name__"].__get__(type(current))
+        if types_only:
+            module = type.__dict__["__module__"].__get__(type(current))
+            qualified = type.__dict__["__qualname__"].__get__(type(current))
+            if type(module) is str and type(qualified) is str and len(module) + len(qualified) < 128:
+                name = f"{module}.{qualified}"
         safe_name = safe_failure_text(name, 128) or "unavailable"
         if len(canonical_json(safe_name).encode("utf-8")) > 160:
             safe_name = "unavailable"
-        arguments: list[JsonValue] = []
-        node: dict[str, JsonValue] = {
-            "id": node_id,
-            "relation": relation,
-            "class": safe_name,
-            "arguments": arguments,
-            "suppressed_context": BaseException.__dict__["__suppress_context__"].__get__(current),
-        }
+        node: dict[str, JsonValue] = {"id": node_id, "relation": relation, "class": safe_name}
         args = BaseException.__dict__["args"].__get__(current)
-        if type(args) is tuple:
+        arguments: list[JsonValue] = []
+        if not types_only:
+            node["arguments"] = arguments
+            node["suppressed_context"] = BaseException.__dict__["__suppress_context__"].__get__(current)
+        if not types_only and type(args) is tuple:
             for argument in args[:4]:
                 safe = safe_failure_text(argument, 2048)
                 # Filter the whole bounded original before fitting any text.
@@ -76,7 +82,7 @@ def capture_failure_facts(exc: BaseException) -> PrivateFailureFacts:
                     slot["text_omitted"] = True
                     text_slots.append((slot, safe))
             node["omitted_arguments"] = max(0, len(args) - 4)
-        if any(base is OSError for base in type.__dict__["__mro__"].__get__(type(current))[:16]):
+        if not types_only and any(base is OSError for base in type.__dict__["__mro__"].__get__(type(current))[:16]):
             number = OSError.__dict__["errno"].__get__(current)
             if type(number) is int and number in errno.errorcode:
                 node["errno"] = number
@@ -99,6 +105,14 @@ def capture_failure_facts(exc: BaseException) -> PrivateFailureFacts:
             if len(members) > 8:
                 reasons.add("group_member_limit")
             candidates.extend(("group_member", member, index) for index, member in enumerate(members[:8]))
+        if types_only and type(args) is tuple:
+            for argument in args:
+                if issubclass(type(argument), BaseException):
+                    if len(candidates) == 16:
+                        omitted_edges += 1
+                        reasons.add("edge_limit")
+                    else:
+                        candidates.append(("argument", argument, None))
         for index, (edge_relation, target, member_index) in enumerate(candidates):
             if len(edges) == 16:
                 omitted: dict[str, JsonValue] = {
@@ -106,6 +120,8 @@ def capture_failure_facts(exc: BaseException) -> PrivateFailureFacts:
                     "context": sum(item[0] == "context" for item in candidates[index:]),
                     "group_member": sum(item[0] == "group_member" for item in candidates[index:]),
                 }
+                if types_only:
+                    omitted["argument"] = sum(item[0] == "argument" for item in candidates[index:])
                 node["omitted_relations"] = omitted
                 omitted_edges += len(candidates) - index
                 reasons.add("edge_limit")

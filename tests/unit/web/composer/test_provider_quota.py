@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,8 +22,11 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionRefused,
     QuotaDisposition,
 )
-from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_audit import PrivateFailureFacts, PrivateReceivedDiagnostic
+from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ReasoningWithhold
+from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
@@ -47,6 +51,7 @@ from elspeth.web.required_work import (
     RequiredWorkRole,
 )
 from elspeth.web.sessions.protocol import SessionServiceProtocol
+from tests.fixtures.provider_custody import _fenced_provider_owner
 from tests.unit.web.composer.test_prompt_guard_admission import _checks
 from tests.unit.web.sessions.test_token_usage_adapters import _ledger, _quota_service
 
@@ -491,6 +496,118 @@ async def test_scoped_unaudited_dispatch_fails_before_provider_and_scope_resets(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        {"model_returned": "served-model"},
+        {"provider_served": "endpoint"},
+        {"provider_request_id": "provider-id"},
+        {"finish_reason": "stop"},
+        {"prompt_tokens": 0},
+        {"completion_tokens": 1},
+        {"total_tokens": 1},
+        {"cached_prompt_tokens": 0},
+        {"cache_creation_input_tokens": 0},
+        {"cache_read_input_tokens": 0},
+        {"reasoning_tokens": 0},
+        {"reasoning_content": ""},
+        {"reasoning_details": ()},
+        {"thinking_blocks": ()},
+        {"reasoning_withholds": (ReasoningWithhold("composer_provider_response", "token_shape", "2", "reasoning_content"),)},
+        {"provider_cost": 0.0, "provider_cost_source": "response_usage.cost"},
+        {"private_diagnostics": (PrivateReceivedDiagnostic("evidence", "tool", "action", None, "{}", None),)},
+        {"private_failure": PrivateFailureFacts("{}")},
+        {"private_request": PrivateProviderContext("retained", "{}")},
+        {"error_message": "other error"},
+        {"error_class": "OtherError"},
+        {"status": ComposerLLMCallStatus.TIMEOUT},
+    ],
+    ids=lambda outcome: next(iter(outcome)),
+)
+async def test_header_refusal_excludes_provider_outcomes(outcome: dict[str, Any]) -> None:
+    messages = [{"role": "user", "content": "Hello"}]
+    with _fenced_provider_owner() as (_, owner, _):
+        custody = owner.mint(ProviderInvocationFamily.PRIMARY)
+        with patch("litellm.acompletion") as sdk, pytest.raises(InvalidHTTPHeaderValue):
+            await _litellm_acompletion(
+                provider_custody=custody,
+                prompt_guard_mount=None,
+                prompt_guard_mode="debug-when-unconfigured",
+                prompt_guard_role="composer",
+                prompt_guard_user_prompt="Hello",
+                messages=messages,
+                model="test-model",
+                extra_headers={"X-Example": "invalid\nvalue"},
+            )
+        sdk.assert_not_called()
+        assert custody.needs_terminal_audit()
+        call = build_llm_call_record(
+            model_requested="test-model",
+            pricing_model="catalog-model",
+            messages=messages,
+            tools=None,
+            status=ComposerLLMCallStatus.API_ERROR,
+            started_at=datetime.now(UTC),
+            started_ns=time.monotonic_ns() - 50_000_000,
+            temperature=0,
+            seed=1,
+            error_class=InvalidHTTPHeaderValue.__name__,
+            error_message=InvalidHTTPHeaderValue.message,
+            provider_custody=custody,
+        )
+        assert call.latency_ms >= 50 and call.pricing_model == "catalog-model"
+        assert custody.attempt is not None and call.started_at == custody.attempt.started_at
+        assert call.call_id == custody.attempt.attempt_id
+        assert call.is_header_refusal
+        if "error_class" not in outcome:
+            # Even fields omitted from public audit cannot accompany a local refusal.
+            with pytest.raises(ValueError, match="header refusal"):
+                replace(call, **outcome)
+            await custody.settle()
+            assert custody.attempt is None and custody.call is None
+            return
+        incompatible = replace(call, **outcome)
+        assert not incompatible.is_header_refusal
+        with pytest.raises(AuditIntegrityError, match="matching admission"):
+            custody.bind_call(incompatible)
+        with pytest.raises(AuditIntegrityError, match="replaced actual admitted identity"):
+            custody.retain_audit(incompatible)
+        assert custody.call is call
+        # Settlement rechecks the retained record even after a valid binding.
+        custody.call = incompatible
+        with pytest.raises(AuditIntegrityError, match="complete terminal audit"):
+            await custody.settle()
+        assert custody.retain_audit(call)
+        await custody.settle()
+        assert custody.attempt is None and custody.call is None
+
+
+@pytest.mark.asyncio
+async def test_sdk_entry_cannot_acquire_a_header_refusal() -> None:
+    with _fenced_provider_owner() as (_, owner, _):
+        custody = owner.mint(ProviderInvocationFamily.PRIMARY)
+        await custody.admit(model="test-model")
+        custody.mark_sdk_entered()
+        refused = build_llm_call_record(
+            model_requested="test-model",
+            messages=[{"role": "user", "content": "Hello"}],
+            tools=None,
+            status=ComposerLLMCallStatus.API_ERROR,
+            started_at=datetime.now(UTC),
+            started_ns=time.monotonic_ns(),
+            temperature=None,
+            seed=None,
+            error_class=InvalidHTTPHeaderValue.__name__,
+            error_message=InvalidHTTPHeaderValue.message,
+        )
+        assert refused.is_header_refusal
+        with pytest.raises(AuditIntegrityError, match="matching admission"):
+            custody.bind_call(refused)
+        custody.bind_call(replace(refused, error_class="ProviderTransportEncodingFailure", error_message="Provider transport failed."))
+        await custody.settle()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("first_usage", "expected_calls"), [(999, 2), (1000, 1), (1001, 1)])
 async def test_one_turn_obeys_actual_persisted_daily_cap(tmp_path: Path, first_usage: int, expected_calls: int) -> None:
     """Keep the real guarded SDK boundary and fenced SQL cap/accounting integration."""
@@ -589,6 +706,7 @@ async def test_one_turn_obeys_actual_persisted_daily_cap(tmp_path: Path, first_u
         assert len(_ledger(engine)) == expected_calls
         assert len(refusals) == 1
         assert len(recorder.llm_calls) == expected_calls
+        assert all(not call.is_header_refusal for call in recorder.llm_calls)
         assert len(_checks(engine)) == expected_calls + 1
         # Each repeated identical turn reuses the first check's allow in this session.
         assert len(guard_requests) == 1

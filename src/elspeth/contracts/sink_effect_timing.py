@@ -9,12 +9,18 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+
+type MemberAdmissionFailure = InvalidHTTPHeaderValue | LimiterWaitExceeded | LimiterWaitInterrupted
 
 
 def validate_member_no_send(data: Mapping[str, object]) -> None:
     from elspeth.contracts.call_data import HTTPCallError
 
-    if data == HTTPCallError.interrupted_before_send().to_dict() and data["request_sent"] is False:
+    if (
+        data in (HTTPCallError.interrupted_before_send().to_dict(), HTTPCallError.invalid_header().to_dict())
+        and data["request_sent"] is False
+    ):
         return
     if data != LimiterWaitExceeded.from_audit_dict(data).to_audit_dict():
         raise AuditIntegrityError("Invalid member limiter failure")
@@ -24,7 +30,7 @@ def validate_retry_not_sent(data: Mapping[str, object]) -> None:
     """The prior dispatches were throttled. Only the last retry was unsent."""
     if (
         set(data) != {"type", "request_sent", "prior_statuses", "retry"}
-        or data["type"] != "LimiterRetryNotSent"
+        or data["type"] not in ("LimiterRetryNotSent", "HeaderRetryNotSent")
         or data["request_sent"] is not True
     ):
         raise AuditIntegrityError("Invalid member retry failure")
@@ -38,6 +44,8 @@ def validate_retry_not_sent(data: Mapping[str, object]) -> None:
     ):
         raise AuditIntegrityError("Invalid member retry evidence")
     validate_member_no_send(retry)
+    if (data["type"] == "HeaderRetryNotSent") != (retry["type"] == InvalidHTTPHeaderValue.code):
+        raise AuditIntegrityError("Member retry category disagrees with its refusal")
 
 
 def _sum_measured(total: float | None, value: float | None) -> float | None:
@@ -65,21 +73,23 @@ class MemberCallTiming:
         if bool(self.statuses) != (self.latency_ms is not None):
             raise ValueError("Every member dispatch needs a provider duration")
 
-    def admission_failure(self, failure: LimiterWaitExceeded | LimiterWaitInterrupted) -> dict[str, object]:
+    def admission_failure(self, failure: MemberAdmissionFailure) -> dict[str, object]:
         from elspeth.contracts.call_data import HTTPCallError
 
-        if self.limiter_wait_ms is None:
-            raise ValueError("Member admission failure requires a measured wait")
-        if type(failure) is LimiterWaitInterrupted:
+        if type(failure) is InvalidHTTPHeaderValue:
+            error = HTTPCallError.invalid_header()
+        elif self.limiter_wait_ms is None:
+            raise ValueError("Member limiter failure requires a measured wait")
+        elif type(failure) is LimiterWaitInterrupted:
             error = HTTPCallError.interrupted_before_send()
         elif type(failure) is LimiterWaitExceeded:
             error = HTTPCallError.from_limiter_refusal(failure)
         else:
-            raise TypeError("Expected a member limiter failure")
+            raise TypeError("Expected a member admission failure")
         if not self.statuses:
             return error.to_dict()
         evidence: dict[str, object] = {
-            "type": "LimiterRetryNotSent",
+            "type": "HeaderRetryNotSent" if type(failure) is InvalidHTTPHeaderValue else "LimiterRetryNotSent",
             "request_sent": True,
             "prior_statuses": list(self.statuses),
             "retry": error.to_dict(),

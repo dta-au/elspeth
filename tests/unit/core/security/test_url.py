@@ -32,7 +32,7 @@ class TestSanitizedDatabaseUrl:
     def test_password_removed_from_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Password is removed from sanitized URL."""
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-        url = "postgresql://user:secret@host/db"
+        url = "postgresql://user:secret@host/db"  # secret-scan: allow-this-line
 
         result = SanitizedDatabaseUrl.from_raw_url(url)
 
@@ -42,7 +42,7 @@ class TestSanitizedDatabaseUrl:
     def test_fingerprint_computed_when_password_present(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Fingerprint is computed for the password."""
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-        url = "postgresql://user:secret@host/db"
+        url = "postgresql://user:secret@host/db"  # secret-scan: allow-this-line
 
         result = SanitizedDatabaseUrl.from_raw_url(url)
 
@@ -52,8 +52,8 @@ class TestSanitizedDatabaseUrl:
     def test_same_password_same_fingerprint(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Same password produces same fingerprint."""
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-        url1 = "postgresql://user:secret@host1/db"
-        url2 = "postgresql://user:secret@host2/db"
+        url1 = "postgresql://user:secret@host1/db"  # secret-scan: allow-this-line
+        url2 = "postgresql://user:secret@host2/db"  # secret-scan: allow-this-line
 
         result1 = SanitizedDatabaseUrl.from_raw_url(url1)
         result2 = SanitizedDatabaseUrl.from_raw_url(url2)
@@ -63,8 +63,8 @@ class TestSanitizedDatabaseUrl:
     def test_different_passwords_different_fingerprints(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Different passwords produce different fingerprints."""
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-        url1 = "postgresql://user:secret1@host/db"
-        url2 = "postgresql://user:secret2@host/db"
+        url1 = "postgresql://user:secret1@host/db"  # secret-scan: allow-this-line
+        url2 = "postgresql://user:secret2@host/db"  # secret-scan: allow-this-line
 
         result1 = SanitizedDatabaseUrl.from_raw_url(url1)
         result2 = SanitizedDatabaseUrl.from_raw_url(url2)
@@ -74,7 +74,7 @@ class TestSanitizedDatabaseUrl:
     def test_raises_when_password_present_no_key_production_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Raises SecretFingerprintError when password present but no key in production mode."""
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
-        url = "postgresql://user:secret@host/db"
+        url = "postgresql://user:secret@host/db"  # secret-scan: allow-this-line
 
         with pytest.raises(SecretFingerprintError, match="ELSPETH_FINGERPRINT_KEY"):
             SanitizedDatabaseUrl.from_raw_url(url, fail_if_no_key=True)
@@ -82,7 +82,7 @@ class TestSanitizedDatabaseUrl:
     def test_dev_mode_sanitizes_without_fingerprint(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Dev mode (fail_if_no_key=False) sanitizes but returns None fingerprint."""
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
-        url = "postgresql://user:secret@host/db"
+        url = "postgresql://user:secret@host/db"  # secret-scan: allow-this-line
 
         result = SanitizedDatabaseUrl.from_raw_url(url, fail_if_no_key=False)
 
@@ -113,25 +113,34 @@ class TestSanitizedDatabaseUrl:
         assert ":@" not in result.sanitized_url
         assert "user@host/db" in result.sanitized_url
 
-    def test_empty_password_fingerprint(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("driver", ["postgresql", "postgresql+psycopg", "postgresql+psycopg2"])
+    def test_empty_password_fingerprint(self, monkeypatch: pytest.MonkeyPatch, driver: str) -> None:
         """Empty password produces a fingerprint (of the empty string)."""
+        from elspeth.contracts.security import secret_fingerprint
+        from elspeth.core.config import _sanitize_dsn
+
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-        url = "postgresql://user:@host/db"
+        url = f"{driver}://user:@host/db"
 
         result = SanitizedDatabaseUrl.from_raw_url(url)
 
         # Empty string still gets fingerprinted for audit completeness
         assert result.fingerprint is not None
         assert len(result.fingerprint) == 64
+        assert result.fingerprint == secret_fingerprint("")
+        assert _sanitize_dsn(url) == (f"{driver}://user@host/db", result.fingerprint, True)
+        assert SanitizedDatabaseUrl.from_raw_url(f"{driver}://user@host/db").fingerprint is None
+        overridden = SanitizedDatabaseUrl.from_raw_url(url + "?password=" + "synthetic")
+        assert overridden.fingerprint == secret_fingerprint("synthetic")
 
     def test_unix_socket_dsn_sanitized(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Unix-socket DSNs (no hostname) are sanitized without corruption.
 
-        Regression: urlparse("postgresql://user:pass@/dbname").hostname is None.
+        Regression: urlparse gives hostname None for a URL with userinfo and an empty host.
         Naive f-string interpolation produces "user@None" instead of "user@".
         """
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-        url = "postgresql://user:pass@/dbname?host=/var/run/postgresql"
+        url = "postgresql://user:pass@/dbname?host=/var/run/postgresql"  # secret-scan: allow-this-line
 
         result = SanitizedDatabaseUrl.from_raw_url(url)
 
@@ -139,7 +148,7 @@ class TestSanitizedDatabaseUrl:
         assert "None" not in result.sanitized_url
         # Should preserve path and query
         assert "/dbname" in result.sanitized_url
-        assert "host=/var/run/postgresql" in result.sanitized_url
+        assert "host=%2Fvar%2Frun%2Fpostgresql" in result.sanitized_url
         assert result.sanitized_url.startswith("postgresql://user@/dbname")
         assert result.fingerprint is not None
 
@@ -153,37 +162,21 @@ class TestSanitizedDatabaseUrl:
         assert "None" not in result.sanitized_url
         assert "/dbname" in result.sanitized_url
 
-    def test_templated_port_preserved(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Non-numeric templated port (e.g., ${PORT}) is preserved without crash.
-
-        Regression: urlparse().port raises ValueError on non-numeric ports.
-        DSNs with template placeholders must sanitize the password while
-        preserving the raw port string for downstream resolution.
-        """
+    @pytest.mark.parametrize("port", ["${PORT}", "abc"])
+    def test_rejected_port_marker(self, monkeypatch: pytest.MonkeyPatch, port: str) -> None:
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-        url = "postgresql://user:secret@host:${PORT}/db"
+        url = f"postgresql://user:secret@host:{port}/db"  # secret-scan: allow-this-line
 
         result = SanitizedDatabaseUrl.from_raw_url(url)
 
         assert "secret" not in result.sanitized_url
-        assert "${PORT}" in result.sanitized_url
-        assert "user@host:${PORT}/db" in result.sanitized_url
-        assert result.fingerprint is not None
-
-    def test_malformed_port_preserved(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Malformed non-numeric port string is preserved without crash."""
-        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-        url = "postgresql://user:secret@host:abc/db"
-
-        result = SanitizedDatabaseUrl.from_raw_url(url)
-
-        assert "secret" not in result.sanitized_url
-        assert ":abc" in result.sanitized_url
+        assert result.sanitized_url == "<invalid database URL (bad_port)>"
+        assert result.fingerprint is None
 
     def test_numeric_port_still_works(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Normal numeric port still sanitizes correctly."""
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-        url = "postgresql://user:secret@host:5432/db"
+        url = "postgresql://user:secret@host:5432/db"  # secret-scan: allow-this-line
 
         result = SanitizedDatabaseUrl.from_raw_url(url)
 
@@ -194,7 +187,7 @@ class TestSanitizedDatabaseUrl:
     def test_is_frozen(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """SanitizedDatabaseUrl is frozen (immutable)."""
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-        result = SanitizedDatabaseUrl.from_raw_url("postgresql://user:pass@host/db")
+        result = SanitizedDatabaseUrl.from_raw_url("postgresql://user:pass@host/db")  # secret-scan: allow-this-line
 
         with pytest.raises(AttributeError):
             result.sanitized_url = "hacked"  # type: ignore[misc]
@@ -216,7 +209,7 @@ class TestSanitizedDatabaseUrl:
         """Direct construction with user:pass@host is rejected."""
         with pytest.raises(ValueError, match="cannot contain a password"):
             SanitizedDatabaseUrl(
-                sanitized_url="postgresql://user:secret@host/db",
+                sanitized_url="postgresql://user:secret@host/db",  # secret-scan: allow-this-line
                 fingerprint=None,
             )
 
@@ -924,7 +917,7 @@ class TestPercentEncodedPasswordFingerprint:
 
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
         # Password "p@ss" must be percent-encoded in URL as "p%40ss"
-        url = "postgresql://user:p%40ss@host/db"
+        url = "postgresql://user:p%40ss@host/db"  # secret-scan: allow-this-line
 
         result = SanitizedDatabaseUrl.from_raw_url(url)
 
@@ -938,7 +931,7 @@ class TestPercentEncodedPasswordFingerprint:
 
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
         # Password "p:ss" encoded as "p%3Ass"
-        url = "postgresql://user:p%3Ass@host/db"
+        url = "postgresql://user:p%3Ass@host/db"  # secret-scan: allow-this-line
 
         result = SanitizedDatabaseUrl.from_raw_url(url)
 
@@ -950,7 +943,7 @@ class TestPercentEncodedPasswordFingerprint:
         from elspeth.contracts.security import secret_fingerprint
 
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-        url = "postgresql://user:plainpassword@host/db"
+        url = "postgresql://user:plainpassword@host/db"  # secret-scan: allow-this-line
 
         result = SanitizedDatabaseUrl.from_raw_url(url)
 
@@ -982,7 +975,7 @@ class TestIntegrationWithArtifactDescriptor:
         from elspeth.contracts.results import ArtifactDescriptor
 
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
-        sanitized = SanitizedDatabaseUrl.from_raw_url("postgresql://user:secret@host/db")
+        sanitized = SanitizedDatabaseUrl.from_raw_url("postgresql://user:secret@host/db")  # secret-scan: allow-this-line
 
         descriptor = ArtifactDescriptor.for_database(
             url=sanitized,

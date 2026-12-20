@@ -29,8 +29,9 @@ from typing import TypedDict
 from uuid import UUID
 
 from sqlalchemy import Engine, create_engine, text
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError, NoSuchModuleError
+
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 
 from ._acceptance_common.compatibility_gate import compatibility_record_gate
 from ._acceptance_common.compatibility_gate import main as _compatibility_gate_main
@@ -200,15 +201,16 @@ def _required_env(env: Mapping[str, str], name: str) -> str:
 
 
 def _engine(env: Mapping[str, str], name: str) -> Engine:
-    """Build a PostgreSQL engine, preserving unknown-driver errors.
+    """Build a PostgreSQL engine, preserving lookup failures for supported dialects.
 
-    Refuse invalid URLs, other backends, and invalid engine arguments or plugin
-    lookup failures by variable name.
+    Refuse unsupported drivers, invalid URLs, other backends, invalid engine
+    arguments and engine plugin lookup failures by variable name.
     """
 
+    reason = None
     try:
         resolving_dialect = False
-        url = make_url(_required_env(env, name))
+        url = parse_database_url(_required_env(env, name))
         if url.get_backend_name() == "postgresql":
             resolving_dialect = True
             url.get_dialect()
@@ -217,11 +219,13 @@ def _engine(env: Mapping[str, str], name: str) -> Engine:
     except NoSuchModuleError:
         if resolving_dialect:
             raise
+    except InvalidDatabaseURL as error:
+        reason = error.reason
     except (ArgumentError, ValueError):
         pass
 
     # Let the handler exit so the named refusal has no SQLAlchemy context.
-    raise AcceptanceCheckError("env_validate", cause_fields=(name,))
+    raise AcceptanceCheckError("env_validate", cause_fields=(name,), database_url_reason=reason)
 
 
 def _session_factory(engine: Engine) -> Callable[[], SqlSession]:
@@ -382,6 +386,7 @@ class AcceptanceErrorEnvelope(TypedDict, total=False):
     """The closed operator envelope: class name, a closed code or static check name, the step; never content."""
 
     error_class: str
+    database_url_reason: str
     step: str | None
     check: str
     missing: list[str]
@@ -393,6 +398,8 @@ def acceptance_error_envelope(exc: BaseException) -> AcceptanceErrorEnvelope:
     envelope: AcceptanceErrorEnvelope = {"error_class": type(exc).__name__, "step": current_acceptance_step()}
     if isinstance(exc, AcceptanceCheckError):
         envelope["check"] = exc.check
+        if exc.database_url_reason is not None:
+            envelope["database_url_reason"] = exc.database_url_reason.value
         if exc.missing:
             envelope["missing"] = sorted(exc.missing)
         return envelope

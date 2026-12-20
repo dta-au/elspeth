@@ -20,13 +20,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from unittest.mock import patch
 
-import httpx
 import pytest
 
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest, parse_http_origin
+from elspeth.plugins.infrastructure.clients.deadline import GuardedClient
 from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
@@ -289,7 +289,7 @@ class TestRedirectAllowedRangesThreading:
         try:
             with (
                 patch("elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf") as dns_validate,
-                patch("httpx.Client", wraps=httpx.Client) as factory,
+                patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", wraps=GuardedClient) as factory,
                 mock_http_stream(redirect_response) as requests,
                 pytest.raises(SSRFBlockedError, match="origin") as exc,
             ):

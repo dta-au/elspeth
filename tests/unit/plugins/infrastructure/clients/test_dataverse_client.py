@@ -29,16 +29,22 @@ import httpx
 import pytest
 
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+from elspeth.contracts.sink_effect_timing import MemberCallTiming, member_call_timing
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseAuthConfig,
     DataverseClient,
     DataverseClientError,
+    DataverseHeaderRefusal,
     DataverseLimiterRefusal,
     DataversePageResponse,
     _validate_domain_allowlist,
+    dataverse_request_headers,
     validate_additional_domain,
 )
+from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_client
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers
 
 # ---------------------------------------------------------------------------
 # Fixtures & helpers
@@ -1239,12 +1245,77 @@ class TestUpsert:
 class TestAuthHeaders:
     """Credential token injection into requests."""
 
-    def test_bearer_token_in_headers(self, client: DataverseClient, transport: MockTransport) -> None:
+    @pytest.mark.parametrize("token", ["", b"sample"], ids=["empty", "bytes"])
+    def test_bearer_requires_nonempty_text_before_dns(
+        self, client: DataverseClient, monkeypatch: pytest.MonkeyPatch, token: object
+    ) -> None:
+        monkeypatch.setattr(client._credential, "get_token", lambda *_: SimpleNamespace(token=token))
+        with (
+            patch.object(client, "_validate_url_ssrf", side_effect=AssertionError("DNS reached before token admission")),
+            pytest.raises(DataverseClientError) as raised,
+        ):
+            client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
+        assert raised.value.error_category == InvalidHTTPHeaderValue.code
+        assert raised.value.latency_ms is None
+
+    @pytest.mark.parametrize("phase", ["credential", "request_hook", "accepted"])
+    def test_header_admission_preserves_wait_and_counts_only_sends(
+        self, client: DataverseClient, transport: MockTransport, monkeypatch: pytest.MonkeyPatch, phase: str
+    ) -> None:
+        now = 0.0
+        url = f"{ENV_URL}/api/data/v9.2/accounts"
+
+        def acquire() -> None:
+            nonlocal now
+            now += 0.25
+
+        def prepare(request: httpx.Request) -> None:
+            nonlocal now
+            now += 0.125
+            if phase == "request_hook":
+                request.headers["X-Test"] = "example\tvalue"
+
+        if phase == "credential":
+            monkeypatch.setattr(client._credential, "get_token", lambda *_: SimpleNamespace(token="example\tvalue"))
+        monkeypatch.setattr(client, "_limiter", SimpleNamespace(acquire=acquire))
+        monkeypatch.setattr(time, "perf_counter", lambda: now)
+        transport.add_response(_make_empty_response())
+        client._client.close()
+        with (
+            deadline_bound_client(timeout=1.0, transport=transport, event_hooks={"request": [prepare]}) as guarded,
+            member_call_timing() as measurements,
+        ):
+            client._client = guarded
+            if phase == "accepted":
+                assert client.upsert(url, {}).status_code == 204
+                assert [request.method for request in transport.requests] == ["PATCH"]
+                assert measurements.total == MemberCallTiming(latency_ms=125.0, limiter_wait_ms=250.0, statuses=(204,))
+            else:
+                with pytest.raises(DataverseHeaderRefusal) as raised:
+                    client.upsert(url, {})
+                error = raised.value
+                assert str(error) == InvalidHTTPHeaderValue.message and error.error_category == InvalidHTTPHeaderValue.code
+                assert not error.retryable and error.request_url == url and error.status_code is None
+                assert error.latency_ms is None and error.limiter_wait_ms == 250.0
+                if phase == "credential":
+                    assert error.request_headers == dataverse_request_headers()
+                else:
+                    assert error.request_headers == fingerprint_headers(
+                        {"Authorization": "Bearer fake-token-123", **dataverse_request_headers()}
+                    )
+                assert transport.requests == []
+                assert measurements.total == MemberCallTiming(limiter_wait_ms=250.0)
+
+    @pytest.mark.parametrize("token", ["fake-token-123", "two words"])
+    def test_bearer_token_in_headers(
+        self, client: DataverseClient, transport: MockTransport, monkeypatch: pytest.MonkeyPatch, token: str
+    ) -> None:
+        monkeypatch.setattr(client._credential, "get_token", lambda *_: SimpleNamespace(token=token))
         transport.add_response(_make_json_response({"value": []}))
         client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
 
         request = transport.requests[0]
-        assert request.headers["authorization"] == "Bearer fake-token-123"
+        assert request.headers["authorization"] == f"Bearer {token}"
         assert request.headers["odata-version"] == "4.0"
 
 

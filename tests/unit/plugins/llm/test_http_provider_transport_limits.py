@@ -8,19 +8,19 @@ import json
 import threading
 import zlib
 from collections.abc import Iterator
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import h11
+import httpcore
 import httpx
 import pytest
 import respx
 
 from elspeth.contracts import Call, CallStatus, CallType, NodeType, RunMode
 from elspeth.contracts.audit_protocols import CallRecorder
-from elspeth.contracts.call_data import HTTPCallResponse
+from elspeth.contracts.call_data import HTTPCallResponse, LLMCallError
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.chat_parts import ChatMessage, ImagePart, audit_messages, image_response_is_audit_safe, wire_messages
@@ -37,6 +37,7 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.events import ExternalCallCompleted, TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.core.canonical import stable_hash
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.core.rate_limit import RateLimitRegistry
@@ -115,6 +116,25 @@ def _response(status: int = 200) -> httpx.Response:
 
 def _query(harness: _Harness, messages: list[ChatMessage]) -> None:
     harness.provider.execute_query(messages, model="test-model", temperature=0.0, max_tokens=32, audit_parent=harness.parent)
+
+
+@pytest.mark.parametrize("api_key", [" leading", "trailing ", "internal\ttab", "non-ascii-é"])
+@pytest.mark.parametrize("provider", ["openrouter", "gateway"])
+def test_http_provider_bearer_rejects_inadmissible_header_values(provider: str, api_key: str) -> None:
+    recorder = Mock(spec=CallRecorder)
+    with pytest.raises(InvalidHTTPHeaderValue):
+        if provider == "openrouter":
+            openrouter.OpenRouterLLMProvider(api_key=api_key, recorder=recorder, run_id="run", telemetry_emit=lambda _: None)
+        else:
+            gateway.GatewayLLMProvider(
+                endpoint="https://gateway.example/api/llm/v1",
+                api_key=api_key,
+                contract_major=1,
+                recorder=recorder,
+                run_id="run",
+                telemetry_emit=lambda _: None,
+            )
+    assert not recorder.mock_calls
 
 
 @pytest.mark.parametrize("status", [103, 204, 205, 304])
@@ -487,6 +507,58 @@ def _begin_comparison(harness: _Harness, mode: RunMode) -> AuditedCallModeSessio
         mode=mode,
         coordination_token=token,
     )
+
+
+@pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+@respx.mock
+def test_final_header_refusal_settles_both_calls_and_replays_without_admission(harness: _Harness, mode: RunMode) -> None:
+    governance = Mock(spec=LLMCallGovernance)
+    governance.before_call.side_effect = ["first", "second"]
+    governance.timestamp_for_outcome.return_value = None
+    harness.provider._llm_call_governance = governance
+    harness.provider._request_headers["Authorization"] = "Bearer "
+
+    def invoke() -> list[Call]:
+        assert harness.parent.operation_id is not None
+        with pytest.raises(LLMClientError, match="Outbound HTTP header value rejected") as caught:
+            _query(harness, [ChatMessage(role="user", content="hello")])
+        calls = harness.setup.execution.get_operation_calls(harness.parent.operation_id)
+        http, llm = calls
+        assert caught.value.call_id == llm.call_id and not caught.value.retryable
+        assert (http.call_type, llm.call_type) == (CallType.HTTP, CallType.LLM)
+        assert http.status is llm.status is CallStatus.ERROR
+        assert http.response_ref is llm.response_ref is None
+        assert http.latency_ms is llm.latency_ms is None
+        assert http.limiter_wait_ms is llm.limiter_wait_ms is None
+        assert llm.prompt_tokens is llm.completion_tokens is None
+        assert http.error_json is not None and llm.error_json is not None
+        assert json.loads(http.error_json) == {
+            "type": InvalidHTTPHeaderValue.code,
+            "message": InvalidHTTPHeaderValue.message,
+            "request_sent": False,
+        }
+        assert json.loads(llm.error_json) == LLMCallError.invalid_header().to_dict()
+        [event] = harness.events
+        assert isinstance(event, ExternalCallCompleted) and event.status is CallStatus.ERROR and event.call_type is CallType.HTTP
+        assert event.latency_ms is event.limiter_wait_ms is None
+        harness.events.clear()
+        return calls
+
+    source = invoke()
+    governance.before_call.assert_called_once_with()
+    governance.after_call.assert_called_once_with("first", "first")
+    session = _begin_comparison(harness, mode)
+    harness.provider._call_mode_session = session
+    current = invoke()
+    if mode is RunMode.REPLAY:
+        assert [call.source_call_id for call in current] == [call.call_id for call in source]
+        governance.before_call.assert_called_once_with()
+        governance.after_call.assert_called_once_with("first", "first")
+    else:
+        assert governance.before_call.call_count == governance.after_call.call_count == 2
+        governance.after_call.assert_called_with("second", "second")
+    assert not respx.calls.called
+    session.assert_complete()
 
 
 @respx.mock
@@ -1146,13 +1218,12 @@ def test_protocol_error_image_echo_is_refused_before_error_audit_and_tracing(
         echo = encoded.replace(",", "," + separator)
     error_message = "illegal status line: " + echo
     if error_source == "h11_repr":
-        connection = h11.Connection(h11.CLIENT)
-        connection.receive_data(echo.encode() + b"\r\n\r\n")
-        with pytest.raises(h11.RemoteProtocolError, match="illegal status line") as protocol_error:
-            connection.next_event()
+        stream = httpcore.MockStream([echo.encode() + b"\r\n\r\n"])
+        connection = httpcore.HTTP11Connection(httpcore.Origin(b"http", b"example.test", 80), stream)
+        with pytest.raises(httpcore.RemoteProtocolError) as protocol_error:
+            connection.request("GET", "http://example.test/")
         error_message = str(protocol_error.value)
-        if separator == "\t":
-            assert "\\t" in error_message
+        assert repr(bytearray(echo.encode())) in error_message
     respx.post(harness.url).mock(side_effect=httpx.RemoteProtocolError(error_message))
     with pytest.raises(LLMClientError) as caught:
         _query(harness, [ChatMessage(role="user", content=(image,))])
@@ -1430,17 +1501,26 @@ def test_http_audit_projection_also_binds_replay_verify_and_telemetry(
     call.call_id = "current-call"
     recorder.record_operation_call.return_value = call
     events: list[TelemetryEvent] = []
-    client = AuditedHTTPClient(
-        execution=recorder,
-        state_id=None,
-        operation_id="operation-1",
-        run_id="run-1",
-        telemetry_emit=events.append,
-        call_mode_session=session,
-        **mock_audit_authority(),
-    )
     route = respx.post("https://example.com/raw").mock(return_value=httpx.Response(200, text=response_body))
-    try:
+    network_guard = (
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("unexpected network"))
+        if mode is RunMode.REPLAY
+        else nullcontext()
+    )
+    with (
+        network_guard,
+        closing(
+            AuditedHTTPClient(
+                execution=recorder,
+                state_id=None,
+                operation_id="operation-1",
+                run_id="run-1",
+                telemetry_emit=events.append,
+                call_mode_session=session,
+                **mock_audit_authority(),
+            )
+        ) as client,
+    ):
         if echo:
             error = AuditIntegrityError if mode is RunMode.REPLAY else HTTPResponseAuditRejectedError
             with pytest.raises(error):
@@ -1462,13 +1542,11 @@ def test_http_audit_projection_also_binds_replay_verify_and_telemetry(
                 assert verified["live_status"] is CallStatus.ERROR
                 assert response_body not in json.dumps(verified["live_response_data"])
             return
+        response = client.post("https://example.com/raw", response_classifier=accept_http_response, json=wire, audit_json=audit)
         if mode is RunMode.REPLAY:
-            with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("unexpected network")):
-                response = client.post("https://example.com/raw", response_classifier=accept_http_response, json=wire, audit_json=audit)
             assert not route.called
             compared = session.replay_call.call_args.kwargs["request_data"]
         else:
-            response = client.post("https://example.com/raw", response_classifier=accept_http_response, json=wire, audit_json=audit)
             assert json.loads(route.calls[0].request.content) == wire
             compared = session.admit_verify_call.call_args.kwargs["request_data"]
             assert session.verify_call.call_args.kwargs["request_data"] == compared
@@ -1483,5 +1561,3 @@ def test_http_audit_projection_also_binds_replay_verify_and_telemetry(
         assert event.request_payload is not None
         assert event.request_payload.to_dict() == compared
         assert "data:image/" not in json.dumps(compared)
-    finally:
-        client.close()

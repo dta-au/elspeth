@@ -29,7 +29,9 @@ from urllib.parse import quote
 from sqlalchemy import ColumnElement, Engine, create_engine, event, func, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine.interfaces import DBAPIConnection
-from sqlalchemy.engine.url import make_url
+
+from elspeth.contracts.database_url import parse_database_url
+from elspeth.contracts.url import require_sqlite_filename
 
 _SESSION_WRITE_INTENT_OPTION = "elspeth_session_write_intent"
 
@@ -91,7 +93,8 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
         Forwarded to ``sqlalchemy.create_engine`` (e.g. ``poolclass``,
         ``connect_args``).
     """
-    parsed = make_url(url)
+    parsed = parse_database_url(url)
+    require_sqlite_filename(parsed)
     if read_only:
         if parsed.get_backend_name() != "sqlite" or parsed.database in (None, ":memory:"):
             raise ValueError("read_only session admission requires a file-backed SQLite database")
@@ -186,13 +189,13 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
             synchronous = conn.execute(text("PRAGMA synchronous")).scalar_one() if not read_only else None
         if foreign_keys != 1:
             raise RuntimeError(
-                f"Session engine {engine.url!r} rejected PRAGMA foreign_keys=ON "
+                "Session engine rejected PRAGMA foreign_keys=ON "
                 f"(got {foreign_keys!r}). Refusing to start — Tier 1 integrity requires "
                 f"foreign-key enforcement on SQLite."
             )
         if not read_only and synchronous != 2:
             raise RuntimeError(
-                f"Session engine {engine.url!r} rejected PRAGMA synchronous=FULL "
+                "Session engine rejected PRAGMA synchronous=FULL "
                 f"(got {synchronous!r}). Refusing to start — writable SQLite connections require full sync."
             )
         # WAL mode is meaningless on ``:memory:`` databases — SQLite reports
@@ -206,7 +209,7 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
         is_memory_db = db_path is None or db_path == ":memory:"
         if not read_only and not is_memory_db and journal_mode != "wal":
             raise RuntimeError(
-                f"Session engine {engine.url!r} did not enter WAL mode "
+                "Session engine did not enter WAL mode "
                 f"(got {journal_mode!r}). Refusing to start — production requires WAL "
                 f"for concurrent read/write tolerance under the Phase 5b session DB "
                 f"workload."

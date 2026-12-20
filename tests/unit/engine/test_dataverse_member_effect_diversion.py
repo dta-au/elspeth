@@ -23,7 +23,9 @@ import pytest
 from elspeth.contracts import CallStatus, NodeType, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.call_data import HTTPCallError
-from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.sink_effects import (
     SinkEffectAttemptAction,
     SinkEffectAttemptState,
@@ -181,6 +183,133 @@ def _make_sink(client: _RowRejectingClient) -> DataverseSink:
     sink = inject_write_failure(DataverseSink(dict(_CONFIG)))
     sink._client = client  # type: ignore[assignment]
     return sink
+
+
+@pytest.mark.parametrize(
+    ("method", "prior", "permit_seconds"),
+    [
+        ("GET", (), None),
+        ("GET", (503,), 0.25),
+        ("PATCH", (), 0.0),
+        ("PATCH", (429,), None),
+        ("PATCH", (429, 503), 0.25),
+    ],
+)
+def test_dataverse_member_records_unsent_header_refusal(
+    monkeypatch: pytest.MonkeyPatch, method: str, prior: tuple[int, ...], permit_seconds: float | None
+) -> None:
+    """A bad token during a lookup or upsert cannot erase earlier throttled sends."""
+    now = 0.0
+    prefix = (404, 204, 404) if method == "PATCH" else ()
+    refused_at = len(prefix) + len(prior) + 1
+    credentials = 0
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    def acquire(*, shutdown_event: threading.Event) -> None:
+        assert not shutdown_event.is_set() and permit_seconds is not None
+        advance(permit_seconds)
+
+    class Credential:
+        def get_token(self, scope: str) -> SimpleNamespace:
+            nonlocal credentials
+            credentials += 1
+            advance(0.5)
+            return SimpleNamespace(token="invalid\nvalue" if credentials == refused_at else "valid")
+
+    class TimedTransport(MockTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            advance(0.125)
+            return super().handle_request(request)
+
+    clock = SimpleNamespace(monotonic=lambda: now, perf_counter=lambda: now, sleep=advance)
+    monkeypatch.setattr("elspeth.contracts.limiter_wait.time", clock)
+    monkeypatch.setattr("elspeth.engine.executors.sink_effects.time", clock)
+    monkeypatch.setattr("elspeth.plugins.infrastructure.clients.base.time", clock)
+    monkeypatch.setattr("elspeth.plugins.infrastructure.clients.dataverse.time", clock)
+    transport = TimedTransport([httpx.Response(status) for status in (*prefix, *prior)])
+    db = make_landscape_db()
+    sink = inject_write_failure(DataverseSink({**_CONFIG, "auth": {"method": "managed_identity"}}))
+    try:
+        factory = make_factory(db)
+        run = factory.run_lifecycle.begin_run(
+            config={}, canonical_version="v1", openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"
+        )
+        source_id = register_test_node(factory.data_flow, run.run_id, "source", node_type=NodeType.SOURCE, plugin_name="source")
+        sink_id = register_test_node(factory.data_flow, run.run_id, "sink", node_type=NodeType.SINK, plugin_name="dataverse")
+        request = _build_request(factory, run.run_id, source_id, sink_id)
+        lifecycle = _make_lifecycle_context_double(run_id=run.run_id)
+        if permit_seconds is not None:
+            lifecycle.rate_limit_registry = SimpleNamespace(get_limiter=lambda service: SimpleNamespace(acquire=acquire))
+        with patch("azure.identity.ManagedIdentityCredential", new=Credential):
+            sink.on_start(lifecycle)
+        assert sink._client is not None
+        sink._client._client.close()
+        sink._client._client = httpx.Client(transport=transport)
+        coordinator = SinkEffectCoordinator(
+            factory=factory,
+            worker_id="worker-a",
+            lease_ttl=timedelta(minutes=5),
+            coordination_token=leader_token_for(db, run.run_id),
+        )
+        with patch.object(sink._client, "_validate_url_ssrf", side_effect=_make_ssrf_safe), pytest.raises(InvalidHTTPHeaderValue) as caught:
+            coordinator.execute(request, sink)
+
+        assert caught.value.__context__ is None and str(caught.value) == InvalidHTTPHeaderValue.message
+        sent = (["GET", "PATCH", "GET"] if prefix else []) + [method] * len(prior)
+        assert credentials == refused_at and [item.method for item in transport.requests] == sent
+        assert not sink._get_diversions()
+        (call,) = (item for item in factory.execution.get_all_calls_for_run(run.run_id) if item.status is CallStatus.ERROR)
+        assert call.response_hash is None and call.response_ref is None
+        assert call.latency_ms == (125.0 * len(prior) if prior else None)
+        assert call.limiter_wait_ms == (None if permit_seconds is None else permit_seconds * 1000 * (len(prior) + 1))
+        assert call.error_json is not None
+        header_error = HTTPCallError.invalid_header().to_dict()
+        failure = (
+            {"type": "HeaderRetryNotSent", "request_sent": True, "prior_statuses": list(prior), "retry": header_error}
+            if prior
+            else header_error
+        )
+        assert json.loads(call.error_json) == failure
+        (attempt,) = (
+            item for item in factory.execution.sink_effects.get_attempts_for_run(run.run_id) if item.request_hash == call.request_hash
+        )
+        assert attempt.state is SinkEffectAttemptState.ERROR
+        assert attempt.action is (SinkEffectAttemptAction.COMMIT if prefix else SinkEffectAttemptAction.RECONCILE)
+        assert attempt.evidence_json == call.error_json and attempt.latency_ms == call.latency_ms
+        if prior:
+            # Rehash each malformed record to exercise evidence validation directly.
+            for change in (
+                {"type": "LimiterRetryNotSent"},
+                {"retry": HTTPCallError.interrupted_before_send().to_dict()},
+                {"prior_statuses": [200]},
+                {"request_sent": False},
+                {"retry": {**header_error, "request_sent": 0}},
+            ):
+                corrupt = {**failure, **change}
+                with pytest.raises(AuditIntegrityError):
+                    replace(attempt, evidence_json=canonical_json(corrupt), evidence_hash=stable_hash(corrupt))
+
+        # Resume after credential repair. A completed lookup and any committed sibling are reusable.
+        remaining = ["PATCH", "GET", "PATCH"] if prefix else ["GET", "PATCH"] * 3
+        for verb in remaining:
+            transport.add_response(httpx.Response(404 if verb == "GET" else 204))
+        with patch.object(sink._client, "_validate_url_ssrf", side_effect=_make_ssrf_safe):
+            assert coordinator.execute(request, sink).effect.state is SinkEffectState.FINALIZED
+        assert [item.method for item in transport.requests] == sent + remaining
+        factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader_coordination_token(factory, run.run_id))
+        (exported,) = (
+            entry
+            for entry in LandscapeExporter(db, compartment_id="test").export_run(run.run_id)
+            if entry["record_type"] == "call" and entry["call_id"] == call.call_id
+        )
+        assert exported["error_json"] == call.error_json
+        assert exported["latency_ms"] == call.latency_ms and exported["limiter_wait_ms"] == call.limiter_wait_ms
+    finally:
+        sink.close()
+        db.close()
 
 
 @pytest.mark.parametrize(

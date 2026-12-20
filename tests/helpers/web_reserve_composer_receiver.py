@@ -641,7 +641,7 @@ def composer_title_prelude(invoke):
         "asyncio.CancelledError",
         "ComposerToolFailure",
         "ComposerConvergenceError",
-        "OpenAIError",
+        "(OpenAIError, *PROVIDER_REQUEST_FAILURES)",
         "_BadRequestLLMError",
         "ComposerPluginCrashError",
         "ComposerRuntimePreflightError",
@@ -1192,6 +1192,7 @@ def composer_receiver_local_contracts(units):
         ),
         ("time.monotonic", "actual budget supplier call with no argument; callback/module stability"),
         ("openai.OpenAIError", "actual definition import before dispatch; module/loader effects"),
+        ("elspeth.web.composer.provider_errors.PROVIDER_REQUEST_FAILURES", "provider refusal classes at the turn exception handler"),
         (
             "PROVIDER_TEST_SEAMS",
             "fresh app.state read preserves replacement identity; fixture composers do not certify canonical compose semantics",

@@ -12,6 +12,7 @@ evicting the wrong cache entry during retry races.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
@@ -26,7 +27,20 @@ from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode
+from elspeth.contracts.http_header_values import (
+    InvalidHTTPHeaderValue,
+    is_admissible_http_header_name,
+    is_admissible_http_header_value,
+    require_http_header_value,
+)
 from elspeth.contracts.value_source import ValueSource
+from elspeth.core.provider_environment import (
+    EnvironmentRefusal,
+    ProviderCredentialConflictError,
+    ProviderEnvironmentHeaderError,
+    parse_openai_custom_headers,
+)
+from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_client
 from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient, build_llm_call_request
 from elspeth.plugins.llm.config_validation import (
     AZURE_MODEL_VALUE_SOURCES,
@@ -64,6 +78,27 @@ _AZURE_MAX_TOKENS_PARAM: Final = "max_completion_tokens"
 # tokens); it is well above Azure's floor of 16, below which the API returns
 # HTTP 400 "integer_below_min_value" before any model work.
 _PREFLIGHT_MAX_COMPLETION_TOKENS: Final = 2048
+
+
+def require_azure_sdk_environment(*, has_api_key: bool) -> None:
+    """Validate only effective ambient headers for AzureOpenAI chat completions."""
+    custom = parse_openai_custom_headers(os.getenv("OPENAI_CUSTOM_HEADERS", ""))
+    # AzureOpenAI._prepare_options inserts the credential after default
+    # headers. The SDK merges these dicts by exact key before httpx encoding.
+    ad_token = os.getenv("AZURE_OPENAI_AD_TOKEN")
+    if ad_token is not None:
+        if not is_admissible_http_header_value(f"Bearer {ad_token}"):
+            raise ProviderEnvironmentHeaderError("AZURE_OPENAI_AD_TOKEN", EnvironmentRefusal.VALUE)
+        if has_api_key:
+            raise ProviderCredentialConflictError("api_key", "AZURE_OPENAI_AD_TOKEN")
+        custom.pop("Authorization", None)
+    elif has_api_key:
+        custom.pop("api-key", None)
+    for name, header in (("OPENAI_ORG_ID", "OpenAI-Organization"), ("OPENAI_PROJECT_ID", "OpenAI-Project")):
+        if header not in custom and name in os.environ and not is_admissible_http_header_value(os.environ[name]):
+            raise ProviderEnvironmentHeaderError(name, EnvironmentRefusal.VALUE)
+    if any(not is_admissible_http_header_name(name) or not is_admissible_http_header_value(value) for name, value in custom.items()):
+        raise ProviderEnvironmentHeaderError("OPENAI_CUSTOM_HEADERS", EnvironmentRefusal.LINE)
 
 
 class AzureOpenAIConfig(LLMConfig):
@@ -110,6 +145,13 @@ class AzureOpenAIConfig(LLMConfig):
         description="Tier 2 tracing configuration (azure_ai, langfuse, or none)",
         repr=False,
     )
+
+    @field_validator("api_key")
+    @classmethod
+    def _validate_api_key(cls, value: str) -> str:
+        require_http_header_value(value, config_field="api_key")
+        require_azure_sdk_environment(has_api_key=bool(value))
+        return value
 
     @field_validator("endpoint")
     @classmethod
@@ -167,6 +209,7 @@ class AzureLLMProvider:
         call_mode_session: CallModeSession | None = None,
     ) -> None:
         self._endpoint = endpoint
+        require_http_header_value(api_key)
         self._api_key: str | None = api_key
         self._api_version = api_version
         self._deployment_name = deployment_name
@@ -187,6 +230,7 @@ class AzureLLMProvider:
         self._llm_clients: dict[str, AuditedLLMClient] = {}
         self._llm_clients_lock = Lock()
         self._underlying_client: Any = None  # AzureOpenAI | None
+        self._sdk_header_refused = False
         self._underlying_client_lock = Lock()
 
     def execute_query(
@@ -303,6 +347,7 @@ class AzureLLMProvider:
             if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.REPLAY
             else self._get_underlying_client(),
             provider="azure",
+            provider_header_check=self._check_sdk_headers,
             pricing_model=self._pricing_model,
             limiter=self._limiter,
             llm_call_governance=self._llm_call_governance,
@@ -325,18 +370,38 @@ class AzureLLMProvider:
         finally:
             client.close()
 
+    def _check_sdk_headers(self) -> None:
+        if self._sdk_header_refused:
+            raise InvalidHTTPHeaderValue()
+
     def _get_underlying_client(self) -> Any:
         """Get or create the underlying AzureOpenAI SDK client (thread-safe)."""
         with self._underlying_client_lock:
             if self._underlying_client is None:
-                from openai import AzureOpenAI
+                from openai import DEFAULT_CONNECTION_LIMITS, DEFAULT_TIMEOUT, AzureOpenAI
 
-                self._underlying_client = AzureOpenAI(
-                    azure_endpoint=self._endpoint,
-                    api_key=self._api_key,
-                    api_version=self._api_version,
-                    max_retries=0,
+                # AzureOpenAI snapshots the process environment at construction.
+                # Retain only the verdict until the audited caller can record it.
+                try:
+                    require_azure_sdk_environment(has_api_key=bool(self._api_key))
+                except InvalidHTTPHeaderValue:
+                    self._sdk_header_refused = True
+                else:
+                    self._sdk_header_refused = False
+                http_client = deadline_bound_client(
+                    timeout=DEFAULT_TIMEOUT, limits=DEFAULT_CONNECTION_LIMITS, follow_redirects=True, scoped=False
                 )
+                try:
+                    self._underlying_client = AzureOpenAI(
+                        azure_endpoint=self._endpoint,
+                        api_key=self._api_key,
+                        api_version=self._api_version,
+                        max_retries=0,
+                        http_client=http_client,
+                    )
+                except BaseException:
+                    http_client.close()
+                    raise
                 # Clear plaintext key — SDK client holds its own copy
                 self._api_key = None
             return self._underlying_client
@@ -354,6 +419,7 @@ class AzureLLMProvider:
                     if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.REPLAY
                     else self._get_underlying_client(),
                     provider="azure",
+                    provider_header_check=self._check_sdk_headers,
                     pricing_model=self._pricing_model,
                     limiter=self._limiter,
                     llm_call_governance=self._llm_call_governance,

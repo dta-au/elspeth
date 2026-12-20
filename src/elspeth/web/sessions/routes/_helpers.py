@@ -102,7 +102,7 @@ from elspeth.web.composer.protocol import (
     ComposerService,
     ComposerServiceError,
 )
-from elspeth.web.composer.provider_errors import classify_provider_failure
+from elspeth.web.composer.provider_errors import PROVIDER_REQUEST_FAILURES, classify_provider_failure, public_provider_error_class
 from elspeth.web.composer.provider_gateway import _BadRequestLLMError
 from elspeth.web.composer.provider_telemetry import (
     begin_composer_request_metrics,
@@ -777,9 +777,9 @@ def _litellm_error_detail(
     """
     detail: dict[str, object] = {
         "error_type": error_type,
-        "detail": type(exc).__name__,
+        "detail": public_provider_error_class(exc),
     }
-    if not expose_provider_error:
+    if not expose_provider_error or isinstance(exc, PROVIDER_REQUEST_FAILURES):
         return detail
 
     # Exact-type dispatch on our own ``_BadRequestLLMError`` carrier (raised
@@ -1305,20 +1305,7 @@ _ComposerPreflightTelemetrySource = Literal[
 class _RuntimePreflightFailed:
     """Sentinel for internal preflight failure during composer state persistence.
 
-    Carries structured diagnostic fields so the persisted state's
-    ``validation_errors`` row attributes the failure (exception class,
-    first line of the message, ``file:line:function`` frames) instead of
-    the legacy opaque ``["runtime_preflight_failed"]`` sentinel — which
-    forced operators to ``/state/revert`` because the audit row had
-    nowhere to record triage data (slog deliberately omits ``exc_info``
-    to avoid leaking secret-bearing ``__cause__`` chains; the OTel
-    counter only carries the bounded exception_class bucket).
-
-    Frame strings are ``file:line:function`` only — never source-line
-    text or local-variable repr — so secret-bearing values that may
-    live in plugin config dicts, DB connection strings, or bound SQL
-    parameters do not enter the audit row. See
-    :func:`_safe_frame_strings` for the capture rule.
+    Records the exception class and bounded file:line:function frames.
 
     The fields are optional (with empty defaults) so the ``with no
     diagnostics captured`` legacy path — preserved for the
@@ -1328,7 +1315,6 @@ class _RuntimePreflightFailed:
     """
 
     exception_class: str | None = None
-    exception_message_first_line: str = ""
     frames: tuple[str, ...] = ()
 
 
@@ -1339,23 +1325,6 @@ _RuntimePreflightOutcome = ValidationResult | _RuntimePreflightFailed | None
 # the audit row, structured response body, and slog event size predictable
 # regardless of how deep the failing call stack is.
 _RUNTIME_PREFLIGHT_FRAME_LIMIT = 6
-_RUNTIME_PREFLIGHT_MESSAGE_LIMIT = 240
-
-
-def _first_message_line(text: str) -> str:
-    """Return the first non-empty line of an exception's str(), trimmed.
-
-    ``str(exc)`` may contain newlines, embedded SQL fragments, or
-    Pydantic-style multi-line dumps. The audit row only retains the
-    leading message line so a bounded, scannable signal lands in
-    ``validation_errors`` even when the underlying exception's repr is
-    sprawling.
-    """
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return stripped
-    return ""
 
 
 def _safe_frame_strings(
@@ -1404,7 +1373,6 @@ def _safe_frame_strings(
 
 def _runtime_preflight_failure_errors(
     exception_class: str,
-    exception_message_first_line: str,
     frames: Sequence[str],
 ) -> list[CompositionValidationError]:
     """Preserve bounded diagnostics with a directly owned failure code.
@@ -1412,11 +1380,9 @@ def _runtime_preflight_failure_errors(
     The sentinel has a known code. Other permitted diagnostic strings remain
     message-only records; no identity is inferred from their prose.
     """
-    truncated_msg = exception_message_first_line[:_RUNTIME_PREFLIGHT_MESSAGE_LIMIT]
     return [
         CompositionValidationError(message="runtime_preflight_failed", error_code="runtime_preflight_failed", component=None),
         CompositionValidationError(message=f"exception_class={exception_class}", error_code=None, component=None),
-        CompositionValidationError(message=f"exception_message={truncated_msg}", error_code=None, component=None),
         *(CompositionValidationError(message=frame, error_code=None, component=None) for frame in frames),
     ]
 
@@ -1431,7 +1397,6 @@ def _capture_runtime_preflight_failure(exc: BaseException) -> _RuntimePreflightF
     """
     return _RuntimePreflightFailed(
         exception_class=type(exc).__name__,
-        exception_message_first_line=_first_message_line(str(exc)),
         frames=_safe_frame_strings(exc),
     )
 
@@ -1937,7 +1902,6 @@ def _composer_persisted_validation(
             ]
         return False, _runtime_preflight_failure_errors(
             runtime_preflight.exception_class,
-            runtime_preflight.exception_message_first_line,
             runtime_preflight.frames,
         )
     if type(runtime_preflight) is ValidationResult:
@@ -2950,13 +2914,7 @@ async def _state_data_from_composer_state(
                     state=state,
                     initial_version=initial_version if initial_version is not None else state.version,
                 ) from exc
-            # persist_invalid path: capture structured diagnostics
-            # (exception class + first message line + bounded frames)
-            # so the persisted state's validation_errors row is
-            # self-describing instead of the opaque legacy sentinel.
-            # Frames are file:line:function only — no source text, no
-            # local-variable repr — so secrets in plugin config dicts
-            # / DB URLs / bound SQL params do not enter the audit row.
+            # Persist only the exception class and bounded file:line:function frames.
             runtime = _capture_runtime_preflight_failure(exc)
     # Exact-type dispatch on our own ``_RuntimePreflightOutcome`` union:
     # ``runtime`` is a passing/failing ``ValidationResult`` only when the
@@ -3824,7 +3782,7 @@ async def _handle_runtime_preflight_failure(
         # exc_info to avoid leaking secret-bearing __cause__ chains. The
         # diagnostic surface is now the persisted state's
         # validation_errors row (see :func:`_runtime_preflight_failure_errors`
-        # — exception_class + first-line message + bounded
+        # — exception_class + bounded
         # file:line:function frames) plus the OTel
         # ``composer.runtime_preflight.total`` counter, bucketed by
         # ``exception_class``.
@@ -3987,7 +3945,6 @@ __all__ = [
     "_REDACTED_SECRET_DETAIL",
     "_RUNTIME_PREFLIGHT_FAILED",
     "_RUNTIME_PREFLIGHT_FRAME_LIMIT",
-    "_RUNTIME_PREFLIGHT_MESSAGE_LIMIT",
     "APIRouter",
     "AcceptProposalRequest",
     "Any",
@@ -4110,7 +4067,6 @@ __all__ = [
     "_composition_proposal_response",
     "_extract_runtime_model_snapshot",
     "_failed_turn_response_body",
-    "_first_message_line",
     "_get_composer_progress_registry",
     "_get_session_compose_lock_registry",
     "_handle_composer_chargeable_refusal",

@@ -58,6 +58,7 @@ from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json as _primitive_canonical_json
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_CONTENT_PARTS_KEY,
@@ -178,11 +179,17 @@ from elspeth.web.composer.protocol import (
     ToolArgumentError,
     retained_operation_context_message,
 )
+from elspeth.web.composer.provider_config import ProviderCredentialConflict, ProviderRouteMismatch
 from elspeth.web.composer.provider_context import capture_provider_context
 from elspeth.web.composer.provider_discovery_response import (
     argument_error_response,
 )
-from elspeth.web.composer.provider_errors import classify_provider_failure, provider_size_reason, request_size_rejection
+from elspeth.web.composer.provider_errors import (
+    ProviderTransportEncodingFailure,
+    classify_provider_failure,
+    provider_size_reason,
+    request_size_rejection,
+)
 from elspeth.web.composer.provider_gateway import _litellm_acompletion
 from elspeth.web.composer.provider_quota import (
     ProviderCallCustody,
@@ -972,6 +979,10 @@ class PlannerContinuationBudget:
         if call.call_id in self._charged_call_ids:
             raise AuditIntegrityError("Planner continuation attempted to charge the same advisor call twice")
         self._charged_call_ids.add(call.call_id)
+        if call.is_header_refusal:
+            # The reservation stands. A local refusal incurred no provider
+            # charge and leaves the cost of earlier calls unchanged.
+            return
         if call.provider_cost is None:
             self.cost_known = False
             return
@@ -3983,6 +3994,12 @@ async def _plan_pipeline_inner(
             continuation_cost_known = False
             # A size rejection is a rejected request: named only on a call recorded as one.
             size_rejection = request_size_rejection(exc) if status is ComposerLLMCallStatus.BAD_REQUEST_ERROR else None
+            header_refused = isinstance(exc, InvalidHTTPHeaderValue)
+            error_message = type(exc).__name__ if size_rejection is None else size_rejection.reason_code
+            if header_refused:
+                error_message = InvalidHTTPHeaderValue.message
+            elif isinstance(exc, ProviderTransportEncodingFailure):
+                error_message = ProviderTransportEncodingFailure.message
             failed_call = build_llm_call_record(
                 model_requested=effective_model,
                 pricing_model=effective_pricing_model,
@@ -3993,13 +4010,11 @@ async def _plan_pipeline_inner(
                 started_ns=started_ns,
                 temperature=model_config.temperature,
                 seed=model_config.seed,
-                error_class=type(exc).__name__,
-                # A recognised size rejection is recorded by its closed reason, never by
-                # provider text, with what recognised it.
-                error_message=type(exc).__name__ if size_rejection is None else size_rejection.reason_code,
+                error_class=InvalidHTTPHeaderValue.__name__ if header_refused else type(exc).__name__,
+                error_message=error_message,
                 rejection_reason_source=None if size_rejection is None else size_rejection.reason_source,
-                failure=exc,
-                private_request=private_request,
+                failure=None if header_refused else exc,
+                private_request=None if header_refused else private_request,
                 max_completion_tokens_requested=budget_policy.max_completion_tokens,
                 planner_policy_hash=budget_policy.audit_hash,
                 planner_call_ordinal=ordinal,
@@ -4201,6 +4216,11 @@ async def _plan_pipeline_inner(
                 if not (
                     provider_custody.needs_terminal_audit() if provider_custody is not None else provider_attempt_needs_terminal_audit()
                 ):
+                    if isinstance(exc, (ProviderCredentialConflict, ProviderRouteMismatch)):
+                        # The gateway cancelled this attempt before SDK entry.
+                        raise _planner_error(
+                            "Planner provider configuration is unavailable.", code=ComposerPlannerCode.PROVIDER_ERROR
+                        ) from None
                     raise
                 provider_failure = classify_provider_failure(exc)
                 with required_provider_audit_scope(provider_custody):
@@ -4211,6 +4231,10 @@ async def _plan_pipeline_inner(
                         started_ns=started_ns,
                         ordinal=ordinal,
                     )
+                if isinstance(exc, InvalidHTTPHeaderValue):
+                    raise _planner_error(InvalidHTTPHeaderValue.message, code=ComposerPlannerCode.PROVIDER_ERROR) from None
+                if isinstance(exc, ProviderTransportEncodingFailure):
+                    raise _planner_error(ProviderTransportEncodingFailure.message, code=ComposerPlannerCode.PROVIDER_ERROR) from None
                 if provider_failure is None:
                     # An admitted dispatch still needs terminal evidence, but
                     # a first-party fault must retain its original type.

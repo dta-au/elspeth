@@ -11,10 +11,15 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Final
 
+import httpcore
+import httpx
+from aiohttp.http_writer import StreamWriter, _py_serialize_headers
 from openai import OpenAIError
 
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCallStatus, ToolContractDialect
+from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_provider_headers
 from elspeth.contracts.prompt_guard import (
     PromptGuardContentPart,
     PromptGuardMode,
@@ -45,11 +50,14 @@ from elspeth.web.composer.llm_response_parsing import (
     build_llm_call_record,
     supports_anthropic_prompt_cache_markers,
 )
-from elspeth.web.composer.private_diagnostic_facts import bind_received_response, capture_received_response
+from elspeth.web.composer.private_diagnostic_facts import bind_received_response, capture_failure_facts, capture_received_response
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, build_prompt_guard_mount, enforce_prompt_guard
 from elspeth.web.composer.protocol import ComposerServiceError, ComposerSettings
+from elspeth.web.composer.provider_config import ProviderCredentialConflict, ProviderRouteMismatch, require_provider_environment
 from elspeth.web.composer.provider_context import capture_provider_context
 from elspeth.web.composer.provider_errors import (
+    PROVIDER_REQUEST_FAILURES,
+    ProviderTransportEncodingFailure,
     chained_provider_status,
     classify_provider_failure,
     request_size_rejection,
@@ -103,23 +111,23 @@ def advisor_provider_failure_types() -> tuple[type[Exception], ...]:
 
     Single authority for the callers that degrade an advisor outage into
     structured tool feedback instead of failing the composer turn. It names
-    the provider SDK, transport and malformed-response families only.
+    header admission, provider SDK, transport and malformed-response failures.
 
     Deliberately absent: ``TimeoutError`` and ``asyncio.CancelledError``,
     which callers route through their own deadline and lifecycle arms, and
-    every first-party error. An ``AuditIntegrityError`` out of the recorder,
+    internal failures. An ``AuditIntegrityError`` out of the recorder,
     a plugin crash, or an ordinary defect in controlled code is not a
     provider fault and must keep unwinding rather than be reported to the
     composer LLM as an advisor outage.
     """
 
-    import httpx
     from litellm.exceptions import APIError as LiteLLMAPIError
     from litellm.exceptions import AuthenticationError as LiteLLMAuthError
     from litellm.exceptions import BadRequestError as LiteLLMBadRequestError
     from openai import OpenAIError as OpenAIProviderError
 
     return (
+        *PROVIDER_REQUEST_FAILURES,
         LiteLLMAPIError,
         LiteLLMAuthError,
         LiteLLMBadRequestError,
@@ -460,6 +468,51 @@ def build_composer_loop_request_kwargs(
     return kwargs
 
 
+def _provider_header_failure(error: Exception) -> bool:
+    """Recognise transport errors and SDK translations before recording provider evidence."""
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if issubclass(type(current), (InvalidHTTPHeaderValue, UnicodeEncodeError, httpx.LocalProtocolError, httpcore.LocalProtocolError)):
+            return True
+        if type(current) is ValueError:
+            # aiohttp uses plain ValueError. Distinguish serialization from
+            # callbacks awaited by the same writer before serialization.
+            frame = current.__traceback__
+            while frame is not None and frame.tb_next is not None:
+                if frame.tb_frame.f_code is StreamWriter.write_headers.__code__:
+                    serializer = frame.tb_next.tb_frame.f_code
+                    if serializer is _py_serialize_headers.__code__ or serializer.co_name == "aiohttp._http_writer._serialize_headers":
+                        return True
+                frame = frame.tb_next
+        # Use builtin exception storage, as in capture_failure_facts.
+        if issubclass(type(current), BaseExceptionGroup):
+            pending.extend(BaseExceptionGroup.__dict__["exceptions"].__get__(current))
+        for relation in ("__cause__", "__context__"):
+            related = BaseException.__dict__[relation].__get__(current)
+            if related is not None:
+                pending.append(related)
+        # SDK wrappers raise inside their handlers, keeping the transport error on the chain.
+        for argument in BaseException.__dict__["args"].__get__(current):
+            if issubclass(type(argument), BaseException):
+                pending.append(argument)
+    return False
+
+
+async def _cancel_before_dispatch(custody: ProviderCallCustody, model: str, failure: BaseException) -> None:
+    """Keep the original refusal alongside any independent disposition failure or cancellation."""
+    try:
+        cancellations = await custody.cancel_before_sdk(model=model)
+    except BaseException as disposition_failure:
+        raise BaseExceptionGroup("Provider pre-dispatch and required disposition outcomes", [failure, disposition_failure]) from None
+    if cancellations:
+        raise BaseExceptionGroup("Provider pre-dispatch and original cancellations", [failure, *cancellations]) from None
+
+
 async def _litellm_acompletion(
     *,
     prompt_guard_mount: PromptGuardMount | None,
@@ -475,7 +528,11 @@ async def _litellm_acompletion(
     on_provider_dispatch: Callable[[], None] | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Call LiteLLM lazily so app startup never imports provider machinery.
+    """Dispatch through LiteLLM after rechecking the configured route.
+
+    LiteLLM is first imported when settings that configure an LLM route are
+    validated (the boot route check in provider_config). Importing the web
+    modules, or validating settings with no LLM route, does not import it.
 
     Brands OpenRouter-routed calls with ELSPETH's app-attribution headers (see
     :func:`_apply_openrouter_app_identity`) so the OpenRouter dashboard credits
@@ -574,23 +631,41 @@ async def _litellm_acompletion(
     _apply_openrouter_app_identity(kwargs)
     _apply_openrouter_usage_accounting(kwargs)
     await provider_custody.admit(model=kwargs["model"])
+    try:
+        require_provider_environment(
+            kwargs["model"],
+            api_base=kwargs["api_base"] if "api_base" in kwargs else None,
+            explicit_key_role=prompt_guard_role if "api_key" in kwargs and kwargs["api_key"] else None,
+        )
+        if "api_key" in kwargs and kwargs["api_key"] is not None:
+            require_bearer_token(kwargs["api_key"])
+        for header_field in ("headers", "extra_headers"):
+            if header_field in kwargs:
+                require_provider_headers(kwargs[header_field])
+    except (ProviderRouteMismatch, ProviderCredentialConflict) as refusal:
+        await _cancel_before_dispatch(provider_custody, kwargs["model"], refusal)
+        raise
+    except InvalidHTTPHeaderValue:
+        provider_custody.mark_header_refused()
+        raise
     if on_provider_dispatch is not None:
         try:
             on_provider_dispatch()
         except BaseException as callback_failure:
-            try:
-                cancellations = await provider_custody.cancel_before_sdk(model=kwargs["model"])
-            except BaseException as disposition_failure:
-                raise BaseExceptionGroup(
-                    "Provider pre-dispatch callback and required disposition outcomes", [callback_failure, disposition_failure]
-                ) from None
-            if cancellations:
-                raise BaseExceptionGroup(
-                    "Provider pre-dispatch callback and original cancellations", [callback_failure, *cancellations]
-                ) from None
+            await _cancel_before_dispatch(provider_custody, kwargs["model"], callback_failure)
             raise
     provider_custody.mark_sdk_entered()
-    return await litellm.acompletion(**kwargs)
+    try:
+        return await litellm.acompletion(**kwargs)
+    except Exception as exc:
+        if not _provider_header_failure(exc):
+            raise
+        facts = capture_failure_facts(exc, types_only=True)
+    try:
+        raise ProviderTransportEncodingFailure(facts) from None
+    except ProviderTransportEncodingFailure as failure:
+        failure.__context__ = None
+        raise
 
 
 class ProviderGateway:
@@ -837,7 +912,7 @@ class ProviderGateway:
             wire_messages, tools_or_none = apply_anthropic_cache_markers(wire_messages, wire_tools, mark_history_tail=True)
             wire_tools = tools_or_none if tools_or_none is not None else wire_tools
 
-        private_request = capture_provider_context(messages=wire_messages, tools=wire_tools or None)
+        private_request: PrivateProviderContext | None = capture_provider_context(messages=wire_messages, tools=wire_tools or None)
         transport_messages = evidence.for_transport(wire_messages)
 
         started_at = datetime.now(UTC)
@@ -916,6 +991,12 @@ class ProviderGateway:
                 )
             status = ComposerLLMCallStatus.SUCCESS
             return completion
+        except InvalidHTTPHeaderValue:
+            status = ComposerLLMCallStatus.API_ERROR
+            error_class = InvalidHTTPHeaderValue.__name__
+            error_message = InvalidHTTPHeaderValue.message
+            private_request = None
+            raise
         except PromptGuardRefused:
             raise
         except TimeoutError as exc:
@@ -969,7 +1050,7 @@ class ProviderGateway:
             failure_to_capture = exc
             status = ComposerLLMCallStatus.API_ERROR
             error_class = type(exc).__name__
-            error_message = type(exc).__name__
+            error_message = ProviderTransportEncodingFailure.message if isinstance(exc, ProviderTransportEncodingFailure) else error_class
             attach_llm_calls(exc, recorder)
             raise
         finally:
@@ -1055,7 +1136,7 @@ class ProviderGateway:
         """Call the diagnostics text model and record one redacted audit row."""
         evidence = detach_prompt_guard_evidence(messages)
         wire_messages, trusted_indexes = evidence.messages, evidence.trusted_message_indexes
-        private_request = capture_provider_context(messages=wire_messages, tools=None)
+        private_request: PrivateProviderContext | None = capture_provider_context(messages=wire_messages, tools=None)
         started_at = datetime.now(UTC)
         started_ns = time.monotonic_ns()
         status: ComposerLLMCallStatus | None = None
@@ -1108,6 +1189,12 @@ class ProviderGateway:
             response_metadata = admitted_metadata
             status = ComposerLLMCallStatus.SUCCESS
             return content.strip()
+        except InvalidHTTPHeaderValue:
+            status = ComposerLLMCallStatus.API_ERROR
+            error_class = InvalidHTTPHeaderValue.__name__
+            error_message = InvalidHTTPHeaderValue.message
+            private_request = None
+            raise
         except PromptGuardRefused:
             raise
         except TimeoutError as exc:
@@ -1161,7 +1248,7 @@ class ProviderGateway:
             failure_to_capture = exc
             status = ComposerLLMCallStatus.API_ERROR
             error_class = type(exc).__name__
-            error_message = type(exc).__name__
+            error_message = ProviderTransportEncodingFailure.message if isinstance(exc, ProviderTransportEncodingFailure) else error_class
             attach_llm_calls(exc, recorder)
             raise
         finally:

@@ -24,7 +24,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts import Call, CallStatus, CallType, FrameworkBugError
-from elspeth.contracts.audit import CallVerification, validate_approved_prompt_artifact_hash, validate_call_limiter_outcome
+from elspeth.contracts.audit import CallVerification, validate_approved_prompt_artifact_hash, validate_call_admission_outcome
 from elspeth.contracts.call_data import CallPayload, LLMCallResponse
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunMode, RunStatus
@@ -423,7 +423,7 @@ class CallAuditRepository:
         # Validate exactly the error snapshot that will be written. The Call
         # returned by either writer is constructed after the insert commits.
         error_data = error.to_dict() if error is not None else None
-        validate_call_limiter_outcome(
+        validate_call_admission_outcome(
             call_type=call_type,
             status=status,
             error_data=error_data,

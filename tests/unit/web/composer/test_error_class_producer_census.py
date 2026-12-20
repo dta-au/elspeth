@@ -10,7 +10,8 @@ nothing of the kind.
 
 The census is an AST walk, not a grep, over ``error_class=`` keywords,
 ``"error_class":`` dict keys and ``error_class = ...`` assignments under
-``src/elspeth/web/composer``. A string-literal label must be
+``src/elspeth/web/composer`` and the session auto-title provider. A string
+literal or direct ``Class.__name__`` label must be
 backed by an enclosing ``except`` clause or an annotated parameter. A
 ``type(X).__name__`` label must resolve ``X`` to a caught exception, a
 parameter, or an owned rejection constructor (including the proven planner
@@ -67,6 +68,14 @@ class _Label:
     function: str
     label: str
     backed: bool
+
+
+def _direct_labels(expression: ast.expr) -> Iterator[str]:
+    """Resolve direct class names alongside the string-literal labels."""
+    if isinstance(expression, ast.Attribute) and expression.attr == "__name__" and isinstance(expression.value, ast.Name):
+        yield expression.value.id
+    else:
+        yield from _labels(expression)
 
 
 def _labels(expression: ast.expr) -> Iterator[str]:
@@ -349,7 +358,7 @@ def _error_class_labels(relative_path: str, source: str) -> list[_Label]:
             if any(isinstance(target, ast.Name) and target.id == "error_class" for target in targets):
                 expressions.append(node.value)
         for expression in expressions:
-            for label in _labels(expression):
+            for label in _direct_labels(expression):
                 if label.startswith("<redacted-"):
                     continue  # a redaction sentinel, not a class name
                 backed = any(_handler_catches(handler, label) for handler in handlers) or _parameter_typed(function, label)
@@ -374,6 +383,8 @@ def _live_labels() -> list[_Label]:
     for path in iter_gate_files(_COMPOSER):
         relative = path.relative_to(_COMPOSER)
         labels.extend(_error_class_labels(relative.as_posix(), path.read_text()))
+    auto_title = "sessions/_auto_title.py"
+    labels.extend(_error_class_labels(auto_title, (_COMPOSER.parent / auto_title).read_text()))
     return labels
 
 
@@ -399,6 +410,20 @@ _PLANNER_WRITER = dedent("""\
 
 
 class TestErrorClassProducerCensus:
+    def test_auto_title_provider_errors_have_caught_origins(self) -> None:
+        labels = {label.label for label in _live_labels() if label.path == "sessions/_auto_title.py" and label.backed}
+        assert {"type(exc)", "InvalidHTTPHeaderValue", "ProviderTransportEncodingFailure"} <= labels
+
+    def test_instrument_flags_an_unrelated_class_name(self) -> None:
+        planted = dedent("""\
+            def record():
+                try:
+                    attempt()
+                except ValueError:
+                    error_class = TypeError.__name__
+            """)
+        assert _dishonest(_error_class_labels("sessions/_auto_title.py", planted)) == {("sessions/_auto_title.py", "record", "TypeError")}
+
     def test_instrument_flags_a_planted_hand_label(self) -> None:
         planted = "def site(audit):\n    return finish_arg_error(audit, error_class='TypeError', error_message='m')\n"
         assert _dishonest(_error_class_labels("planted.py", planted)) == {("planted.py", "site", "TypeError")}
@@ -553,6 +578,21 @@ class TestErrorClassProducerCensus:
 
     def test_every_error_class_label_names_a_raised_class(self) -> None:
         assert _dishonest(_live_labels()) == set()
+
+    def test_advisor_transport_label_has_a_caught_origin(self) -> None:
+        module = ast.parse((_COMPOSER / "advisor_checkpoint.py").read_text())
+        (handler,) = (
+            node
+            for node in ast.walk(module)
+            if isinstance(node, ast.ExceptHandler) and _handler_catches(node, "ProviderTransportEncodingFailure")
+        )
+        (assignment,) = (
+            node
+            for node in handler.body
+            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "error_class" for target in node.targets)
+        )
+        (origin,) = _type_name_origins(assignment.value)
+        assert isinstance(origin, ast.Name) and origin.id == handler.name
 
     def test_out_of_scope_entries_all_still_exist(self) -> None:
         live = {(label.path, label.function, label.label) for label in _live_labels()}

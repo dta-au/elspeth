@@ -11,13 +11,12 @@ from pathlib import Path
 from typing import Any, cast
 
 import yaml
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import ArgumentError
 
 from elspeth.contracts import SinkProtocol
 from elspeth.contracts.aws_s3 import S3_PROFILED_AUDIT_SAFE_OPTION_NAMES, S3ProfiledAuditIdentities
 from elspeth.contracts.aws_textract import TEXTRACT_PROFILED_AUDIT_SAFE_OPTION_NAMES, TextractProfiledAuditIdentities
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.sink_effects import SinkEffectRuntimeBinding
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -313,9 +312,9 @@ def _require_metered_web_sink_storage(settings: ElspethSettings, sink_name: str)
         and not is_deferred_secret_value(sink.options["url"])
     ):
         try:
-            backend = make_url(sink.options["url"]).get_backend_name()
-        except ArgumentError:
-            detail = "The database sink URL is invalid. Configure a remote PostgreSQL target."
+            backend = parse_database_url(sink.options["url"]).get_backend_name()
+        except InvalidDatabaseURL as error:
+            detail = f"The database sink URL is invalid ({error.reason.value}). Configure a remote PostgreSQL target."
         else:
             if backend == "sqlite":
                 detail = (

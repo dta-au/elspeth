@@ -16,13 +16,13 @@ from urllib.parse import parse_qsl, urlsplit
 
 from elspeth.contracts.credential_material import CredentialTraversalPolicy, find_credential_material
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, CallType, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields, require_int
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.results import ArtifactDescriptor, require_no_artifact_uri_credentials
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
 from elspeth.contracts.sink_effect_http import SinkEffectHTTPPost, SinkEffectHTTPPostFactory
-from elspeth.contracts.sink_effect_timing import MemberCallTiming
+from elspeth.contracts.sink_effect_timing import MemberAdmissionFailure, MemberCallTiming
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.url import SENSITIVE_PARAMS
 
@@ -759,13 +759,13 @@ class SinkEffectAttemptRefusal:
     """A locally stopped dispatch, retaining earlier sends in the same member attempt."""
 
     attempt_id: str
-    refusal: InitVar[LimiterWaitExceeded | LimiterWaitInterrupted]
+    refusal: InitVar[MemberAdmissionFailure]
     member_timing: MemberCallTiming
     evidence: Mapping[str, object] = field(init=False)
     member_scoped: bool = field(init=False, default=True)
     latency_ms: float | None = field(init=False)
 
-    def __post_init__(self, refusal: LimiterWaitExceeded | LimiterWaitInterrupted) -> None:
+    def __post_init__(self, refusal: MemberAdmissionFailure) -> None:
         _require_lower_hex_64(self.attempt_id, "attempt_id")
         if type(self.member_timing) is not MemberCallTiming:
             raise TypeError("Member refusal requires exact transport measurements")
@@ -923,7 +923,7 @@ class SinkEffectFinalizeRequest:
             raise ValueError("generation must be a non-negative exact int")
         if type(self.descriptor) is not ArtifactDescriptor:
             raise TypeError("descriptor must be exact ArtifactDescriptor")
-        require_no_artifact_uri_credentials(self.descriptor.path_or_uri)
+        require_no_artifact_uri_credentials(self.descriptor.path_or_uri, artifact_type=self.descriptor.artifact_type)
         if type(self.publication_performed) is not bool:
             raise TypeError("publication_performed must be exact bool")
         expected_performed = _EVIDENCE_PERFORMED[self.publication_evidence_kind]

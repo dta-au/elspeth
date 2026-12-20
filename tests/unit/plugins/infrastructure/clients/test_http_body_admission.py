@@ -110,7 +110,7 @@ def test_body_failure_records_ownership(
     with closing(source.db):
         op = source.execution.begin_operation(source.source_node_id, "source_load", coordination_token=source.coordination_token)
         with (
-            patch.object(client_http, "deadline_bound_client", side_effect=lambda **kwargs: httpx.Client(transport=transport, **kwargs)),
+            patch.object(httpx.HTTPTransport, "handle_request", new=transport.handle_request),
             patch.object(client_http, "DeadlineHTTPTransport", return_value=transport),
             closing(
                 AuditedHTTPClient(

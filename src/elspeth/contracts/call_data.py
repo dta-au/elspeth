@@ -37,6 +37,7 @@ from typing import Any, Literal, Protocol, cast, get_args, runtime_checkable
 from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields, require_int
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.http_policy import HTTP_FAILURE_CODES, HTTPFailureCode
 from elspeth.contracts.malformed_response import (
     CAUSE_TOKEN,
@@ -317,6 +318,20 @@ class LLMCallError:
         _require_llm_pricing(self.pricing_model, self.provider_cost, self.provider_cost_source)
         if self.category is not None and self.category not in get_args(LLMErrorCategory):
             raise ValueError(f"LLMCallError.category is not recognized: {self.category!r}")
+        if self.type == InvalidHTTPHeaderValue.__name__:
+            if (
+                self.message != InvalidHTTPHeaderValue.message
+                or self.request_sent is not False
+                or self.retryable
+                or self.category != "client"
+                or self.service is not None
+                or self.refusal_category is not None
+                or self.wait_budget_seconds is not None
+                or self.pricing_model is not None
+                or self.provider_cost is not None
+            ):
+                raise ValueError("Invalid LLM header refusal evidence")
+            return
         if self.type == "InterruptedError" and self.request_sent is False:
             if (
                 self.message != LimiterWaitInterrupted.message
@@ -334,6 +349,16 @@ class LLMCallError:
             value is not None for value in (self.service, self.refusal_category, self.wait_budget_seconds, self.request_sent)
         ):
             self.to_limiter_refusal()
+
+    @classmethod
+    def invalid_header(cls) -> LLMCallError:
+        return cls(
+            type=InvalidHTTPHeaderValue.__name__,
+            message=InvalidHTTPHeaderValue.message,
+            category="client",
+            retryable=False,
+            request_sent=False,
+        )
 
     @classmethod
     def interrupted_before_send(cls) -> LLMCallError:
@@ -874,6 +899,18 @@ class HTTPCallError:
             ):
                 raise ValueError("Invalid HTTP limiter interruption evidence")
             return
+        if self.type == InvalidHTTPHeaderValue.code:
+            if (
+                self.message != InvalidHTTPHeaderValue.message
+                or self.request_sent is not False
+                or self.status_code is not None
+                or self.service is not None
+                or self.reason is not None
+                or self.refusal_category is not None
+                or self.wait_budget_seconds is not None
+            ):
+                raise ValueError("Invalid HTTP header refusal evidence")
+            return
         if (
             self.type == LimiterWaitExceeded.__name__
             or (self.type == "HTTPPolicyError" and self.message == "limiter_wait_exceeded")
@@ -883,6 +920,10 @@ class HTTPCallError:
             or (self.request_sent is not None and self.request_sent is not True)
         ):
             self.to_limiter_refusal()
+
+    @classmethod
+    def invalid_header(cls) -> HTTPCallError:
+        return cls(type=InvalidHTTPHeaderValue.code, message=InvalidHTTPHeaderValue.message, request_sent=False)
 
     @classmethod
     def interrupted_before_send(cls) -> HTTPCallError:

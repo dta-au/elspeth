@@ -47,6 +47,7 @@ from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, PluginRetryableError, TransformErrorReason, is_capacity_error
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.http_header_values import require_http_header_value
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.limiter_wait import exclude_limiter_waits
 from elspeth.contracts.malformed_response import (
@@ -208,6 +209,7 @@ class AzureAnalyzeConfig(TransformDataConfig):
     @field_validator("api_key")
     @classmethod
     def _reject_empty_api_key(cls, v: str) -> str:
+        require_http_header_value(v, "Ocp-Apim-Subscription-Key", config_field="api_key")
         if not v.strip():
             raise ValueError("api_key must not be empty")
         return v

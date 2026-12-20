@@ -1,13 +1,11 @@
 """Resource cleanup when the startup probe refuses an engine."""
 
-import re
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import Engine, event
-from sqlalchemy.engine import make_url
 from sqlalchemy.engine.interfaces import DBAPIConnection
 
 from elspeth.web.sessions import engine as session_engine
@@ -57,11 +55,11 @@ def test_startup_refusal_disposes_engine(tmp_path: Path, monkeypatch: pytest.Mon
         return register
 
     url = f"sqlite:///{tmp_path / 'startup.db'}"
-    message = f"Session engine {make_url(url)!r} {reason}"
     monkeypatch.setattr(session_engine, "event", SimpleNamespace(listens_for=listens_for))
     try:
-        with pytest.raises(RuntimeError, match=rf"\A{re.escape(message)}\Z"):
+        with pytest.raises(RuntimeError) as caught:
             session_engine.create_session_engine(url)
+        assert str(caught.value) == f"Session engine {reason}"
         assert len(created) == 1
         assert disposed == created
     finally:

@@ -44,6 +44,7 @@ from elspeth.contracts.chargeable_admission import ChargeableAdmissionPolicy
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
 from elspeth.contracts.credential_material import scrub_credential_material
+from elspeth.contracts.database_url import InvalidDatabaseURL
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.secrets import (
     FingerprintKeyMissingError,
@@ -55,6 +56,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.logging import configure_logging
 from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_async_client
 from elspeth.plugins.transforms.llm.model_catalog import (
     prime_openrouter_catalog_from_live,
     read_openrouter_catalog_snapshot_id,
@@ -646,7 +648,7 @@ async def _boot_prime_openrouter_catalog(settings: WebSettings) -> None:
         return
 
     probe_start = time.monotonic()
-    async with httpx.AsyncClient(timeout=_OPENROUTER_CATALOG_PRIME_TIMEOUT) as _probe_client:
+    async with deadline_bound_async_client(timeout=_OPENROUTER_CATALOG_PRIME_TIMEOUT) as _probe_client:
 
         async def _probe_get(url: str) -> httpx.Response:
             # ``request("GET", ...)`` rather than ``.get(...)``: identical
@@ -2141,6 +2143,8 @@ def _create_app(
                 **postgres_engine_kwargs(raw_session_url),
             )
             lease_upkeep_engine = _create_lease_upkeep_engine(external_session_engine, connect_timeout_seconds=_CONNECT_TIMEOUT_SECONDS)
+        except InvalidDatabaseURL as error:
+            raise profile.session_engine_not_ready_error(reason=error.reason) from None
         except (SQLAlchemyError, ImportError):
             raise profile.session_engine_not_ready_error() from None
         session_engine_finalizer = weakref.finalize(app, _dispose_session_engine, external_session_engine, lease_upkeep_engine)

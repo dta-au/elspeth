@@ -6,10 +6,10 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from sqlalchemy import and_, func, select
-from sqlalchemy.engine.url import make_url
 
 from elspeth.contracts import NodeStateStatus, NodeType
 from elspeth.contracts.audit import DISCARD_SINK_NAME
+from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.enums import TerminalPath
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import (
@@ -248,7 +248,7 @@ def _unique_run_ids(landscape_run_ids: Iterable[str | None]) -> tuple[str, ...]:
 
 
 def _sqlite_database_file_missing(landscape_url: str) -> bool:
-    parsed = make_url(landscape_url)
+    parsed = parse_database_url(landscape_url)
     if not parsed.drivername.startswith("sqlite"):
         return False
     database = parsed.database

@@ -27,12 +27,13 @@ _SCHEMA = {"mode": "fixed", "fields": ["text: str"]}
 
 
 @pytest.fixture
-def browser(tmp_path: Path) -> Iterator[SyncASGITestClient]:
+def browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SyncASGITestClient]:
     from elspeth.web.app import create_app
     from elspeth.web.auth.middleware import get_current_user
     from elspeth.web.auth.models import UserIdentity
     from elspeth.web.config import WebSettings
 
+    monkeypatch.delenv("DB_URL", raising=False)
     settings = WebSettings(
         data_dir=tmp_path,
         landscape_url=f"sqlite:///{tmp_path}/runs/audit.db",
@@ -46,6 +47,7 @@ def browser(tmp_path: Path) -> Iterator[SyncASGITestClient]:
         shareable_link_signing_key=SecretBytes(b"\x00" * 32),
         plugin_allowlist=("sink:database", "transform:field_mapper"),
         composer_boot_probe_enabled=False,
+        server_secret_allowlist=("DB_URL",),
         secret_wiring_allowlist=({"secret": "DB_URL", "component_type": "sink", "plugin": "database", "option_key": "url"},),
     )
     app = create_app(settings=settings)
@@ -130,7 +132,6 @@ def _seed(client: Any, options: dict[str, Any], *, misplaced_aggregation: bool =
     ("options", "valid"),
     [
         ({"url": "postgresql://app@db.example.invalid:5432/elspeth", "table": "records", "schema": _SCHEMA}, False),
-        ({"url": "foo://u@h/db", "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER}, False),
         (
             {"url": "postgresql://app@db.example.invalid:5432/elspeth", "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER},
             True,
@@ -147,6 +148,24 @@ def test_validate_and_export_refuse_input_without_server_error(browser: SyncASGI
         assert any(error["error_code"] == "runtime_plugin_instantiation_failed" for error in payload["errors"])
     export = browser.get(f"/api/sessions/{session_id}/state/yaml")
     assert export.status_code == (200 if valid else 409)
+
+
+def test_validate_and_export_refuse_unsupported_database_driver(browser: SyncASGITestClient) -> None:
+    session_id, state_id = _seed(browser, {"url": "foo://u@h/db", "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER})
+    validation = browser.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
+    assert validation.status_code == 200
+    payload = validation.json()
+    assert payload["is_valid"] is False
+    assert payload["readiness"]["execution_ready"] is False
+    assert any(
+        (blocker["code"], blocker["component_type"], blocker["component_id"]) == ("plugin_instantiation", "sink", "database")
+        for blocker in payload["readiness"]["blockers"]
+    )
+    assert any(
+        error["component_type"] == "sink" and error["component_id"] == "database" and "unsupported_driver" in error["message"]
+        for error in payload["errors"]
+    )
+    assert browser.get(f"/api/sessions/{session_id}/state/yaml").status_code == 409
 
 
 def test_validate_misplaced_aggregation_returns_attributed_refusal(browser: SyncASGITestClient) -> None:
@@ -167,6 +186,29 @@ def test_validate_misplaced_aggregation_returns_attributed_refusal(browser: Sync
         and error["component_type"] == "aggregation"
         for error in payload["errors"]
     )
+
+
+def test_validate_resolved_database_port(
+    browser: SyncASGITestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-test-key")
+    monkeypatch.setenv("DB_URL", "postgresql://RoleQ729@HostQ729:PortQ729/StoreQ729")
+    session_id, state_id = _seed(
+        browser,
+        {"url": {"secret_ref": "DB_URL"}, "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER},
+    )
+    validation = browser.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
+    assert validation.status_code == 200
+    payload = validation.json()
+    assert payload["is_valid"] is False
+    assert payload["readiness"]["execution_ready"] is False
+    assert any(
+        (blocker["code"], blocker["component_type"], blocker["component_id"]) == ("plugin_instantiation", "sink", "database")
+        for blocker in payload["readiness"]["blockers"]
+    )
+    assert any("bad_port" in error["message"] for error in payload["errors"])
+    assert "Q729" not in validation.text
+    assert "Q729" not in caplog.text
 
 
 def test_export_with_wired_database_url_keeps_the_secret_reference(browser: SyncASGITestClient) -> None:

@@ -682,7 +682,7 @@ class TestRedirectAllowedRangesBehavior:
                 "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
                 return_value=redirect_safe,
             ),
-            patch("httpx.Client") as httpx_client_factory,
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient") as httpx_client_factory,
         ):
             initial_response = httpx.Response(
                 301,
@@ -751,7 +751,7 @@ class TestRedirectAllowedRangesBehavior:
                 "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
                 return_value=redirect_safe,
             ),
-            patch("httpx.Client") as httpx_client_factory,
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient") as httpx_client_factory,
         ):
             initial_response = httpx.Response(
                 301,
@@ -812,7 +812,7 @@ class TestRedirectAllowedRangesBehavior:
                 "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
                 side_effect=SSRFBlockedError("Blocked IP range: 192.168.1.1", kind="blocked_range"),
             ),
-            patch("httpx.Client") as httpx_client_factory,
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient") as httpx_client_factory,
         ):
             initial_response = httpx.Response(
                 301,
@@ -849,7 +849,7 @@ class TestRedirectAllowedRangesBehavior:
                 "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
                 side_effect=SSRFBlockedError("Always-blocked IP range: 169.254.169.254", kind="always_blocked_range"),
             ),
-            patch("httpx.Client") as httpx_client_factory,
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient") as httpx_client_factory,
         ):
             initial_response = httpx.Response(
                 301,

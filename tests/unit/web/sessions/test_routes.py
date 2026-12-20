@@ -9609,7 +9609,6 @@ def test_runtime_preflight_failed_with_diagnostics_emits_structured_errors() -> 
     authoring = ValidationSummary(is_valid=True, errors=(), warnings=(), suggestions=())
     runtime = _RuntimePreflightFailed(
         exception_class="AttributeError",
-        exception_message_first_line="'NoneType' object has no attribute 'lower'",
         frames=(
             "frame=src/elspeth/web/execution/validation.py:436:validate_pipeline",
             "frame=src/elspeth/cli_helpers.py:120:instantiate_plugins_from_config",
@@ -9626,7 +9625,7 @@ def test_runtime_preflight_failed_with_diagnostics_emits_structured_errors() -> 
         component=None,
     )
     assert "exception_class=AttributeError" in [error.message for error in messages]
-    assert any(error.message.startswith("exception_message=") for error in messages)
+    assert not any(error.message.startswith("exception_message=") for error in messages)
     assert sum(1 for error in messages if error.message.startswith("frame=")) == 2
 
 
@@ -9654,12 +9653,9 @@ def test_capture_runtime_preflight_failure_redacts_locals_and_source() -> None:
     except RuntimeError as exc:
         captured = _capture_runtime_preflight_failure(exc)
 
-    # Exception class and a redacted message line are captured.
     assert captured.exception_class == "RuntimeError"
-    assert "plugin bug" in captured.exception_message_first_line
-    assert "sk-LIVE" in captured.exception_message_first_line, (
-        "Test relies on knowing the message text contains the secret — if this assertion fails the test setup is wrong, not the code."
-    )
+    assert "plugin bug" not in repr(captured)
+    assert secret not in repr(captured)
 
     # Frames are file:line:function ONLY. Source-line text and local
     # repr (which would include ``secret`` and ``local_secret``) MUST
@@ -9734,7 +9730,7 @@ def test_state_data_carries_structured_errors_before_save_for_atomicity() -> Non
     assert state_data.validation_errors[0].error_code == "runtime_preflight_failed"
     assert errors[0] == "runtime_preflight_failed"
     assert "exception_class=AttributeError" in errors
-    assert any(e.startswith("exception_message=") for e in errors)
+    assert not any(e.startswith("exception_message=") for e in errors)
     assert any(e.startswith("frame=") for e in errors)
 
 
@@ -10661,14 +10657,13 @@ def test_compose_runtime_preflight_persists_partial_state(tmp_path) -> None:
     # _composer_persisted_validation maps _RuntimePreflightFailed →
     # structured diagnostic strings (elspeth-2c3d63037c). The first entry
     # remains the legacy sentinel so external parsers keying on it still
-    # match; subsequent entries carry exception_class + first-line message
-    # + bounded file:line:function frames.
+    # match. Subsequent entries carry the class and bounded frames.
     assert persisted.validation_errors is not None
     errors = [error.message for error in persisted.validation_errors]
     assert persisted.validation_errors[0].error_code == "runtime_preflight_failed"
     assert errors[0] == "runtime_preflight_failed"
     assert "exception_class=RuntimeError" in errors
-    assert any(e.startswith("exception_message=") for e in errors)
+    assert not any(e.startswith("exception_message=") for e in errors)
     assert any(e.startswith("frame=") for e in errors), (
         "Frame strings (file:line:function) must be persisted for triage; "
         "without them the operator only sees the exception class and is "
@@ -10797,7 +10792,7 @@ def test_recompose_runtime_preflight_persists_partial_state(tmp_path) -> None:
     assert persisted.validation_errors[0].error_code == "runtime_preflight_failed"
     assert errors[0] == "runtime_preflight_failed"
     assert "exception_class=RuntimeError" in errors
-    assert any(e.startswith("exception_message=") for e in errors)
+    assert not any(e.startswith("exception_message=") for e in errors)
     assert any(e.startswith("frame=") for e in errors)
 
 

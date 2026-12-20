@@ -51,7 +51,9 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from elspeth.contracts.auth import AuthProviderType
+from elspeth.contracts.http_header_values import is_admissible_http_header_value
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_async_client
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError, run_sync_in_worker
 from elspeth.web.auth.claims import IdTokenClaims, UserinfoClaims, optional_string_claim
 from elspeth.web.auth.id_token import JWKSTokenValidator
@@ -696,7 +698,7 @@ async def fetch_discovery_endpoints(
     url = f"{issuer.rstrip('/')}{_DISCOVERY_PATH}"
     try:
         async with (
-            httpx.AsyncClient(timeout=_DISCOVERY_TIMEOUT, follow_redirects=False, transport=transport) as client,
+            deadline_bound_async_client(timeout=_DISCOVERY_TIMEOUT, follow_redirects=False, transport=transport) as client,
             client.stream("GET", url) as response,
         ):
             response.raise_for_status()
@@ -941,9 +943,12 @@ def parse_token_response(document: object) -> RedeemedTokens:
 
     if _token_string(field_value("token_type"), "token_type").lower() != "bearer":
         raise SsoTokenExchangeFailed("token response token_type is not Bearer")
+    access_token = _token_string(field_value("access_token"), "access_token")
+    if not is_admissible_http_header_value(access_token):
+        raise SsoTokenExchangeFailed("Invalid Bearer token")
     return RedeemedTokens(
         id_token=_token_string(field_value("id_token"), "id_token"),
-        access_token=_token_string(field_value("access_token"), "access_token"),
+        access_token=access_token,
     )
 
 
@@ -997,7 +1002,7 @@ async def redeem_authorization_code(
     }
     try:
         async with (
-            httpx.AsyncClient(timeout=_TOKEN_TIMEOUT, follow_redirects=False, transport=transport) as client,
+            deadline_bound_async_client(timeout=_TOKEN_TIMEOUT, follow_redirects=False, transport=transport) as client,
             client.stream("POST", token_endpoint, data=form, headers=headers) as response,
         ):
             if response.status_code != 200:
@@ -1076,10 +1081,12 @@ async def fetch_userinfo(
     is ``sso_userinfo_invalid``: the profile declared it cannot build an
     identity without this call, so there is no login to fall back to.
     """
+    if not is_admissible_http_header_value(access_token):
+        raise SsoUserinfoInvalid("Invalid Bearer token")
     headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
     try:
         async with (
-            httpx.AsyncClient(timeout=_USERINFO_TIMEOUT, follow_redirects=False, transport=transport) as client,
+            deadline_bound_async_client(timeout=_USERINFO_TIMEOUT, follow_redirects=False, transport=transport) as client,
             client.stream("GET", userinfo_endpoint, headers=headers) as response,
         ):
             if response.status_code != 200:
