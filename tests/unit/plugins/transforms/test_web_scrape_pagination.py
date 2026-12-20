@@ -15,6 +15,7 @@ import respx
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import Call
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.plugins.infrastructure.clients.fingerprinting import filter_response_headers
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
 from elspeth.plugins.transforms.web_scrape_pagination import PaginationConfig, discover_next_url
@@ -299,6 +300,28 @@ def test_link_mode_refuses_headers_without_exact_replay_transport(value: str) ->
     response = httpx.Response(200, headers={"link": value})
     with pytest.raises(ValueError):
         discover_next_url(response, "https://example.com/page-1", PaginationConfig(mode="link_header"))
+
+
+def test_link_ipvfuture_prev_with_public_next() -> None:
+    config = PaginationConfig(mode="link_header")
+    raw = "<https://[v1.z]/p>; rel=prev, </n>; rel=next"
+    assert filter_response_headers({"Link": raw}) == {"Link": raw}
+    response = httpx.Response(200, headers={"Link": raw})
+    assert discover_next_url(response, "https://example.com/", config) == "https://example.com/n"
+
+    malformed = "<https://[v1.]/p>; rel=prev, </n>; rel=next"
+    assert filter_response_headers({"Link": malformed}) == {"Link": "<redacted-http-link>"}
+    with pytest.raises(ValueError, match="cannot be retained as exact replay evidence"):
+        discover_next_url(httpx.Response(200, headers={"Link": malformed}), "https://example.com/", config)
+
+
+def test_link_retention_gate() -> None:
+    config = PaginationConfig(mode="link_header")
+    kept = httpx.Response(200, headers={"Link": "</n>; rel=next"})
+    assert discover_next_url(kept, "https://example.com/", config) == "https://example.com/n"
+    refused = httpx.Response(200, headers={"Link": "</n%>; rel=next"})
+    with pytest.raises(ValueError, match="cannot be retained as exact replay evidence"):
+        discover_next_url(refused, "https://example.com/", config)
 
 
 def test_link_mode_keeps_public_search_query_and_numeric_page() -> None:

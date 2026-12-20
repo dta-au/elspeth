@@ -15,9 +15,12 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum, auto
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.plugins.infrastructure.clients.link_header import LinkGrammarError, LinkHeader, LinkParseLimit, LinkValue, parse_link_header
 
 # Well-known sensitive headers (exact match, case-insensitive).
 # Checked first for O(1) lookup before falling back to word matching.
@@ -78,9 +81,44 @@ _URL_BEARING_RESPONSE_HEADERS = frozenset({"content-location", "location"})
 # carries one cannot be persisted as-is, and cannot be fingerprinted in place
 # when the URL itself must stay navigable, so callers refuse or redact it.
 _CAPABILITY_QUERY_KEYS = frozenset({"cursor", "continuation", "next_token", "page_token", "session", "state"})
-_LINK_ITEM = r'<[^<>\r\n]+>\s*;\s*rel\s*=\s*(?:"[a-z ]+"|[a-z]+)'
-_SAFE_LINK_HEADER = re.compile(rf"{_LINK_ITEM}(?:\s*,\s*{_LINK_ITEM})*", re.IGNORECASE)
-_LINK_URL = re.compile(r"<([^<>\r\n]+)>")
+
+
+class LinkRetention(Enum):
+    AUDIT_BOUND = auto()
+    LINK_RELATION = auto()
+    LINK_PARAMETERS = auto()
+    LINK_WHITESPACE = auto()
+    CAPABILITY_QUERY = auto()
+    QUERY_FIELDS = auto()
+    EMPTY_QUERY_KEY = auto()
+    REPLAY_UNSAFE = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class Retained:
+    value: str
+
+
+@dataclass(frozen=True, slots=True)
+class NotRetained:
+    limit: LinkRetention
+    request_side: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class LinkAssessment:
+    raw: str
+    header: LinkHeader | LinkGrammarError | LinkParseLimit
+    evidence: tuple[Retained | NotRetained, ...]
+
+    @property
+    def exact(self) -> bool:
+        return (
+            isinstance(self.header, LinkHeader)
+            and len(self.raw) <= MAX_AUDIT_QUERY_CHARS
+            and not self.header.has_tab
+            and all(isinstance(item, Retained) for item in self.evidence)
+        )
 
 
 def is_capability_query_param(name: str) -> bool:
@@ -88,31 +126,51 @@ def is_capability_query_param(name: str) -> bool:
     return name.lower() in _CAPABILITY_QUERY_KEYS
 
 
-def safe_link_header_for_audit(value: str, *, honor_development_mode: bool = True) -> str:
-    """Keep only simple page links whose full value is safe to replay."""
-    if (
-        len(value) > MAX_AUDIT_QUERY_CHARS
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
-        or _SAFE_LINK_HEADER.fullmatch(value) is None
-    ):
-        return "<redacted-http-link>"
+def retain_link(item: LinkValue, *, honor_development_mode: bool = True) -> Retained | NotRetained:
+    """Require both the client's URL fingerprint and exact replay spelling."""
+    # Only the first rel was screened. Never retain an ignored later parameter.
+    if len(item.params) != 1 or item.params[0].name != "rel" or not item.ascii_only:
+        return NotRetained(LinkRetention.LINK_PARAMETERS)
+    if any(not relation.name.isalpha() for relation in item.relations):
+        return NotRetained(LinkRetention.LINK_RELATION)
+    if item.has_tab:
+        return NotRetained(LinkRetention.LINK_WHITESPACE)
+    uri = item.target
+    if len(item.raw) > MAX_AUDIT_QUERY_CHARS:
+        return NotRetained(LinkRetention.AUDIT_BOUND)
+    if uri.field_count > MAX_AUDIT_QUERY_FIELDS:
+        return NotRetained(LinkRetention.QUERY_FIELDS)
     try:
-        for match in _LINK_URL.finditer(value):
-            url = match.group(1)
-            parsed = urlsplit(url)
-            if fingerprint_url(url, honor_development_mode=honor_development_mode) != url:
-                return "<redacted-http-link>"
-            if len(parsed.query) > MAX_AUDIT_QUERY_CHARS:
-                return "<redacted-http-link>"
-            pairs = parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=MAX_AUDIT_QUERY_FIELDS)
-            if any(
-                not key or is_sensitive_query_param(key) or is_capability_query_param(key) or len(key) + len(val) > MAX_AUDIT_QUERY_CHARS
-                for key, val in pairs
-            ):
-                return "<redacted-http-link>"
+        fingerprint = fingerprint_url(uri.raw, honor_development_mode=honor_development_mode)
     except (ValueError, UnicodeError, FrameworkBugError):
-        return "<redacted-http-link>"
-    return value
+        return NotRetained(LinkRetention.REPLAY_UNSAFE)
+    if any(is_sensitive_query_param(key) or is_capability_query_param(key) for key, _ in uri.fields):
+        return NotRetained(LinkRetention.CAPABILITY_QUERY)
+    if any(not key for key, _ in uri.fields):
+        return NotRetained(LinkRetention.EMPTY_QUERY_KEY)
+    authority = uri.host or ""
+    if uri.host_kind in ("ipv6", "future"):
+        authority = f"[{authority}]"
+    if uri.port is not None:
+        authority += ":" + uri.port
+    if fingerprint != uri.raw or urlunsplit((uri.scheme.lower(), authority, uri.path, urlencode(uri.fields), "")) != uri.raw:
+        return NotRetained(LinkRetention.REPLAY_UNSAFE, request_side=not uri.query_has_comma)
+    return Retained(item.raw)
+
+
+def assess_links(raw: str, *, honor_development_mode: bool = True) -> LinkAssessment:
+    try:
+        header = parse_link_header(raw)
+    except (LinkGrammarError, LinkParseLimit) as error:
+        return LinkAssessment(raw, type(error)(), ())
+    evidence = tuple(retain_link(item, honor_development_mode=honor_development_mode) for item in header.values)
+    return LinkAssessment(raw, header, evidence)
+
+
+def safe_link_header_for_audit(value: str, *, honor_development_mode: bool = True) -> str:
+    if assess_links(value, honor_development_mode=honor_development_mode).exact:
+        return value
+    return "<redacted-http-link>"
 
 
 def _query_redaction_sentinel() -> dict[str, str | int | float]:
