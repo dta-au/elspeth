@@ -9,14 +9,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-import html2text
 import soupsieve
-from bs4 import BeautifulSoup
 from bs4.element import AttributeValueList
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.malformed_response import ResponseRefusedReason
+from elspeth.plugins.transforms.web_scrape_html import parse_html
+from elspeth.plugins.transforms.web_scrape_markdown import MarkdownConverter
 from elspeth.plugins.transforms.web_scrape_response import RecordLimitError
 
 
@@ -153,10 +153,7 @@ def _extract_css_records(
     url_resolver: Callable[[str], str] | None,
 ) -> CSSRecordExtraction:
     try:
-        soup = BeautifulSoup(html, "html.parser")
-        for tag_name in strip_elements:
-            for tag in soup.find_all(tag_name):
-                tag.decompose()
+        soup = parse_html(html, strip_elements)
         selected = soup.select(config.selector, limit=config.max_records + 1)
         if len(selected) > config.max_records:
             raise RecordLimitError(f"record count exceeds max_records {config.max_records}", refusal=ResponseRefusedReason.RESULT_LIMIT)
@@ -288,7 +285,7 @@ def extract_content(
     """Extract content from HTML in specified format.
 
     This is a Tier 3 trust boundary: ``html`` is external data and
-    third-party libraries (BeautifulSoup, html2text) may raise
+    third-party libraries (BeautifulSoup, markdownify) may raise
     ``AttributeError`` or ``TypeError`` on pathological input.  These
     are caught here and re-raised as ``ValueError`` so callers only
     need to handle the documented exception contract.
@@ -303,34 +300,18 @@ def extract_content(
         Extracted content as string
 
     Raises:
-        ValueError: If format is invalid, or if HTML parsing/extraction
-            fails due to malformed external content.
+        ValueError: If the format is invalid, extraction fails on malformed
+            HTML or the page exceeds the parsing or Markdown work limits.
     """
     if format == "raw":
         return html
 
     try:
-        # Parse HTML and strip unwanted elements
-        soup = BeautifulSoup(html, "html.parser")
-
-        if strip_elements:
-            for tag_name in strip_elements:
-                for tag in soup.find_all(tag_name):
-                    tag.decompose()
+        soup = parse_html(html, strip_elements)
 
         # Extract based on format
         if format == "markdown":
-            # Get cleaned HTML back from soup
-            cleaned_html = str(soup)
-
-            h = html2text.HTML2Text()
-            h.ignore_links = False
-            h.ignore_images = False
-            h.body_width = 0  # Don't wrap lines
-            h.ignore_tables = False
-            h.ignore_emphasis = False
-
-            return h.handle(cleaned_html)
+            return MarkdownConverter().convert_soup(soup)
 
         elif format == "text":
             text = soup.get_text(separator=text_separator, strip=True)

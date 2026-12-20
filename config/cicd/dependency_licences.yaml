@@ -1,0 +1,299 @@
+# Each environment lists the accepted SPDX identifiers and any specific
+# licence/exception pairs in the form "SPDX-ID WITH SPDX-EXCEPTION-ID".
+# A package entry requires name, spdx, licence_metadata_sha256 and a non-empty
+# accepted reason. Copy the reviewed fingerprint from the rule diagnostic.
+# The spdx field is an SPDX expression. Each GPL or AGPL operand requires a
+# WITH exception paired with it in the rule's list, which holds GPL-3.0-or-later WITH GCC-exception-3.1.
+# If the distribution declares no License-File and contains a reviewed licence
+# in its installed file inventory, set licence_file to its path relative to
+# site-packages. The diagnostic then includes that file in the fingerprint.
+# For a distribution with no License-File headers and no installed licence text,
+# set upstream_licence with url (the project's HTTPS licence URL at the exact
+# release tag) and sha256 (64 lowercase hex characters). Use only one of
+# licence_file and upstream_licence.
+# The gate records this evidence without fetching the URL. The metadata
+# fingerprint still applies and its licence_file part is null.
+# Each SPDX operand of an entry's spdx that the environment's allow lists do not
+# cover (a plain identifier missing from allowed, or a WITH pair missing from
+# allowed_with) is named in off_list_operands with the licence fact that clears
+# it. Omit the mapping when there are none.
+# The optional version is recorded for reference. For an upstream_licence entry
+# it is required and must match uv.lock, and deploy/third-party-licences holds
+# the shipped copy of that text.
+environments:
+  root:
+    allowed:
+    - MIT
+    - Apache-2.0
+    - BSD-3-Clause
+    - BSD-2-Clause
+    - ISC
+    - MPL-2.0
+    - PSF-2.0
+    - Python-2.0
+    - CNRI-Python
+    allowed_with: []
+    packages:
+    - name: aiosignal
+      version: 1.4.0
+      spdx: Apache-2.0
+      licence_metadata_sha256: cbddbf17d6f71f36af31eeb1d7a66e9ffd041cf1280735eb99e94b31cc3b40e2
+      accepted: licenses/LICENSE contains the Apache License 2.0 terms with a project copyright notice and brace placeholders in the appendix.
+    - name: defusedxml
+      version: 0.7.1
+      spdx: PSF-2.0
+      licence_file: defusedxml-0.7.1.dist-info/LICENSE
+      licence_metadata_sha256: 47f8e9136a615ed10850cbbb11b8b5a63861955dcf0ea4404139b3ea0beeddaa
+      accepted: LICENSE contains the eight clauses of the Python Software Foundation License Version 2, with the PSF copyright notice through 2008.
+    - name: distro
+      version: 1.9.0
+      spdx: Apache-2.0
+      licence_metadata_sha256: aa861732c235a2990622dfffa124898ac047da5437507df51c8e9ea59dfa6a5f
+      accepted: LICENSE at the top of the distribution metadata directory contains the Apache License 2.0 terms and appendix with brace placeholders.
+    - name: fastuuid
+      version: 0.14.0
+      spdx: BSD-3-Clause
+      licence_metadata_sha256: b50915c5be648a3978a0875d75590e7a16889f89ad184f4edb6b47fe10b0d9b8
+      accepted: licenses/LICENSE contains the standard three BSD conditions and disclaimer with fastuuid named in the non-endorsement condition.
+    - name: glob2
+      version: '0.7'
+      spdx: BSD-2-Clause
+      licence_metadata_sha256: 0525216f9a1e22c83cecb2c1920127ce3d4d22a7ff9c7e4cfdb326107f63a97f
+      accepted: licenses/LICENSE contains the standard two BSD redistribution conditions and disclaimer and begins with a UTF-8 byte-order mark.
+    - name: googleapis-common-protos
+      version: 1.72.0
+      spdx: Apache-2.0
+      licence_metadata_sha256: 0dd0babdf514854a8a9a1170c1f22d68994208d414eeeef7e67842e399c1802c
+      accepted: licenses/LICENSE contains the standard Apache License 2.0 terms and appendix.
+    - name: grpcio
+      version: 1.76.0
+      spdx: Apache-2.0
+      licence_metadata_sha256: 13c0cc498ee8134ae2c52e6849ef2b240c8df54308c0789a9868378aad56e69d
+      accepted: LICENSE at the top of the distribution metadata directory contains the Apache License 2.0 followed by Google's three-clause BSD text and the Mozilla Public License 2.0.
+    - name: huggingface_hub
+      version: 1.3.1
+      spdx: Apache-2.0
+      licence_metadata_sha256: 1c76efd4c718c2c96061bde8db2555f283547d064237dcc9e0c3bd45a0e803ed
+      accepted: licenses/LICENSE contains the standard Apache License 2.0 terms and appendix.
+    - name: isodate
+      version: 0.7.2
+      spdx: BSD-3-Clause
+      licence_metadata_sha256: e4fe8394d93fa70d7ce1e4d49e590ded43714906b5decf1f7e957a0d1b28e6e0
+      accepted: LICENSE at the top of the distribution metadata directory contains three-clause BSD wording with unfilled organization and copyright holder placeholders.
+    - name: Jinja2
+      version: 3.1.6
+      spdx: BSD-3-Clause
+      licence_metadata_sha256: c2743778475f13c31aaeffbe79482ff894b7b3a7a4f9b8ceaf31502644c2f50f
+      accepted: licenses/LICENSE.txt contains the standard three BSD conditions and disclaimer with a Pallets copyright notice.
+    - name: multidict
+      version: 6.9.1
+      spdx: Apache-2.0
+      licence_metadata_sha256: a89f476da2695ddf27cba7097d69b98867ed46ceb5a6d26bf876dd207ed9a9f7
+      accepted: licenses/LICENSE contains the Apache License 2.0 terms with an aio-libs copyright notice and brace placeholders in the appendix.
+    - name: mutmut
+      version: 2.5.1
+      spdx: BSD-3-Clause
+      licence_metadata_sha256: 69fcfdab62668ef1d530eed64774b8c9d91f02b15d4c6dca4b3abcbba66d0617
+      accepted: licenses/LICENSE contains the standard three BSD conditions and disclaimer with mutmut named in the non-endorsement condition. licenses/AUTHORS.rst (whole file, SHA-256 62550848e4f4ef933f55acb7fa47e1e0d29fe8ced96044e885f45588411ba775) is contributor attribution only.
+    - name: nodeenv
+      version: 1.10.0
+      spdx: BSD-3-Clause
+      licence_metadata_sha256: d0786ae8cbf3fe3f8d148a71ada083739a10251d8550c5f64f587a4921ffc334
+      accepted: licenses/LICENSE contains three-clause BSD wording adapted to cover documentation and to name contributors in the non-endorsement condition. licenses/AUTHORS (whole file, SHA-256 93cf503bdf4241489f1c0c19873e58c963f6f8e8ad01fdef5855d00cd2cf317a) is contributor attribution only.
+    - name: numpy
+      version: 2.3.5
+      spdx: BSD-3-Clause AND BSD-3-Clause-Open-MPI AND GPL-3.0-or-later WITH GCC-exception-3.1 AND LGPL-2.1-or-later AND NCSA AND Zlib
+      licence_file: numpy-2.3.5.dist-info/LICENSE.txt
+      licence_metadata_sha256: 2b6fb3245b24f528cdf0366ef623129d6a2f9d8b841908fd3bfd2c7fc944a46d
+      accepted: LICENSE.txt contains NumPy's three-clause BSD terms and notices for libdivide, LAPACK within OpenBLAS, libgfortran and libquadmath. It includes the GCC Runtime Library Exception 3.1 and the GNU General Public License version 3 text.
+      off_list_operands:
+        BSD-3-Clause-Open-MPI: 'LICENSE.txt lines 112-164 (identifier at line 116) give the permissive terms for LAPACK bundled in OpenBLAS.'
+        GPL-3.0-or-later WITH GCC-exception-3.1: >-
+          LICENSE.txt lines 167-192 identify the bundled libgfortran runtime as GPL-3.0-or-later with the GCC Runtime Library Exception 3.1.
+          The exception starts at line 201 and the GPL text at line 276. Lines 253-266 permit distributing the runtime combined with independent
+          modules under terms consistent with their licences when all target code was generated by eligible compilation processes.
+        LGPL-2.1-or-later: 'LICENSE.txt lines 951-971 identify the bundled libquadmath shared library as dynamically linked to files compiled with GCC and give its LGPL-2.1-or-later terms.'
+        NCSA: 'numpy/random/LICENSE.md lines 1-65 give the permissive NCSA and BSD-3-Clause terms offered as alternatives for random module code.'
+        Zlib: 'LICENSE.txt lines 47-50 and numpy/_core/include/numpy/random/LICENSE.txt lines 1-21 identify the permissive Zlib terms for libdivide.'
+    - name: pandas
+      version: 2.3.3
+      spdx: BSD-3-Clause AND 0BSD AND CNRI-Python-GPL-Compatible AND TCL
+      licence_file: pandas-2.3.3.dist-info/LICENSE
+      licence_metadata_sha256: 0bc37e5283a5fcff4803b21f66e9a0bc2c7364303d19bcd5dbba611cd7536b6a
+      accepted: LICENSE includes Apache-2.0, BSD-2-Clause, BSD-3-Clause, MIT, Python-2.0 and PSF-2.0 texts. It also includes the Python documentation's 0BSD grant, the CNRI Python 1.6.1 agreement with its GPL compatibility clause, and the Tcl terms. In the musl section, lines 209–292 (SHA-256 7b8b717b5b5d4c9f5dcae8e32435b44ff223550f20bfa1d750376344d0a51375) list contributors. Lines 303–326 (SHA-256 a0373010ea27d29c72cf7af34bdc603e45de254cc9af749f8f26bb92c7bdc6aa) attribute math, AArch64, DES and public-domain Blowfish code and summarize permissive terms. Lines 328–329 (SHA-256 ea07e8e4ab0bf8154c35b31133e6cd5c42ed6f603d607c77dbc49fa9b265b72e) identify smoothsort's MIT-style terms by family. Lines 346–369 (SHA-256 fd858042e2dc26f964d0f237aa8c39d3d788bd1b4241ecfd85bd075d69c5ee03) attribute original work and waive notice retention for certain public headers and startup files.
+      off_list_operands:
+        0BSD: 'LICENSE lines 872-884: CPython documentation code, offered with PSF-2.0; permissive.'
+        CNRI-Python-GPL-Compatible: 'LICENSE lines 778-846: the CNRI Python 1.6.1 agreement within the CPython licence history; permissive.'
+        TCL: 'LICENSE lines 1016-1060: Tcl numeric decoder; permissive, with the standard US government rights notice.'
+    - name: pathspec
+      version: 1.0.3
+      spdx: MPL-2.0
+      licence_metadata_sha256: 9be65c280645f80dd859b22e97bd01d771c8d1cd8571a09b1663bffbbe5e22cf
+      accepted: licenses/LICENSE contains the standard Mozilla Public License 2.0 terms and exhibits.
+    - name: pip_api
+      version: 0.0.35
+      spdx: Apache-2.0
+      licence_metadata_sha256: 9c02e51a94bb03e70151906e35af391398caf38f2b868163a9857159149e4530
+      accepted: licenses/LICENSE contains Apache-2.0 sections 1 through 9. The vendored packaging source at pip_api/_vendor/packaging/__init__.py declares Apache-2.0 or BSD-2-Clause, and pip_api/_vendor/packaging/licenses/__init__.py includes an MIT grant.
+    - name: pip_audit
+      version: 2.10.1
+      spdx: Apache-2.0
+      licence_metadata_sha256: c4c3ef979a088e989fbf59e48a006d37be532145a3f1c59d50565d4fc22b8cee
+      accepted: licenses/LICENSE contains sections 1 through 9 of the Apache License 2.0 and omits the appendix.
+    - name: pony
+      version: 0.7.19
+      spdx: Apache-2.0
+      licence_file: pony-0.7.19.dist-info/LICENSE
+      licence_metadata_sha256: 400835ef621f0ae6699e1a69c00968272c897346624d7b53dee9a29bc4b26149
+      accepted: LICENSE contains the Apache License 2.0 terms followed by a project copyright notice in place of the appendix. pony/thirdparty/decorator.py lines 1–28 contain the bundled decorator's BSD-2-Clause notice for source and bytecode.
+    - name: protobuf
+      version: 5.29.6
+      spdx: BSD-3-Clause
+      licence_file: protobuf-5.29.6.dist-info/LICENSE
+      licence_metadata_sha256: 4d29cce5dbb90d70b6df8b641bc5609f985aa8bd4cd576014ad63c857243c6be
+      accepted: LICENSE contains BSD-3-Clause. Its lines 29–32 (SHA-256 9531b815cf1721bed90719bff07b209ca086d35ef2fa756f88bb34c75a6e87b3) identify the owner of compiler-generated code and confirm the same BSD terms for the support library.
+    - name: psqlparse2
+      version: 0.0.17
+      spdx: BSD-3-Clause
+      licence_metadata_sha256: 511e5c88e8ea2e23a67d602c290d6d02f4396cec44800ac7921e1022aa5f3aed
+      accepted: licenses/LICENSE contains the standard three BSD conditions and disclaimer with a project copyright notice.
+    - name: psycopg
+      version: 3.3.4
+      spdx: LGPL-3.0-only
+      licence_metadata_sha256: d7c4374042b58e0cb4ed245c389378f5e248dcfeda7076adf842e2eaeff09877
+      accepted: licenses/LICENSE.txt contains the unmodified GNU Lesser General Public License version 3 for psycopg, whose metadata specifies version 3 only.
+      off_list_operands:
+        LGPL-3.0-only: LGPL-3.0, the package's own licence, covers Python source installed unmodified as a separate package. licenses/LICENSE.txt ships the licence text.
+    - name: psycopg-binary
+      version: 3.3.4
+      spdx: LGPL-3.0-only
+      licence_metadata_sha256: d7c4374042b58e0cb4ed245c389378f5e248dcfeda7076adf842e2eaeff09877
+      accepted: licenses/LICENSE.txt contains the unmodified GNU Lesser General Public License version 3 for psycopg-binary, whose metadata specifies version 3 only.
+      off_list_operands:
+        LGPL-3.0-only: LGPL-3.0, the package's own licence, covers compiled extension modules installed unmodified as a separate, dynamically loaded package. licenses/LICENSE.txt ships the licence text.
+    - name: psycopg2-binary
+      version: 2.9.12
+      spdx: LGPL-3.0-or-later
+      licence_metadata_sha256: 8646ed2f5f3e6bd5d0623006325a61d9633b468c69e8c6611d825bb6c966da5c
+      accepted: licenses/LICENSE grants LGPL-3.0-or-later. Lines 14–24 (SHA-256 843ecde6acb3ba6ad16a8f309a0f8dc169389539be8885424dace1741be9b3ff) give a custom OpenSSL linking permission and expressly require LGPL compliance for the other code. Lines 31–49 (SHA-256 4e9b6fe7e1662168a21bc3b8707e7cef0206212c7d6a681a362418579b886e7f) offer a permissive zlib-style alternative for adapter and microprotocol source files with origin, change-marking and notice-retention conditions and no warranty paragraph.
+      off_list_operands:
+        LGPL-3.0-or-later: LGPL-3.0 or later, the package's own licence, covers compiled extension modules installed unmodified as a separate, dynamically loaded package. licenses/LICENSE ships the licence text.
+    - name: pypdfium2
+      version: 5.13.0
+      spdx: (Apache-2.0 OR BSD-3-Clause) AND (Apache-2.0 WITH LLVM-exception) AND CC-BY-4.0 AND FTL AND HPND-sell-variant AND ICU AND IJG AND libpng-1.6.35 AND libpng-2.0 AND libtiff AND NAIST-2003 AND NCSA AND Unicode-3.0 AND Zlib
+      licence_metadata_sha256: d411f7bbabd8e305730c7459efff173a1321e5ad9cb80b958bca65b85e2f1b1f
+      accepted: 'licenses/LICENSES/Apache-2.0.txt and licenses/LICENSES/BSD-3-Clause.txt give the package''s alternatives. licenses/LICENSES/CC-BY-4.0.txt covers documentation and examples. Under licenses/data/linux_x64/BUILD_LICENSES/, abseil.txt contains Apache-2.0, fast_float.txt, lcms.txt, pdfium-binaries.txt and simdutf.txt contain MIT, libjpeg_turbo.md contains BSD-3-Clause for TurboJPEG, libopenjpeg.txt contains BSD-2-Clause, and pdfium.txt contains BSD-3-Clause and Apache-2.0. icu.txt includes BSD-3-Clause for Google, libtabe, the Burmese dictionary and double-conversion, BSD-2-Clause for the Lao dictionary and MIT for nlohmann/json. icu.txt identifies aclocal.m4 at line 464 and config.guess at line 499. Both ICU4C build files are excluded because they are absent from RECORD.
+
+        Under the same BUILD_LICENSES directory, agg23.txt (whole file, SHA-256 c110d3ea2ad77467ce0dcff7d3337e6c8be8049a5103f4b9bd5fd911a77972e5) grants use and redistribution with copyright retention. icu.txt lines 212–214 (SHA-256 552960ef3dad2e784a4c247b74ad8d49ed5f5019d1a41d609fa8223cc071580d) give attribution. Lines 238–290 (SHA-256 f0dcb3b2df25773394a23c47e23f738b3221258842f2612eb7137c4f68a19775) give IPADIC''s ICOT terms, part of the SPDX NAIST-2003 text (compared word for word with license-list-data v3.29.0). Lines 298–308 (SHA-256 ef1648e326a3a23cd8dd749acf8f197ed6f8b43d17d4e83c783ceb0797e4eb8d) and 340–345 (SHA-256 47156dc7816a8c7c486e3ddd39c4570d111d48509878363e458ab25a22dc79e0) are Lao and Burmese dictionary attribution and references. Lines 380–401 (SHA-256 b2e5c51c7ddb4d952c40169bc39ec2149efcbc50f29323677ef072c0beb3a371) state the time zone database''s public-domain status. Lines 546–568 (SHA-256 19e414a8a12c4810019d4288429f54ba48e89e7d7552d0c0461c9b98148b3e8d) give a permissive
+        MIT-style notice for ICU4J sorttable.js with the notice-retention clause absent. libopenjpeg.txt lines 2–5 (SHA-256 f4fde73dc3c6d1d2bb4ae7e18f9082a3e1293421e0043842060713aeca7cfa4d) reserve third-party and patent rights. libjpeg_turbo.md lines 25–91 (SHA-256 0edf4471c061a3e8629cadd83de15e4dea4057a8f3c90a94f9380171b4cefa99) summarize the existing licence conditions. libjpeg_turbo.ijg lines 175–180 (SHA-256 ef9d43908f2a9468e4d30745732436567990a0ad97e3a2be713b62bd1af28cf3) cite an external article and describe its noncommercial terms. llvm-libc.txt lines 225–234 (SHA-256 76b4537a341248f6bac72bea444647543de9bc822dc5e743c0ed782550302785) explain where LLVM places its third-party licence notices. pdfium-binaries.txt line 9 (SHA-256 bd251b58838d3502d11d3c12a59c64eae74a5a59f8e1fff3e438f758e0aa0284) points to third-party licences.'
+      off_list_operands:
+        Apache-2.0 WITH LLVM-exception: 'licenses/data/linux_x64/BUILD_LICENSES/llvm-libc.txt: LLVM libc; the exception only adds permissions.'
+        CC-BY-4.0: 'licenses/LICENSES/CC-BY-4.0.txt: documentation and examples; attribution only.'
+        FTL: 'licenses/data/linux_x64/BUILD_LICENSES/freetype.txt: FreeType; permissive with attribution.'
+        HPND-sell-variant: 'licenses/data/linux_x64/BUILD_LICENSES/icu.txt lines 529-542: ICU4C install-sh notice; permissive.'
+        ICU: 'licenses/data/linux_x64/BUILD_LICENSES/icu.txt line 53: historical ICU licence; permissive.'
+        IJG: 'licenses/data/linux_x64/BUILD_LICENSES/libjpeg_turbo.ijg and libjpeg_turbo.md: libjpeg API; permissive with attribution.'
+        NAIST-2003: 'licenses/data/linux_x64/BUILD_LICENSES/icu.txt lines 219-292: IPADIC dictionary terms, matching the SPDX text (license-list-data v3.29.0); permissive.'
+        NCSA: 'licenses/data/linux_x64/BUILD_LICENSES/llvm-libc.txt: legacy LLVM licence; permissive.'
+        Unicode-3.0: 'licenses/data/linux_x64/BUILD_LICENSES/icu.txt line 41: ICU''s own licence; permissive.'
+        Zlib: licenses/data/linux_x64/BUILD_LICENSES/zlib.txt and libjpeg_turbo.md (SIMD code); permissive.
+        libpng-1.6.35: 'licenses/data/linux_x64/BUILD_LICENSES/libpng.txt line 39: historical libpng licence; permissive.'
+        libpng-2.0: 'licenses/data/linux_x64/BUILD_LICENSES/libpng.txt line 4: libpng licence; permissive.'
+        libtiff: 'licenses/data/linux_x64/BUILD_LICENSES/libtiff.txt: libtiff; permissive.'
+    - name: python-dateutil
+      version: 2.9.0.post0
+      spdx: Apache-2.0 AND BSD-3-Clause
+      licence_metadata_sha256: a808db061b6dd0ce203c814e8412223021d1cb741b9b7799d5ededce3324b777
+      accepted: LICENSE at the top of the distribution metadata directory contains the standard Apache 2.0 notice for specified contributions and three-clause BSD terms that the file applies to all code.
+    - name: requests-oauthlib
+      version: 2.0.0
+      spdx: ISC
+      licence_metadata_sha256: 17ffa6f861bf764be82c8fa7eb4dcd2ee3cc392265157490e4efa8a230481209
+      accepted: LICENSE in the distribution metadata directory contains the standard ISC terms. They match the License field; the BSD classifier is inaccurate.
+    - name: rfc8785
+      version: 0.1.4
+      spdx: Apache-2.0
+      licence_file: rfc8785-0.1.4.dist-info/LICENSE
+      licence_metadata_sha256: a1579515475efcb5affa108053a140d89df84088b8c7e2f6075278a9f69d1b8c
+      accepted: LICENSE contains sections 1 through 9 of the Apache License 2.0 and omits the appendix.
+    - name: s3transfer
+      version: 0.19.1
+      spdx: Apache-2.0
+      licence_metadata_sha256: a5a54d37cf8d536af5344e260dfef726d0d50e0de45a89776406cce9f5cda9fe
+      accepted: LICENSE.txt at the top of the distribution metadata directory contains Apache-2.0. NOTICE.txt (whole file, SHA-256 d8354e0fa7fb762da7bc054a8a6774a0b310dfbbc78006393ee573a0e57612b5) is project copyright attribution only.
+    - name: sortedcontainers
+      version: 2.4.0
+      spdx: Apache-2.0
+      licence_file: sortedcontainers-2.4.0.dist-info/LICENSE
+      licence_metadata_sha256: d0e12252855de2eb63fedda5b0f5d86d67229a17241c9d9885a61af3fb2023c7
+      accepted: LICENSE contains the standard Apache 2.0 application notice with a link to the licence terms.
+    - name: tenacity
+      version: 9.1.2
+      spdx: Apache-2.0
+      licence_metadata_sha256: 37d069793c3260fb987a2d277f766fe0663b0ef8d695badcf99283185c741ed4
+      accepted: licenses/LICENSE contains the standard Apache License 2.0 terms and appendix.
+    - name: tiktoken
+      version: 0.12.0
+      spdx: MIT
+      licence_metadata_sha256: 441c7da5c2a8ad6790b993e4faaf85dfb70525c740554d9848c97aa658d19fb4
+      accepted: licenses/LICENSE contains the standard MIT grant, notice condition and disclaimer.
+    - name: tokenizers
+      version: 0.22.2
+      spdx: Apache-2.0
+      licence_metadata_sha256: b52a54acc7f60dfe60c1a2fb201deb7157f1f5ba8885bfaddeed7de43e31d924
+      upstream_licence:
+        url: https://raw.githubusercontent.com/huggingface/tokenizers/v0.22.2/LICENSE
+        sha256: c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
+      accepted: The installed distribution ships no licence text. The project's LICENSE at release tag v0.22.2 is the standard Apache License 2.0 text; the images ship that copy under /usr/share/doc/elspeth/third-party/tokenizers-0.22.2/.
+    - name: uvloop
+      version: 0.22.1
+      spdx: Apache-2.0 OR MIT
+      licence_metadata_sha256: 10683c5686587cc9077ded3b1bf126b59a6c148253079ccabb7bffeea0f76143
+      accepted: licenses/LICENSE-APACHE contains Apache License 2.0 with project attribution and a filled-in appendix, and licenses/LICENSE-MIT contains the standard MIT text. The package description identifies the two terms as dual licensing for uvloop.
+    - name: wrapt
+      version: 1.17.3
+      spdx: BSD-2-Clause
+      licence_metadata_sha256: ea39f382bac24147d2028b50a99682c4a476795a0a861653a4763c949874ad27
+      accepted: licenses/LICENSE contains the standard two BSD redistribution conditions and disclaimer.
+  gateway:
+    allowed:
+    - MIT
+    - Apache-2.0
+    - BSD-3-Clause
+    - BSD-2-Clause
+    - PSF-2.0
+    - MPL-2.0
+    allowed_with: []
+    packages:
+    - name: defusedxml
+      version: 0.7.1
+      spdx: PSF-2.0
+      licence_file: defusedxml-0.7.1.dist-info/LICENSE
+      licence_metadata_sha256: 47f8e9136a615ed10850cbbb11b8b5a63861955dcf0ea4404139b3ea0beeddaa
+      accepted: LICENSE contains the eight clauses of the Python Software Foundation License Version 2, with the PSF copyright notice through 2008.
+    - name: pathspec
+      version: 1.1.1
+      spdx: MPL-2.0
+      licence_metadata_sha256: 9be65c280645f80dd859b22e97bd01d771c8d1cd8571a09b1663bffbbe5e22cf
+      accepted: licenses/LICENSE contains the standard Mozilla Public License 2.0 terms and exhibits.
+    - name: pip_api
+      version: 0.0.35
+      spdx: Apache-2.0
+      licence_metadata_sha256: 9c02e51a94bb03e70151906e35af391398caf38f2b868163a9857159149e4530
+      accepted: licenses/LICENSE contains Apache-2.0 sections 1 through 9. The vendored packaging source at pip_api/_vendor/packaging/__init__.py declares Apache-2.0 or BSD-2-Clause, and pip_api/_vendor/packaging/licenses/__init__.py includes an MIT grant.
+    - name: pip_audit
+      version: 2.10.1
+      spdx: Apache-2.0
+      licence_metadata_sha256: c4c3ef979a088e989fbf59e48a006d37be532145a3f1c59d50565d4fc22b8cee
+      accepted: licenses/LICENSE contains sections 1 through 9 of the Apache License 2.0 and omits the appendix.
+    - name: sortedcontainers
+      version: 2.4.0
+      spdx: Apache-2.0
+      licence_file: sortedcontainers-2.4.0.dist-info/LICENSE
+      licence_metadata_sha256: d0e12252855de2eb63fedda5b0f5d86d67229a17241c9d9885a61af3fb2023c7
+      accepted: LICENSE contains the standard Apache 2.0 application notice with a link to the licence terms.
+    - name: trove-classifiers
+      version: 2026.9.21.13
+      spdx: Apache-2.0
+      licence_metadata_sha256: 317c2d56292dfb4be14e199652e8fb59693c9cb1076963c9af0623cdbdee528c
+      accepted: licenses/LICENSE contains the standard Apache License 2.0 terms and appendix.

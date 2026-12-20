@@ -465,6 +465,42 @@ def test_audit_tools_are_locked_in_each_project(lock: Path) -> None:
     assert required <= packages, f"{lock.relative_to(REPO_ROOT)} lacks locked audit tools: {sorted(required - packages)}"
 
 
+def test_dependency_licence_gate_scans_both_audit_environments() -> None:
+    jobs = dict(_executable_jobs(_workflows()[CI_WORKFLOW]))
+    job = jobs["supply-chain-audit"]
+    gate_name = "Enforce Python dependency licence policy"
+    producer_name = "Locate Python dependency metadata"
+    step = _one_step(job, gate_name)
+    assert "if" not in step, "the licence gate must be unconditional within the dependency job"
+    assert step.get("continue-on-error", False) is False, "the licence gate must block the job on failure"
+    assert step["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}"
+    assert step["run"] == (
+        "uv run --frozen --all-extras --group audit elspeth-lints check --rules supply_chain.dependency-licence-allowlist --root ."
+    ), "the dependency job must invoke the licence rule at the repository root"
+
+    expected = {"root", "gateway"}
+    bindings = step["env"]["ELSPETH_LICENCE_ENVIRONMENTS"].splitlines()
+    assert {binding.partition("=")[0] for binding in bindings} == expected, "the licence step must name both audited environments"
+    assert sorted(bindings) == [f"{name}=${{{{ steps.licence-paths.outputs.{name} }}}}" for name in sorted(expected)]
+
+    config = REPO_ROOT / "config/cicd/dependency_licences.yaml"
+    assert config.is_file(), "the dependency licence policy must exist"
+    policy = yaml.safe_load(config.read_text(encoding="utf-8"))
+    assert set(policy["environments"]) == expected, "the licence policy must list exactly the audited environments"
+
+    producer = _one_step(job, producer_name)
+    assert producer["id"] == "licence-paths"
+    assert "if" not in producer
+    assert producer["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}"
+    assert _step_index(job, producer_name) < _step_index(job, gate_name)
+    purelib = """python -c 'import sysconfig; print(sysconfig.get_path("purelib"))'"""
+    assert producer["run"].splitlines() == [
+        f"root_site=$(uv run --frozen --all-extras --group audit {purelib})",
+        f"gateway_site=$(uv run --project gateway --frozen --all-extras --all-groups {purelib})",
+        r'''printf 'root=%s\ngateway=%s\n' "$root_site" "$gateway_site" >> "$GITHUB_OUTPUT"''',
+    ], "licence paths must come from the frozen root and gateway projects"
+
+
 def test_workflows_do_not_dynamically_resolve_audit_tools() -> None:
     measured = 0
     dynamic_tool = re.compile(r"--with\s+[\"']?(?:pip-audit|pip-licenses)(?:[<>=!~].*)?[\"']?")

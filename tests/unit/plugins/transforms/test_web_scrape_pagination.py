@@ -121,7 +121,7 @@ def _assert_successful_calls(context: PluginContext, count: int) -> None:
 
 
 def _transform(
-    mode: str, *, max_pages: int = 5, max_total_body_bytes: int = 10000, max_elapsed_seconds: float = 120.0
+    mode: str, *, max_pages: int = 5, max_total_body_bytes: int = 10000, max_elapsed_seconds: float = 120.0, page_format: str = "text"
 ) -> WebScrapeTransform:
     pagination: dict[str, object] = {
         "mode": mode,
@@ -137,7 +137,7 @@ def _transform(
             "url_field": "url",
             "content_field": "content",
             "fingerprint_field": "fingerprint",
-            "format": "text",
+            "format": page_format,
             "pagination": pagination,
             "http": {
                 "abuse_contact": "test@example.com",
@@ -644,6 +644,51 @@ def test_pagination_requires_get_and_explicit_origin() -> None:
     base["request_json_field"] = "body"
     with pytest.raises(PluginConfigError, match=r"pagination.*GET"):
         WebScrapeTransform(base)
+
+
+@pytest.mark.parametrize("end", ["", "</li>"], ids=["omitted", "closed"])
+@pytest.mark.parametrize(
+    ("selector", "target"),
+    [("ul.pager > li.next > a", "/p3"), ("li.prev a", "/p1"), ("li.next a", "/p3"), ("li.end a", None)],
+)
+def test_discovery_respects_optional_list_end_tags(end: str, selector: str, target: str | None) -> None:
+    html = f'<ul class="pager"><li class="prev"><a href="/p1">Back</a>{end}<li class="next"><a href="/p3">More</a>{end}</ul>'
+    response = httpx.Response(200, headers={"content-type": "text/html"}, text=html)
+    outcome = discover_next_url(
+        response,
+        "https://example.com/p2",
+        PaginationConfig(mode="next_link_css", next_link_selector=selector),
+        audit_policy=HTTPAuditPolicy.GENERIC,
+        admitted=AdmittedResponseContent(response.text, "text/html", "utf-8"),
+    )
+    if target is None:
+        assert isinstance(outcome, NoNext)
+    else:
+        assert isinstance(outcome, Follow) and outcome.url == f"https://example.com{target}"
+
+
+@pytest.mark.parametrize("page_format", ["text", "raw"], ids=["extract_content", "discover_next_url"])
+def test_html_work_limit_preserves_row_and_page_refusal(context: PluginContext, monkeypatch: pytest.MonkeyPatch, page_format: str) -> None:
+    # Raw output skips parsing during extraction, so only pagination can hit the limit.
+    transform = _transform("next_link_css", page_format=page_format)
+    monkeypatch.setattr("elspeth.plugins.transforms.web_scrape_html.MAX_HTML_ELEMENTS", 4)
+    with respx.mock, patch("socket.getaddrinfo", _dns):
+        respx.get(f"https://{_IP}:443/page-1").respond(200, text="<p>Page</p>" * 5, headers={"content-type": "text/html"})
+        transform.on_start(context)
+        try:
+            result = transform.process(make_pipeline_row({"url": "https://example.com/page-1"}), context)
+        finally:
+            transform.close()
+    assert result.status == "error" and result.reason is not None
+    assert result.reason["reason"] == "content_extraction_failed"
+    assert result.reason["error_type"] == "ValueError"
+    assert result.reason["error"] == "HTML element count exceeds limit of 4. Request a smaller page."
+    assert result.reason["response"]["pagination_pages"][-1]["stop"] == "response.size_limit"
+    recorder: object = context.landscape
+    assert isinstance(recorder, _Recorder)
+    (call,) = recorder.recorded
+    assert call["status"] is CallStatus.ERROR
+    assert (call["error"].type, call["error"].reason) == ("ResponseRefusedError", ResponseRefusedReason.SIZE_LIMIT)
 
 
 def test_discovery_rejects_ambiguous_links_and_strips_fragments() -> None:

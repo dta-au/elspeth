@@ -101,6 +101,7 @@ def test_dockerfile_uses_digest_pinned_uv_and_the_standalone_frozen_lock():
         text,
     )
     assert "COPY pyproject.toml uv.lock ./" in text
+    assert "COPY LICENSE /build/LICENSE" in text.partition("uv build")[0].splitlines()
     sync_starts = [match.start() for match in re.finditer(r"\buv sync \\", text)]
     assert len(sync_starts) == 2
     assert all("--frozen" in text[start : start + 300] for start in sync_starts)

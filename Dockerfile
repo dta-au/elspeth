@@ -51,10 +51,22 @@ RUN npm run build
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS builder
 
 # psqlparse2 builds its bundled libpg_query and Python extension from source.
-# Keep make, the C compiler and libc headers in this builder stage only.
+# Both uv syncs compile lxml against Debian's XML stack. Keep the compiler
+# and development headers in this builder stage only.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends make gcc libc6-dev && \
+    apt-get install -y --no-install-recommends make gcc libc6-dev libxml2-dev libxslt1-dev zlib1g-dev && \
     rm -rf /var/lib/apt/lists/*
+
+# The pinned cc runtime already provides libc, zlib and Debian common licences.
+# Preserve the target architecture's shared objects and SONAME symlinks,
+# including libexslt's dependencies, package notices and scanner metadata.
+RUN set -e; \
+    mkdir -p /runtime-root/var/lib/dpkg/status.d; \
+    for pkg in libxml2 libxslt1.1 liblzma5 libgcrypt20 libgpg-error0; do \
+        dpkg-query -L "$pkg" | grep -E '^/usr/lib/[^/]+/lib[^/]+\.so\.' | xargs cp -a --parents -t /runtime-root; \
+        cp --parents "/usr/share/doc/$pkg/copyright" /runtime-root; \
+        dpkg-query -s "$pkg" > "/runtime-root/var/lib/dpkg/status.d/$pkg"; \
+    done
 
 # Install uv for fast, deterministic dependency resolution
 # Using official installer (https://docs.astral.sh/uv/getting-started/installation/)
@@ -106,7 +118,7 @@ RUN uv venv --python "$PYTHON_VERSION" /opt/venv && \
         set -- "$@" --extra "$e"; \
     done && \
     test "$#" -gt 0 && \
-    uv sync --frozen "$@" --no-install-project --active
+    uv sync --frozen "$@" --no-install-project --active --no-binary-package lxml
 
 # Copy source code
 COPY src/ ./src/
@@ -127,7 +139,7 @@ RUN . /opt/venv/bin/activate && \
         set -- "$@" --extra "$e"; \
     done && \
     test "$#" -gt 0 && \
-    uv sync --frozen "$@" --no-editable --active
+    uv sync --frozen "$@" --no-editable --active --no-binary-package lxml
 
 # Copy built SPA assets into the installed package, where app.py looks for
 # elspeth/web/frontend/dist at runtime.
