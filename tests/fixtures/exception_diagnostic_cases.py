@@ -13,7 +13,9 @@ from functools import partial
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 from elspeth.composer_mcp import session
@@ -220,6 +222,48 @@ def _exercise_resume_cause() -> None:
             "reason": cause.value,
             "message": "identical explanation",
         }
+
+
+def _exercise_limiter_interruption() -> None:
+    from elspeth.plugins.infrastructure.clients.http import _http_error_evidence
+
+    interruption = errors.LimiterWaitInterrupted()
+    assert isinstance(interruption, InterruptedError)
+    message = "Limiter wait interrupted before dispatch"
+    assert str(interruption) == message
+    expected = {"type": "InterruptedError", "message": message}
+    assert _http_error_evidence(interruption).to_dict() == {**expected, "request_sent": False}
+    assert _http_error_evidence(InterruptedError(message)).to_dict() == expected
+
+
+def _exercise_preflight_cause() -> None:
+    from elspeth.contracts.config import RuntimeRetryConfig
+    from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
+    from elspeth.engine import retry
+    from elspeth.engine.orchestrator.runtime_preflight import _runtime_preflight_is_retryable
+
+    manager = retry.RetryManager(RuntimeRetryConfig(max_attempts=2, base_delay=1.0, max_delay=5.0, jitter=0.0, exponential_base=2.0))
+
+    def retry_waits(cause: LLMClientError) -> list[float]:
+        failure = errors.RuntimePreflightFailedError(plugin_name="llm", provider="diagnostic-provider", cause=cause)
+        assert failure.cause is cause
+        outcomes = iter((failure, None))
+
+        def dispatch() -> str:
+            error = next(outcomes)
+            if error is not None:
+                raise error
+            return "ready"
+
+        waits: list[float] = []
+        with patch.object(retry, "time", new=SimpleNamespace(sleep=waits.append)):
+            assert manager.execute_with_retry(dispatch, is_retryable=_runtime_preflight_is_retryable) == "ready"
+        return waits
+
+    # Both causes are retryable and have identical text. Only the rejected
+    # generation can be tried again without a capacity wait.
+    assert retry_waits(MalformedGenerationError("empty_completion")) == []
+    assert retry_waits(LLMClientError("empty_completion", retryable=True)) == [1.0]
 
 
 def _exercise_preflight_retryable() -> None:
@@ -543,6 +587,18 @@ DIAGNOSTIC_CASES = (
         "Actual pool timeout result preserves exact status or absence.",
         exercise_plugin_status_code,
     ),
+    DiagnosticCase(
+        errors.LimiterWaitInterrupted,
+        frozenset(),
+        "control",
+        "HTTP audit records a known unsent request only for the typed limiter interruption.",
+        _exercise_limiter_interruption,
+    ),
+    *_structured_cases(
+        errors.LimiterWaitExceeded,
+        {"service": "fixed-service", "wait_budget_seconds": 1.5},
+        {"service": ("service-alpha", "service-omega"), "wait_budget_seconds": (0.25, 2.75)},
+    ),
     *_structured_cases(
         errors.BucketRegionRetryableError,
         {"code": "fixed-code", "flight_id": "fixed-flight", "inherited": False},
@@ -563,6 +619,13 @@ DIAGNOSTIC_CASES = (
         "cause_type",
         ((ValueError("same"), "ValueError"), (RuntimeError("same"), "RuntimeError")),
         parameter="cause",
+    ),
+    DiagnosticCase(
+        errors.RuntimePreflightFailedError,
+        frozenset({"cause"}),
+        "control",
+        "The retry manager uses the original preflight cause to distinguish generation rejections from capacity waits.",
+        _exercise_preflight_cause,
     ),
     DiagnosticCase(
         errors.RuntimePreflightFailedError,

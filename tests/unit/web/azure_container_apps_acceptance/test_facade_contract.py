@@ -29,6 +29,7 @@ from elspeth.web._acceptance_common.errors import AcceptanceCheckError, Acceptan
 from elspeth.web._acceptance_common.http_client import AcceptanceCredentials, AcceptanceHttpClient
 from elspeth.web._acceptance_common.replica_probes import SESSION_OPERATION_CONFLICT_DETAIL, ReplicaProbeDriver
 from elspeth.web._acceptance_common.schema_facts import _CANDIDATE_PACKAGE_VERSION, _expected_schema_facts
+from elspeth.web._azure_container_apps_acceptance import controller as aca_controller
 from elspeth.web._azure_container_apps_acceptance.controller import PostgresEvidenceObserver, SqlReader
 
 from .test_receipt_contracts import APP_ID, BINDING, CANDIDATE, REPLICA, REVISION, SHA, VALID, _envelope
@@ -277,8 +278,8 @@ def test_engine_refuses_invalid_database_url_before_creating_an_engine(
     monkeypatch: pytest.MonkeyPatch, value: str, url_fragments: tuple[str, ...], reason: DatabaseURLRejection | None
 ) -> None:
     name = "ELSPETH_ACCEPTANCE_LANDSCAPE_URL"
-    create_engine = Mock(spec=facade.create_engine)
-    monkeypatch.setattr(facade, "create_engine", create_engine)
+    create_engine = Mock(spec=aca_controller.create_engine)
+    monkeypatch.setattr(aca_controller, "create_engine", create_engine)
 
     with pytest.raises(AcceptanceCheckError) as rejected:
         facade._engine({name: value}, name)

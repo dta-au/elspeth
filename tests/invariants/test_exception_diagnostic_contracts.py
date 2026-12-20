@@ -36,7 +36,7 @@ _MESSAGE_CASES = tuple(case for case in DIAGNOSTIC_CASES if case.channel == "mes
 _SERIALIZER_CASES = tuple(
     case
     for case in DIAGNOSTIC_CASES
-    if case.exception in (errors.ZeroEmissionSuccessContractViolation, errors.PassThroughContractViolation)
+    if case.exception in (errors.ZeroEmissionSuccessContractViolation, errors.PassThroughContractViolation, errors.LimiterWaitExceeded)
 )
 
 

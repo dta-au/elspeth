@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, create_autospec
+from urllib.parse import quote
 
 import pytest
 from sqlalchemy import Connection, create_engine
@@ -1066,7 +1067,7 @@ def test_schema_state_details_are_static(label: str, state: SchemaState, ok: boo
 def test_landscape_inspection_agrees_with_open_on_additive_index_guidance(
     tmp_path: Path, other_drift: str | None, expected_state: SchemaState
 ) -> None:
-    path = tmp_path / "operator-private-target.db"
+    path = tmp_path / "operator private target.db"
     url = f"sqlite:///{path}"
     with LandscapeDB.from_url(url) as opened, opened.engine.begin() as conn:
         conn.exec_driver_sql("DROP INDEX ix_tokens_run_id")
@@ -1085,7 +1086,8 @@ def test_landscape_inspection_agrees_with_open_on_additive_index_guidance(
     with pytest.raises(SchemaCompatibilityError) as raised:
         LandscapeDB.from_url(url)
     if other_drift is None:
-        assert str(raised.value) == f"{check.detail}\n\nDatabase: {url}"
+        inspection_url = f"sqlite:///file:{quote(str(path.resolve()), safe='/:')}?mode=ro&uri=true"
+        assert str(raised.value) == f"{check.detail}\n\nDatabase: {inspection_url}"
         statements = [line for line in str(raised.value).splitlines() if line.startswith("CREATE INDEX ") and line.endswith(";")]
         assert statements == [
             "CREATE INDEX ix_token_lineage_frames_group_kind ON token_lineage_frames (run_id, group_id, kind);",
