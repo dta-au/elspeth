@@ -6005,26 +6005,17 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         connection_escape=True,
     ),
+    # The connection context includes the PostgreSQL isolation setting and
+    # yields the read model on this same handle, so the escape stays pinned.
     WriterIdentity(
         "src/elspeth/core/landscape/export_read_model.py",
         "open_export_read_transaction",
         "<sessions-write-connection>",
         "write_connection",
-        "ffdb0616b1c68213",
+        "abdee2d7dae584d4",
         1,
         None,
         connection_escape=True,
-    ),
-    # open_export_read_transaction acquires twice: engine.connect()
-    # (yielded, so an escape) and the REPEATABLE READ rebinding.
-    WriterIdentity(
-        "src/elspeth/core/landscape/export_read_model.py",
-        "open_export_read_transaction",
-        "<sessions-write-connection>",
-        "write_connection",
-        "9d39978e72854dca",
-        1,
-        None,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/leases.py",
@@ -20732,12 +20723,12 @@ def test_live_connection_domain_classification_is_exact() -> None:
         "open_export_read_transaction",
         "<sessions-write-connection>",
         "write_connection",
-        "ffdb0616b1c68213",
+        "abdee2d7dae584d4",
         1,
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 54
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 53
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(

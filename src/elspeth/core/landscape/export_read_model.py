@@ -537,28 +537,13 @@ class ConnectionBoundExportReadModel:
 def open_export_read_transaction(engine: Engine) -> Iterator[ConnectionBoundExportReadModel]:
     """Open one explicit, stable export snapshot on a dedicated connection."""
 
-    connection = engine.connect()
-    transaction = None
-    try:
+    with engine.connect() as connection:
         if connection.dialect.name == "postgresql":
             connection = connection.execution_options(isolation_level="REPEATABLE READ")
-            transaction = connection.begin()
-        elif connection.dialect.name == "sqlite":
-            # Landscape's SQLite ``begin`` event emits an explicit DEFERRED
-            # ``BEGIN`` (pysqlite autocommit is disabled), so this is both a
-            # SQLAlchemy-owned transaction and a real DB snapshot before the
-            # initial registry lookup.
-            transaction = connection.begin()
-        else:
-            transaction = connection.begin()
-        yield ConnectionBoundExportReadModel(connection)
-        transaction.commit()
-    except BaseException:
-        if transaction is not None and transaction.is_active:
-            transaction.rollback()
-        raise
-    finally:
-        connection.close()
+        # SQLite's begin listener issues an explicit BEGIN. The transaction
+        # context also unwinds a failed commit before the pool takes it back.
+        with connection.begin():
+            yield ConnectionBoundExportReadModel(connection)
 
 
 __all__ = ["AuditExportTerminalWitness", "ConnectionBoundExportReadModel", "open_export_read_transaction"]
