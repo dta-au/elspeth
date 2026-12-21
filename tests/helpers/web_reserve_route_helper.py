@@ -7,6 +7,8 @@ import inspect
 import json
 import types
 
+from tests.helpers.web_reserve_reviewed_outlines import reviewed_outline_failures
+
 HELPERS = "src/elspeth/web/sessions/routes/_helpers.py"
 TURN = "src/elspeth/web/sessions/composer_turn.py"
 HANDLERS = ("_handle_convergence_error", "_handle_plugin_crash", "_handle_runtime_preflight_failure")
@@ -192,6 +194,8 @@ def _route1_local_contracts(units):
             )
             receipt["selected_definitions"].append((path, id(function)))
             selected[name] = function
+    if not failures:
+        failures.extend(reviewed_outline_failures("route helpers", selected))
     if failures:
         return (failures, receipt)
     for name in HANDLERS:
