@@ -1997,6 +1997,29 @@ class LimiterWaitExceeded(PluginRetryableError, AuditEvidenceBase):
         return refusal
 
 
+# TIER-2: Delivery expiry remains a retryable row timeout after a verified worker success.
+class BatchDeliveryTimeout(TimeoutError, AuditEvidenceBase):
+    """The worker completed but the waiting attempt missed its delivery deadline."""
+
+    MESSAGE = "Batch result delivery timed out after worker completion"
+
+    def __init__(self, *, token_id: str, state_id: str, flight_id: str) -> None:
+        super().__init__(self.MESSAGE)
+        self.token_id = token_id
+        self.state_id = state_id
+        self.flight_id = flight_id
+
+    def to_audit_dict(self) -> Mapping[str, str]:
+        return {
+            "token_id": self.token_id,
+            "state_id": self.state_id,
+            "flight_id": self.flight_id,
+            "role": "leader" if self.state_id == self.flight_id else "follower",
+            "worker_status": "success",
+            "decision": "batch_delivery_timeout",
+        }
+
+
 # TIER-2: Transient S3 proof failure stays row-retryable while carrying its audited flight identity.
 class BucketRegionRetryableError(PluginRetryableError, AuditEvidenceBase):
     """HeadBucket retry signal with a durable source-flight binding."""

@@ -49,3 +49,54 @@ def test_failed_source_with_flight_binding_is_readable() -> None:
     replay = AWSTextractDocumentAnalysis._source_row(source)
     assert replay.flight_id == "source-state"
     assert replay.poll_timed_out is False
+    assert replay.delivery_timed_out is False
+
+
+def _completed_delivery_timeout():
+    return {
+        "type": "BatchDeliveryTimeout",
+        "exception": "Batch result delivery timed out after worker completion",
+        "context": {
+            "decision": "batch_delivery_timeout",
+            "token_id": "source-token",
+            "state_id": "source-state",
+            "flight_id": "source-state",
+            "role": "leader",
+            "worker_status": "success",
+        },
+    }
+
+
+@pytest.mark.parametrize(("role", "flight"), [("leader", "source-state"), ("follower", "source-leader")])
+def test_source_delivery_timeout_requires_own_attempt_and_producing_flight(role, flight) -> None:
+    error = _completed_delivery_timeout()
+    error["context"].update(role=role, flight_id=flight)
+    replay = AWSTextractDocumentAnalysis._source_row(_failed_source(error))
+    assert replay.delivery_timed_out and not replay.poll_timed_out
+    assert replay.flight_id == flight
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("type", "TimeoutError"),
+        ("exception", "poll_timeout"),
+        ("flight_id", "source-state"),
+        ("context.worker_status", "error"),
+        ("context.decision", "poll_timeout"),
+        ("context.role", "follower"),
+        ("context.flight_id", "other-leader"),
+        ("context.flight_id", ""),
+        ("context.token_id", "another-token"),
+        ("context.state_id", "another-attempt"),
+        ("context.extra", 1),
+    ],
+)
+def test_replay_rejects_inconsistent_delivery_decision(path, value) -> None:
+    error = _completed_delivery_timeout()
+    if path.startswith("context."):
+        error["context"][path.removeprefix("context.")] = value
+    else:
+        error[path] = value
+    with pytest.raises(AuditIntegrityError):
+        AWSTextractDocumentAnalysis._source_row(_failed_source(error))

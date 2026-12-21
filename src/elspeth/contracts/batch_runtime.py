@@ -23,6 +23,19 @@ if TYPE_CHECKING:
     from elspeth.contracts.schema_contract import PipelineRow
 
 
+class BatchCompletionSink:
+    """Optional output capability for verified worker successes awaiting FIFO delivery."""
+
+    def record_completed_success(self, *, token_id: str, state_id: str, flight_id: str, replay_timeout: bool) -> None:
+        """Publish once after final audit, before releasing this attempt's result.
+
+        The flight identifies the producing attempt, which may be a different
+        row or a prior retry. Only a validated replay decision sets replay_timeout.
+        Publication does not wake the waiter.
+        """
+        raise NotImplementedError
+
+
 class BatchTransformRuntime:
     """Nominal opt-in consumed by the engine's single-row transform executor.
 
