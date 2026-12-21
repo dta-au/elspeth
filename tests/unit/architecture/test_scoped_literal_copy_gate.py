@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+
 from tests.helpers.tree_gate import ParsedPythonFile, iter_gate_sources
 
 _ROOT = Path(__file__).resolve().parents[3]

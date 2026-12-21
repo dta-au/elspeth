@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
+
 from tests.helpers.tree_gate import iter_gate_sources
 
 _SRC = Path(__file__).resolve().parents[3] / "src" / "elspeth"

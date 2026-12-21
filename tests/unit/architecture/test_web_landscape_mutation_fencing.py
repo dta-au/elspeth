@@ -53,6 +53,8 @@ from functools import cache
 from pathlib import Path
 
 import pytest
+
+from elspeth_lints.core.ast_dump import stable_ast_dump
 from tests.helpers import required_work_reserve_recipes as _reserve_recipes
 from tests.helpers import web_reserve_compose_proposal_transfers as _reserve_compose_proposal_transfers
 from tests.helpers import web_reserve_composer_receiver as _reserve_composer_receiver
@@ -78,8 +80,6 @@ from tests.unit.core.landscape.test_database_clock_authority import (
     _worker_heartbeat_contract_violations,
     _worker_registration_contract_violations,
 )
-
-from elspeth_lints.core.ast_dump import stable_ast_dump
 
 
 @dataclass(frozen=True, slots=True)

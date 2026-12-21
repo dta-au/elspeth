@@ -269,6 +269,84 @@ def test_default_gate_stages_are_ruff_and_pytest(tmp_path: Path) -> None:
     _assert_stage_plan(root, tmp_path / "logs", expected=["ruff", "pytest"])
 
 
+def test_local_shards_plan_only_changes_ordinary_pytest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _tree(tmp_path, PASSING)
+    logs = tmp_path / "logs"
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\n[ "$*" = info ]\n', encoding="utf-8")
+    docker.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+
+    def plan(*options: str) -> dict[str, list[str]]:
+        result = _invoke_gate(root, logs, "--stages", "pytest,timing,testcontainer", *options, workers="3")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not logs.exists()
+        return {stage: shlex.split(cmd) for stage, cmd in re.findall(r"^  \[(\w+)\] (.+)$", result.stdout, re.M)}
+
+    plain = plan()
+    local = plan("--local-shards", "7")
+    assert plain["pytest"][1:6] == ["-m", "pytest", "tests/", "-n", "3"]
+    assert local["pytest"][1:] == ["-m", "scripts.local_pytest_shards", "--workers", "3", "--shards", "7", "--run-dir", "<run-dir>"]
+    for stage in ("timing", "testcontainer"):
+        assert local[stage] == plain[stage]
+        assert local[stage][local[stage].index("-n") + 1] == "0"
+
+
+@pytest.mark.parametrize(
+    ("options", "workers", "message"),
+    [
+        ([], "2", "positive integer"),
+        (["0"], "2", "positive integer"),
+        (["-1"], "2", "positive integer"),
+        (["2.5"], "2", "positive integer"),
+        (["3"], "0", "requires a positive integer --workers"),
+        (["3"], "auto", "requires a positive integer --workers"),
+        (["3", "--pytest-args", "-x"], "2", "cannot be combined with --pytest-args"),
+    ],
+)
+def test_local_shards_refuses_invalid_options(tmp_path: Path, options: list[str], workers: str, message: str) -> None:
+    root = _tree(tmp_path, PASSING)
+    logs = tmp_path / "logs"
+    result = _invoke_gate(root, logs, "--execute", "--stages", "pytest", "--local-shards", *options, workers=workers)
+    assert result.returncode == 2
+    assert result.stderr.startswith("--local-shards ")
+    assert message in result.stderr
+    assert not logs.exists()
+
+
+@pytest.mark.parametrize("stage_exit", [0, 3])
+def test_local_shards_uses_gate_interpreter_and_stage_receipts(tmp_path: Path, stage_exit: int) -> None:
+    root = _tree(tmp_path, FAILING, name="local tree's [1]").resolve()
+    scripts = root / "scripts"
+    scripts.mkdir()
+    (scripts / "__init__.py").touch()
+    (scripts / "local_pytest_shards.py").write_text(
+        f"""\
+import json
+import sys
+from pathlib import Path
+
+run = Path(sys.argv[-1])
+(run / "bt-pytest").mkdir()
+(run / "pytest-shards").mkdir()
+(run / "pytest-junit.xml").write_text("<testsuites/>", encoding="utf-8")
+print(json.dumps([sys.executable, *sys.argv[1:]]))
+sys.exit({stage_exit})
+""",
+        encoding="utf-8",
+    )
+    result, run = _gate(root, tmp_path / "shard logs & records", "--local-shards", "5", workers="2")
+    log = (run / "pytest.log").read_text(encoding="utf-8")
+    assert result.returncode == int(stage_exit != 0), result.stdout + result.stderr + log
+    assert json.loads(log) == [str(root / ".venv/bin/python"), "--workers", "2", "--shards", "5", "--run-dir", str(run)]
+    summary = (run / "summary.txt").read_text(encoding="utf-8")
+    assert "frozen=yes" in summary
+    assert f"stage=pytest exit={stage_exit} " in summary
+    assert (run / "pytest-junit.xml").is_file()
+    assert (run / "pytest-shards").is_dir()
+    assert (run / "bt-pytest").exists() == (stage_exit != 0)
+
+
 def test_gate_accepts_timing_stage(tmp_path: Path) -> None:
     root = _tree(tmp_path, PASSING)
     _assert_stage_plan(root, tmp_path / "logs", "--stages", "timing", expected=["timing"])

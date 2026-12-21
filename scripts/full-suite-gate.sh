@@ -95,7 +95,12 @@
 #   --lock PATH          run each stage under `flock PATH` (default: no lock)
 #   --cores LIST         run each stage under `taskset -c LIST` (default: unpinned)
 #   --stages LIST        see above (default: ruff,pytest)
-#   --workers N          xdist workers for the pytest stage (default 12; 8 if siblings)
+#   --workers N          pytest stage workers (default 12; 8 if siblings)
+#   --local-shards COUNT split the ordinary pytest selection by file into COUNT
+#                        local shards, running up to --workers at once instead of
+#                        xdist. Both numbers must be positive integers. Incompatible
+#                        with --pytest-args. Per-shard records stay in pytest-shards/
+#                        alongside the combined pytest-junit.xml.
 #   --root DIR           tree to gate (default: the git toplevel of the cwd)
 #                        --root is resolved physically (symlinks resolved,
 #                        like realpath)
@@ -113,7 +118,7 @@
 set -euo pipefail
 
 EXECUTE=0; DETACH=0; STAGES="ruff,pytest"; WORKERS=""; ROOT=""; LOG_DIR=""; LINTS_STRICT=0; PYTEST_ARGS=""; RUN_DIR=""
-LOCK=""; CORES=""
+LOCK=""; CORES=""; LOCAL_SHARDS=""
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 ORIG_ARGS=("$@")
 # Absolute path to this script: --detach re-executes it AFTER `cd "$ROOT"`, and a
@@ -125,6 +130,12 @@ while [ $# -gt 0 ]; do
         --detach) DETACH=1 ;;
         --stages) STAGES="${2:?}"; shift ;;
         --workers) WORKERS="${2:?}"; shift ;;
+        --local-shards)
+            if [[ ! ${2:-} =~ ^[1-9][0-9]*$ ]]; then
+                echo "--local-shards requires a positive integer count" >&2
+                exit 2
+            fi
+            LOCAL_SHARDS="$2"; shift ;;
         --root) ROOT="${2:?}"; shift ;;
         --log-dir) LOG_DIR="${2:?}"; shift ;;
         --lints-strict) LINTS_STRICT=1 ;;
@@ -136,6 +147,17 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac; shift
 done
+
+if [ -n "$LOCAL_SHARDS" ]; then
+    if [ -n "$PYTEST_ARGS" ]; then
+        echo "--local-shards cannot be combined with --pytest-args" >&2
+        exit 2
+    fi
+    if [[ -n "$WORKERS" && ! $WORKERS =~ ^[1-9][0-9]*$ ]]; then
+        echo "--local-shards requires a positive integer --workers value" >&2
+        exit 2
+    fi
+fi
 
 # --- resolve the tree --------------------------------------------------------
 say() { printf '%s\n' "$*"; }
@@ -376,7 +398,11 @@ CMD_OF[contracts]="if ! census_base=\$(git merge-base HEAD refs/remotes/origin/m
 CMD_OF[lints]="ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing $qPY -m elspeth_lints.core.cli check --rules all --root src/elspeth"
 # CI's timing-job expression, verbatim (tests/unit/scripts/test_full_suite_gate_execute.py pins it to ci.yaml).
 TIMING_MARKERS="not slow and not stress and not performance and not testcontainer and not live_provider and timing_sensitive"
-CMD_OF[pytest]="$qPY -m pytest tests/ -n $WORKERS -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-pytest --junitxml=<run-dir>/pytest-junit.xml $PYTEST_ARGS"
+if [ -n "$LOCAL_SHARDS" ]; then
+    CMD_OF[pytest]="$qPY -m scripts.local_pytest_shards --workers $WORKERS --shards $LOCAL_SHARDS --run-dir <run-dir>"
+else
+    CMD_OF[pytest]="$qPY -m pytest tests/ -n $WORKERS -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-pytest --junitxml=<run-dir>/pytest-junit.xml $PYTEST_ARGS"
+fi
 CMD_OF[timing]="$qPY -m pytest tests/ -m '$TIMING_MARKERS' -n 0 -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-timing --junitxml=<run-dir>/timing-junit.xml"
 CMD_OF[testcontainer]="$qPY -m pytest tests/ -m testcontainer -n 0 -o $qPythonpath -q -rfE --basetemp=<run-dir>/bt-testcontainer --junitxml=<run-dir>/testcontainer-junit.xml"
 

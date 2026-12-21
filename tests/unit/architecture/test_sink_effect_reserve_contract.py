@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
+
 from tests.unit.architecture import test_web_landscape_mutation_fencing as fencing
 
 ROOT = Path(__file__).parents[3]

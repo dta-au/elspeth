@@ -10,6 +10,7 @@ import ast
 from collections.abc import Callable
 
 import pytest
+
 from tests.unit.architecture.test_session_db_mutation_authority import _attach_parents as attach_inventory_parents
 from tests.unit.architecture.test_web_landscape_mutation_fencing import _attach_parents as attach_landscape_parents
 
