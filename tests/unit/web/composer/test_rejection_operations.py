@@ -102,9 +102,8 @@ def test_feedback_compiler_refuses_unowned_variant() -> None:
 
 def test_feedback_compiler_keeps_schema_and_argument_wire_distinct() -> None:
     schema = pipeline_planner._compile_planner_feedback(pipeline_planner._SchemaFeedback((), 0))
-    argument = pipeline_planner._compile_planner_feedback(
-        pipeline_planner._ArgumentFeedback(ToolArgumentError(argument="options", expected="object", actual_type="list"))
-    )
+    exc = ToolArgumentError(argument="options", expected="object", actual_type="list", code="semantic_rule")
+    argument = pipeline_planner.argument_error_response(exc, "emit_pipeline_proposal").to_wire()
     assert schema == {
         "success": False,
         "validation": {
@@ -114,7 +113,11 @@ def test_feedback_compiler_keeps_schema_and_argument_wire_distinct() -> None:
             ],
         },
     }
-    assert argument["validation"]["errors"][0]["error_class"] == "ToolArgumentError"
+    assert argument == {
+        "success": False,
+        "error_code": "semantic_rule",
+        "error": f"Tool 'emit_pipeline_proposal' failed: {exc.safe_message}",
+    }
     assert "repeat_notice" not in schema
     assert "rejected_component" not in schema["validation"]["errors"][0]
 

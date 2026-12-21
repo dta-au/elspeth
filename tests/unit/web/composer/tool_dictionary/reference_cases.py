@@ -8,10 +8,10 @@ from hashlib import sha256
 
 import pytest
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.expression_parser import ExpressionParser
-from elspeth.web.composer.protocol import SchemaViolation, SchemaViolationCode, ToolArgumentError
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode, Carrier, EntryPath, SurfaceKey, eligibility_for
@@ -152,24 +152,32 @@ def _assert_extra(run: DirectExecution) -> None:
     name = run.ref.tool.value
     mode = run.surface.admission
     result = run.actual
-    assert run.binding_reached is (mode is AdmissionMode.DEFAULT)
+    assert not run.binding_reached
     assert run.admitted is None and not run.meaningful_fields
-    if mode is AdmissionMode.SCHEMA_RAISING:
+    if mode in (AdmissionMode.DEFAULT, AdmissionMode.SCHEMA_RAISING):
         assert type(result) is ToolArgumentError
         assert result.code == "schema_validation" and result.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
-        assert result.schema_violations == (SchemaViolation((), SchemaViolationCode.UNEXPECTED),)
-    elif mode is AdmissionMode.DEFAULT and name != "inspect_prompt_targets":
-        assert type(result) is ToolArgumentError
-        assert result.category is ToolArgumentErrorCategory.MODEL_VALIDATION and result.code is None
+        assert result.schema_violations == (
+            SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=name != "inspect_prompt_targets"),
+        )
     else:
         assert type(result) is ToolResult and result.success is False
         assert result.updated_state == run.before and result.affected_nodes == ()
-        first = result.validation.errors[0]
-        if mode is AdmissionMode.DEFAULT:
-            assert first.error_code == "invalid_arguments" and first.message == "Specify one node_id to inspect."
-        else:
-            assert first.error_code is None
-            assert first.message == f"Invalid arguments for tool '{name}': arguments contains unsupported properties."
+        assert result.argument_error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+        (first,) = result.validation.errors
+        assert first.error_code == "schema_validation"
+        assert first.message == f"Tool '{name}' arguments do not match the declared schema."
+        expected: dict[str, object] = {
+            "success": False,
+            "error_code": "schema_validation",
+            "error": first.message,
+            "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}],
+        }
+        if name == "set_metadata":
+            expected["repair_instruction"] = "Remove unsupported root properties. Allowed properties: patch."
+        elif name == "get_expression_grammar":
+            expected["repair_instruction"] = "This tool takes no arguments. Call it with {}."
+        assert deep_thaw(result.data) == expected
 
 
 def _assert_inspection(run: DirectExecution, result: ToolResult) -> None:

@@ -50,9 +50,6 @@ _OUT_OF_SCOPE: dict[tuple[str, str, str], str] = {
     ("pipeline_planner.py", "_compile_planner_feedback", "SchemaValidationError"): (
         "planner feedback entry label for a canonical-schema rejection; sent to the planner, never an audit field"
     ),
-    ("provider_discovery_response.py", "to_wire", "ToolArgumentError"): (
-        "_ArgumentErrorResponse is built only from a ToolArgumentError (_argument_error_response); planner-facing projection"
-    ),
     ("pipeline_planner.py", "_assistant_tool_calls_message", "ToolArgumentError"): (
         "closed provider replay placeholder for a call with a retained wire_error; redacts rejected arguments, never an audit field"
     ),
@@ -114,11 +111,15 @@ def _parameter_typed(function: ast.AST | None, label: str) -> bool:
 # ELSPETH-owned rejection types a site may build and record without raising:
 # the server decided the rejection, and the class names that owned decision,
 # never a builtin failure that did not happen.
-_OWNED_REJECTION_CONSTRUCTORS: frozenset[str] = frozenset({"ToolArgumentError", "_pre_dispatch_argument_error", "PipelinePlannerError"})
+_OWNED_REJECTION_CONSTRUCTORS: frozenset[str] = frozenset({"ToolArgumentError", "PipelinePlannerError"})
 
 # ``type(X).__name__`` origins the binding walk cannot resolve on its own,
 # keyed by (file under web/composer, enclosing function, ``type(X)`` text).
 _REVIEWED_ORIGINS: dict[tuple[str, str, str], str] = {
+    ("pipeline_planner.py", "execute_one_discovery", "type(canonicalization_failed)"): (
+        "begin_dispatch_or_arg_error returns the exception caught during argument canonicalization in its second slot. "
+        "test_noncanonical_discovery_object_is_audited_then_repaired checks the actual class on the recorded planner invocation."
+    ),
     ("tool_batch.py", "run_tool_batch", "type(canonicalization_failed)"): (
         "unpacked from begin_dispatch_or_arg_error, which returns the ValueError/TypeError it caught (audit.py)"
     ),
@@ -449,6 +450,17 @@ class TestErrorClassProducerCensus:
             ("planted.py", "site", "type(ValueError())"),
         }
 
+    def test_provider_feedback_cannot_reintroduce_an_unbacked_error_class(self) -> None:
+        path = "provider_discovery_response.py"
+        planted = "def to_wire(self):\n    return {'error_class': 'ToolArgumentError'}\n"
+        assert _dishonest(_error_class_labels(path, planted)) == {(path, "to_wire", "ToolArgumentError")}
+
+    def test_retired_pre_dispatch_helper_has_no_constructor_authority(self) -> None:
+        planted = (
+            "def site():\n    rejection = _pre_dispatch_argument_error('t', category)\n    record(error_class=type(rejection).__name__)\n"
+        )
+        assert _dishonest(_error_class_labels("planted.py", planted)) == {("planted.py", "site", "type(rejection)")}
+
     def test_instrument_accepts_caught_and_owned_rejection_origins(self) -> None:
         honest = (
             "def site(audit, raw):\n"
@@ -458,9 +470,9 @@ class TestErrorClassProducerCensus:
             "        record(error_class=type(exc).__name__)\n"
             "        cause = exc.__cause__\n"
             "        record(error_class=type(cause).__name__)\n"
-            "    rejection = _pre_dispatch_argument_error('t', category)\n"
+            "    rejection = ToolArgumentError(argument='a', expected='b', actual_type='c', code='semantic_rule')\n"
             "    record(error_class=type(rejection).__name__)\n"
-            "    record(error_class=type(ToolArgumentError(argument='a')).__name__)\n"
+            "    record(error_class=type(ToolArgumentError(argument='a', expected='b', actual_type='c', code='semantic_rule')).__name__)\n"
         )
         assert _dishonest(_error_class_labels("honest.py", honest)) == set()
 
@@ -606,8 +618,9 @@ class TestErrorClassProducerCensus:
     def test_instrument_sees_type_name_origins_in_the_live_tree(self) -> None:
         # Known positives: the owned pre-dispatch/planner rejections and a caught exception.
         labels = _live_labels()
-        assert any(label.label == "type(not_object)" and label.backed for label in labels)
-        assert any(label.path == "pipeline_commit.py" and label.label == "type(exc)" and label.backed for label in labels)
+        assert {"type(not_object)", "type(schema_rejection)"} <= {
+            label.label for label in labels if label.path == "tool_batch.py" and label.function == "run_tool_batch" and label.backed
+        }
         assert {"type(malformed_usage)", "type(truncated_response)"} <= {
             label.label for label in labels if label.path == "pipeline_planner.py" and label.function == "call_model_body" and label.backed
         }
@@ -659,7 +672,11 @@ def _produced_arg_error_classes() -> set[str]:
         # Wire decode: a malformed set_pipeline envelope.
         _raised_class_name(lambda: decode_wire_arguments("set_pipeline", ToolContractDialect.NONE, {})),
         # Every other gate records a ToolArgumentError it raised or built.
-        type(ToolArgumentError(argument="a", expected="b", actual_type="c", category=ToolArgumentErrorCategory.SEMANTIC_RULE)).__name__,
+        type(
+            ToolArgumentError(
+                argument="a", expected="b", actual_type="c", code="semantic_rule", category=ToolArgumentErrorCategory.SEMANTIC_RULE
+            )
+        ).__name__,
         # The advisor's pydantic model rejection records pydantic's class.
         _raised_class_name(lambda: _Strict.model_validate({"value": "x", "extra": 1})),
     }

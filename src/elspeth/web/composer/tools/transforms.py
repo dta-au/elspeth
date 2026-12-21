@@ -9,7 +9,9 @@ from hashlib import sha256
 from typing import Annotated, Any, Final, Literal, TypedDict, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StrictFloat, TypeAdapter
+from pydantic import ValidationError as PydanticValidationError
 
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode
 from elspeth.contracts.composer_state import EdgeType, NodeType
 from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.freeze import deep_thaw
@@ -23,6 +25,7 @@ from elspeth.web.composer.inventory_response_contracts import (
     PLUGIN_INVENTORY_RESPONSE_CONTRACT,
 )
 from elspeth.web.composer.plugin_policy_disclosure import ProhibitedPluginDisclosure
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import (
     ChangeSubstringArgumentsModel,
     InspectPromptTargetsArgumentsModel,
@@ -89,7 +92,7 @@ from elspeth.web.composer.tools._common import (
     supplied_failure_route,
 )
 from elspeth.web.composer.tools._naming_disclosure import _disclose_node_name_constraints
-from elspeth.web.composer.tools.binding import bind_arguments
+from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments
 from elspeth.web.composer.tools.blobs import (
     PROMPT_UNCHANGED_NODE_IDS_KEY,
     PROMPT_UNCHANGED_NOTE_KEY,
@@ -669,6 +672,23 @@ _REMOVE_EDGE_DECLARATION = ToolDeclaration(
 )
 
 
+def _translate_metadata_error(received: ReceivedToolArguments, exc: PydanticValidationError) -> ToolArgumentError:
+    if any(error["loc"] == ("patch", "name") and error["type"] == "value_error" for error in exc.errors(include_input=False)):
+        return ToolArgumentError(
+            argument="set_metadata arguments",
+            expected="an object with a nonblank patch.name",
+            actual_type="invalid value",
+            code="invalid_metadata_name",
+            schema_violations=(SchemaViolation(loc=("patch", "name"), code=SchemaViolationCode.INVALID_VALUE),),
+        )
+    return ToolArgumentError(
+        argument="set_metadata arguments",
+        expected="object conforming to _SetMetadataArgumentsModel",
+        actual_type=type(exc).__name__,
+        code="model_validation",
+    )
+
+
 def _handle_set_metadata(
     validated: _SetMetadataArgumentsModel,
     state: CompositionState,
@@ -680,7 +700,12 @@ def _handle_set_metadata(
 _SET_METADATA_DECLARATION = ToolDeclaration(
     name="set_metadata",
     response_contract=SET_METADATA_RESPONSE,
-    binding=bind_arguments(_SetMetadataArgumentsModel, _handle_set_metadata, label="set_metadata arguments"),
+    binding=bind_arguments(
+        _SetMetadataArgumentsModel,
+        _handle_set_metadata,
+        label="set_metadata arguments",
+        translate=_translate_metadata_error,
+    ),
     kind=ToolKind.MUTATION,
     description=(
         "Update pipeline metadata (name and description only). Omit description to leave it unchanged. "
@@ -2536,10 +2561,6 @@ def _substring_refusal(state: CompositionState, message: str, code: str) -> Tool
     return _failure_result(state, message, error_code=code)
 
 
-def _invalid_change_substring_arguments(state: CompositionState) -> ToolResult:
-    return _substring_refusal(state, "Invalid exact-edit arguments; inspect the target and retry.", "invalid_arguments")
-
-
 def _utf8_bytes(value: str) -> bytes | None:
     try:
         return value.encode("utf-8", errors="strict")
@@ -2684,10 +2705,6 @@ def _substring_target_effects(_validated: ChangeSubstringArgumentsModel) -> Tool
     return ToolEffects((EffectDomain.GRAPH, EffectDomain.VALIDATION, EffectDomain.YAML, EffectDomain.INTERPRETATION))
 
 
-def _invalid_prompt_target_arguments(state: CompositionState) -> ToolResult:
-    return _substring_refusal(state, "Specify one node_id to inspect.", "invalid_arguments")
-
-
 def _inspect_prompt_targets(validated: InspectPromptTargetsArgumentsModel, state: CompositionState, context: ToolContext) -> ToolResult:
     node_id = validated.node_id
     node = next((item for item in state.nodes if item.id == node_id), None)
@@ -2743,7 +2760,6 @@ _INSPECT_PROMPT_TARGETS_DECLARATION = ToolDeclaration(
         InspectPromptTargetsArgumentsModel,
         _inspect_prompt_targets,
         label="inspect_prompt_targets arguments",
-        semantic_refusal=_invalid_prompt_target_arguments,
     ),
     kind=ToolKind.DISCOVERY,
     response_contract=PROMPT_TARGETS_RESPONSE_CONTRACT,
@@ -2765,7 +2781,6 @@ _CHANGE_SUBSTRING_DECLARATION = ToolDeclaration(
         _execute_change_substring,
         label="change_substring arguments",
         effects=_substring_target_effects,
-        semantic_refusal=_invalid_change_substring_arguments,
     ),
     kind=ToolKind.MUTATION,
     description="Change exact text in one LLM prompt target. Inspect the target hash and state ID first. Each old substring must match once, counting overlapping starts; replace_all replaces left to right without rematching inserted text. Prompt review reopens after a change; a term whose row is still resolved kept its definition. Result `target` identifies the edited text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Inspect in a later tool batch to obtain the committed revision ID.",

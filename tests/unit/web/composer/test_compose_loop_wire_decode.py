@@ -357,7 +357,7 @@ class TestPersistedP4RowCarriesTheFacts:
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=[
                     success_result,
-                    ToolArgumentError(argument="patch", expected="a string", actual_type="int"),
+                    ToolArgumentError(argument="patch", expected="a string", actual_type="int", code="semantic_rule"),
                     RuntimeError("synthetic plugin bug"),
                 ],
             ),

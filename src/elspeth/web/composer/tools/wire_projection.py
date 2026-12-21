@@ -56,7 +56,6 @@ from typing import Any, Final, cast
 
 from jsonschema import Draft202012Validator
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -974,7 +973,7 @@ def decode_wire_arguments(tool_name: str, dialect: ToolContractDialect, raw: dic
                     argument=f"{tool_name} arguments",
                     expected="an object conforming to the declared argument schema",
                     actual_type="invalid_schema",
-                    category=ToolArgumentErrorCategory.WIRE_ENVELOPE,
+                    code="invalid_wire_envelope",
                 )
             semantic = {}
         if type(node) is EnvelopeUnwrap:
@@ -983,7 +982,7 @@ def decode_wire_arguments(tool_name: str, dialect: ToolContractDialect, raw: dic
                     argument=f"{tool_name} arguments",
                     expected="an object conforming to the declared argument schema",
                     actual_type="invalid_schema",
-                    category=ToolArgumentErrorCategory.WIRE_ENVELOPE,
+                    code="invalid_wire_envelope",
                 )
             semantic = semantic[node.key]
     if dialect == ToolContractDialect.OPENAI_STRICT:

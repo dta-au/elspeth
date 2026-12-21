@@ -1133,7 +1133,7 @@ def fake_llm_tool_argument_error_on_second(monkeypatch: pytest.MonkeyPatch) -> _
         nonlocal calls
         calls += 1
         if calls == 2:
-            raise ToolArgumentError(argument="phase3", expected="valid fixture input", actual_type="invalid")
+            raise ToolArgumentError(argument="phase3", expected="valid fixture input", actual_type="invalid", code="semantic_rule")
         return original_execute_tool(tool_name, *args, **kwargs)
 
     monkeypatch.setattr("elspeth.web.composer.tool_batch.execute_tool", _execute)

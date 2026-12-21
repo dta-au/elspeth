@@ -36,7 +36,7 @@ from litellm.exceptions import Timeout as LiteLLMTimeout
 from sqlalchemy import Connection, func, insert, select
 from sqlalchemy.pool import StaticPool
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ToolContractDialect
 from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage, UserMessage, lower_for_provider
@@ -4441,6 +4441,16 @@ async def test_invalid_candidate_gets_allowlisted_feedback_then_repairs(
     ]
 
 
+_FILENAME_REFUSAL = {
+    "success": False,
+    "error_code": "semantic_rule",
+    "error": (
+        "Tool 'emit_pipeline_proposal' failed: 'filename' must be a sanitizable filename "
+        "(no path separators, non-empty after stripping), got str"
+    ),
+}
+
+
 @pytest.mark.asyncio
 async def test_safe_candidate_argument_error_gets_closed_feedback_then_repairs_without_custody(
     tmp_path: Path,
@@ -4476,26 +4486,19 @@ async def test_safe_candidate_argument_error_gets_closed_feedback_then_repairs_w
     )
 
     assert proposal.proposal.repair_count == 1
+    assert len(completion.requests) == 2
+    refused, repaired = recorder.planner_attempts
+    assert refused.outcome is ComposerPlannerAttemptOutcome.ARG_ERROR
+    assert refused.rejection_codes == ("semantic_rule",) and refused.led_to is ComposerPlannerAttemptLedTo.REPAIR
+    assert repaired.outcome is ComposerPlannerAttemptOutcome.ACCEPTED
     feedback_content = completion.requests[1]["messages"][-1]["content"]
     rejected, accepted = recorder.private_candidates
     assert type(rejected.status) is str and rejected.status == "arg_error"
-    assert rejected.result_canonical == feedback_content
+    assert rejected.result_canonical == canonical_json(_FILENAME_REFUSAL)
     assert type(accepted.status) is str and accepted.status == "accepted"
     assert accepted.result_canonical is None
-    feedback = json.loads(feedback_content)
-    assert set(feedback) == {"success", "validation"}
-    assert set(feedback["validation"]) == {"is_valid", "errors"}
-    assert feedback["validation"]["is_valid"] is False
-    assert feedback["validation"]["errors"] == [
-        {
-            "component": "filename",
-            "severity": "high",
-            "error_code": "argument_error",
-            "error_class": "ToolArgumentError",
-            "error_category": "semantic_rule",
-        }
-    ]
-    assert raw_canary not in canonical_json(feedback)
+    assert feedback_content == json.dumps(_FILENAME_REFUSAL)
+    assert raw_canary not in feedback_content
     with engine.begin() as conn:
         assert conn.execute(select(func.count()).select_from(blobs_table)).scalar_one() == 0
         assert conn.execute(select(func.count()).select_from(composition_proposals_table)).scalar_one() == 0
@@ -8070,6 +8073,11 @@ def test_attempt_classification_retains_known_diagnostic_but_closes_unknown_code
     assert _closed_planner_rejection_codes(
         ("source_on_success_dangling", "PRIVATE_UNREGISTERED_CODE", "prefix source_on_success_dangling suffix")
     ) == ("source_on_success_dangling", "validation_error")
+    assert _closed_planner_rejection_codes(("schema_validation", "invalid_wire_envelope", "SCHEMA_VALIDATION")) == (
+        "invalid_wire_envelope",
+        "schema_validation",
+        "validation_error",
+    )
 
 
 @pytest.mark.asyncio
@@ -8323,6 +8331,7 @@ async def test_escape_hatch_retains_terminal_candidate_across_pre_custody_reject
 async def test_escape_hatch_retains_argument_rejection_without_copying_raw_data_into_feedback(
     tmp_path: Path,
     tool_context: ToolContext,
+    observed_planner_tool_rows: list[ToolResultMessage],
 ) -> None:
     engine, origin = await _session_context()
     invalid = _inline_pipeline(tmp_path)
@@ -8368,7 +8377,10 @@ async def test_escape_hatch_retains_argument_rejection_without_copying_raw_data_
     assert retained_arguments["pipeline"]["source"]["inline_blob"]["content"] == raw_canary
     result_message = events[assistant_index + 1]
     assert result_message["role"] == "tool"
-    assert _feedback_error_codes(json.loads(result_message["content"])) == ("argument_error",)
+    (row,) = [message for message in observed_planner_tool_rows if message.tool_call_id == "argument-rejection"]
+    assert row.origin == ToolResultOrigin("emit_pipeline_proposal", ToolResultVariant.ARGUMENT_ERROR)
+    assert row.content == json.dumps(_FILENAME_REFUSAL)
+    assert json.loads(result_message["content"]) == _FILENAME_REFUSAL
     assert raw_canary not in result_message["content"]
 
 
@@ -10635,14 +10647,13 @@ async def test_discovery_argument_error_is_recoverable_not_fatal(
     assert len(tool_messages) == 1
     payload = json.loads(tool_messages[0]["content"])
     assert payload["success"] is False
-    argument_error = payload["data"]["argument_error"]
-    assert argument_error["error_category"] == "schema_shape"
-    assert argument_error["validation_errors"] == [
-        {"loc": ["plugin_type"], "msg": "Value is not an allowed choice", "type": "invalid_choice"}
-    ]
-    assert "node" not in json.dumps(argument_error)
-    assert set(payload["data"]) == {"argument_error"}
-    assert {entry["error_code"] for entry in payload["validation"]["errors"]} == {"no_source_configured", "no_sinks_configured"}
+    assert tuple(payload) == ("success", "error_code", "error", "validation_errors")
+    assert payload["error_code"] == "schema_validation"
+    assert payload["error"] == "Tool 'get_plugin_schema' arguments do not match the declared schema."
+    assert payload["validation_errors"] == [{"loc": ["plugin_type"], "msg": "Value is not an allowed choice", "type": "invalid_choice"}]
+    assert "node" not in json.dumps(payload)
+    assert recorder.invocations[0].error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert recorder.invocations[0].result_canonical == canonical_json(payload)
     repaired_messages = [m for m in completion.requests[2]["messages"] if m["role"] == "tool"]
     assert len(repaired_messages) == 2
     repaired_payload = json.loads(repaired_messages[-1]["content"])
@@ -10680,9 +10691,11 @@ async def test_discovery_wire_wrapper_repair_keeps_its_owned_instruction(
     assert tool_message["tool_call_id"] == "call-1"
     feedback = json.loads(tool_message["content"])
     assert feedback["success"] is False
-    assert feedback["data"]["argument_error"]["error_category"] == "wire_envelope"
-    assert "validation_errors" not in feedback["data"]["argument_error"]
-    assert feedback["message"] == "Tool 'list_sources' takes no semantic arguments. Call it with {\"_elspeth_no_arguments\": true} exactly."
+    assert tuple(feedback) == ("success", "error_code", "error")
+    assert feedback["error_code"] == "invalid_wire_envelope"
+    assert feedback["error"] == "Tool 'list_sources' takes no semantic arguments. Call it with {\"_elspeth_no_arguments\": true} exactly."
+    assert recorder.invocations[0].error_category is ToolArgumentErrorCategory.WIRE_ENVELOPE
+    assert recorder.invocations[0].result_canonical == canonical_json(feedback)
     assert recorder.invocations[0].status.value == "arg_error"
 
 
@@ -11863,67 +11876,28 @@ def test_rejection_subject_is_read_structurally_never_parsed_from_the_message() 
     assert second["component"] == "rejected_mutation"
 
 
-def test_argument_rejection_projections_split_by_surface() -> None:
-    """The argument rejection has two shapes because it has two surfaces, and one entry builder.
-
-    On the repair loop it is the WHOLE tool message
-    (``_allowlisted_argument_feedback``), with nothing around it, so ``success``
-    and ``validation`` are the message's own top-level fields — the family shape
-    ``_canonical_schema_feedback`` and the other terminal-rejection builders use
-    there. On the discovery arm it rides under the ``data`` of a ``ToolResult``
-    that already carries a ``success`` and a ``validation`` of its own, so the
-    same two keys would be a twin and a homonym: the envelope's ``validation``
-    is the STATE's (its errors are the pipeline's), while this one is the
-    rejected argument (systems seat SYS-R3-1). ``_allowlisted_argument_error_payload``
-    names it ``argument_error`` instead.
-
-    Both projections carry the SAME entry, so a field added to one cannot go
-    missing from the other; the entry's own key ORDER is pinned because it is
-    the wire order on both surfaces.
-    """
+def test_argument_rejection_is_distinct_from_structural_feedback() -> None:
     error = ToolArgumentError(argument="plugin_type", expected="a plugin kind", actual_type="str", code="discovery_only")
-    entry = pipeline_planner._allowlisted_argument_error_entry(error)
-    assert tuple(entry) == ("component", "severity", "error_code", "error_class", "error_category")
-    assert entry == {
-        # ``plugin_type`` is not in the closed schema-owned label vocabulary,
-        # so ToolArgumentError canonicalizes it: what the projection carries is
-        # operator-owned whatever the raiser passed.
-        "component": "tool argument",
-        "severity": "high",
-        "error_code": "discovery_only",
-        "error_class": "ToolArgumentError",
-        "error_category": "discovery_only",
-    }
-
-    payload = pipeline_planner.argument_error_response(error).to_wire()
-    assert tuple(payload) == ("argument_error",)
-    assert payload["argument_error"] == entry
-    assert "success" not in payload, "the envelope's success already says the call failed"
-    assert "validation" not in payload, "a data.validation beside the envelope's is a homonym"
-
-    message = pipeline_planner._allowlisted_argument_feedback(error)
-    assert tuple(message) == ("success", "validation")
-    assert message["validation"]["errors"] == [entry]
-    assert tuple(pipeline_planner._canonical_schema_feedback()) == tuple(message), (
-        "the whole-message surface keeps one family shape; this is the sibling that pins it"
-    )
+    assert error.argument == "tool argument"
+    assert error.category is ToolArgumentErrorCategory.DISCOVERY_ONLY
+    for name in ("get_plugin_schema", "emit_pipeline_proposal"):
+        payload = pipeline_planner.argument_error_response(error, name).to_wire()
+        assert tuple(payload) == ("success", "error_code", "error")
+        assert payload == {"success": False, "error_code": "discovery_only", "error": f"Tool '{name}' failed: {error.safe_message}"}
+    assert tuple(pipeline_planner._canonical_schema_feedback()) == ("success", "validation")
 
 
 def test_discovery_argument_rejection_uses_owned_snapshot() -> None:
     """Exception fields stay frozen and original data cannot control disclosure."""
-    state = _empty_state()
     error = ToolArgumentError(argument="plugin_type", expected="kind", actual_type="str", code="discovery_only")
-    response = pipeline_planner.argument_error_response(error)
+    response = pipeline_planner.argument_error_response(error, "get_plugin_schema")
     expected = response.to_wire()
     with pytest.raises(AttributeError):
         error.argument = "PRIVATE_MUTATED_ARGUMENT"
-    result = ToolResult(
-        success=False, updated_state=state, validation=state.validate(), affected_nodes=(), data={"private": "PRIVATE_DATA"}
-    )
-    rejection = pipeline_planner._PlannerArgumentRejection(result, response)
+    response.to_wire()["private"] = "PRIVATE_DATA"
     encoded = _serialize_provider_discovery_result(
         call=_ParsedToolCall(call_id="arg-error", name="get_plugin_schema", raw_arguments="{}", arguments={}),
-        result=rejection,
+        result=response,
     )
-    assert json.loads(encoded)["data"] == expected
+    assert json.loads(encoded) == expected
     assert "PRIVATE" not in encoded

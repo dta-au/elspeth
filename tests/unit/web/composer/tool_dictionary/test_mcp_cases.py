@@ -26,12 +26,12 @@ def live() -> RegistrarSnapshot:
     ("name", "case", "status", "difference"),
     (
         ("set_metadata", "rename", ComposerToolStatus.SUCCESS, None),
-        ("set_metadata", "extra", ComposerToolStatus.ARG_ERROR, McpDifference.ARGUMENT_TEXT),
+        ("set_metadata", "extra", ComposerToolStatus.ARG_ERROR, None),
         ("inspect_prompt_targets", "multipart", ComposerToolStatus.SUCCESS, None),
         ("inspect_prompt_targets", "missing", ComposerToolStatus.FAILED, McpDifference.NESTED_REFUSAL),
-        ("inspect_prompt_targets", "extra", ComposerToolStatus.ARG_ERROR, McpDifference.ARGUMENT_TEXT),
+        ("inspect_prompt_targets", "extra", ComposerToolStatus.ARG_ERROR, None),
         ("get_expression_grammar", "read", ComposerToolStatus.SUCCESS, None),
-        ("get_expression_grammar", "extra", ComposerToolStatus.ARG_ERROR, McpDifference.ARGUMENT_TEXT),
+        ("get_expression_grammar", "extra", ComposerToolStatus.ARG_ERROR, None),
     ),
 )
 async def test_registered_mcp_capture_and_reloaded_outcome(

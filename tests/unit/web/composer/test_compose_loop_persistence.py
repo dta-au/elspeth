@@ -12,7 +12,7 @@ from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select, text, update
@@ -1562,7 +1562,10 @@ async def test_proposal_cap_excludes_schema_errors_and_semantic_refusals(
         "call_semantic_invalid_attempt",
     ]
     assert json.loads(feedback[-2].content)["error_class"] == "ToolArgumentError"
-    assert json.loads(feedback[-2].content)["error_category"] == "missing_required_path"
+    assert json.loads(feedback[-2].content)["error_category"] == "schema_shape"
+    assert model_feedback[-2]["payload"]["validation_errors"] == [
+        {"loc": ["blob_id"], "msg": "Required value is missing", "type": "missing"}
+    ]
     assert [item["tool_call_id"] for item in model_feedback] == [row.tool_call_id for row in feedback]
     refusal = model_feedback[-1]["payload"]
     assert refusal["success"] is True
@@ -1718,9 +1721,14 @@ async def test_proposal_attempt_cap_includes_approval_required_blob_only_mutatio
         payload = json.loads(blob_feedback[0].content)
         if blob_case == "invalid-at-cap":
             assert payload["error_class"] == "ToolArgumentError"
-            assert payload["error_category"] == "missing_required_path"
+            assert payload["error_category"] == "schema_shape"
             assert model_feedback[-1]["tool_call_id"] == "call_approval_required_blob_only"
-            assert model_feedback[-1]["payload"] == {"error": "Tool 'delete_blob' missing required argument(s): blob_id"}
+            assert model_feedback[-1]["payload"] == {
+                "success": False,
+                "error_code": "schema_validation",
+                "error": "Tool 'delete_blob' arguments do not match the declared schema.",
+                "validation_errors": [{"loc": ["blob_id"], "msg": "Required value is missing", "type": "missing"}],
+            }
         else:
             assert payload["success"] is True
             assert payload["version"] == 1
@@ -2354,7 +2362,7 @@ async def test_current_loop_schema_valid_semantic_arg_error_persists_only_closed
 
     def _semantic_arg_error(*_args: Any, **_kwargs: Any) -> ToolResult:
         entered()
-        raise ToolArgumentError(argument="content", expected="semantic constraint", actual_type="str")
+        raise ToolArgumentError(argument="content", expected="semantic constraint", actual_type="str", code="semantic_rule")
 
     monkeypatch.setattr("elspeth.web.composer.tool_batch.execute_tool", _semantic_arg_error)
     responses = [
@@ -2559,12 +2567,9 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
         raise plugin_error("RAW_PLUGIN_MESSAGE_/private/operator/path_sk-secret")
 
     monkeypatch.setattr("elspeth.web.composer.tool_batch.execute_tool", _plugin_crash)
-    invalid_arguments = {
-        "plugin": "csv",
-        "options": [],
-        "on_success": "rows",
-        "on_validation_failure": "discard",
-    }
+    # The wire permits a positive offset on its own. The redaction model
+    # requires the accompanying content hash for continuation.
+    invalid_arguments = {"blob_id": str(uuid4()), "offset_chars": 1}
     responses = [
         _admit_composer_llm_completion(
             SimpleNamespace(
@@ -2574,8 +2579,8 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
                             content=None,
                             tool_calls=[
                                 SimpleNamespace(
-                                    id="call_invalid_set_source_plugin_crash",
-                                    function=SimpleNamespace(name="set_source", arguments=json.dumps(invalid_arguments)),
+                                    id="call_invalid_read_plugin_crash",
+                                    function=SimpleNamespace(name="get_blob_content", arguments=json.dumps(invalid_arguments)),
                                 )
                             ],
                         )
@@ -2605,7 +2610,7 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
     expected_arguments = {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "<redacted-plugin-crash-class>",
-        "field_count": 4,
+        "field_count": 2,
     }
     sessions_service = composer_service_with_real_sessions._sessions_service
     assert isinstance(sessions_service, SessionServiceImpl)
@@ -2619,8 +2624,8 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
     assert json.loads(persisted_call["function"]["arguments"]) == expected_arguments
     arguments_canonical = canonical_json(invalid_arguments)
     durable_invocation = ComposerToolInvocation(
-        tool_call_id="call_invalid_set_source_plugin_crash",
-        tool_name="set_source",
+        tool_call_id="call_invalid_read_plugin_crash",
+        tool_name="get_blob_content",
         arguments_canonical=arguments_canonical,
         arguments_hash=hashlib.sha256(arguments_canonical.encode()).hexdigest(),
         result_canonical=None,

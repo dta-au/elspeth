@@ -84,6 +84,7 @@ def test_bound_read_records_presence_from_the_handler_and_a_forwarded_model() ->
 @pytest.mark.parametrize("tool", [definition["name"] for definition in get_tool_definitions()])
 def test_schema_feedback_remains_safe_when_read_and_reconstructed(tool: str) -> None:
     error = ToolArgumentError(
+        code="semantic_rule",
         argument=f"{tool} arguments",
         expected="object conforming to secret-model-name",
         actual_type="dict",
@@ -91,13 +92,13 @@ def test_schema_feedback_remains_safe_when_read_and_reconstructed(tool: str) -> 
     assert "actual JSON objects and arrays" in error.expected
     assert "secret-model-name" not in error.expected
     assert str(error) == f"'{error.argument}' must be {error.expected}, got {error.actual_type}"
-    rebuilt = ToolArgumentError(argument=error.argument, expected=error.expected, actual_type=error.actual_type)
+    rebuilt = ToolArgumentError(argument=error.argument, expected=error.expected, actual_type=error.actual_type, code=error.code)
     assert rebuilt.expected == error.expected
     assert str(rebuilt) == str(error)
 
 
 def test_unknown_feedback_prose_is_not_admitted() -> None:
-    error = ToolArgumentError(argument="tool arguments", expected="secret-model-name", actual_type="dict")
+    error = ToolArgumentError(argument="tool arguments", expected="secret-model-name", actual_type="dict", code="semantic_rule")
     assert error.expected == "a valid value"
     assert "secret-model-name" not in str(error)
 
@@ -262,22 +263,34 @@ def test_shared_redaction_model_omission_is_not_supplied_null(model, arguments, 
 
 
 @pytest.mark.parametrize(
-    "tool,arguments",
+    "tool,arguments,field,kind",
     [
-        ("list_models", {"limit": True}),
-        ("get_plugin_schema", {"plugin_type": "invalid-secret-value", "name": "csv"}),
-        ("list_models", {"provider": None}),
-        ("set_source", {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": '{"secret":"do-not-echo"}'}),
+        ("list_models", {"limit": True}, "limit", "invalid_type"),
+        ("get_plugin_schema", {"plugin_type": "invalid-secret-value", "name": "csv"}, "plugin_type", "invalid_choice"),
+        ("list_models", {"provider": None}, "provider", "invalid_type"),
+        (
+            "set_source",
+            {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": '{"secret":"do-not-echo"}'},
+            "options",
+            "invalid_type",
+        ),
     ],
 )
-def test_structural_feedback_teaches_actual_json_types(tool, arguments) -> None:
+def test_structural_feedback_keeps_type_guidance_private_and_projects_the_field(tool, arguments, field, kind) -> None:
     with pytest.raises(ToolArgumentError) as caught:
         execute_tool(tool, arguments, _empty_state(), _mock_catalog(), validate_arguments=True, raise_schema_argument_errors=True)
     # The JSON-type repair guidance is only for type faults. The
     # get_plugin_schema case is an enum violation (a well-typed string outside
     # the declared values), so the guidance would name a fault it does not have.
-    type_fault = tool != "get_plugin_schema"
+    type_fault = kind == "invalid_type"
     assert ("actual JSON objects and arrays" in caught.value.expected) is type_fault
-    assert ("actual JSON objects and arrays" in arg_error_payload(caught.value, tool)["error"]) is type_fault
+    assert arg_error_payload(caught.value, tool) == {
+        "success": False,
+        "error_code": "schema_validation",
+        "error": f"Tool '{tool}' arguments do not match the declared schema.",
+        "validation_errors": [
+            {"loc": [field], "msg": "Value has invalid type" if type_fault else "Value is not an allowed choice", "type": kind}
+        ],
+    }
     assert "invalid-secret-value" not in str(caught.value)
     assert "do-not-echo" not in str(caught.value)

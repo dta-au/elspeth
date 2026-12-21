@@ -1013,6 +1013,9 @@ class ToolResult:
     plugin_schemas: Mapping[str, Mapping[str, JsonValue]] | None = None
     validation_guidance: ValidationGuidance | None = None
     applied_component: AppliedComponentEcho | None = None
+    # Present only for a returned admission refusal. Its ordered public
+    # payload is in data. The category is a Python and audit fact.
+    argument_error_category: ToolArgumentErrorCategory | None = None
     _validation_snapshot_hash: str | None = field(default=None, compare=False, repr=False)
     # True when this failure envelope deliberately withheld the pre-mutation
     # state's validate() entries (full-replacement rejections,
@@ -1030,6 +1033,14 @@ class ToolResult:
 
     def __post_init__(self) -> None:
         # Admission before freezing: a refusal must leave nothing half-frozen behind.
+        if self.argument_error_category is not None and (
+            type(self.argument_error_category) is not ToolArgumentErrorCategory
+            or self.success
+            or self.affected_nodes
+            or not self._state_validation_withheld
+            or _exact_mapping(self.data) is None
+        ):
+            raise ValueError("Inconsistent argument refusal result")
         _require_tool_result_data(self.data)
         _require_plugin_schemas(self.plugin_schemas)
         _require_validation_guidance(self.validation_guidance)
@@ -1242,6 +1253,7 @@ def _validate_mutation_arguments[ModelT: BaseModel](model: type[ModelT], argumen
             argument=argument_name,
             expected=f"object conforming to {model.__name__}",
             actual_type=type(exc).__name__,
+            code="model_validation",
             category=ToolArgumentErrorCategory.MODEL_VALIDATION,
         ) from exc
 

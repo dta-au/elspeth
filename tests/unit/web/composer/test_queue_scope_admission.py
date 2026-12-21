@@ -241,9 +241,11 @@ def test_malformed_scope_retains_existing_argument_channels(override: dict[str, 
     assert caught.value.category == ToolArgumentErrorCategory.MODEL_VALIDATION
     with pytest.raises(ToolArgumentError) as caught:
         execute_tool("upsert_node", args, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
-    assert caught.value.category == ToolArgumentErrorCategory.MODEL_VALIDATION
+    assert caught.value.category == ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert caught.value.code == "schema_validation"
     ordinary = dispatch("upsert_node", args, state, context)
     assert not ordinary.success and ordinary.updated_state is state
+    assert ordinary.argument_error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     with pytest.raises(ToolArgumentError) as caught:
         dispatch("upsert_node", args, state, context, raise_schema_argument_errors=True)
     assert caught.value.category == ToolArgumentErrorCategory.SCHEMA_SHAPE

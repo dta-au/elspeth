@@ -25,7 +25,6 @@ from elspeth.contracts import blobs_inline
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.web.blobs.prompt_text_routes import PROMPT_SAVE_REFUSAL_CODES
 from elspeth.web.composer import error_codes
-from elspeth.web.composer import protocol as composer_protocol
 from elspeth.web.composer.error_codes import REGISTERED_ERROR_CODES
 from elspeth.web.composer.redaction import redact_arg_error_response, redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
@@ -108,7 +107,7 @@ Upstream = CodeSlot | ReturnCode | Vocabulary | ProducerSlot
 _PIPELINE_VALIDATION_ERRORS = ProducerSlot(_VALIDATION_ERROR, ("execution/validation.py", "execution/_validation_"))
 
 _PROOF_CODES = Vocabulary("generation._BLOCKING_DIAGNOSTIC_CODES", lambda: generation._BLOCKING_DIAGNOSTIC_CODES)
-_ARGUMENT_CODES = Vocabulary("protocol._TOOL_ARGUMENT_ERROR_CODES", lambda: composer_protocol._TOOL_ARGUMENT_ERROR_CODES)
+_ARGUMENT_CODES = Vocabulary("error_codes.TOOL_ARGUMENT_ERROR_CODES", lambda: error_codes.TOOL_ARGUMENT_ERROR_CODES)
 _GUIDANCE_CODES = Vocabulary("generation._VALIDATION_GUIDANCE_BY_CODE", lambda: generation._VALIDATION_GUIDANCE_BY_CODE)
 _EXACT_GUIDANCE_CODES = Vocabulary("generation.EXACT_VALIDATION_EXPLANATION_FACTS", lambda: generation.EXACT_VALIDATION_EXPLANATION_FACTS)
 _FUZZY_GUIDANCE_CODES = Vocabulary("generation._CLOSED_VALIDATION_ERROR_CODES", lambda: generation._CLOSED_VALIDATION_ERROR_CODES)
@@ -132,15 +131,23 @@ _BLOB_INLINE_SITE = (
     "INLINE_BLOB_NOT_TEXT_CODE if not_text else f'{violation.category}_inline_blob_content'",
 )
 
-# Each key is (file under web, enclosing function, expression).
+# Each key is (file under web, enclosing function, expression). The argument
+# exception admits only the closed code vocabulary, including schema_validation
+# whose two possible audit categories are private.
+_ARGUMENT_FORWARDERS: tuple[SiteKey, ...] = (
+    ("composer/advisor_checkpoint.py", "_validate_advisor_arguments", "budget_rejection.code"),
+    ("composer/advisor_checkpoint.py", "_validate_advisor_arguments", "exc.code"),
+    ("composer/tool_batch.py", "run_tool_batch", "rejection.code"),
+    ("composer/tool_error_payloads.py", "arg_error_payload", "code"),
+    ("composer/tools/_dispatch.py", "_validate_tool_arguments", "exc.code"),
+)
 _PASS_THROUGH_SOURCES: dict[SiteKey, tuple[Upstream, ...]] = {
+    **dict.fromkeys(_ARGUMENT_FORWARDERS, (_ARGUMENT_CODES,)),
     ("composer/composition_completion.py", "_source_proof_unavailable_validation", "diagnostic['code']"): (_PROOF_CODES,),
     ("composer/composition_completion.py", "_source_proof_unavailable_validation", "error.error_code"): (_ENTRY,),
-    ("composer/pipeline_planner.py", "_allowlisted_argument_error_entry", "error.code or 'argument_error'"): (_ARGUMENT_CODES,),
     ("composer/pipeline_planner.py", "_candidate_feedback_finding", "entry.error_code"): (_ENTRY,),
     ("composer/pipeline_planner.py", "_candidate_feedback_finding", "entry.error_code or 'validation_error'"): (_ENTRY,),
     ("composer/pipeline_planner.py", "_plan_pipeline_inner", "entry.error_code or 'validation_error'"): (_ENTRY,),
-    ("composer/provider_discovery_response.py", "argument_error_response", "error.code or 'argument_error'"): (_ARGUMENT_CODES,),
     ("composer/tools/_common.py", "_post_mutation_invariant_error", "entry.error_code"): (_MUTATION_CODES,),
     ("composer/tools/_common.py", "_prevalidate_source_for_context", "finding.error_code"): (_POLICY_FINDING,),
     ("composer/tools/_common.py", "_prevalidate_transform_for_context", "finding.error_code"): (_POLICY_FINDING,),
@@ -229,8 +236,6 @@ _CLOSED_ENUM_SITES = {
     ("composer/tools/sources.py", "_resolve_source_blob", "plugin_error.error_code.value"): PluginUnavailableReason,
     ("plugin_policy/validation.py", "validate_plugin_policy", "reason.value"): PluginUnavailableReason,
     ("sessions/routes/composer/state.py", "_reject_imported_plugin_policy", "reason.value"): PluginUnavailableReason,
-    ("composer/pipeline_planner.py", "execute_one_discovery", "exc.category.value"): ToolArgumentErrorCategory,
-    ("composer/pipeline_commit.py", "prepare_pipeline_proposal_commit", "exc.category.value"): ToolArgumentErrorCategory,
 }
 
 
@@ -509,8 +514,8 @@ def test_forwarders_check_planted_producer_codes(path: str, original: str, consu
 def test_forwarders_check_planted_vocabularies(monkeypatch: pytest.MonkeyPatch, plant: str, registered: bool) -> None:
     code = "plugin_options_invalid" if registered else "zz_upstream_only"
     if plant == "argument-set":
-        key = ("composer/provider_discovery_response.py", "argument_error_response", "error.code or 'argument_error'")
-        monkeypatch.setattr(composer_protocol, "_TOOL_ARGUMENT_ERROR_CODES", composer_protocol._TOOL_ARGUMENT_ERROR_CODES | {code})
+        key = ("composer/tool_error_payloads.py", "arg_error_payload", "code")
+        monkeypatch.setattr(error_codes, "TOOL_ARGUMENT_ERROR_CODES", error_codes.TOOL_ARGUMENT_ERROR_CODES | {code})
     elif plant == "guidance-index":
         key = ("composer/tools/generation.py", "_execute_explain_validation_error", "matched_code")
         records = (generation.DirectValidationGuidance(code, "Fixture finding", "Inspect the fixture"),)
@@ -548,6 +553,37 @@ def test_forwarders_check_planted_vocabularies(monkeypatch: pytest.MonkeyPatch, 
     else:
         assert set(failures) == {key}
         assert any(problem.endswith(f": {code}") for problem in failures[key]), failures[key]
+
+
+@pytest.mark.parametrize(("path", "function", "expression"), _ARGUMENT_FORWARDERS)
+def test_argument_forwarder_checks_the_exact_site_and_closed_codes(
+    monkeypatch: pytest.MonkeyPatch, path: str, function: str, expression: str
+) -> None:
+    key = (path, function, expression)
+    source = f"def {function}():\n    return {{'error_code': {expression}}}\n"
+    census = _census({path: source})
+    sites = census.sites()
+    assert {site.key for site in sites if not site.is_literal} == {key}
+    assert not _unreviewed_forwarders(sites)
+    assert _upstream_failures(census, sites) == {}
+    monkeypatch.setattr(error_codes, "TOOL_ARGUMENT_ERROR_CODES", error_codes.TOOL_ARGUMENT_ERROR_CODES | {"zz_unregistered_argument"})
+    assert _upstream_failures(census, sites) == {key: {"error_codes.TOOL_ARGUMENT_ERROR_CODES: zz_unregistered_argument"}}
+    changed = f"def {function}():\n    return {{'error_code': unreviewed.code}}\n"
+    assert _unreviewed_forwarders(_code_sites(path, changed)) == {(path, function, "unreviewed.code")}
+
+
+@pytest.mark.parametrize(
+    ("path", "function", "expression"),
+    [
+        ("composer/pipeline_planner.py", "execute_one_discovery", "exc.category.value"),
+        ("composer/pipeline_commit.py", "prepare_pipeline_proposal_commit", "exc.category.value"),
+        ("composer/pipeline_planner.py", "_allowlisted_argument_error_entry", "error.code or 'argument_error'"),
+        ("composer/provider_discovery_response.py", "argument_error_response", "error.code or 'argument_error'"),
+    ],
+)
+def test_retired_argument_projections_are_unreviewed(path: str, function: str, expression: str) -> None:
+    source = f"def {function}():\n    return {{'error_code': {expression}}}\n"
+    assert _unreviewed_forwarders(_code_sites(path, source)) == {(path, function, expression)}
 
 
 def test_forwarder_cannot_be_reviewed_with_a_missing_producer() -> None:
@@ -1760,6 +1796,28 @@ def test_unregistered_code_is_still_redacted(tool_name: str) -> None:
 def test_public_code_redaction_admits_only_the_current_spelling(code: str) -> None:
     assert _persisted_first_error("set_pipeline", code)["error_code"] == code
     assert _persisted_first_error("set_pipeline", code.upper())["error_code"] == _REDACTED_TEXT
+
+
+@pytest.mark.parametrize("code", sorted(error_codes.TOOL_ARGUMENT_ERROR_CODES))
+def test_argument_code_and_private_category_redact_in_their_own_fields(code: str) -> None:
+    categories = (
+        (ToolArgumentErrorCategory.SCHEMA_SHAPE, ToolArgumentErrorCategory.SCHEMA_BOUND)
+        if code == "schema_validation"
+        else (error_codes.ARGUMENT_CATEGORY_BY_CODE[code],)
+    )
+    assert _persisted_first_error("set_pipeline", code)["error_code"] == code
+    assert _persisted_first_error("set_pipeline", code.upper())["error_code"] == _REDACTED_TEXT
+    for category in categories:
+        projection = redact_arg_error_response(
+            error_class="ToolArgumentError",
+            error_category=category,
+            error_message="m",
+            result={"success": False, "error_code": code, "error": "m"},
+        )
+        assert projection["error_category"] == category.value
+        assert "error_code" not in projection
+        visible = projection["result"]
+        assert isinstance(visible, dict) and "error_code" not in visible
 
 
 def test_invalid_connection_label_survives_mutation_audit_redaction() -> None:

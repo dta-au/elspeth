@@ -14,9 +14,8 @@ from tests.unit.web.composer.tool_parity import (
     Admission,
     ArgumentErrorFields,
     ExpectedOutcome,
-    ParitySurface,
-    PathOutcomes,
     ToolParityFixture,
+    argument_paths,
 )
 from tests.unit.web.composer.tool_parity.generation import _read_context, _schema_refusal_paths
 
@@ -25,6 +24,7 @@ SET_PIPELINE_MODEL_ERROR = ArgumentErrorFields(
     "object conforming to SetPipelineArgumentsModel",
     "ValidationError",
     ToolArgumentErrorCategory.MODEL_VALIDATION,
+    code="model_validation",
 )
 
 
@@ -63,10 +63,6 @@ def pipeline_with_invalid_timeout() -> dict[str, object]:
     return {**_pipeline(), "nodes": [{"id": "join", "node_type": "coalesce", "input": "branch", "timeout_seconds": float("inf")}]}
 
 
-_WRITE_OUTCOMES = PathOutcomes(
-    ExpectedOutcome(True, Admission.MODEL_ADMITTED, GRAPH_EFFECTS, state_advanced=True),
-    ExpectedOutcome(False, Admission.MODEL_REJECTED, None, argument_error=SET_PIPELINE_MODEL_ERROR),
-)
 FIXTURES: tuple[ToolParityFixture, ...] = (
     ToolParityFixture(
         "get_pipeline_state",
@@ -77,7 +73,9 @@ FIXTURES: tuple[ToolParityFixture, ...] = (
     ),
     ToolParityFixture(
         "set_pipeline",
-        dict.fromkeys((ParitySurface.DIRECT, ParitySurface.AUDITED, ParitySurface.APPROVAL_REPLAY), _WRITE_OUTCOMES),
+        argument_paths(
+            "set_pipeline", ExpectedOutcome(True, Admission.MODEL_ADMITTED, GRAPH_EFFECTS, state_advanced=True), SET_PIPELINE_MODEL_ERROR
+        ),
         _write_context,
         _pipeline(),
         pipeline_with_invalid_timeout(),

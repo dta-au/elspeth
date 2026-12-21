@@ -41,9 +41,12 @@ from elspeth.composer_mcp.session import (
 from elspeth.composer_mcp.session_tools import SESSION_TOOL_DEFS as _SESSION_TOOL_DEFS
 from elspeth.composer_mcp.session_tools import SESSION_TOOL_NAMES as _SESSION_TOOL_NAMES
 from elspeth.contracts.composer_audit import (
+    ComposerArgErrorPayload,
     ComposerToolInvocation,
     ComposerToolRecorder,
     ComposerToolStatus,
+    SchemaViolation,
+    SchemaViolationCode,
     ToolArgumentErrorCategory,
 )
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
@@ -59,9 +62,13 @@ from elspeth.web.composer.audit import CREDENTIAL_REFUSAL_ERROR_MESSAGE
 from elspeth.web.composer.discovery_response import PLUGIN_DISCOVERY_RESPONSE_CONTRACTS, admit_discovery_result
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.redaction import redact_source_storage_path
+from elspeth.web.composer.redaction import redact_source_storage_path, safe_arg_error_class
 from elspeth.web.composer.state import CompositionState, EdgeContractDict, PipelineMetadata, ValidationEntryDict
-from elspeth.web.composer.tool_error_payloads import arg_error_arguments_projection
+from elspeth.web.composer.tool_error_payloads import (
+    arg_error_arguments_projection,
+    arg_error_payload,
+    argument_refusal_body,
+)
 from elspeth.web.composer.tools import (
     _DISCOVERY_TOOLS,
     _MUTATION_TOOLS,
@@ -429,6 +436,9 @@ def _session_id_argument(arguments: dict[str, Any]) -> str:
             argument="session_id",
             expected="a 12-character lowercase hex string",
             actual_type="missing",
+            code="schema_validation",
+            category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
+            schema_violations=(SchemaViolation(("session_id",), SchemaViolationCode.MISSING),),
         ) from exc
 
     try:
@@ -438,12 +448,16 @@ def _session_id_argument(arguments: dict[str, Any]) -> str:
             argument="session_id",
             expected="a 12-character lowercase hex string",
             actual_type="invalid_session_id",
+            code="semantic_rule",
         ) from exc
     except TypeError as exc:
         raise ToolArgumentError(
             argument="session_id",
             expected="a 12-character lowercase hex string",
             actual_type=type(session_id).__name__,
+            code="schema_validation",
+            category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
+            schema_violations=(SchemaViolation(("session_id",), SchemaViolationCode.INVALID_TYPE),),
         ) from exc
 
     return cast(str, session_id)
@@ -460,6 +474,9 @@ def _new_session_name_argument(arguments: Mapping[str, object]) -> str:
             argument="name",
             expected="a string",
             actual_type=type(name).__name__,
+            code="schema_validation",
+            category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
+            schema_violations=(SchemaViolation(("name",), SchemaViolationCode.INVALID_TYPE),),
         )
 
     return name
@@ -745,7 +762,7 @@ def create_server(
         try:
             arguments_canonical = canonical_json(arguments)
             arguments_hash = stable_hash(arguments)
-            canonicalization_failed: BaseException | None = None
+            canonicalization_failed: TypeError | ValueError | None = None
         except (ValueError, TypeError) as canon_exc:
             # Store only the argument-error class and top-level field count.
             projection = arg_error_arguments_projection(error_class=type(canon_exc).__name__, field_count=len(arguments))
@@ -758,11 +775,9 @@ def create_server(
         error_class: str | None = None
         error_category: ToolArgumentErrorCategory | None = None
         error_message: str | None = None
-        # Captured for ARG_ERROR/PLUGIN_CRASH paths so result_canonical can
-        # mirror what the LLM saw (Solution-architect review H4 — the LLM
-        # made a decision against this payload, audit primacy demands it
-        # is recorded).
-        error_payload_for_audit: dict[str, Any] | None = None
+        # Keep the same body sent to the client. Protective refusals and
+        # crashes have no retained response.
+        error_payload_for_audit: ComposerArgErrorPayload | None = None
         clear_session_after_audit = False
 
         def _store_value_free_arguments(error_class: str) -> None:
@@ -771,26 +786,30 @@ def create_server(
             arguments_canonical = canonical_json(projection)
             arguments_hash = stable_hash(projection)
 
-        def _argument_error_result(exc: BaseException, category: ToolArgumentErrorCategory) -> CallToolResult:
+        def _argument_error_result(exc: ToolArgumentError | TypeError | ValueError) -> CallToolResult:
             nonlocal status, error_class, error_category, error_message, error_payload_for_audit
             # Bad LLM arguments only. ToolArgumentError messages are
             # safe by construction; the canonicalization pre-dispatch
             # path records the class canonical_json actually raised and
             # uses class-name only to avoid echoing raw argument values.
-            status = ComposerToolStatus.ARG_ERROR
             error_class = type(exc).__name__
             _store_value_free_arguments(error_class)
+            if isinstance(exc, ToolArgumentError):
+                body = arg_error_payload(exc, name)
+                category = exc.category
+            else:
+                label = name if name in _COMPOSER_TOOL_NAMES or name in _SESSION_TOOL_NAMES else "unknown"
+                body = argument_refusal_body(
+                    code="argument_canonicalization_failed",
+                    error=f"Tool '{label}' arguments are not canonical JSON ({safe_arg_error_class(error_class)}).",
+                )
+                category = ToolArgumentErrorCategory.CANONICALIZATION
+            status = ComposerToolStatus.ARG_ERROR
             error_category = category
-            error_message = type(exc).__name__
-            # Build a structured payload so the LLM and the audit row
-            # see the same string (Solution-architect H4 symmetry fix).
-            safe_message = str(exc.args[0]) if type(exc) is ToolArgumentError and exc.args else error_message
-            error_payload_for_audit = {
-                "error": f"Tool error: {safe_message}",
-                "isError": True,
-            }
+            error_message = error_class
+            error_payload_for_audit = body
             return CallToolResult(
-                content=[TextContent(type="text", text=f"Tool error: {safe_message}")],
+                content=[TextContent(type="text", text=json.dumps(body))],
                 isError=True,
             )
 
@@ -804,18 +823,23 @@ def create_server(
             error_message = type(exc).__name__
 
         try:
+            # These paths can return feedback or start preflight before
+            # _dispatch_tool applies its protective admission check.
+            if canonicalization_failed is not None or (name == "preview_pipeline" and runtime_preflight is not None):
+                require_no_credential_material_for_tool(
+                    name, arguments, surface="composer_mcp_tool_arguments", credential_state=snapshot.state
+                )
+
             if canonicalization_failed is not None:
                 # Pre-dispatch ARG_ERROR: malformed LLM arguments.
-                return _argument_error_result(canonicalization_failed, ToolArgumentErrorCategory.CANONICALIZATION)
+                return _argument_error_result(canonicalization_failed)
 
-            if name in _COMPOSER_TOOL_NAMES:
+            if name == "preview_pipeline" and runtime_preflight is not None:
                 try:
                     argument_error = _validate_tool_arguments(name, arguments, snapshot.state, raise_on_error=True)
                     assert argument_error is None
                 except ToolArgumentError as exc:
-                    return _argument_error_result(exc, exc.category)
-
-            if name == "preview_pipeline" and runtime_preflight is not None:
+                    return _argument_error_result(exc)
                 try:
                     if preflight_settings_hash is None:
                         raise ValueError("runtime_preflight_settings_hash is required when runtime_preflight is configured")
@@ -860,7 +884,7 @@ def create_server(
                     result_sink=completed_results,
                 )
             except ToolArgumentError as exc:
-                return _argument_error_result(exc, exc.category)
+                return _argument_error_result(exc)
             except SessionCheckoutMismatchError as exc:
                 # Expected refusal: dispatch completed without changing state.
                 # Persist the same safe diagnostic the MCP client receives.
@@ -871,16 +895,6 @@ def create_server(
                     "requested_session_id": exc.requested_session_id,
                     "active_session_id": exc.active_session_id,
                 }
-            except CredentialMaterialRefused as exc:
-                status = ComposerToolStatus.ARG_ERROR
-                error_class = type(exc).__name__
-                error_category = ToolArgumentErrorCategory.CREDENTIAL_MATERIAL
-                error_message = CREDENTIAL_REFUSAL_ERROR_MESSAGE
-                _store_value_free_arguments(error_class)
-                raise
-            except Exception as exc:
-                _capture_plugin_crash(exc)
-                raise
 
             # Completed path: handle state update, redaction, and MCP-visible
             # response serialization. Wrap in its own try/except per
@@ -947,6 +961,14 @@ def create_server(
 
             status = ComposerToolStatus.SUCCESS if success else ComposerToolStatus.FAILED
             return CallToolResult(content=[TextContent(type="text", text=response_text)], isError=not success)
+        except CredentialMaterialRefused as exc:
+            if status is None:
+                status = ComposerToolStatus.ARG_ERROR
+                error_class = type(exc).__name__
+                error_category = ToolArgumentErrorCategory.CREDENTIAL_MATERIAL
+                error_message = CREDENTIAL_REFUSAL_ERROR_MESSAGE
+                _store_value_free_arguments(error_class)
+            raise
         except asyncio.CancelledError:
             status = ComposerToolStatus.CANCELLED
             error_class = "CancelledError"

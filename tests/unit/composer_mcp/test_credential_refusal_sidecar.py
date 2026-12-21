@@ -17,7 +17,10 @@ from tests.unit.composer_mcp.test_call_tool_audit import _assert_completed_sidec
 
 
 def _assert_retained_argument_error(row: dict[str, object], text: str) -> None:
-    expected = {"error": text, "isError": True}
+    expected = json.loads(text)
+    assert text == json.dumps(expected)
+    assert expected["success"] is False and expected["error_code"] and expected["error"]
+    assert "isError" not in expected and "error_category" not in expected
     assert row["result_canonical"] == canonical_json(expected)
     assert row["result_hash"] == stable_hash(expected)
     assert row["result_variant"] == row["display_result_variant"] == "argument_error"
@@ -98,7 +101,7 @@ def test_arg_error_arguments_projection_exact_dict() -> None:
 )
 @pytest.mark.asyncio
 async def test_arg_error_sidecar_arguments_are_value_free(tmp_path: Path, category: str, tool_name: str) -> None:
-    canary = "sk-" + "q" * 24
+    canary = "sk-" + "q" * 24 if category == "schema_shape" else _MARKER
     arguments: dict[str, object]
     if category == "schema_bound":
         arguments = {"field_path": canary + "x" * 512}
@@ -115,8 +118,8 @@ async def test_arg_error_sidecar_arguments_are_value_free(tmp_path: Path, catego
             "outputs": [],
         }
     else:
-        # Canonicalization fails before any other check, so the canary as a top-level
-        # argument NAME reaches the stored row unless the row is value-free.
+        # A non-credential key isolates canonicalization. Even the top-level
+        # argument name must be absent from the invalid-call projection.
         arguments = {"patch": {"name": "audit", "other": float("nan")}, canary: 1}
 
     scratch = tmp_path / "scratch"

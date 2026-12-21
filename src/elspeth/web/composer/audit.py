@@ -62,6 +62,7 @@ from elspeth.contracts.composer_audit import (
     ComposerToolRecorder,
     ComposerToolStatus,
     PrivateToolAuthoring,
+    SchemaViolation,
     ToolArgumentErrorCategory,
 )
 from elspeth.contracts.composer_llm_audit import (
@@ -73,7 +74,7 @@ from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt, Com
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash, project_composer_authority_payload
-from elspeth.web.composer.protocol import SchemaViolation, ToolArgumentError
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.composer.withheld_replies import WithheldReply, WithheldReplyOrigin
 from elspeth.web.credential_guard import CredentialMaterialRefused
@@ -276,9 +277,20 @@ class PrivatePlannerCandidate:
     tool_call_id: str
     tool_name: str
     arguments_canonical: str
-    authority_arguments_canonical: str
+    authority_arguments_canonical: str | None
     raw_arguments: str
     disposition: PrivateCandidateDisposition = PrivateCandidateWithoutResult(PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED)
+    canonicalization_error_class: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.canonicalization_error_class is None:
+            if type(self.authority_arguments_canonical) is not str:
+                raise AuditIntegrityError("Planner candidate requires canonical authority arguments")
+        elif self.authority_arguments_canonical is not None or self.disposition.status in (
+            PrivateCandidateStatus.ACCEPTED,
+            PrivateCandidateStatus.REJECTED,
+        ):
+            raise AuditIntegrityError("A noncanonical planner candidate cannot supply authority or a validation decision")
 
     @property
     def status(self) -> str:
@@ -1198,7 +1210,8 @@ async def dispatch_with_audit(
         ``finally`` clause records ARG_ERROR via
         :func:`finish_arg_error` and the exception re-raises so the
         caller's ``except ToolArgumentError`` block runs the
-        LLM-message-append branch unchanged.
+        LLM-message-append branch unchanged. If feedback construction
+        fails, the escaping exception determines the audit status instead.
 
     ARG_ERROR (credential refusal)
         ``do_dispatch`` raised :class:`CredentialMaterialRefused`: the
@@ -1289,9 +1302,11 @@ async def dispatch_with_audit(
             # args[0]) is enforced by ToolArgumentError's
             # safe-by-construction message: see the ToolArgumentError
             # docstring in protocol.py. Capture here; record in finally.
-            status = ComposerToolStatus.ARG_ERROR
-            arg_error_exc = exc
+            # Commit the refusal only after projection succeeds. Otherwise
+            # finally records the escaping failure with its original context.
             arg_error_payload = arg_error_payload_factory(exc)
+            arg_error_exc = exc
+            status = ComposerToolStatus.ARG_ERROR
             raise
         except CredentialMaterialRefused as refused:
             # The dispatcher's credential scan, not a plugin fault. Capture

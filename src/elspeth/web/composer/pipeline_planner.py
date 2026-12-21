@@ -25,12 +25,13 @@ from functools import partial
 from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict, assert_never, cast, final, get_args
 from uuid import UUID, uuid4
 
+import rfc8785
 import structlog
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, JsonValue
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine
 
-from elspeth.contracts.composer_audit import CanonicalValidationDiagnostic, PrivateReceivedDiagnostic, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import ComposerArgErrorPayload, PrivateReceivedDiagnostic, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import (
     PLANNER_TOOL_CALL_ID_MAX_LENGTH,
     ComposerToolCall,
@@ -96,9 +97,10 @@ from elspeth.web.composer.audit import (
     PrivateCandidateWithoutResult,
     PrivateCandidateWithResult,
     PrivatePlannerCandidate,
-    begin_dispatch,
-    canonicalize_schema_violations,
+    begin_dispatch_or_arg_error,
+    build_canonicalization_sentinel,
     dispatch_with_audit,
+    finish_arg_error,
 )
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
 from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_json_loads, require_bounded_text
@@ -139,6 +141,7 @@ from elspeth.web.composer.discovery_response import (
     admit_discovery_result,
     serialize_admitted_discovery_result,
 )
+from elspeth.web.composer.error_codes import TOOL_ARGUMENT_ERROR_CODES
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent
 from elspeth.web.composer.llm_response_parsing import (
     apply_anthropic_cache_markers,
@@ -188,9 +191,7 @@ from elspeth.web.composer.protocol import (
 )
 from elspeth.web.composer.provider_config import ProviderCredentialConflict, ProviderRouteMismatch
 from elspeth.web.composer.provider_context import capture_provider_context
-from elspeth.web.composer.provider_discovery_response import (
-    argument_error_response,
-)
+from elspeth.web.composer.provider_discovery_response import ArgumentErrorResponse, argument_error_response
 from elspeth.web.composer.provider_errors import (
     ProviderTransportEncodingFailure,
     classify_provider_failure,
@@ -210,9 +211,13 @@ from elspeth.web.composer.provider_quota import (
 from elspeth.web.composer.provider_retry import retry_delay_seconds
 from elspeth.web.composer.reasoning import ReasoningEffort, apply_reasoning_kwargs
 from elspeth.web.composer.recovery_controls import parse_recovery_tool_call, recovery_context_message, recovery_tool_definitions
-from elspeth.web.composer.redaction import GetBlobContentArgumentsModel, ReadAttachmentArgumentsModel, SetPipelineArgumentsModel
+from elspeth.web.composer.redaction import (
+    GetBlobContentArgumentsModel,
+    ReadAttachmentArgumentsModel,
+    SetPipelineArgumentsModel,
+    safe_arg_error_class,
+)
 from elspeth.web.composer.required_controls import RequiredControlRefusal
-from elspeth.web.composer.response_contracts import AdmittedResponse
 from elspeth.web.composer.state import (
     COMPOSER_NODE_TYPES,
     CoalesceReachabilityFactDict,
@@ -228,14 +233,13 @@ from elspeth.web.composer.state import (
     coalesce_reachability_facts,
     route_destination_facts,
 )
-from elspeth.web.composer.tool_error_payloads import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, wire_argument_repair_message
+from elspeth.web.composer.tool_error_payloads import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, argument_refusal_body
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIAS_SET,
     COMPONENTS_WITHHELD_KEY,
     RuntimePreflight,
     ToolContext,
     ToolResult,
-    ToolResultPayload,
     _failure_result,
 )
 from elspeth.web.composer.tools._dispatch import _schema_violation_loc, execute_discovery_tool_with_context
@@ -575,7 +579,30 @@ def planner_discovery_information_keys(call: _ParsedToolCall, *, state: Composit
     """Map one admitted discovery call to its closed information identities."""
     if call.wire_error is not None:
         return ()
-    return _tool_information_keys(call.name, call.arguments, state=state)
+    try:
+        return _tool_information_keys(call.name, call.arguments, state=state)
+    except rfc8785.CanonicalizationError:
+        # A parsed number may have no canonical information key. Dispatch
+        # owns the refusal and still needs the physical attempt recorded.
+        return ()
+
+
+def _rejected_argument_retry_hash(call: _ParsedToolCall) -> str:
+    """Compare rejected objects in this retry window only.
+
+    The audit sentinel deliberately omits values. Using its digest here
+    would count a changed request as an identical failure. The bounded
+    JSON parser already admitted this object, including large integers.
+    """
+    text = json.dumps(deep_thaw(call.arguments), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(b"rejected-arguments\0" + text.encode("ascii")).hexdigest()
+
+
+def _canonicalization_refusal(tool_name: str, error_class: str) -> ComposerArgErrorPayload:
+    return argument_refusal_body(
+        code="argument_canonicalization_failed",
+        error=f"Tool '{tool_name}' arguments are not canonical JSON ({safe_arg_error_class(error_class)}).",
+    )
 
 
 def _model_catalog_information_covered(key: str, supplied: frozenset[str]) -> bool:
@@ -1335,8 +1362,8 @@ _PLANNER_SERVER_REJECTION_CODES: Final[frozenset[str]] = frozenset(
         "canonical_schema",
         "deferred_intent_claim",
         "validation_error",
-        # A discovery-call argument rejection is recorded by its closed
-        # category, the same vocabulary as the compose loop's ARG_ERROR rows.
+        *TOOL_ARGUMENT_ERROR_CODES,
+        # The attempt reader also admits the closed audit vocabulary.
         *(category.value for category in ToolArgumentErrorCategory),
     }
 )
@@ -1704,6 +1731,7 @@ class _PlannerModelReply:
     recovery_intent: GraphRecoveryIntent | None
     protocol_refusal: PipelinePlannerError | None
     preflight_error: Exception | None
+    terminal_canonicalization_error: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2656,8 +2684,6 @@ class _PlannerFeedbackError(TypedDict):
     coalesce_union_type: NotRequired[CoalesceUnionTypeDetailDict]
     schema_violations: NotRequired[list[_SchemaViolation]]
     schema_violations_withheld: NotRequired[int]
-    error_category: NotRequired[str]
-    validation_errors: NotRequired[list[CanonicalValidationDiagnostic]]
 
 
 class _PlannerValidationFeedback(TypedDict):
@@ -2677,11 +2703,6 @@ class _PlannerFeedbackWire(TypedDict):
 class _SchemaFeedback:
     violations: tuple[_SchemaViolation, ...]
     violations_withheld: int
-
-
-@dataclass(frozen=True, slots=True)
-class _ArgumentFeedback:
-    error: ToolArgumentError
 
 
 @dataclass(frozen=True, slots=True)
@@ -2724,7 +2745,7 @@ def _route_feedback_facts(facts: RouteDestinationFactDict, allowed_keys: frozens
     return projected
 
 
-def _compile_planner_feedback(feedback: _SchemaFeedback | _ArgumentFeedback | _CandidateFeedback) -> _PlannerFeedbackWire:
+def _compile_planner_feedback(feedback: _SchemaFeedback | _CandidateFeedback) -> _PlannerFeedbackWire:
     """Compile exactly one owned operation; no mapping/shape fallback exists."""
     if type(feedback) is _SchemaFeedback:
         entry: _PlannerFeedbackError = {
@@ -2738,8 +2759,6 @@ def _compile_planner_feedback(feedback: _SchemaFeedback | _ArgumentFeedback | _C
             if feedback.violations_withheld:
                 entry["schema_violations_withheld"] = feedback.violations_withheld
         return {"success": False, "validation": {"is_valid": False, "errors": [entry]}}
-    if type(feedback) is _ArgumentFeedback:
-        return {"success": False, "validation": {"is_valid": False, "errors": [_allowlisted_argument_error_entry(feedback.error)]}}
     if type(feedback) is _CandidateFeedback:
         return _compile_candidate_feedback(feedback)
     raise AuditIntegrityError("Unknown planner feedback operation")
@@ -2899,45 +2918,6 @@ def _validate_terminal_payload(payload: dict[str, Any]) -> _PlannerFeedbackWire 
     return None
 
 
-def _allowlisted_argument_error_entry(error: ToolArgumentError) -> _PlannerFeedbackError:
-    """Project a semantic argument failure without its message or input."""
-    entry: _PlannerFeedbackError = {
-        "component": error.argument,
-        "severity": "high",
-        "error_code": error.code or "argument_error",
-        "error_class": "ToolArgumentError",
-        "error_category": error.category.value,
-    }
-    violations = canonicalize_schema_violations(error.schema_violations)
-    if violations is not None:
-        entry["validation_errors"] = violations
-    return entry
-
-
-def _allowlisted_argument_feedback(error: ToolArgumentError) -> _PlannerFeedbackWire:
-    """The whole tool-message content for an argument rejection on the repair loop.
-
-    This is a tool message the planner reads on its own, with no envelope
-    around it, so ``success`` and ``validation`` here are the message's own
-    top-level fields — the same shape ``_canonical_schema_feedback`` and the
-    other terminal-rejection builders use on that surface, not a ``data``
-    payload beside an envelope that already carries both. The discovery arm
-    uses the immutable ``argument_error_response`` carrier.
-    """
-    return _compile_planner_feedback(_ArgumentFeedback(error))
-
-
-@dataclass(frozen=True, slots=True)
-class _PlannerArgumentRejection:
-    result: ToolResult
-    response: AdmittedResponse
-    repair_message: str | None = None
-
-
-class _PlannerArgumentRejectionPayload(ToolResultPayload):
-    message: NotRequired[str]
-
-
 def _project_planner_plugin_contract(data: object) -> tuple[PlannerPluginContract | None, bool]:
     """Parse unowned schema data into one owned planner contract outcome."""
     if type(data) is not PluginSchemaInfo:
@@ -2962,20 +2942,14 @@ def _project_discovery_plugin_contract(result: AdmittedDiscoveryResult) -> tuple
 def _serialize_provider_discovery_result(
     *,
     call: _ParsedToolCall,
-    result: ToolResult | AdmittedDiscoveryResult | _PlannerArgumentRejection,
+    result: ToolResult | AdmittedDiscoveryResult | ArgumentErrorResponse,
     variant_sink: list[ToolResultVariant] | None = None,
 ) -> str:
     """Serialize admitted discovery data for the ordinary planner."""
-    if isinstance(result, _PlannerArgumentRejection):
+    if isinstance(result, ArgumentErrorResponse):
         if variant_sink is not None:
             variant_sink.append(ToolResultVariant.ARGUMENT_ERROR)
-        argument_payload = result.response.to_wire()
-        assert isinstance(argument_payload, dict)
-        envelope = replace(result.result, data=argument_payload).to_dict()
-        if result.repair_message is None:
-            return json.dumps(envelope)
-        payload: _PlannerArgumentRejectionPayload = {**envelope, "message": result.repair_message}
-        return json.dumps(payload)
+        return json.dumps(result.to_wire())
     admitted = result if isinstance(result, AdmittedDiscoveryResult) else admit_discovery_result(call.name, result)
     if variant_sink is not None:
         variant_sink.append(ToolResultVariant.COMPLETED)
@@ -4087,14 +4061,23 @@ async def _plan_pipeline_inner(
         def begin_response_attempt(
             call_to_bind: ComposerLLMCall,
             parsed_calls: tuple[_ParsedToolCall, ...] = (),
-        ) -> None:
+        ) -> str | None:
             planner_call_ordinal = call_to_bind.planner_call_ordinal
+            terminal_canonicalization_error = None
             for parsed_call in parsed_calls:
                 if parsed_call.name == _TERMINAL_TOOL_NAME:
                     private_arguments = deep_thaw(parsed_call.arguments)
-                    private_authority = dict(private_arguments)
-                    if type(private_arguments.get("pipeline")) is dict:
-                        private_authority["pipeline"] = project_composer_authority_payload(private_arguments["pipeline"])
+                    try:
+                        arguments_canonical = canonical_json(private_arguments)
+                    except rfc8785.CanonicalizationError as exc:
+                        terminal_canonicalization_error = type(exc).__name__
+                        arguments_canonical = canonical_json(build_canonicalization_sentinel(exc, private_arguments))
+                        authority_canonical = None
+                    else:
+                        private_authority = dict(private_arguments)
+                        if type(private_arguments.get("pipeline")) is dict:
+                            private_authority["pipeline"] = project_composer_authority_payload(private_arguments["pipeline"])
+                        authority_canonical = canonical_json(private_authority)
                     recorder.record_private_candidate(
                         PrivatePlannerCandidate(
                             evidence_id=diagnostic_evidence_identity(
@@ -4102,9 +4085,10 @@ async def _plan_pipeline_inner(
                             ),
                             tool_call_id=_project_candidate_tool_call_id(parsed_call.call_id),
                             tool_name=parsed_call.name,
-                            arguments_canonical=canonical_json(private_arguments),
-                            authority_arguments_canonical=canonical_json(private_authority),
+                            arguments_canonical=arguments_canonical,
+                            authority_arguments_canonical=authority_canonical,
                             raw_arguments=parsed_call.raw_arguments,
+                            canonicalization_error_class=terminal_canonicalization_error,
                         )
                     )
             if planner_call_ordinal is None:
@@ -4133,6 +4117,7 @@ async def _plan_pipeline_inner(
                 requested_information=requested_information,
                 candidate_shape_hash=candidate_shape_hash,
             )
+            return terminal_canonicalization_error
 
         for attempt in range(1, model_config.max_api_attempts + 1):
             if total_calls >= budget_policy.max_total_provider_calls:
@@ -4614,7 +4599,7 @@ async def _plan_pipeline_inner(
                     record_response_call(call, protocol_refusal.code)
                 else:
                     record_response_with_transcript(call, None)
-                begin_response_attempt(call, calls)
+                terminal_canonicalization_error = begin_response_attempt(call, calls)
             return _PlannerModelReply(
                 message=message,
                 calls=calls,
@@ -4623,6 +4608,7 @@ async def _plan_pipeline_inner(
                 recovery_intent=recovery_intent,
                 protocol_refusal=protocol_refusal,
                 preflight_error=preflight_error,
+                terminal_canonicalization_error=terminal_canonicalization_error,
             )
         raise AssertionError("provider attempt loop exited without return or exception")
 
@@ -4750,7 +4736,7 @@ async def _plan_pipeline_inner(
         provider_message: AssistantMessage,
         parsed_calls: tuple[_ParsedToolCall, ...],
         terminal_call: _ParsedToolCall,
-        feedback: _PlannerFeedbackWire,
+        feedback: _PlannerFeedbackWire | ArgumentErrorResponse,
         thinking_blocks: object,
     ) -> None:
         # A rejected terminal proposal was evaluated and its safe result is
@@ -4758,6 +4744,17 @@ async def _plan_pipeline_inner(
         # that allowlisted result. This closes the tool protocol without
         # projecting any candidate-finalizer authority back to the advisor.
         messages.append(_assistant_tool_calls_message(provider_message, parsed_calls, thinking_blocks=thinking_blocks))
+        if isinstance(feedback, ArgumentErrorResponse):
+            content = json.dumps(feedback.to_wire())
+            messages.append(
+                ToolResultMessage(
+                    terminal_call.call_id,
+                    content,
+                    json_content_parts(content),
+                    ToolResultOrigin(terminal_call.name, ToolResultVariant.ARGUMENT_ERROR),
+                )
+            )
+            return
         messages.append(
             ToolResultMessage(
                 terminal_call.call_id,
@@ -5048,12 +5045,14 @@ async def _plan_pipeline_inner(
             recorder.settle_private_candidate(
                 candidate_evidence_id, disposition=PrivateCandidateWithoutResult(PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED)
             )
-            terminal_feedback: _PlannerFeedbackWire | None = None
+            terminal_feedback: _PlannerFeedbackWire | ArgumentErrorResponse | None = None
             # Only fingerprinted feedback kinds can repeat; schema feedback
             # carries no rejection identity to compare.
             repeated_terminal_fingerprint = False
             pipeline: dict[str, Any] | None = None
-            if "pipeline" not in call.arguments or set(call.arguments) != {"pipeline"}:
+            if reply.terminal_canonicalization_error is not None:
+                terminal_feedback = ArgumentErrorResponse(_canonicalization_refusal(call.name, reply.terminal_canonicalization_error))
+            elif "pipeline" not in call.arguments or set(call.arguments) != {"pipeline"}:
                 terminal_feedback = _canonical_schema_feedback()
             else:
                 try:
@@ -5097,15 +5096,19 @@ async def _plan_pipeline_inner(
                     seen_rejection_fingerprints.add(missing_source_fingerprint)
                     terminal_feedback = _allowlisted_candidate_feedback(missing_source, repeated_fingerprint=repeated_terminal_fingerprint)
             if terminal_feedback is not None:
-                recorder.settle_private_candidate(
-                    candidate_evidence_id,
-                    disposition=PrivateCandidateWithResult(PrivateCandidateStatus.REJECTED, canonical_json(terminal_feedback)),
-                )
-                last_rejection_codes = _feedback_error_codes(terminal_feedback)
+                if isinstance(terminal_feedback, ArgumentErrorResponse):
+                    outcome = ComposerPlannerAttemptOutcome.ARG_ERROR
+                    disposition = PrivateCandidateWithResult(PrivateCandidateStatus.ARG_ERROR, canonical_json(terminal_feedback.to_wire()))
+                    last_rejection_codes = ("argument_canonicalization_failed",)
+                else:
+                    outcome = ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED
+                    disposition = PrivateCandidateWithResult(PrivateCandidateStatus.REJECTED, canonical_json(terminal_feedback))
+                    last_rejection_codes = _feedback_error_codes(terminal_feedback)
+                recorder.settle_private_candidate(candidate_evidence_id, disposition=disposition)
                 if is_hatch_turn:
                     trail.finish_attempt(
                         ComposerPlannerAttemptPhase.HATCH,
-                        ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
+                        outcome,
                         codes=last_rejection_codes,
                         led_to=ComposerPlannerAttemptLedTo.TERMINAL,
                         repeated_fingerprint=repeated_terminal_fingerprint,
@@ -5117,7 +5120,7 @@ async def _plan_pipeline_inner(
                     if _hatch_available():
                         trail.finish_attempt(
                             attempt_phase,
-                            ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
+                            outcome,
                             codes=last_rejection_codes,
                             planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
                             led_to=ComposerPlannerAttemptLedTo.HATCH,
@@ -5134,7 +5137,7 @@ async def _plan_pipeline_inner(
                         continue
                     trail.finish_attempt(
                         attempt_phase,
-                        ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
+                        outcome,
                         codes=last_rejection_codes,
                         planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
                         led_to=ComposerPlannerAttemptLedTo.TERMINAL,
@@ -5143,19 +5146,17 @@ async def _plan_pipeline_inner(
                     raise _rejection_exhausted() from None
                 trail.finish_attempt(
                     attempt_phase,
-                    ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
+                    outcome,
                     codes=last_rejection_codes,
                     led_to=ComposerPlannerAttemptLedTo.REPAIR,
                     repeated_fingerprint=repeated_terminal_fingerprint,
                 )
-                messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
-                messages.append(
-                    ToolResultMessage(
-                        call.call_id,
-                        canonical_json(terminal_feedback),
-                        _feedback_content_parts(terminal_feedback),
-                        ToolResultOrigin(call.name, ToolResultVariant.TERMINAL_FEEDBACK),
-                    )
+                _retain_terminal_rejection(
+                    provider_message=message,
+                    parsed_calls=calls,
+                    thinking_blocks=audited_call.thinking_blocks,
+                    terminal_call=call,
+                    feedback=terminal_feedback,
                 )
                 continue
             assert pipeline is not None
@@ -5212,13 +5213,12 @@ async def _plan_pipeline_inner(
                     provider=effective_provider,
                 )
             except ToolArgumentError as exc:
+                argument_feedback = argument_error_response(exc, call.name)
                 recorder.settle_private_candidate(
                     candidate_evidence_id,
-                    disposition=PrivateCandidateWithResult(
-                        PrivateCandidateStatus.ARG_ERROR, canonical_json(_allowlisted_argument_feedback(exc))
-                    ),
+                    disposition=PrivateCandidateWithResult(PrivateCandidateStatus.ARG_ERROR, canonical_json(argument_feedback.to_wire())),
                 )
-                last_rejection_codes = (exc.category.value,)
+                last_rejection_codes = (exc.code,)
                 if is_hatch_turn:
                     trail.finish_attempt(
                         ComposerPlannerAttemptPhase.HATCH,
@@ -5238,7 +5238,6 @@ async def _plan_pipeline_inner(
                             planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
                             led_to=ComposerPlannerAttemptLedTo.HATCH,
                         )
-                        argument_feedback = _allowlisted_argument_feedback(exc)
                         _retain_terminal_rejection(
                             provider_message=message,
                             parsed_calls=calls,
@@ -5262,22 +5261,12 @@ async def _plan_pipeline_inner(
                     codes=last_rejection_codes,
                     led_to=ComposerPlannerAttemptLedTo.REPAIR,
                 )
-                messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
-                argument_feedback_json = canonical_json(_allowlisted_argument_feedback(exc))
-                messages.append(
-                    ToolResultMessage(
-                        call.call_id,
-                        argument_feedback_json,
-                        origin=ToolResultOrigin(call.name, ToolResultVariant.TERMINAL_FEEDBACK),
-                        content_parts=json_content_parts(
-                            argument_feedback_json,
-                            ensure_ascii=False,
-                            sort_keys=True,
-                            separators=(",", ":"),
-                            encoder=_primitive_canonical_json,
-                            decoder=canonical_json_loads,
-                        ),
-                    )
+                _retain_terminal_rejection(
+                    provider_message=message,
+                    parsed_calls=calls,
+                    thinking_blocks=audited_call.thinking_blocks,
+                    terminal_call=call,
+                    feedback=argument_feedback,
                 )
                 continue
             except _PipelineCandidateRejected as exc:
@@ -5448,8 +5437,8 @@ async def _plan_pipeline_inner(
             wire_dialect: ToolContractDialect = (
                 model_config.escape_hatch_tool_contract_dialect if is_hatch_turn else model_config.tool_contract_dialect
             ),
-        ) -> tuple[_ParsedToolCall, AdmittedDiscoveryResult | _PlannerArgumentRejection, bool]:
-            dispatch = begin_dispatch(
+        ) -> tuple[_ParsedToolCall, AdmittedDiscoveryResult | ArgumentErrorResponse, str]:
+            dispatch, canonicalization_failed = begin_dispatch_or_arg_error(
                 call.call_id,
                 call.name,
                 {"_invalid_wire_arguments": True, "field_count": len(call.arguments)} if call.wire_error is not None else call.arguments,
@@ -5458,6 +5447,19 @@ async def _plan_pipeline_inner(
                 strict_sent=call.strict_sent,
                 wire_conformant=call.wire_conformant,
             )
+            if canonicalization_failed is not None:
+                error_class = type(canonicalization_failed).__name__
+                payload = _canonicalization_refusal(call.name, error_class)
+                recorder.record(
+                    finish_arg_error(
+                        dispatch,
+                        error_class=error_class,
+                        error_category=ToolArgumentErrorCategory.CANONICALIZATION,
+                        error_message=error_class,
+                        error_payload=payload,
+                    )
+                )
+                return call, ArgumentErrorResponse(payload), _rejected_argument_retry_hash(call)
 
             async def execute_discovery(call_to_execute: _ParsedToolCall = call) -> _AuditedDiscoveryResult:
                 if call_to_execute.wire_error is not None:
@@ -5485,48 +5487,29 @@ async def _plan_pipeline_inner(
                 admitted = admit_discovery_result(call_to_execute.name, result)
                 return _AuditedDiscoveryResult(result, admitted)
 
+            rejection: ArgumentErrorResponse | None = None
+
+            def capture_rejection(exc: ToolArgumentError) -> dict[str, JsonValue]:
+                nonlocal rejection
+                wire_tool = _WIRE_TOOL_DEFS[wire_dialect][call.name] if call.wire_error is not None else None
+                rejection = argument_error_response(exc, call.name, wire_tool=wire_tool)
+                return rejection.to_wire()
+
             try:
                 audited = await dispatch_with_audit(
                     recorder=recorder,
                     audit=dispatch,
                     do_dispatch=execute_discovery,
                     version_after_provider=lambda carrier: carrier.result.updated_state.version,
-                    arg_error_payload_factory=lambda exc: {
-                        "error_class": type(exc).__name__,
-                        "error_code": exc.category.value,
-                    },
+                    arg_error_payload_factory=capture_rejection,
                 )
-            except ToolArgumentError as exc:
-                # A malformed discovery argument (e.g. the model guessing
-                # plugin_type='node') is recoverable, exactly as the terminal
-                # ARG_ERROR path is: dispatch_with_audit already recorded the
-                # ARG_ERROR audit before re-raising, so feed the allowlisted
-                # projection back as this call's tool result and let the model
-                # repair next turn. Raising here would crash the whole request
-                # as a non-PipelinePlannerError 500 with no disposition.
-                #
-                # The payload is the ``data`` projection, not the whole-message
-                # one: this arm has an envelope, whose ``success`` says the call
-                # failed and whose ``validation`` is the STATE's — a second
-                # ``validation`` under ``data`` carrying the argument rejection
-                # instead would be a homonym, and a ``success`` there a twin
-                # (SYS-R3-1). Built inline so there is no local to re-shape.
-                return (
-                    call,
-                    _PlannerArgumentRejection(
-                        ToolResult(
-                            success=False,
-                            updated_state=current_state,
-                            validation=current_state.validate(),
-                            affected_nodes=(),
-                        ),
-                        argument_error_response(exc),
-                        wire_argument_repair_message(_WIRE_TOOL_DEFS[wire_dialect][call.name]) if call.wire_error is not None else None,
-                    ),
-                    False,
-                )
+            except ToolArgumentError:
+                # Only a refusal captured by the audit callback earns a repair turn.
+                if rejection is None:
+                    raise
+                return call, rejection, _rejected_argument_retry_hash(call) if call.wire_error is not None else dispatch.arguments_hash
             carrier = cast(_AuditedDiscoveryResult, audited.result)
-            return call, carrier.admitted, True
+            return call, carrier.admitted, dispatch.arguments_hash
 
         discovery_tasks = [asyncio.create_task(execute_one_discovery(call)) for call in calls]
         try:
@@ -5565,8 +5548,7 @@ async def _plan_pipeline_inner(
         discovery_results = iter(task.result() for task in discovery_tasks)
         new_information: list[ComposerPlannerInformationClass] = []
         for call in calls:
-            result_call, discovery_result, information_resolved = next(discovery_results)
-            result = discovery_result.result
+            result_call, discovery_result, retry_hash = next(discovery_results)
             if result_call is not call:
                 raise AuditIntegrityError("planner discovery result order diverged from admitted calls")
             result_variants: list[ToolResultVariant] = []
@@ -5631,8 +5613,8 @@ async def _plan_pipeline_inner(
                     else json_content_parts(serialized_result),
                 )
             )
-            information_available = result.success
-            if call.name == "get_plugin_schema" and result.success:
+            information_available = isinstance(discovery_result, AdmittedDiscoveryResult) and discovery_result.result.success
+            if call.name == "get_plugin_schema" and information_available:
                 assert isinstance(discovery_result, AdmittedDiscoveryResult)
                 pending_schema_loaded.append((str(call.arguments["plugin_type"]), str(call.arguments["name"])))
                 contract, projection_available = _project_discovery_plugin_contract(discovery_result)
@@ -5643,14 +5625,13 @@ async def _plan_pipeline_inner(
                     candidate_contracts = [*selected_schema_contracts, contract_payload]
                     if len(canonical_json(candidate_contracts).encode("utf-8")) <= _SELECTED_SCHEMA_CONTRACTS_BUDGET_BYTES:
                         selected_schema_contracts.append(contract_payload)
-            if information_resolved:
+            if isinstance(discovery_result, AdmittedDiscoveryResult):
                 # A non-argument outcome breaks the rejection sequence. In
                 # particular, a successful sibling in this authored batch
                 # prevents an earlier rejection from poisoning its retry.
                 argument_retry.record_success()
                 last_argument_failure = None
                 consecutive_argument_failures = 0
-                assert isinstance(discovery_result, AdmittedDiscoveryResult)
                 # The attempt records the requested keys this result resolved,
                 # not every key the call asked for: a capped file listing
                 # resolves nothing.
@@ -5662,7 +5643,7 @@ async def _plan_pipeline_inner(
                 if information_available:
                     new_information.extend(_planner_information_classes(newly_covered_keys))
             else:
-                failure = (call.name, stable_hash(call.arguments))
+                failure = (call.name, retry_hash)
                 consecutive_argument_failures = consecutive_argument_failures + 1 if failure == last_argument_failure else 1
                 last_argument_failure = failure
                 argument_retry.record_failure(*failure)
@@ -5677,7 +5658,7 @@ async def _plan_pipeline_inner(
                 # unavailable as covered, so the corrected retry of the same
                 # key would be refused as DISCOVERY_NO_GAIN.
                 pending_information.difference_update(set(information_keys[call.call_id]) - declared_pending_information)
-            await emit_progress(lifecycle.progress, tool_completed_progress_event(call.name, result.success))
+            await emit_progress(lifecycle.progress, tool_completed_progress_event(call.name, information_available))
         if next(discovery_results, None) is not None:
             raise AuditIntegrityError("planner discovery produced an unowned result")
         if consecutive_argument_failures >= _MAX_CONSECUTIVE_ARGUMENT_REJECTIONS:

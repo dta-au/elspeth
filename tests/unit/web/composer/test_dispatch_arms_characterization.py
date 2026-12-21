@@ -77,8 +77,7 @@ Arms characterised here (all in ``tool_batch.py``):
   #2  — non-dict arguments, valid JSON, canonicalization succeeds →
         ToolArgumentError / wire_not_object (``ARG_ERROR pre-dispatch site (2/3)``)
   #4  — discovery cache-hit (``cache_hit=True`` branch; second identical cacheable call)
-  #5  — required-paths missing → ToolArgumentError / missing_required_path
-        (``ARG_ERROR pre-dispatch site (3/3)``)
+  #5  — missing required fields → ToolArgumentError / schema_shape
   #7  — advisor disabled (defense-in-depth arm)
   #8  — advisor budget exhausted (``Advisor budget exhausted`` arm)
   #9  — advisor arg-error (``_validate_advisor_arguments`` rejects) →
@@ -405,44 +404,24 @@ async def test_arm_required_paths_missing_records_arg_error(
     fake_composer_service: ComposerServiceImpl,
     result_session_id: str,
 ) -> None:
-    """Arm #5: required paths missing → ARG_ERROR, ToolArgumentError / missing_required_path.
-
-    tool_batch.py — ARG_ERROR pre-dispatch site (3/3).
-    ``set_source`` declares required: ["plugin", "on_success", "options",
-    "on_validation_failure"] in its JSON schema.  Passing ``{}`` means all
-    four are missing.  The loop records ``finish_arg_error`` with
-    the ``ToolArgumentError`` it builds and category
-    ``missing_required_path`` before entering the handler (S0 pin move: the
-    site used to write ``"MissingRequiredPaths"``, a class that does not exist).
-
-    Empirically verified: ``_TOOL_REQUIRED_PATHS["set_source"]`` is non-empty
-    (auto-computed from the tool declaration's json_schema; the
-    ``sources.py:375`` comment about the "deleted entry" refers to a prior
-    hand-maintained dict, not the current auto-computed index).  Running:
-        ``_TOOL_REQUIRED_PATHS.get("set_source")`` returns 4 compiled paths.
-    So ``{}`` hits the required-paths arm, not the Pydantic handler.
-
-    Pinning: exactly 1 invocation, ARG_ERROR status, and the outcome carries
-    category ``missing_required_path`` (not the ``model_validation`` category
-    the Pydantic handler would produce on fallthrough).
-    """
+    """Missing fields produce one schema refusal in declaration order before model admission."""
     llm = _raw_tool_call_llm(name="set_source", raw_arguments=json.dumps({}))
     result = await fake_composer_service._run_one_turn_for_test(llm=llm, session_id=result_session_id)
 
-    assert len(result.tool_invocations) == 1, (
-        f"Expected exactly 1 invocation (one missing-required-paths tool call), got {len(result.tool_invocations)}"
-    )
-    statuses = [inv.status for inv in result.tool_invocations]
-    assert ComposerToolStatus.ARG_ERROR in statuses, (
-        f"ARG_ERROR not in recorded statuses {statuses!r}; audit trail did not record the missing-paths failure"
-    )
+    (invocation,) = result.tool_invocations
+    assert invocation.status is ComposerToolStatus.ARG_ERROR
+    assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert invocation.version_after is None
+    assert json.loads(invocation.result_canonical) == {
+        "success": False,
+        "error_code": "schema_validation",
+        "error": "Tool 'set_source' arguments do not match the declared schema.",
+        "validation_errors": [
+            {"loc": [name], "msg": "Required value is missing", "type": "missing"} for name in ("plugin", "on_success", "options")
+        ],
+    }
     outcomes = [(o.error_class, o.error_category) for o in result.tool_outcomes]
-    assert outcomes == [("ToolArgumentError", ToolArgumentErrorCategory.MISSING_REQUIRED_PATH)], (
-        f"Unexpected outcome classification {outcomes!r}. "
-        "Either the required-paths arm was not reached (set_source not in _TOOL_REQUIRED_PATHS) "
-        "or the classification changed — inspect tool_batch.py "
-        "(ARG_ERROR pre-dispatch site 3/3)."
-    )
+    assert outcomes == [("ToolArgumentError", ToolArgumentErrorCategory.SCHEMA_SHAPE)]
 
 
 # ---------------------------------------------------------------------------

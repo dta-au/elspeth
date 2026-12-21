@@ -287,6 +287,7 @@ def test_real_schema_fields_remain_distinguishable_in_payload() -> None:
         )
     except ValidationError as cause:
         arg_err = ToolArgumentError(
+            code="semantic_rule",
             argument="set_source arguments",
             expected="object conforming to SetSourceArgumentsModel",
             actual_type=type(cause).__name__,
@@ -346,7 +347,7 @@ def test_oversized_validation_error_set_uses_fixed_truncated_diagnostic() -> Non
 def test_arg_error_payload_factory_threads_validation_errors() -> None:
     """``arg_error_payload`` includes ``validation_errors`` when ``__cause__`` is Pydantic."""
     cause = _make_int_parsing_error()
-    arg_err = ToolArgumentError(argument="x", expected="an integer", actual_type="str")
+    arg_err = ToolArgumentError(argument="x", expected="an integer", actual_type="str", code="semantic_rule")
     arg_err.__cause__ = cause
     payload = arg_error_payload(arg_err, "set_metadata")
     assert "error" in payload
@@ -364,12 +365,12 @@ def test_arg_error_payload_factory_omits_validation_errors_for_non_pydantic_caus
     Recording ``validation_errors: []`` (or ``validation_errors: None``)
     has no audit value — the absence of the key is the signal.
     """
-    arg_err = ToolArgumentError(argument="x", expected="an integer", actual_type="str")
+    arg_err = ToolArgumentError(argument="x", expected="an integer", actual_type="str", code="semantic_rule")
     arg_err.__cause__ = ValueError("not pydantic")
     payload = arg_error_payload(arg_err, "set_metadata")
     assert "validation_errors" not in payload
 
-    arg_err_no_cause = ToolArgumentError(argument="y", expected="a string", actual_type="int")
+    arg_err_no_cause = ToolArgumentError(argument="y", expected="a string", actual_type="int", code="semantic_rule")
     payload_no_cause = arg_error_payload(arg_err_no_cause, "set_metadata")
     assert "validation_errors" not in payload_no_cause
 
@@ -380,7 +381,7 @@ def test_arg_error_payload_factory_strips_leak_vectors_end_to_end() -> None:
     # Confirm the rejected value lives on the cause's errors() output.
     raw_errors = cause.errors()
     assert raw_errors[0]["input"] == "not-an-int"
-    arg_err = ToolArgumentError(argument="x", expected="an integer", actual_type="str")
+    arg_err = ToolArgumentError(argument="x", expected="an integer", actual_type="str", code="semantic_rule")
     arg_err.__cause__ = cause
     payload = arg_error_payload(arg_err, "set_metadata")
     # Walk the payload exhaustively for the rejected value.
@@ -392,7 +393,7 @@ def test_arg_error_payload_factory_strips_leak_vectors_end_to_end() -> None:
 
 def test_arg_error_payload_factory_strips_hostile_pydantic_loc_and_message() -> None:
     """The HTTP/prompt/audit-relevant JSON payload contains only closed diagnostics."""
-    arg_err = ToolArgumentError(argument="content", expected="a string", actual_type="str")
+    arg_err = ToolArgumentError(argument="content", expected="a string", actual_type="str", code="semantic_rule")
     arg_err.__cause__ = _make_hostile_validation_error()
 
     serialized = json.dumps(arg_error_payload(arg_err, "set_metadata"), sort_keys=True)
@@ -401,7 +402,7 @@ def test_arg_error_payload_factory_strips_hostile_pydantic_loc_and_message() -> 
 
 
 @pytest.mark.asyncio
-async def test_promoted_handler_pydantic_rejection_preserves_parent_outputs(
+async def test_blank_metadata_name_has_coded_wire_and_audit_outputs(
     fake_composer_service: ComposerServiceImpl, result_session_id: str
 ) -> None:
     # A whitespace-only name passes the declared schema before the handler's model rejects it.
@@ -415,17 +416,16 @@ async def test_promoted_handler_pydantic_rejection_preserves_parent_outputs(
 
     assert audited["validation_errors"] == [{"loc": ["patch", "name"], "msg": "Value is invalid", "type": "invalid_value"}]
     assert "repair_instruction" not in audited
-    release_error = (
-        "Tool 'set_metadata' failed: 'set_metadata arguments' must be object conforming to _SetMetadataArgumentsModel, got ValidationError"
-    )
+    error = "Tool 'set_metadata' requires a nonblank patch.name."
     assert content == (
-        f'{{"error": "{release_error}", '
+        f'{{"success": false, "error_code": "invalid_metadata_name", "error": "{error}", '
         '"validation_errors": [{"loc": ["patch", "name"], "msg": "Value is invalid", "type": "invalid_value"}]}'
     )
     assert invocation.result_canonical == (
-        f'{{"error":"{release_error}","validation_errors":[{{"loc":["patch","name"],"msg":"Value is invalid","type":"invalid_value"}}]}}'
+        f'{{"error":"{error}","error_code":"invalid_metadata_name","success":false,'
+        '"validation_errors":[{"loc":["patch","name"],"msg":"Value is invalid","type":"invalid_value"}]}'
     )
-    assert invocation.result_hash == "7845e40be0787e1ef70dc7220cf16214db814e5efbfc5a6ab17f8827c330b526"
+    assert invocation.result_hash == "8c2be38413a1e5e7ef45b8862b1020ed9417016d37221ac3106c9125d7bcbcf2"
     assert invocation.error_category is ToolArgumentErrorCategory.MODEL_VALIDATION
     assert invocation.version_after is None
     assert json.dumps(rejected_name)[1:-1] not in content

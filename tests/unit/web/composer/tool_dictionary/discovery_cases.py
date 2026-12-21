@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.protocol import SchemaViolation, SchemaViolationCode, ToolArgumentError
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Reach, SurfaceCapability, SurfaceKey, eligibility_for
@@ -119,7 +119,12 @@ def assert_discovery_meaning(runs: tuple[DirectExecution, ...]) -> None:
             assert error.code == "discovery_only" and error.category is ToolArgumentErrorCategory.DISCOVERY_ONLY
             return
         assert error.code == "schema_validation" and error.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
-        assert error.schema_violations == (_VIOLATIONS[case],)
+        expected = (
+            SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=True)
+            if case == "extra" and name == "get_expression_grammar"
+            else _VIOLATIONS[case]
+        )
+        assert error.schema_violations == (expected,)
     else:
         assert_direct_meaning(first)
         if case != "missing":

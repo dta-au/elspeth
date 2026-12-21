@@ -2,13 +2,12 @@
 
 The closed-root S gate (``tools/_dispatch.py``) builds one
 :class:`SchemaViolation` per jsonschema error and carries them on the raised
-:class:`ToolArgumentError` on every path. Only the compose loop renders them:
+:class:`ToolArgumentError` on every path. Across Web, planner and MCP,
 ``arg_error_payload`` emits them as ``validation_errors`` (loc + closed code +
 fixed message), the same shape the pydantic canonicaliser emits. A loc names
 only schema-declared properties (or the generic ``field``/``item``/``index``
 tokens), so the model-authored key of an ``additionalProperties`` failure is
-never echoed (plan C10). MCP text and the planner's discovery
-``argument_error`` body stay byte-equal to the base (D19, ruling 9).
+never echoed (plan C10).
 
 Plan: ``docs/plans/2026-09-23-composer-strict-tool-contracts-s1.md`` T9.
 """
@@ -17,6 +16,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast, get_type_hints
 from unittest.mock import AsyncMock, patch
@@ -31,6 +31,8 @@ from elspeth.contracts.composer_audit import (
     CanonicalValidationDiagnostic,
     ComposerToolInvocation,
     ComposerToolStatus,
+    SchemaViolation,
+    SchemaViolationCode,
     ToolArgumentErrorCategory,
 )
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
@@ -40,7 +42,7 @@ from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorGateBlocked
 from elspeth.web.composer.audit import VALIDATION_ERROR_MESSAGES, canonicalize_schema_violations
-from elspeth.web.composer.protocol import SchemaViolation, SchemaViolationCode, ToolArgumentError
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.provider_discovery_response import argument_error_response
 from elspeth.web.composer.service import ComposeLoopTestResult, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
@@ -95,7 +97,7 @@ def test_other_review_field_bounds_do_not_suggest_draft_omission():
 
 
 def test_review_repair_payload_retains_arbitrary_text_privacy():
-    error = ToolArgumentError(argument="llm_draft", expected="PRIVATE_EXPECTATION", actual_type="PRIVATE_ARGUMENT")
+    error = ToolArgumentError(argument="llm_draft", expected="PRIVATE_EXPECTATION", actual_type="PRIVATE_ARGUMENT", code="semantic_rule")
     error.__cause__ = ValueError("PRIVATE_DOCUMENT_CAUSE")
     encoded = json.dumps(arg_error_payload(error, "request_interpretation_review"))
     assert "PRIVATE_" not in encoded
@@ -110,6 +112,7 @@ _MSG_MISSING = "Required value is missing"
 _MSG_TYPE = "Value has invalid type"
 _MSG_CHOICE = "Value is not an allowed choice"
 _MSG_INVALID = "Validation failed"
+_MSG_INVALID_VALUE = "Value is invalid"
 
 
 class _RecordingComposeLLM(_FakeComposeLLM):
@@ -198,6 +201,8 @@ async def _compose_arg_error(
     assert type(content) is str
     # The model reads exactly what the audit row records.
     assert json.loads(content) == audited
+    assert audited["success"] is False
+    assert invocation.result_hash == sha256(invocation.result_canonical.encode()).hexdigest()
     return audited, content, invocation
 
 
@@ -208,15 +213,13 @@ async def _compose_arg_error(
 
 @pytest.mark.asyncio
 async def test_out_of_bounds_limit_names_the_declared_field(fake_composer_service: ComposerServiceImpl, result_session_id: str) -> None:
-    """RED premise (measured, ``t9-baseline-texts.log``): today the payload is the error text alone."""
+    """Admit only the schema-owned location and fixed bounds diagnostic."""
     audited, _, _ = await _compose_arg_error(fake_composer_service, result_session_id, name="list_models", arguments={"limit": 0})
 
     assert audited["validation_errors"] == [{"loc": ["limit"], "msg": _MSG_BOUNDS, "type": "out_of_bounds"}]
     assert "repair_instruction" not in audited
-    # The existing error text is unchanged; the signal is additive.
-    assert audited["error"] == (
-        "Tool 'list_models' failed: 'tool arguments' must be an object conforming to the declared argument schema, got invalid_schema"
-    )
+    assert audited["error_code"] == "schema_validation"
+    assert audited["error"] == "Tool 'list_models' arguments do not match the declared schema."
 
 
 @pytest.mark.asyncio
@@ -257,16 +260,16 @@ async def test_root_extra_property_repair_names_only_declared_properties(
     assert audited["repair_instruction"] == "Remove unsupported root properties. Allowed properties: limit, provider."
     # The release writes repair guidance last to the model and sorts keys for audit.
     assert content == (
-        """{"error": "Tool 'list_models' failed: 'tool arguments' must be an object conforming to the declared argument schema, """
-        """got invalid_schema", "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}], """
+        """{"success": false, "error_code": "schema_validation", """
+        """"error": "Tool 'list_models' arguments do not match the declared schema.", """
+        """"validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}], """
         """"repair_instruction": "Remove unsupported root properties. Allowed properties: limit, provider."}"""
     )
     assert invocation.result_canonical == (
-        """{"error":"Tool 'list_models' failed: 'tool arguments' must be an object conforming to the declared argument schema, """
-        """got invalid_schema","repair_instruction":"Remove unsupported root properties. Allowed properties: limit, provider.","""
+        """{"error":"Tool 'list_models' arguments do not match the declared schema.","error_code":"schema_validation","""
+        """"repair_instruction":"Remove unsupported root properties. Allowed properties: limit, provider.","success":false,"""
         """"validation_errors":[{"loc":[],"msg":"Unexpected value","type":"unexpected"}]}"""
     )
-    assert invocation.result_hash == "8a114c148d85418879cdeeccdf5ba4840aa6c982d1164649addb714f2adc481c"
     assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     assert invocation.version_after is None
     for rejected in (_KEY_CANARY, "rejected-schema-value"):
@@ -292,6 +295,8 @@ async def test_strict_zero_argument_rejection_names_wire_marker(
     fake_composer_service._planner_dialect = ToolContractDialect.OPENAI_STRICT
     audited, content, _ = await _compose_arg_error(fake_composer_service, result_session_id, name="preview_pipeline", arguments=arguments)
 
+    assert set(audited) == {"success", "error_code", "error"}
+    assert audited["error_code"] == "invalid_wire_envelope"
     assert audited["error"] == (
         "Tool 'preview_pipeline' takes no semantic arguments. Call it with {\"_elspeth_no_arguments\": true} exactly."
     )
@@ -323,12 +328,7 @@ async def test_strict_marker_rejection_allows_repaired_tool_call_with_compositio
     ]
 
 
-# A nested ``required`` failure cannot reach the S gate through the compose
-# loop (measured, t9-red2.log): ``splice_transform.node.*`` is stopped first
-# by the required-paths pre-check (MISSING_REQUIRED_PATH), and set_pipeline's
-# ``sources.<name>.*`` by the set_pipeline candidate's pydantic model, whose
-# own canonicaliser renders it. So the next two tests drive the gate directly
-# and render through the same ``arg_error_payload`` the loop calls.
+# Exercise nested schema diagnostics directly with the shared renderer.
 
 
 def _rendered(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -393,24 +393,22 @@ async def test_diagnostic_cap_preserves_eight_violations_and_truncates_nine(
         fake_composer_service, result_session_id, name="set_source_from_blobs", arguments=arguments
     )
 
-    release_error = (
-        "Tool 'set_source_from_blobs' failed: 'tool arguments' must be an object conforming to the declared argument schema. "
-        "Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings "
-        "containing JSON., got invalid_schema"
-    )
+    release_error = "Tool 'set_source_from_blobs' arguments do not match the declared schema."
     if count == 8:
         assert audited["validation_errors"] == [{"loc": ["blob_ids", "index"], "msg": _MSG_TYPE, "type": "invalid_type"}] * 8
         feedback_diagnostics = ", ".join(['{"loc": ["blob_ids", "index"], "msg": "Value has invalid type", "type": "invalid_type"}'] * 8)
         audit_diagnostics = ",".join(['{"loc":["blob_ids","index"],"msg":"Value has invalid type","type":"invalid_type"}'] * 8)
-        result_hash = "103c16e51e0fd4ecc578d69464daac61271e31aadf4244cc5fc492293c7c44c5"
     else:
         assert audited["validation_errors"] == [{"loc": [], "msg": "Validation produced more than 8 errors", "type": "truncated"}]
         feedback_diagnostics = '{"loc": [], "msg": "Validation produced more than 8 errors", "type": "truncated"}'
         audit_diagnostics = '{"loc":[],"msg":"Validation produced more than 8 errors","type":"truncated"}'
-        result_hash = "e61a61a762326f59d21b4b8726f326368dc7f74144854ee997443f811e97516c"
-    assert content == f'{{"error": "{release_error}", "validation_errors": [{feedback_diagnostics}]}}'
-    assert invocation.result_canonical == f'{{"error":"{release_error}","validation_errors":[{audit_diagnostics}]}}'
-    assert invocation.result_hash == result_hash
+    assert content == (
+        f'{{"success": false, "error_code": "schema_validation", "error": "{release_error}", '
+        f'"validation_errors": [{feedback_diagnostics}]}}'
+    )
+    assert invocation.result_canonical == (
+        f'{{"error":"{release_error}","error_code":"schema_validation","success":false,"validation_errors":[{audit_diagnostics}]}}'
+    )
     assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     assert invocation.version_after is None
     assert canary not in invocation.result_canonical
@@ -452,7 +450,7 @@ async def test_interpretation_review_extra_key_is_unexpected_and_not_echoed(
 
 
 @pytest.mark.asyncio
-async def test_session_tool_argument_error_without_diagnostics_preserves_parent_outputs(
+async def test_session_tool_argument_error_without_diagnostics_preserves_reason(
     fake_composer_service: ComposerServiceImpl, result_session_id: str
 ) -> None:
     """A review request on a fresh session produces a plain ARG_ERROR."""
@@ -461,15 +459,14 @@ async def test_session_tool_argument_error_without_diagnostics_preserves_parent_
         fake_composer_service, result_session_id, name="request_interpretation_review", arguments=arguments
     )
 
-    assert set(audited) == {"error"}
+    assert set(audited) == {"success", "error_code", "error"}
     release_error = (
         "Tool 'request_interpretation_review' failed: 'composition_state_id' must be a persisted composition state; "
         "call set_pipeline or another state-staging tool successfully, wait for its tool result, "
         "then call request_interpretation_review, got missing current_state_id"
     )
-    assert content == f'{{"error": "{release_error}"}}'
-    assert invocation.result_canonical == f'{{"error":"{release_error}"}}'
-    assert invocation.result_hash == "30a86007825771a4d369e8f2a3d0f6000f513311939256206997acaa1f62dc2e"
+    assert content == f'{{"success": false, "error_code": "semantic_rule", "error": "{release_error}"}}'
+    assert invocation.result_canonical == f'{{"error":"{release_error}","error_code":"semantic_rule","success":false}}'
     assert invocation.error_category is ToolArgumentErrorCategory.SEMANTIC_RULE
     assert invocation.version_after is None
     assert "private-review-term" not in content
@@ -569,11 +566,18 @@ def test_caller_owned_schema_is_walked_the_same_way() -> None:
 
 
 def _carrier(violations: tuple[SchemaViolation, ...] = ()) -> ToolArgumentError:
-    return ToolArgumentError(argument="limit", expected="a valid value", actual_type="int", schema_violations=violations)
+    return ToolArgumentError(
+        argument="limit",
+        expected="a valid value",
+        actual_type="int",
+        code="schema_validation",
+        category=ToolArgumentErrorCategory.SCHEMA_BOUND,
+        schema_violations=violations,
+    )
 
 
 def test_violations_default_to_none_and_render_nothing() -> None:
-    exc = ToolArgumentError(argument="limit", expected="a valid value", actual_type="int")
+    exc = ToolArgumentError(argument="limit", expected="a valid value", actual_type="int", code="semantic_rule")
     assert exc.schema_violations == ()
     assert "validation_errors" not in arg_error_payload(exc, "list_models")
 
@@ -595,7 +599,7 @@ def test_violations_are_frozen_after_construction() -> None:
 )
 def test_carrier_rejects_anything_but_a_tuple_of_owned_violations(bad: object) -> None:
     with pytest.raises(ValueError, match="schema_violations"):
-        ToolArgumentError(argument="limit", expected="a valid value", actual_type="int", schema_violations=cast(Any, bad))
+        _carrier(cast(Any, bad))
 
 
 @pytest.mark.parametrize(
@@ -634,8 +638,9 @@ def test_a_missing_private_violations_slot_is_a_framework_bug() -> None:
         _ = exc.schema_violations
 
 
-def test_a_pydantic_cause_still_takes_precedence() -> None:
-    """The existing pydantic canonicaliser path is unchanged: a cause wins over carried violations."""
+@pytest.mark.parametrize("owned_violation", [True, False], ids=["owned-diagnostic", "pydantic-only"])
+def test_owned_diagnostics_precede_a_pydantic_cause(owned_violation: bool) -> None:
+    """The model's closed rule has priority over a less specific chained error."""
     from pydantic import BaseModel, ConfigDict
     from pydantic import ValidationError as PydanticValidationError
 
@@ -643,22 +648,32 @@ def test_a_pydantic_cause_still_takes_precedence() -> None:
         model_config = ConfigDict(strict=True)
         count: int
 
-    try:
-        _Probe.model_validate({"count": "x"})
-    except PydanticValidationError as cause:
-        exc = _carrier((SchemaViolation(loc=("limit",), code=SchemaViolationCode.OUT_OF_BOUNDS),))
-        exc.__cause__ = cause
-    payload = arg_error_payload(exc, "list_models")
-    assert payload["validation_errors"] == [{"loc": ["count"], "msg": _MSG_TYPE, "type": "invalid_type"}]
+    with pytest.raises(PydanticValidationError) as cause:
+        _Probe.model_validate({"count": "PRIVATE_REJECTED_VALUE"})
+    exc = ToolArgumentError(
+        argument="set_metadata arguments",
+        expected="a valid value",
+        actual_type="str",
+        code="invalid_metadata_name" if owned_violation else "model_validation",
+        schema_violations=(SchemaViolation(loc=("patch", "name"), code=SchemaViolationCode.INVALID_VALUE),) if owned_violation else (),
+    )
+    exc.__cause__ = cause.value
+    payload = arg_error_payload(exc, "set_metadata")
+    if owned_violation:
+        assert payload["validation_errors"] == [{"loc": ["patch", "name"], "msg": _MSG_INVALID_VALUE, "type": "invalid_value"}]
+    else:
+        assert payload["validation_errors"] == [{"loc": ["count"], "msg": _MSG_TYPE, "type": "invalid_type"}]
+    assert "PRIVATE_REJECTED_VALUE" not in json.dumps(payload)
 
 
 def test_every_violation_code_has_a_fixed_message_shared_with_the_canonicaliser() -> None:
-    # Value errors belong to the model validator. Truncation describes the rendered batch.
-    assert {code.value for code in SchemaViolationCode} == set(literal_values(CanonicalValidationCode)) - {"invalid_value", "truncated"}
+    # Only truncation describes the rendered batch rather than one specific violation.
+    assert {code.value for code in SchemaViolationCode} == set(literal_values(CanonicalValidationCode)) - {"truncated"}
     assert VALIDATION_ERROR_MESSAGES["out_of_bounds"] == _MSG_BOUNDS
     assert VALIDATION_ERROR_MESSAGES["unexpected"] == _MSG_UNEXPECTED
     assert VALIDATION_ERROR_MESSAGES["missing"] == _MSG_MISSING
     assert VALIDATION_ERROR_MESSAGES["invalid_type"] == _MSG_TYPE
+    assert VALIDATION_ERROR_MESSAGES["invalid_value"] == _MSG_INVALID_VALUE
     assert VALIDATION_ERROR_MESSAGES["invalid_choice"] == _MSG_CHOICE
     assert VALIDATION_ERROR_MESSAGES["invalid"] == _MSG_INVALID
 
@@ -679,6 +694,7 @@ def test_canonical_validation_code_annotation_and_message_table_cover_the_same_c
         (SchemaViolationCode.UNEXPECTED, _MSG_UNEXPECTED),
         (SchemaViolationCode.INVALID_CHOICE, _MSG_CHOICE),
         (SchemaViolationCode.INVALID_TYPE, _MSG_TYPE),
+        (SchemaViolationCode.INVALID_VALUE, _MSG_INVALID_VALUE),
         (SchemaViolationCode.OUT_OF_BOUNDS, _MSG_BOUNDS),
         (SchemaViolationCode.INVALID, _MSG_INVALID),
     ],
@@ -716,8 +732,7 @@ def test_schema_diagnostics_truncate_nine_violations() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Unchanged surfaces (characterization; D19, ruling 9). Literals measured on
-# the base in ``t9-baseline-texts.log``.
+# MCP and planner must preserve the same ordered schema facts.
 # ---------------------------------------------------------------------------
 
 
@@ -747,25 +762,23 @@ async def _mcp_error_text(name: str, arguments: dict[str, Any]) -> str:
     return text
 
 
-_MCP_TYPE_TEXT = (
-    "Tool error: 'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared "
-    "JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema"
-)
-_MCP_PLAIN_TEXT = "Tool error: 'tool arguments' must be an object conforming to the declared argument schema, got invalid_schema"
-
-
 @pytest.mark.parametrize(
-    ("name", "arguments", "expected"),
+    ("name", "arguments", "loc", "msg", "kind"),
     [
-        pytest.param("new_session", {"name": 123}, _MCP_TYPE_TEXT, id="session-tool-type"),
-        pytest.param("new_session", {"name": "x", _KEY_CANARY: 1}, _MCP_PLAIN_TEXT, id="session-tool-extra-key"),
-        pytest.param("list_models", {"limit": 0}, _MCP_PLAIN_TEXT, id="composer-tool-bound"),
+        pytest.param("new_session", {"name": 123}, ["name"], _MSG_TYPE, "invalid_type", id="session-tool-type"),
+        pytest.param("new_session", {"name": "x", _KEY_CANARY: 1}, [], _MSG_UNEXPECTED, "unexpected", id="session-tool-extra-key"),
+        pytest.param("list_models", {"limit": 0}, ["limit"], _MSG_BOUNDS, "out_of_bounds", id="composer-tool-bound"),
     ],
 )
 @pytest.mark.asyncio
-async def test_mcp_error_text_is_unchanged(name: str, arguments: dict[str, Any], expected: str) -> None:
-    """Characterization: MCP builds its own text and does not render violations."""
-    assert await _mcp_error_text(name, arguments) == expected
+async def test_mcp_error_text_includes_schema_facts(name: str, arguments: dict[str, Any], loc: list[str], msg: str, kind: str) -> None:
+    expected = {
+        "success": False,
+        "error_code": "schema_validation",
+        "error": f"Tool '{name}' arguments do not match the declared schema.",
+        "validation_errors": [{"loc": loc, "msg": msg, "type": kind}],
+    }
+    assert await _mcp_error_text(name, arguments) == json.dumps(expected)
 
 
 def test_planner_discovery_argument_error_preserves_closed_schema_facts() -> None:
@@ -773,9 +786,9 @@ def test_planner_discovery_argument_error_preserves_closed_schema_facts() -> Non
     with pytest.raises(ToolArgumentError) as caught:
         require_schema_valid_arguments("list_models", {"limit": 0})
     assert caught.value.schema_violations  # the exception does carry them
-    assert json.dumps(argument_error_response(caught.value).to_wire()) == (
-        '{"argument_error": {"component": "tool arguments", "severity": "high", '
-        '"error_code": "schema_validation", "error_class": "ToolArgumentError", '
-        '"error_category": "schema_shape", "validation_errors": [{"loc": ["limit"], '
-        '"msg": "Value is outside allowed bounds", "type": "out_of_bounds"}]}}'
+    assert caught.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert json.dumps(argument_error_response(caught.value, "list_models").to_wire()) == (
+        '{"success": false, "error_code": "schema_validation", '
+        '"error": "Tool \'list_models\' arguments do not match the declared schema.", '
+        '"validation_errors": [{"loc": ["limit"], "msg": "Value is outside allowed bounds", "type": "out_of_bounds"}]}'
     )

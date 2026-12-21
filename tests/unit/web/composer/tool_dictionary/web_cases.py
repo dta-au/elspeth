@@ -15,13 +15,19 @@ from uuid import UUID
 import pytest
 from sqlalchemy import func, select
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import (
+    ComposerToolInvocation,
+    ComposerToolStatus,
+    SchemaViolation,
+    SchemaViolationCode,
+    ToolArgumentErrorCategory,
+)
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer import audit, tool_batch
 from elspeth.web.composer._compose_loop_carriers import _DispatchOutcome
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
-from elspeth.web.composer.protocol import SchemaViolation, SchemaViolationCode, ToolArgumentError
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
@@ -73,8 +79,35 @@ def _instruction(name: str, strict: bool) -> str:
         if strict:
             return "Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\"_elspeth_no_arguments\": true} exactly."
         return "This tool takes no arguments. Call it with {}."
-    key = "patch" if name == "set_metadata" else "node_id"
-    return f"Remove unsupported root properties. Allowed properties: {key}."
+    assert name == "set_metadata"
+    return "Remove unsupported root properties. Allowed properties: patch."
+
+
+def _extra_refusal(name: str, strict: bool) -> dict[str, object]:
+    if strict and name == "get_expression_grammar":
+        return {"success": False, "error_code": "invalid_wire_envelope", "error": _instruction(name, strict)}
+    body: dict[str, object] = {
+        "success": False,
+        "error_code": "schema_validation",
+        "error": f"Tool '{name}' arguments do not match the declared schema.",
+        "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}],
+    }
+    if name != "inspect_prompt_targets":
+        body["repair_instruction"] = _instruction(name, strict)
+    return body
+
+
+def _observe_schema_rejection(patch: pytest.MonkeyPatch, outcomes: list[ToolResult | ToolArgumentError]) -> None:
+    validate = tool_batch.require_schema_valid_arguments
+
+    def observe_schema(tool_name: str, arguments: object) -> None:
+        try:
+            validate(tool_name, arguments)
+        except ToolArgumentError as error:
+            outcomes.append(error)
+            raise
+
+    patch.setattr(tool_batch, "require_schema_valid_arguments", observe_schema)
 
 
 def _arguments(name: str, case: str, strict: bool) -> dict[str, Any]:
@@ -212,8 +245,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
             return _make_llm_response(content="Done.")
         if index:
             feedback = json.loads(_feedback(kwargs["messages"], ids[index - 1])[0].text)
-            field = "error" if strict and name == "get_expression_grammar" else "repair_instruction"
-            assert feedback[field] == _instruction(name, strict)
+            assert feedback == _extra_refusal(name, strict)
         return _tool_batch_response((ids[index], name, _arguments(name, cases[index], strict)))
 
     batch = tool_batch.run_tool_batch
@@ -261,6 +293,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
         patch.setattr(tool_batch, "run_tool_batch", observe_batch)
         patch.setattr(ToolArgumentBinding, "admit", observe_admit)
         patch.setattr(tool_batch, "execute_tool", observe_dispatch)
+        _observe_schema_rejection(patch, outcomes)
         patch.setattr(tool_batch, "decode_wire_arguments", observe_decode)
         async with acquire_compose_context(sessions, session_id) as context:
             message = await sessions.add_message(
@@ -379,11 +412,13 @@ def assert_web_meaning(run: WebExecution) -> None:
             assert inv.status is ComposerToolStatus.ARG_ERROR and inv.error_category is actual.category
             if strict and name == "get_expression_grammar":
                 assert actual.category is ToolArgumentErrorCategory.WIRE_ENVELOPE
-                assert payload == {"error": _instruction(name, strict)}
+                assert actual.code == "invalid_wire_envelope"
             else:
                 assert actual.category is ToolArgumentErrorCategory.SCHEMA_SHAPE and actual.code == "schema_validation"
-                assert actual.schema_violations == (SchemaViolation((), SchemaViolationCode.UNEXPECTED),)
-                assert payload["repair_instruction"] == _instruction(name, strict)
+                assert actual.schema_violations == (
+                    SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=name != "inspect_prompt_targets"),
+                )
+            assert tool.text == json.dumps(_extra_refusal(name, strict))
             assert inv.result_canonical is not None and json.loads(inv.result_canonical) == payload
             continue
         assert type(actual) is ToolResult and actual.updated_state == step.after

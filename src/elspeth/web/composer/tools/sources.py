@@ -793,6 +793,7 @@ def _validate_source_name_argument(source_name: str) -> None:
         validate_composer_source_name(source_name)
     except ValueError as exc:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="source_name",
             expected="a valid composer source name",
             actual_type="str",

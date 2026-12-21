@@ -18,6 +18,7 @@ from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToo
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt, ComposerPlannerAttemptOutcome, ComposerPlannerCode
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer import audit, planner_authoring_aids
 from elspeth.web.composer import pipeline_planner as planner
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
@@ -330,14 +331,21 @@ def assert_planner_meaning(run: PlannerExecution) -> None:
             assert inv.status is ComposerToolStatus.ARG_ERROR and inv.version_after is None and payload["success"] is False
             category = ToolArgumentErrorCategory.WIRE_ENVELOPE if strict else ToolArgumentErrorCategory.SCHEMA_SHAPE
             assert inv.error_category is step.actual.category is category
-            assert json.loads(inv.result_canonical) == {"error_class": "ToolArgumentError", "error_code": category.value}
-            assert payload["data"]["argument_error"]["error_category"] == category.value
             if strict:
-                assert payload["message"] == _instruction(_GRAMMAR, True)
+                expected = {"success": False, "error_code": "invalid_wire_envelope", "error": _instruction(_GRAMMAR, True)}
                 assert json.loads(inv.arguments_canonical) == {"_invalid_wire_arguments": True, "field_count": len(raw)}
             else:
-                assert "message" not in payload and "repair_instruction" not in payload
+                expected = {
+                    "success": False,
+                    "error_code": "schema_validation",
+                    "error": "Tool 'get_expression_grammar' arguments do not match the declared schema.",
+                    "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}],
+                    "repair_instruction": _instruction(_GRAMMAR, False),
+                }
                 assert json.loads(inv.arguments_canonical) == raw
+            assert step.actual.code == expected["error_code"]
+            assert inv.result_canonical == canonical_json(expected)
+            assert first.text == json.dumps(expected)
             continue
         assert type(step.actual) is ToolResult and step.actual.success and step.actual.updated_state == step.before
         assert inv.status is ComposerToolStatus.SUCCESS and inv.version_after == step.before.version

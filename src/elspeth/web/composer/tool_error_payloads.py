@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Final, Literal, TypedDict
 
-from elspeth.contracts.composer_audit import CanonicalValidationDiagnostic
+from elspeth.contracts.composer_audit import ComposerArgErrorPayload, SchemaViolationCode
 from elspeth.web.composer.audit import canonicalize_pydantic_cause, canonicalize_schema_violations
-from elspeth.web.composer.protocol import SchemaViolationCode, ToolArgumentError
+from elspeth.web.composer.error_codes import TOOL_ARGUMENT_ERROR_CODES
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import safe_arg_error_class
 from elspeth.web.composer.tools._dispatch import declared_argument_length_bounds, declared_argument_names
 from elspeth.web.composer.tools.wire_projection import EmptyArgumentsMarker, EnvelopeUnwrap, WireTool
@@ -26,14 +27,6 @@ class ArgErrorArgumentsProjection(TypedDict):
     _redaction_status: str
     error_class: str | None
     field_count: int
-
-
-class ComposerArgErrorPayload(TypedDict):
-    """Model feedback and audit payload for a rejected Composer argument."""
-
-    error: str
-    validation_errors: NotRequired[list[CanonicalValidationDiagnostic]]
-    repair_instruction: NotRequired[str]
 
 
 class UnknownToolArgumentsProjection(TypedDict):
@@ -100,21 +93,33 @@ _CONTENT_HASH_REPAIR: Final[Mapping[str, str]] = {
 }
 
 
-def arg_error_payload(exc: ToolArgumentError, tool_name: str) -> ComposerArgErrorPayload:
-    """Build the structured payload for an ARG_ERROR audit record and LLM tool message.
+def argument_refusal_body(*, code: str, error: str) -> ComposerArgErrorPayload:
+    """Start the ordered provider body from a closed code and an owned message."""
+    if type(code) is not str or code not in TOOL_ARGUMENT_ERROR_CODES:
+        raise ValueError("Unrecognized argument refusal code")
+    return {"success": False, "error_code": code, "error": error}
 
-    ``validation_errors`` comes from a pydantic ``__cause__`` when there is
-    one, otherwise from the S gate's closed violations (S1 T9). The compose
-    loop is this function's only caller, so the S-gate repair signal reaches
-    only the compose loop (MCP and planner discovery build their own bodies).
-    """
-    payload: ComposerArgErrorPayload = {"error": f"Tool '{tool_name}' failed: {exc.safe_message}"}
-    validation_errors = canonicalize_pydantic_cause(exc.__cause__)
+
+def arg_error_payload(exc: ToolArgumentError, tool_name: str, *, wire_tool: WireTool | None = None) -> ComposerArgErrorPayload:
+    """Render the same refusal for provider feedback and persisted audit evidence."""
+    code = exc.code
+    if code == "invalid_wire_envelope":
+        if wire_tool is None or wire_tool.name != tool_name:
+            raise ValueError("Wire refusal requires the matching tool's decode plan")
+        return argument_refusal_body(code=code, error=wire_argument_repair_message(wire_tool))
+    if code == "schema_validation":
+        message = f"Tool '{tool_name}' arguments do not match the declared schema."
+    elif code == "invalid_metadata_name":
+        message = "Tool 'set_metadata' requires a nonblank patch.name."
+    else:
+        message = f"Tool '{tool_name}' failed: {exc.safe_message}"
+    payload = argument_refusal_body(code=code, error=message)
+    validation_errors = canonicalize_schema_violations(exc.schema_violations)
     if validation_errors is None:
-        validation_errors = canonicalize_schema_violations(exc.schema_violations)
+        validation_errors = canonicalize_pydantic_cause(exc.__cause__)
     if validation_errors is not None:
         payload["validation_errors"] = validation_errors
-    if any(violation.code is SchemaViolationCode.UNEXPECTED and not violation.loc for violation in exc.schema_violations):
+    if any(violation.remove_root_extras for violation in exc.schema_violations):
         # Only schema-owned names enter this guidance. jsonschema's message
         # contains the rejected model-authored keys and must never be echoed.
         names = declared_argument_names(tool_name)

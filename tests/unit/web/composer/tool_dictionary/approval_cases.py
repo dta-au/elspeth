@@ -16,14 +16,14 @@ from uuid import UUID, uuid5
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import ComposerToolStatus, SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.canonical import stable_hash
 from elspeth.web.composer import audit, tool_batch
 from elspeth.web.composer._compose_loop_carriers import _DispatchOutcome
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
-from elspeth.web.composer.protocol import SchemaViolation, SchemaViolationCode, ToolArgumentError
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
@@ -46,7 +46,7 @@ from tests.unit.web.composer.test_compose_loop_wire_decode import _persisted_ass
 from tests.unit.web.composer.test_private_evidence_persistence import _private_rows
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.observations import ResourceObservation, VariantObservation, WireObservation, case_bytes
-from tests.unit.web.composer.tool_dictionary.web_cases import WebStep, _arguments, _feedback, _instruction
+from tests.unit.web.composer.tool_dictionary.web_cases import WebStep, _arguments, _extra_refusal, _feedback, _observe_schema_rejection
 from tests.unit.web.sessions.test_routes import _APP_SESSION_ENGINES, _make_app, _save_test_composition_state
 
 _TOOL = ToolId("set_metadata")
@@ -151,7 +151,7 @@ async def _compose(
             return _tool_batch_response((_IDS[0], "set_metadata", bad))
         feedback = json.loads(_feedback(kwargs["messages"], _IDS[index - 1])[0].text)
         if index == 1:
-            assert feedback["repair_instruction"] == _instruction("set_metadata", strict)
+            assert feedback == _extra_refusal("set_metadata", strict)
             repaired = dict(bad)
             del repaired["extra"]
             return _tool_batch_response((_IDS[1], "set_metadata", repaired))
@@ -189,6 +189,7 @@ async def _compose(
         patch.setattr("litellm.acompletion", completion)
         patch.setattr(tool_batch, "run_tool_batch", observe_batch)
         patch.setattr(tool_batch, "execute_tool", observe_dispatch)
+        _observe_schema_rejection(patch, previews)
         patch.setattr(ToolArgumentBinding, "admit", observe_admit)
         async with acquire_compose_context(sessions, sid) as context:
             message = await sessions.add_message(
@@ -386,12 +387,12 @@ def assert_approval_meaning(run: ApprovalRun) -> None:
             assert feedback == recorded
     err = run.refused.actual
     assert type(err) is ToolArgumentError and err.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
-    assert err.code == "schema_validation" and err.schema_violations == (SchemaViolation((), SchemaViolationCode.UNEXPECTED),)
+    assert err.code == "schema_validation" and err.schema_violations == (
+        SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=True),
+    )
     assert run.refused.invocation.status is ComposerToolStatus.ARG_ERROR and run.refused.admitted is None
     assert run.refused.invocation.error_category is err.category and run.refused.invocation.version_after is None
-    refusal = json.loads(run.refused.wire.blocks[0].text)
-    assert refusal["validation_errors"] == [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}]
-    assert refusal["repair_instruction"] == _instruction("set_metadata", strict)
+    assert run.refused.wire.blocks[0].text == json.dumps(_extra_refusal("set_metadata", strict))
     assert run.corrected.admitted is not None and json.loads(run.corrected.admitted) == semantic
     assert run.corrected.invocation.status is ComposerToolStatus.SUCCESS and run.corrected.invocation.version_after == base.version
     # The raw handler builds a candidate revision even for an equal patch.

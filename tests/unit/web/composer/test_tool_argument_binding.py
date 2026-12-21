@@ -13,9 +13,13 @@ import pytest
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from sqlalchemy import create_engine
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.protocol import _SAFE_TOOL_ARGUMENT_NAMES, _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS, ToolArgumentError
+from elspeth.web.composer.protocol import (
+    _SAFE_TOOL_ARGUMENT_NAMES,
+    _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS,
+    ToolArgumentError,
+)
 from elspeth.web.composer.redaction import MANIFEST
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import _dispatch
@@ -43,7 +47,7 @@ from elspeth_lints.core.ast_walker import iter_python_files
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tool_path_parity import FIXTURE_PLANES, FIXTURES
 from tests.unit.web.composer.test_tools import _empty_state
-from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ParitySurface
+from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ParitySurface, ToolParityFixture
 
 
 class _PositiveVersion(BaseModel):
@@ -121,7 +125,7 @@ def test_custom_translation_receives_raw_validation_evidence() -> None:
         assert arguments.value == raw
         assert arguments.value is not raw
         errors.append(error)
-        return ToolArgumentError(argument="mime_type", expected="a string", actual_type="int")
+        return ToolArgumentError(argument="mime_type", expected="a string", actual_type="int", code="semantic_rule")
 
     binding = binding_api.bind_arguments(_PositiveVersion, _read, label="create_blob arguments", translate=translate)
     with pytest.raises(ToolArgumentError) as actual:
@@ -135,25 +139,24 @@ def _refuse(state: CompositionState) -> ToolResult:
     return _failure_result(state, "Invalid specimen.", error_code="invalid_arguments")
 
 
-def test_semantic_refusal_has_no_admitted_model_or_effects() -> None:
+def test_model_failure_propagates_before_binding_and_effect_resolution() -> None:
     state, context = _empty_state(), _context()
-    binding = binding_api.bind_arguments(
-        _PositiveVersion,
-        _read,
-        label="list_sources arguments",
-        semantic_refusal=_refuse,
-        effects=lambda _: GRAPH_EFFECTS,
-    )
+
+    def unexpected_effects(model: _PositiveVersion) -> ToolEffects:
+        pytest.fail("rejected model reached effect resolution")
+
+    binding = binding_api.bind_arguments(_PositiveVersion, _write, label="set_metadata arguments", effects=unexpected_effects)
     received = binding_api.ReceivedToolArguments(_invalid())
-    bound = binding.admit("list_sources", received, state, context, default_effects=GRAPH_EFFECTS)
-    assert bound.tool_name == "list_sources"
-    assert bound.arguments is None
-    assert bound.effects == ToolEffects()
-    result = bound.run(state, context)
-    assert result.success is False
-    assert result.updated_state is state
-    assert result.validation.errors[0].error_code == "invalid_arguments"
-    assert binding.effects_of_received("list_sources", received, default_effects=GRAPH_EFFECTS) == ToolEffects()
+    with pytest.raises(ToolArgumentError) as admission:
+        binding.admit("set_metadata", received, state, context, default_effects=GRAPH_EFFECTS)
+    with pytest.raises(ToolArgumentError) as effects:
+        binding.effects_of_received("set_metadata", received, default_effects=GRAPH_EFFECTS)
+    for error in (admission.value, effects.value):
+        assert error.code == "model_validation"
+        assert error.category is ToolArgumentErrorCategory.MODEL_VALIDATION
+        assert isinstance(error.__cause__, ValidationError)
+        assert [issue["loc"] for issue in error.__cause__.errors()] == [("version",)]
+    assert state.version == 1
 
 
 def test_precondition_short_circuits_validation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -369,7 +372,7 @@ def test_precondition_failure_is_finalized_like_handler_failure(monkeypatch) -> 
     monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
     result = _dispatch.execute_tool(
         "set_metadata",
-        _invalid(),
+        {"patch": {"name": "rejected"}},
         state,
         context.catalog,
         plugin_snapshot=context.plugin_snapshot,
@@ -514,70 +517,115 @@ EXPECTED_LABELS: Mapping[str, str] = MappingProxyType(
     }
 )
 
-# The two semantic refusals have no legacy ARG_ERROR label. Their stable
-# binding labels above are registration metadata, not emitted error labels.
-# For create_blob the unsupported-string constructor expectation lists the
-# allowed MIME values. ToolArgumentError canonicalizes that field on output.
+# The binding translates an unsupported string separately from a wrong JSON type.
 _CREATE_BLOB_MIME_EXPECTATION_INPUT = (
     "one of: application/json, application/jsonl, application/x-jsonlines, text/csv, text/jsonl, text/plain"
 )
-NONSTANDARD_ARGUMENT_ERRORS: Mapping[str, tuple[ArgumentErrorFields, ...] | tuple[str, str]] = MappingProxyType(
-    {
-        "create_blob": (
+
+
+@pytest.mark.parametrize(
+    ("mime_type", "baseline"),
+    [
+        (
+            "application/unknown",
             ArgumentErrorFields(
                 argument="mime_type",
                 expected="one of: the allowed values",
                 actual_type="str",
                 category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+                code="model_validation",
             ),
+        ),
+        (
+            5,
             ArgumentErrorFields(
                 argument="create_blob arguments",
                 expected="object conforming to CreateBlobArgumentsModel",
                 actual_type="ValidationError",
                 category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+                code="model_validation",
             ),
         ),
-        "change_substring": ("invalid_arguments", "Invalid exact-edit arguments; inspect the target and retry."),
-        "inspect_prompt_targets": ("invalid_arguments", "Specify one node_id to inspect."),
-    }
+    ],
 )
-
-
-@pytest.mark.parametrize("mime_type", ["application/unknown", 5])
-def test_create_blob_legacy_admission_diagnostics(mime_type: str | int) -> None:
-    baseline = NONSTANDARD_ARGUMENT_ERRORS["create_blob"][0 if isinstance(mime_type, str) else 1]
-    assert isinstance(baseline, ArgumentErrorFields)
+def test_create_blob_binding_translates_mime_diagnostics(mime_type: str | int, baseline: ArgumentErrorFields) -> None:
     if isinstance(mime_type, str):
-        assert ToolArgumentError(argument="mime_type", expected=_CREATE_BLOB_MIME_EXPECTATION_INPUT, actual_type="str").expected == (
-            baseline.expected
+        error = ToolArgumentError(
+            argument="mime_type", expected=_CREATE_BLOB_MIME_EXPECTATION_INPUT, actual_type="str", code="model_validation"
         )
-    state, context = _empty_state(), _context()
+        assert error.expected == baseline.expected
+    declaration = _DECLARATIONS_BY_NAME["create_blob"]
+    received = binding_api.ReceivedToolArguments({"filename": "a.txt", "content": "x", "mime_type": mime_type})
     engine = create_engine("sqlite://")
     try:
+        context = _context(session_engine=engine, session_id="test-session", data_dir="test-data")
         with pytest.raises(ToolArgumentError) as caught:
-            _dispatch.execute_tool(
-                "create_blob",
-                {"filename": "a.txt", "content": "x", "mime_type": mime_type},
-                state,
-                context.catalog,
-                plugin_snapshot=context.plugin_snapshot,
-                session_engine=engine,
-                session_id="test-session",
-                data_dir="test-data",
-            )
+            declaration.binding.admit("create_blob", received, _empty_state(), context, default_effects=declaration.default_effects())
     finally:
         engine.dispose()
     assert ArgumentErrorFields.from_error(caught.value) == baseline
+    assert isinstance(caught.value.__cause__, ValidationError)
+    assert [issue["loc"] for issue in caught.value.__cause__.errors()] == [("mime_type",)]
 
 
-@pytest.mark.parametrize("name", ["change_substring", "inspect_prompt_targets"])
-def test_legacy_model_failure_keeps_semantic_refusal(name: str) -> None:
+@pytest.mark.parametrize(
+    ("name", "arguments", "violations"),
+    [
+        (
+            "change_substring",
+            {},
+            (
+                SchemaViolation(("target",), SchemaViolationCode.MISSING),
+                SchemaViolation(("expected_sha256",), SchemaViolationCode.MISSING),
+                SchemaViolation(("expected_state_id",), SchemaViolationCode.MISSING),
+                SchemaViolation(("edits",), SchemaViolationCode.MISSING),
+            ),
+        ),
+        ("inspect_prompt_targets", {}, (SchemaViolation(("node_id",), SchemaViolationCode.MISSING),)),
+        (
+            "create_blob",
+            {"filename": "a.txt", "content": "x", "mime_type": "application/unknown"},
+            (SchemaViolation(("mime_type",), SchemaViolationCode.INVALID_CHOICE),),
+        ),
+        (
+            "create_blob",
+            {"filename": "a.txt", "content": "x", "mime_type": 5},
+            (
+                SchemaViolation(("mime_type",), SchemaViolationCode.INVALID_TYPE),
+                SchemaViolation(("mime_type",), SchemaViolationCode.INVALID_CHOICE),
+            ),
+        ),
+    ],
+)
+def test_default_dispatch_reports_public_schema_errors(
+    name: str, arguments: dict[str, object], violations: tuple[SchemaViolation, ...]
+) -> None:
     state, context = _empty_state(), _context()
-    result = _dispatch.execute_tool(name, {}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
-    assert not result.success
-    assert result.updated_state is state
-    rejection = result.validation.errors[0]
-    assert (rejection.error_code, rejection.message) == NONSTANDARD_ARGUMENT_ERRORS[name]
+    before = state.to_dict()
+    with pytest.raises(ToolArgumentError) as caught:
+        _dispatch.execute_tool(name, arguments, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    assert caught.value.code == "schema_validation"
+    assert caught.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert caught.value.schema_violations == violations
+    assert state.to_dict() == before
+    # Even a refused mutation invalidates cached verdicts. Discovery leaves them intact.
+    assert context.catalog.mutation_epoch.value == (0 if name == "inspect_prompt_targets" else 1)
+
+
+@pytest.mark.parametrize(
+    ("name", "missing"),
+    [("change_substring", ("target", "expected_sha256", "edits")), ("inspect_prompt_targets", ("node_id",))],
+)
+def test_registered_binding_propagates_missing_model_fields(name: str, missing: tuple[str, ...]) -> None:
+    declaration = _DECLARATIONS_BY_NAME[name]
+    with pytest.raises(ToolArgumentError) as caught:
+        declaration.binding.admit(
+            name, binding_api.ReceivedToolArguments({}), _empty_state(), _context(), default_effects=declaration.default_effects()
+        )
+    assert caught.value.code == "model_validation"
+    assert caught.value.category is ToolArgumentErrorCategory.MODEL_VALIDATION
+    assert isinstance(caught.value.__cause__, ValidationError)
+    assert [(issue["loc"], issue["type"]) for issue in caught.value.__cause__.errors()] == [((field,), "missing") for field in missing]
 
 
 _MISSING_SAFE_LABELS = frozenset(
@@ -655,6 +703,25 @@ def test_every_registered_tool_has_one_parity_fixture_in_its_plane() -> None:
             assert fixture.paths.keys() == paths
 
 
+@pytest.mark.parametrize("fixture", FIXTURES, ids=[spec.tool_name for spec in FIXTURES])
+def test_registered_model_rejects_invalid_specimen_independently_of_schema(
+    fixture: ToolParityFixture, request: pytest.FixtureRequest
+) -> None:
+    declaration = _DECLARATIONS_BY_NAME[fixture.tool_name]
+    state, context = fixture.context_factory(request)
+    with pytest.raises(ToolArgumentError) as caught:
+        declaration.binding.admit(
+            fixture.tool_name,
+            binding_api.ReceivedToolArguments(fixture.model_invalid_arguments),
+            state,
+            context,
+            default_effects=declaration.default_effects(),
+        )
+    assert ArgumentErrorFields.from_error(caught.value) == fixture.paths[ParitySurface.DIRECT].binding_error
+    assert isinstance(caught.value.__cause__, ValidationError)
+    assert caught.value.__cause__.title == declaration.binding.model.__name__
+
+
 def _assert_binding_labels(declarations: Iterable[ToolDeclaration]) -> None:
     for declaration in declarations:
         label = declaration.binding.label
@@ -665,7 +732,6 @@ def _assert_binding_labels(declarations: Iterable[ToolDeclaration]) -> None:
 
 def test_binding_labels_match_legacy_labels_and_protocol_gaps() -> None:
     assert EXPECTED_LABELS.keys() == {declaration.name for declaration in _REGISTERED_TOOLS}
-    assert NONSTANDARD_ARGUMENT_ERRORS.keys() <= EXPECTED_LABELS.keys()
     labels = set(EXPECTED_LABELS.values())
     assert labels - _SAFE_TOOL_ARGUMENT_NAMES == _MISSING_SAFE_LABELS
     assert _SAFE_TOOL_ARGUMENT_NAMES - labels == _EXTRA_SAFE_LABELS

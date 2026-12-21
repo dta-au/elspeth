@@ -9,10 +9,10 @@ from hashlib import sha256
 
 from pydantic import BaseModel
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, SchemaViolation, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.protocol import SchemaViolation, ToolArgumentError
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.composer.tool_dictionary.eligibility import (
     AdmissionMode,
@@ -78,6 +78,8 @@ class ReturnedObservation:
             "post_call_hints": [{"text": hint.text, "requires_tools": sorted(hint.requires_tools)} for hint in result.post_call_hints],
             "_state_validation_withheld": result._state_validation_withheld,
         }
+        if result.argument_error_category is not None:
+            members["argument_error_category"] = result.argument_error_category.value
         for key, value in (
             ("data", result.data),
             ("plugin_schemas", result.plugin_schemas),
@@ -102,7 +104,7 @@ class ToolArgumentErrorObservation:
     argument: str
     expected: str
     actual_type: str
-    code: str | None
+    code: str
     category: ToolArgumentErrorCategory
     schema_violations: tuple[SchemaViolation, ...]
     safe_message: str

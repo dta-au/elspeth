@@ -399,7 +399,7 @@ class AdvisorCheckpointOwner:
         try:
             require_schema_valid_arguments("request_advisor_hint", arguments)
         except ToolArgumentError as exc:
-            return AdvisorArgumentRejection(error=schema_error_text, error_class=type(exc).__name__, category=exc.category)
+            return AdvisorArgumentRejection(error=schema_error_text, error_class=type(exc).__name__, category=exc.category, code=exc.code)
         try:
             validated = RequestAdvisorHintArgumentsModel.model_validate(arguments)
         except PydanticValidationError as exc:
@@ -407,6 +407,7 @@ class AdvisorCheckpointOwner:
                 error=schema_error_text,
                 error_class=type(exc).__name__,
                 category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+                code="model_validation",
             )
 
         # Approximate provider cost cap: rough 4 chars / token. Compute the
@@ -424,7 +425,7 @@ class AdvisorCheckpointOwner:
                 argument="request_advisor_hint arguments",
                 expected="a prompt within composer_advisor_max_prompt_tokens",
                 actual_type="prompt over budget",
-                category=ToolArgumentErrorCategory.PROMPT_BUDGET,
+                code="prompt_budget",
             )
             return AdvisorArgumentRejection(
                 error=(
@@ -434,6 +435,7 @@ class AdvisorCheckpointOwner:
                 ),
                 error_class=type(budget_rejection).__name__,
                 category=budget_rejection.category,
+                code=budget_rejection.code,
             )
 
         return validated

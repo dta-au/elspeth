@@ -49,7 +49,6 @@ from tests.unit.web.composer.tool_dictionary.reference_cases import assert_direc
 
 
 class McpDifference(StrEnum):
-    ARGUMENT_TEXT = "plain-argument-text"
     NESTED_REFUSAL = "nested-domain-refusal"
 
 
@@ -233,9 +232,20 @@ def assert_mcp_meaning(run: McpExecution) -> McpDifference | None:
             "error_class": "ToolArgumentError",
             "field_count": len(json.loads(run.received)),
         }
-        assert row.result_canonical == canonical_json({"error": block.text, "isError": True})
-        assert block.text == f"Tool error: {run.actual.safe_message}"
-        return McpDifference.ARGUMENT_TEXT
+        assert run.actual.code == "schema_validation"
+        expected_error: dict[str, object] = {
+            "success": False,
+            "error_code": "schema_validation",
+            "error": f"Tool '{name}' arguments do not match the declared schema.",
+            "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}],
+        }
+        if name == "set_metadata":
+            expected_error["repair_instruction"] = "Remove unsupported root properties. Allowed properties: patch."
+        elif name == "get_expression_grammar":
+            expected_error["repair_instruction"] = "This tool takes no arguments. Call it with {}."
+        assert block.text == json.dumps(expected_error)
+        assert row.result_canonical == canonical_json(expected_error)
+        return None
     assert type(run.actual) is ReturnedObservation
     assert run.admitted is not None and json.loads(run.admitted) == json.loads(run.received)
     assert row.arguments_canonical == canonical_json(json.loads(run.received))

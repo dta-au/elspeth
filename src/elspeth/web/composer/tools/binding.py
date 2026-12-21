@@ -93,7 +93,6 @@ def bind_arguments[M: BaseModel](
     label: str,
     effects: Callable[[M], ToolEffects] | None = None,
     precondition: _Precondition | None = None,
-    semantic_refusal: Callable[[CompositionState], ToolResult] | None = None,
     translate: _Translate | None = None,
 ) -> ToolArgumentBinding:
     """Bind a synchronous handler to the concrete model it consumes."""
@@ -101,9 +100,7 @@ def bind_arguments[M: BaseModel](
     def handle(admitted: M, _received: ReceivedToolArguments, state: CompositionState, context: ToolContext) -> ToolResult:
         return handler(admitted, state, context)
 
-    return _bind_arguments(
-        model, handle, label, effects, precondition, semantic_refusal, translate, typed_handler=handler, takes_received=False
-    )
+    return _bind_arguments(model, handle, label, effects, precondition, translate, typed_handler=handler, takes_received=False)
 
 
 def bind_arguments_with_received[M: BaseModel](
@@ -116,7 +113,7 @@ def bind_arguments_with_received[M: BaseModel](
     translate: _Translate | None = None,
 ) -> ToolArgumentBinding:
     """Bind a handler that also needs the received arguments as evidence."""
-    return _bind_arguments(model, handler, label, effects, precondition, None, translate, typed_handler=handler, takes_received=True)
+    return _bind_arguments(model, handler, label, effects, precondition, translate, typed_handler=handler, takes_received=True)
 
 
 def _bind_arguments[M: BaseModel](
@@ -125,31 +122,21 @@ def _bind_arguments[M: BaseModel](
     label: str,
     effects: Callable[[M], ToolEffects] | None,
     precondition: _Precondition | None,
-    semantic_refusal: Callable[[CompositionState], ToolResult] | None,
     translate: _Translate | None,
     *,
     typed_handler: _TypedHandler,
     takes_received: bool,
 ) -> ToolArgumentBinding:
-    def parse(received: ReceivedToolArguments) -> M | None:
-        if semantic_refusal is None and translate is None:
+    def parse(received: ReceivedToolArguments) -> M:
+        if translate is None:
             return _validate_mutation_arguments(model, deep_thaw(received.value), label)
         try:
             return model.model_validate(deep_thaw(received.value))
         except ValidationError as exc:
-            if semantic_refusal is not None:
-                return None
-            assert translate is not None
             raise translate(received, exc) from exc
-
-    def run_refusal(state: CompositionState, context: ToolContext) -> ToolResult:
-        assert semantic_refusal is not None
-        return semantic_refusal(state)
 
     def bind(tool_name: str, received: ReceivedToolArguments, default_effects: ToolEffects) -> BoundToolCall:
         admitted = parse(received)
-        if admitted is None:
-            return BoundToolCall(tool_name, None, ToolEffects(), run_refusal)
 
         def run(state: CompositionState, context: ToolContext) -> ToolResult:
             return handler(admitted, received, state, context)
@@ -158,8 +145,7 @@ def _bind_arguments[M: BaseModel](
 
     def effects_of_raw(received: ReceivedToolArguments) -> ToolEffects:
         assert effects is not None
-        admitted = parse(received)
-        return ToolEffects() if admitted is None else effects(admitted)
+        return effects(parse(received))
 
     return ToolArgumentBinding(
         model, label, bind, effects_of_raw if effects is not None else None, precondition, typed_handler, takes_received

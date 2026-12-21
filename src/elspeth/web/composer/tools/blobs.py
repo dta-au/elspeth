@@ -45,7 +45,6 @@ from elspeth.contracts.blobs_inline import (
     ContentEncoding,
     is_widened_blob_ref,
 )
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.enums import CreationModality, is_llm_authored_creation_modality
@@ -2092,6 +2091,7 @@ def _prepare_blob_create(
         # ToolArgumentError here, not bare ValueError.
         allowed = ", ".join(sorted(_ALLOWED_BLOB_MIME_TYPES))
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="mime_type",
             expected=f"one of: {allowed}",
             actual_type="str",
@@ -2106,6 +2106,7 @@ def _prepare_blob_create(
         # ToolArgumentError (no value field) and preserve the original
         # cause on __cause__ for auditors. CEC1 channel discipline.
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="filename",
             expected="a sanitizable filename (no path separators, non-empty after stripping)",
             actual_type="str",
@@ -2122,6 +2123,7 @@ def _prepare_blob_create(
         content_bytes = content.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="valid UTF-8 text",
             actual_type="str (contained non-encodable character, e.g. surrogate)",
@@ -2235,13 +2237,13 @@ def _translate_create_blob_error(received: ReceivedToolArguments, exc: PydanticV
             argument="mime_type",
             expected=f"one of: {allowed}",
             actual_type="str",
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+            code="model_validation",
         )
     return ToolArgumentError(
         argument="create_blob arguments",
         expected="object conforming to CreateBlobArgumentsModel",
         actual_type=type(exc).__name__,
-        category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+        code="model_validation",
     )
 
 
@@ -2357,6 +2359,7 @@ def _blob_update_bytes(validated: UpdateBlobArgumentsModel) -> bytes:
         return validated.content.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="update_blob content",
             expected="valid UTF-8 text",
             actual_type=type(exc).__name__,

@@ -91,7 +91,7 @@ def test_adapter_refuses_model_invalid_arguments_exactly_as_the_binding(request:
     with pytest.raises(ToolArgumentError) as adapted:
         _ADAPTERS[tool_name](fixture.model_invalid_arguments, state, context)
 
-    expected = fixture.paths[ParitySurface.DIRECT].invalid.argument_error
+    expected = fixture.paths[ParitySurface.DIRECT].binding_error
     assert ArgumentErrorFields.from_error(bound.value) == expected
     assert ArgumentErrorFields.from_error(adapted.value) == expected
     assert _refusing_model(bound.value) == declaration.binding.model.__name__

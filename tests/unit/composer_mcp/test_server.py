@@ -24,7 +24,7 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
 )
-from elspeth.web.credential_guard import CredentialMaterialRefused
+from elspeth.web.credential_guard import CREDENTIAL_REFUSAL_DETAIL, CredentialMaterialRefused
 from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
@@ -337,7 +337,12 @@ async def test_mcp_refuses_blob_substring_target_at_schema_admission(tmp_path: P
     assert len(denied.content) == 1
     content = denied.content[0]
     assert isinstance(content, TextContent)
-    assert content.text.endswith(", got invalid_schema")
+    if credential_shaped:
+        assert content.text == CREDENTIAL_REFUSAL_DETAIL
+    else:
+        body = json.loads(content.text)
+        assert body["success"] is False and body["error_code"] == "schema_validation"
+        assert body["error"] == "Tool 'change_substring' arguments do not match the declared schema."
     assert candidate not in content.text
     assert await call("get_pipeline_state", {}) == before
 

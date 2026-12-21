@@ -35,19 +35,20 @@ def test_planner_plugin_contract_rejects_string_hints_at_construction() -> None:
 
 @pytest.mark.parametrize(
     ("code", "category"),
-    [(None, None), ("schema_validation", ToolArgumentErrorCategory.SCHEMA_SHAPE)],
+    [("semantic_rule", ToolArgumentErrorCategory.SEMANTIC_RULE), ("schema_validation", ToolArgumentErrorCategory.SCHEMA_SHAPE)],
 )
 def test_argument_error_projection_preserves_exact_bytes(code, category):
     error = ToolArgumentError(argument="content", expected="a string", actual_type="int", code=code, category=category)
-    response = argument_error_response(error)
+    response = argument_error_response(error, "get_plugin_schema")
+    assert error.category is category
     expected = {
-        "argument_error": {
-            "component": "content",
-            "severity": "high",
-            "error_code": code or "argument_error",
-            "error_class": "ToolArgumentError",
-            "error_category": error.category.value,
-        }
+        "success": False,
+        "error_code": code,
+        "error": (
+            "Tool 'get_plugin_schema' arguments do not match the declared schema."
+            if code == "schema_validation"
+            else f"Tool 'get_plugin_schema' failed: {error.safe_message}"
+        ),
     }
     assert json.dumps(response.to_wire()) == json.dumps(expected)
     with pytest.raises(FrameworkBugError, match="cannot be cached"):
@@ -97,7 +98,6 @@ def test_argument_error_projection_preserves_exact_bytes(code, category):
     ids=["choice", "type", "bound", "unknown-root", "unknown-mapping-key", "malformed-root"],
 )
 def test_argument_error_projection_keeps_closed_repair_facts_without_private_input(arguments, loc, code, message, category):
-    from elspeth.web.composer.pipeline_planner import _allowlisted_argument_error_entry
     from elspeth.web.composer.tools._dispatch import require_arguments_conform_to_schema
 
     schema = {
@@ -115,11 +115,11 @@ def test_argument_error_projection_keeps_closed_repair_facts_without_private_inp
     error = caught.value
     error.__cause__ = RuntimeError("PRIVATE_CAUSE_CANARY")
 
-    response = argument_error_response(error)
-    entry = response.to_wire()["argument_error"]
-    assert entry["error_category"] == category.value
+    response = argument_error_response(error, "get_plugin_schema")
+    entry = response.to_wire()
+    assert error.category is category and "error_category" not in entry
+    assert entry["error_code"] == "schema_validation"
     assert entry["validation_errors"] == [{"loc": loc, "msg": message, "type": code}]
-    assert _allowlisted_argument_error_entry(error) == entry
     encoded = json.dumps(response.to_wire())
     assert "PRIVATE_" not in encoded
     entry["validation_errors"][0]["loc"].append("MUTATED_WIRE")
@@ -135,6 +135,6 @@ def test_argument_error_projection_marks_over_budget_without_leaking_values():
             Draft202012Validator({"type": "array", "items": {"type": "integer"}}),
             ["PRIVATE_REJECTED_VALUE"] * 9,
         )
-    entry = argument_error_response(caught.value).to_wire()["argument_error"]
+    entry = argument_error_response(caught.value, "get_plugin_schema").to_wire()
     assert entry["validation_errors"] == [{"loc": [], "msg": "Validation produced more than 8 errors", "type": "truncated"}]
     assert "PRIVATE_" not in json.dumps(entry)

@@ -97,7 +97,7 @@ async def observe_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, ca
             variants.append(planner.observation())
     if "mcp" in expected:
         mcp = await run_mcp_case(snapshot, scratch("mcp"), tool, case_id)
-        difference = {"extra": McpDifference.ARGUMENT_TEXT, "missing": McpDifference.NESTED_REFUSAL}.get(case_id)
+        difference = McpDifference.NESTED_REFUSAL if case_id == "missing" else None
         assert assert_mcp_meaning(mcp) is difference
         variants.append(mcp.observation())
     assert tuple(variant.ref for variant in variants) == tuple(ObservationRef(tool, case_id, name) for name in expected)

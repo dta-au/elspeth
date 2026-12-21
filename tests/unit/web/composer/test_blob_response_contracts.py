@@ -90,7 +90,9 @@ def test_blob_storage_context_refusal_precedes_model_admission(tool: str) -> Non
     [
         (
             "application/unknown",
-            ArgumentErrorFields("mime_type", "one of: the allowed values", "str", ToolArgumentErrorCategory.MODEL_VALIDATION),
+            ArgumentErrorFields(
+                "mime_type", "one of: the allowed values", "str", ToolArgumentErrorCategory.MODEL_VALIDATION, "model_validation"
+            ),
         ),
         (
             5,
@@ -99,6 +101,7 @@ def test_blob_storage_context_refusal_precedes_model_admission(tool: str) -> Non
                 "object conforming to CreateBlobArgumentsModel",
                 "ValidationError",
                 ToolArgumentErrorCategory.MODEL_VALIDATION,
+                code="model_validation",
             ),
         ),
     ],

@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import litellm
 import pytest
 
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode
 from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
@@ -30,7 +31,7 @@ from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.control_messages import anti_anchor_control_envelope, replay_composer_control_message
 from elspeth.web.composer.planning_application import _freeform_planner_conversation_context
-from elspeth.web.composer.protocol import SchemaViolation, SchemaViolationCode, ToolArgumentError
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import (
     ComposerAvailability,
@@ -240,6 +241,7 @@ async def test_three_identical_arg_error_failures_inject_hint_before_fourth_turn
     categories = (SchemaViolationCode.MISSING, SchemaViolationCode.INVALID_TYPE, SchemaViolationCode.OUT_OF_BOUNDS)
     errors = [
         ToolArgumentError(
+            code="semantic_rule",
             argument="patch",
             expected="non-anchored payload",
             actual_type="dict",
@@ -305,7 +307,7 @@ async def test_anti_anchor_hint_is_durable_before_fourth_call_and_replays_once(t
     )
     state = _empty_state()
     identical_args = {"patch": {"name": "Anchored Build"}}
-    arg_error = ToolArgumentError(argument="patch", expected="non-anchored payload", actual_type="dict")
+    arg_error = ToolArgumentError(argument="patch", expected="non-anchored payload", actual_type="dict", code="semantic_rule")
     call_count = 0
 
     async def respond(messages: list[dict[str, Any]], *_args: object, **_kwargs: object) -> _AdmittedLLMCompletion:
@@ -447,7 +449,7 @@ async def test_identical_failure_hint_does_not_solicit_canary_into_assistant_pro
         return _make_text_only_response("The validator named patch.name; the structural mismatch is its expected shape.")
 
     mock_llm = AsyncMock(spec=service._provider_gateway._call_llm, side_effect=respond)
-    arg_error = ToolArgumentError(argument="patch", expected="non-anchored payload", actual_type="dict")
+    arg_error = ToolArgumentError(argument="patch", expected="non-anchored payload", actual_type="dict", code="semantic_rule")
     with (
         _review_terminal_reply(service, "The validator named patch.name; the structural mismatch is its expected shape."),
         patch.object(service._provider_gateway, "_call_llm", mock_llm),
@@ -486,7 +488,7 @@ async def test_three_distinct_arg_error_failures_inject_drift_hint_before_fourth
     ]
     scripted = _ScriptedCompletion(turns)
 
-    arg_error = ToolArgumentError(argument="patch", expected="valid metadata patch", actual_type="dict")
+    arg_error = ToolArgumentError(argument="patch", expected="valid metadata patch", actual_type="dict", code="semantic_rule")
 
     with (
         _review_terminal_reply(service, "I am stuck."),
@@ -551,7 +553,7 @@ async def test_discovery_success_between_mutation_failures_does_not_break_anchor
     ]
     scripted = _ScriptedCompletion(turns)
 
-    arg_error = ToolArgumentError(argument="patch", expected="x", actual_type="dict")
+    arg_error = ToolArgumentError(argument="patch", expected="x", actual_type="dict", code="semantic_rule")
 
     # Keep the real schema producer and selected response admission. Only
     # mutation failures are injected; a successful discovery without its
@@ -622,7 +624,7 @@ async def test_mutation_success_breaks_anchor() -> None:
     ]
     scripted = _ScriptedCompletion(turns)
 
-    arg_error = ToolArgumentError(argument="patch", expected="x", actual_type="dict")
+    arg_error = ToolArgumentError(argument="patch", expected="x", actual_type="dict", code="semantic_rule")
 
     from dataclasses import replace as dc_replace
 
@@ -676,7 +678,7 @@ async def test_two_identical_failures_do_not_inject_hint() -> None:
         _make_text_only_response("not stuck yet"),
     ]
     scripted = _ScriptedCompletion(turns)
-    arg_error = ToolArgumentError(argument="patch", expected="x", actual_type="dict")
+    arg_error = ToolArgumentError(argument="patch", expected="x", actual_type="dict", code="semantic_rule")
 
     with (
         _review_terminal_reply(service, "not stuck yet"),

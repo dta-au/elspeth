@@ -9,16 +9,17 @@ from unittest.mock import create_autospec
 import pytest
 
 from elspeth.composer_mcp.server import _dispatch_tool
-from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import ComposerToolStatus, SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.discovery_cache import serialize_tool_result
-from elspeth.web.composer.protocol import ComposerPluginCrashError, SchemaViolation, SchemaViolationCode, ToolArgumentError
+from elspeth.web.composer.protocol import ComposerPluginCrashError, ToolArgumentError
 from elspeth.web.composer.service import ComposerAvailability
 from elspeth.web.composer.state import CompositionState, OutputSpec, ValidationSummary
+from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools import execute_tool, outputs
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, _validate_sink_path, normalize_tool_result_validation
 from elspeth.web.composer.tools.generation import explain_validation_code
@@ -152,16 +153,26 @@ def test_output_omitted_options_and_empty_object_take_distinct_paths(
     with pytest.raises(ToolArgumentError) as omitted:
         invoke(arguments)
     assert (omitted.value.argument, omitted.value.expected) == (f"{tool} arguments", f"object conforming to {model}")
-    if audited:
-        assert omitted.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
-        assert (omitted.value.actual_type, omitted.value.code, omitted.value.schema_violations) == (
-            "invalid_schema",
-            "schema_validation",
-            (SchemaViolation((field,), SchemaViolationCode.MISSING),),
-        )
-    else:
-        assert omitted.value.category is ToolArgumentErrorCategory.MODEL_VALIDATION
-        assert (omitted.value.actual_type, omitted.value.code, omitted.value.schema_violations) == ("ValidationError", None, ())
+    assert omitted.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert (omitted.value.actual_type, omitted.value.code, omitted.value.schema_violations) == (
+        "invalid_schema",
+        "schema_validation",
+        (SchemaViolation((field,), SchemaViolationCode.MISSING),),
+    )
+    assert arg_error_payload(omitted.value, tool) == {
+        "success": False,
+        "error_code": "schema_validation",
+        "error": f"Tool '{tool}' arguments do not match the declared schema.",
+        "validation_errors": [{"loc": [field], "msg": "Required value is missing", "type": "missing"}],
+    }
+
+    # The binding still rejects an omitted field independently of public admission.
+    if not audited:
+        with pytest.raises(ToolArgumentError) as bound:
+            call_declared_tool(tool, arguments, state, context)
+        assert (bound.value.argument, bound.value.expected) == (f"{tool} arguments", f"object conforming to {model}")
+        assert bound.value.category is ToolArgumentErrorCategory.MODEL_VALIDATION
+        assert (bound.value.actual_type, bound.value.code, bound.value.schema_violations) == ("ValidationError", "model_validation", ())
 
     explicit = invoke({**arguments, field: {}})
     if tool == "set_output":
