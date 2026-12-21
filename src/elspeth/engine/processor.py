@@ -900,6 +900,7 @@ class RowProcessor:
         # processor at call time (the traversal engine is component 4 of the
         # same split).
         self._work_prevented = WorkPrevented()
+        self._scheduler_drain_generation = 0
         self._scheduler_drain = SchedulerDrainCoordinator(
             processor=self,
             mode=mode,
@@ -4112,7 +4113,7 @@ class RowProcessor:
         return self._scheduler.count_active_work(run_id=self._run_id) > 0
 
     def has_peer_active_leases(self) -> bool:
-        """Return True if any peer worker holds an unexpired LEASED item.
+        """Return True while a peer owns a producer claim, even during stall grace.
 
         ADR-030 multi-worker: the leader polls this after its source loop to
         detect follower workers that are still processing items (LEASED).  The
@@ -4120,24 +4121,19 @@ class RowProcessor:
         because those items will become PENDING_SINK and block the quiescence
         predicate in complete_run.
         """
-        return bool(
-            self._scheduler.peer_active_leases(
-                run_id=self._run_id,
-                caller_owner=self._scheduler_lease_owner,
-            )
-        )
+        return bool(self.peer_active_lease_owners())
 
     def peer_lease_wait_budget_seconds(self) -> float:
         """Return the bounded wait budget for peer-held active item leases."""
         return float(self._scheduler_lease_seconds) + DEFAULT_ITEM_STALL_BUDGET_SECONDS
 
     def peer_active_lease_owners(self) -> tuple[str, ...]:
-        """Return the distinct peer lease_owners holding unexpired LEASED rows.
+        """Return the distinct owners of peer producer claims.
 
         Diagnostic surface for the leader's bounded peer-wait: names the peers
         still blocking finalization when the wait times out.
         """
-        return self._scheduler.peer_active_leases(
+        return self._scheduler.reads.peer_producer_owners(
             run_id=self._run_id,
             caller_owner=self._scheduler_lease_owner,
         )
@@ -4746,12 +4742,8 @@ class RowProcessor:
             barrier_key=str(node_id),
             consumed_token_ids=consumed_token_ids,
             emitted_pending_sink=tuple(emissions),
-            # These same WorkItems are advanced after the commit: in a claim by
-            # the drain's intake enqueue, outside one by
-            # drain_released_continuations. Either enqueue reconciles against
-            # the rows inserted here by deterministic work_item_id and strict
-            # field equality; a crash before that leaves durable READY work
-            # for resume instead of losing the continuation.
+            # Publish the continuation once. Either drain can retain its live
+            # payload by ID and a crash leaves durable work for resume.
             emitted_ready=tuple(self._work_codec.ready_emission(item) for item in child_items),
             # §E.3 per-firing-group snapshot: this batch's adopted members.
             intake_snapshot_token_ids=frozenset(token.token_id for token in buffered_tokens),
@@ -5276,9 +5268,9 @@ class RowProcessor:
         claim: a timeout or end-of-source aggregation flush
         (``orchestrator/aggregation.py``) and the orchestrator's end-of-input
         intake (:meth:`run_barrier_intake`). The release already inserted every
-        continuation READY in its own ``complete_barrier`` transaction, so each
-        enqueue here only reconciles against that row and registers the live
-        item; nothing is claimed early. One claim loop then advances all of
+        continuation READY in its own ``complete_barrier`` transaction. Keep
+        the published identities without submitting those rows again, since
+        a peer might already have acted. One claim loop then advances all of
         them, exactly as the in-claim drain does for its intake children.
 
         Driving each continuation through its own drain is wrong because a
@@ -5295,7 +5287,7 @@ class RowProcessor:
             return []
         pending_items: dict[str, WorkItem] = {}
         for continuation in continuations:
-            self._enqueue_scheduler_work_item(continuation, pending_items)
+            self._scheduler_drain.retain_barrier_child(continuation, pending_items)
         return self._drain_scheduler_claims(
             ctx=ctx,
             pending_items=pending_items,
@@ -5313,6 +5305,15 @@ class RowProcessor:
     def count_unquiesced_scheduler_work(self) -> int:
         """§D step-2 journal quiescence: READY + LEASED (non-pending-sink) rows."""
         return self._scheduler.count_unquiesced_work(run_id=self._run_id)
+
+    @property
+    def scheduler_drain_generation(self) -> int:
+        """Detect drains that can publish new peer work after a quiescent snapshot."""
+        return self._scheduler_drain_generation
+
+    def drain_ready_continuations(self, ctx: PluginContext) -> list[RowResult]:
+        """Claim work left READY by a peer without re-emitting the leader's pending sinks."""
+        return self._drain_scheduler_claims(ctx=ctx, pending_items={}, recover_pending_sinks=False, drain_all_ready=True)
 
     def summarize_unquiesced_scheduler_work(self) -> tuple[str, ...]:
         """Grouped §D step-2 unquiesced work for invariant diagnostics."""
@@ -5356,6 +5357,7 @@ class RowProcessor:
         ctx: PluginContext,
         pending_items: dict[str, WorkItem],
         recover_pending_sinks: bool,
+        drain_all_ready: bool = False,
         preclaimed_items: list[TokenWorkItem] | None = None,
         before_claim: Callable[[], None] | None = None,
     ) -> list[RowResult]:
@@ -5369,7 +5371,9 @@ class RowProcessor:
         name. (orchestrator/follower.py now enters via the public
         :meth:`drain_follower_ready_work` surface instead.)
         """
+        self._scheduler_drain_generation += 1
         return self._scheduler_drain.drain_claims(
+            drain_all_ready=drain_all_ready,
             ctx=ctx,
             pending_items=pending_items,
             recover_pending_sinks=recover_pending_sinks,

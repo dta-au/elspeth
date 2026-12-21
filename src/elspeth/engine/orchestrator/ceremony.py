@@ -8,12 +8,13 @@ the rest of the Orchestrator state.
 from __future__ import annotations
 
 import time
+from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from elspeth.contracts.enums import RunStatus
-from elspeth.contracts.errors import GracefulShutdownError
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.events import (
     PhaseError,
     PipelinePhase,
@@ -24,11 +25,13 @@ from elspeth.contracts.events import (
 from elspeth.contracts.run_result import RunResult
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.engine._best_effort import best_effort
+from elspeth.engine.orchestrator.counter_classification import TERMINAL_PAIR_COUNTER_EFFECTS
 from elspeth.engine.orchestrator.run_status import cli_completion_for, derive_terminal_status_from_audit
 
 if TYPE_CHECKING:
     from elspeth.contracts.coordination import CoordinationToken
     from elspeth.contracts.events import TelemetryEvent
+    from elspeth.contracts.scheduler import FollowerResultFact
     from elspeth.core.events import EventBusProtocol
     from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
     from elspeth.engine.orchestrator.run_finalization import RunFinalization
@@ -238,6 +241,7 @@ class RunCeremony:
         *,
         finalization: RunFinalization,
         coordination_token: CoordinationToken,
+        prior_follower_results: Counter[FollowerResultFact] | None = None,
     ) -> None:
         """Emit telemetry and EventBus events for a gracefully interrupted run.
 
@@ -257,6 +261,22 @@ class RunCeremony:
 
         total_duration = time.perf_counter() - start_time
         finalization.finalize(factory, RunStatus.INTERRUPTED, coordination_token=coordination_token)
+        # Finalization fences further follower writes. Only the decisions since
+        # this attempt began belong beside its live leader counters. The caller
+        # re-raises this same exception after publishing the summary.
+        decisions = Counter(factory.scheduler.reads.follower_results(run_id=run_id))
+        if prior_follower_results is not None:
+            decisions.subtract(prior_follower_results)
+        increments: Counter[str] = Counter()
+        for fact, count in decisions.items():
+            if count < 0:
+                raise AuditIntegrityError(f"Run {run_id!r} lost committed follower decisions during resume.")
+            for field in TERMINAL_PAIR_COUNTER_EFFECTS[(fact.outcome, fact.path)].increments:
+                increments[field] += count
+        shutdown_exc.rows_succeeded += increments["rows_succeeded"]
+        shutdown_exc.rows_failed += increments["rows_failed"]
+        shutdown_exc.rows_quarantined += increments["rows_quarantined"]
+
         summary_status, exit_code = cli_completion_for(RunStatus.INTERRUPTED)
         collector_groups_failed = factory.run_status_projection.count_failed_collector_groups(run_id)
 

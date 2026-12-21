@@ -534,6 +534,14 @@ _PLAIN_REPOSITORY_READS: tuple[tuple[str, Callable[[LandscapeDB], Callable[[], o
         lambda db: partial(_scheduler(db).barriers.list_pending_blocked_barrier_items, run_id=RUN_ID),
     ),
     ("count_ready_in_set", lambda db: partial(_scheduler(db).reads.count_ready_in_set, run_id=RUN_ID, work_item_ids=("item",))),
+    ("follower_results", lambda db: partial(tuple, _scheduler(db).reads.follower_results(run_id=RUN_ID))),
+    ("peer_producer_owners", lambda db: partial(_scheduler(db).reads.peer_producer_owners, run_id=RUN_ID, caller_owner="worker")),
+    (
+        "can_relinquish_pending",
+        lambda db: partial(
+            _scheduler(db).reads.can_relinquish_pending, run_id=RUN_ID, caller_owner="worker", pending={"item": ("token", "row", None)}
+        ),
+    ),
     ("count_failed_in_set", lambda db: partial(_scheduler(db).reads.count_failed_in_set, run_id=RUN_ID, work_item_ids=("item",))),
     ("has_peer_owned_work", lambda db: partial(_scheduler(db).reads.has_peer_owned_work, run_id=RUN_ID, caller_owner="worker")),
     ("count_active_work", lambda db: partial(_scheduler(db).reads.count_active_work, run_id=RUN_ID)),

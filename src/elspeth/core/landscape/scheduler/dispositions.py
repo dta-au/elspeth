@@ -16,8 +16,16 @@ from sqlalchemy import and_, bindparam, case, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.enums import TerminalOutcome
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.scheduler import BarrierEmission, GroupLossSpec, SchedulerEventType, TokenWorkItem, TokenWorkStatus
+from elspeth.contracts.scheduler import (
+    BarrierEmission,
+    FollowerResultFact,
+    GroupLossSpec,
+    SchedulerEventType,
+    TokenWorkItem,
+    TokenWorkStatus,
+)
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
@@ -34,6 +42,7 @@ from elspeth.core.landscape.scheduler.work_items import (
 )
 from elspeth.core.landscape.schema import (
     pending_sink_bundle_clause,
+    run_workers_table,
     token_outcomes_table,
     token_work_items_table,
     work_item_token_decided_clause,
@@ -68,6 +77,7 @@ class TerminalImage:
     """Column image of a TERMINAL disposition: the scrubbed payload; the lease is cleared."""
 
     row_payload_json: str
+    follower_result: FollowerResultFact | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +94,7 @@ class FailedImage:
     """
 
     purged_row_payload_json: str
+    follower_result: FollowerResultFact | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +164,7 @@ class SchedulerDispositionRepository:
         work_item_id: str,
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> TokenWorkItem:
         """Mark a leased work item terminal.
 
@@ -174,7 +186,7 @@ class SchedulerDispositionRepository:
             expected_lease_owner=expected_lease_owner,
             member_token=member_token,
             group_losses=group_losses,
-            image=TerminalImage(row_payload_json=scrubbed_row_payload_json(work_item_id)),
+            image=TerminalImage(row_payload_json=scrubbed_row_payload_json(work_item_id), follower_result=follower_result),
         )
 
     def mark_terminal_with_ready_children(
@@ -185,6 +197,7 @@ class SchedulerDispositionRepository:
         emitted_ready: Sequence[BarrierEmission],
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> tuple[TokenWorkItem, tuple[TokenWorkItem, ...]]:
         """Atomically enqueue child continuations and terminalize their parent.
 
@@ -200,7 +213,7 @@ class SchedulerDispositionRepository:
             expected_lease_owner=expected_lease_owner,
             group_losses=group_losses,
             member_token=member_token,
-            image=TerminalImage(row_payload_json=scrubbed_row_payload_json(work_item_id)),
+            image=TerminalImage(row_payload_json=scrubbed_row_payload_json(work_item_id), follower_result=follower_result),
         )
 
     def mark_failed(
@@ -210,6 +223,7 @@ class SchedulerDispositionRepository:
         work_item_id: str,
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> TokenWorkItem:
         """Mark a leased work item failed after retries are exhausted.
 
@@ -227,7 +241,7 @@ class SchedulerDispositionRepository:
             expected_lease_owner=expected_lease_owner,
             member_token=member_token,
             group_losses=group_losses,
-            image=FailedImage(purged_row_payload_json=scrubbed_row_payload_json(work_item_id)),
+            image=FailedImage(purged_row_payload_json=scrubbed_row_payload_json(work_item_id), follower_result=follower_result),
         )
 
     def mark_failed_with_ready_children(
@@ -238,6 +252,7 @@ class SchedulerDispositionRepository:
         emitted_ready: Sequence[BarrierEmission],
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> tuple[TokenWorkItem, tuple[TokenWorkItem, ...]]:
         """Atomically enqueue child continuations and fail their parent."""
         return self._transition_with_ready_children(
@@ -247,7 +262,7 @@ class SchedulerDispositionRepository:
             expected_lease_owner=expected_lease_owner,
             group_losses=group_losses,
             member_token=member_token,
-            image=FailedImage(purged_row_payload_json=scrubbed_row_payload_json(work_item_id)),
+            image=FailedImage(purged_row_payload_json=scrubbed_row_payload_json(work_item_id), follower_result=follower_result),
         )
 
     def mark_pending_sink(
@@ -882,6 +897,21 @@ class SchedulerDispositionRepository:
         ]
         if expected_lease_owner is not None:
             predicates.append(token_work_items_table.c.lease_owner == expected_lease_owner)
+        fact = image.follower_result if isinstance(image, (TerminalImage, FailedImage)) else None
+        if fact is not None:
+            if not isinstance(fact, FollowerResultFact):
+                raise TypeError("Expected a FollowerResultFact for the disposition event")
+            expected_status = TokenWorkStatus.FAILED if fact.outcome is TerminalOutcome.FAILURE else TokenWorkStatus.TERMINAL
+            if status is not expected_status:
+                raise AuditIntegrityError(f"Follower result {fact.path.value} incompatible with disposition {status.value}")
+            # Membership fences run and worker identity. Only the follower
+            # role contributes results to the leader through this journal.
+            workers = run_workers_table.c
+            predicates.append(
+                select(workers.worker_id)
+                .where(workers.run_id == member_token.run_id, workers.worker_id == member_token.worker_id, workers.role == "follower")
+                .exists()
+            )
         before = (
             conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id))
             .mappings()
@@ -1025,6 +1055,7 @@ class SchedulerDispositionRepository:
             from_lease_expires_at=before["lease_expires_at"],
             to_lease_expires_at=None,
             caller_owner=expected_lease_owner,
+            context=fact.event_context() if fact is not None else None,
         )
         record_group_losses(conn, run_id=member_token.run_id, specs=group_losses, recorded_by=member_token.worker_id, now=database_now)
 

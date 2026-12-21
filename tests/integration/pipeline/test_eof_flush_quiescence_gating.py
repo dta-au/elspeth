@@ -7,8 +7,7 @@ rows and zero non-pending-sink LEASED rows — otherwise a still-in-flight work
 item (a slice-4/5 slow follower's claim) could deposit a barrier arrival
 AFTER the "final" batch flushed, silently splitting it into two batches.
 
-At N=1 the gate is a loud refusal (not a wait — the leader's own drain always
-returns quiesced, so unquiesced work at EOF means a peer): the run FAILS with
+When the peer exceeds the bounded wait, the run FAILS with
 ``OrchestrationInvariantError`` and NOTHING flushes. When the simulated peer
 then completes into the barrier (its row goes LEASED→BLOCKED via the
 production ``mark_blocked``), the resume leader adopts the inherited arrival
@@ -49,6 +48,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
+from elspeth.engine.processor import RowProcessor
 from tests.fixtures.base_classes import _TestSourceBase
 from tests.fixtures.landscape import expire_lease, leader_coordination_token, leader_token_for, member_token_for, register_test_worker
 from tests.fixtures.plugins import CollectSink, ListSource
@@ -197,7 +197,9 @@ def _batches(db: LandscapeDB) -> list[dict[str, Any]]:
 
 @pytest.mark.timeout(120)
 class TestEofFlushQuiescenceGating:
-    def test_in_flight_peer_lease_at_eof_refuses_the_flush_then_single_batch_on_resume(self, tmp_path: Any) -> None:
+    def test_in_flight_peer_lease_at_eof_refuses_the_flush_then_single_batch_on_resume(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """The full §D story in one run+resume:
 
         Phase 1 (step 2, refusal): a foreign LEASED row exists at EOF — the
@@ -224,8 +226,10 @@ class TestEofFlushQuiescenceGating:
         config, graph = _build_eof_aggregation_pipeline(source, transform, sink)
         orchestrator = Orchestrator(db=db, checkpoint_manager=checkpoint_mgr, checkpoint_config=checkpoint_config)
 
-        with pytest.raises(OrchestrationInvariantError, match="End-of-input barrier flush refused"):
-            orchestrator.run(config, graph=graph, payload_store=payload_store)
+        with monkeypatch.context() as patch:
+            patch.setattr(RowProcessor, "peer_lease_wait_budget_seconds", lambda self: 0.0)
+            with pytest.raises(OrchestrationInvariantError, match="End-of-input barrier flush refused"):
+                orchestrator.run(config, graph=graph, payload_store=payload_store)
 
         # (1) The EOF flush did NOT run while the LEASED row existed: no
         # batch completed, no PENDING_SINK emitted from the barrier, the
