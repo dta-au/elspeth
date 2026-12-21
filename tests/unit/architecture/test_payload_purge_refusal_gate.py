@@ -340,7 +340,11 @@ def _check_cli(entry: ast.FunctionDef) -> None:
     assert isinstance(confirm, ast.Call) and ast.unparse(confirm.func) == "typer.confirm"
     assert [ast.unparse(keyword) for keyword in confirm.keywords] == ["default=False", "abort=True"]
 
-    database = _with(lease[9], "LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=dry_run) as db")
+    database = _with(
+        lease[9],
+        "LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=True) if dry_run "
+        "else _open_writable_landscape(config, passphrase=passphrase, create_tables=False) as db",
+    )
     assert len(database) == 4
     assert ast.unparse(database[0]) == "binding = ready_binding(db, store)"
     assert ast.unparse(database[1]) == "manager = PurgeManager(db, FilesystemPayloadStore.open_existing(binding))"
@@ -360,8 +364,52 @@ def _check_cli(entry: ast.FunctionDef) -> None:
     assert isinstance(execute[2], ast.If) and _single(execute[2].body) == "raise typer.Exit(result.exit_code)"
 
 
+def _check_landscape_writer(writer: ast.FunctionDef) -> None:
+    """The writer must open the verified target with the selected backup and recovery policy."""
+    body = _body(writer)
+    assert len(body) == 3 and ast.unparse(body[0]) == "from elspeth.core.landscape import LandscapeDB"
+    warning = body[1]
+    assert isinstance(warning, ast.If) and not warning.orelse
+    assert ast.unparse(warning.test) == "passphrase is not None and config.landscape.dump_to_jsonl"
+    assert [ast.unparse(stmt) for stmt in warning.body] == [
+        "import structlog",
+        "structlog.get_logger().warning('JSONL journal is not encrypted', "
+        "hint='The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.')",
+    ]
+    assert ast.unparse(body[2]) == (
+        "return LandscapeDB.from_url(config.landscape.url, passphrase=passphrase, create_tables=create_tables, "
+        "dump_to_jsonl=config.landscape.dump_to_jsonl, dump_to_jsonl_path=config.landscape.dump_to_jsonl_path, "
+        "dump_to_jsonl_fail_on_error=config.landscape.dump_to_jsonl_fail_on_error, "
+        "dump_to_jsonl_include_payloads=config.landscape.dump_to_jsonl_include_payloads, "
+        "dump_to_jsonl_payload_base_path=str(config.payload_store.base_path) if config.landscape.dump_to_jsonl_payload_base_path is None "
+        "else config.landscape.dump_to_jsonl_payload_base_path)"
+    )
+
+
 def test_cli_reaches_the_enrolled_manager() -> None:
-    _check_cli(_function(ast.parse(CLI.read_text(encoding="utf-8")), "purge"))
+    tree = ast.parse(CLI.read_text(encoding="utf-8"))
+    _check_cli(_function(tree, "purge"))
+    _check_landscape_writer(_function(tree, "_open_writable_landscape"))
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("config.landscape.url", "other.url"),
+        ("create_tables=create_tables", "create_tables=True"),
+        ("dump_to_jsonl=config.landscape.dump_to_jsonl", "dump_to_jsonl=False"),
+        ("config.landscape.dump_to_jsonl_path", "None"),
+        ("config.landscape.dump_to_jsonl_fail_on_error", "False"),
+    ],
+)
+def test_cli_rejects_changed_writer(before: str, after: str) -> None:
+    writer = _function(ast.parse(CLI.read_text(encoding="utf-8")), "_open_writable_landscape")
+    _check_landscape_writer(writer)
+    source = ast.unparse(writer)
+    assert source.count(before) == 1
+    changed = _function(ast.parse(source.replace(before, after)), "_open_writable_landscape")
+    with pytest.raises(AssertionError):
+        _check_landscape_writer(changed)
 
 
 @pytest.mark.parametrize(
@@ -383,8 +431,11 @@ def test_cli_reaches_the_enrolled_manager() -> None:
         ("admit_managed_web(active)", "pass"),
         ("not (dry_run or yes)", "not dry_run and yes"),
         ("abort=True", "abort=False"),
-        ("create_tables=False", "create_tables=True"),
-        ("read_only=dry_run", "read_only=False"),
+        ("create_tables=False, read_only=True", "create_tables=True, read_only=True"),
+        ("read_only=True", "read_only=False"),
+        ("if dry_run else _open_writable_landscape", "if not dry_run else _open_writable_landscape"),
+        ("_open_writable_landscape(config,", "_open_writable_landscape(other,"),
+        ("create_tables=False) as db", "create_tables=True) as db"),
         ("ready_binding(db, store)", "ready_binding(other, store)"),
         ("open_existing(binding)", "open_existing(other)"),
         ("return", "pass"),

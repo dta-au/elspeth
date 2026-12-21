@@ -151,6 +151,12 @@ cooldown. A pass allows up to 10 batches. Each batch has a 10-second work
 budget and up to 10 removal attempts, or 2 during fallback. Finalizing a
 request can take longer. Advisory fallback alone does not mean failure.
 
+- If the JSONL change journal is enabled, a confirmed purge uses the
+  configured recovery policy. Preview leaves pending journal entries
+  untouched. A database change can commit before its journal entry is
+  delivered. Restore journal access and check the audit before retrying.
+  With strict delivery enabled, pending entries must be recovered before
+  the next purge can retire more payloads.
 - Partial progress exits 1. Save the output and check the audit. Pending
   members can defer writers of the same bytes even after a clean close.
   For ordinary deferrals or a budget stop, resolve holds and repeat the

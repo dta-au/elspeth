@@ -149,7 +149,7 @@ def _capture_local_auth_uri(database: ast.expr, owner: ast.FunctionDef | ast.Asy
 
 
 def _local_auth_read_only_uri(database: ast.expr, owner: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Check the URI path is constructed from the open descriptor."""
+    """Pin the descriptor path and both the live and idle inspection options."""
     descriptor_scope = next(
         (
             statement
@@ -161,11 +161,18 @@ def _local_auth_read_only_uri(database: ast.expr, owner: ast.FunctionDef | ast.A
     if descriptor_scope is None:
         return False
     path = _single_assignment(owner, "connection_path", database.lineno, body=descriptor_scope.body)
-    return (
-        path is not None
-        and ast.unparse(path) == "str(descriptor_root / str(descriptor))"
-        and _pinned_read_only_uri(database, "connection_path")
-    )
+    if path is None or ast.unparse(path) != "str(descriptor_root / str(descriptor))":
+        return False
+    for branch in descriptor_scope.body:
+        if not isinstance(branch, ast.If) or ast.unparse(branch.test) != "read_only":
+            continue
+        if not any(database in ast.walk(statement) for statement in branch.body):
+            continue
+        query = _single_assignment(owner, "query", database.lineno, body=branch.body)
+        expected = ast.parse('"mode=ro&immutable=1" if static_sqlite_read(path) else "mode=ro"', mode="eval").body
+        uri = ast.parse('f"file:{connection_path}?{query}"', mode="eval").body
+        return query is not None and ast.compare(query, expected) and ast.compare(database, uri)
+    return False
 
 
 def _landscape_read_only_url(database: ast.expr, helper: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -486,13 +493,16 @@ def test_capture_read_only_pin_requires_one_read_only_uri_assignment() -> None:
 
 def test_local_auth_read_only_pin_requires_descriptor_path() -> None:
     descriptor_path = "str(descriptor_root / str(descriptor))"
-    connect = 'return sqlite3.connect(f"file:{connection_path}?mode=ro", uri=True)'
+    query = 'query = "mode=ro&immutable=1" if static_sqlite_read(path) else "mode=ro"'
+    connect = 'return sqlite3.connect(f"file:{connection_path}?{query}", uri=True)'
     source = (
         "import sqlite3\n"
-        "def _connect_owner_only_database(path, descriptor_root, descriptor):\n"
+        "def _connect_owner_only_database(path, descriptor_root, descriptor, read_only):\n"
         "    try:\n"
         f"        connection_path = {descriptor_path}\n"
-        f"        {connect}\n"
+        "        if read_only:\n"
+        f"            {query}\n"
+        f"            {connect}\n"
         "    finally:\n"
         "        pass\n"
     )
@@ -505,10 +515,16 @@ def test_local_auth_read_only_pin_requires_descriptor_path() -> None:
     variants = (
         source.replace(descriptor_path, "str(path)"),
         source.replace("{connection_path}", "{path}"),
-        source.replace("?mode=ro", "#fragment?mode=ro"),
-        source.replace("?mode=ro", "?mode=ro&tag=a?b"),
+        source.replace("?{query}", "#fragment?{query}"),
+        source.replace("?{query}", "?{query}&tag=a?b"),
+        source.replace("mode=ro&immutable=1", "mode=rw&immutable=1"),
+        source.replace('else "mode=ro"', 'else "mode=rw"'),
+        source.replace("static_sqlite_read(path)", "other(path)"),
+        source.replace(query, query + '\n            query = "mode=rw"'),
+        source.replace("if read_only:", "if not read_only:"),
+        source.replace("{query}", "{options}"),
         source.replace("    try:", "    connection_path = str(path)\n    try:"),
-        source.replace(f"        {connect}\n", "") + f"    connection_path = str(path)\n    {connect}\n",
+        source.replace(f"            {connect}\n", "") + f"    connection_path = str(path)\n    {connect}\n",
     )
     for variant in variants:
         with pytest.raises(AssertionError, match="pinned READ-ONLY, scanner proved read-only=False"):

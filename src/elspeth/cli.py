@@ -2033,6 +2033,34 @@ def _orchestrator_context(
         )
 
 
+def _open_writable_landscape(config: ElspethSettings, *, passphrase: str | None, create_tables: bool) -> LandscapeDB:
+    """Open the configured writer and recover its journal before accepting new work."""
+    from elspeth.core.landscape import LandscapeDB
+
+    if passphrase is not None and config.landscape.dump_to_jsonl:
+        import structlog
+
+        structlog.get_logger().warning(
+            "JSONL journal is not encrypted",
+            hint="The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.",
+        )
+
+    return LandscapeDB.from_url(
+        config.landscape.url,
+        passphrase=passphrase,
+        create_tables=create_tables,
+        dump_to_jsonl=config.landscape.dump_to_jsonl,
+        dump_to_jsonl_path=config.landscape.dump_to_jsonl_path,
+        dump_to_jsonl_fail_on_error=config.landscape.dump_to_jsonl_fail_on_error,
+        dump_to_jsonl_include_payloads=config.landscape.dump_to_jsonl_include_payloads,
+        dump_to_jsonl_payload_base_path=(
+            str(config.payload_store.base_path)
+            if config.landscape.dump_to_jsonl_payload_base_path is None
+            else config.landscape.dump_to_jsonl_payload_base_path
+        ),
+    )
+
+
 def _execute_pipeline_with_instances(
     config: ElspethSettings,
     graph: ExecutionGraph,
@@ -2065,30 +2093,7 @@ def _execute_pipeline_with_instances(
         ExecutionResult with run_id, status, rows_processed
     """
     refuse_deferred_secret_validation_in_run()
-    from elspeth.core.landscape import LandscapeDB
-
-    # Warn if JSONL journal is enabled alongside SQLCipher — journal is plaintext
-    if passphrase is not None and config.landscape.dump_to_jsonl:
-        import structlog
-
-        structlog.get_logger().warning(
-            "JSONL journal is not encrypted",
-            hint="The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.",
-        )
-
-    db = LandscapeDB.from_url(
-        config.landscape.url,
-        passphrase=passphrase,
-        dump_to_jsonl=config.landscape.dump_to_jsonl,
-        dump_to_jsonl_path=config.landscape.dump_to_jsonl_path,
-        dump_to_jsonl_fail_on_error=config.landscape.dump_to_jsonl_fail_on_error,
-        dump_to_jsonl_include_payloads=config.landscape.dump_to_jsonl_include_payloads,
-        dump_to_jsonl_payload_base_path=(
-            str(config.payload_store.base_path)
-            if config.landscape.dump_to_jsonl_payload_base_path is None
-            else config.landscape.dump_to_jsonl_payload_base_path
-        ),
-    )
+    db = _open_writable_landscape(config, passphrase=passphrase, create_tables=True)
 
     try:
         payload_store = open_run_store(db, config)
@@ -2171,7 +2176,6 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     """
     refuse_deferred_secret_validation_in_run()
     from elspeth.cli_helpers import resolve_audit_passphrase
-    from elspeth.core.landscape import LandscapeDB
     from elspeth.engine.bootstrap import resolve_preflight
     from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
     from elspeth.plugins.infrastructure.probe_factory import build_collection_probes
@@ -2224,27 +2228,7 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     else:
         preflight = PreflightResult(dependency_runs=(), gate_results=())
 
-    if passphrase is not None and config.landscape.dump_to_jsonl:
-        import structlog
-
-        structlog.get_logger().warning(
-            "JSONL journal is not encrypted",
-            hint="The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.",
-        )
-
-    db = LandscapeDB.from_url(
-        config.landscape.url,
-        passphrase=passphrase,
-        dump_to_jsonl=config.landscape.dump_to_jsonl,
-        dump_to_jsonl_path=config.landscape.dump_to_jsonl_path,
-        dump_to_jsonl_fail_on_error=config.landscape.dump_to_jsonl_fail_on_error,
-        dump_to_jsonl_include_payloads=config.landscape.dump_to_jsonl_include_payloads,
-        dump_to_jsonl_payload_base_path=(
-            str(config.payload_store.base_path)
-            if config.landscape.dump_to_jsonl_payload_base_path is None
-            else config.landscape.dump_to_jsonl_payload_base_path
-        ),
-    )
+    db = _open_writable_landscape(config, passphrase=passphrase, create_tables=True)
 
     try:
         payload_store = open_run_store(db, config)
@@ -3146,7 +3130,11 @@ def purge(
                     f"Purge setup failed ({type(exc).__name__}). Check the settings, service environment, "
                     "audit key configuration and enrolled stores before retrying."
                 ) from None
-            with LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=dry_run) as db:
+            with (
+                LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=True)
+                if dry_run
+                else _open_writable_landscape(config, passphrase=passphrase, create_tables=False)
+            ) as db:
                 binding = ready_binding(db, store)
                 manager = PurgeManager(db, FilesystemPayloadStore.open_existing(binding))
                 if dry_run:

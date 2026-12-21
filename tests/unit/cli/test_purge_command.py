@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -18,7 +19,8 @@ from typer.testing import CliRunner
 from elspeth.cli import _validate_existing_sqlite_db_url, app
 from elspeth.contracts import ReproducibilityGrade
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import metadata
+from elspeth.core.landscape.journal import LandscapeJournal
+from elspeth.core.landscape.schema import metadata, sidecar_journal_outbox_table, sidecar_journal_receipts_table
 from elspeth.core.payload_ledger import activation
 from elspeth.core.payload_ledger.activation import ActivationError
 from elspeth.core.retention.purge import PurgeManager
@@ -200,6 +202,61 @@ def _assert_previews(case: PublicPurgeDeployment, tmp_path: Path, other: Path) -
 
 def test_managed_purge_sqlite(tmp_path: Path) -> None:
     assert_managed_purge(tmp_path, f"sqlite:///{tmp_path / 'landscape.db'}")
+
+
+def assert_purge_journal(tmp_path: Path, url: str) -> None:
+    """Preview never drains. Confirmed purge must honor the configured recovery policy and journal owner."""
+    journal = tmp_path / "operations.jsonl"
+    owner = hashlib.sha256(str(journal.resolve()).encode()).hexdigest()
+    with enrolled_deployment(url, tmp_path) as case:
+        config = yaml.safe_load(case.settings.read_text())
+        config["landscape"].update(dump_to_jsonl=True, dump_to_jsonl_path=str(journal), dump_to_jsonl_fail_on_error=True)
+        case.settings.write_text(yaml.safe_dump(config))
+        for name, days in (("old", 100), ("recent", 10)):
+            case.published_run(name, name.encode(), grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True, age_days=days)
+
+    command = ["--managed", "purge", "--settings", str(case.settings)]
+    outbox = sidecar_journal_outbox_table.c
+    receipts = sidecar_journal_receipts_table.c
+    # Empty startup recovery still checks the checkpoint. Fail only actual appends.
+    with patch.object(LandscapeJournal, "_append_payload_locked", side_effect=OSError("journal unavailable")):
+        first = runner.invoke(app, [*command, "--yes"], env=case.env)
+        assert first.exit_code == 0, (first.output, first.exception)
+        with case.target.launch(), LandscapeDB.from_url(url, create_tables=False) as db:
+            active = replace(case, db=db)
+            assert active.header("old").payloads_purged_at is not None
+            assert active.header("recent").payloads_purged_at is None
+            with db.read_only_connection() as conn:
+                pending = set(conn.execute(select(outbox.journal_owner, outbox.batch_id)))
+            assert {key for key, _ in pending} == {owner}
+
+        before = tree_listing(tmp_path)
+        preview = runner.invoke(app, [*command, "--dry-run"], env=case.env)
+        assert preview.exit_code == 0, (preview.output, preview.exception)
+        assert tree_listing(tmp_path) == before
+        followup = [*command, "--retention-days", "1", "--yes"]
+        refused = runner.invoke(app, followup, env=case.env)
+        assert refused.exit_code == 1 and "Purge stopped" in refused.output
+
+    with case.target.launch(), LandscapeDB.from_url(url, create_tables=False) as db:
+        assert replace(case, db=db).header("recent").payloads_purged_at is None
+        with db.read_only_connection() as conn:
+            assert set(conn.execute(select(outbox.journal_owner, outbox.batch_id))) == pending
+    retry = runner.invoke(app, followup, env=case.env)
+    assert retry.exit_code == 0, (retry.output, retry.exception)
+    with case.target.launch(), LandscapeDB.from_url(url, create_tables=False, dump_to_jsonl=True, dump_to_jsonl_path=str(journal)) as db:
+        assert replace(case, db=db).header("recent").payloads_purged_at is not None
+        with db.read_only_connection() as conn:
+            assert conn.execute(select(outbox.batch_id)).first() is None
+            delivered = set(conn.execute(select(receipts.journal_owner, receipts.batch_id)))
+    records = [json.loads(line) for line in journal.read_bytes().splitlines()]
+    assert pending < delivered == {(owner, row["journal_batch_id"]) for row in records}
+    for name in ("payload_purge_intents", "payload_obligations"):
+        assert any(name in row["statement"] for row in records)
+
+
+def test_purge_journal_sqlite(tmp_path: Path) -> None:
+    assert_purge_journal(tmp_path, f"sqlite:///{tmp_path / 'landscape.db'}")
 
 
 def test_sqlite_preview_requires_idle_deployment_and_retries_after_shutdown(tmp_path: Path) -> None:

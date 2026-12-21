@@ -4943,6 +4943,17 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         authority=None,
         connection_escape=False,
     ),
+    # Cold enrollment checks PostgreSQL durability and catalog occupancy
+    # on the prospective Sessions or Landscape target before schema creation.
+    WriterIdentity(
+        "src/elspeth/core/payload_ledger/activation.py",
+        "_require_fresh_database",
+        "<sessions-write-connection>",
+        "write_connection",
+        "7c1e20d58492d04b",
+        1,
+        None,
+    ),
     # Occupancy and epoch probes execute catalog/header reads only. Their
     # connection-specific helpers return scalars and retain no capability.
     WriterIdentity(
@@ -5637,7 +5648,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         # Filename checks precede startup. The connection still stays in its with block for PRAGMA readback.
-        fingerprint="174b92689871b056",
+        fingerprint="03901c733128cdd2",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6304,7 +6315,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "_connect_owner_only_database",
         "<non-session-write-connection>",
         "write_connection",
-        "82779932950e9c49",
+        "76dda56f1ada9f59",
         1,
         None,
         connection_escape=True,
@@ -6314,7 +6325,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "_connect_owner_only_database",
         "<non-session-write-connection>",
         "write_connection",
-        "82779932950e9c49",
+        "76dda56f1ada9f59",
         2,
         None,
         connection_escape=True,
@@ -10709,6 +10720,31 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         collector, and from there on the walk is strict.
         """
 
+        if (
+            self.path == "src/elspeth/core/payload_ledger/activation.py"
+            and _symbol(call) == "_require_fresh_database"
+            and isinstance(call.func, ast.Name)
+            and call.func.id in {"_require_local", "database_target_is_empty"}
+        ):
+            # The durability check reads raw driver state and a module SQL
+            # constant. The catalog helper also accepts an Engine, but here
+            # receives the existing Connection. Neither returns a capability.
+            # Bind the imports and both modules, including SQL and helpers.
+            imported = self._resolvable_imported_callee(call)
+            if imported is None or call.args != [argument] or call.keywords or argument.id != "conn":
+                return False
+            peer, definition = imported
+            if definition.name == "_require_local":
+                return (
+                    peer.path == "src/elspeth/core/payload_ledger/durability.py"
+                    and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
+                    == "945a1fb153f233bd9d362c51ec7c195a6cd9ff940f7a7d5f0a068b60452a61a7"
+                )
+            return (
+                peer.path == "src/elspeth/core/schema_shape.py"
+                and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
+                == "71d2f183c1b379bd49f3bb908851d48de42923eb353d690ff9bcb20aebb49c1f"
+            )
         if self._forward_is_own_wrapper_acquisition(call, argument, depth=depth, active=active, strict=strict):
             return True
         owner: _ProductionWriterCollector = self
@@ -12383,7 +12419,7 @@ class _CallerSideProof:
                 if (
                     opener is None
                     or hashlib.sha256(stable_ast_dump(opener).encode()).hexdigest()
-                    != "2d0867569c8a3e409e002a5cdda4ceb398ec6e0c50a63a854b26e3e49600d6e8"
+                    != "9fb563dea77e6ab415df2cf3483b08c067b5cb8bb6d08231c0b04ea5cec921cb"
                 ):
                     return None
         enroll = "src/elspeth/web/enroll.py"
@@ -17849,6 +17885,37 @@ def test_payload_contexts_require_a_unique_scope_alias(tmp_path: Path) -> None:
         assert _caller_side_findings(tmp_path, {path: changed}) == Counter({(path, "Worker.decide", "<unresolved-session-write>"): 1})
 
 
+def test_enrollment_read_requires_both_reviewed_helpers(tmp_path: Path) -> None:
+    root = _repo_root()
+    activation = "src/elspeth/core/payload_ledger/activation.py"
+    durability = "src/elspeth/core/payload_ledger/durability.py"
+    schema = "src/elspeth/core/schema_shape.py"
+    for path in (activation, durability, schema):
+        _s_module(tmp_path, path, (root / path).read_text())
+    source = tmp_path / activation
+    reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == activation]
+    live = scan_production_writers([source], anchor=tmp_path)
+    assert len(live) == len(reviewed) == 1
+    assert subtract_reviewed_read_identities(live, reviewed) == ([], [])
+    assert live[0].authority is None and not live[0].connection_escape
+
+    for path, marker, replacement in (
+        (durability, "SELECT current_setting('fsync')", "DELETE FROM sessions RETURNING current_setting('fsync')"),
+        (durability, "if driver.autocommit is not False:", "if store(driver):"),
+        (schema, "return _connection_target_is_empty(bind)", "return store(bind)"),
+        (schema, "SELECT 1 FROM pg_catalog.pg_namespace", "DELETE FROM sessions"),
+        (activation, "from elspeth.core.payload_ledger.durability import _require_local", "from other import _require_local"),
+        (activation, "from elspeth.core.schema_shape import database_target_is_empty", "from other import database_target_is_empty"),
+    ):
+        original = (root / path).read_text()
+        assert original.count(marker) == 1
+        (tmp_path / path).write_text(original.replace(marker, replacement))
+        changed = scan_production_writers([source], anchor=tmp_path)
+        assert changed == [replace(live[0], connection_escape=True)]
+        assert subtract_reviewed_read_identities(changed, reviewed) == (changed, reviewed)
+        (tmp_path / path).write_text(original)
+
+
 def test_payload_batch_execute_requires_the_local_batch_factory(tmp_path: Path) -> None:
     path = "src/elspeth/core/payload_ledger/executor.py"
     source = """\
@@ -21410,6 +21477,7 @@ def test_writer_manifest_is_bidirectional_and_multiplicity_aware(
         "alias_reference",
         "begin",
         "opener_binding",
+        "opener_destination",
         "closing_binding",
         "provider_path",
         "enroll_path",
@@ -21474,6 +21542,10 @@ def test_credential_schema_premise_is_exact_and_rejects_changed_inputs(tmp_path:
         local_source = local_source.replace(original, original.replace("BEGIN IMMEDIATE", "BEGIN"))
     elif mutation == "opener_binding":
         local_source += "\n_connect_owner_only_database = lambda path: other_connection\n"
+    elif mutation == "opener_destination":
+        original = "conn = sqlite3.connect(connection_path)"
+        assert local_source.count(original) == 1
+        local_source = local_source.replace(original, "conn = sqlite3.connect(other_path)")
     elif mutation == "closing_binding":
         local_source += "\nclosing = lambda connection: other_connection\n"
     elif mutation == "provider_path":
@@ -21511,6 +21583,7 @@ def test_credential_schema_premise_is_exact_and_rejects_changed_inputs(tmp_path:
         "begin",
         "guard",
         "opener_binding",
+        "opener_destination",
         "closing_binding",
         "provider_path",
         "enroll_path",
@@ -21722,6 +21795,15 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "46cdac8e318335f1",
             1,
             "SessionSchemaAuthority",
+        ),
+        WriterIdentity(
+            "src/elspeth/core/payload_ledger/activation.py",
+            "_require_fresh_database",
+            "<sessions-write-connection>",
+            "write_connection",
+            "7c1e20d58492d04b",
+            1,
+            None,
         ),
         WriterIdentity(
             "src/elspeth/core/schema_shape.py",
