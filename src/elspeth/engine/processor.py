@@ -868,6 +868,7 @@ class RowProcessor:
             aggregation_settings=self._aggregation_settings,
             coalesce_node_ids=self._coalesce_node_ids,
             group_bindings=self._group_bindings,
+            rederive_expand_binding=self._rederive_expand_binding,
             coordination_token=coordination_token,
             settlement_bindings=settlement_bindings,
             scheduler_lease_owner=self._scheduler_lease_owner,
@@ -950,6 +951,7 @@ class RowProcessor:
                 prepare_recorded_aggregation_failure=self._prepare_recorded_aggregation_failure,
                 complete_recorded_aggregation_failure=self._dispose_failed_flush,
                 complete_committed_coalesce_residual=self._complete_committed_coalesce_residual,
+                closer_for_frame=self._barrier_intake.registered_closer_for_frame,
                 collector_executor=self._collector_executor,
                 collector_node_ids=self._collector_node_ids,
             ).restore_from_journal(barrier_restore)
@@ -3766,16 +3768,15 @@ class RowProcessor:
         losses are drained and committed in the SAME transaction as this
         release (Rulings 39/43).
 
-        An empty ``consumed_tokens`` (a zero-arrival failure) has nothing to
-        terminalize or surface and returns before touching the staged-loss
-        list, so an out-of-claim caller never drains a loss it would not
-        commit.
+        A zero-arrival sweep parks its verdict for intake once the roster
+        settles. It has no terminal to write and leaves staged losses alone.
 
         A restored verdict may already have written some member terminals
         before its journal release. Verify those outcomes against the verdict
         and retain those members in the common lineage and escalation checks.
         """
         if not consumed_tokens:
+            self._barrier_intake.note_group_failed(closer_name=str(coalesce_name), group_id=group_id, reason=failure_reason)
             return []
         recorded: set[str] = set()
         if resume_recorded_terminals:

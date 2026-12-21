@@ -7,7 +7,7 @@ not the row id — is the collision-free key).
 """
 
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -21,7 +21,7 @@ from elspeth.contracts.coalesce_enums import CoalescePolicy, MergeStrategy
 from elspeth.contracts.coalesce_metadata import ArrivalOrderEntry, CoalesceMetadata
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.engine import CoalesceParentCompletion
-from elspeth.contracts.enums import GroupSettlementReason, NodeStateStatus, TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import FrameKind, GroupSettlementReason, NodeStateStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     CoalesceCollisionError,
@@ -32,6 +32,7 @@ from elspeth.contracts.errors import (
     RunLeadershipLostError,
     RunMembershipLostError,
 )
+from elspeth.contracts.identity import LineageFrame, innermost_own_frame
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID, StepResolver
@@ -78,6 +79,8 @@ class CoalesceOutcome:
             release context instead of the standard group-failure consumption.
         join_group_id: Merge-event identity of the coalesce, set iff
             merged_token is set.
+        failed_group_id: Fork identity for failures with no consumed member
+            to supply a lineage frame to a timeout or flush sweep.
         first_failure_evidence: Late-arrival arm only. True when this
             straggler's FAILED node_state is the FIRST durable failure
             evidence of its group — the group failed closed with ZERO arrived
@@ -97,6 +100,7 @@ class CoalesceOutcome:
     late_arrival: bool = False
     join_group_id: str | None = None
     first_failure_evidence: bool = False
+    failed_group_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.first_failure_evidence and not self.late_arrival:
@@ -527,14 +531,10 @@ class CoalesceExecutor:
         # Maximum completed keys to retain (prevents OOM in long-running pipelines).
         # Configurable to match source cardinality and memory budget.
         self._max_completed_keys: int = max_completed_keys
-        # FAILED keys whose failure consumed no arrived member, so no FAILED
-        # node_state exists at the barrier yet: the first straggler's
-        # late-arrival state becomes the group's failure evidence
-        # (``CoalesceOutcome.first_failure_evidence``). Bounded with
-        # ``_completed_keys`` — an evicted key is dropped here too, and a
-        # straggler rediscovered through the Landscape fallback then reports
-        # False (the one tolerated rows_coalesce_failed corner: audit exceeds live).
-        self._failed_without_member_state: set[tuple[str, str]] = set()
+        # A zero-arrival failure has no member state for Landscape to find.
+        # Keep only outstanding branches, independently of the completed FIFO,
+        # until a first late arrival writes that state or the final branch is lost.
+        self._failed_without_member_state: dict[tuple[str, str], set[str]] = {}
 
     def register_coalesce(
         self,
@@ -609,6 +609,8 @@ class CoalesceExecutor:
         attempt_offsets: Mapping[str, int],
         resume_checkpoint_id: str,
         now: datetime,
+        escalated_members: Mapping[str, tuple[str, LineageFrame]] | None = None,
+        closer_for_frame: Callable[[LineageFrame], str | None] | None = None,
     ) -> None:
         """Rebuild pending coalesces from journal BLOCKED rows (F1 resume path).
 
@@ -684,6 +686,37 @@ class CoalesceExecutor:
             now=now,
         )
 
+        # Before any arrival, a timeout leaves no hold state. A durable
+        # escalation against this fork's opener proves closure. A partial
+        # loss alone must still allow a best-effort merge.
+        closed: dict[tuple[str, str], set[str]] = {}
+        if escalated_members:
+            for group in restored.pending:
+                if group.branches or not group.lost_branches:
+                    continue
+                name, group_id = group.key
+                record = self._execution.get_group_record(run_id=self._run_id, group_id=group_id)
+                if record is None or record.kind is not FrameKind.FORK:
+                    raise AuditIntegrityError(f"Missing fork record for loss-only coalesce {group.key!r}.")
+                opener = record.opener_token_id
+                if opener not in escalated_members:
+                    continue
+                parent_name, enclosing = escalated_members[opener]
+                if self._data_flow is None:
+                    raise OrchestrationInvariantError("Coalesce escalation restore requires lineage reads.")
+                path = self._data_flow.load_lineage_paths(self._run_id, [opener])[opener]
+                own = innermost_own_frame(path, is_release_group=lambda gid: self._token_manager.is_release_group(self._run_id, gid))
+                if own is None or own[1] != enclosing:
+                    raise AuditIntegrityError(f"Enclosing loss disagrees with opener {opener!r} of coalesce {group.key!r}.")
+                if closer_for_frame is None or closer_for_frame(enclosing) != parent_name:
+                    raise AuditIntegrityError(f"Enclosing loss for opener {opener!r} names the wrong closer {parent_name!r}.")
+                resolved = self._execution.resolve_group_member_token(
+                    run_id=self._run_id, kind=enclosing.kind, group_id=enclosing.group_id, member_key=enclosing.member_key
+                )
+                if resolved != opener:
+                    raise AuditIntegrityError(f"Coalesce {group.key!r} opener {opener!r} disagrees with enclosing token {resolved!r}.")
+                closed[group.key] = set(self._settings[name].branches) - group.lost_branches.keys()
+
         # Apply the validated state wholesale — the restorer has already
         # raised on any journal/audit disagreement (validate-before-mutate:
         # a failed restore leaves the executor's in-memory state intact).
@@ -697,6 +730,11 @@ class CoalesceExecutor:
             # status point lookup, so seed it as unknown, never as merged.
             self._mark_completed(completed_key, merged=None)
         for group in restored.pending:
+            if group.key in closed:
+                self._mark_completed(group.key, merged=False)
+                if closed[group.key]:
+                    self._failed_without_member_state[group.key] = closed[group.key]
+                continue
             self._pending[group.key] = _PendingCoalesce(
                 branches={
                     branch.branch_name: _BranchEntry(
@@ -801,8 +839,7 @@ class CoalesceExecutor:
         # Eviction is harmless: Landscape fallback in accept() catches
         # late arrivals for evicted keys.
         while len(self._completed_keys) > self._max_completed_keys:
-            evicted_key, _flavor = self._completed_keys.popitem(last=False)
-            self._failed_without_member_state.discard(evicted_key)
+            self._completed_keys.popitem(last=False)
 
     def accept(
         self,
@@ -876,11 +913,10 @@ class CoalesceExecutor:
         key = (coalesce_name, fork_group_id)
         now = arrival_time if arrival_time is not None else self._clock.monotonic()
 
-        # Check if this coalesce already completed (late arrival).
-        # Two-level lookup: FIFO cache first, then Landscape fallback.
-        # The FIFO is a performance optimization; the Landscape is the
-        # source of truth. Evicted FIFO entries are rediscovered from
-        # the Landscape, eliminating the eviction window.
+        # A zero-arrival failure has no member state to query. Restore its
+        # failed flavor before the ordinary FIFO and Landscape lookup.
+        if key in self._failed_without_member_state:
+            self._mark_completed(key, merged=False)
         if key in self._completed_keys or self._check_landscape_for_completion(coalesce_name, fork_group_id):
             # Late arrival after merge/failure already happened.
             # Record failure audit trail for this late token, with the
@@ -892,7 +928,6 @@ class CoalesceExecutor:
             # closer (a failed closure sets completed_at too).
             merged = self._completed_keys[key]
             first_failure_evidence = key in self._failed_without_member_state
-            self._failed_without_member_state.discard(key)
             if merged is None:
                 merged = self._barrier_restore_reads.has_released_group_for_node(
                     run_id=self._run_id, node_id=str(node_id), group_id=fork_group_id
@@ -925,6 +960,8 @@ class CoalesceExecutor:
                 error=error,
                 duration_ms=0,
             )
+            if first_failure_evidence:
+                del self._failed_without_member_state[key]
             # Terminal write retired (WS3 Task 6, spec §6.1 item 1): this
             # arm no longer calls record_token_outcome directly. The caller
             # terminalizes the late token through the settlement channel
@@ -1114,7 +1151,9 @@ class CoalesceExecutor:
         del self._pending[key]
         self._mark_completed(key, merged=False)
         if not consumed_tokens:
-            self._failed_without_member_state.add(key)
+            outstanding = set(settings.branches) - pending.lost_branches.keys()
+            if outstanding:
+                self._failed_without_member_state[key] = outstanding
 
         if metadata is None:
             metadata = CoalesceMetadata.for_failure(
@@ -1135,6 +1174,7 @@ class CoalesceExecutor:
             consumed_tokens=consumed_tokens,
             coalesce_metadata=metadata,
             coalesce_name=coalesce_name,
+            failed_group_id=key[1] if not consumed_tokens else None,
         )
 
     def _execute_merge(
@@ -1517,12 +1557,9 @@ class CoalesceExecutor:
                 )
             )
 
-        # Clear completed keys to prevent unbounded memory growth
-        # After flush, no more tokens will arrive (source ended), so late-arrival
-        # detection is no longer needed. This prevents O(rows) memory accumulation
-        # in long-running pipelines.
+        # Completed keys are a cache. A nested sweep can precede further
+        # sibling work, so outstanding zero-arrival failures must survive it.
         self._completed_keys.clear()
-        self._failed_without_member_state.clear()
 
         return results
 
@@ -1587,6 +1624,13 @@ class CoalesceExecutor:
             raise OrchestrationInvariantError(f"Coalesce '{coalesce_name}' not registered")
 
         key = (coalesce_name, fork_group_id)
+
+        if key in self._failed_without_member_state:
+            outstanding = self._failed_without_member_state[key]
+            outstanding.discard(lost_branch)
+            if not outstanding:
+                del self._failed_without_member_state[key]
+            return None
 
         # Already completed (race with normal merge) — ignore.
         # Two-level lookup: FIFO cache then Landscape fallback.
