@@ -99,6 +99,10 @@ Telemetry uses aggregate logging to avoid "Warning Fatigue" - it logs every 100 
 
 Writes events to stdout/stderr for testing and local debugging.
 
+When a CLI command uses `--format json` or `--json`, stdout carries only the
+command's JSON output. Console telemetry goes to stderr in that mode, even
+with `output: stdout`. This applies to both pretty and JSON telemetry.
+
 ```yaml
 telemetry:
   exporters:

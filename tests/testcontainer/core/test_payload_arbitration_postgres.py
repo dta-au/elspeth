@@ -16,7 +16,7 @@ from tests.helpers.postgres_target import postgres_test_target
 from tests.unit.core.payload_ledger.test_arbitration import ArbitrationCases, limits, writer
 from tests.unit.core.payload_ledger.test_arbitration import supplied_binding as supplied_binding
 
-from elspeth.contracts.payload_identity import PayloadBinding
+from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import payload_namespaces_table
 from elspeth.core.payload_ledger import arbitration
@@ -57,6 +57,35 @@ def _settings(conn: Connection) -> dict[str, int]:
 
 
 class TestPostgresArbitration(ArbitrationCases):
+    @pytest.mark.parametrize("idle_ms", [3137, 3000, 60000, 3600000, 86400000, 2**31 - 1])
+    def test_local_budgets_read_only_the_requested_settings(self, ledger_db: LandscapeDB, idle_ms: int) -> None:
+        budget = replace(limits(), idle_timeout_ms=idle_ms)
+        with ledger_db.engine.begin() as conn:
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+            with patch.object(conn, "exec_driver_sql", wraps=conn.exec_driver_sql) as queries:
+                arbitration._set_local(conn, budget, monotonic() + 10)
+            assert _settings(conn) == {
+                "lock_timeout": budget.lock_timeout_ms,
+                "statement_timeout": budget.statement_timeout_ms,
+                "idle_in_transaction_session_timeout": idle_ms,
+            }
+            assert not any("pg_settings" in call.args[0] for call in queries.call_args_list)
+
+    def test_local_budgets_reject_an_ineffective_setting(self, ledger_db: LandscapeDB) -> None:
+        with ledger_db.engine.begin() as conn:
+            execute = conn.exec_driver_sql
+
+            def change_idle(statement: str) -> object:
+                if statement.startswith("SET LOCAL idle_in_transaction_session_timeout"):
+                    statement = "SET LOCAL idle_in_transaction_session_timeout = '61s'"
+                return execute(statement)
+
+            with (
+                patch.object(conn, "exec_driver_sql", side_effect=change_idle),
+                pytest.raises(PayloadLedgerError, match="budgets did not take effect"),
+            ):
+                arbitration._set_local(conn, limits(), monotonic() + 10)
+
     @pytest.mark.parametrize("cancel", [False, True], ids=["queued-timeout", "user-cancel"])
     def test_namespace_wait_cancellation(self, ledger_db: LandscapeDB, binding: PayloadBinding, cancel: bool) -> None:
         # The second waiter waits on the first waiter's tuple lock, then

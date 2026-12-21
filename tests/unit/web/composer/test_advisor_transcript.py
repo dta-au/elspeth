@@ -410,7 +410,7 @@ def test_visible_transcript_changes_exact_binding_but_repeated_evidence_does_not
     first = _tool_result("one", json.dumps({"success": True, "data": {"schema_fact": "A declared field"}}), _STATE_ORIGIN)
     owner.observe_messages([first])
     original = owner.snapshot()
-    owner.observe_messages([replace(first, tool_call_id="two")])
+    owner.observe_messages([_tool_result("two", first.content, _STATE_ORIGIN)])
     repeated = owner.snapshot()
     assert repeated.binding != original.binding
     assert repeated.semantic_binding == original.semantic_binding

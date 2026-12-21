@@ -8482,7 +8482,14 @@ async def test_escape_hatch_request_rejects_corrupt_discovery_result(
         for index, message in enumerate(messages):
             if isinstance(message, ToolResultMessage) and message.tool_call_id == call_id:
                 row_index = index
-                stored[index] = replace(message, content=stored_content, content_parts=(PromptGuardContentPart(stored_content),))
+                # Simulate a malformed result at its source, before transport binds its content.
+                stored[index] = ToolResultMessage(
+                    tool_call_id=call_id,
+                    content=stored_content,
+                    content_parts=(PromptGuardContentPart(stored_content),),
+                    origin=message.origin,
+                    cache_control=message.cache_control,
+                )
         return project_messages(stored, offered)
 
     monkeypatch.setattr(hint_projection, "project_request_messages", corrupt_advisor_result)
