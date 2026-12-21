@@ -820,17 +820,18 @@ sizes bounded relative to the measured hold time.
 
 ### Per-worker JSONL journal is forensic-only at N>1
 
-When `dump_to_jsonl` is enabled, each worker writes to its **own** file,
-`<db>.journal.<uuid-hex>.jsonl`, where the hex is the worker_id's uuid suffix
-(`cli.py:2516`, `follower.py:77-84`). This dissolves the file-corruption half
-of a shared journal.
+With `dump_to_jsonl` enabled, SQLite defaults to `<db>.journal.jsonl` for
+the leader and `<db>.journal.<uuid-hex>.jsonl` for each follower. An
+explicit `dump_to_jsonl_path` overrides the worker suffix. PostgreSQL
+requires an explicit path. Keep an inventory of all effective destinations
+and [back them up with Landscape](backup-and-recovery.md#cli-change-journal-backup-and-restore).
 
-**It does not dissolve the ordering half.** Per-statement `timestamp` stamps
-are *not* WAL commit order across processes, so at N>1 the JSONL journal is
-**forensic-only — not a replayable backup** (ADR-030 Supported list). Restore
-tooling **gates on worker-count = 1 provenance** and will refuse a multi-worker
-journal. A true total order (an in-transaction `journal_seq` counter) is noted
-as future work, not 0.6.0. At N=1 the journal remains a usable backup.
+At N>1, use the JSONL journal **only for forensic analysis**. Statement
+timestamps cannot reconstruct the order in which processes committed.
+Require single-worker provenance before using a journal as a backup.
+At N=1, include the original destination when recovering a run so the
+writer can finish delivering any pending batches. See the
+[JSONL settings](../reference/configuration.md#jsonl-change-journal).
 
 ### Shared group + group-writable state dir + umask
 

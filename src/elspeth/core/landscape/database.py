@@ -2795,6 +2795,33 @@ class LandscapeDB:
                 exc.add_note(f"Landscape engine disposal also failed: {type(cleanup_exc).__name__}")
             raise
 
+    @classmethod
+    def validate_journal_override(cls, configured_url: str, selected_url: str, *, explicit_path: str | None) -> None:
+        """A SQLite --database override must not share a journal across independent outboxes."""
+
+        def same_destination(left: Path, right: Path) -> bool:
+            if left.resolve() == right.resolve():
+                return True
+            try:
+                return left.samefile(right)
+            except FileNotFoundError:
+                # A journal need not exist before the first transaction.
+                return False
+
+        configured = parse_database_url(configured_url)
+        selected = cls._journal_sqlite_db_path(parse_database_url(selected_url))
+        if configured.get_backend_name() == "sqlite":
+            original = cls._journal_sqlite_db_path(configured)
+            if same_destination(original, selected):
+                return
+
+        original_journal = Path(cls._resolve_journal_path(configured_url, explicit_path=explicit_path))
+        selected_journal = Path(cls._resolve_journal_path(selected_url, explicit_path=explicit_path))
+        if same_destination(original_journal, selected_journal):
+            raise ValueError(
+                "The --database override would share a journal with another Landscape. Use settings for the selected database."
+            )
+
     @staticmethod
     def _resolve_journal_path(
         connection_string: str,

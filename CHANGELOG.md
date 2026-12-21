@@ -189,6 +189,11 @@ or an image.
   integer such as `90`. Replace quoted numbers, floats and booleans before
   running with these settings. Cleanup is manual.
   Library callers must use the deployment-bound API in `elspeth.core.retention.purge`.
+- **Check configured JSONL journal paths before recovery.** Confirmed purge
+  and `resume`, `export-resume` and `abandon` with `--execute` now recover
+  and write the configured journal. If a `--database` override would direct
+  two different databases to the same journal, use settings for the intended
+  database and its own journal. Keep [matching journals with each backup](docs/runbooks/backup-and-recovery.md#cli-change-journal-backup-and-restore).
 - **Finish exports before retiring payloads.** Once purge marks an expired
   run, ELSPETH refuses resume, copying payloads for replay or verification,
   and restarting the audit export. Another holder can keep the same bytes.

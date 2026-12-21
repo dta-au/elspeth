@@ -2033,7 +2033,7 @@ def _orchestrator_context(
         )
 
 
-def _open_writable_landscape(config: ElspethSettings, *, passphrase: str | None, create_tables: bool) -> LandscapeDB:
+def _open_writable_landscape(config: ElspethSettings, *, db_url: str, passphrase: str | None, create_tables: bool) -> LandscapeDB:
     """Open the configured writer and recover its journal before accepting new work."""
     from elspeth.core.landscape import LandscapeDB
 
@@ -2046,7 +2046,7 @@ def _open_writable_landscape(config: ElspethSettings, *, passphrase: str | None,
         )
 
     return LandscapeDB.from_url(
-        config.landscape.url,
+        db_url,
         passphrase=passphrase,
         create_tables=create_tables,
         dump_to_jsonl=config.landscape.dump_to_jsonl,
@@ -2059,6 +2059,17 @@ def _open_writable_landscape(config: ElspethSettings, *, passphrase: str | None,
             else config.landscape.dump_to_jsonl_payload_base_path
         ),
     )
+
+
+def _open_recovery_landscape(config: ElspethSettings, *, db_url: str, passphrase: str | None, execute: bool) -> LandscapeDB:
+    """Keep previews read-only and recover the selected writer's backlog before takeover."""
+    from elspeth.core.landscape import LandscapeDB
+
+    if not execute:
+        return LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False, read_only=True)
+    if config.landscape.dump_to_jsonl and db_url != config.landscape.url:
+        LandscapeDB.validate_journal_override(config.landscape.url, db_url, explicit_path=config.landscape.dump_to_jsonl_path)
+    return _open_writable_landscape(config, db_url=db_url, passphrase=passphrase, create_tables=False)
 
 
 def _execute_pipeline_with_instances(
@@ -2093,7 +2104,7 @@ def _execute_pipeline_with_instances(
         ExecutionResult with run_id, status, rows_processed
     """
     refuse_deferred_secret_validation_in_run()
-    db = _open_writable_landscape(config, passphrase=passphrase, create_tables=True)
+    db = _open_writable_landscape(config, db_url=config.landscape.url, passphrase=passphrase, create_tables=True)
 
     try:
         payload_store = open_run_store(db, config)
@@ -2228,7 +2239,7 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     else:
         preflight = PreflightResult(dependency_runs=(), gate_results=())
 
-    db = _open_writable_landscape(config, passphrase=passphrase, create_tables=True)
+    db = _open_writable_landscape(config, db_url=config.landscape.url, passphrase=passphrase, create_tables=True)
 
     try:
         payload_store = open_run_store(db, config)
@@ -3133,7 +3144,7 @@ def purge(
             with (
                 LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=True)
                 if dry_run
-                else _open_writable_landscape(config, passphrase=passphrase, create_tables=False)
+                else _open_writable_landscape(config, db_url=url, passphrase=passphrase, create_tables=False)
             ) as db:
                 binding = ready_binding(db, store)
                 manager = PurgeManager(db, FilesystemPayloadStore.open_existing(binding))
@@ -3545,7 +3556,6 @@ def resume(
 
     refuse_deferred_secret_validation_in_run()
     from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
-    from elspeth.core.landscape import LandscapeDB
 
     # Settings are REQUIRED for topology validation
     settings_path = Path(settings_file).expanduser() if settings_file else Path("settings.yaml")
@@ -3638,7 +3648,7 @@ def resume(
     from elspeth.core.landscape.database import SchemaCompatibilityError
 
     try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False, read_only=not execute)
+        db = _open_recovery_landscape(settings_config, db_url=db_url, passphrase=passphrase, execute=execute)
     except SchemaCompatibilityError as e:
         # Read-only opens skip the writer's SQLite admission precheck. Keep
         # its preserve/refuse guidance without opening a writable connection.
@@ -4018,7 +4028,6 @@ def export_resume(
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
-    from elspeth.core.landscape import LandscapeDB
     from elspeth.engine.orchestrator.export import audit_export_resume_refusal, resume_audit_export
 
     settings_path = Path(settings_file).expanduser() if settings_file else Path("settings.yaml")
@@ -4072,7 +4081,7 @@ def export_resume(
         raise typer.Exit(1) from None
 
     try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False, read_only=not execute)
+        db = _open_recovery_landscape(settings_config, db_url=db_url, passphrase=passphrase, execute=execute)
     except Exception as e:
         typer.echo(f"Error connecting to database: {e}", err=True)
         raise typer.Exit(1) from None
@@ -4291,7 +4300,6 @@ def abandon(
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
-    from elspeth.core.landscape import LandscapeDB
     from elspeth.engine.orchestrator.abandon import abandon_leaderless_run, inspect_leaderless_run
 
     settings_path = Path(settings_file).expanduser() if settings_file else Path("settings.yaml")
@@ -4331,7 +4339,7 @@ def abandon(
         raise typer.Exit(1) from None
 
     try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
+        db = _open_recovery_landscape(settings_config, db_url=db_url, passphrase=passphrase, execute=execute)
     except Exception as e:
         typer.echo(f"Error connecting to database: {e}", err=True)
         raise typer.Exit(1) from None

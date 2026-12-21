@@ -3279,6 +3279,14 @@ paths. Changing destinations leaves the original backlog with its owner.
 Reopen with the original path to drain it. Landscape serializes concurrent
 drains for the same owner across processes.
 
+Confirmed managed purge and the `--execute` forms of `resume`, `export-resume`
+and `abandon` honor these settings. Their previews leave the journal untouched.
+For a recovery command with a SQLite `--database` override, relative journal
+paths resolve from the selected database directory. ELSPETH refuses execution
+if different databases would use the same journal. This can happen even with
+default paths, for example when `run.db` and `run.sqlite` sit in one directory.
+Use settings that identify the intended database and its original journal.
+
 Each journalled transaction commits a batch to `sidecar_journal_outbox`
 before publication. Each JSON line carries `journal_batch_id`,
 `journal_batch_ordinal` and `journal_batch_size`. The publisher syncs and

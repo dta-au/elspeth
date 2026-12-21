@@ -343,7 +343,7 @@ def _check_cli(entry: ast.FunctionDef) -> None:
     database = _with(
         lease[9],
         "LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=True) if dry_run "
-        "else _open_writable_landscape(config, passphrase=passphrase, create_tables=False) as db",
+        "else _open_writable_landscape(config, db_url=url, passphrase=passphrase, create_tables=False) as db",
     )
     assert len(database) == 4
     assert ast.unparse(database[0]) == "binding = ready_binding(db, store)"
@@ -377,7 +377,7 @@ def _check_landscape_writer(writer: ast.FunctionDef) -> None:
         "hint='The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.')",
     ]
     assert ast.unparse(body[2]) == (
-        "return LandscapeDB.from_url(config.landscape.url, passphrase=passphrase, create_tables=create_tables, "
+        "return LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=create_tables, "
         "dump_to_jsonl=config.landscape.dump_to_jsonl, dump_to_jsonl_path=config.landscape.dump_to_jsonl_path, "
         "dump_to_jsonl_fail_on_error=config.landscape.dump_to_jsonl_fail_on_error, "
         "dump_to_jsonl_include_payloads=config.landscape.dump_to_jsonl_include_payloads, "
@@ -395,7 +395,7 @@ def test_cli_reaches_the_enrolled_manager() -> None:
 @pytest.mark.parametrize(
     ("before", "after"),
     [
-        ("config.landscape.url", "other.url"),
+        ("LandscapeDB.from_url(db_url,", "LandscapeDB.from_url(other.url,"),
         ("create_tables=create_tables", "create_tables=True"),
         ("dump_to_jsonl=config.landscape.dump_to_jsonl", "dump_to_jsonl=False"),
         ("config.landscape.dump_to_jsonl_path", "None"),
@@ -435,6 +435,7 @@ def test_cli_rejects_changed_writer(before: str, after: str) -> None:
         ("read_only=True", "read_only=False"),
         ("if dry_run else _open_writable_landscape", "if not dry_run else _open_writable_landscape"),
         ("_open_writable_landscape(config,", "_open_writable_landscape(other,"),
+        ("db_url=url,", "db_url=other.url,"),
         ("create_tables=False) as db", "create_tables=True) as db"),
         ("ready_binding(db, store)", "ready_binding(other, store)"),
         ("open_existing(binding)", "open_existing(other)"),
