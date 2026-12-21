@@ -195,7 +195,7 @@ def _project_post_call_hints(result: dict[str, JsonValue], select_hints: _Select
     if raw in ("<redacted-response-sequence>", "<redacted-response-projection-limit>"):
         del result["post_call_hints"]
         return
-    if type(raw) is not list:
+    if type(raw) is not list or not raw:
         raise CorruptDiscoveryResultError(f"{record} has invalid post-call hints")
     try:
         hints = tuple(admit_composer_hint(item) for item in raw)

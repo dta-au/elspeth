@@ -194,6 +194,13 @@ def test_tool_result_to_dict_emits_post_call_hints_when_populated() -> None:
     assert offered["post_call_hints"] == ["did you call inspect_source?"]
 
 
+def test_wire_projection_refuses_an_explicit_empty_post_call_list() -> None:
+    payload: dict[str, Any] = _success_result().to_dict()
+    payload["post_call_hints"] = []
+    with pytest.raises(CorruptDiscoveryResultError, match="invalid post-call hints"):
+        project_wire_result(payload, frozenset(), "set_source", ToolResultVariant.COMPLETED)
+
+
 def test_bare_post_call_text_is_refused_at_construction_and_readback() -> None:
     with pytest.raises(TypeError, match="ComposerHint"):
         replace(_success_result(), post_call_hints=("bare text",))

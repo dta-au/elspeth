@@ -1,4 +1,4 @@
-"""Contracts for the user-facing Composer mutation-tool reference."""
+"""Contracts for the user-facing Composer tool reference."""
 
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,19 @@ def _list_item(section: str, code_name: str) -> str:
 
 def _tool_schema(name: str) -> dict[str, Any]:
     return next(definition["parameters"] for definition in get_tool_definitions() if definition["name"] == name)
+
+
+def test_plugin_inventories_direct_readers_to_single_plugin_hints() -> None:
+    reference = _reference()
+    for tool in ("list_sources", "list_sinks"):
+        section = reference.split(f"### `{tool}`", maxsplit=1)[1].split("\n### ", maxsplit=1)[0]
+        returns, usage = section.split("**When to use:**", maxsplit=1)
+        assert "`composer_hints`" not in returns, tool
+        assert "`available`" in returns and "`prohibited`" in returns, tool
+        assert "`get_plugin_schema`" in usage and "`get_plugin_assistance`" in usage, tool
+
+    schema = reference.split("### `get_plugin_schema`", maxsplit=1)[1].split("\n### ", maxsplit=1)[0]
+    assert "`composer_hints`" in schema
 
 
 def test_upsert_node_reference_tracks_structural_node_schema() -> None:

@@ -85,13 +85,17 @@ to inspect validation when state inspection diagnostics exceed the budget.
 
 ### `list_sources`
 
-List available source plugins with their full catalog summaries.
+Find source plugins that can read the user's data.
 
 **Parameters:** None
 
-**Returns:** Array of full `PluginSummary` entries — `name`, `description`, `config_fields` (name, type, required, description, default per option), usage guidance, `composer_hints`, and `secret_requirements` — plus a `prohibited` array naming any source banned from the web authoring surface, with its closed reason. `get_plugin_schema` is needed only for enum values, nested option shapes, or the raw JSON schema.
+The `available` array lists each source's `name`, `description`, `config_fields`,
+usage guidance and `secret_requirements`. The `prohibited` array names sources
+that web policy prohibits and explains why. Neither array includes Composer hints.
 
-**When to use:** At the start of composition to discover what source types are available, or when the user asks what data formats are supported.
+**When to use:** Check which input formats are available. Once you choose a
+source, call `get_plugin_schema` for its options and hints or
+`get_plugin_assistance` for guidance.
 
 ---
 
@@ -109,13 +113,17 @@ List available transform plugins as a selection index.
 
 ### `list_sinks`
 
-List available sink plugins with their full catalog summaries.
+Find sink plugins that can write to the user's destination.
 
 **Parameters:** None
 
-**Returns:** Array of full `PluginSummary` entries — `name`, `description`, `config_fields` (name, type, required, description, default per option), usage guidance, `composer_hints`, and `secret_requirements` — plus a `prohibited` array naming any sink banned from the web authoring surface, with its closed reason. `get_plugin_schema` is needed only for enum values, nested option shapes, or the raw JSON schema.
+The `available` array lists each sink's `name`, `description`, `config_fields`,
+usage guidance and `secret_requirements`. The `prohibited` array names sinks
+that web policy prohibits and explains why. Neither array includes Composer hints.
 
-**When to use:** When the user describes where output should go — CSV files, databases, cloud storage.
+**When to use:** Check which destinations are available. Once you choose a
+sink, call `get_plugin_schema` for its options and hints or
+`get_plugin_assistance` for guidance.
 
 ---
 
@@ -128,7 +136,10 @@ Get the full configuration schema for a specific plugin.
 | `plugin_type` | string | **Yes** | `"source"`, `"transform"`, or `"sink"` |
 | `name` | string | **Yes** | Plugin name (e.g. `"csv"`, `"llm"`, `"database"`) |
 
-**Returns:** Full JSON Schema for the plugin's `options` configuration — field names, types, defaults, enums, and descriptions — plus `usage_when_not_to_use`, the plugin's own stated prohibition (null when it states none). The discovery digest points an omitted transform prohibition here.
+The result includes the JSON Schema for the plugin's `options`, applicable
+`composer_hints` as strings and `usage_when_not_to_use`, the plugin's own
+stated prohibition (null when it states none). The discovery digest points
+an omitted transform prohibition here.
 
 **When to use:** Before configuring any plugin. The schema is the source of truth for what options a plugin accepts. Do not guess option names — always check the schema first.
 
@@ -618,8 +629,9 @@ Place a secret reference marker in the pipeline config. The secret is resolved a
 
 ## Tool Result Format
 
-Every tool returns a `ToolResult`. The model receives it serialized verbatim;
-the audit row receives the redaction manifest's projection of the same object.
+Every tool returns a `ToolResult`. For each model or MCP request, Composer
+delivers hints as strings only when the request offers all the tools each hint
+requires. The audit row receives the redaction manifest's projection.
 The key vocabulary is one registry (`src/elspeth/web/composer/tool_result_envelope.py`)
 that the producer, the redaction manifest, and the planner's closed discovery
 twin all derive from, and this section is pinned to it by
@@ -661,7 +673,7 @@ Present only when set:
 | `data` | most tools | The tool-specific payload; each tool's description names its keys. A failure carries `error`, and `error_code` when the failure has a closed code; a credential-wiring failure adds `credential_fields`, `components`, and `repair`; a proposal under approval custody carries `status: "APPROVAL_REQUIRED"` with `proposal_id`; a prevalidation rejection carries `status: "PREVALIDATION_REJECTED"` with `applied: false` |
 | `runtime_preflight` | `preview_pipeline` | Runtime readiness check: `is_valid`, `checks`, `readiness`, `errors`, `warnings`, `semantic_contracts` |
 | `validation_delta` | successful mutations | `new_errors`, `resolved_errors`, `new_warnings`, `resolved_warnings` relative to the state before the call |
-| `post_call_hints` | successful mutations whose plugin returns them | Plugin-authored next steps |
+| `post_call_hints` | when guidance applies, including after mutations and incomplete blob listings | A list of strings with next steps or notices about omitted files |
 | `plugin_schemas` | failed option-shape mutations | `"<kind>/<plugin>"` → the plugin's schema (`json_schema`, `knob_schema`, `composer_hints`, `secret_requirements`, …) |
 | `validation_guidance` | failed mutations | `codes`: each `error_code` → `explanation` and `suggested_fix`; `explain_tool` when a code had no catalogue entry |
 | `applied_component` | successful incremental mutations | The stored `source` / `sources` / `nodes` / `outputs` / `edges` the call touched — the authoritative post-change state, so no confirming read is needed |

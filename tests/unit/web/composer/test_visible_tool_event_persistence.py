@@ -136,7 +136,7 @@ async def _stored_transcript(service, session, context):
     return rows, AdvisorTranscriptOwner(request="Continue", history=history).snapshot()
 
 
-async def _stored_guidance(visible_writer, name, *, earlier_copy=None):
+async def _stored_guidance(visible_writer, name, *, invalid_copy=None):
     from tests.unit.web.composer.test_operation_outcome_persistence import _web_dispatch
 
     service, session, _, holder = visible_writer
@@ -146,8 +146,10 @@ async def _stored_guidance(visible_writer, name, *, earlier_copy=None):
     if name == "set_metadata":
         hints = (ComposerHint("Always"), ComposerHint("Inspect", frozenset({"inspect_source"})))
         selected = replace(result, post_call_hints=hints).to_dict()
-        if earlier_copy == "selected":
+        if invalid_copy == "selected":
             selected["post_call_hints"] = [hint.text for hint in hints]
+        elif invalid_copy == "empty_selected":
+            selected["post_call_hints"] = []
     else:
         # The dispatcher encodes live PluginSummary objects at the wire boundary.
         assert invocation.result_canonical is not None
@@ -204,7 +206,7 @@ async def _stored_guidance(visible_writer, name, *, earlier_copy=None):
         plugin_crash_pending=False,
         session_operation_context=context,
     )
-    if earlier_copy == "public":
+    if invalid_copy == "public":
         # The earlier declarative redactor replaced each string separately.
         display = canonical_json(json.loads(display) | {"post_call_hints": ["<redacted-response-text>"] * 2})
         public["invocation"]["result_canonical"] = display
@@ -237,19 +239,20 @@ async def _stored_guidance(visible_writer, name, *, earlier_copy=None):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("name", "earlier_copy", "reason"),
+    ("name", "invalid_copy", "reason"),
     [
         ("set_metadata", "selected", "invalid post-call hints"),
+        ("set_metadata", "empty_selected", "invalid post-call hints"),
         ("set_metadata", "public", "invalid post-call hints"),
         ("list_sources", "selected", "inventory outside"),
         ("list_sinks", "selected", "inventory outside"),
     ],
 )
-async def test_completed_guidance_refuses_earlier_stored_shapes(visible_writer, name, earlier_copy, reason):
-    row, audit_row, transcript = await _stored_guidance(visible_writer, name, earlier_copy=earlier_copy)
-    _message_response(row if earlier_copy == "public" else audit_row)
+async def test_completed_guidance_refuses_invalid_stored_shapes(visible_writer, name, invalid_copy, reason):
+    row, audit_row, transcript = await _stored_guidance(visible_writer, name, invalid_copy=invalid_copy)
+    _message_response(row if invalid_copy == "public" else audit_row)
     with pytest.raises(CorruptDiscoveryResultError, match=reason):
-        _message_response(audit_row if earlier_copy == "public" else row)
+        _message_response(audit_row if invalid_copy == "public" else row)
     with pytest.raises(CorruptDiscoveryResultError, match=reason):
         project_advisor_transcript(transcript)
     with pytest.raises(CorruptDiscoveryResultError, match=reason):
