@@ -6,6 +6,7 @@ import textwrap
 from collections.abc import Sequence
 
 import pytest
+
 from tests.unit.architecture import test_web_landscape_mutation_fencing as gate
 from tests.unit.architecture._payload_transaction_owners import _unit_problems, ledger_ownership_problems, proven_ledger_writers
 

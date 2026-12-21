@@ -14,12 +14,12 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from tests.helpers.tree_gate import iter_gate_sources
 
 from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY, PromptGuardContentPart
 from elspeth.web.composer.tool_result_message import build_tool_result_message
+from tests.helpers.tree_gate import iter_gate_sources
 
 _ROOT = Path(__file__).resolve().parents[3] / "src"
 _COMPOSER = "elspeth.web.composer."

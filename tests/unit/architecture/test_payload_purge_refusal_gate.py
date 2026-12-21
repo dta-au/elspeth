@@ -12,6 +12,9 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import String
+
+from elspeth.core.landscape.schema import metadata
+from elspeth.core.payload_ledger.semantics import FieldRole, classify_landscape_fields
 from tests.helpers.tree_gate import iter_gate_sources
 from tests.unit.architecture.payload_purge_inventory import payload_sites
 from tests.unit.architecture.payload_purge_sites import (
@@ -21,9 +24,6 @@ from tests.unit.architecture.payload_purge_sites import (
     PARENT_REFERENCES,
     RECOVERY_AND_MEMBER_DIGESTS,
 )
-
-from elspeth.core.landscape.schema import metadata
-from elspeth.core.payload_ledger.semantics import FieldRole, classify_landscape_fields
 
 SRC_ROOT = Path(__file__).resolve().parents[3] / "src"
 PACKAGE_ROOT = SRC_ROOT / "elspeth"

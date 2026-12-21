@@ -14,12 +14,24 @@ from typing import Any, cast, get_args
 from urllib.parse import unquote, urlsplit
 
 import pytest
-import tests.fixtures.dag_scenario_corpus.harness as corpus_harness
-import tests.fixtures.dag_scenario_corpus.loader as loader_module
-import tests.fixtures.dag_scenario_corpus.schema as corpus_schema
 import yaml
 from markdown_it import MarkdownIt
 from pydantic import BaseModel, ValidationError
+
+import tests.fixtures.dag_scenario_corpus.harness as corpus_harness
+import tests.fixtures.dag_scenario_corpus.loader as loader_module
+import tests.fixtures.dag_scenario_corpus.schema as corpus_schema
+from elspeth.config_loading import load_settings_from_yaml_string
+from elspeth.contracts import Determinism, PipelineRow, PluginSchema, RunStatus
+from elspeth.contracts.schema_contract import FieldContract, SchemaContract
+from elspeth.core.dag import ExecutionGraph
+from elspeth.engine.orchestrator import landscape_registration
+from elspeth.engine.orchestrator.preflight import (
+    assemble_and_validate_pipeline_config,
+    execution_sinks_for_runtime,
+)
+from elspeth.plugins.infrastructure import manager as manager_module
+from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 from tests.fixtures.dag_scenario_corpus.harness import compute_fixture_sha256, render_settings, semantic_runtime_projection
 from tests.fixtures.dag_scenario_corpus.loader import (
     DEFAULT_MANIFEST_PATH,
@@ -73,18 +85,6 @@ from tests.fixtures.dag_scenario_corpus.schema import (
     SummaryRunExpectation,
     Workflow,
 )
-
-from elspeth.config_loading import load_settings_from_yaml_string
-from elspeth.contracts import Determinism, PipelineRow, PluginSchema, RunStatus
-from elspeth.contracts.schema_contract import FieldContract, SchemaContract
-from elspeth.core.dag import ExecutionGraph
-from elspeth.engine.orchestrator import landscape_registration
-from elspeth.engine.orchestrator.preflight import (
-    assemble_and_validate_pipeline_config,
-    execution_sinks_for_runtime,
-)
-from elspeth.plugins.infrastructure import manager as manager_module
-from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 
 EXPECTED_DIMENSION_VALUES = (
     "config",

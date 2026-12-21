@@ -39,7 +39,7 @@ import structlog
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import SecretBytes
-from sqlalchemy import Connection, insert
+from sqlalchemy import Connection, Engine, insert
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.errors import AuditIntegrityError
@@ -64,12 +64,13 @@ from tests.unit.web.sessions.session_test_authority import FencedSessionServiceH
 
 
 @pytest.fixture
-def engine():
+def engine(request: pytest.FixtureRequest) -> Engine:
     eng = create_session_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
+    request.addfinalizer(eng.dispose)
     initialize_session_schema(eng)
     return eng
 
@@ -105,12 +106,13 @@ def _make_session(
     )
 
 
-def _route_client(tmp_path: Path, settings: WebSettings) -> TestClient:
+def _route_client(request: pytest.FixtureRequest, tmp_path: Path, settings: WebSettings) -> TestClient:
     """Build a route app with independent connections for durable worker SQL."""
     eng = create_session_engine(
         f"sqlite:///{tmp_path / 'route-sessions.db'}",
         connect_args={"check_same_thread": False},
     )
+    request.addfinalizer(eng.dispose)
     initialize_session_schema(eng)
     service = FencedSessionServiceHarness(
         eng,
@@ -186,9 +188,10 @@ def _route_client(tmp_path: Path, settings: WebSettings) -> TestClient:
 
 
 @pytest.fixture
-def test_client(tmp_path: Path) -> TestClient:
+def test_client(request: pytest.FixtureRequest, tmp_path: Path) -> TestClient:
     """The shared open-local route fixture, with governance disabled."""
     return _route_client(
+        request,
         tmp_path,
         WebSettings(
             data_dir=tmp_path,
@@ -223,9 +226,9 @@ def closed_local_settings(tmp_path: Path) -> WebSettings:
 
 
 @pytest.fixture
-def closed_local_app(tmp_path: Path, closed_local_settings: WebSettings) -> TestClient:
+def closed_local_app(request: pytest.FixtureRequest, tmp_path: Path, closed_local_settings: WebSettings) -> TestClient:
     """The same route app as ``test_client`` with closed local governance."""
-    return _route_client(tmp_path, closed_local_settings)
+    return _route_client(request, tmp_path, closed_local_settings)
 
 
 @pytest.fixture

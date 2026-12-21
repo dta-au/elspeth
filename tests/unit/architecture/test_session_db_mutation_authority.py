@@ -22,11 +22,11 @@ from typing import Literal
 
 import pytest
 from sqlalchemy import Table
-from tests.helpers.tree_gate import iter_gate_files
 
 from elspeth.web.sessions import models as session_models
 from elspeth.web.sessions.models import metadata as sessions_metadata
 from elspeth_lints.core.ast_dump import stable_ast_dump
+from tests.helpers.tree_gate import iter_gate_files
 
 Scope = Literal["session", "global"]
 DatabaseDomain = Literal["sessions", "non_sessions", "unknown"]
