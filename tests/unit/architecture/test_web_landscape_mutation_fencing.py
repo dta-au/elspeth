@@ -17616,7 +17616,7 @@ _REVIEWED_REGISTRY_MODULES = {
     "src/elspeth/core/landscape/database.py": "f47ac07570ea785bd54bfd55f276c373cf752967c639505b1a5426e51b4ead7e",
     _PAYLOAD_DURABILITY_PATH: "ed3327b4eec3af3ccbcf85d5712ed55ab72ffb483e6135c27bd4b4fe3de30fd7",
     # Arbitration and purge preflight now share the same entry checks before checkout.
-    _PAYLOAD_ARBITRATION_PATH: "feca91daf93d92978cb894b8f76d8c3055757decdaff7e1414ce1422b22c282b",
+    _PAYLOAD_ARBITRATION_PATH: "ca7eeb79237ea0ab282a4d96a236c5b113d4dbc8662fd53f088a551e280eaa0b",
 }
 
 
@@ -28864,6 +28864,8 @@ def test_payload_arbitration_opener_and_settings_require_the_guarded_transaction
         ("statement - 1", "statement + 1"),
         ('diag.sqlstate == "57014"', "True"),
         ("SET LOCAL lock_timeout", "SET lock_timeout"),
+        ("current_setting('lock_timeout')", "current_setting('statement_timeout')"),
+        ("(lock, statement, idle)", "(statement, lock, idle)"),
         ("'{statement}ms'", "'{lock}ms'"),
         ("'{idle}ms'", "'{request}ms'"),
         ("_owner.active is not self", "False"),
