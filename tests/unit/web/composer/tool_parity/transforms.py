@@ -73,8 +73,8 @@ def _inventory_fixture(name: str) -> ToolParityFixture:
 
 
 _SET_METADATA_ERROR = ArgumentErrorFields(
-    "tool argument",
-    "a valid value",
+    "set_metadata arguments",
+    "an object with a nonblank patch.name",
     "invalid value",
     ToolArgumentErrorCategory.MODEL_VALIDATION,
     "invalid_metadata_name",
