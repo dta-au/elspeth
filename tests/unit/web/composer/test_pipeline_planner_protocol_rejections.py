@@ -716,6 +716,45 @@ async def test_terminal_text_blocks_accept_the_first_proposal_without_retry(
 
 
 @pytest.mark.asyncio
+async def test_terminal_text_block_with_extra_metadata_requests_a_fresh_proposal(tmp_path: Path, tool_context: ToolContext) -> None:
+    pipeline = _pipeline(tmp_path)
+    first = _response_with_call_id("first", "emit_pipeline_proposal", {"pipeline": pipeline})
+    first.choices[0].message.content = cast(str | None, [{"type": "text", "text": "inspect", "other": _UNADMITTED_MODEL_TEXT}])
+    retry = _response_with_call_id("retry", "emit_pipeline_proposal", {"pipeline": pipeline})
+    completion = _ScriptedCompletion(first, retry)
+    recorder = BufferingRecorder()
+
+    result = await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+
+    initial, retried = completion.requests
+    assert retried["messages"] == [*initial["messages"], {"role": "user", "content": _MALFORMED_NOTICE}]
+    refused_call, accepted_call = recorder.llm_calls
+    assert refused_call.status is ComposerLLMCallStatus.MALFORMED_RESPONSE
+    assert refused_call.error_message == "MALFORMED_RESPONSE"
+    refused, accepted = recorder.planner_attempts
+    assert refused.phase is ComposerPlannerAttemptPhase.RESPONSE
+    assert refused.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+    assert refused.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+    assert refused.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+    for ordinal, (request, call, attempt) in enumerate(
+        zip(completion.requests, recorder.llm_calls, recorder.planner_attempts, strict=True), start=1
+    ):
+        assert call.planner_call_ordinal == attempt.planner_call_ordinal == ordinal
+        assert call.messages_hash == stable_hash(request["messages"])
+        assert call.tools_spec_hash == stable_hash(request["tools"])
+    assert accepted_call.status is ComposerLLMCallStatus.SUCCESS
+    assert accepted.phase is ComposerPlannerAttemptPhase.CANDIDATE
+    assert accepted.outcome is ComposerPlannerAttemptOutcome.ACCEPTED
+    assert accepted.led_to is ComposerPlannerAttemptLedTo.DONE
+    assert result.proposal.repair_count == 0
+    assert recorder.invocations == ()
+    (candidate,) = recorder.private_candidates
+    assert candidate.tool_call_id == "retry"
+    assert candidate.status == "accepted"
+    assert json.loads(candidate.arguments_canonical)["pipeline"] == pipeline
+
+
+@pytest.mark.asyncio
 @_text_block_cases
 async def test_planner_replays_text_blocks_through_guard_and_private_receipt(
     tmp_path: Path, tool_context: ToolContext, content: list[dict[str, Any]] | tuple[dict[str, Any], ...]

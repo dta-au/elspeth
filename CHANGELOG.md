@@ -27,6 +27,13 @@ or an image.
 
 ### Upgrade notes
 
+- **Check provider text blocks used by the Composer planner.** Each text
+  block must contain `type: text` and a string `text`. The optional
+  `cache_control` may be null or use `type: ephemeral` with an optional
+  `ttl` of `5m` or `1h`. Configure the provider or adapter to omit other
+  fields. The planner rejects the entire response if a block contains
+  unsupported fields, even when it includes a valid final proposal. The
+  existing retry limits apply. A retry can incur another provider charge.
 - **Check nested collectors.** A successful collector inside another scope
   or a branch ending at a coalesce or row union must return exactly one row
   per enclosing member. Use a single summary such as `batch_stats` without
