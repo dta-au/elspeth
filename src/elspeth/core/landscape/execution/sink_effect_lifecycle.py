@@ -37,6 +37,7 @@ from elspeth.core.landscape._helpers import now
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import landscape_clock_resolution, read_landscape_decision_time
 from elspeth.core.landscape.errors import LandscapeRecordError, SinkEffectLeaseLiveError
+from elspeth.core.landscape.execution.result_payloads import require_sink_members_on
 from elspeth.core.landscape.execution.sink_effect_attempt_results import (
     decode_sink_effect_returned_result,
     encode_sink_effect_returned_result,
@@ -282,6 +283,8 @@ class SinkEffectLifecycle:
                 raise LandscapeRecordError("sink effect plan input kind is divergent")
             if row.state != SinkEffectState.RESERVED.value:
                 if row.plan_json == encoded_plan and row.plan_hash == plan.plan_hash:
+                    if row.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
+                        require_sink_members_on(conn, run_id=row.run_id, effect_id=effect_id)
                     return self._effect_loader.load(row)
                 raise LandscapeRecordError("sink effect has a divergent plan")
             # The bind fence is ownership identity, not expiry: any rival
@@ -382,6 +385,7 @@ class SinkEffectLifecycle:
                         ),
                         member_dispositions,
                     )
+                require_sink_members_on(conn, run_id=row.run_id, effect_id=effect_id)
             winner = conn.execute(select(sink_effects_table).where(sink_effects_table.c.effect_id == effect_id)).fetchone()
             if winner is None:  # pragma: no cover - same transaction
                 raise LandscapeRecordError("prepared sink effect disappeared")
@@ -646,6 +650,8 @@ class SinkEffectLifecycle:
                 )
             ).fetchone()
             if existing_intent is not None:
+                if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
+                    require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id, ordinal=request.member_ordinal)
                 return self._attempt_loader.load(existing_intent)
             ordinal = int(
                 conn.scalar(
@@ -687,6 +693,8 @@ class SinkEffectLifecycle:
                     )
                     .values(member_state=SinkEffectState.IN_FLIGHT.value)
                 )
+            if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
+                require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id, ordinal=request.member_ordinal)
             row = conn.execute(select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == attempt_id)).one()
             assert operation is not None
             return self._attempt_loader.load(row)
@@ -896,6 +904,7 @@ class SinkEffectLifecycle:
                     raise LandscapeRecordError("finalized member result descriptor is divergent")
                 if member.evidence_hash != evidence_hash:
                     raise LandscapeRecordError("finalized member result evidence is divergent")
+                require_sink_members_on(conn, run_id=effect.run_id, effect_id=effect.effect_id, ordinal=attempt.member_ordinal)
                 return
             disposition, reason_hash = self._member_result_disposition(result, member_ordinal=int(attempt.member_ordinal))
             values: dict[str, object] = {
@@ -906,7 +915,7 @@ class SinkEffectLifecycle:
             }
             if reason_hash is not None:
                 values["reason_hash"] = reason_hash
-            conn.execute(
+            updated = conn.execute(
                 sink_effect_members_table.update()
                 .where(
                     sink_effect_members_table.c.effect_id == effect.effect_id,
@@ -915,6 +924,9 @@ class SinkEffectLifecycle:
                 )
                 .values(**values)
             )
+            if updated.rowcount != 1:
+                raise LandscapeRecordError("sink effect member result was not recorded")
+            require_sink_members_on(conn, run_id=effect.run_id, effect_id=effect.effect_id, ordinal=attempt.member_ordinal)
 
     @staticmethod
     def _member_result_disposition(

@@ -423,6 +423,8 @@ def test_resume_calls_prepare_for_run() -> None:
     from typing import Never
 
     from elspeth.contracts import Checkpoint, ResumePoint
+    from elspeth.contracts.payload_policy import RunPayloadPolicy
+    from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
     from elspeth.engine.orchestrator import PipelineConfig
     from elspeth.engine.orchestrator import resume as resume_module
     from elspeth.engine.orchestrator.core import Orchestrator
@@ -446,6 +448,8 @@ def test_resume_calls_prepare_for_run() -> None:
         payload_store: MockPayloadStore,
         *,
         worker_id: str | None = None,
+        payload_dependencies: PayloadDependencyPlan | None = None,
+        payload_policy: RunPayloadPolicy | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         on_resume_point_refreshed: Callable[[ResumePoint], None] | None = None,
     ) -> Never:

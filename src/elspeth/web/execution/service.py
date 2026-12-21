@@ -56,6 +56,9 @@ from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, IncompleteSourceResumeError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
+from elspeth.contracts.payload_identity import PayloadAssociation, PayloadLedgerError, PayloadRunMode
+from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.plugin_semantics import SemanticOutcome, UnknownSemanticPolicy
@@ -79,6 +82,10 @@ from elspeth.core.events import EventBus
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
+from elspeth.core.payload_ledger.permit import cancellation_for_permit, stage_for_permit
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.core.secrets import SecretResolutionError, collect_secret_ref_marker_sites, refuse_deferred_secret_validation_in_run
 from elspeth.engine.orchestrator.core import Orchestrator
@@ -125,6 +132,7 @@ from elspeth.web.coordination.approval_authority import (
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
+from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.execution._semantic_helpers import semantic_affected_component_id
 from elspeth.web.execution._validation_materialization import (
     FILE_INJECT_PLUGIN,
@@ -710,6 +718,66 @@ def _state_has_secret_ref_sites(state: CompositionState, env_ref_names: frozense
         *(output.options for output in state.outputs),
     )
     return any(collect_secret_ref_marker_sites(options, env_ref_names) for options in option_trees)
+
+
+def _web_payload_policy(settings: WebSettings) -> RunPayloadPolicy:
+    return RunPayloadPolicy.for_storage(shared=resolve_deployment_state_mode(settings) == "external-postgresql")
+
+
+def _stage_web_payloads(
+    db: LandscapeDB,
+    *,
+    root: Path,
+    run_id: str,
+    permit: RunStartPermitBinding | None,
+    expected_blobs: tuple[PayloadAssociation, ...],
+    policy: RunPayloadPolicy,
+) -> RunPayloadContext:
+    """Use the same reservation on retries, including a previously prepared header."""
+    if permit is None:
+        return RunPayloadContext.stage(db, root=root, run_id=run_id, policy=policy)
+    if permit.run_id != run_id:
+        raise AuditIntegrityError("Web payload reservation and start permit identify different runs")
+    return stage_for_permit(db, root=root, permit=permit, expected_blobs=expected_blobs, policy=policy)
+
+
+def _dispose_failed_web_stage(
+    stage: RunPayloadContext,
+    *,
+    permit: RunStartPermitBinding | None,
+    envelope: RestoredExecutionEnvelope | None,
+    user_id: str | None,
+    auth_provider_type: str | None,
+    admission_decision: ChargeableAdmissionDecision | None,
+    pre_effect_guard: Callable[[], None],
+) -> bool:
+    """Consume an unstarted permit after a durable session failure. Never take over a prepared RUN."""
+    pre_effect_guard()
+    if permit is None:
+        stage.retire_staging()
+        return True
+    if envelope is None or envelope.openrouter_catalog_sha256 is None or envelope.openrouter_catalog_source is None:
+        raise AuditIntegrityError("A failed start permit requires its admitted catalog evidence")
+    decision = cancellation_for_permit(stage.db, root=stage.store.binding.root, permit=permit, policy=stage.store.policy)
+    if decision.staging != stage.store.authority or decision.binding != stage.store.binding:
+        raise AuditIntegrityError("Failed start disposition does not match its original payload reservation")
+    if decision.mode is not PayloadRunMode.CANCELLED:
+        # Another worker promoted the stage after our initial admission read.
+        return False
+    evidence = envelope.web_plugin_policy_evidence
+    RecorderFactory(stage.db).run_lifecycle.materialize_cancelled_permit(
+        permit,
+        deep_thaw(envelope.settings.audit_safe_config),
+        hashing.CANONICAL_VERSION,
+        payload_admission=decision,
+        openrouter_catalog_sha256=envelope.openrouter_catalog_sha256,
+        openrouter_catalog_source=envelope.openrouter_catalog_source,
+        initiated_by_user_id=user_id,
+        auth_provider_type=auth_provider_type,
+        web_plugin_policy_evidence=replace(evidence, admission_decision=admission_decision) if evidence is not None else None,
+        pre_effect_guard=pre_effect_guard,
+    )
+    return True
 
 
 @observation_boundary(
@@ -3695,6 +3763,7 @@ class ExecutionServiceImpl:
                         worker_id=mint_worker_id(str(run.id)),
                         window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
                         entry_point="web-durable-cancel",
+                        payload_binding=require_ready_payload_root(db, self._settings.get_payload_store_path()),
                     )
                     try:
                         lease.guard_external_effect()
@@ -3708,6 +3777,9 @@ class ExecutionServiceImpl:
                     binding,
                     config,
                     hashing.CANONICAL_VERSION,
+                    payload_admission=cancellation_for_permit(
+                        db, root=self._settings.get_payload_store_path(), permit=binding, policy=_web_payload_policy(self._settings)
+                    ),
                     openrouter_catalog_sha256=cancellation.openrouter_catalog_sha256,
                     openrouter_catalog_source=cancellation.openrouter_catalog_source,
                     initiated_by_user_id=cancellation.user_id,
@@ -4162,6 +4234,9 @@ class ExecutionServiceImpl:
         session_operation_context = session_operation_lease.context
         sink_effect_gate_passed = False
         run_start_permit: RunStartPermitBinding | None = None
+        payload_context: RunPayloadContext | None = None
+        prepared_start = False
+        handed_to_engine = False
         admission_decision: ChargeableAdmissionDecision | None = None
         admission_refusal_pending = False
         prompt_snapshots: tuple[PromptReviewSnapshot, ...] = ()
@@ -4251,6 +4326,7 @@ class ExecutionServiceImpl:
                 landscape_db = open_landscape_db(self._settings)
                 admission = RunStartAdmissionRepository(landscape_db).observe(run_start_permit)
                 if admission is not None and admission.state is RunStartAdmissionState.PREPARED:
+                    prepared_start = True
                     resume_existing = False
                 latest_run = self._call_async(self._session_service.get_run(run_uuid))
                 if latest_run.cancel_requested_at is not None:
@@ -4900,19 +4976,35 @@ class ExecutionServiceImpl:
             # No blob payload bytes enter durable runtime storage until the
             # final Landscape config agrees with the approval binding.
             session_operation_lease.guard_external_effect()
-            payload_store = FilesystemPayloadStore(base_path=self._settings.get_payload_store_path())
+            root = self._settings.get_payload_store_path()
+            payload_policy = _web_payload_policy(self._settings)
+            payload_store: PayloadStore
+            blob_roles = tuple(PayloadAssociation(f"web_blob:{blob_id}", digest, True) for blob_id, digest in admitted_blob_rows)
+            if resume_existing:
+                # Only the new engine seat can reacquire the original inputs.
+                binding = require_ready_payload_root(landscape_db, root)
+                payload_store = FilesystemPayloadStore.open_existing(binding)
+            else:
+                payload_context = _stage_web_payloads(
+                    landscape_db,
+                    root=root,
+                    run_id=run_id,
+                    permit=run_start_permit,
+                    expected_blobs=blob_roles,
+                    policy=payload_policy,
+                )
+                payload_store = payload_context.store
 
-            # Stage admitted blob_rows content before the orchestrator runs:
-            # the source validates each payload ref with ``exists()`` before
-            # emitting a row, and the transform retrieves by content hash.
-            # The blob read verifies bytes under the custody lock; store is
-            # content-addressed and idempotent. The equality check binds the
-            # run payload to the session blob's content identity.
-            if admitted_blob_rows:
+            # Recovery verified each existing seal or the exact committed
+            # header. Only missing roles need a new read under blob custody.
+            if payload_context is not None and blob_roles:
+                staged_roles = frozenset(payload_context.associations)
                 staging_blob_service = self._blob_service
                 if staging_blob_service is None:
                     raise RuntimeError("blob_rows sources require BlobServiceProtocol wiring")
-                for staged_blob_id, expected_ref in admitted_blob_rows:
+                for (staged_blob_id, expected_ref), role in zip(admitted_blob_rows, blob_roles, strict=True):
+                    if role in staged_roles:
+                        continue
                     if restored_envelope is not None:
                         item = next(item for item in restored_envelope.blob_inputs if item.reference.blob_id == staged_blob_id)
                         staged_content = read_retained_input(item.retained)
@@ -4920,7 +5012,8 @@ class ExecutionServiceImpl:
                         staged_content = self._call_async(
                             staging_blob_service.read_blob_content(staged_blob_id, session_operation_context=session_operation_context)
                         )
-                    stored_ref = payload_store.store(staged_content)
+                    session_operation_lease.guard_external_effect()
+                    stored_ref = payload_context.store.store_as(staged_content, field_name=role.field_name, critical=role.critical)
                     if stored_ref != expected_ref:
                         raise BlobIntegrityError(str(staged_blob_id), expected=expected_ref, actual=stored_ref)
 
@@ -5049,17 +5142,20 @@ class ExecutionServiceImpl:
                         pipeline_config,
                         graph,
                         payload_store=payload_store,
+                        payload_policy=payload_policy,
                         settings=settings,
                         shutdown_event=shutdown_event,
                         pre_effect_guard=session_operation_lease.guard_external_effect,
                         check_coordination_latch=session_operation_lease.guard_external_effect,
                     )
                 else:
+                    handed_to_engine = True
                     result = orchestrator.run(
                         pipeline_config,
                         graph=graph,
                         settings=settings,
                         payload_store=payload_store,
+                        payload_context=payload_context,
                         audit_export_content_store=audit_export_content_store,
                         audit_export_content_store_resolver=audit_export_content_store_resolver,
                         secret_resolutions=secret_resolution_inputs or None,
@@ -5558,6 +5654,7 @@ class ExecutionServiceImpl:
             # narrower fix for that asymmetry is tracked separately if
             # observed in the wild.
             run_already_terminal = False
+            failure_confirmed = False
             if not exc_is_signal:
                 probe_outcome = self._probe_run_already_terminal(
                     run_uuid,
@@ -5667,6 +5764,7 @@ class ExecutionServiceImpl:
                         # The helper returns an explicit degradation result for
                         # DB/filesystem persistence failure instead of raising
                         # that transient over the original pipeline exception.
+                        failure_confirmed = status_update_exc_class is None
                         if status_update_exc_class is not None:
                             # Class names only: ``str(status_err)`` can surface
                             # SQL + bound parameters + ``__cause__`` credentials.
@@ -5712,6 +5810,25 @@ class ExecutionServiceImpl:
                     ),
                     session_operation_lease=session_operation_lease,
                 )
+                if payload_context is not None and not prepared_start and not handed_to_engine:
+                    # A failed event alone cannot settle an unconfirmed start.
+                    # Leave the session open for recovery until disposition.
+                    if not failure_confirmed or isinstance(exc, PayloadCommitUnknown):
+                        raise
+                    try:
+                        disposed = _dispose_failed_web_stage(
+                            payload_context,
+                            permit=run_start_permit,
+                            envelope=restored_envelope,
+                            user_id=user_id,
+                            auth_provider_type=auth_provider_type,
+                            admission_decision=admission_decision,
+                            pre_effect_guard=session_operation_lease.guard_external_effect,
+                        )
+                    except (AuditIntegrityError, PayloadLedgerError, SessionOperationFenceLost, SQLAlchemyError, OSError) as cleanup_error:
+                        raise exc from cleanup_error
+                    if not disposed:
+                        raise
                 terminal_event_persisted = True
             raise
         finally:

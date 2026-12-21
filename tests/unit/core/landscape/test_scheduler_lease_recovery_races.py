@@ -198,6 +198,7 @@ def _seed_run_rows_tokens(engine: Tier1Engine, token_ids: tuple[str, ...], *, le
                     worker_id=worker_id,
                     run_id=RUN_ID,
                     role="leader" if worker_id == leader_worker_id else "follower",
+                    entry_point="run" if worker_id == leader_worker_id else "join",
                     status="active",
                     registered_at=BASE,
                     heartbeat_expires_at=landscape_database_now(engine) + timedelta(hours=1),
@@ -238,14 +239,25 @@ def _seed_run_rows_tokens(engine: Tier1Engine, token_ids: tuple[str, ...], *, le
 
 def _handoff_to_recovery_leader(engine: Tier1Engine) -> None:
     """Model takeover after the former leader's redrive claim, before the tested sweep."""
+    deadline = landscape_database_now(engine) + timedelta(hours=1)
     with engine.begin() as conn:
+        conn.execute(
+            update(run_workers_table)
+            .where(run_workers_table.c.run_id == RUN_ID, run_workers_table.c.role == "leader")
+            .values(role="follower")
+        )
+        conn.execute(
+            update(run_workers_table)
+            .where(run_workers_table.c.worker_id == _RECOVERY_TOKEN.worker_id)
+            .values(role="leader", entry_point="resume", heartbeat_expires_at=deadline)
+        )
         conn.execute(
             update(run_coordination_table)
             .where(run_coordination_table.c.run_id == RUN_ID)
             .values(
                 leader_worker_id=_RECOVERY_TOKEN.worker_id,
                 leader_epoch=_RECOVERY_TOKEN.leader_epoch,
-                leader_heartbeat_expires_at=landscape_database_now(engine) + timedelta(hours=1),
+                leader_heartbeat_expires_at=deadline,
             )
         )
 

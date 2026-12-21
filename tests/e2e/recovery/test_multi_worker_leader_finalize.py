@@ -46,6 +46,7 @@ from sqlalchemy import select, update
 from elspeth.contracts import Determinism, PipelineRow, PluginSchema, RunStatus
 from elspeth.contracts.coordination import DEFAULT_ITEM_STALL_BUDGET_SECONDS, DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, WorkerMembershipToken
 from elspeth.contracts.errors import OrchestrationInvariantError, RunWorkerEvictedError
+from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
@@ -63,6 +64,10 @@ from elspeth.core.landscape.schema import (
     scheduler_events_table,
     token_work_items_table,
 )
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.processor import RowProcessor
@@ -75,7 +80,7 @@ from tests.fixtures.plugins import CollectSink
 PEER_OWNER = "follower-peer"
 
 
-def _admit_peer(factory: RecorderFactory, run_id: str) -> WorkerMembershipToken:
+def _admit_peer(factory: RecorderFactory, run_id: str, binding: PayloadBinding) -> WorkerMembershipToken:
     """Keep the peer's durable membership available to every injected continuation."""
     with factory._db.engine.connect() as conn:
         existing = conn.execute(
@@ -89,6 +94,7 @@ def _admit_peer(factory: RecorderFactory, run_id: str) -> WorkerMembershipToken:
         worker_id=PEER_OWNER,
         config_hash=config_hash,
         window_seconds=300,
+        payload_binding=binding,
     )
 
 
@@ -194,10 +200,20 @@ class _FastMonotonic:
         return cur
 
 
+def _leader_payload(db: LandscapeDB, root: FilesystemPayloadStore, run_id: str, graph: ExecutionGraph) -> RunPayloadStore:
+    return RunPayloadStore.resume(
+        db,
+        binding=require_ready_payload_root(db, root.base_path),
+        token=leader_token_for(db, run_id),
+        dependencies=PayloadDependencyPlan.from_graph(graph),
+    )
+
+
 def _seed_peer_leased_row(
     db: LandscapeDB,
     payload_store: FilesystemPayloadStore,
     run_id: str,
+    graph: ExecutionGraph,
     *,
     ingest_sequence: int,
     lease_expires_offset: float,
@@ -212,9 +228,9 @@ def _seed_peer_leased_row(
     """
     from datetime import timedelta
 
-    factory = RecorderFactory(db, payload_store=payload_store)
-    repo = TokenSchedulerRepository(db.engine)
-    peer_token = _admit_peer(factory, run_id)
+    leader = _leader_payload(db, payload_store, run_id, graph)
+    factory = RecorderFactory(db, payload_store=leader)
+    peer_token = _admit_peer(factory, run_id, leader.binding)
     data = {"id": 1000 + ingest_sequence, "value": ingest_sequence}
     row, token = factory.data_flow.create_row_with_token(
         source_node_id=source_node_id,
@@ -224,7 +240,7 @@ def _seed_peer_leased_row(
         ingest_sequence=1000 + ingest_sequence,
         coordination_token=leader_token_for(factory._db, run_id),
     )
-    item = repo.enqueue_ready(
+    item = factory.scheduler.enqueue_ready(
         token_id=token.token_id,
         row_id=row.row_id,
         node_id=source_node_id,
@@ -256,6 +272,7 @@ def _seed_follower_pending_sink_row(
     db: LandscapeDB,
     payload_store: FilesystemPayloadStore,
     run_id: str,
+    graph: ExecutionGraph,
     *,
     ingest_sequence: int,
     source_node_id: str,
@@ -276,14 +293,14 @@ def _seed_follower_pending_sink_row(
     follower processes continuations of journaled source rows, never phantom new
     source rows.
     """
-    from datetime import UTC, datetime, timedelta
+    from datetime import timedelta
 
     from elspeth.core.landscape.schema import rows_table
 
-    factory = RecorderFactory(db, payload_store=payload_store)
-    repo = TokenSchedulerRepository(db.engine)
-    peer_token = _admit_peer(factory, run_id)
-    datetime.now(UTC)
+    leader = _leader_payload(db, payload_store, run_id, graph)
+    factory = RecorderFactory(db, payload_store=leader)
+    peer_token = _admit_peer(factory, run_id, leader.binding)
+    follower = member_payload_store(db, binding=leader.binding, member_token=peer_token, dependencies=leader.dependencies)
     # Reuse an existing leader source row (a continuation child), not a new row.
     # The child's scheduler cursor MUST carry the parent row's ingest_sequence
     # (enqueue_ready enforces row_id↔ingest_sequence ownership).
@@ -306,7 +323,7 @@ def _seed_follower_pending_sink_row(
         coordination_token=leader_token_for(factory._db, run_id),
     )
     payload = TokenSchedulerRepository.serialize_row_payload(PipelineRow(data, _observed_contract(data)))
-    item = repo.enqueue_ready(
+    item = factory.scheduler.enqueue_ready(
         token_id=token.token_id,
         row_id=row_id,
         node_id=source_node_id,
@@ -326,7 +343,7 @@ def _seed_follower_pending_sink_row(
                 lease_expires_at=read_landscape_transaction_time(conn) + timedelta(seconds=300),
             )
         )
-    repo.mark_pending_sink(
+    TokenSchedulerRepository(db.engine, payload_store=follower).mark_pending_sink(
         work_item_id=item.work_item_id,
         row_payload_json=payload,
         sink_name=sink_name,
@@ -393,7 +410,7 @@ def test_wedged_alive_peer_bounded_wait_times_out_then_raises(tmp_path: Path) ->
     def _seed(run_id: str) -> None:
         # Unexpired lease, far in the future → reaper can never recover it.
         _seed_peer_leased_row(
-            db, payload_store, run_id, ingest_sequence=0, lease_expires_offset=10_000.0, source_node_id=_source_node_id(db, run_id)
+            db, payload_store, run_id, graph, ingest_sequence=0, lease_expires_offset=10_000.0, source_node_id=_source_node_id(db, run_id)
         )
 
     config, graph, _sink, _source = _build([{"id": 1, "value": 10}], _seed)
@@ -437,7 +454,7 @@ def test_deposed_leader_during_wait_breaks_out_via_latch(tmp_path: Path) -> None
 
     def _seed(run_id: str) -> None:
         _seed_peer_leased_row(
-            db, payload_store, run_id, ingest_sequence=0, lease_expires_offset=10_000.0, source_node_id=_source_node_id(db, run_id)
+            db, payload_store, run_id, graph, ingest_sequence=0, lease_expires_offset=10_000.0, source_node_id=_source_node_id(db, run_id)
         )
 
     config, graph, _sink, _source = _build([{"id": 1, "value": 10}], _seed)
@@ -510,11 +527,11 @@ def test_dead_peer_expired_lease_reaped_to_ready_in_loop(tmp_path: Path) -> None
         src = _source_node_id(db, run_id)
         # Live peer (unexpired) keeps has_peer_active_leases() True → loop runs.
         live_token["id"] = _seed_peer_leased_row(
-            db, payload_store, run_id, ingest_sequence=0, lease_expires_offset=10_000.0, source_node_id=src
+            db, payload_store, run_id, graph, ingest_sequence=0, lease_expires_offset=10_000.0, source_node_id=src
         )
         # Dead peer (expired lease, no registry row) → reapable each iteration.
         dead_token["id"] = _seed_peer_leased_row(
-            db, payload_store, run_id, ingest_sequence=1, lease_expires_offset=-1.0, source_node_id=src
+            db, payload_store, run_id, graph, ingest_sequence=1, lease_expires_offset=-1.0, source_node_id=src
         )
 
     config, graph, _sink, _source = _build([{"id": 1, "value": 10}], _seed)
@@ -566,7 +583,7 @@ def test_late_follower_pending_sink_is_drained_exactly_once(tmp_path: Path) -> N
 
     def _seed(run_id: str) -> None:
         follower_token["id"] = _seed_follower_pending_sink_row(
-            db, payload_store, run_id, ingest_sequence=0, source_node_id=_source_node_id(db, run_id), value=999
+            db, payload_store, run_id, graph, ingest_sequence=0, source_node_id=_source_node_id(db, run_id), value=999
         )
 
     config, graph, sink, _source = _build([{"id": 1, "value": 10}], _seed)
@@ -612,7 +629,7 @@ def test_late_follower_pending_sink_arriving_after_first_drain_pass_is_looped(tm
     def _seed(run_id: str) -> None:
         state["src"] = _source_node_id(db, run_id)
         # Early row: present before the source loop exits (drained on pass 1).
-        _seed_follower_pending_sink_row(db, payload_store, run_id, ingest_sequence=0, source_node_id=state["src"], value=1212)
+        _seed_follower_pending_sink_row(db, payload_store, run_id, graph, ingest_sequence=0, source_node_id=state["src"], value=1212)
 
     config, graph, sink, _source = _build([{"id": 1, "value": 10}], _seed)
 
@@ -625,7 +642,7 @@ def test_late_follower_pending_sink_arriving_after_first_drain_pass_is_looped(tm
         if not state["injected"]:
             state["injected"] = True
             _seed_follower_pending_sink_row(
-                db, payload_store, self._run_id, ingest_sequence=1, source_node_id=state["src"], value=state["late_value"]
+                db, payload_store, self._run_id, graph, ingest_sequence=1, source_node_id=state["src"], value=state["late_value"]
             )
         return results
 
@@ -661,7 +678,9 @@ def test_double_flush_guard_no_duplicate_leader_rows(tmp_path: Path) -> None:
     orch, db, payload_store = _make_orch(tmp_path)
 
     def _seed(run_id: str) -> None:
-        _seed_follower_pending_sink_row(db, payload_store, run_id, ingest_sequence=0, source_node_id=_source_node_id(db, run_id), value=888)
+        _seed_follower_pending_sink_row(
+            db, payload_store, run_id, graph, ingest_sequence=0, source_node_id=_source_node_id(db, run_id), value=888
+        )
 
     leader_rows = [{"id": 1, "value": 11}, {"id": 2, "value": 22}, {"id": 3, "value": 33}]
     config, graph, sink, _source = _build(leader_rows, _seed)
@@ -710,7 +729,7 @@ def test_follower_pending_sink_attribution_and_exactly_one_emission(tmp_path: Pa
 
     def _seed(run_id: str) -> None:
         follower_token["id"] = _seed_follower_pending_sink_row(
-            db, payload_store, run_id, ingest_sequence=0, source_node_id=_source_node_id(db, run_id), value=777
+            db, payload_store, run_id, graph, ingest_sequence=0, source_node_id=_source_node_id(db, run_id), value=777
         )
 
     config, graph, sink, _source = _build([{"id": 1, "value": 10}], _seed)
@@ -775,8 +794,12 @@ def test_end_to_end_exactly_once_with_follower_attributed_work(tmp_path: Path) -
 
     def _seed(run_id: str) -> None:
         src = _source_node_id(db, run_id)
-        follower_tokens.append(_seed_follower_pending_sink_row(db, payload_store, run_id, ingest_sequence=0, source_node_id=src, value=501))
-        follower_tokens.append(_seed_follower_pending_sink_row(db, payload_store, run_id, ingest_sequence=1, source_node_id=src, value=502))
+        follower_tokens.append(
+            _seed_follower_pending_sink_row(db, payload_store, run_id, graph, ingest_sequence=0, source_node_id=src, value=501)
+        )
+        follower_tokens.append(
+            _seed_follower_pending_sink_row(db, payload_store, run_id, graph, ingest_sequence=1, source_node_id=src, value=502)
+        )
 
     leader_rows = [{"id": 1, "value": 101}, {"id": 2, "value": 102}]
     config, graph, sink, _source = _build(leader_rows, _seed)

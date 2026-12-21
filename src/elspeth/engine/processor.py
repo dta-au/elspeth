@@ -94,6 +94,7 @@ if TYPE_CHECKING:
         CommittedCoalesceResidual,
         RecordedAggregationFailure,
     )
+    from elspeth.contracts.engine import CommittedCollectorResidual
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.contracts.group_binding_view import GroupBindingView
     from elspeth.contracts.payload_store import PayloadStore
@@ -166,6 +167,7 @@ from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindi
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.execution.result_payloads import hold_barrier_output
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler.restore_read_model import collector_scoped_completion_conflict
@@ -173,6 +175,8 @@ from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import (
     TokenSchedulerRepository,
 )
+from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.admission import OwedWork, WorkAdmissionRefused, WorkPrevented, shutdown_requested
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors import (
@@ -952,6 +956,8 @@ class RowProcessor:
                 prepare_recorded_aggregation_failure=self._prepare_recorded_aggregation_failure,
                 complete_recorded_aggregation_failure=self._dispose_failed_flush,
                 complete_committed_coalesce_residual=self._complete_committed_coalesce_residual,
+                prepare_committed_collector_release=self._prepare_committed_collector_release,
+                complete_committed_collector_residual=self._complete_committed_collector_residual,
                 closer_for_frame=self._barrier_intake.registered_closer_for_frame,
                 collector_executor=self._collector_executor,
                 collector_node_ids=self._collector_node_ids,
@@ -4288,6 +4294,7 @@ class RowProcessor:
                     row_data=self._load_committed_barrier_payload(
                         token_id=child.token_id,
                         token_data_ref=child.token_data_ref,
+                        node_id=residual.aggregation_node_id,
                         receipt_name=f"aggregation batch {residual.batch_id!r}",
                     ),
                     lineage_path=(
@@ -4370,6 +4377,8 @@ class RowProcessor:
             self._load_committed_barrier_payload(
                 token_id=f"aggregation-output:{receipt.batch_id}:{ordinal}",
                 token_data_ref=token_data_ref,
+                node_id=receipt.aggregation_node_id,
+                aggregation_slot=(receipt.batch_id, ordinal),
                 receipt_name=f"aggregation output {receipt.batch_id!r}",
             )
             for ordinal, token_data_ref in enumerate(receipt.output_refs)
@@ -4543,12 +4552,27 @@ class RowProcessor:
         *,
         token_id: str,
         token_data_ref: str,
+        node_id: str,
         receipt_name: str,
+        aggregation_slot: tuple[str, int] | None = None,
+        coalesce_effect_id: str | None = None,
     ) -> PipelineRow:
         """Load and validate a self-contained barrier-result payload."""
         if self._payload_store is None:
             raise OrchestrationInvariantError(f"Committed {receipt_name} requires a configured payload store")
         try:
+            proof = None
+            if isinstance(self._payload_store, RunPayloadStore):
+                if self._payload_store.authority.token != self._require_coordination_token():
+                    raise AuditIntegrityError("Barrier recovery requires the current leader's payload store")
+                proof = hold_barrier_output(
+                    self._payload_store,
+                    node_id=node_id,
+                    digest=token_data_ref,
+                    token_id=token_id if aggregation_slot is None else None,
+                    aggregation_slot=aggregation_slot,
+                    coalesce_effect_id=coalesce_effect_id,
+                )
             payload_bytes = self._payload_store.retrieve(token_data_ref)
         except PayloadNotFoundError as exc:
             raise AuditIntegrityError(f"Committed {receipt_name} token {token_id!r} payload {token_data_ref!r} is unavailable") from exc
@@ -4563,7 +4587,55 @@ class RowProcessor:
         contract_data = envelope["contract"]
         if type(data) is not dict or type(contract_data) is not dict:
             raise AuditIntegrityError(f"Committed {receipt_name} token {token_id!r} payload envelope has invalid data or contract fields")
-        return PipelineRow(data, SchemaContract.from_checkpoint(contract_data))
+        row = PipelineRow(data, SchemaContract.from_checkpoint(contract_data))
+        if proof is not None:
+            proof.require_dependencies(row)
+        return row
+
+    def _prepare_committed_collector_release(self, residual: CommittedCollectorResidual) -> CollectorRelease:
+        """Reopen the original outputs in release order under this leader's payload authority."""
+        receipt_name = f"collector {residual.collector_name!r} group {residual.group_id!r}"
+        released_tokens: list[TokenInfo] = []
+        for child in residual.children:
+            try:
+                row = self._load_committed_barrier_payload(
+                    token_id=child.token_id,
+                    token_data_ref=child.token_data_ref,
+                    node_id=residual.collector_node_id,
+                    receipt_name=receipt_name,
+                )
+            except PayloadPublicationDiscrepancy as exc:
+                raise AuditIntegrityError(f"Committed {receipt_name} has conflicting payload evidence for {child.token_id!r}") from exc
+            released_tokens.append(
+                TokenInfo(row_id=residual.row_id, token_id=child.token_id, lineage_path=child.lineage_path, row_data=row)
+            )
+        return self.route_collector_release(collector_name=CollectorName(residual.collector_name), released_tokens=tuple(released_tokens))
+
+    def _complete_committed_collector_residual(
+        self, residual: CommittedCollectorResidual, consumed: tuple[TokenInfo, ...], release: CollectorRelease
+    ) -> None:
+        """Finish survivor decisions and publish the committed collector release without invoking the plugin."""
+        survivors = tuple(token for token in consumed if token.token_id not in residual.quarantined_token_ids)
+        self.record_group_member_terminals(
+            survivors,
+            group_id=residual.group_id,
+            failure_reason="",
+            child_items=[],
+            group_failed=False,
+            frame_kind=FrameKind.EXPAND,
+            outcome=TerminalOutcome.SUCCESS,
+            path=TerminalPath.COALESCED,
+            already_terminal=residual.already_terminal,
+        )
+        # Quarantines received their terminal in the verdict transaction.
+        # They still own holds and participate in the exact release snapshot.
+        self._complete_collector_fire(
+            collector_name=CollectorName(residual.collector_name),
+            group_id=residual.group_id,
+            consumed_tokens=consumed,
+            scope_row_id=residual.row_id,
+            release=release,
+        )
 
     def _complete_committed_coalesce_residual(
         self,
@@ -4580,6 +4652,8 @@ class RowProcessor:
             row_data=self._load_committed_barrier_payload(
                 token_id=residual.result_token_id,
                 token_data_ref=residual.token_data_ref,
+                node_id=residual.coalesce_node_id,
+                coalesce_effect_id=residual.effect_id,
                 receipt_name=f"coalesce effect {residual.effect_id!r}",
             ),
         )

@@ -74,6 +74,7 @@ from elspeth.web.coordination.contracts import (
 from elspeth.web.sessions.pipeline_publication import PipelineProposalSettlementResult as PipelineProposalSettlementResult
 from elspeth.web.sessions.pipeline_settlement_payloads import ComposerOperationBinding
 from elspeth.web.sessions.prompt_file_review import PromptReviewSnapshot
+from elspeth.web.sessions.shared_imports import ImportRecord
 from elspeth.web.sessions.state_envelope import require_empty_source_column
 
 if TYPE_CHECKING:
@@ -2473,7 +2474,7 @@ class SessionOperationComposerCompletionMutations(Protocol):
         created_at: datetime,
         payload_digest: str,
         expires_at: datetime,
-    ) -> None: ...
+    ) -> UUID: ...
 
     def record_yaml_export(
         self,
@@ -2600,6 +2601,7 @@ class SessionOperationAuthority(Protocol):
         auth_provider_type: AuthProviderType,
         owner_instance_id: str,
         lease_seconds: int,
+        shared_import: ImportRecord | None = None,
     ) -> SessionRecord: ...
 
     def acquire(
@@ -2692,6 +2694,8 @@ class SessionServiceProtocol(Protocol):
         user_id: str,
         title: str,
         auth_provider_type: AuthProviderType,
+        *,
+        shared_import: ImportRecord | None = None,
     ) -> SessionRecord: ...
 
     def get_session_for_stream(self, session_id: UUID) -> SessionRecord:

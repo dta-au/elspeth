@@ -8,10 +8,10 @@ from tests.fixtures.landscape import leader_coordination_token
 
 from elspeth.contracts.enums import NodeType
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.row_data import RowDataResult, RowDataState
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.row_data import RowDataResult, RowDataState
 from elspeth.core.payload_store import FilesystemPayloadStore
 
 # Dynamic schema for tests that don't care about specific fields

@@ -19,6 +19,25 @@ allowed_external_types:
   # (register_expand_group, WS3's mint-path call site).
   - "core/dag/group_bindings:GroupBinding"
   - "core/dag/group_bindings:GroupBindingRegistry"
+  # Compiled graph queries. The per-node projections and collector map belong
+  # with the planner that derives them from the live ExecutionGraph.
+  - "core/payload_ledger/dependencies:PayloadDependencyPlan"
+  # The run store and staging context own a live database, lock and receipt
+  # cache. The share service and held reader check each operation against the
+  # current transaction. Only their identity, admission and policy values
+  # cross the data boundary. Those types live in contracts/.
+  - "core/payload_ledger/runtime:RunPayloadStore"
+  - "core/payload_ledger/runtime:RunPayloadContext"
+  - "core/payload_ledger/grants:ShareGrants"
+  - "core/payload_ledger/grants:HeldShare"
+  # The deployment service acquires the control directory lock, drives
+  # enrollment and restore, and holds a service lease across shutdown.
+  - "core/payload_ledger/activation:ActivationTarget"
+  - "core/payload_ledger/activation:ActiveDeployment"
+  # CLI display reads the ledger's in-process work queue and receipts.
+  # The ledger owns grouping, settlement and progress interpretation.
+  - "core/payload_ledger/discovery:PurgeProjection"
+  - "core/payload_ledger/executor:PurgePass"
   # Plugin bundle type shared between runtime construction, CLI, and web preflight
   - "plugins/infrastructure/runtime_factory:PluginBundle"
   # Application loading carries plugin-owned archived operational models into

@@ -49,6 +49,7 @@ from elspeth.contracts.errors import (
     RunLeadershipLostError,
     WriteLockHeldError,
 )
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape import run_coordination_repository as coordination_module
@@ -63,13 +64,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     record_coordination_events,
     verify_and_extend_leader_fence,
 )
-from elspeth.core.landscape.schema import (
-    metadata,
-    run_coordination_events_table,
-    run_coordination_table,
-    run_workers_table,
-    runs_table,
-)
+from elspeth.core.landscape.schema import metadata, run_coordination_events_table, run_coordination_table, run_workers_table, runs_table
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import (
     assert_deadline_within,
@@ -135,6 +130,7 @@ def _seed_run(engine: Tier1Engine, *, run_id: str = RUN_ID, status: str = "runni
         conn.execute(
             insert(runs_table).values(
                 run_id=run_id,
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 started_at=NOW,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",

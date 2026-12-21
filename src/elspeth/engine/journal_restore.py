@@ -635,6 +635,26 @@ class CollectorJournalRestorer:
         )
         recorded_keys = {failure.key for failure in recorded_failures}
 
+        # A completed hold alone cannot justify discarding a BLOCKED row.
+        # The coordinator normally publishes successful releases before
+        # hydration. A stale snapshot may still contain those members, but
+        # only the durable release record proves that the group closed.
+        residual_groups = frozenset(
+            group_id
+            for name, group_id, _ in group_of.values()
+            if (name, group_id) in completed_key_set and (name, group_id) not in recorded_keys
+        )
+        if residual_groups:
+            history = self._barrier_restore_reads.get_collector_adoption_history(
+                run_id=self._run_id, node_ids=frozenset(), collector_names=frozenset(), token_ids=(), group_ids=residual_groups
+            )
+            missing = residual_groups - history.released_group_ids
+            if missing:
+                raise AuditIntegrityError(
+                    f"Completed collector groups {sorted(missing)!r} in run {self._run_id!r} have BLOCKED members "
+                    "but no release record or recorded group failure."
+                )
+
         live_items: list[TokenWorkItem] = []
         for item in items:
             collector_name, group_id, _member_key = group_of[item.token_id]

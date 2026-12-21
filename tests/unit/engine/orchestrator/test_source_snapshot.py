@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,7 +11,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from elspeth.contracts import NodeType
 from elspeth.contracts.audit import Operation
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
@@ -18,9 +21,21 @@ from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator.source_snapshot import decode_source_snapshot, encode_source_snapshot, load_committed_source_snapshot
-from tests.fixtures.landscape import make_recorder_with_run
+from tests.fixtures.landscape import RecorderSetup, leader_token_for, make_factory, make_landscape_db, register_test_node
+from tests.fixtures.run_payload_admission import active_run_payload
+
+
+@pytest.fixture
+def snapshot_run(tmp_path: Path) -> Iterator[tuple[RecorderSetup, RunPayloadStore]]:
+    with make_landscape_db() as db:
+        run_id = "snapshot"
+        store = active_run_payload(db, tmp_path / "payloads", run_id)
+        factory = make_factory(db, payload_store=store)
+        source = register_test_node(factory.data_flow, run_id, "source", node_type=NodeType.SOURCE, plugin_name="source")
+        yield RecorderSetup(db, factory, run_id, source, leader_token_for(db, run_id)), store
 
 
 def test_snapshot_round_trip_preserves_sparse_source_indexes_and_contracts() -> None:
@@ -119,15 +134,15 @@ def test_snapshot_header_requires_exact_integer_version(version: object) -> None
             decode_source_snapshot(content, source_name="primary")
 
 
-def test_snapshot_metadata_requires_decodable_json(tmp_path: Path) -> None:
-    store = FilesystemPayloadStore(tmp_path / "payloads")
-    setup = make_recorder_with_run(payload_store=store)
+def test_snapshot_metadata_requires_decodable_json(snapshot_run: tuple[RecorderSetup, RunPayloadStore]) -> None:
+    setup, store = snapshot_run
     operation = setup.factory.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+    snapshot_ref = store.for_operation(operation.operation_id).store(encode_source_snapshot((), source_name="primary", max_bytes=4096))
     setup.factory.execution.complete_operation(
         operation.operation_id,
         "completed",
         coordination_token=setup.coordination_token,
-        output_data={"source_snapshot_version": 1, "source_snapshot_ref": "snapshot-ref"},
+        output_data={"source_snapshot_version": 1, "source_snapshot_ref": snapshot_ref},
         duration_ms=0,
     )
     record = setup.factory.execution.get_operations_for_run(setup.run_id)[0]
@@ -163,6 +178,9 @@ def test_snapshot_operation_requires_exact_integer_version(tmp_path: Path, versi
     factory.execution.get_operations_for_run.return_value = [operation]
     if type(version) is int:
         assert load_committed_source_snapshot(factory, store, run_id="run-source", source_id="source", source_name="primary") == ()
+        factory.execution.get_operations_for_run.return_value = [replace(operation, output_data_hash="0" * 64)]
+        with pytest.raises(AuditIntegrityError, match="metadata differs from the completed operation"):
+            load_committed_source_snapshot(factory, store, run_id="run-source", source_id="source", source_name="primary")
     else:
         with pytest.raises(AuditIntegrityError, match="invalid version"):
             load_committed_source_snapshot(factory, store, run_id="run-source", source_id="source", source_name="primary")
@@ -172,9 +190,10 @@ def test_snapshot_operation_requires_exact_integer_version(tmp_path: Path, versi
     ("error", "destination"),
     [("retained failure", None), (None, "quarantine"), ("retained failure", "quarantine")],
 )
-def test_committed_snapshot_refuses_quarantine_facts_on_an_ordinary_row(tmp_path: Path, error: str | None, destination: str | None) -> None:
-    store = FilesystemPayloadStore(tmp_path / "payloads")
-    setup = make_recorder_with_run(payload_store=store)
+def test_committed_snapshot_refuses_quarantine_facts_on_an_ordinary_row(
+    snapshot_run: tuple[RecorderSetup, RunPayloadStore], error: str | None, destination: str | None
+) -> None:
+    setup, store = snapshot_run
     contract = SchemaContract(
         mode="OBSERVED",
         fields=(FieldContract(normalized_name="query", original_name="query", python_type=str, required=False, source="inferred"),),
@@ -186,8 +205,8 @@ def test_committed_snapshot_refuses_quarantine_facts_on_an_ordinary_row(tmp_path
     record["quarantine_error"] = error
     record["quarantine_destination"] = destination
     content = f"{header}\n{checkpoint_dumps(record)}\n".encode()
-    snapshot_ref = store.store(content)
     operation = setup.factory.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+    snapshot_ref = store.for_operation(operation.operation_id).store(content)
     setup.factory.execution.complete_operation(
         operation.operation_id,
         "completed",
@@ -205,9 +224,10 @@ def test_committed_snapshot_refuses_quarantine_facts_on_an_ordinary_row(tmp_path
 
 
 @pytest.mark.parametrize("is_quarantined", [False, True])
-def test_committed_snapshot_preserves_each_valid_source_decision(tmp_path: Path, is_quarantined: bool) -> None:
-    store = FilesystemPayloadStore(tmp_path / "payloads")
-    setup = make_recorder_with_run(payload_store=store)
+def test_committed_snapshot_preserves_each_valid_source_decision(
+    snapshot_run: tuple[RecorderSetup, RunPayloadStore], is_quarantined: bool
+) -> None:
+    setup, store = snapshot_run
     contract = SchemaContract(
         mode="OBSERVED",
         fields=(FieldContract(normalized_name="query", original_name="query", python_type=str, required=False, source="inferred"),),
@@ -219,8 +239,8 @@ def test_committed_snapshot_preserves_each_valid_source_decision(tmp_path: Path,
         else SourceRow.valid({"query": "Alpha"}, contract=contract, source_row_index=0)
     )
     content = encode_source_snapshot((row,), source_name="primary", max_bytes=4096)
-    snapshot_ref = store.store(content)
     operation = setup.factory.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+    snapshot_ref = store.for_operation(operation.operation_id).store(content)
     setup.factory.execution.complete_operation(
         operation.operation_id,
         "completed",
@@ -235,3 +255,22 @@ def test_committed_snapshot_preserves_each_valid_source_decision(tmp_path: Path,
     ) == (row,)
     assert setup.factory.execution.get_operations_for_run(setup.run_id) == before
     assert store.retrieve(snapshot_ref) == content
+
+    setup.factory.run_coordination.release_seat(token=setup.coordination_token)
+    token = setup.factory.run_coordination.acquire_run_leadership(
+        run_id=setup.run_id,
+        worker_id=mint_worker_id(setup.run_id),
+        window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+        entry_point="resume",
+        payload_binding=store.binding,
+    )
+    try:
+        resumed = RunPayloadStore.resume(setup.db, binding=store.binding, token=token)
+        factory = make_factory(setup.db, payload_store=resumed)
+        assert load_committed_source_snapshot(
+            factory, resumed, run_id=setup.run_id, source_id=setup.source_node_id, source_name="primary"
+        ) == (row,)
+        assert factory.execution.get_operations_for_run(setup.run_id) == before
+        assert resumed.retrieve(snapshot_ref) == content
+    finally:
+        setup.factory.run_coordination.release_seat(token=token)

@@ -115,6 +115,7 @@ def _seed(engine: Tier1Engine, *, worker_heartbeat_offset: timedelta) -> Coordin
                 worker_id=LEADER_ID,
                 run_id=RUN_ID,
                 role="leader",
+                entry_point="run",
                 status="active",
                 registered_at=NOW,
                 heartbeat_expires_at=database_now + timedelta(seconds=WINDOW),

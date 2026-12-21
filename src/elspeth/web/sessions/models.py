@@ -76,7 +76,8 @@ from elspeth.web.sessions.composer_operations import COMPOSER_OPERATION_REQUEST_
 # rows remain valid with no snapshot; older databases are preserved/refused.
 # Epoch 80 adds Composer tool effect receipts and their provider-attempt custody.
 # Epoch 81 indexes both copies of a private diagnostic's replay identity.
-SESSION_SCHEMA_EPOCH = 81
+# Epoch 82 retains independent share import custody and acceptance outcomes.
+SESSION_SCHEMA_EPOCH = 82
 
 _SQLITE_ASCII_WHITESPACE = "char(9) || char(10) || char(11) || char(12) || char(13) || char(32)"
 _POSTGRESQL_ASCII_WHITESPACE = "chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(32)"
@@ -360,6 +361,79 @@ sessions_table = Table(
         _AUTH_PROVIDER_TYPE_CHECK,
         name="ck_sessions_auth_provider_type",
     ),
+)
+
+# A transfer is owned by the recipient independently of the source session.
+# Published identifiers are historical evidence. They must survive a recipient
+# deleting that session so retry cannot create another copy of the same import.
+shared_imports_table = Table(
+    "shared_imports",
+    metadata,
+    Column("import_id", String(64), primary_key=True),
+    Column("destination_id", String(36), nullable=False, unique=True),
+    Column("user_id", String, ForeignKey("identities.identity_id", ondelete="RESTRICT"), nullable=False),
+    Column("auth_provider_type", String, nullable=False),
+    Column("request_id", String(36), nullable=False),
+    Column("keyed", Boolean, nullable=False),
+    Column("token_hash", String(64), nullable=False),
+    Column("namespace", String(64), nullable=False),
+    Column("grant_id", String(64), nullable=False),
+    Column("generation", BigInteger, nullable=False),
+    Column("grant_hash", String(64), nullable=False),
+    Column("grant_expires_at", DateTime(timezone=True), nullable=False),
+    Column("source_session_id", String(36), nullable=False),
+    Column("source_state_id", String(36), nullable=False),
+    Column("manifest_hash", String(64), nullable=False),
+    Column("file_count", Integer, nullable=False),
+    Column("size_bytes", BigInteger, nullable=False),
+    Column("snapshot", LargeBinary, nullable=True),
+    Column("prepared_at", DateTime(timezone=True), nullable=False),
+    Column("accepted_at", DateTime(timezone=True), nullable=True),
+    Column("status", String(16), nullable=False),
+    Column("session_id", String(36), nullable=True, unique=True),
+    Column("state_id", String(36), nullable=True, unique=True),
+    Column("settled_at", DateTime(timezone=True), nullable=True),
+    UniqueConstraint("user_id", "auth_provider_type", "request_id", name="uq_shared_imports_recipient_request"),
+    CheckConstraint(_AUTH_PROVIDER_TYPE_CHECK, name="ck_shared_imports_provider"),
+    CheckConstraint("generation > 0 AND file_count >= 0 AND size_bytes > 0", name="ck_shared_imports_counts"),
+    *_lower_sha256_constraints("token_hash", name="ck_shared_imports_token_hash"),
+    *_lower_sha256_constraints("grant_hash", name="ck_shared_imports_grant_hash"),
+    *_lower_sha256_constraints("manifest_hash", name="ck_shared_imports_manifest_hash"),
+    CheckConstraint(
+        "(status IN ('PREPARED', 'ACCEPTED') AND snapshot IS NOT NULL AND settled_at IS NULL"
+        " AND session_id IS NULL AND state_id IS NULL"
+        " AND ((status = 'PREPARED' AND accepted_at IS NULL) OR (status = 'ACCEPTED' AND accepted_at IS NOT NULL))) OR "
+        "(status = 'PUBLISHED' AND snapshot IS NULL AND accepted_at IS NOT NULL AND settled_at IS NOT NULL"
+        " AND session_id IS NOT NULL AND state_id IS NOT NULL) OR "
+        "(status = 'DISCARDED' AND snapshot IS NULL AND settled_at IS NOT NULL AND session_id IS NULL AND state_id IS NULL)",
+        name="ck_shared_imports_custody",
+    ),
+    Index("ix_shared_imports_cleanup", "status", "prepared_at", "import_id"),
+    Index("ix_shared_imports_outstanding", "user_id", "status", "import_id"),
+    Index("ix_shared_imports_unclaimed", "status", "keyed", "prepared_at", "import_id"),
+)
+
+shared_import_files_table = Table(
+    "shared_import_files",
+    metadata,
+    Column("import_id", String(64), ForeignKey("shared_imports.import_id"), primary_key=True),
+    Column("sha256", String(64), primary_key=True),
+    Column("content", LargeBinary, nullable=False),
+    *_lower_sha256_constraints("sha256", name="ck_shared_import_files_digest"),
+)
+
+# Each provisional session remains private while its normal quota and seed
+# checks run. Publishing removes its marker in the state transaction. Archiving
+# an unsuccessful attempt removes only that attempt's marker.
+shared_import_attempts_table = Table(
+    "shared_import_attempts",
+    metadata,
+    Column("session_id", String(36), ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True),
+    Column("import_id", String(64), ForeignKey("shared_imports.import_id"), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("abandoned_at", DateTime(timezone=True), nullable=True),
+    Index("ix_shared_import_attempts_import", "import_id"),
+    Index("ix_shared_import_attempts_cleanup", "created_at", "session_id"),
 )
 
 # One membership row per live web process. SQLite deployments do not use this

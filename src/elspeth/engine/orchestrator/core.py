@@ -47,7 +47,7 @@ from elspeth.engine.orchestrator.preflight import require_sink_effect_admission
 from elspeth.engine.orchestrator.processor_factory import ProcessorFactory
 from elspeth.engine.orchestrator.resume import ResumeCoordinator
 from elspeth.engine.orchestrator.run_context_factory import RunContextFactory
-from elspeth.engine.orchestrator.run_lifecycle import RunLifecycleCoordinator
+from elspeth.engine.orchestrator.run_lifecycle import RunLifecycleCoordinator, resolve_new_run_id
 from elspeth.engine.orchestrator.run_modes import RunModeAdmissions, RuntimeRunMode, resolve_runtime_run_mode
 from elspeth.engine.orchestrator.run_state import (
     _RunFailedWithPartialResultError as _RunFailedWithPartialResultError,
@@ -67,6 +67,9 @@ if TYPE_CHECKING:
     from elspeth.contracts.call_mode import CallModeSession
     from elspeth.contracts.config.runtime import RuntimeCheckpointConfig, RuntimeConcurrencyConfig
     from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+    from elspeth.contracts.payload_admission import AuditOnlyAdmission, RunPayloadAdmission
+    from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding
+    from elspeth.contracts.payload_policy import RunPayloadPolicy
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
     from elspeth.contracts.preflight import PreflightResult
@@ -79,6 +82,8 @@ if TYPE_CHECKING:
     from elspeth.core.events import EventBusProtocol
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+    from elspeth.core.payload_ledger.runtime import RunPayloadContext
     from elspeth.core.rate_limit import RateLimitRegistry
     from elspeth.engine.clock import Clock
     from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
@@ -211,6 +216,10 @@ class Orchestrator:
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
+        payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
+        payload_associations: tuple[PayloadAssociation, ...] = (),
+        payload_context: RunPayloadContext | None = None,
+        payload_dependencies: PayloadDependencyPlan | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
     ) -> tuple[RecorderFactory, Any, CoordinationToken]:
         """DATABASE-phase delegator (test seam — see RunLifecycleCoordinator)."""
@@ -226,6 +235,10 @@ class Orchestrator:
             web_plugin_policy_evidence=web_plugin_policy_evidence,
             run_prompt_inputs=run_prompt_inputs,
             run_start_permit=run_start_permit,
+            payload_admission=payload_admission,
+            payload_associations=payload_associations,
+            payload_context=payload_context,
+            payload_dependencies=payload_dependencies,
             pre_effect_guard=pre_effect_guard,
         )
 
@@ -236,6 +249,7 @@ class Orchestrator:
         settings: ElspethSettings | None = None,
         *,
         payload_store: PayloadStore,
+        payload_policy: RunPayloadPolicy | None = None,
         audit_export_content_store: AuditExportContentStore | None = None,
         audit_export_content_store_resolver: AuditExportContentStoreResolver | None = None,
         secret_resolutions: list[SecretResolutionInput] | None = None,
@@ -252,6 +266,9 @@ class Orchestrator:
         check_coordination_latch: Callable[[], None] | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         run_start_permit: RunStartPermitBinding | None = None,
+        payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
+        payload_associations: tuple[PayloadAssociation, ...] = (),
+        payload_context: RunPayloadContext | None = None,
     ) -> RunResult:
         """Execute a pipeline run.
 
@@ -265,6 +282,8 @@ class Orchestrator:
             graph: Pre-validated execution graph (required)
             settings: Full settings (for post-run hooks like export)
             payload_store: PayloadStore for persisting source row payloads.
+            payload_policy: Storage and retry limits for this RUN. If a context
+                is supplied, its policy must match.
             secret_resolutions: Optional secret resolution records from
                 load_secrets_from_config(). Recorded in audit trail after run creation.
             preflight_results: Optional pre-flight results (dependency runs and
@@ -275,8 +294,11 @@ class Orchestrator:
             sink_factory: Creates a fresh sink instance by name. Required when
                 landscape export is enabled (the pipeline's sinks are already
                 closed by the time export runs).
-            run_id: Optional caller-supplied Landscape run ID. When omitted,
-                Landscape generates a run ID.
+            run_id: Optional caller-supplied Landscape run ID. Resolve the
+                reserved ID or allocate one once before any run preflight.
+            payload_admission: A staged RUN request or explicit zero-obligation admission.
+            payload_associations: Header fields covered by the staged receipts.
+            payload_context: A caller-prepared staging context owning payload_store.
             initiated_by_user_id: Optional authenticated web user that initiated the run.
             auth_provider_type: Optional auth provider namespace for the initiating user.
             run_start_permit: Immutable admission binding. An exact prepared
@@ -289,6 +311,7 @@ class Orchestrator:
         Raises:
             OrchestrationInvariantError: If graph or payload_store is not provided
         """
+        run_id = resolve_new_run_id(run_id, run_start_permit, payload_admission, payload_context)
         runtime_mode, admitted_run = self._run_mode_admissions.admit(config, settings)
         if admitted_run is not None:
             settings = admitted_run.settings
@@ -307,6 +330,7 @@ class Orchestrator:
             settings,
             admitted_run=admitted_run,
             payload_store=payload_store,
+            payload_policy=payload_policy,
             audit_export_content_store=audit_export_content_store,
             audit_export_content_store_resolver=audit_export_content_store_resolver,
             secret_resolutions=secret_resolutions,
@@ -323,6 +347,9 @@ class Orchestrator:
             check_coordination_latch=check_coordination_latch,
             pre_effect_guard=pre_effect_guard,
             run_start_permit=run_start_permit,
+            payload_admission=payload_admission,
+            payload_associations=payload_associations,
+            payload_context=payload_context,
             # Bound AT CALL TIME (not construction) so monkeypatch.setattr on
             # the class and patch.object on this instance keep intercepting.
             initialize_database_phase=self._initialize_database_phase,
@@ -353,7 +380,7 @@ class Orchestrator:
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None = None,
-        before_plugin_effects: Callable[[], None] | None = None,
+        before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
     ) -> RunResult:
         """Run-body delegator (test seam — see LeaderDrainCoordinator).
 
@@ -386,6 +413,7 @@ class Orchestrator:
         graph: ExecutionGraph,
         *,
         payload_store: PayloadStore,
+        payload_policy: RunPayloadPolicy | None = None,
         settings: ElspethSettings | None = None,
         shutdown_event: threading.Event | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
@@ -418,6 +446,7 @@ class Orchestrator:
             config,
             graph,
             payload_store=payload_store,
+            payload_policy=payload_policy,
             settings=settings,
             shutdown_event=shutdown_event,
             pre_effect_guard=pre_effect_guard,
@@ -432,6 +461,7 @@ class Orchestrator:
         config: PipelineConfig,
         graph: ExecutionGraph,
         window_seconds: float | None = None,
+        payload_binding: PayloadBinding | None = None,
     ) -> WorkerMembershipToken:
         """§B.1: atomic follower admission — public entry point (ADR-030).
 
@@ -447,4 +477,5 @@ class Orchestrator:
             config=config,
             graph=graph,
             window_seconds=window_seconds,
+            payload_binding=payload_binding,
         )

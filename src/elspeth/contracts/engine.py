@@ -6,9 +6,31 @@ from typing import ClassVar, TypedDict
 
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, AggregationMemberAction, TerminalOutcome, TerminalPath
+from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.freeze import require_int
 from elspeth.contracts.identity import LineageFrame
-from elspeth.contracts.node_state_context import NodeStateContext
+from elspeth.contracts.node_state_context import NodeStateContext, SerializedCompletionMetadata
+
+
+@dataclass(frozen=True, slots=True)
+class CollectorArrival:
+    """One hold in plugin input order, including excluded members."""
+
+    ref: TokenRef
+    state_id: str
+    lineage_path: tuple[LineageFrame, ...]
+    quarantine_hash: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CollectorSuccessVerdict:
+    """Bind the opener's flush and the ordered member holds to one release."""
+
+    opener_token_id: str
+    flush_state_id: str
+    arrivals: tuple[CollectorArrival, ...]
+    duration_ms: float
+    metadata: SerializedCompletionMetadata
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +154,60 @@ class CommittedCoalesceResidual:
     token_data_ref: str
     step_in_pipeline: int
     member_token_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CommittedCollectorChild:
+    """An ordered release child whose payload must be reopened under the new leader."""
+
+    token_id: str
+    token_data_ref: str
+    lineage_path: tuple[LineageFrame, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CommittedCollectorResidual:
+    """Successful collector verdict awaiting publication in the scheduler journal."""
+
+    collector_node_id: str
+    collector_name: str
+    group_id: str
+    row_id: str
+    member_token_ids: tuple[str, ...]
+    quarantined_token_ids: frozenset[str]
+    already_terminal: frozenset[str]
+    children: tuple[CommittedCollectorChild, ...]
+
+
+def validated_quarantine_metadata(metadata: object, *, buffered_token_count: int, aggregation_name: str) -> set[int]:
+    """Validate quarantine positions against the ordered inputs seen by the plugin."""
+    if type(metadata) is not dict:
+        raise OrchestrationInvariantError(
+            f"Aggregation {aggregation_name!r} returned success_reason.metadata={metadata!r}; "
+            "expected dict when quarantine metadata is present"
+        )
+    if "quarantined_indices" not in metadata:
+        return set()
+
+    raw_indices = metadata["quarantined_indices"]
+    if type(raw_indices) is not list:
+        raise OrchestrationInvariantError(
+            f"Aggregation {aggregation_name!r} returned quarantined_indices={raw_indices!r}; expected list[int]"
+        )
+
+    quarantined_index_set: set[int] = set()
+    for position, raw_index in enumerate(raw_indices):
+        if type(raw_index) is not int:
+            raise OrchestrationInvariantError(
+                f"Aggregation {aggregation_name!r} returned quarantined_indices[{position}]={raw_index!r}; expected int"
+            )
+        if raw_index < 0 or raw_index >= buffered_token_count:
+            raise OrchestrationInvariantError(
+                f"Aggregation {aggregation_name!r} returned quarantined_indices[{position}]={raw_index}; "
+                f"valid index range is 0..{buffered_token_count - 1}"
+            )
+        quarantined_index_set.add(raw_index)
+    return quarantined_index_set
 
 
 @dataclass(frozen=True, slots=True)

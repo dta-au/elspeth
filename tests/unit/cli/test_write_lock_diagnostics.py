@@ -20,6 +20,7 @@ from elspeth.contracts.errors import WriteLockHeldError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import run_coordination_table, run_workers_table, runs_table
+from elspeth.core.payload_ledger.provisioning import provision_payload_root
 from tests.integration.cli.test_cli import _make_jsonl_settings, _make_minimal_settings
 from tests.unit.cli.test_abandon_command import RUN_ID, _abandoned_count, _seed_leaderless_run
 from tests.unit.cli.test_abandon_command import _write_settings as _abandon_settings
@@ -93,8 +94,8 @@ def test_execution_boundary_delivers_exact_roster(
             result = runner.invoke(app, ["run", "-s", str(settings), "--execute", "--format", output_format])
     else:
         settings = _make_jsonl_settings(tmp_path)
-        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}"):
-            pass
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}") as db:
+            provision_payload_root(db, tmp_path / "payloads")
         point = Mock(spec=ResumePoint, sequence_number=0, barrier_scalars=None)
         with (
             patch("elspeth.core.checkpoint.RecoveryManager.can_resume", autospec=True, return_value=ResumeCheck(can_resume=True)),
@@ -155,8 +156,8 @@ def _invoke_real_busy_command(
     else:
         _make_landscape_db_with_run(db_path)
         settings = _export_settings(tmp_path, db_path)
-    payload_path = tmp_path / ".elspeth" / "payloads"
-    payload_path.mkdir(parents=True, mode=0o700)
+        with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db:
+            provision_payload_root(db, tmp_path / ".elspeth" / "payloads")
 
     with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db, db.engine.begin() as conn:
         if command == "abandon":

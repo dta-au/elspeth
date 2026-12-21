@@ -121,6 +121,7 @@ def _seed_leader(engine: Tier1Engine, *, leader_id: str, now: datetime = NOW) ->
                 worker_id=leader_id,
                 run_id=RUN_ID,
                 role="leader",
+                entry_point="run",
                 status="active",
                 registered_at=now,
                 heartbeat_expires_at=now + timedelta(seconds=WINDOW),

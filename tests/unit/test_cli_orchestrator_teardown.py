@@ -87,6 +87,8 @@ class _FakeContextManager:
 
 
 def _interactive_config() -> SimpleNamespace:
+    from elspeth.core.config import PayloadStoreSettings
+
     return SimpleNamespace(
         landscape=SimpleNamespace(
             url="sqlite:///audit.db",
@@ -97,10 +99,7 @@ def _interactive_config() -> SimpleNamespace:
             dump_to_jsonl_payload_base_path=None,
             export=SimpleNamespace(enabled=False),
         ),
-        payload_store=SimpleNamespace(
-            backend="filesystem",
-            base_path=Path(".elspeth/payloads"),
-        ),
+        payload_store=PayloadStoreSettings(),
     )
 
 
@@ -113,7 +112,7 @@ def _patched_interactive_execution(db: object, run_result: object | BaseExceptio
 
     with (
         patch("elspeth.core.landscape.LandscapeDB", new=_LandscapeDBFactory(db)),
-        patch("elspeth.core.payload_store.FilesystemPayloadStore", new=_FakePayloadStore),
+        patch("elspeth.cli.open_run_store", new=lambda _db, config: _FakePayloadStore(config.payload_store.base_path)),
         patch("elspeth.cli._orchestrator_context", new=lambda *_args, **_kwargs: _FakeContextManager(ctx)),
         patch("elspeth.plugins.infrastructure.runtime_factory.make_sink_factory", new=lambda _config: object()),
         patch(
@@ -248,7 +247,7 @@ def test_explain_exit_not_masked_by_db_close_failure():
         patch("elspeth.cli_helpers.resolve_audit_passphrase", new=lambda _landscape_settings: None),
         patch("elspeth.cli_helpers.resolve_run_id", new=lambda _run_id, _factory: None),
         patch("elspeth.core.landscape.LandscapeDB", new=_LandscapeDBFactory(db)),
-        patch("elspeth.core.landscape.factory.RecorderFactory", new=lambda _db: SimpleNamespace()),
+        patch("elspeth.core.landscape.factory.RecorderFactory.read_only", return_value=SimpleNamespace()),
     ):
         result = CliRunner().invoke(
             app,

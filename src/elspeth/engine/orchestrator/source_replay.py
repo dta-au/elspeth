@@ -34,6 +34,7 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
+from elspeth.contracts.row_data import RowDataState
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
 from elspeth.contracts.source_read_verification import SourceReadVerificationPolicy
@@ -41,10 +42,11 @@ from elspeth.contracts.type_normalization import CONTRACT_TYPE_MAP
 from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_loads
-from elspeth.core.landscape.row_data import RowDataState
 from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES
 from elspeth.core.operations import track_operation
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.quarantine_storable import storable_quarantine_row
+from elspeth.core.replay_payload_store import require_published_ref
 from elspeth.engine.orchestrator.quarantine_router import _bound_quarantine_error
 from elspeth.engine.orchestrator.schema_reconstruction import reconstruct_schema_from_json
 from elspeth.engine.orchestrator.source_read_verification import source_load_input_data, source_read_verification_policy
@@ -53,6 +55,7 @@ from elspeth.engine.orchestrator.source_stream import managed_source_rows
 if TYPE_CHECKING:
     from elspeth.contracts import SourceProtocol
     from elspeth.contracts.coordination import CoordinationToken
+    from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
 
@@ -250,6 +253,8 @@ def _quarantine_details(
     run_id: str,
     row_id: str,
     source_node_id: str,
+    *,
+    source_store: PayloadStore | None = None,
 ) -> tuple[str, str] | None:
     """Recover the source quarantine decision from its durable audit path."""
     source_failures = [
@@ -296,6 +301,15 @@ def _quarantine_details(
         raise AuditIntegrityError(f"Source replay row {row_id}: source quarantine DIVERT edge differs")
     if event.reason_ref is None or event.reason_hash != event.reason_ref or factory.payload_store is None:
         raise AuditIntegrityError(f"Source replay row {row_id}: quarantine reason reference missing or inconsistent")
+    if isinstance(source_store, RunPayloadStore):
+        require_published_ref(
+            source_store,
+            source_run_id=run_id,
+            owner_table="routing_events",
+            owner_key=event.event_id,
+            field_name="reason_ref",
+            ref=event.reason_ref,
+        )
     try:
         raw_reason = factory.payload_store.retrieve(event.reason_ref)
         reason = canonical_json_loads(raw_reason)
@@ -321,6 +335,8 @@ def prepare_audited_sources(
     factory: RecorderFactory | LandscapeReadRepositories,
     replay_from: str,
     sources: Mapping[str, SourceProtocol],
+    *,
+    source_store: PayloadStore | None = None,
 ) -> Mapping[str, AuditedSource]:
     """Validate and snapshot every audited source row before plugin effects.
 
@@ -428,6 +444,15 @@ def prepare_audited_sources(
             if row.source_node_id not in node_name:
                 raise AuditIntegrityError(f"Source replay row {row.row_id}: undeclared source node {row.source_node_id}")
             row_source_name = node_name[row.source_node_id]
+            if isinstance(source_store, RunPayloadStore):
+                require_published_ref(
+                    source_store,
+                    source_run_id=replay_from,
+                    owner_table="rows",
+                    owner_key=row.row_id,
+                    field_name="source_data_ref",
+                    ref=row.source_data_ref,
+                )
             payload = factory.query.get_row_data(row.row_id)
             if payload.state is not RowDataState.AVAILABLE or payload.data is None:
                 raise AuditIntegrityError(
@@ -438,7 +463,7 @@ def prepare_audited_sources(
             # evidence or emitting rows back into the pipeline.
             data = deep_thaw(payload.data)
             validation_error = quarantine_errors_by_row.get(row.row_id)
-            quarantine = _quarantine_details(factory, replay_from, row.row_id, row.source_node_id)
+            quarantine = _quarantine_details(factory, replay_from, row.row_id, row.source_node_id, source_store=source_store)
             contract = None
             if row.source_contract_json is not None:
                 try:

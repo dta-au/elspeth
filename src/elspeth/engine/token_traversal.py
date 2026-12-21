@@ -322,6 +322,7 @@ class TokenTraversalEngine:
                 output_contract=output_contract,
                 node_id=node_id,
                 member_token=ctx.require_member_token(),
+                work_item=ctx.require_work_item(),
             )
 
             # A declared scope opener's children are bound members of an

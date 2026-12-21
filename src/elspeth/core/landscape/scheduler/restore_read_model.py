@@ -39,6 +39,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coalesce_enums import MergeStrategy
+from elspeth.contracts.engine import CommittedCollectorResidual
 from elspeth.contracts.enums import (
     BatchStatus,
     CollectorGroupFailureReason,
@@ -59,6 +60,7 @@ from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_group_failure_holds import RecordedCollectorGroupFailureHold, parse_collector_group_failure_hold
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.model_loaders import TokenOutcomeLoader
+from elspeth.core.landscape.scheduler.collector_residual import read_collector_residual
 from elspeth.core.landscape.scheduler.group_losses import (
     assert_group_loss_has_frame,
     group_loss_has_frame,
@@ -1678,6 +1680,26 @@ class BarrierRestoreReadModel:
         if len(expected) != len(members) or set(expected) != set(members):
             raise AuditIntegrityError(f"Failed coalesce holds at {node_id!r} do not cover their recorded branch roster")
         return cause, tuple(members[branch] for branch in expected)
+
+    def get_committed_collector_residual(
+        self,
+        *,
+        run_id: str,
+        collector_node_id: str,
+        collector_name: str,
+        group_id: str,
+        items: Sequence[TokenWorkItem],
+    ) -> CommittedCollectorResidual:
+        """Prove the whole unpublished collector verdict before repairing any survivor."""
+        with self._ops.read_snapshot() as snapshot:
+            return read_collector_residual(
+                snapshot,
+                run_id=run_id,
+                collector_node_id=collector_node_id,
+                collector_name=collector_name,
+                group_id=group_id,
+                items=items,
+            )
 
     def get_committed_coalesce_residual(
         self,

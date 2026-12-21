@@ -39,6 +39,7 @@ from elspeth import __version__
 from elspeth.contracts import RunStatus
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
@@ -143,26 +144,37 @@ async def test_lifespan_provisions_token_only_container_cap_and_audits_once(tmp_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("worker_fails", [False, True])
-async def test_cancelled_startup_joins_policy_worker_before_database_finalizers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_fails: bool
+@pytest.mark.parametrize("phase", ["quota", "share"])
+async def test_cancelled_startup_joins_provisioning_worker_before_database_finalizers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_fails: bool, phase: str
 ) -> None:
     app = create_app(_settings(tmp_path, composer_boot_probe_enabled=False), process_watchdog_factory=OwnedTestProcessWatchdog)
     entered = threading.Event()
     release = threading.Event()
     order: list[str] = []
-    worker_error = RuntimeError("policy worker failed")
-    original = app.state.quota_policy_authority.ensure_container_token_policy
+    worker_error = RuntimeError("provisioning worker failed")
+    original_policy = app.state.quota_policy_authority.ensure_container_token_policy
+    original_provision = app_module.provision_share_root
+    databases: list[LandscapeDB] = []
     original_auth_finalizer = app.state._auth_audit_finalizer
     original_session_finalizer = app.state._session_engine_finalizer
 
-    def blocked_policy(**kwargs: object) -> object:
+    def block() -> None:
         entered.set()
         if not release.wait(timeout=10):
-            raise AssertionError("test did not release policy worker")
+            raise AssertionError("test did not release provisioning worker")
         order.append("worker")
         if worker_fails:
             raise worker_error
-        return original(**kwargs)
+
+    def blocked_policy(**kwargs: object) -> object:
+        block()
+        return original_policy(**kwargs)
+
+    def blocked_provision(db: LandscapeDB, parent: PayloadBinding) -> PayloadBinding:
+        databases.append(db)
+        block()
+        return original_provision(db, parent)
 
     def finalize_auth() -> object:
         order.append("auth")
@@ -172,7 +184,10 @@ async def test_cancelled_startup_joins_policy_worker_before_database_finalizers(
         order.append("sessions")
         return original_session_finalizer()
 
-    monkeypatch.setattr(app.state.quota_policy_authority, "ensure_container_token_policy", blocked_policy)
+    if phase == "quota":
+        monkeypatch.setattr(app.state.quota_policy_authority, "ensure_container_token_policy", blocked_policy)
+    else:
+        monkeypatch.setattr(app_module, "provision_share_root", blocked_provision)
     app.state._auth_audit_finalizer = finalize_auth
     app.state._session_engine_finalizer = finalize_session
 
@@ -192,6 +207,8 @@ async def test_cancelled_startup_joins_policy_worker_before_database_finalizers(
         task.cancel("second startup cancellation")
         await asyncio.sleep(0.02)
         assert not task.done() and order == []
+        if phase == "share":
+            assert databases[0].engine.dialect.name == "sqlite"
     finally:
         release.set()
     with pytest.raises(BaseExceptionGroup) as caught:
@@ -207,6 +224,9 @@ async def test_cancelled_startup_joins_policy_worker_before_database_finalizers(
     assert [str(error) for error in cancellations] == ["first startup cancellation", "second startup cancellation"]
     assert (worker_error in originals) is worker_fails
     assert order == ["worker", "auth", "sessions"]
+    if phase == "share":
+        with pytest.raises(RuntimeError, match="Database not initialized"):
+            _ = databases[0].engine
 
 
 class _HermeticMetricExporter(MetricExporter):
@@ -261,6 +281,17 @@ def _settings(tmp_path: Path, **overrides) -> WebSettings:
     }
     defaults.update(overrides)
     return WebSettings(**defaults)  # type: ignore[arg-type]
+
+
+def _use_provisioned_landscape(app: FastAPI, monkeypatch: pytest.MonkeyPatch, *, url: str) -> None:
+    """Wire the pre-created test schema when a test supplies synthetic deployment settings."""
+
+    def open_test_db(settings: WebSettings, mode: str) -> LandscapeDB:
+        assert settings is app.state.settings
+        assert mode == app.state.deployment_state_mode
+        return LandscapeDB.from_url(url, create_tables=False)
+
+    monkeypatch.setattr(app_module, "open_landscape_db", open_test_db)
 
 
 def _ensure_test_user(conn: Connection, *, identity_id: str) -> None:
@@ -3060,6 +3091,7 @@ class TestLifespanShutdown:
     ) -> None:
         base_dir = tmp_path / deployment_target / "base"
         app = create_app(_settings(base_dir, composer_boot_probe_enabled=False))
+        _use_provisioned_landscape(app, monkeypatch, url=app.state.settings.get_landscape_url())
         if state_mode == "external-postgresql":
             app.state.settings = _external_settings(
                 tmp_path / deployment_target / "runtime",
@@ -3096,6 +3128,7 @@ class TestLifespanShutdown:
         with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 await asyncio.wait_for(periodic_started.wait(), timeout=5.0)
+                assert app.state.share_grants.policy.reopen_policy.shared is (state_mode == "external-postgresql")
 
         assert one_shot_calls == [expected_create_tables]
         assert periodic_calls == [expected_create_tables]
@@ -4955,10 +4988,11 @@ class TestDeploymentStateModeStartup:
         with LandscapeDB.from_url(audit_url):
             pass
         monkeypatch.setattr(app.state.auth_audit_recorder, "landscape_url", audit_url)
+        _use_provisioned_landscape(app, monkeypatch, url=audit_url)
 
         with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
-                pass
+                assert app.state.share_grants.policy.reopen_policy.shared
 
         app.state._session_engine_finalizer()
         assert dispose_calls == 1

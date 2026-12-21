@@ -5,8 +5,10 @@ from __future__ import annotations
 import csv
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import delete, update
@@ -24,11 +26,14 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRoutingContext,
 )
 from elspeth.core.canonical import canonical_json as pipeline_canonical_json
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.sink_effect_identity import resolve_sink_effect_members
 from elspeth.core.landscape.schema import token_outcomes_table
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.executors.sink import SinkExecutor
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam, SinkEffectInjectedFault
@@ -37,21 +42,39 @@ from elspeth.engine.spans import SpanFactory
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sinks.csv_sink import CSVSink
 from tests.fixtures.base_classes import inject_write_failure
-from tests.fixtures.landscape import RecorderSetup, make_factory, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import RecorderSetup, leader_token_for, make_factory, register_test_node
+from tests.fixtures.run_payload_admission import active_run_payload
 from tests.integration.pipeline.test_csv_required_row_retention import _context, _executor, _sink, _tokens
+
+
+def _source_dependencies(source_id: str) -> PayloadDependencyPlan:
+    graph = ExecutionGraph()
+    graph.add_node(source_id, node_type=NodeType.SOURCE, plugin_name="source")
+    return PayloadDependencyPlan.from_graph(graph)
+
+
+def _new_run(db: LandscapeDB, root: Path, worker: str) -> RecorderSetup:
+    run_id, source_id = uuid4().hex, uuid4().hex
+    store = active_run_payload(db, root, run_id, leader_worker_id=worker, dependencies=_source_dependencies(source_id))
+    factory = make_factory(db, payload_store=store)
+    register_test_node(factory.data_flow, run_id, source_id, node_type=NodeType.SOURCE, plugin_name="source")
+    return RecorderSetup(db, factory, run_id, source_id, leader_token_for(db, run_id))
+
+
+def _reopen(setup: RecorderSetup, root: Path) -> RecorderSetup:
+    store = RunPayloadStore.resume(
+        setup.db,
+        binding=require_ready_payload_root(setup.db, root),
+        token=setup.coordination_token,
+        dependencies=_source_dependencies(setup.source_node_id),
+    )
+    return replace(setup, factory=make_factory(setup.db, payload_store=store))
 
 
 @pytest.fixture
 def setup(tmp_path: Path) -> Iterator[RecorderSetup]:
-    configured = make_recorder_with_run(
-        leader_worker_id="worker-a",
-        db=LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}"),
-        payload_store=FilesystemPayloadStore(tmp_path / "payloads"),
-    )
-    try:
-        yield configured
-    finally:
-        configured.db.close()
+    with LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        yield _new_run(db, tmp_path / "payloads", "worker-a")
 
 
 def _retention_sink(configured: RecorderSetup, target: Path) -> CSVSink:
@@ -162,13 +185,7 @@ def test_cumulative_csv_context_is_recovered_and_bound_after_factory_restart(
             else:
                 connection.execute(update(token_outcomes_table).where(predicate).values(error_hash="f" * 16))
 
-    recovered = RecorderSetup(
-        db=setup.db,
-        factory=make_factory(setup.db, payload_store=FilesystemPayloadStore(tmp_path / "payloads")),
-        run_id=setup.run_id,
-        source_node_id=setup.source_node_id,
-        coordination_token=setup.coordination_token,
-    )
+    recovered = _reopen(setup, tmp_path / "payloads")
     fresh_sink = inject_write_failure(CSVSink(dict(sink.config)), "discard")
     fresh_sink.node_id = sink.node_id
     effect_mode = "write"
@@ -322,9 +339,7 @@ def test_audit_context_csv_replay_compares_raw_rows_and_never_publishes(
         join_group_id_by_token={source_tokens[0].token_id: None},
     )
     original = target.read_bytes()
-    replay = make_recorder_with_run(
-        db=setup.db, leader_worker_id="replay-worker", payload_store=FilesystemPayloadStore(tmp_path / "payloads")
-    )
+    replay = _new_run(setup.db, tmp_path / "payloads", "replay-worker")
     sink = _retention_sink(replay, target)
     tokens = _tokens(replay, [{"value": 2 if changed else 1}])
     assert tokens[0].token_id != source_tokens[0].token_id
@@ -550,13 +565,7 @@ def test_finalized_readable_reason_refuses_changed_witness_without_mutating_arti
     else:
         with pytest.raises(SinkEffectInjectedFault):
             write()
-    active = RecorderSetup(
-        db=setup.db,
-        factory=make_factory(setup.db, payload_store=FilesystemPayloadStore(tmp_path / "payloads")),
-        run_id=setup.run_id,
-        source_node_id=setup.source_node_id,
-        coordination_token=setup.coordination_token,
-    )
+    active = _reopen(setup, tmp_path / "payloads")
     write()
     original = target.read_bytes()
     effects = setup.execution.sink_effects.get_effects_for_run(setup.run_id)

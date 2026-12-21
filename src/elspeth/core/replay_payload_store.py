@@ -9,24 +9,34 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Collection, Iterable
+from collections.abc import Collection
 from dataclasses import dataclass
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
+
+from sqlalchemy import and_, or_, select
 
 from elspeth.contracts.audit import NodeStateCompleted, NodeStateFailed
-from elspeth.contracts.call_data import MultipartPart
 from elspeth.contracts.enums import CallStatus, CallType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.payload_dependencies import DependencyKind, DependencyManifest
+from elspeth.contracts.payload_identity import PayloadHolderKind, PayloadRunMode
 from elspeth.contracts.payload_store import IntegrityError, PayloadStore
 from elspeth.contracts.pdf_render import PDF_RENDER_FORMAT, PDF_RENDER_RETIRED_FORMATS
-from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.row_data import CallDataState, RowDataState
+from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.checkpoint.serialization import checkpoint_loads
-from elspeth.core.landscape.row_data import CallDataState, RowDataState
+from elspeth.core.landscape.schema import payload_associations_table as associations
+from elspeth.core.landscape.schema import payload_obligations_table as obligations
+from elspeth.core.landscape.schema import payload_publications_table as publications
+from elspeth.core.landscape.schema import runs_table as runs
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
 if TYPE_CHECKING:
+    from elspeth.contracts.audit import Call
+    from elspeth.core.dag import ExecutionGraph
     from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
 
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
@@ -38,6 +48,7 @@ class SourcePayloadRefs:
 
     input_refs: frozenset[str]
     output_refs: frozenset[str]
+    existence_refs: frozenset[str]
 
 
 def _audited_ref(value: object, *, location: str) -> str:
@@ -46,67 +57,167 @@ def _audited_ref(value: object, *, location: str) -> str:
     return value
 
 
-def _row_refs(row: object, *, fields: frozenset[str], image_fields: frozenset[str], location: str) -> Iterable[str]:
-    if type(row) not in (dict, MappingProxyType):
-        raise AuditIntegrityError(f"{location}: audited row is not an object")
-    row = cast("dict[str, object] | MappingProxyType[str, object]", row)
-    for field_name in fields:
-        if field_name in row:
-            yield _audited_ref(row[field_name], location=f"{location}.{field_name}")
-    for field_name in image_fields:
-        if field_name not in row or row[field_name] is None:
-            continue
-        value = row[field_name]
-        if type(value) in (list, tuple):
-            for index, ref in enumerate(cast("list[object] | tuple[object, ...]", value)):
-                yield _audited_ref(ref, location=f"{location}.{field_name}[{index}]")
-        else:
-            yield _audited_ref(value, location=f"{location}.{field_name}")
+def _source_fields(store: RunPayloadStore, source_run_id: str, owner_table: str, owner_key: str) -> frozenset[tuple[str, str]]:
+    """Read the original owner's exact immutable roles, never a digest-wide allowlist."""
+    r, p, o, a = runs.c, publications.c, obligations.c, associations.c
+    if owner_table == "calls":
+        identity = or_(
+            *(
+                and_(p.publication_id == stable_hash(("calls", phase, owner_key)), p.operation_id == f"call:{phase}:{owner_key}")
+                for phase in ("insert", "attach", "pdf")
+            )
+        )
+    elif owner_table == "operations":
+        identity = and_(p.publication_id == stable_hash(("operations", owner_key, "begin")), p.operation_id == f"begin:{owner_key}")
+    else:
+        publication_id = stable_hash((source_run_id, owner_table, owner_key))
+        identity = and_(p.publication_id == publication_id, p.operation_id == f"{owner_table}:{publication_id}")
+    evidence = (
+        select(a.field_name, a.sha256, p.operation_id)
+        .join_from(runs, publications, and_(p.kind == r.payload_holder_kind, p.holder_id == r.run_id, p.generation == r.payload_generation))
+        .join(obligations, o.publication_id == p.publication_id)
+        .join(associations, and_(a.publication_id == o.publication_id, a.sha256 == o.sha256, a.incarnation == o.incarnation))
+        .where(
+            r.run_id == source_run_id,
+            r.payload_mode == PayloadRunMode.RUNNABLE,
+            p.namespace == store.binding.namespace,
+            p.kind == PayloadHolderKind.RUN,
+            p.owner_table == owner_table,
+            p.owner_key == owner_key,
+            identity,
+            a.namespace == p.namespace,
+            o.namespace == p.namespace,
+        )
+    )
+    # After promotion the target's own live publication protects the copy.
+    # Original coordinates remain evidence even after source retirement.
+    if store.authority.token is None:
+        evidence = evidence.where(r.payloads_purged_at.is_(None), o.retirement_id.is_(None), a.retirement_id.is_(None))
+    fields: dict[str, str] = {}
+    with store.db.read_only_connection() as conn, conn.execute(evidence.execution_options(yield_per=100)) as rows:
+        for row in rows:
+            if row.field_name in fields:
+                raise AuditIntegrityError(f"Duplicate {owner_table}.{row.field_name} publication for {owner_key}")
+            if owner_table == "calls":
+                # An archive field is introduced exactly once, at insert or attach.
+                # PDF page entries are published independently with the response.
+                direct = row.field_name in ("request_ref", "response_ref")
+                direct_writer = row.operation_id != f"call:pdf:{owner_key}"
+                if direct != direct_writer:
+                    raise AuditIntegrityError(f"Unexpected calls publication phase for {owner_key}")
+            fields[row.field_name] = row.sha256
+    return frozenset(fields.items())
 
 
-def _multipart_row_refs(row: object, *, fields: frozenset[str], location: str) -> tuple[str, ...]:
-    """Admit file refs only from valid manifests; invalid rows remain row errors."""
-    if type(row) not in (dict, MappingProxyType):
-        raise AuditIntegrityError(f"{location}: audited row is not an object")
-    row = cast("dict[str, object] | MappingProxyType[str, object]", row)
-    refs: list[str] = []
-    for field_name in fields:
-        if field_name not in row:
+def require_published_ref(
+    store: RunPayloadStore, *, source_run_id: str, owner_table: str, owner_key: str, field_name: str, ref: str | None
+) -> None:
+    """Validate the audited owner and the independent target hold before hydration."""
+    digest = _audited_ref(ref, location=f"{owner_table}.{field_name}")
+    fields = _source_fields(store, source_run_id, owner_table, owner_key)
+    if {value for name, value in fields if name == field_name} != {digest}:
+        raise AuditIntegrityError(f"Missing or inconsistent {owner_table}.{field_name} publication for {owner_key}")
+    store.require_inherited(digest, source_run_id=source_run_id, field_name=field_name)
+
+
+def require_call_payload(store: RunPayloadStore, source_run_id: str, call: Call, *, response: bool) -> None:
+    """Check the exact archived request or response before the data repository reads it."""
+    field = "response_ref" if response else "request_ref"
+    digest = call.response_ref if response else call.request_ref
+    if digest is None and response:
+        # A rejected call can have no response. Its recorded status and
+        # hash-only cases remain subject to the call admission checks.
+        return
+    if digest != (call.response_hash if response else call.request_hash):
+        raise AuditIntegrityError(f"Source call {call.call_id} has inconsistent {field} evidence")
+    require_published_ref(store, source_run_id=source_run_id, owner_table="calls", owner_key=call.call_id, field_name=field, ref=digest)
+
+
+def _require_declaration(
+    store: PayloadStore, source_run_id: str, table: str, key: str, manifest: DependencyManifest, *, direct: frozenset[str]
+) -> None:
+    """Match every semantic coordinate and digest to this specific original publication."""
+    if not isinstance(store, RunPayloadStore):
+        return
+    fields = _source_fields(store, source_run_id, table, key)
+    recorded = {(name, digest) for name, digest in fields if name not in direct}
+    expected = {(entry.location, entry.sha256) for entry in manifest.entries}
+    if manifest.rejections or recorded != expected:
+        raise AuditIntegrityError(f"Source payload dependencies disagree with {table} publication {key}")
+    for entry in manifest.entries:
+        store.require_inherited(entry.sha256, source_run_id=source_run_id, field_name=entry.location)
+
+
+def _pdf_outputs(
+    factory: RecorderFactory | LandscapeReadRepositories,
+    source_run_id: str,
+    store: PayloadStore,
+    plan: PayloadDependencyPlan,
+    pdf_states: dict[str, NodeStateCompleted | NodeStateFailed],
+    pdf_state_ids: set[str],
+) -> set[str]:
+    outputs: set[str] = set()
+    observed: set[str] = set()
+    for call in factory.query.get_all_calls_for_run(source_run_id):
+        if call.state_id is None or call.state_id not in pdf_state_ids:
             continue
-        parts = row[field_name]
-        if type(parts) not in (list, tuple):
+        if call.state_id not in pdf_states:
+            raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} belongs to a nonterminal node state")
+        if call.call_type is not CallType.FILESYSTEM or call.status is not CallStatus.SUCCESS:
+            raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} is not a successful filesystem receipt")
+        if call.state_id in observed:
+            raise AuditIntegrityError(f"Source run {source_run_id}: PDF state {call.state_id} has multiple render receipts")
+        observed.add(call.state_id)
+        if isinstance(store, RunPayloadStore):
+            require_call_payload(store, source_run_id, call, response=True)
+        response = factory.execution.get_call_response_data(call.call_id)
+        if response.state is not CallDataState.AVAILABLE or response.data is None:
+            raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} has no retained render receipt")
+        receipt: Any = deep_thaw(response.data)
+        if (
+            type(receipt) is dict
+            and "format" in receipt
+            and type(receipt["format"]) is str
+            and receipt["format"] in PDF_RENDER_RETIRED_FORMATS
+        ):
+            raise AuditIntegrityError(
+                f"Source run {source_run_id}: PDF state {call.state_id} was recorded as {receipt['format']}, "
+                f"which is no longer replayed (current {PDF_RENDER_FORMAT})"
+            )
+        state = pdf_states[call.state_id]
+        manifest = plan.pdf_dependencies(state.node_id, receipt)
+        if (type(state) is NodeStateCompleted) != (receipt["result_status"] == "success"):
+            raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} result contradicts node state")
+        _require_declaration(store, source_run_id, "calls", call.call_id, manifest, direct=frozenset({"request_ref", "response_ref"}))
+        outputs.update(manifest.digests)
+    missing = {key for key, state in pdf_states.items() if type(state) is NodeStateCompleted and key not in observed}
+    if missing:
+        raise AuditIntegrityError(f"Source run {source_run_id}: completed PDF states without typed render receipts: {sorted(missing)}")
+    return outputs
+
+
+def _descriptor_refs(
+    factory: RecorderFactory | LandscapeReadRepositories,
+    source_run_id: str,
+    store: PayloadStore,
+    graph: ExecutionGraph,
+    plan: PayloadDependencyPlan,
+) -> frozenset[str]:
+    """A blob_rows source checks existence of every descriptor before its first row."""
+    descriptors = {node: plan.source_dependencies(node) for node in graph.get_sources()}
+    if not any(manifest.entries for manifest in descriptors.values()):
+        return frozenset()
+    operations = factory.execution.get_operations_for_run(source_run_id)
+    refs: set[str] = set()
+    for node, manifest in descriptors.items():
+        if not manifest.entries:
             continue
-        parts = cast("list[object] | tuple[object, ...]", parts)
-        if not 1 <= len(parts) <= 256:
-            continue
-        field_refs: list[str] = []
-        for part in parts:
-            if type(part) not in (dict, MappingProxyType):
-                field_refs.clear()
-                break
-            part = cast("dict[str, object] | MappingProxyType[str, object]", part)
-            keys = set(part)
-            try:
-                if keys == {"name", "value"}:
-                    MultipartPart(name=cast("str", part["name"]), value=cast("str", part["value"]))
-                elif keys == {"name", "blob_ref", "filename", "content_type"}:
-                    parsed = MultipartPart(
-                        name=cast("str", part["name"]),
-                        blob_ref=cast("str", part["blob_ref"]),
-                        filename=cast("str", part["filename"]),
-                        content_type=cast("str", part["content_type"]),
-                    )
-                    if parsed.blob_ref is not None:
-                        field_refs.append(parsed.blob_ref)
-                else:
-                    field_refs.clear()
-                    break
-            except (TypeError, ValueError):
-                field_refs.clear()
-                break
-        else:
-            refs.extend(field_refs)
-    return tuple(refs)
+        loads = [op for op in operations if op.node_id == node and op.operation_type == "source_load"]
+        if len(loads) != 1 or loads[0].status != "completed":
+            raise AuditIntegrityError(f"Source run {source_run_id}: missing unique completed source load for {node}")
+        _require_declaration(store, source_run_id, "operations", loads[0].operation_id, manifest, direct=frozenset({"input_data_ref"}))
+        refs.update(manifest.digests)
+    return frozenset(refs)
 
 
 def collect_source_payload_refs(
@@ -114,133 +225,107 @@ def collect_source_payload_refs(
     source_run_id: str,
     *,
     source_store: PayloadStore,
-    blob_ref_fields: Collection[str],
-    image_ref_fields: Collection[str] = (),
-    multipart_ref_fields: Collection[str] = (),
+    graph: ExecutionGraph,
+    quarantined_rows: frozenset[tuple[str, int]] = frozenset(),
 ) -> SourcePayloadRefs:
-    """Collect explicit blob refs from a source run and prove retained bytes.
+    """Reclassify each source envelope at its recorded position in the admitted graph."""
+    plan = PayloadDependencyPlan.from_graph(graph)
+    existence_refs = _descriptor_refs(factory, source_run_id, source_store, graph, plan)
+    inputs: set[str] = set()
+    multipart: set[str] = set()
+    outputs: set[str] = set()
 
-    Blob field names come from admitted plugin configs, not a loose recursive
-    search for hash-shaped strings. Transform-produced blob-fetch refs come
-    from their typed success reason; PDF output refs come from typed render
-    receipts. Each discovered blob must still exist with its matching hash.
-    """
-    fields = frozenset(blob_ref_fields)
-    image_fields = frozenset(image_ref_fields)
-    multipart_fields = frozenset(multipart_ref_fields)
-    if any(type(field_name) is not str or not field_name for field_name in fields | image_fields | multipart_fields):
-        raise ValueError("payload ref fields must contain admitted field names")
-    input_refs: set[str] = set()
-    multipart_refs: set[str] = set()
-    output_refs: set[str] = set()
-    pdf_node_ids = {node.node_id for node in factory.data_flow.get_nodes(source_run_id) if node.plugin_name == "pdf_rasterize"}
-    pdf_states: dict[str, NodeStateCompleted | NodeStateFailed] = {}
-    pdf_state_ids: set[str] = set()
-    pdf_completed_states: set[str] = set()
-    pdf_receipt_states: set[str] = set()
+    def record_inputs(table: str, key: str, direct: str, manifest: DependencyManifest) -> None:
+        _require_declaration(source_store, source_run_id, table, key, manifest, direct=frozenset({direct}))
+        for entry in manifest.entries:
+            # Multipart content is read lazily under the request byte bound.
+            if entry.kind is DependencyKind.MULTIPART:
+                multipart.add(entry.sha256)
+            elif entry.kind in (DependencyKind.SCALAR, DependencyKind.IMAGE):
+                inputs.add(entry.sha256)
 
     for batch in factory.query.iter_rows_for_run(source_run_id):
         for row in batch:
+            if isinstance(source_store, RunPayloadStore):
+                require_published_ref(
+                    source_store,
+                    source_run_id=source_run_id,
+                    owner_table="rows",
+                    owner_key=row.row_id,
+                    field_name="source_data_ref",
+                    ref=row.source_data_ref,
+                )
             data = factory.query.get_row_data(row.row_id)
             if data.state is not RowDataState.AVAILABLE or data.data is None:
                 raise AuditIntegrityError(f"Source run {source_run_id}: row {row.row_id} payload unavailable")
-            input_refs.update(_row_refs(data.data, fields=fields, image_fields=image_fields, location=f"row {row.row_id}"))
-            multipart_refs.update(_multipart_row_refs(data.data, fields=multipart_fields, location=f"row {row.row_id}"))
+            manifest = (
+                DependencyManifest()
+                if (row.source_node_id, row.source_row_index) in quarantined_rows
+                else plan.classify(data.data, node_id=row.source_node_id, after_node=True)
+            )
+            record_inputs("rows", row.row_id, "source_data_ref", manifest)
 
+    steps: dict[int, list[str]] = {}
+    for node_id, step in graph.get_node_step_map().items():
+        steps.setdefault(step, []).append(node_id)
     for token in factory.query.get_all_tokens_for_run(source_run_id):
         if token.token_data_ref is None:
             continue
+        step_index = token.step_in_pipeline
+        if type(step_index) is not int or step_index < 1 or step_index not in steps or len(steps[step_index]) != 1:
+            raise AuditIntegrityError(f"Source run {source_run_id}: token {token.token_id} lacks an unambiguous producer step")
+        if isinstance(source_store, RunPayloadStore):
+            require_published_ref(
+                source_store,
+                source_run_id=source_run_id,
+                owner_table="tokens",
+                owner_key=token.token_id,
+                field_name="token_data_ref",
+                ref=token.token_data_ref,
+            )
         token_data = source_store.retrieve(token.token_data_ref)
+        if hashlib.sha256(token_data).hexdigest() != token.token_data_ref:
+            raise AuditIntegrityError(f"Source run {source_run_id}: token {token.token_id} payload hash mismatch")
         try:
             decoded = checkpoint_loads(token_data.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
             raise AuditIntegrityError(f"Source run {source_run_id}: token {token.token_id} payload is invalid checkpoint JSON") from exc
-        if type(decoded) is not dict or set(decoded) != {"data", "contract"} or type(decoded["contract"]) is not dict:
-            raise AuditIntegrityError(f"Source run {source_run_id}: token {token.token_id} has no data/contract envelope")
-        SchemaContract.from_checkpoint(decoded["contract"])
-        input_refs.update(_row_refs(decoded["data"], fields=fields, image_fields=image_fields, location=f"token {token.token_id}"))
-        multipart_refs.update(_multipart_row_refs(decoded["data"], fields=multipart_fields, location=f"token {token.token_id}"))
-
-    for state in factory.query.get_all_node_states_for_run(source_run_id):
-        if state.node_id in pdf_node_ids:
-            pdf_state_ids.add(state.state_id)
-        if type(state) is NodeStateCompleted and state.node_id in pdf_node_ids:
-            pdf_states[state.state_id] = state
-            pdf_completed_states.add(state.state_id)
-        elif type(state) is NodeStateFailed and state.node_id in pdf_node_ids:
-            pdf_states[state.state_id] = state
-        reason_json = state.success_reason_json if type(state) is NodeStateCompleted else None
-        if reason_json is None:
-            continue
-        try:
-            reason = canonical_json_loads(reason_json)
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise AuditIntegrityError(f"Source run {source_run_id}: state {state.state_id} success reason is invalid JSON") from exc
-        metadata = reason["metadata"] if type(reason) is dict and "metadata" in reason else None
-        if type(metadata) is dict and "fetch_payload_hash" in metadata:
-            ref = _audited_ref(metadata["fetch_payload_hash"], location=f"state {state.state_id}")
-            input_refs.add(ref)
-            output_refs.add(ref)
-        if type(metadata) is dict and "fetch_response_processed_hash" in metadata:
-            output_refs.add(_audited_ref(metadata["fetch_response_processed_hash"], location=f"state {state.state_id}"))
-
-    for call in factory.query.get_all_calls_for_run(source_run_id):
-        if call.state_id not in pdf_state_ids:
-            continue
-        if call.state_id not in pdf_states:
-            raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} belongs to a nonterminal node state")
-        if call.call_type is not CallType.FILESYSTEM or call.status is not CallStatus.SUCCESS:
-            raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} is not a successful filesystem receipt")
-        response = factory.execution.get_call_response_data(call.call_id)
-        if response.state is not CallDataState.AVAILABLE or response.data is None:
-            raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} has no retained render receipt")
-        receipt: Any = deep_thaw(response.data)
-        if type(receipt) is dict and "format" in receipt and receipt["format"] in PDF_RENDER_RETIRED_FORMATS:
-            raise AuditIntegrityError(
-                f"Source run {source_run_id}: PDF state {call.state_id} was recorded as {receipt['format']}, "
-                f"which is no longer replayed (current {PDF_RENDER_FORMAT})"
-            )
-        if type(receipt) is not dict or "format" not in receipt or receipt["format"] != PDF_RENDER_FORMAT:
-            raise AuditIntegrityError(f"Source run {source_run_id}: PDF state {call.state_id} has no typed render receipt")
-        identity = receipt["renderer_identity"] if "renderer_identity" in receipt else None
-        if type(identity) is not str or _HASH.fullmatch(identity) is None:
-            raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} has no renderer identity")
-        if "outcome_kind" not in receipt or receipt["outcome_kind"] not in ("rasterized", "document_refusal", "timeout"):
-            raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} has no typed worker outcome")
         if (
-            "result_status" not in receipt
-            or receipt["result_status"] not in ("success", "error")
-            or "rows" not in receipt
-            or type(receipt["rows"]) is not list
+            type(decoded) is not dict
+            or set(decoded) != {"data", "contract"}
+            or type(decoded["contract"]) is not dict
+            or type(decoded["data"]) is not dict
         ):
-            raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} has no typed result")
-        pdf_state = pdf_states[call.state_id]
-        if (type(pdf_state) is NodeStateCompleted) != (receipt["result_status"] == "success"):
-            raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} result contradicts node state")
-        if call.state_id in pdf_receipt_states:
-            raise AuditIntegrityError(f"Source run {source_run_id}: PDF state {call.state_id} has multiple render receipts")
-        if call.state_id is not None:
-            pdf_receipt_states.add(call.state_id)
-        rendered = receipt["rendered"] if "rendered" in receipt else None
-        if type(rendered) is not list:
-            raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} has malformed rendered pages")
-        for index, page in enumerate(rendered):
-            if type(page) is not dict or "page_ref" not in page:
-                raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} page {index} has no payload ref")
-            if page["page_ref"] is None and receipt["result_status"] == "error":
-                continue
-            output_refs.add(_audited_ref(page["page_ref"], location=f"PDF call {call.call_id} page {index}"))
+            raise AuditIntegrityError(f"Source run {source_run_id}: token {token.token_id} has no data/contract envelope")
+        envelope = PipelineRow(decoded["data"], SchemaContract.from_checkpoint(decoded["contract"]))
+        manifest = plan.classify(envelope, node_id=steps[step_index][0], after_node=True)
+        record_inputs("tokens", token.token_id, "token_data_ref", manifest)
 
-    if not pdf_completed_states <= pdf_receipt_states:
-        raise AuditIntegrityError(
-            f"Source run {source_run_id}: completed PDF states without typed render receipts: {sorted(pdf_completed_states - pdf_receipt_states)}"
-        )
+    pdf_nodes = {node.node_id for node in factory.data_flow.get_nodes(source_run_id) if node.plugin_name == "pdf_rasterize"}
+    pdf_states: dict[str, NodeStateCompleted | NodeStateFailed] = {}
+    pdf_state_ids: set[str] = set()
+    for state in factory.query.get_all_node_states_for_run(source_run_id):
+        if state.node_id in pdf_nodes:
+            if not plan.is_pdf(state.node_id):
+                raise AuditIntegrityError(f"Source run {source_run_id}: PDF renderer disagrees with graph")
+            pdf_state_ids.add(state.state_id)
+            if type(state) is NodeStateCompleted or type(state) is NodeStateFailed:
+                pdf_states[state.state_id] = state
+        if type(state) is not NodeStateCompleted:
+            continue
+        manifest = plan.fetch_dependencies_from_json(state.node_id, state.success_reason_json)
+        _require_declaration(source_store, source_run_id, "node_states", state.state_id, manifest, direct=frozenset())
+        for entry in manifest.entries:
+            outputs.add(entry.sha256)
+            if entry.kind is DependencyKind.FETCH:
+                inputs.add(entry.sha256)
 
-    for ref in input_refs | output_refs:
+    outputs.update(_pdf_outputs(factory, source_run_id, source_store, plan, pdf_states, pdf_state_ids))
+    for ref in inputs | outputs:
         content = source_store.retrieve(ref)
         if hashlib.sha256(content).hexdigest() != ref:
             raise AuditIntegrityError(f"Source run {source_run_id}: blob {ref} failed integrity check")
-    return SourcePayloadRefs(input_refs=frozenset(input_refs | multipart_refs), output_refs=frozenset(output_refs))
+    return SourcePayloadRefs(input_refs=frozenset(inputs | multipart), output_refs=frozenset(outputs), existence_refs=existence_refs)
 
 
 class SourceBoundPayloadStore:
@@ -254,10 +339,11 @@ class SourceBoundPayloadStore:
         current_store: PayloadStore,
         source_refs: Collection[str],
         output_refs: Collection[str] = (),
+        existence_refs: Collection[str] = (),
     ) -> None:
         if mode not in (RunMode.REPLAY, RunMode.VERIFY):
             raise ValueError("SourceBoundPayloadStore requires replay or verify mode")
-        for ref in (*source_refs, *output_refs):
+        for ref in (*source_refs, *output_refs, *existence_refs):
             if type(ref) is not str or _HASH.fullmatch(ref) is None:
                 raise ValueError("Source-run payload reference is not a SHA-256 hash")
         self._mode = mode
@@ -265,6 +351,7 @@ class SourceBoundPayloadStore:
         self._current_store = current_store
         self._source_refs = frozenset(source_refs)
         self._output_refs = frozenset(output_refs)
+        self._existence_refs = frozenset(existence_refs)
 
     def retrieve(self, content_hash: str) -> bytes:
         if content_hash not in self._source_refs:
@@ -328,7 +415,7 @@ class SourceBoundPayloadStore:
         return self._current_store.store(content)
 
     def exists(self, content_hash: str) -> bool:
-        return content_hash in self._source_refs and self._source_store.exists(content_hash)
+        return (content_hash in self._source_refs or content_hash in self._existence_refs) and self._source_store.exists(content_hash)
 
     def delete(self, content_hash: str) -> bool:
         raise IntegrityError("A replay/verify run cannot delete payload evidence")

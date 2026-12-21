@@ -70,6 +70,10 @@ from elspeth.core.landscape.schema import (
     scheduler_events_table,
     token_work_items_table,
 )
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.follower import FollowerProcessor, FollowerWorkSource
@@ -161,6 +165,7 @@ def _join_follower(crashed: Any, leader_token: CoordinationToken) -> str:
             run_id=crashed.run_id,
             settings=make_worker_settings(),
             window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
+            payload_binding=crashed.binding,
             **_join_inputs(),
         ).worker_id
 
@@ -1046,7 +1051,8 @@ class TestFollowerDispositions:
         token_id, _wid = _seed_ready_row(crashed, ingest_sequence=5)
 
         # Follower claims and marks terminal.
-        claimed = crashed.repo.claim_ready(
+        scheduler = crashed.scheduler_for(follower_id)
+        claimed = scheduler.claim_ready(
             lease_owner=follower_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -1055,7 +1061,7 @@ class TestFollowerDispositions:
         assert claimed.lease_owner == follower_id
         assert claimed.attempt == 1
 
-        crashed.repo.mark_terminal(
+        scheduler.mark_terminal(
             work_item_id=claimed.work_item_id,
             expected_lease_owner=follower_id,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -1086,7 +1092,9 @@ class TestFollowerDispositions:
 
         token_id, _wid = _seed_ready_row(crashed, ingest_sequence=6)
 
-        claimed = crashed.repo.claim_ready(
+        barrier_key = "barrier_0"
+        scheduler = crashed.scheduler_for(follower_id, barrier_key=barrier_key)
+        claimed = scheduler.claim_ready(
             lease_owner=follower_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -1094,8 +1102,7 @@ class TestFollowerDispositions:
         assert claimed is not None and claimed.token_id == token_id
 
         # Follower drives mark_blocked (barrier disposition, no in-memory accept).
-        barrier_key = "barrier_0"
-        crashed.repo.mark_blocked(
+        scheduler.mark_blocked(
             work_item_id=claimed.work_item_id,
             row_payload_json=claimed.row_payload_json,
             queue_key=None,
@@ -1137,7 +1144,8 @@ class TestFollowerDispositions:
 
         token_id, _wid = _seed_ready_row(crashed, ingest_sequence=7)
 
-        claimed = crashed.repo.claim_ready(
+        scheduler = crashed.scheduler_for(follower_id)
+        claimed = scheduler.claim_ready(
             lease_owner=follower_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -1151,7 +1159,7 @@ class TestFollowerDispositions:
             token_id=token_id,
             reason="failed",
         )
-        crashed.repo.mark_failed(
+        scheduler.mark_failed(
             work_item_id=claimed.work_item_id,
             expected_lease_owner=follower_id,
             group_losses=(group_loss,),
@@ -1177,7 +1185,7 @@ class TestFollowerDispositions:
         # must not raise (the scheduler INSERT OR IGNORE or UNIQUE handles it).
         # Re-seed to get a fresh LEASED row for the idempotency call.
         _token_id2, _wid2 = _seed_ready_row(crashed, ingest_sequence=8)
-        claimed2 = crashed.repo.claim_ready(
+        claimed2 = scheduler.claim_ready(
             lease_owner=follower_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -1191,7 +1199,7 @@ class TestFollowerDispositions:
             token_id=token_id,
             reason="failed",
         )
-        crashed.repo.mark_failed(
+        scheduler.mark_failed(
             work_item_id=claimed2.work_item_id,
             expected_lease_owner=follower_id,
             group_losses=(group_loss_dup,),
@@ -1233,7 +1241,8 @@ class TestFollowerDispositions:
 
         token_id, _wid = _seed_ready_row(crashed, ingest_sequence=9)
 
-        claimed = crashed.repo.claim_ready(
+        scheduler = crashed.scheduler_for(follower_id)
+        claimed = scheduler.claim_ready(
             lease_owner=follower_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -1245,7 +1254,7 @@ class TestFollowerDispositions:
         from tests.e2e.recovery.harness import PipelineRow, _observed_contract  # type: ignore[attr-defined]
 
         data = {"id": 9, "value": 90}
-        crashed.repo.mark_pending_sink(
+        scheduler.mark_pending_sink(
             work_item_id=claimed.work_item_id,
             row_payload_json=TokenSchedulerRepository.serialize_row_payload(PipelineRow(data, _observed_contract(data))),
             sink_name="output",
@@ -1564,7 +1573,7 @@ class TestFollowerEnqueueFence:
         from tests.e2e.recovery.harness import _observed_contract
 
         data = {"id": 100, "value": 1000}
-        child_row, child_token = crashed.factory.data_flow.create_row_with_token(
+        child_row, child_token = crashed.leader_factory(leader_token).data_flow.create_row_with_token(
             source_node_id=crashed.source_node_id,
             row_index=100,
             data=data,
@@ -1574,7 +1583,7 @@ class TestFollowerEnqueueFence:
         )
 
         # enqueue_ready with worker_id=follower_id (membership fence live).
-        crashed.repo.enqueue_ready(
+        crashed.scheduler_for(follower_id).enqueue_ready(
             token_id=child_token.token_id,
             row_id=child_row.row_id,
             node_id=crashed.journal_node_id,
@@ -1604,6 +1613,7 @@ class TestFollowerEnqueueFence:
         follower_id = _join_follower(crashed, leader_token)
 
         # Evict the follower (simulate the leader's §C.2 housekeeping sweep).
+        scheduler = crashed.scheduler_for(follower_id)
         with crashed.db.engine.begin() as conn:
             conn.execute(
                 update(run_workers_table)
@@ -1617,7 +1627,7 @@ class TestFollowerEnqueueFence:
         from tests.e2e.recovery.harness import _observed_contract
 
         data = {"id": 101, "value": 1010}
-        child_row, child_token = crashed.factory.data_flow.create_row_with_token(
+        child_row, child_token = crashed.leader_factory(leader_token).data_flow.create_row_with_token(
             source_node_id=crashed.source_node_id,
             row_index=101,
             data=data,
@@ -1627,7 +1637,7 @@ class TestFollowerEnqueueFence:
         )
 
         with pytest.raises(RunMembershipLostError) as exc_info:
-            crashed.repo.enqueue_ready(
+            scheduler.enqueue_ready(
                 token_id=child_token.token_id,
                 row_id=child_row.row_id,
                 node_id=crashed.journal_node_id,
@@ -1808,21 +1818,23 @@ def _run_real_follower(
     payload_store = FilesystemPayloadStore(settings.payload_store.base_path)
     result = Orchestrator(db).run(config, graph=graph, settings=settings, payload_store=payload_store)
     run_id = result.run_id
-    factory = RecorderFactory(db, payload_store=payload_store)
+    binding = require_ready_payload_root(db, payload_store.base_path)
     with db.engine.begin() as conn:
         conn.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(status=RunStatus.RUNNING.value, completed_at=None))
-    factory.run_coordination.acquire_run_leadership(
+    leader = RunCoordinationRepository(db.engine).acquire_run_leadership(
         run_id=run_id,
         worker_id=f"worker:{run_id}:real-leader",
         window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
         entry_point="resume",
+        payload_binding=binding,
     )
+    leader_store = RunPayloadStore.resume(db, binding=binding, token=leader, dependencies=PayloadDependencyPlan.from_graph(graph))
     source_node_id = graph.get_sources()[0]
     target_node_id = graph.get_next_node(source_node_id)
     assert target_node_id is not None
     token_id = _seed_real_follower_ready_item(
         db=db,
-        factory=factory,
+        factory=RecorderFactory(db, payload_store=leader_store),
         run_id=run_id,
         row_data=row_data,
         target_node_id=str(target_node_id),
@@ -1855,13 +1867,18 @@ def _run_real_follower(
         config=follower_config,
         graph=execution_graph,
         window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
+        payload_binding=binding,
     )
+    store = member_payload_store(
+        db, binding=binding, member_token=member_token, dependencies=PayloadDependencyPlan.from_graph(execution_graph)
+    )
+    factory = RecorderFactory(db, payload_store=store)
     follower = build_follower_processor(
         factory=factory,
         member_token=member_token,
         graph=execution_graph,
         config=follower_config,
-        payload_store=payload_store,
+        payload_store=store,
         clock=clock,
         scheduler_lease_seconds=scheduler_lease_seconds,
         scheduler_heartbeat_seconds=scheduler_heartbeat_seconds,
@@ -1871,7 +1888,7 @@ def _run_real_follower(
         run_id=run_id,
         config=resolve_config(settings),
         landscape=factory.plugin_audit_writer(),
-        payload_store=payload_store,
+        payload_store=store,
         member_token=member_token,
     )
 
@@ -2212,18 +2229,19 @@ transforms:
         _plugins, graph, config = _build_runtime_graph(self.settings)
         self.db = LandscapeDB.from_url(self.settings.landscape.url)
         try:
-            self.payload_store = FilesystemPayloadStore(self.settings.payload_store.base_path)
-            self.run_id = Orchestrator(self.db).run(config, graph=graph, settings=self.settings, payload_store=self.payload_store).run_id
-            self.factory = RecorderFactory(self.db, payload_store=self.payload_store)
+            root_store = FilesystemPayloadStore(self.settings.payload_store.base_path)
+            self.run_id = Orchestrator(self.db).run(config, graph=graph, settings=self.settings, payload_store=root_store).run_id
+            binding = require_ready_payload_root(self.db, root_store.base_path)
             with self.db.engine.begin() as conn:
                 conn.execute(
                     update(runs_table).where(runs_table.c.run_id == self.run_id).values(status=RunStatus.RUNNING.value, completed_at=None)
                 )
-            self.leader_token = self.factory.run_coordination.acquire_run_leadership(
+            self.leader_token = RunCoordinationRepository(self.db.engine).acquire_run_leadership(
                 run_id=self.run_id,
                 worker_id=f"worker:{self.run_id}:real-leader",
                 window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
                 entry_point="resume",
+                payload_binding=binding,
             )
             follower_plugins = _instantiate_plugins_for_runtime_preflight(self.settings, purpose=SinkEffectExecutionPurpose.FOLLOWER)
             self.execution_sinks, self.execution_modes, self.admission = _preflight_execution_sinks(
@@ -2248,7 +2266,12 @@ transforms:
                 config=self.follower_config,
                 graph=execution_graph,
                 window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
+                payload_binding=binding,
             )
+            self.payload_store = member_payload_store(
+                self.db, binding=binding, member_token=self.member_token, dependencies=PayloadDependencyPlan.from_graph(execution_graph)
+            )
+            self.factory = RecorderFactory(self.db, payload_store=self.payload_store)
             self.follower = build_follower_processor(
                 factory=self.factory,
                 member_token=self.member_token,

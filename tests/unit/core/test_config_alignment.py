@@ -335,16 +335,13 @@ class TestCheckpointSettingsAlignment:
 
 
 class TestPayloadStoreSettingsAlignment:
-    """Verify PayloadStoreSettings field usage.
-
-    STATUS: FULLY WIRED
-    All fields are accessed in CLI for store initialization and purge.
-    """
+    """Verify CLI payload policy settings, including the inactive retention setting."""
 
     WIRED_FIELDS: ClassVar[set[str]] = {
         "backend",  # Validated in CLI (must be "filesystem")
-        "base_path",  # Passed to FilesystemPayloadStore
-        "retention_days",  # Used in purge command
+        "base_path",  # Passed to the payload root provisioner
+        "shared",  # CLI RunPayloadPolicy.for_storage
+        "retention_days",  # Accepted while purge remains disabled
     }
 
     def test_all_fields_wired(self) -> None:

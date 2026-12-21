@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -32,6 +33,12 @@ from tests.fixtures.pipeline import build_linear_pipeline
 from tests.fixtures.plugins import CollectSink
 from tests.fixtures.stores import MockPayloadStore
 from tests.helpers.checkpoint import create_checkpoint
+
+if TYPE_CHECKING:
+    from elspeth.contracts.payload_admission import AuditOnlyAdmission, RunPayloadAdmission
+    from elspeth.contracts.payload_identity import PayloadAssociation
+    from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+    from elspeth.core.payload_ledger.runtime import RunPayloadContext
 
 _DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 _ERROR_HASH = "facefeed" * 8
@@ -197,6 +204,10 @@ def test_fresh_run_sweep_crash_finalizes_failed_and_preserves_evidence(
         web_plugin_policy_evidence=None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
+        payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
+        payload_associations: tuple[PayloadAssociation, ...] = (),
+        payload_context: RunPayloadContext | None = None,
+        payload_dependencies: PayloadDependencyPlan | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
     ):
         # Epoch 21: _initialize_database_phase returns the CoordinationToken
@@ -214,6 +225,10 @@ def test_fresh_run_sweep_crash_finalizes_failed_and_preserves_evidence(
             web_plugin_policy_evidence=web_plugin_policy_evidence,
             run_prompt_inputs=run_prompt_inputs,
             run_start_permit=run_start_permit,
+            payload_admission=payload_admission,
+            payload_associations=payload_associations,
+            payload_context=payload_context,
+            payload_dependencies=payload_dependencies,
             pre_effect_guard=pre_effect_guard,
         )
         captured["run_id"] = run.run_id

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import bindparam, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
@@ -46,6 +46,15 @@ from elspeth.core.landscape._helpers import now
 from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded_hash
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
+from elspeth.core.landscape.execution.node_payloads import (
+    FetchPublication,
+    PreparedRoutingEvent,
+    RoutingPayload,
+    check_route,
+    is_fetch_owner,
+    node_writer,
+    publish_fetch_on,
+)
 from elspeth.core.landscape.item_fencing import fenced_item_transaction
 from elspeth.core.landscape.model_loaders import NodeStateLoader, RoutingEventLoader
 from elspeth.core.landscape.run_coordination_repository import (
@@ -56,8 +65,13 @@ from elspeth.core.landscape.run_coordination_repository import (
 from elspeth.core.landscape.schema import (
     edges_table,
     node_states_table,
+    nodes_table,
     routing_events_table,
+    runs_table,
+    tokens_table,
 )
+from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
 if TYPE_CHECKING:
     from elspeth.contracts.errors import TransformSuccessReason
@@ -88,13 +102,55 @@ def serialize_completion_metadata(
 ) -> SerializedCompletionMetadata:
     """Validate and canonicalise a completion's success reason and context; raises on refusal.
 
-    The single serialiser behind :meth:`NodeStateRepository.complete_node_state_on`;
-    its result is the owned :class:`SerializedCompletionMetadata` that write persists as given.
+    The standalone and composed writers persist the same immutable
+    :class:`SerializedCompletionMetadata` used to prepare fetch evidence.
     """
     context_after_json = canonical_json(context_after.to_dict()) if context_after is not None else None
     _validate_transform_success_reason(success_reason)
     success_reason_json = canonical_json(success_reason) if success_reason is not None else None
     return SerializedCompletionMetadata(success_reason_json=success_reason_json, context_after_json=context_after_json)
+
+
+@dataclass(frozen=True, slots=True)
+class _StateCompletion:
+    """Frozen terminal fields used for preparation and the checked update."""
+
+    status: NodeStateStatus
+    output_hash: str | None
+    duration_ms: float | None
+    error_json: str | None
+    metadata: SerializedCompletionMetadata
+
+    @classmethod
+    def prepare(
+        cls,
+        status: NodeStateStatus,
+        *,
+        output_hash: str | None,
+        duration_ms: float | None,
+        error: ExecutionError | TransformErrorReason | CoalesceFailureReason | RowUnionFailureReason | None,
+        success_reason: TransformSuccessReason | None,
+        context_after: NodeStateContext | None,
+        serialized_metadata: SerializedCompletionMetadata | None,
+    ) -> _StateCompletion:
+        if serialized_metadata is not None and (success_reason is not None or context_after is not None):
+            raise ValueError("complete_node_state takes success_reason/context_after or serialized_metadata, not both")
+        validate_node_state_completion_fields(
+            status,
+            output_data_present=output_hash is not None,
+            duration_ms=duration_ms,
+            error_present=error is not None,
+            success_reason_present=(
+                success_reason is not None if serialized_metadata is None else serialized_metadata.success_reason_json is not None
+            ),
+        )
+        if serialized_metadata is None:
+            serialized_metadata = serialize_completion_metadata(success_reason=success_reason, context_after=context_after)
+        error_json = None
+        if error is not None:
+            error_data = error.to_dict() if isinstance(error, (ExecutionError, CoalesceFailureReason, RowUnionFailureReason)) else error
+            error_json = canonical_json(error_data)
+        return cls(status, output_hash, duration_ms, error_json, serialized_metadata)
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +256,89 @@ class NodeStateRepository:
 
         return state
 
+    def _prepare_fetch(
+        self,
+        *,
+        state_id: str,
+        reason_json: str | None,
+        member_token: WorkerMembershipToken | None = None,
+        coordination_token: CoordinationToken | None = None,
+        node_id: str | None = None,
+        token_id: str | None = None,
+    ) -> FetchPublication | None:
+        """Read the producer before acquiring bytes. The transaction checks its actual result again."""
+        if reason_json is None:
+            return None
+        require_no_active_transaction(self._db.engine)
+        n, s, t = nodes_table.c, node_states_table.c, tokens_table.c
+        query = (
+            select(n.node_id, n.run_id, n.node_type, n.plugin_name, runs_table.c.payload_mode)
+            .select_from(nodes_table)
+            .join(runs_table, runs_table.c.run_id == n.run_id)
+        )
+        if member_token is not None:
+            query = query.join(node_states_table, (n.run_id == s.run_id) & (n.node_id == s.node_id)).where(
+                s.state_id == state_id, s.status.notin_(_TERMINAL_NODE_STATE_STATUSES)
+            )
+        elif coordination_token is not None:
+            query = query.join(tokens_table, t.run_id == n.run_id).where(
+                n.run_id == coordination_token.run_id, n.node_id == node_id, t.token_id == token_id
+            )
+        else:
+            raise AuditIntegrityError("Node evidence requires the completing writer")
+        target = self._ops.execute_fetchone(query)
+        if target is None or not is_fetch_owner(target.payload_mode, target.node_type, target.plugin_name):
+            # Missing/terminal states retain complete_node_state_on's authoritative error.
+            return None
+        writer = node_writer(
+            self._db,
+            self._payload_store,
+            run_id=target.run_id,
+            mode=target.payload_mode,
+            member_token=member_token,
+            coordination_token=coordination_token,
+        )
+        if writer is None:
+            raise AuditIntegrityError("Fetch completion requires the registered RUN payload store")
+        return FetchPublication.prepare(
+            writer, state_id=state_id, node_id=target.node_id, plugin_name=target.plugin_name, reason_json=reason_json
+        )
+
+    def _completion_readback(
+        self, conn: Connection, state_id: str, publication: FetchPublication | None, *, action: Literal["insert", "update"]
+    ) -> NodeState:
+        """Resolve the exact producer on the business connection after its checked write."""
+        n, s = nodes_table.c, node_states_table.c
+        row = conn.execute(
+            select(node_states_table, n.plugin_name, n.node_type, runs_table.c.payload_mode)
+            .select_from(node_states_table)
+            .join(nodes_table, (n.run_id == s.run_id) & (n.node_id == s.node_id))
+            .join(runs_table, runs_table.c.run_id == s.run_id)
+            .where(s.state_id == state_id)
+        ).fetchone()
+        if row is None:
+            raise LandscapeRecordError(f"NodeState {state_id} not found after {action} — database corruption or transaction failure")
+        try:
+            state = self._node_state_loader.load(row)
+        except AuditIntegrityError as exc:
+            operation = "insert" if action == "insert" else "completion"
+            raise LandscapePostCommitError(f"NodeState {state_id} became unreadable immediately after {operation}: {exc}") from exc
+        if state.status is NodeStateStatus.COMPLETED:
+            publish_fetch_on(
+                conn,
+                publication,
+                mode=row.payload_mode,
+                run_id=row.run_id,
+                state_id=state.state_id,
+                node_id=state.node_id,
+                node_type=row.node_type,
+                plugin_name=row.plugin_name,
+                reason_json=state.success_reason_json,
+            )
+        elif publication is not None:
+            raise AuditIntegrityError("Fetch completion did not persist its intended state")
+        return state
+
     def record_completed_node_state(
         self,
         token_id: str,
@@ -224,6 +363,16 @@ class NodeStateRepository:
         without writing a transient OPEN row first.
         """
         state_id = state_id or generate_id()
+        metadata = serialize_completion_metadata(success_reason=success_reason, context_after=context_after)
+        input_hash = canonical_or_recorded_hash(input_data) if quarantined else stable_hash(input_data)
+        output_hash = stable_hash(output_data)
+        publication = self._prepare_fetch(
+            state_id=state_id,
+            node_id=node_id,
+            token_id=token_id,
+            coordination_token=coordination_token,
+            reason_json=metadata.success_reason_json,
+        )
         try:
             with fenced_leader_transaction(
                 self._db.engine,
@@ -231,20 +380,19 @@ class NodeStateRepository:
                 window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
                 verb="record_completed_node_state",
             ) as conn:
-                return self.record_completed_node_state_on(
+                return self._insert_completed_on(
                     conn,
                     token_id,
                     node_id,
                     step_index,
-                    input_data,
-                    output_data,
+                    input_hash,
+                    output_hash,
                     duration_ms,
                     coordination_token=coordination_token,
                     state_id=state_id,
                     attempt=attempt,
-                    quarantined=quarantined,
-                    success_reason=success_reason,
-                    context_after=context_after,
+                    metadata=metadata,
+                    publication=publication,
                 )
         except SQLAlchemyError as exc:
             raise LandscapeRecordError(
@@ -275,19 +423,40 @@ class NodeStateRepository:
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             verb="record_completed_node_state_on",
         )
-        state_id = state_id or generate_id()
-        if quarantined:
-            try:
-                input_hash = stable_hash(input_data)
-            except (ValueError, TypeError):
-                input_hash = repr_hash(input_data)
-        else:
-            input_hash = stable_hash(input_data)
-        output_hash = stable_hash(output_data)
+        metadata = serialize_completion_metadata(success_reason=success_reason, context_after=context_after)
+        with conn.begin_nested():
+            return self._insert_completed_on(
+                conn,
+                token_id,
+                node_id,
+                step_index,
+                canonical_or_recorded_hash(input_data) if quarantined else stable_hash(input_data),
+                stable_hash(output_data),
+                duration_ms,
+                coordination_token=coordination_token,
+                state_id=state_id or generate_id(),
+                attempt=attempt,
+                metadata=metadata,
+                publication=None,
+            )
+
+    def _insert_completed_on(
+        self,
+        conn: Connection,
+        token_id: str,
+        node_id: str,
+        step_index: int,
+        input_hash: str,
+        output_hash: str,
+        duration_ms: float,
+        *,
+        coordination_token: CoordinationToken,
+        state_id: str,
+        attempt: int,
+        metadata: SerializedCompletionMetadata,
+        publication: FetchPublication | None,
+    ) -> NodeStateCompleted:
         timestamp = now()
-        _validate_transform_success_reason(success_reason)
-        success_reason_json = canonical_json(success_reason) if success_reason is not None else None
-        context_json = canonical_json(context_after.to_dict()) if context_after is not None else None
 
         try:
             result = conn.execute(
@@ -303,26 +472,20 @@ class NodeStateRepository:
                     output_hash=output_hash,
                     duration_ms=duration_ms,
                     error_json=None,
-                    success_reason_json=success_reason_json,
-                    context_after_json=context_json,
+                    success_reason_json=metadata.success_reason_json,
+                    context_after_json=metadata.context_after_json,
                     started_at=timestamp,
                     completed_at=timestamp,
                 )
             )
             if result.rowcount == 0:
                 raise LandscapeRecordError(f"record_completed_node_state: zero rows affected for state_id={state_id} — audit write failed")
-            row = conn.execute(select(node_states_table).where(node_states_table.c.state_id == state_id)).fetchone()
+            loaded = self._completion_readback(conn, state_id, publication, action="insert")
         except SQLAlchemyError as exc:
             raise LandscapeRecordError(
                 f"record_completed_node_state failed for state_id={state_id} — database rejected audit write: {type(exc).__name__}"
             ) from exc
 
-        if row is None:
-            raise LandscapeRecordError(f"NodeState {state_id} not found after insert — database corruption or transaction failure")
-        try:
-            loaded = self._node_state_loader.load(row)
-        except AuditIntegrityError as exc:
-            raise LandscapePostCommitError(f"NodeState {state_id} became unreadable immediately after insert: {exc}") from exc
         if loaded.status is not NodeStateStatus.COMPLETED:
             raise LandscapePostCommitError(f"NodeState {state_id} should be COMPLETED after atomic insert but has status {loaded.status}")
         return loaded
@@ -567,19 +730,18 @@ class NodeStateRepository:
         serialized_metadata: SerializedCompletionMetadata | None = None,
     ) -> NodeStatePending | NodeStateCompleted | NodeStateFailed:
         """Complete one state under the writer's current membership."""
+        completion = _StateCompletion.prepare(
+            status,
+            output_hash=stable_hash(output_data) if output_data is not None else None,
+            duration_ms=duration_ms,
+            error=error,
+            success_reason=success_reason,
+            context_after=context_after,
+            serialized_metadata=serialized_metadata,
+        )
+        publication = self._prepare_fetch(state_id=state_id, member_token=member_token, reason_json=completion.metadata.success_reason_json)
         with fenced_member_transaction(self._db.engine, member_token=member_token, verb="complete_node_state") as conn:
-            return self.complete_node_state_on(
-                state_id,
-                status,
-                conn=conn,
-                run_id=member_token.run_id,
-                output_data=output_data,
-                duration_ms=duration_ms,
-                error=error,
-                success_reason=success_reason,
-                context_after=context_after,
-                serialized_metadata=serialized_metadata,
-            )
+            return self._complete_on(state_id, completion, conn=conn, run_id=member_token.run_id, publication=publication)
 
     def complete_node_state_on(
         self,
@@ -595,56 +757,30 @@ class NodeStateRepository:
         serialized_metadata: SerializedCompletionMetadata | None = None,
         conn: Connection,
     ) -> NodeStatePending | NodeStateCompleted | NodeStateFailed:
-        """Complete a node state.
-
-        The per-status ``@overload`` narrowing lives on the
-        ``ExecutionRepository`` facade; this implementation accepts the broad
-        status and returns the terminal union.
-
-        Args:
-            state_id: State to complete
-            status: NodeStateStatus (PENDING, COMPLETED, or FAILED)
-            output_data: Output data for hashing (if success)
-            duration_ms: Processing duration (required)
-            error: Error details (if failed)
-            context_after: Optional context snapshot after processing
-            serialized_metadata: ``success_reason`` and ``context_after`` already
-                validated and serialised by :func:`serialize_completion_metadata`;
-                persisted as given. Exclusive with the two raw arguments.
-
-        Returns:
-            NodeStatePending if status is pending, NodeStateCompleted if completed, NodeStateFailed if failed
-
-        Raises:
-            ValueError: If status is OPEN (not a valid terminal status)
-            ValueError: If duration_ms is not provided
-            ValueError: If serialized_metadata is passed with a raw success_reason or context_after
-        """
-        if serialized_metadata is not None and (success_reason is not None or context_after is not None):
-            raise ValueError("complete_node_state takes success_reason/context_after or serialized_metadata, not both")
-        validate_node_state_completion_fields(
+        """Protect a composing caller that handles a rejected completion in its own transaction."""
+        completion = _StateCompletion.prepare(
             status,
-            output_data_present=output_data is not None,
+            output_hash=stable_hash(output_data) if output_data is not None else None,
             duration_ms=duration_ms,
-            error_present=error is not None,
-            success_reason_present=(
-                success_reason is not None if serialized_metadata is None else serialized_metadata.success_reason_json is not None
-            ),
+            error=error,
+            success_reason=success_reason,
+            context_after=context_after,
+            serialized_metadata=serialized_metadata,
         )
+        with conn.begin_nested():
+            return self._complete_on(state_id, completion, run_id=run_id, publication=None, conn=conn)
 
+    def _complete_on(
+        self,
+        state_id: str,
+        completion: _StateCompletion,
+        *,
+        run_id: str,
+        publication: FetchPublication | None,
+        conn: Connection,
+    ) -> NodeStatePending | NodeStateCompleted | NodeStateFailed:
+        """Write and read back one frozen state image, including its typed evidence."""
         timestamp = now()
-        output_hash = stable_hash(output_data) if output_data is not None else None
-        # ExecutionError and CoalesceFailureReason are frozen dataclasses with
-        # to_dict(); TransformErrorReason is a TypedDict (already a dict).
-        if error is not None:
-            error_data = error.to_dict() if isinstance(error, (ExecutionError, CoalesceFailureReason, RowUnionFailureReason)) else error
-            error_json = canonical_json(error_data)
-        else:
-            error_json = None
-        if serialized_metadata is None:
-            serialized_metadata = serialize_completion_metadata(success_reason=success_reason, context_after=context_after)
-        context_json = serialized_metadata.context_after_json
-        success_reason_json = serialized_metadata.success_reason_json
 
         # Single transaction: UPDATE + SELECT-back for atomicity.
         # Prevents a concurrent reader from seeing the row between states.
@@ -659,12 +795,12 @@ class NodeStateRepository:
                 .where(node_states_table.c.run_id == run_id)
                 .where(node_states_table.c.status.notin_(terminal_values))
                 .values(
-                    status=status,
-                    output_hash=output_hash,
-                    duration_ms=duration_ms,
-                    error_json=error_json,
-                    success_reason_json=success_reason_json,
-                    context_after_json=context_json,
+                    status=completion.status,
+                    output_hash=completion.output_hash,
+                    duration_ms=completion.duration_ms,
+                    error_json=completion.error_json,
+                    success_reason_json=completion.metadata.success_reason_json,
+                    context_after_json=completion.metadata.context_after_json,
                     completed_at=timestamp,
                 )
             )
@@ -683,18 +819,12 @@ class NodeStateRepository:
                 raise LandscapeRecordError(
                     f"complete_node_state: zero rows affected for state_id={state_id} — target row does not exist (audit data corruption)"
                 )
-            row = conn.execute(select(node_states_table).where(node_states_table.c.state_id == state_id)).fetchone()
+            result = self._completion_readback(conn, state_id, publication, action="update")
         except SQLAlchemyError as exc:
             raise LandscapeRecordError(
                 f"complete_node_state failed for state_id={state_id} — database rejected audit update: {type(exc).__name__}"
             ) from exc
 
-        if row is None:
-            raise LandscapeRecordError(f"NodeState {state_id} not found after update — database corruption or transaction failure")
-        try:
-            result = self._node_state_loader.load(row)
-        except AuditIntegrityError as exc:
-            raise LandscapePostCommitError(f"NodeState {state_id} became unreadable immediately after completion: {exc}") from exc
         # Type narrowing: result is guaranteed to be terminal (PENDING/COMPLETED/FAILED)
         if result.status is NodeStateStatus.OPEN:
             raise LandscapePostCommitError(f"NodeState {state_id} should be terminal after completion but has status OPEN")
@@ -1039,12 +1169,13 @@ class NodeStateRepository:
         Returns:
             RoutingEvent model
         """
-        event = self.prepare_routing_event(
+        prepared = self.prepare_routing_event(
             state_id,
             edge_id,
             mode,
             reason,
             owner="record_routing_event",
+            member_token=member_token,
             event_id=event_id,
             routing_group_id=routing_group_id,
             ordinal=ordinal,
@@ -1052,7 +1183,8 @@ class NodeStateRepository:
         )
         with fenced_member_transaction(self._db.engine, member_token=member_token, verb="record_routing_event") as conn:
             return self._insert_or_load_routing_decision(
-                [event],
+                [prepared.event],
+                payload=prepared.payload,
                 conn=conn,
                 run_id=member_token.run_id,
                 owner="record_routing_event",
@@ -1068,11 +1200,13 @@ class NodeStateRepository:
         reason: RoutingReason | None = None,
         *,
         owner: str,
+        member_token: WorkerMembershipToken | None = None,
+        coordination_token: CoordinationToken | None = None,
         event_id: str | None = None,
         routing_group_id: str | None = None,
         ordinal: int = 0,
         reason_ref: str | None = None,
-    ) -> RoutingEvent:
+    ) -> PreparedRoutingEvent:
         """Build one route of a state's decision, its reason bytes already durable.
 
         The pre-transaction half of :meth:`record_routing_event`: identities
@@ -1081,13 +1215,23 @@ class NodeStateRepository:
         the event (so a crash can never leave an event whose ``reason_ref``
         points at nothing). :meth:`record_routing_event_on` inserts it.
         """
-        if reason is not None and self._payload_store is not None:
-            self._assert_routing_targets_recordable(state_id=state_id, edge_ids=(edge_id,), owner=owner)
+        writer = None
+        node_id = None
+        if reason is not None:
+            writer, node_id = self._routing_writer(
+                state_id=state_id,
+                edge_ids=(edge_id,),
+                owner=owner,
+                member_token=member_token,
+                coordination_token=coordination_token,
+            )
         return self._build_routing_event(
             state_id,
             edge_id,
             mode,
             reason,
+            writer=writer,
+            node_id=node_id,
             event_id=event_id,
             routing_group_id=routing_group_id,
             ordinal=ordinal,
@@ -1101,9 +1245,9 @@ class NodeStateRepository:
         mode: RoutingMode,
         reason: RoutingReason,
         *,
-        run_id: str,
+        coordination_token: CoordinationToken,
         owner: str,
-    ) -> RoutingEvent:
+    ) -> PreparedRoutingEvent:
         """Build the one-route decision of a state its caller will insert in the SAME transaction.
 
         :meth:`prepare_routing_event`'s pre-transaction check reads the state,
@@ -1113,11 +1257,23 @@ class NodeStateRepository:
         exist before that transaction: the edge must belong to ``run_id``.
         The reason bytes are materialized before the insert, as always.
         """
-        if self._payload_store is not None:
-            edge_row = self._ops.execute_fetchone(select(edges_table.c.run_id).where(edges_table.c.edge_id == edge_id))
-            if edge_row is None or edge_row.run_id != run_id:
-                raise LandscapeRecordError(f"{owner} requires edge_id={edge_id!r} to exist in run {run_id!r}")
-        return self._build_routing_event(state_id, edge_id, mode, reason)
+        require_no_active_transaction(self._db.engine)
+        run_id = coordination_token.run_id
+        edge_row = self._ops.execute_fetchone(
+            select(edges_table.c.run_id, edges_table.c.from_node_id, runs_table.c.payload_mode)
+            .join(runs_table, runs_table.c.run_id == edges_table.c.run_id)
+            .where(edges_table.c.edge_id == edge_id)
+        )
+        if edge_row is None or edge_row.run_id != run_id:
+            raise LandscapeRecordError(f"{owner} requires edge_id={edge_id!r} to exist in run {run_id!r}")
+        writer = node_writer(
+            self._db,
+            self._payload_store,
+            run_id=run_id,
+            mode=edge_row.payload_mode,
+            coordination_token=coordination_token,
+        )
+        return self._build_routing_event(state_id, edge_id, mode, reason, writer=writer, node_id=edge_row.from_node_id)
 
     def _build_routing_event(
         self,
@@ -1126,21 +1282,25 @@ class NodeStateRepository:
         mode: RoutingMode,
         reason: RoutingReason | None,
         *,
+        writer: RunPayloadStore | None,
+        node_id: str | None,
         event_id: str | None = None,
         routing_group_id: str | None = None,
         ordinal: int = 0,
         reason_ref: str | None = None,
-    ) -> RoutingEvent:
+    ) -> PreparedRoutingEvent:
         """Assemble one route with its stable identities and durable reason bytes."""
         routing_group_id = routing_group_id or self._default_routing_group_id(state_id)
         event_id = event_id or self._default_routing_event_id(routing_group_id, ordinal)
         reason_hash = stable_hash(reason) if reason is not None else None
-        materialized_reason_ref = self._materialize_routing_reason_before_insert(
+        materialized_reason_ref, payload = self._materialize_routing_reason_before_insert(
+            writer=writer,
+            node_id=node_id,
             reason=reason,
             reason_hash=reason_hash,
             supplied_reason_ref=reason_ref,
         )
-        return RoutingEvent(
+        event = RoutingEvent(
             event_id=event_id,
             state_id=state_id,
             edge_id=edge_id,
@@ -1151,22 +1311,25 @@ class NodeStateRepository:
             reason_ref=materialized_reason_ref,
             created_at=now(),
         )
+        return PreparedRoutingEvent(event, payload)
 
-    def record_routing_event_on(self, event: RoutingEvent, *, conn: Connection, run_id: str, owner: str) -> RoutingEvent:
+    def record_routing_event_on(self, event: PreparedRoutingEvent, *, conn: Connection, run_id: str, owner: str) -> RoutingEvent:
         """Insert one :meth:`prepare_routing_event` route as the state's whole decision, on ``conn``.
 
         For a caller that must record the decision in the same transaction as
         other writes (a failed aggregation batch's verdict). The state owns
         exactly one decision; a retry of the identical decision loads it.
         """
-        return self._insert_or_load_routing_decision(
-            [event],
-            conn=conn,
-            run_id=run_id,
-            owner=owner,
-            enforce_event_ids=False,
-            enforce_group_id=False,
-        )[0]
+        with conn.begin_nested():
+            return self._insert_or_load_routing_decision(
+                [event.event],
+                payload=event.payload,
+                conn=conn,
+                run_id=run_id,
+                owner=owner,
+                enforce_event_ids=False,
+                enforce_group_id=False,
+            )[0]
 
     def record_routing_events(
         self,
@@ -1193,13 +1356,19 @@ class NodeStateRepository:
         """
         routing_group_id = self._default_routing_group_id(state_id)
         reason_hash = stable_hash(reason) if reason is not None else None
-        if routes and reason is not None and self._payload_store is not None:
-            self._assert_routing_targets_recordable(
+        writer = None
+        node_id = None
+        if routes and reason is not None:
+            writer, node_id = self._routing_writer(
                 state_id=state_id,
                 edge_ids=tuple(route.edge_id for route in routes),
                 owner="record_routing_events",
+                member_token=member_token,
+                work_item=work_item,
             )
-        reason_ref = self._materialize_routing_reason_before_insert(
+        reason_ref, payload = self._materialize_routing_reason_before_insert(
+            writer=writer,
+            node_id=node_id,
             reason=reason if routes else None,
             reason_hash=reason_hash,
             supplied_reason_ref=None,
@@ -1232,6 +1401,7 @@ class NodeStateRepository:
                 raise AuditIntegrityError("record_routing_events: state does not belong to the claimed work item")
             return self._insert_or_load_routing_decision(
                 events,
+                payload=payload,
                 conn=conn,
                 run_id=member_token.run_id,
                 owner="record_routing_events",
@@ -1239,21 +1409,31 @@ class NodeStateRepository:
                 enforce_group_id=False,
             )
 
-    def _routing_event_run_id(
+    def _routing_ownership(
         self,
         *,
-        state_id: str,
-        edge_id: str,
+        event: RoutingEvent,
+        payload: RoutingPayload | None,
         owner: str,
         conn: Connection,
-    ) -> str:
-        """Return the shared run_id for a routing state/edge pair or reject."""
+    ) -> tuple[str, bool]:
+        """Verify the state and edge owner, and classify its reason for replay."""
+        state_id, edge_id = event.state_id, event.edge_id
         query = (
             select(
                 node_states_table.c.run_id.label("state_run_id"),
                 edges_table.c.run_id.label("edge_run_id"),
+                node_states_table.c.node_id,
+                nodes_table.c.node_type,
+                edges_table.c.from_node_id,
+                edges_table.c.label,
+                runs_table.c.payload_mode,
             )
             .select_from(node_states_table.join(edges_table, edges_table.c.edge_id == edge_id))
+            .join(
+                nodes_table, (nodes_table.c.node_id == node_states_table.c.node_id) & (nodes_table.c.run_id == node_states_table.c.run_id)
+            )
+            .join(runs_table, runs_table.c.run_id == node_states_table.c.run_id)
             .where(node_states_table.c.state_id == state_id)
         )
         row = conn.execute(query).fetchone()
@@ -1261,15 +1441,28 @@ class NodeStateRepository:
             raise LandscapeRecordError(f"{owner} requires existing state_id={state_id!r} and edge_id={edge_id!r} in the same run")
         if row.state_run_id != row.edge_run_id:
             raise LandscapeRecordError(f"{owner} requires state_id={state_id!r} and edge_id={edge_id!r} to belong to the same run")
-        return str(row.state_run_id)
+        critical = check_route(
+            event,
+            payload,
+            run_id=row.state_run_id,
+            mode=row.payload_mode,
+            node_id=row.node_id,
+            node_type=row.node_type,
+            edge_source=row.from_node_id,
+            edge_label=row.label,
+        )
+        return str(row.state_run_id), critical
 
-    def _assert_routing_targets_recordable(
+    def _routing_writer(
         self,
         *,
         state_id: str,
         edge_ids: Sequence[str],
         owner: str,
-    ) -> None:
+        member_token: WorkerMembershipToken | None,
+        coordination_token: CoordinationToken | None = None,
+        work_item: TokenWorkItem | None = None,
+    ) -> tuple[RunPayloadStore | None, str]:
         """Reject a doomed decision before its reason bytes reach the payload store.
 
         The write transaction re-derives every state/edge run pairing
@@ -1277,14 +1470,19 @@ class NodeStateRepository:
         decision that can never insert does not first leak an orphaned reason
         blob into the payload store.
         """
+        require_no_active_transaction(self._db.engine)
         unique_edge_ids = sorted(set(edge_ids))
         rows = self._ops.execute_fetchall(
             select(
                 edges_table.c.edge_id,
                 edges_table.c.run_id.label("edge_run_id"),
                 node_states_table.c.run_id.label("state_run_id"),
+                node_states_table.c.node_id,
+                node_states_table.c.token_id,
+                runs_table.c.payload_mode,
             )
             .select_from(node_states_table.join(edges_table, edges_table.c.edge_id.in_(unique_edge_ids)))
+            .join(runs_table, runs_table.c.run_id == node_states_table.c.run_id)
             .where(node_states_table.c.state_id == state_id)
         )
         found = {str(row.edge_id): row for row in rows}
@@ -1294,6 +1492,19 @@ class NodeStateRepository:
             row = found[edge_id]
             if row.state_run_id != row.edge_run_id:
                 raise LandscapeRecordError(f"{owner} requires state_id={state_id!r} and edge_id={edge_id!r} to belong to the same run")
+        state = rows[0]
+        if work_item is not None and work_item.token_id != state.token_id:
+            raise AuditIntegrityError("record_routing_events: state does not belong to the claimed work item")
+        writer = node_writer(
+            self._db,
+            self._payload_store,
+            run_id=state.state_run_id,
+            mode=state.payload_mode,
+            member_token=member_token,
+            work_item=work_item,
+            coordination_token=coordination_token,
+        )
+        return writer, state.node_id
 
     @staticmethod
     def _default_routing_group_id(state_id: str) -> str:
@@ -1308,20 +1519,35 @@ class NodeStateRepository:
     def _materialize_routing_reason_before_insert(
         self,
         *,
+        writer: RunPayloadStore | None,
+        node_id: str | None,
         reason: RoutingReason | None,
         reason_hash: str | None,
         supplied_reason_ref: str | None,
-    ) -> str | None:
+    ) -> tuple[str | None, RoutingPayload | None]:
         """Durably store and verify reason bytes before an event can refer to them."""
         if supplied_reason_ref is not None and reason is None:
             raise AuditIntegrityError("A supplied routing reason_ref requires canonical reason bytes for verification")
         if supplied_reason_ref is not None and self._payload_store is None:
             raise AuditIntegrityError("A supplied routing reason_ref requires a configured payload store for verification")
         if reason is None or self._payload_store is None:
-            return None
+            return None, None
         reason_bytes = canonical_json(reason).encode("utf-8")
+        if supplied_reason_ref is not None and supplied_reason_ref != reason_hash:
+            raise AuditIntegrityError("Supplied routing reason ref does not match its canonical SHA-256 hash")
+        if writer is not None:
+            if node_id is None or reason_hash is None:
+                raise AuditIntegrityError("Routing evidence requires a bound node and reason hash")
+            payload = RoutingPayload.acquire(
+                writer,
+                node_id=node_id,
+                ref=reason_hash,
+                reason=reason_bytes,
+                supplied_ref=supplied_reason_ref is not None,
+            )
+            return reason_hash, payload
         try:
-            reason_ref = supplied_reason_ref or self._payload_store.store(reason_bytes)
+            reason_ref = supplied_reason_ref if supplied_reason_ref is not None else self._payload_store.store(reason_bytes)
             if reason_hash is None or reason_ref != reason_hash:
                 raise AuditIntegrityError("Payload store returned a routing reason ref that does not match its canonical SHA-256 hash")
             if self._payload_store.retrieve(reason_ref) != reason_bytes:
@@ -1330,7 +1556,7 @@ class NodeStateRepository:
             raise
         except Exception as exc:
             raise LandscapeRecordError(f"Routing reason materialization failed before audit insert: {type(exc).__name__}") from exc
-        return reason_ref
+        return reason_ref, None
 
     @staticmethod
     def _insert_routing_events_on(conn: Connection, values: Sequence[dict[str, object]]) -> int:
@@ -1489,6 +1715,7 @@ class NodeStateRepository:
         self,
         events: list[RoutingEvent],
         *,
+        payload: RoutingPayload | None,
         conn: Connection,
         run_id: str,
         owner: str,
@@ -1504,12 +1731,13 @@ class NodeStateRepository:
             if locked_run_id != run_id:
                 raise AuditIntegrityError(f"{owner}: routing state belongs to a foreign run")
             run_ids: list[str] = []
+            criticality: list[bool] = []
             for event in events:
                 if event.state_id != state_id or event.routing_group_id != routing_group_id:
                     raise AuditIntegrityError(f"{owner} attempted to write a mixed routing decision")
-                durable_run_id = self._routing_event_run_id(
-                    state_id=state_id,
-                    edge_id=event.edge_id,
+                durable_run_id, critical = self._routing_ownership(
+                    event=event,
+                    payload=payload,
                     owner=owner,
                     conn=conn,
                 )
@@ -1518,6 +1746,7 @@ class NodeStateRepository:
                         f"{owner} requires state_id={state_id!r} and edge_id={event.edge_id!r} to remain in the same run"
                     )
                 run_ids.append(durable_run_id)
+                criticality.append(critical)
 
             existing = list(conn.execute(self._routing_state_decision_query(state_id)).fetchall())
             if existing:
@@ -1535,6 +1764,9 @@ class NodeStateRepository:
                     state_id=state_id,
                     expected_count=len(existing),
                 )
+                if payload is not None:
+                    for route, critical in zip(loaded, criticality, strict=True):
+                        payload.publish_on(conn, route, critical=critical, prior=True)
                 return loaded
 
             # A legacy/corrupt row may already own this group under a
@@ -1561,13 +1793,17 @@ class NodeStateRepository:
                 state_id=state_id,
                 expected_count=len(events),
             )
-            return self._load_matching_routing_decision(
+            loaded = self._load_matching_routing_decision(
                 durable_rows,
                 events,
                 run_ids=run_ids,
                 enforce_event_ids=True,
                 enforce_group_id=True,
             )
+            if payload is not None:
+                for route, critical in zip(loaded, criticality, strict=True):
+                    payload.publish_on(conn, route, critical=critical, prior=False)
+            return loaded
         except SQLAlchemyError as exc:
             raise LandscapeRecordError(
                 f"{owner} failed for state_id={state_id} — database rejected audit write: {type(exc).__name__}"

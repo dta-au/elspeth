@@ -25,7 +25,7 @@ import json
 import sys
 import time
 from collections.abc import Mapping
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -50,12 +50,23 @@ from elspeth.contracts.events import (
     RateLimitSummary,
     RunStarted,
 )
+from elspeth.contracts.payload_admission import AuditOnlyAdmission, PayloadAdmissionError, RunPayloadAdmission
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
+from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
+from elspeth.core.payload_ledger.admission import matches_admission_on
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
+from elspeth.core.payload_ledger.inheritance import check_ephemeral_source, prepare_source_pin, release_source_pin
+from elspeth.core.payload_ledger.runtime import RunPayloadContext
+from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
 from elspeth.engine.orchestrator.authority_guard import CallerAuthorityGuard
@@ -82,13 +93,13 @@ from elspeth.engine.orchestrator.source_replay import prepare_audited_sources
 
 if TYPE_CHECKING:
     import threading
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from elspeth.contracts.audit_export import AuditExportContentStore, AuditExportContentStoreResolver
+    from elspeth.contracts.payload_identity import PayloadAssociation
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
     from elspeth.contracts.preflight import PreflightResult
-    from elspeth.contracts.run_start import RunStartPermitBinding
     from elspeth.contracts.sink_effects import SinkEffectRuntimeBinding
     from elspeth.core.config import ElspethSettings
     from elspeth.core.dag import ExecutionGraph
@@ -99,6 +110,35 @@ if TYPE_CHECKING:
     from elspeth.engine.orchestrator.source_replay import AuditedSource
     from elspeth.engine.orchestrator.types import PipelineConfig, RunResult
     from elspeth.engine.spans import SpanFactory
+
+
+def resolve_new_run_id(
+    run_id: str | None,
+    permit: RunStartPermitBinding | None,
+    admission: RunPayloadAdmission | AuditOnlyAdmission | None,
+    context: RunPayloadContext | None,
+) -> str:
+    """Choose one ID before preflight, including for an exact retry."""
+    identities = [] if run_id is None else [run_id]
+    if permit is not None:
+        if type(permit) is not RunStartPermitBinding:
+            raise PayloadAdmissionError("Expected an exact RUN start permit")
+        identities.append(permit.run_id)
+    if context is not None:
+        if type(context) is not RunPayloadContext:
+            raise PayloadAdmissionError("Expected a staged RUN payload context")
+        identities.append(context.run_id)
+    if type(admission) is RunPayloadAdmission:
+        if admission.mode is not PayloadRunMode.RUNNABLE:
+            raise PayloadAdmissionError("Only a runnable staging request may execute")
+        identities.append(admission.staging.holder.holder_id)
+    elif admission is not None and type(admission) is not AuditOnlyAdmission:
+        raise PayloadAdmissionError("Expected a typed RUN admission")
+    if not identities:
+        return generate_id()
+    if any(type(value) is not str or not 1 <= len(value) <= 64 or value != identities[0] for value in identities):
+        raise PayloadAdmissionError("Run ID, start permit and staged payloads must identify the same RUN")
+    return identities[0]
 
 
 class InitializeDatabasePhase(Protocol):
@@ -118,6 +158,10 @@ class InitializeDatabasePhase(Protocol):
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
+        payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
+        payload_associations: tuple[PayloadAssociation, ...] = (),
+        payload_context: RunPayloadContext | None = None,
+        payload_dependencies: PayloadDependencyPlan | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
     ) -> tuple[RecorderFactory, Any, CoordinationToken]: ...
 
@@ -138,7 +182,7 @@ class ExecuteRun(Protocol):
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None = None,
-        before_plugin_effects: Callable[[], None] | None = None,
+        before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
     ) -> RunResult: ...
 
 
@@ -166,6 +210,111 @@ class RunLifecycleCoordinator:
         self._canonical_version = canonical_version
         self._rate_limit_policy = rate_limit_policy
 
+    def _payload_context(
+        self,
+        payload_store: PayloadStore,
+        *,
+        run_id: str,
+        permit: RunStartPermitBinding | None,
+        admission: RunPayloadAdmission | AuditOnlyAdmission | None,
+        associations: tuple[PayloadAssociation, ...],
+        context: RunPayloadContext | None,
+        policy: RunPayloadPolicy | None = None,
+    ) -> RunPayloadContext | None:
+        """Accept only a bound staging request or an explicitly transient port."""
+        if type(associations) is not tuple:
+            raise PayloadAdmissionError("Expected exact run payload associations")
+        if policy is not None and type(policy) is not RunPayloadPolicy:
+            raise PayloadAdmissionError("Expected a typed RUN payload policy")
+        if context is not None:
+            if policy is not None and policy != context.store.policy:
+                raise PayloadAdmissionError("Payload policy differs from the staged RUN")
+            if (
+                context.db is not self._db
+                or context.store is not payload_store
+                or context.run_id != run_id
+                or context.admission.mode is not PayloadRunMode.RUNNABLE
+                or (admission is not None and context.admission != admission)
+                or (associations and context.associations != associations)
+            ):
+                raise PayloadAdmissionError("Payload context does not match this RUN, store and staging selection")
+            return context
+        if isinstance(payload_store, FilesystemPayloadStore):
+            if admission is None and permit is None and not associations:
+                return RunPayloadContext.stage(self._db, root=payload_store.base_path, run_id=run_id, policy=policy)
+            if type(admission) is not RunPayloadAdmission or admission.binding.root != payload_store.base_path:
+                raise PayloadAdmissionError("Filesystem execution requires its exact staged RUN request")
+            return RunPayloadContext.from_admission(self._db, admission=admission, associations=associations, permit=permit, policy=policy)
+        if (
+            not isinstance(payload_store, EphemeralPayloadStore)
+            or permit is not None
+            or policy is not None
+            or associations
+            or (admission is not None and type(admission) is not AuditOnlyAdmission)
+        ):
+            raise PayloadAdmissionError("Only an ephemeral store without payload obligations can use audit-only admission")
+        return None
+
+    def _retire_failed_staging(self, context: RunPayloadContext) -> None:
+        """Withdraw only this invocation's abandoned pre-header reservation."""
+        with best_effort("Retire uncommitted RUN staging", run_id=context.run_id):
+            if RecorderFactory.read_only(self._db).run_lifecycle.get_run(context.run_id) is None:
+                context.retire_staging()
+
+    @contextmanager
+    def _source_payloads(
+        self,
+        context: RunPayloadContext | None,
+        *,
+        mode: RunMode,
+        source_run_id: str | None,
+        permit: RunStartPermitBinding | None = None,
+        locally_staged: bool = False,
+    ) -> Iterator[tuple[RunPayloadContext | None, bool]]:
+        """Keep pins through activation. A committed retry hydrates under its new seat."""
+        if context is None:
+            if mode is not RunMode.LIVE:
+                if source_run_id is None:
+                    raise OrchestrationInvariantError("Replay/verify source run ID is missing")
+                check_ephemeral_source(self._db, source_run_id=source_run_id)
+            yield None, False
+            return
+        admission = context.admission
+        pin = None
+        committed = False
+        try:
+            if mode is not RunMode.LIVE:
+                if source_run_id is None:
+                    raise OrchestrationInvariantError("Replay/verify source run ID is missing")
+                with self._db.read_only_connection() as conn:
+                    committed = matches_admission_on(conn, run_id=context.run_id, admission=admission, permit=permit)
+                if committed:
+                    # The promoted RUN already owns the inherited publications.
+                    # Do not issue another pin or read with stale staging authority.
+                    pin = admission.source_pin
+                else:
+                    pin = prepare_source_pin(self._db, admission=admission, source_run_id=source_run_id, mode=mode)
+                    if pin is not None:
+                        context = context.inherit(pin)
+            yield context, committed
+        except PayloadCommitUnknown:
+            # A retry must establish whether the exact promotion committed.
+            raise
+        except BaseException:
+            if locally_staged:
+                self._retire_failed_staging(context)
+            if pin is not None and not committed and admission.source_pin is None:
+                with best_effort("Release source pin after refused RUN", run_id=context.run_id):
+                    release_source_pin(self._db, admission=admission, pin=pin)
+            raise
+        if pin is not None:
+            release_source_pin(self._db, admission=admission, pin=pin)
+
+    @staticmethod
+    def _release_startup_seat(factory: RecorderFactory, token: CoordinationToken) -> None:
+        with best_effort("Release run seat after pre-effect refusal", run_id=token.run_id):
+            factory.run_coordination.release_seat(token=token)
+
     def initialize_database_phase(
         self,
         config: PipelineConfig,
@@ -180,6 +329,10 @@ class RunLifecycleCoordinator:
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
+        payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
+        payload_associations: tuple[PayloadAssociation, ...] = (),
+        payload_context: RunPayloadContext | None = None,
+        payload_dependencies: PayloadDependencyPlan | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
     ) -> tuple[RecorderFactory, Any, CoordinationToken]:
         """Execute the DATABASE phase: create factory, begin run, record secrets.
@@ -204,6 +357,7 @@ class RunLifecycleCoordinator:
         """
 
         phase_start = time.perf_counter()
+        locally_staged = payload_context is None and payload_admission is None
         try:
             self._events.emit(PhaseStarted(phase=PipelinePhase.DATABASE, action=PhaseAction.CONNECTING))
 
@@ -223,18 +377,26 @@ class RunLifecycleCoordinator:
             first_source = config.sources[first_source_name]
             source_schema_json = json.dumps(first_source.output_schema.model_json_schema())
 
-            factory = RecorderFactory(self._db, payload_store=payload_store)
-
-            # Epoch 21 (ADR-030 §A.1/§B.4): hoist run-id generation so the
-            # leader worker identity can embed it, then let begin_run mint
-            # the run_coordination seat (epoch 1) atomically with the runs
-            # row. The token is constructed locally — epoch 1 is a constant
-            # on the fresh path, no read-back.
-            run_id = run_id or (run_start_permit.run_id if run_start_permit is not None else generate_id())
+            run_id = resolve_new_run_id(run_id, run_start_permit, payload_admission, payload_context)
+            payload_context = self._payload_context(
+                payload_store,
+                run_id=run_id,
+                permit=run_start_permit,
+                admission=payload_admission,
+                associations=payload_associations,
+                context=payload_context,
+            )
+            if payload_context is not None:
+                payload_store = payload_context.store
+                payload_admission = payload_context.admission
+                payload_associations = payload_context.associations
+            elif payload_admission is None:
+                payload_admission = AuditOnlyAdmission()
+            header_factory = RecorderFactory(self._db, payload_store=payload_store)
             worker_id = mint_worker_id(run_id)
             configured_mode = config.config["run_mode"] if "run_mode" in config.config else RunMode.LIVE
             replay_from_run_id = config.config["replay_from"] if "replay_from" in config.config else None
-            run = factory.run_lifecycle.begin_run(
+            run = header_factory.run_lifecycle.begin_run(
                 config=config.config,
                 rate_limit_policy=self._rate_limit_policy,
                 run_mode=RunMode(configured_mode),
@@ -250,11 +412,11 @@ class RunLifecycleCoordinator:
                 web_plugin_policy_evidence=web_plugin_policy_evidence,
                 run_prompt_inputs=run_prompt_inputs,
                 run_start_permit=run_start_permit,
+                payload_admission=payload_admission,
+                payload_associations=payload_associations,
             )
-            if run_start_permit is None:
-                coordination_token = CoordinationToken(run_id=run.run_id, worker_id=worker_id, leader_epoch=1)
-            else:
-                admissions = RunStartAdmissionRepository(self._db)
+            admissions = RunStartAdmissionRepository(self._db)
+            if run_start_permit is not None:
                 admission = admissions.observe(run_start_permit)
                 if admission is None or admission.state is not RunStartAdmissionState.PREPARED:
                     raise NonResumableRunError(
@@ -262,24 +424,40 @@ class RunLifecycleCoordinator:
                         "run has crossed its first-effect boundary; checkpoint resume is required",
                         cause=ResumeRefusalCause.FIRST_EFFECT_BOUNDARY_CROSSED,
                     )
-                leader = factory.run_coordination.seat_holder(run_id=run.run_id)
-                if leader is not None and leader.leader_worker_id == worker_id:
-                    coordination_token = CoordinationToken(run_id=run.run_id, worker_id=worker_id, leader_epoch=leader.leader_epoch)
-                else:
-                    coordination_token = factory.run_coordination.acquire_run_leadership(
-                        run_id=run.run_id,
-                        worker_id=worker_id,
-                        window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-                        entry_point="prepared-restart",
+            # An observed admission (including lost-reply readback) confers no
+            # token. Only this invocation's fresh identity can claim epoch one.
+            leader = header_factory.run_coordination.seat_holder(run_id=run.run_id)
+            if leader is not None and leader.leader_worker_id == worker_id and leader.leader_epoch == 1 and leader.seat_live:
+                coordination_token = CoordinationToken(run_id=run.run_id, worker_id=worker_id, leader_epoch=1)
+            elif run_start_permit is not None:
+                if payload_context is None:
+                    raise PayloadAdmissionError("Prepared restart requires the promoted payload generation")
+                coordination_token = header_factory.run_coordination.acquire_run_leadership(
+                    run_id=run.run_id,
+                    worker_id=worker_id,
+                    window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                    entry_point="prepared-restart",
+                    payload_binding=payload_context.admission.binding,
+                )
+            else:
+                raise PayloadAdmissionError(f"Run {run.run_id!r} already committed. Inspect or resume the existing run.")
+            try:
+                if run_start_permit is not None and pre_effect_guard is not None:
+                    pre_effect_guard()
+                if payload_context is not None:
+                    # Activation resolves the promoted generation under the leader
+                    # fence before a prepared restart resets initialization state.
+                    active = payload_context.activate(
+                        token=coordination_token, prepared_permit=run_start_permit, dependencies=payload_dependencies
                     )
-                try:
-                    if pre_effect_guard is not None:
-                        pre_effect_guard()
+                    factory = RecorderFactory(self._db, payload_store=active)
+                else:
+                    factory = header_factory
+                if run_start_permit is not None:
                     admissions.reset_prepared_initialization(run_start_permit, coordination_token=coordination_token)
-                except BaseException:
-                    with best_effort("Release run seat after pre-effect refusal", run_id=run.run_id):
-                        factory.run_coordination.release_seat(token=coordination_token)
-                    raise
+            except BaseException:
+                self._release_startup_seat(header_factory, coordination_token)
+                raise
 
             # Until the caller receives the token this phase owns the seat.
             try:
@@ -305,6 +483,8 @@ class RunLifecycleCoordinator:
                     finalization.release(factory, coordination_token=coordination_token)
                 raise
         except BaseException as e:
+            if locally_staged and payload_context is not None and not isinstance(e, PayloadCommitUnknown):
+                self._retire_failed_staging(payload_context)
             self._ceremony.emit_phase_error(PipelinePhase.DATABASE, e)
             raise  # CRITICAL: Always re-raise - database connection failure is fatal
 
@@ -434,6 +614,7 @@ class RunLifecycleCoordinator:
         *,
         admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
+        payload_policy: RunPayloadPolicy | None = None,
         audit_export_content_store: AuditExportContentStore | None = None,
         audit_export_content_store_resolver: AuditExportContentStoreResolver | None = None,
         secret_resolutions: list[SecretResolutionInput] | None = None,
@@ -451,6 +632,9 @@ class RunLifecycleCoordinator:
         initialize_database_phase: InitializeDatabasePhase,
         pre_effect_guard: Callable[[], None] | None = None,
         run_start_permit: RunStartPermitBinding | None = None,
+        payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
+        payload_associations: tuple[PayloadAssociation, ...] = (),
+        payload_context: RunPayloadContext | None = None,
         execute_run: ExecuteRun,
     ) -> RunResult:
         """Execute a pipeline run (see ``Orchestrator.run`` for the public contract).
@@ -467,24 +651,19 @@ class RunLifecycleCoordinator:
         if payload_store is None:
             raise OrchestrationInvariantError("PayloadStore is required for audit compliance.")
 
+        run_id = resolve_new_run_id(run_id, run_start_permit, payload_admission, payload_context)
         runtime_mode = require_runtime_run_mode(config, settings, admitted_run, self._issued_runs)
         admit_source_run(self._db, runtime_mode, current_run_id=run_id)
         audited_sources: Mapping[str, AuditedSource] | None = None
+        source_run_id = runtime_mode.replay_from if runtime_mode.mode is not RunMode.LIVE else None
         if runtime_mode.mode is not RunMode.LIVE:
-            source_run_id = runtime_mode.replay_from
             if source_run_id is None:
                 raise OrchestrationInvariantError("Replay/verify source run ID is missing")
-            source_factory = RecorderFactory.read_only(self._db, payload_store=payload_store)
             admit_source_configuration(
-                source_factory,
+                RecorderFactory.read_only(self._db),
                 source_run_id=source_run_id,
                 config=config,
                 canonical_version=self._canonical_version,
-            )
-            audited_sources = prepare_audited_sources(
-                source_factory,
-                source_run_id,
-                config.sources,
             )
 
         # Fail fast on missing export resources (elspeth-749e75a59b): when
@@ -540,30 +719,77 @@ class RunLifecycleCoordinator:
         # leader seat — ADR-030 uniformity rule)
         if check_coordination_latch is not None:
             check_coordination_latch()
-        factory, run, coordination_token = initialize_database_phase(
-            config,
-            payload_store,
-            secret_resolutions,
-            run_id=run_id,
-            initiated_by_user_id=initiated_by_user_id,
-            auth_provider_type=auth_provider_type,
-            openrouter_catalog_sha256=openrouter_catalog_sha256,
-            openrouter_catalog_source=openrouter_catalog_source,
-            web_plugin_policy_evidence=web_plugin_policy_evidence,
-            run_prompt_inputs=run_prompt_inputs,
-            run_start_permit=run_start_permit,
-            pre_effect_guard=pre_effect_guard if run_start_permit is not None else None,
+        locally_staged = payload_context is None and payload_admission is None
+        dependencies = (
+            PayloadDependencyPlan.from_graph(graph)
+            if isinstance(payload_store, FilesystemPayloadStore) or payload_context is not None
+            else None
         )
-        factory.audited_sources = audited_sources
-
-        # Record pre-flight results (deferred from bootstrap_and_run)
-        if pre_effect_guard is not None:
-            try:
+        staged = self._payload_context(
+            payload_store,
+            run_id=run_id,
+            permit=run_start_permit,
+            admission=payload_admission,
+            associations=payload_associations,
+            context=payload_context,
+            policy=payload_policy,
+        )
+        with ExitStack() as startup_failure:
+            with self._source_payloads(
+                staged,
+                mode=runtime_mode.mode,
+                source_run_id=source_run_id,
+                permit=run_start_permit,
+                locally_staged=locally_staged,
+            ) as (payload_context, committed):
+                if payload_context is not None:
+                    payload_store = payload_context.store
+                if source_run_id is not None and not committed:
+                    audited_sources = prepare_audited_sources(
+                        RecorderFactory.read_only(self._db, payload_store=payload_store),
+                        source_run_id,
+                        config.sources,
+                        source_store=payload_store,
+                    )
+                if payload_context is not None:
+                    payload_admission = payload_context.admission
+                    payload_associations = payload_context.associations
+                elif payload_admission is None:
+                    payload_admission = AuditOnlyAdmission()
+                factory, run, coordination_token = initialize_database_phase(
+                    config,
+                    payload_store,
+                    secret_resolutions,
+                    run_id=run_id,
+                    initiated_by_user_id=initiated_by_user_id,
+                    auth_provider_type=auth_provider_type,
+                    openrouter_catalog_sha256=openrouter_catalog_sha256,
+                    openrouter_catalog_source=openrouter_catalog_source,
+                    web_plugin_policy_evidence=web_plugin_policy_evidence,
+                    run_prompt_inputs=run_prompt_inputs,
+                    run_start_permit=run_start_permit,
+                    payload_admission=payload_admission,
+                    payload_associations=payload_associations,
+                    payload_context=payload_context,
+                    payload_dependencies=dependencies,
+                    pre_effect_guard=pre_effect_guard if run_start_permit is not None else None,
+                )
+                startup_failure.callback(self._release_startup_seat, factory, coordination_token)
+            if payload_context is not None:
+                if factory.payload_store is None:
+                    raise PayloadAdmissionError("RUN admission did not activate a payload store")
+                payload_store = factory.payload_store
+            if source_run_id is not None and committed:
+                audited_sources = prepare_audited_sources(
+                    RecorderFactory.read_only(self._db, payload_store=payload_store),
+                    source_run_id,
+                    config.sources,
+                    source_store=payload_store,
+                )
+            factory.audited_sources = audited_sources
+            if pre_effect_guard is not None:
                 pre_effect_guard()
-            except BaseException:
-                with best_effort("Release run seat after pre-effect refusal", run_id=run.run_id):
-                    factory.run_coordination.release_seat(token=coordination_token)
-                raise
+            startup_failure.pop_all()
         _heartbeat: RunHeartbeatThread | None = None
         caller_authority = CallerAuthorityGuard(check_coordination_latch)
         finalization = RunFinalization()
@@ -580,10 +806,18 @@ class RunLifecycleCoordinator:
                 _heartbeat.check_and_raise()
                 caller_authority.check()
 
-            def begin_plugin_effects() -> None:
+            def begin_plugin_effects() -> RecorderFactory | None:
+                nonlocal factory, payload_store
                 _check_combined_coordination_latch()
                 if run_start_permit is not None:
+                    if payload_context is None:
+                        raise PayloadAdmissionError("RUN start permit requires the promoted payload generation")
                     RunStartAdmissionRepository(self._db).mark_executing(run_start_permit, coordination_token=coordination_token)
+                    payload_store = payload_context.activate(token=coordination_token, dependencies=dependencies)
+                    factory = RecorderFactory(self._db, payload_store=payload_store)
+                    factory.audited_sources = audited_sources
+                    return factory
+                return None
 
             _check_combined_coordination_latch()
             run_span_stack.enter_context(

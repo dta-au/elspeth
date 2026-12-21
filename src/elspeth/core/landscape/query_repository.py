@@ -30,6 +30,7 @@ from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
+from elspeth.contracts.row_data import RowDataResult, RowDataState
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
@@ -43,7 +44,6 @@ from elspeth.core.landscape.model_loaders import (
     TokenOutcomeLoader,
     TokenParentLoader,
 )
-from elspeth.core.landscape.row_data import RowDataResult, RowDataState
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping
 from elspeth.core.landscape.schema import (
     artifacts_table,

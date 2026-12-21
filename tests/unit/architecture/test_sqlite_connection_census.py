@@ -150,7 +150,7 @@ def _capture_local_auth_uri(database: ast.expr, owner: ast.FunctionDef | ast.Asy
 
 
 def _local_auth_read_only_uri(database: ast.expr, owner: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Check the URI path is constructed from the open descriptor."""
+    """Pin the descriptor path and both the live and idle inspection options."""
     descriptor_scope = next(
         (
             statement
@@ -162,11 +162,18 @@ def _local_auth_read_only_uri(database: ast.expr, owner: ast.FunctionDef | ast.A
     if descriptor_scope is None:
         return False
     path = _single_assignment(owner, "connection_path", database.lineno, body=descriptor_scope.body)
-    return (
-        path is not None
-        and ast.unparse(path) == "str(descriptor_root / str(descriptor))"
-        and _pinned_read_only_uri(database, "connection_path")
-    )
+    if path is None or ast.unparse(path) != "str(descriptor_root / str(descriptor))":
+        return False
+    for branch in descriptor_scope.body:
+        if not isinstance(branch, ast.If) or ast.unparse(branch.test) != "read_only":
+            continue
+        if not any(database in ast.walk(statement) for statement in branch.body):
+            continue
+        query = _single_assignment(owner, "query", database.lineno, body=branch.body)
+        expected = ast.parse('"mode=ro&immutable=1" if static_sqlite_read(path) else "mode=ro"', mode="eval").body
+        uri = ast.parse('f"file:{connection_path}?{query}"', mode="eval").body
+        return query is not None and ast.compare(query, expected) and ast.compare(database, uri)
+    return False
 
 
 def _landscape_read_only_url(database: ast.expr, helper: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -341,7 +348,15 @@ _PINNED: dict[SiteKey, tuple[Access, str]] = {
     ("core/landscape/database.py", "LandscapeDB._create_sqlcipher_engine", "create_engine(creator)", 1): _LANDSCAPE_FULL,
     ("core/landscape/database.py", "LandscapeDB.in_memory", "create_engine", 1): _LANDSCAPE_FULL,
     _LANDSCAPE_ADMISSION: ("READ-ONLY", "LandscapeDB._sqlite_read_only_url quotes the path and sets mode=ro and uri=true"),
+    ("core/landscape/database.py", "LandscapeDB.checked_existing_or_empty", "create_engine", 1): (
+        "NOT-SQLITE",
+        "Only the PostgreSQL branch creates an engine directly. SQLite uses sqlite_inspection_engine.",
+    ),
     ("core/landscape/database.py", "LandscapeDB.from_url", "create_engine", 1): _LANDSCAPE_FULL,
+    ("core/payload_ledger/activation.py", "_require_fresh_database", "create_engine", 1): (
+        "NOT-SQLITE",
+        "Only PostgreSQL locations reach create_engine. SQLite enrollment checks absence of the file and its sidecars.",
+    ),
     ("core/rate_limit/limiter.py", "RateLimiter.__init__", "sqlite3.connect", 1): (
         "WRITABLE-FULL",
         "Direct PRAGMA on the bucket connection",
@@ -392,6 +407,23 @@ def _assert_census(sites: list[Site], pinned: dict[SiteKey, tuple[Access, str]])
 def test_sqlite_connection_sites_are_classified() -> None:
     sites = [site for source in iter_gate_sources(_SRC) for site in scan_connections(source.path.relative_to(_SRC).as_posix(), source.tree)]
     _assert_census(sites, _PINNED)
+
+
+@pytest.mark.parametrize("driver", ["sqlite", "sqlite+pysqlite"])
+def test_activation_freshness_check_never_opens_sqlite(tmp_path: Path, driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.core.payload_ledger import activation
+
+    def unexpected_engine(*args: object, **kwargs: object) -> None:
+        pytest.fail("SQLite freshness checks must not construct an engine")
+
+    monkeypatch.setattr(activation, "create_engine", unexpected_engine)
+    path = tmp_path / "target.db"
+    url = f"{driver}:///{path}"
+    activation._require_fresh_database(url)
+    assert not path.exists()
+    path.touch()
+    with pytest.raises(activation.ActivationError):
+        activation._require_fresh_database(url)
 
 
 @pytest.mark.parametrize(
@@ -462,13 +494,16 @@ def test_capture_read_only_pin_requires_one_read_only_uri_assignment() -> None:
 
 def test_local_auth_read_only_pin_requires_descriptor_path() -> None:
     descriptor_path = "str(descriptor_root / str(descriptor))"
-    connect = 'return sqlite3.connect(f"file:{connection_path}?mode=ro", uri=True)'
+    query = 'query = "mode=ro&immutable=1" if static_sqlite_read(path) else "mode=ro"'
+    connect = 'return sqlite3.connect(f"file:{connection_path}?{query}", uri=True)'
     source = (
         "import sqlite3\n"
-        "def _connect_owner_only_database(path, descriptor_root, descriptor):\n"
+        "def _connect_owner_only_database(path, descriptor_root, descriptor, read_only):\n"
         "    try:\n"
         f"        connection_path = {descriptor_path}\n"
-        f"        {connect}\n"
+        "        if read_only:\n"
+        f"            {query}\n"
+        f"            {connect}\n"
         "    finally:\n"
         "        pass\n"
     )
@@ -481,10 +516,16 @@ def test_local_auth_read_only_pin_requires_descriptor_path() -> None:
     variants = (
         source.replace(descriptor_path, "str(path)"),
         source.replace("{connection_path}", "{path}"),
-        source.replace("?mode=ro", "#fragment?mode=ro"),
-        source.replace("?mode=ro", "?mode=ro&tag=a?b"),
+        source.replace("?{query}", "#fragment?{query}"),
+        source.replace("?{query}", "?{query}&tag=a?b"),
+        source.replace("mode=ro&immutable=1", "mode=rw&immutable=1"),
+        source.replace('else "mode=ro"', 'else "mode=rw"'),
+        source.replace("static_sqlite_read(path)", "other(path)"),
+        source.replace(query, query + '\n            query = "mode=rw"'),
+        source.replace("if read_only:", "if not read_only:"),
+        source.replace("{query}", "{options}"),
         source.replace("    try:", "    connection_path = str(path)\n    try:"),
-        source.replace(f"        {connect}\n", "") + f"    connection_path = str(path)\n    {connect}\n",
+        source.replace(f"            {connect}\n", "") + f"    connection_path = str(path)\n    {connect}\n",
     )
     for variant in variants:
         with pytest.raises(AssertionError, match="pinned READ-ONLY, scanner proved read-only=False"):

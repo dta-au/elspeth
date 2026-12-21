@@ -23,12 +23,12 @@ from typing import Any
 import pytest
 from sqlalchemy import event, insert, select
 from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite
-from sqlalchemy.engine import Engine, ExecutionContext
+from sqlalchemy.engine import Connection, Engine, ExecutionContext
 from sqlalchemy.engine.interfaces import ExecuteStyle
 from sqlalchemy.pool import Pool
 
 from elspeth.contracts import NodeType
-from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken, mint_worker_id
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.results import RowResult
@@ -427,8 +427,25 @@ def stamp_inside_next_transaction(engine: Any, statement: Any) -> Iterator[None]
     assert fired, "no transaction began on the engine while the boundary stamp was armed"
 
 
-def insert_crashed_leader_seat(conn: Any, *, run_id: str) -> None:
-    """Insert the expired ``run_coordination`` seat row a crashed leader leaves.
+def _insert_crashed_leader_membership(conn: Connection, *, run_id: str, lapsed: datetime) -> str:
+    """A crash leaves the original leader active until a takeover evicts it."""
+    worker_id = mint_worker_id(run_id)
+    conn.execute(
+        insert(run_workers_table).values(
+            run_id=run_id,
+            worker_id=worker_id,
+            role="leader",
+            entry_point="run",
+            status="active",
+            registered_at=lapsed - timedelta(seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS),
+            heartbeat_expires_at=lapsed,
+        )
+    )
+    return worker_id
+
+
+def insert_crashed_leader_seat(conn: Connection, *, run_id: str) -> None:
+    """Insert the expired seat and membership a crashed leader leaves.
 
     For fixtures that craft the ``runs`` row via raw SQL (bypassing
     ``begin_run``, which at epoch 21 mints the seat atomically with the run):
@@ -437,16 +454,15 @@ def insert_crashed_leader_seat(conn: Any, *, run_id: str) -> None:
     connection/transaction that inserted the ``runs`` row (FK). The lapsed
     deadline is relative to the Landscape database clock (ADR-047).
     """
-    from sqlalchemy import insert as sa_insert
-
     from elspeth.core.landscape.database_clock import read_landscape_transaction_time
     from elspeth.core.landscape.schema import run_coordination_table
 
     lapsed = read_landscape_transaction_time(conn) - timedelta(seconds=1)
+    worker_id = _insert_crashed_leader_membership(conn, run_id=run_id, lapsed=lapsed)
     conn.execute(
-        sa_insert(run_coordination_table).values(
+        insert(run_coordination_table).values(
             run_id=run_id,
-            leader_worker_id=f"worker:{run_id}:crashed-leader",
+            leader_worker_id=worker_id,
             leader_epoch=1,
             leader_heartbeat_expires_at=lapsed,
             updated_at=lapsed,
@@ -480,11 +496,12 @@ def reseat_crashed_leader(db: LandscapeDB, run_id: str) -> None:
         if seat.leader_worker_id is not None:
             raise AssertionError(f"run {run_id!r} seat is held by {seat.leader_worker_id!r}; reseat only a vacated seat")
         lapsed = read_landscape_transaction_time(conn) - timedelta(seconds=1)
+        worker_id = _insert_crashed_leader_membership(conn, run_id=run_id, lapsed=lapsed)
         conn.execute(
             update(run_coordination_table)
             .where(run_coordination_table.c.run_id == run_id)
             .values(
-                leader_worker_id=f"worker:{run_id}:crashed-leader",
+                leader_worker_id=worker_id,
                 leader_heartbeat_expires_at=lapsed,
                 updated_at=lapsed,
             )

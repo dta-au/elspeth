@@ -1,0 +1,95 @@
+"""Bounded operator summaries of acknowledged purge receipts and outstanding work."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+
+from elspeth.core.landscape.schema import PayloadPermitState
+from elspeth.core.payload_ledger.executor import CloseState, PurgePass, PurgeProgress
+from elspeth.core.payload_ledger.issuance import PurgeMember
+
+_DETAIL_LIMIT = 10
+
+
+def _audit_id(value: str) -> str:
+    """Only display bounded, terminal-safe identifiers."""
+    return value if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) else "[withheld]"
+
+
+def _details[T](lines: list[str], items: tuple[T, ...], label: str) -> Iterator[T]:
+    yield from items[:_DETAIL_LIMIT]
+    if len(items) > _DETAIL_LIMIT:
+        lines.append(f"{len(items) - _DETAIL_LIMIT} additional {label} omitted. Check the audit for details.")
+
+
+def _member(member: PurgeMember) -> str:
+    return f"group {_audit_id(member.work_id)}, SHA256 prefix {member.sha256[:16]}, incarnation {member.incarnation}"
+
+
+def _report_batch_details(lines: list[str], batch: PurgeProgress) -> None:
+    if batch.epoch is not None:
+        label = "receipt" if batch.closed else "unconfirmed close ID"
+        lines.append(
+            f"Epoch {_audit_id(batch.epoch.epoch_id)}, executor {_audit_id(batch.epoch.executor_id)}, "
+            f"close {batch.close.name}, {label} {_audit_id(batch.close_id) if batch.close_id else 'unavailable'}."
+        )
+    for plan in _details(lines, batch.pending, "groups"):
+        lines.append(f"Pending group {_audit_id(plan.work_id)}, state {plan.state.name} at batch end.")
+    for item in _details(lines, batch.deferred, "deferrals"):
+        lines.append(f"Deferred retirement {item.holder.kind.name}, SHA256 prefix {item.sha256[:16]}, incarnation {item.incarnation}.")
+    failures = tuple(item for item in batch.dispositions if item.state in (PayloadPermitState.FAILED, PayloadPermitState.UNSENT))
+    for outcome in _details(lines, failures, "failed or unsent dispositions"):
+        request = outcome.issuance
+        lines.append(
+            f"Disposition {_audit_id(outcome.disposition_id)} {outcome.state.name}, issuance {_audit_id(request.issuance_id)}, "
+            f"{_member(request.reservation.member)}."
+        )
+    for audit_id in _details(lines, batch.quarantine_ids, "quarantine records"):
+        lines.append(f"Quarantine record {_audit_id(audit_id)}. Check the audit before continuing.")
+    for transfer in _details(lines, batch.unconfirmed_transfers, "unconfirmed transfers"):
+        lines.append(f"Transfer unconfirmed for issuance {_audit_id(transfer.issuance_id)}. Check the audit before continuing.")
+    for prior in _details(lines, batch.superseded, "superseded issuances"):
+        lines.append(f"Superseded issuance {_audit_id(prior.issuance_id)}. Check the audit for the current disposition.")
+
+
+def purge_summary(root_id: str, result: PurgePass) -> tuple[tuple[str, ...], str | None]:
+    """Report receipts separately from outstanding work and observed contention."""
+    size = result.removed_bytes
+    lines = [
+        f"Root {_audit_id(root_id)}. Physical removals {result.physical_removals}, "
+        f"bytes {'unknown' if size is None else size}, already absent {result.absent}, "
+        f"logical completions {result.logical_completions}."
+    ]
+    for index, batch in enumerate(result.batches, start=1):
+        fallback = batch.fallback.name if batch.fallback is not None else "none"
+        lines.append(
+            f"Batch {index}. Retired {len(batch.retirements)}, advisory wait {batch.advisory_seconds:.3f}s, "
+            f"fallback {fallback}, database deferrals {len(batch.deferred)}, occupied {len(batch.occupied)}, "
+            f"pending groups observed {len(batch.pending)}, pending members observed {len(batch.pending_members)}, "
+            f"quarantined {len(batch.quarantine_ids)}, database contention {'yes' if batch.contention else 'no'}, "
+            f"more work {'yes' if batch.more else 'no'}, stop or deadline {'yes' if batch.stopped else 'no'}."
+        )
+        _report_batch_details(lines, batch)
+        lines.append(f"Expired stages {batch.expired_stages}, reaped attempts {batch.reaped_attempts}.")
+    members = result.pending_members
+    for member in _details(lines, members, "pending members"):
+        lines.append(f"Pending member {_member(member)}.")
+    unresolved = result.unresolved
+    for request in _details(lines, unresolved, "unresolved issuances"):
+        epoch = request.reservation.epoch
+        lines.append(
+            f"Unresolved issuance {_audit_id(request.issuance_id)}, epoch {_audit_id(epoch.epoch_id)}, "
+            f"executor {_audit_id(epoch.executor_id)}, {_member(request.reservation.member)}. "
+            "Recovery requires proof of executor exit and the request disposition."
+        )
+    warning = None
+    if not result.complete:
+        if unresolved:
+            action = "Recovery is blocked. Waiting or retrying cannot establish executor exit or request disposition."
+        elif any(batch.close not in (CloseState.CLOSED, CloseState.NO_EPOCH) or batch.unconfirmed_transfers for batch in result.batches):
+            action = "Check the exact epoch and transfer records in the audit before continuing."
+        else:
+            action = "Resolve reported holds and invoke purge again."
+        warning = f"Partial progress. {len(members)} observed members pending. Writers of affected payloads may be deferred. {action}"
+    return tuple(lines), warning

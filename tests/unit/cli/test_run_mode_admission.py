@@ -21,6 +21,7 @@ from elspeth.plugins.infrastructure.run_mode_capabilities import (
     precheck_nonlive_plugin_names_from_raw,
 )
 from tests.fixtures.landscape import leader_coordination_token
+from tests.fixtures.run_payload_admission import reserve_run_payload
 
 
 def _settings_path(tmp_path: Path, *, mode: str, source_plugin: str = "csv", keyvault: bool = False) -> Path:
@@ -99,17 +100,23 @@ def test_validate_accepts_completed_source_without_writing_output(tmp_path: Path
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
     try:
         factory = RecorderFactory(db)
-        factory.run_lifecycle.begin_run(config=raw, canonical_version="v1", run_id="run-does-not-exist")
+        factory.run_lifecycle.begin_run(
+            config=raw,
+            canonical_version="v1",
+            run_id="run-does-not-exist",
+            payload_admission=reserve_run_payload(db, tmp_path / "payloads", "run-does-not-exist"),
+        )
         factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader_coordination_token(factory, "run-does-not-exist"))
     finally:
         db.close()
 
+    before = {p.name: p.read_bytes() for p in (tmp_path / "payloads").iterdir()}
     result = CliRunner().invoke(app, ["--no-dotenv", "validate", "--settings", str(settings_path)])
 
     assert result.exit_code == 0, result.output
     assert "Pipeline configuration valid" in result.output
     assert not (tmp_path / "output.json").exists()
-    assert not (tmp_path / "payloads").exists()
+    assert {p.name: p.read_bytes() for p in (tmp_path / "payloads").iterdir()} == before
 
 
 @pytest.mark.parametrize("mode", ["replay", "verify"])
@@ -230,7 +237,12 @@ def test_cli_file_backed_settings_use_admitted_source_content(tmp_path: Path, mo
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
     try:
         lifecycle = RecorderFactory(db).run_lifecycle
-        lifecycle.begin_run(config=source_settings, canonical_version="v1", run_id="source-run")
+        lifecycle.begin_run(
+            config=source_settings,
+            canonical_version="v1",
+            run_id="source-run",
+            payload_admission=reserve_run_payload(db, tmp_path / "payloads", "source-run"),
+        )
         lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader_coordination_token(RecorderFactory(db), "source-run"))
     finally:
         db.close()
@@ -297,7 +309,12 @@ def test_supported_mode_reaches_constructor_only_after_cli_admission(tmp_path: P
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
     try:
         factory = RecorderFactory(db)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="source-run")
+        factory.run_lifecycle.begin_run(
+            config={},
+            canonical_version="v1",
+            run_id="source-run",
+            payload_admission=reserve_run_payload(db, tmp_path / "payloads", "source-run"),
+        )
         factory.run_lifecycle.complete_run(
             RunStatus.COMPLETED,
             coordination_token=leader_coordination_token(factory, "source-run"),
@@ -336,7 +353,12 @@ def test_programmatic_bootstrap_uses_filtered_registry_with_valid_source(tmp_pat
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
     try:
         factory = RecorderFactory(db)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="source-run")
+        factory.run_lifecycle.begin_run(
+            config={},
+            canonical_version="v1",
+            run_id="source-run",
+            payload_admission=reserve_run_payload(db, tmp_path / "payloads", "source-run"),
+        )
         factory.run_lifecycle.complete_run(
             RunStatus.COMPLETED,
             coordination_token=leader_coordination_token(factory, "source-run"),

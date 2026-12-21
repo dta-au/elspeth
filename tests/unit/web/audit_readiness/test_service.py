@@ -1289,10 +1289,9 @@ def _retention_row_for_setting(payload_store_retention_days: int) -> ReadinessRo
     return _row(snap, "retention")
 
 
-def test_retention_row_states_that_payload_purge_is_unavailable():
-    """Payload purge is not available in this release: the row's typed fields
-    carry the owned statement that stored payloads are kept."""
-    assert _retention_row_for_setting(90) == ReadinessRow(
+def test_retention_row_describes_operator_controlled_purge():
+    row = _retention_row_for_setting(90)
+    assert row == ReadinessRow(
         id="retention",
         label="Retention",
         status="not_applicable",
@@ -1300,11 +1299,17 @@ def test_retention_row_states_that_payload_purge_is_unavailable():
         detail=RETENTION_ROW_DETAIL,
         component_ids=(),
     )
+    assert "Web does not schedule" in row.summary
+    assert row.detail is not None
+    assert "elspeth --managed purge" in row.detail
+    assert "payload_store.retention_days" in row.detail
+    assert "--retention-days" in row.detail
+    assert "shared stores" in row.detail
+    assert "replay" in row.detail
 
 
 def test_retention_row_does_not_depend_on_the_configured_retention_period():
-    """The setting stays accepted but has no effect in this release, so the
-    row is the same whatever it is set to and quotes no period at all."""
+    """The Web setting cannot predict the cutoff an operator will use."""
     short, long = _retention_row_for_setting(4243), _retention_row_for_setting(90)
     assert short == long
     assert short.detail is not None

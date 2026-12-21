@@ -860,7 +860,7 @@ async def test_composer_completion_mutations_write_fixed_shapes_under_exact_blob
         lease_seconds=30,
     )
 
-    authority.mutate(
+    completion_id = authority.mutate(
         context,
         lambda transaction: transaction.composer_completion.mark_ready_for_review(
             composition_state_id=state_id,
@@ -891,7 +891,7 @@ async def test_composer_completion_mutations_write_fixed_shapes_under_exact_blob
     assert export.created_at.replace(tzinfo=UTC) == created_at
     assert export.payload_digest is None
     assert export.expires_at is None
-    assert UUID(ready.id)
+    assert completion_id == UUID(ready.id)
     assert ready.id != export.id
     assert ready.session_id == str(created.id)
     assert ready.composition_state_id == str(state_id)

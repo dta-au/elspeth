@@ -9,7 +9,9 @@ write(). Operation-parented call rows themselves live with
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
@@ -19,14 +21,17 @@ from sqlalchemy.engine import Connection
 from elspeth.contracts import FrameworkBugError, Operation, OperationType
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape._helpers import now
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapePostCommitError
+from elspeth.core.landscape.execution.operation_payloads import prepare_operation_payload
 from elspeth.core.landscape.model_loaders import OperationLoader
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import operations_table
+from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
+from elspeth.core.payload_ledger.durability import durable_transaction
 
 if TYPE_CHECKING:
     from elspeth.contracts.payload_store import PayloadStore
@@ -72,7 +77,7 @@ class OperationRepository:
         a parent context for external calls made during load() or write().
 
         Args:
-            run_id: Run this operation belongs to
+            coordination_token: Leader seat of the run this operation belongs to
             node_id: Source or sink node performing the operation
             operation_type: Type of operation
             input_data: Optional input context (stored via payload store)
@@ -85,20 +90,30 @@ class OperationRepository:
         # (run_id=36 + node_id=45 + prefixes would be 94+ chars)
         operation_id = f"op_{uuid4().hex}"  # "op_" + 32 hex = 35 chars, well under 64
 
-        input_ref = None
-        input_hash = None
-        if input_data is not None:
-            input_hash = stable_hash(input_data)
-            if self._payload_store is not None:
-                input_bytes = canonical_json(input_data).encode("utf-8")
-                input_ref = self._payload_store.store(input_bytes)
+        prepared = prepare_operation_payload(
+            self._db,
+            self._payload_store,
+            coordination_token,
+            operation_id=operation_id,
+            node_id=node_id,
+            operation_type=operation_type,
+            content=None if input_data is None else canonical_json(input_data).encode("utf-8"),
+        )
+
+        def confirm(conn: Connection) -> bool:
+            return prepared.matches_on(conn, operation)
 
         timestamp = now()
-        with fenced_leader_transaction(
-            self._db.engine,
-            token=coordination_token,
-            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-            verb="begin_operation",
+        with durable_transaction(
+            self._db,
+            transaction=partial(
+                fenced_leader_transaction,
+                self._db.engine,
+                token=coordination_token,
+                window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                verb="begin_operation",
+            ),
+            confirm=confirm,
         ) as conn:
             previous_index = conn.execute(
                 select(func.max(operations_table.c.occurrence_index)).where(
@@ -117,10 +132,11 @@ class OperationRepository:
                 started_at=timestamp,
                 status="open",
                 sink_effect_id=sink_effect_id,
-                input_data_ref=input_ref,
-                input_data_hash=input_hash,
+                input_data_ref=prepared.ref,
+                input_data_hash=prepared.digest,
             )
             self._ops.execute_insert_on(conn, operations_table.insert().values(**operation.to_dict()))
+            prepared.publish_on(conn, operation)
         return operation
 
     def complete_operation(
@@ -161,33 +177,78 @@ class OperationRepository:
         if status == "failed" and error == "":
             raise FrameworkBugError(f"complete_operation({operation_id!r}): status='failed' but error must not be empty")
 
-        # Atomic check-and-update: WHERE constrains both identity and status
-        # to eliminate the TOCTOU race between separate SELECT and UPDATE.
-        # Payload storage is deferred until AFTER the status check succeeds
-        # to avoid orphaned blobs on duplicate-completion races or invalid IDs.
-        timestamp = now()
-        output_hash = stable_hash(output_data) if output_data is not None else None
-        row = None
+        # Refuse invalid completions before any byte I/O. A RUN writer also
+        # locks and checks the open row at each acquisition. Only the final
+        # compare-and-set below can publish the prepared evidence.
+        require_no_active_transaction(self._db.engine)
+        opened = self.get_operation(operation_id)
+        if opened is None:
+            raise FrameworkBugError(f"Completing non-existent operation: {operation_id}")
+        if opened.run_id != coordination_token.run_id:
+            raise AuditIntegrityError("Cannot complete an operation belonging to a foreign run")
+        if opened.status != "open":
+            raise FrameworkBugError(
+                f"Completing already-completed operation {operation_id}: current status={opened.status}, new status={status}"
+            )
+        # Canonical JSON normalizes 1.0 to 1. Validate the submitted types
+        # before encoding, then classify the exact bytes being published.
+        if (
+            opened.operation_type == "source_load"
+            and output_data is not None
+            and (
+                ("source_snapshot_version" in output_data and type(output_data["source_snapshot_version"]) is not int)
+                or ("source_snapshot_ref" in output_data and type(output_data["source_snapshot_ref"]) is not str)
+            )
+        ):
+            raise AuditIntegrityError("Source snapshot metadata has an invalid version or reference")
+        prepared = prepare_operation_payload(
+            self._db,
+            self._payload_store,
+            coordination_token,
+            operation_id=operation_id,
+            node_id=opened.node_id,
+            operation_type=opened.operation_type,
+            content=None if output_data is None else canonical_json(output_data).encode("utf-8"),
+            opened=opened,
+        )
+        completed = replace(
+            opened,
+            completed_at=now(),
+            status=status,
+            error_message=error,
+            duration_ms=duration_ms,
+            output_data_hash=prepared.digest,
+            output_data_ref=prepared.ref,
+        )
+
+        def confirm(conn: Connection) -> bool:
+            return prepared.matches_on(conn, completed)
+
         stmt = (
             operations_table.update()
-            .where((operations_table.c.operation_id == operation_id) & (operations_table.c.status == "open"))
-            .where(operations_table.c.run_id == coordination_token.run_id)
+            .filter_by(**opened.to_dict())
             .values(
-                completed_at=timestamp,
+                completed_at=completed.completed_at,
                 status=status,
                 error_message=error,
                 duration_ms=duration_ms,
-                output_data_hash=output_hash,
+                output_data_hash=prepared.digest,
+                output_data_ref=prepared.ref,
             )
         )
-        with fenced_leader_transaction(
-            self._db.engine,
-            token=coordination_token,
-            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-            verb="complete_operation",
+        with durable_transaction(
+            self._db,
+            transaction=partial(
+                fenced_leader_transaction,
+                self._db.engine,
+                token=coordination_token,
+                window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                verb="complete_operation",
+            ),
+            confirm=confirm,
         ) as conn:
             result = conn.execute(stmt)
-            if result.rowcount == 0:
+            if result.rowcount != 1:
                 # Distinguish "doesn't exist" from "already completed" for diagnostics
                 check = conn.execute(
                     select(operations_table.c.status, operations_table.c.run_id).where(operations_table.c.operation_id == operation_id)
@@ -196,29 +257,14 @@ class OperationRepository:
                     raise FrameworkBugError(f"Completing non-existent operation: {operation_id}")
                 if check.run_id != coordination_token.run_id:
                     raise AuditIntegrityError("Cannot complete an operation belonging to a foreign run")
+                if check.status == "open":
+                    raise AuditIntegrityError("Open operation changed during payload preparation")
                 raise FrameworkBugError(
                     f"Completing already-completed operation {operation_id}: current status={check.status}, new status={status}"
                 )
 
-            # Store payload only after confirming the operation row was updated
-            if output_data is not None and self._payload_store is not None:
-                output_bytes = canonical_json(output_data).encode("utf-8")
-                output_ref = self._payload_store.store(output_bytes)
-                ref_result = conn.execute(
-                    operations_table.update().where(operations_table.c.operation_id == operation_id).values(output_data_ref=output_ref)
-                )
-                if ref_result.rowcount == 0:
-                    raise AuditIntegrityError(
-                        f"complete_operation: output_data_ref UPDATE affected zero rows for "
-                        f"operation {operation_id} — row disappeared between status update "
-                        f"and ref update (database corruption)"
-                    )
-            row = conn.execute(select(operations_table).where(operations_table.c.operation_id == operation_id)).fetchone()
+            row = prepared.publish_on(conn, completed)
 
-        if row is None:
-            raise LandscapePostCommitError(
-                f"Operation {operation_id} not found after completion — database corruption or transaction failure"
-            )
         try:
             self._operation_loader.load(row)
         except AuditIntegrityError as exc:

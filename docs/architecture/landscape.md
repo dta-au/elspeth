@@ -16,10 +16,12 @@ Landscape subsystem.
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
 metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. The current release
-requires Landscape epoch 52 and Sessions epoch 81. Startup accepts an empty
-store or the exact current schema. Preserve earlier evidence with the
-application that wrote it. Epoch 52 adds the run's effective policy in
-`runs.rate_limit_policy_json` and separates `calls.limiter_wait_ms` from
+requires Landscape epoch 53 and Sessions epoch 82. Startup accepts an empty
+unstamped target or the exact current schema. Epoch 53 adds the payload
+ledger and binds a payload store to its Landscape database. Preserve earlier
+databases and payload stores together with the application that wrote them.
+Epoch 52 added the run's effective policy in
+`runs.rate_limit_policy_json` and separated `calls.limiter_wait_ms` from
 `calls.latency_ms`. Epoch 51 added `run_prompt_inputs`, which records the approved prompt
 file identity and content hash a Web run admitted, written in the same
 transaction as the run's `runs` row (with a foreign key to it) and before any
@@ -211,14 +213,13 @@ has no live-file fallback. Snapshot eligibility does not override checkpoint,
 graph, coordination, or external-effect admission. See the
 [resume runbook](../runbooks/resume-failed-run.md) for supported sources and limits.
 
-Payload purge is not available in this release: `elspeth purge` prints an
-error, exits non-zero and changes nothing, so payloads are retained. The
-[purge manager](../../src/elspeth/core/retention/purge.py) follows retained
-source-output dependencies, including the snapshot referenced by source-load
-metadata. Active/interrupted runs and retained outputs protect their required
-payloads. Corrupt dependency evidence refuses the affected purge; a failed
-child deletion keeps its discovery metadata available for retry. Reproducibility
-updates account for payloads already absent on an idempotent purge retry.
+[Managed purge](../runbooks/database-maintenance.md#payload-retention)
+retires eligible associations in the registered Landscape parent store.
+The ledger records the run mark before physical removal. Active and interrupted
+runs retain protection, so identical bytes can outlive a retired association.
+Once marked, a run cannot resume, supply payloads for replay or verification,
+or restart its audit export. Landscape retains hashes and lineage. Unfinished
+cleanup keeps its original cutoff across invocations.
 
 ### Replay, verification, and portable export
 

@@ -2,7 +2,7 @@
 
 Use this runbook when a run has durable sink debt, an effect lease expired, or
 an external call may have completed without its response reaching ELSPETH. It
-applies to Landscape schema epoch 52 and the `sink-effect-v1` protocol. A
+applies to Landscape schema epoch 53 and the `sink-effect-v1` protocol. A
 Landscape store still at epoch 31 or below predates aggregation result
 receipts, any store below epoch 33 predates the composite token-outcome
 access path, any store below epoch 34 predates the unified-lineage
@@ -19,9 +19,11 @@ quota-policy/secret-wiring admission evidence. Epoch 41 replaces the fallback
 prompt digest with the approved prompt artifact anchor. Epoch 50 records durable
 provider-attempt identity on run calls. Epoch 51 records the approved prompt
 file each Web run read. Epoch 52 records the run's rate limit policy and each
-call's wait separately from provider latency. The sink-effect protocol is
-unchanged. A limiter refusal with `request_sent=false` means that particular
-request never left the client. It tells you nothing about an earlier attempt.
+call's wait separately from provider latency. Epoch 53 adds the payload
+ledger. Keep the payload store with its Landscape database for recovery.
+The sink-effect protocol is unchanged. A limiter refusal with
+`request_sent=false` means that particular request never left the client.
+It tells you nothing about an earlier attempt.
 Use the coordinator's reconciliation decision for the effect.
 
 Preserve older stores and use the compatible prior application for recovery,
