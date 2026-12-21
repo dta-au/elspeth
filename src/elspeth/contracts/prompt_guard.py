@@ -119,6 +119,7 @@ class _ToolTransportBinding:
     call_id: str
     content: str = field(repr=False)
     origin: ToolResultOrigin
+    content_parts: tuple[PromptGuardContentPart, ...] | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)

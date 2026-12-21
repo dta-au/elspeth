@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import replace
 from typing import Final
 
 from pydantic import JsonValue
@@ -102,11 +101,12 @@ def stubbed_tool_message(message: ToolResultMessage) -> ToolResultMessage:
     """
     if type(message) is not ToolResultMessage:
         raise AuditIntegrityError("Cannot stub a result without an owned tool message")
-    return replace(
-        message,
+    return ToolResultMessage(
+        tool_call_id=message.tool_call_id,
         content=CONTEXT_BUDGET_TOOL_RESULT_STUB,
         content_parts=None,
         origin=ToolResultOrigin(message.origin.tool_name, ToolResultVariant.SUBSTITUTION),
+        cache_control=message.cache_control,
     )
 
 

@@ -259,10 +259,12 @@ def project_request_messages(messages: Sequence[ComposerMessage], offered: froze
         projected, changed = _project_offered_result(decoded, origin.tool_name, origin.variant, offered, record)
         if changed:
             rendered = json.dumps(projected, ensure_ascii=False)
-            projected_messages[index] = replace(
-                message,
+            projected_messages[index] = ToolResultMessage(
+                tool_call_id=message.tool_call_id,
                 content=rendered,
                 content_parts=json_content_parts(rendered, ensure_ascii=False, reference_paths=_reference_paths(projected, origin)),
+                origin=origin,
+                cache_control=message.cache_control,
             )
     return projected_messages
 

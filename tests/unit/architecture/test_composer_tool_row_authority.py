@@ -2,8 +2,8 @@
 
 Count direct typed producers separately from wire lowering and reviewed
 history or audit projections. The inventory does not follow opaque copies
-or arbitrary indirection. Lowering checks ownership and transport rechecks
-the detached values against independent evidence.
+or arbitrary indirection. Typed copies retain the producer binding, lowering
+checks ownership and transport rechecks the detached values.
 """
 
 from __future__ import annotations
@@ -34,8 +34,10 @@ _EXPECTED: dict[_Site, int] = {
     (_COMPOSER + "tool_batch", "run_tool_batch", "ToolResultMessage"): 17,
     (_COMPOSER + "pipeline_planner", "_plan_pipeline_inner", "ToolResultMessage"): 5,
     (_COMPOSER + "pipeline_planner", "_plan_pipeline_inner._retain_terminal_rejection", "ToolResultMessage"): 1,
+    (_COMPOSER + "context_budget_apply", "stubbed_tool_message", "ToolResultMessage"): 1,
+    (_COMPOSER + "hint_projection", "project_request_messages", "ToolResultMessage"): 1,
     (_CONTRACT, "lower_for_provider", "DetachedPromptGuardEvidence"): 1,
-    (_CONTRACT, "lower_for_provider", "_ToolTransportBinding"): 1,
+    (_CONTRACT, "ToolResultMessage.__post_init__", "_ToolTransportBinding"): 1,
     (_CONTRACT, "lower_for_provider", "wire role"): 1,
     (_CONTRACT, "lower_for_provider", "tool_call_id write"): 1,
     (_TRANSCRIPT, "_current_event", "tool_call_id write"): 1,
@@ -266,7 +268,9 @@ def test_tool_row_gate_refuses_inline_tool_rows_even_at_known_sites(module: str,
     [
         (_COMPOSER + "tool_batch", "run_tool_batch", "ToolResultMessage", "ToolResultMessage(call, content, parts, origin)"),
         (_CONTRACT, "lower_for_provider", "DetachedPromptGuardEvidence", "DetachedPromptGuardEvidence(messages=rows)"),
-        (_CONTRACT, "lower_for_provider", "_ToolTransportBinding", "_ToolTransportBinding(call_id=call, content=content, origin=origin)"),
+        (_CONTRACT, "ToolResultMessage.__post_init__", "_ToolTransportBinding", "_ToolTransportBinding(call, content, origin, parts)"),
+        (_COMPOSER + "context_budget_apply", "stubbed_tool_message", "ToolResultMessage", "ToolResultMessage(call, stub, None, origin)"),
+        (_COMPOSER + "hint_projection", "project_request_messages", "ToolResultMessage", "ToolResultMessage(call, text, parts, origin)"),
         (_TRANSCRIPT, "_event", "projection", 'event = {"role": role, "content": content}'),
         (_CONTRACT, "lower_for_provider", "wire role", 'wire_messages.append({"role": message.role})'),
         (_CONTRACT, "lower_for_provider", "tool_call_id write", 'wire["tool_call_id"] = message.tool_call_id'),
@@ -276,7 +280,10 @@ def test_tool_row_gate_requires_exact_reviewed_count(module: str, scope: str, ki
     site = (module, scope, kind)
     expected = _EXPECTED[site]
     for count in (expected, expected - 1, expected + 1):
-        source = f"def {scope}():\n    pass\n" + f"    {statement}\n" * count
+        owner, _, method = scope.rpartition(".")
+        indent = "    " if owner else ""
+        source = f"class {owner}:\n" if owner else ""
+        source += f"{indent}def {method}():\n{indent}    pass\n" + f"{indent}    {statement}\n" * count
         scan = _scan_tool_rows(module, ast.parse(source))
         assert not scan.findings
         assert scan.sites == Counter({site: count})
@@ -294,7 +301,14 @@ def test_tool_result_message_keeps_exact_fields_and_owned_origin() -> None:
     origin = ToolResultOrigin("list_sources", ToolResultVariant.COMPLETED)
     parts = (PromptGuardContentPart("{}"),)
     result = ToolResultMessage("call", "{}", parts, origin)
-    assert tuple(field.name for field in fields(result)) == ("tool_call_id", "content", "content_parts", "origin", "cache_control")
+    assert tuple(field.name for field in fields(result)) == (
+        "tool_call_id",
+        "content",
+        "content_parts",
+        "origin",
+        "cache_control",
+        "_binding",
+    )
     assert result.origin is origin
     assert result.content_parts is parts
     projection = lower_for_provider([result])

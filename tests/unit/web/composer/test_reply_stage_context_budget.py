@@ -26,6 +26,7 @@ from sqlalchemy import insert
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus, ComposerLLMRequestByteSplit
+from elspeth.contracts.composer_messages import ToolResultMessage
 from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.web.composer import no_tool_policy
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
@@ -310,7 +311,10 @@ async def test_a_real_reply_stage_refusal_names_the_largest_component_of_the_req
         # each of its quotes is escaped once there and twice here.
         row_count = (largest_other * 4 // 5) // 7
         # A plain tool result with new content: the original's prompt-guard provenance described other content.
-        messages[-1] = replace(stubbed_tool_message(messages[-1]), content=json.dumps({"rows": ["x"] * row_count}))
+        stub = stubbed_tool_message(messages[-1])
+        messages[-1] = ToolResultMessage(
+            stub.tool_call_id, json.dumps({"rows": ["x"] * row_count}), None, stub.origin, cache_control=stub.cache_control
+        )
         loop_round = sum(message_wire_split(messages, kwargs["tools"]).message_bytes[latest_start:])
         quoted_sizes = message_wire_split(_reply_stage_messages(messages), kwargs["tools"]).message_bytes
         measured.append((loop_round, largest_other, sum(quoted_sizes[latest_start : len(messages)])))
