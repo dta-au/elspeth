@@ -94,7 +94,7 @@ from elspeth.core.config import (
     _validate_node_name_chars,
     validate_sink_name,
 )
-from elspeth.core.dag.bound_regions import BOUND_REGION_EXIT_RULE
+from elspeth.core.dag.bound_regions import BOUND_REGION_EXIT_RULE, nested_collector_output_error
 from elspeth.core.dag.coalesce_merge import merge_coalesce_schema, merge_guaranteed_fields
 from elspeth.core.dag.guarantees import ResolutionMode
 from elspeth.core.dag.models import GraphValidationError
@@ -9221,6 +9221,21 @@ class CompositionState:
                 runtime_lineage_cache[cache_key] = _runtime_connection_lineage(origin, target, self.sources, self.nodes)
             return runtime_lineage_cache[cache_key]
 
+        def check_nested_collectors(lineage: tuple[NodeSpec, ...], enclosing: str) -> None:
+            """Use the same configured output shape as rule 5 on each proved branch."""
+            for ancestor in lineage:
+                if ancestor.node_type != "collector" or not ancestor.plugin:
+                    continue
+                try:
+                    plugin = probe_cache.transform(ancestor.plugin, ancestor)
+                except Exception as exc:
+                    if not _is_config_probe_exception(exc):
+                        raise
+                    continue  # Plugin config errors have their own diagnostics.
+                message = nested_collector_output_error(plugin, ancestor.id, enclosing)
+                if message is not None:
+                    errors.append(_err(f"node:{ancestor.id}", message, "high", "collector_nested_output_invalid"))
+
         # 1. Source exists
         if not self.sources:
             errors.append(_err("source", "No source configured.", "high", "no_source_configured"))
@@ -9914,6 +9929,11 @@ class CompositionState:
                     errors.append(_err(f"node:{node.id}", queue_error, "high", "queue_config_invalid"))
             elif node.node_type == "collector":
                 errors.extend(_collector_intrinsic_errors(node, nodes=self.nodes))
+                opener = next((candidate for candidate in self.nodes if candidate.id == node.scope_opener), None)
+                if opener is not None and opener.node_type == "transform" and opener.on_success:
+                    is_downstream, lineage = runtime_connection_lineage(opener.on_success, node.input)
+                    if is_downstream:
+                        check_nested_collectors(lineage, node.id)
 
         errors.extend(_collector_scope_topology_errors(self.nodes))
         errors.extend(_validate_runtime_route_destinations(self.sources, self.nodes, self.outputs))
@@ -10200,6 +10220,7 @@ class CompositionState:
                         is_downstream, lineage = runtime_connection_lineage(branch_alias, branch_connection)
                         if not is_downstream:
                             continue
+                        check_nested_collectors(lineage, node.id)
                         for ancestor in lineage:
                             if ancestor.node_type == "aggregation" and ancestor.id not in coalesce_branch_aggregations:
                                 coalesce_branch_aggregations[ancestor.id] = (ancestor, branch_alias)
@@ -10211,8 +10232,8 @@ class CompositionState:
                                 f"coalesce '{node.id}'. Aggregators are banned inside all bound regions (spec §7 "
                                 "rule 6, ruling 25): a batch flush consumes members the group's roster must "
                                 f"account for. Move '{aggregation.id}' before the fork or after "
-                                f"'{node.id}''s release; for an in-region N->M batch, use a scoped multi-row "
-                                "transform closed by a collector.",
+                                f"the release from '{node.id}'. Inside the region, use a scoped expansion "
+                                "with a collector that emits one summary per group.",
                                 "high",
                                 "bound_region_aggregation_invalid",
                             )
@@ -10303,6 +10324,7 @@ class CompositionState:
                         # test_transform_mode_overlap_reports_the_specific_twin_message_first).
                         row_union_branch_any_mode_aggregations: dict[str, tuple[NodeSpec, str]] = {}
                         for branch_alias, lineage in branch_lineages:
+                            check_nested_collectors(lineage, node.id)
                             for ancestor in lineage:
                                 if (
                                     ancestor.node_type == "aggregation"
@@ -10337,8 +10359,8 @@ class CompositionState:
                                     f"row_union '{node.id}'. Aggregators are banned inside all bound regions (spec §7 "
                                     "rule 6, ruling 25): a batch flush consumes members the group's roster must "
                                     f"account for. Move '{aggregation.id}' before the fork or after "
-                                    f"'{node.id}''s release; for an in-region N->M batch, use a scoped multi-row "
-                                    "transform closed by a collector.",
+                                    f"the release from '{node.id}'. Inside the region, use a scoped expansion "
+                                    "with a collector that emits one summary per group.",
                                     "high",
                                     "bound_region_aggregation_invalid",
                                 )

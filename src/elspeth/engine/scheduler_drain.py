@@ -50,8 +50,9 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.plugin_context import plugin_context_scope
 from elspeth.contracts.results import FailureInfo
-from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkItem, TokenWorkStatus
+from elspeth.contracts.scheduler import BARRIER_EMISSION_ATTEMPT, FollowerResultFact, GroupLossSpec, TokenWorkItem, TokenWorkStatus
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
+from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine._tier_1_chain import raise_keeping_own_links, tier_1_error_in_chain
 from elspeth.engine.admission import AdmissionPermit, WorkPrevented, admit_work, shutdown_requested
@@ -182,6 +183,27 @@ def is_scheduler_sink_bound_result(result: RowResult) -> bool:
         TerminalPath.ON_ERROR_ROUTED,
         TerminalPath.COALESCED,
     }
+
+
+def follower_result_fact(result: RowResult | tuple[RowResult, ...] | None, claimed: TokenWorkItem) -> FollowerResultFact | None:
+    """Account only the claimed token. A sink handoff is counted later by the leader.
+
+    A fork or expansion returns its parent result. Each emitted child gets
+    its own future claim and must not be counted with that parent.
+    """
+    if result is None or (_is_result_tuple(result) and len(result) != 1):
+        raise OrchestrationInvariantError(f"Expected one follower result for work_item_id={claimed.work_item_id!r}")
+    item = result[0] if _is_result_tuple(result) else result
+    if item.token.token_id != claimed.token_id or item.token.row_id != claimed.row_id:
+        raise OrchestrationInvariantError(f"Follower result does not match work_item_id={claimed.work_item_id!r}")
+    if is_scheduler_sink_bound_result(item):
+        return None
+    if item.outcome is None or item.counts_failed_barrier or item.sink_name is not None or item.scheduler_pending_sink:
+        raise OrchestrationInvariantError(f"Unexpected follower disposition for work_item_id={claimed.work_item_id!r}")
+    try:
+        return FollowerResultFact(item.outcome, item.path)
+    except (TypeError, ValueError) as exc:
+        raise OrchestrationInvariantError(f"Unsupported follower result for work_item_id={claimed.work_item_id!r}") from exc
 
 
 def scheduler_sink_bound_result_for_claimed_token(
@@ -459,10 +481,15 @@ class SchedulerDrainCoordinator:
         ctx: PluginContext,
         pending_items: dict[str, WorkItem],
         recover_pending_sinks: bool,
+        drain_all_ready: bool = False,
         preclaimed_items: list[TokenWorkItem] | None = None,
         before_claim: Callable[[], None] | None = None,
     ) -> list[RowResult]:
         """Claim and advance scheduler work until no READY work remains.
+
+        At EOF, ``drain_all_ready`` keeps claiming after the local pending
+        map empties. A peer may have published READY children unknown to
+        this processor. Pending-sink recovery remains a separate decision.
 
         When ``recover_pending_sinks=True`` (the resume entry point), any
         PENDING_SINK rows left durable by a prior crashed worker are drained
@@ -552,13 +579,12 @@ class SchedulerDrainCoordinator:
             # replay durable branch losses (§E.5), release late arrivals
             # (§E.3a) and evaluate count/condition triggers over post-intake
             # memory, ALL before this iteration's claim. Flush/merge outputs
-            # append to the drain's results; continuation items enqueue into
-            # the current loop (their READY rows were inserted atomically by
-            # complete_barrier; the enqueue reconciles idempotently).
+            # append to the drain's results. Remember the live payloads of
+            # continuations published atomically by complete_barrier.
             intake_results, intake_child_items = self._processor._run_barrier_intake_pass(ctx)
             results.extend(intake_results)
             for intake_child in intake_child_items:
-                self.enqueue_work_item(intake_child, pending_items)
+                self.retain_barrier_child(intake_child, pending_items)
 
             # Every scheduler decision and stamp is Landscape database time
             # (ADR-047): claim_ready decides availability on it, the intake's
@@ -586,73 +612,27 @@ class SchedulerDrainCoordinator:
                     break
                 claimed = self._claim_ready(permit)
             if claimed is None:
-                if recover_pending_sinks:
+                if recover_pending_sinks or drain_all_ready:
                     recovered = self.run_maintenance()
                     if recovered:
                         continue
                 if pending_items:
-                    # ADR-030 multi-worker: peer followers may have claimed some of
-                    # the READY children enqueued by this leader (e.g. json_explode
-                    # or per-LLM-call continuations).  Once a peer claims a child, the
-                    # leader's in-memory pending entry can no longer be claimed READY:
-                    # the peer drives it LEASED → PENDING_SINK (lease_owner kept) →
-                    # TERMINAL/FAILED.  The leader may relinquish such peer-owned
-                    # continuations, but ONLY under a discriminator that keeps the
-                    # single-worker invariant and the audit backstops intact:
-                    #
-                    #   (1) NONE of the pending items are still READY
-                    #       (count_ready_in_set == 0) — a still-READY item is a
-                    #       genuine stranded continuation and must raise; and
-                    #   (2) NONE of the pending items are FAILED
-                    #       (count_failed_in_set == 0) — FAILED is absent from
-                    #       count_active_work and from complete_run's residual-work
-                    #       arm (READY/LEASED/BLOCKED/PENDING_SINK); complete_run's
-                    #       second arm refuses success only over a FAILED item whose
-                    #       token has NO outcome. Refusing on any FAILED pending row
-                    #       keeps every self-FAILED stray loud here, earlier and
-                    #       whatever its outcome (this is the M1 residual fix, and it
-                    #       lands at N=1 where the leader's OWN item is FAILED with no
-                    #       peer); and
-                    #   (3) a peer is/was carrying work — has_peer_owned_work: some
-                    #       OTHER lease_owner holds a LEASED or PENDING_SINK row on
-                    #       this run.  PENDING_SINK is included because
-                    #       mark_pending_sink KEEPS the claimant's lease_owner, so a
-                    #       follower that has already parked all its claims as
-                    #       PENDING_SINK and let its active LEASES lapse is STILL
-                    #       detectable (the in-claim drain races AGAINST this: by the
-                    #       time the leader's claim_ready returns None, the follower
-                    #       may hold zero active leases yet own many PENDING_SINK
-                    #       rows).  An N=1 leader's own rows carry the leader's owner
-                    #       (BLOCKED rows carry none), so has_peer_owned_work is False
-                    #       for a solo leader → it never relinquishes → its
-                    #       self-stranded LEASED/BLOCKED/PENDING_SINK rows still hit
-                    #       the raise here or the run-level backstop — never silent.
-                    #
-                    # The surviving relinquish set is therefore exactly "non-READY,
-                    # non-FAILED continuations a peer is carrying" — every one of
-                    # which is covered by the run-level and quiescence backstops if
-                    # the peer somehow fails to finish it.
-                    pending_ids = list(pending_items.keys())
-                    ready_count = self._scheduler.count_ready_in_set(run_id=self._run_id, work_item_ids=pending_ids)
-                    failed_count = self._scheduler.count_failed_in_set(run_id=self._run_id, work_item_ids=pending_ids)
-                    if (
-                        ready_count == 0
-                        and failed_count == 0
-                        and self._scheduler.has_peer_owned_work(
-                            run_id=self._run_id,
-                            caller_owner=self._scheduler_lease_owner,
-                            work_item_ids=pending_ids,
-                        )
+                    # Only release the live payloads once every pending identity
+                    # has a matching journal handoff. A peer can already have
+                    # parked or finished the claim by the time we get here.
+                    pending = {
+                        work_item_id: (item.token.token_id, item.token.row_id, item.current_node_id)
+                        for work_item_id, item in pending_items.items()
+                    }
+                    if self._scheduler.reads.can_relinquish_pending(
+                        run_id=self._run_id, caller_owner=self._scheduler_lease_owner, pending=pending
                     ):
-                        relinquished = {
-                            work_item_id: f"{item.token.token_id}@{item.current_node_id}" for work_item_id, item in pending_items.items()
-                        }
                         logger.info(
-                            "Relinquishing %d non-READY/non-FAILED pending continuation(s) to a peer worker "
+                            "Relinquishing %d pending continuation(s) claimed by peer workers "
                             "(run_id=%r, work_item_ids=%r, observed_statuses=%r)",
                             len(pending_items),
                             self._run_id,
-                            list(relinquished.keys()),
+                            list(pending),
                             self._scheduler.summarize_active_work(run_id=self._run_id),
                         )
                         pending_items.clear()
@@ -806,21 +786,32 @@ class SchedulerDrainCoordinator:
                     self._active_claim_work_item_id = None
                     self._last_heartbeat_at = None
 
+                # A loss can release a sibling through complete_barrier.
+                # Retain that published identity separately from the new
+                # children that still need the parent's fenced disposition.
+                barrier_arrival = result is None and not child_items
+                if child_items:
+                    unpublished: list[WorkItem] = []
+                    for child in child_items:
+                        if child.published_by_barrier:
+                            self.retain_barrier_child(child, pending_items)
+                        else:
+                            unpublished.append(child)
+                    child_items = unpublished
+
                 if result is not None and is_buffered_scheduler_result(result):
                     for child_item in child_items:
                         self.enqueue_work_item(child_item, pending_items)
                     self._mark_claimed_scheduler_work_blocked(claimed, item, hold=self.live_barrier_hold(claimed.token_id))
-                    if _is_result_tuple(result):
-                        results.extend(result)
-                    else:
-                        results.append(result)
+                    # Count the acceptance only when the leader adopts the
+                    # durable arrival, just as it does for a peer's holds.
                     # §E.2: ALWAYS take another iteration — the next iteration's
                     # journal-first intake adopts the row just marked BLOCKED (and
                     # fires any count/condition trigger it satisfies) before the
                     # drain may exit.
                     continue
 
-                if result is None and not child_items:
+                if barrier_arrival:
                     # A barrier arrival (coalesce / row_union / collector, or a
                     # follower's aggregation hold) was recorded by the processor;
                     # anything else is a structural queue hold.
@@ -832,6 +823,7 @@ class SchedulerDrainCoordinator:
                     # §E.2: ALWAYS take another iteration (see the buffered arm).
                     continue
 
+                fact = follower_result_fact(result, claimed) if self._mode is ProcessorMode.FOLLOWER else None
                 if (sink_bound_result := scheduler_sink_bound_result_for_claimed_token(result, claimed.token_id)) is not None:
                     row_payload_json = self._scheduler.serialize_row_payload(sink_bound_result.token.row_data)
                     sink_name = require_scheduler_sink_name(sink_bound_result)
@@ -875,6 +867,7 @@ class SchedulerDrainCoordinator:
                     group_losses = self.take_claim_group_losses(claimed)
                     if child_items:
                         _, scheduled_children = self._scheduler.mark_failed_with_ready_children(
+                            follower_result=fact,
                             work_item_id=claimed.work_item_id,
                             emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
                             expected_lease_owner=claimed_lease_owner,
@@ -884,6 +877,7 @@ class SchedulerDrainCoordinator:
                         self._retain_scheduled_children(child_items, scheduled_children, pending_items)
                     else:
                         self._scheduler.mark_failed(
+                            follower_result=fact,
                             work_item_id=claimed.work_item_id,
                             expected_lease_owner=claimed_lease_owner,
                             group_losses=group_losses,
@@ -894,6 +888,7 @@ class SchedulerDrainCoordinator:
                     group_losses = self.take_claim_group_losses(claimed)
                     if child_items:
                         _, scheduled_children = self._scheduler.mark_terminal_with_ready_children(
+                            follower_result=fact,
                             work_item_id=claimed.work_item_id,
                             emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
                             expected_lease_owner=claimed_lease_owner,
@@ -903,6 +898,7 @@ class SchedulerDrainCoordinator:
                         self._retain_scheduled_children(child_items, scheduled_children, pending_items)
                     else:
                         self._scheduler.mark_terminal(
+                            follower_result=fact,
                             work_item_id=claimed.work_item_id,
                             expected_lease_owner=claimed_lease_owner,
                             group_losses=group_losses,
@@ -915,7 +911,7 @@ class SchedulerDrainCoordinator:
                     else:
                         results.append(result)
 
-            if not recover_pending_sinks and not pending_items:
+            if not recover_pending_sinks and not drain_all_ready and not pending_items:
                 break
 
         return results
@@ -1303,6 +1299,20 @@ class SchedulerDrainCoordinator:
     # ─────────────────────────────────────────────────────────────────────────
     # READY work-item persistence
     # ─────────────────────────────────────────────────────────────────────────
+
+    def retain_barrier_child(self, item: WorkItem, pending_items: dict[str, WorkItem]) -> None:
+        """Keep the payload for the precise work ID published by complete_barrier.
+
+        A peer can already have advanced the committed READY row. Re-enqueue
+        would compare its current payload to the earlier emission. A local
+        claim takes this payload by ID. Otherwise the normal handoff check
+        must prove the peer's disposition for the same ID.
+        """
+        node = self._work_codec.resolve_node_cursor(item.current_node_id)
+        published = work_item_id(self._run_id, item.token.token_id, node, BARRIER_EMISSION_ATTEMPT)
+        if published in pending_items:
+            raise OrchestrationInvariantError(f"Duplicate barrier continuation for work_item_id={published!r}.")
+        pending_items[published] = item
 
     def _retain_scheduled_children(
         self,

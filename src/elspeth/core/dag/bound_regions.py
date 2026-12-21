@@ -21,13 +21,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from elspeth.contracts.enums import FrameKind, NodeType, RoutingMode
-from elspeth.contracts.types import NodeID
+from elspeth.contracts.types import CollectorName, NodeID
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.core.dag.models import GraphValidationError
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
 
+    from elspeth.contracts.plugin_protocols import TransformProtocol
     from elspeth.core.dag.graph import ExecutionGraph
 
 # The rule-4 exit guarantee, stated ONCE and scoped honestly. Rule 4's walks
@@ -403,6 +404,16 @@ def validate_sese_regions(graph: ExecutionGraph, regions: tuple[BoundRegion, ...
                     )
 
 
+def nested_collector_output_error(plugin: TransformProtocol, collector: str, enclosing: str) -> str | None:
+    """Rule 5 for a configured collector, shared by the builder and composer."""
+    if plugin.flush_emits_one_row_per_buffered_row or plugin.flush_may_emit_multiple_rows:
+        return (
+            f"Collector '{collector}' inside bound region '{enclosing}' must emit exactly one row per enclosing member. "
+            "Use a single summary per group. Move replication after the merge."
+        )
+    return None
+
+
 def validate_openers_bound_in_region(
     graph: ExecutionGraph,
     regions: tuple[BoundRegion, ...],
@@ -420,7 +431,8 @@ def validate_openers_bound_in_region(
     undeclared multi-row transform inside any bound region is rejected
     flat, and a declared scope whose collector closes outside the
     enclosing region is rejected too, so every member of a bound region
-    presents exactly one token, statically.
+    presents exactly one token. Reject declared collector fan-out here.
+    The executor verifies the actual output count on successful flushes.
 
     ``multi_row_node_ids`` is node-kind-agnostic (2026-08-23 review
     finding, Task 8 follow-up): ruling 28 reads "every creates_tokens node
@@ -524,6 +536,7 @@ def validate_openers_bound_in_region(
             scope opener's collector closes outside the enclosing region.
     """
     bound_openers = registry.by_opener_node()
+    collectors = graph.get_collector_transform_map()
     gate_name_by_node_id = {node_id: str(name) for name, node_id in graph.get_config_gate_id_map().items()}
     for region in regions:
         binding = region.binding
@@ -576,6 +589,11 @@ def validate_openers_bound_in_region(
                     component_id=inner.closer_name,
                     component_type="collector",
                 )
+            if inner.closer_kind is CloserKind.COLLECTOR:
+                plugin = collectors[CollectorName(inner.closer_name)]
+                error = nested_collector_output_error(plugin, inner.closer_name, binding.closer_name)
+                if error is not None:
+                    raise GraphValidationError(error, component_id=inner.closer_name, component_type="collector")
 
 
 def validate_no_aggregations_in_regions(
@@ -624,8 +642,8 @@ def validate_no_aggregations_in_regions(
                 f"Aggregation '{agg_name}' is inside bound region '{binding.closer_name}' "
                 f"(opener '{binding.opener_name}'). Aggregators are banned inside all bound "
                 f"regions (spec §7 rule 6, ruling 25): a batch flush consumes members the roster "
-                f"must account for. Move the aggregation before the opener or after the closer; "
-                f"for an in-region N->M batch, use a scoped multi-row transform with a collector.",
+                "must account for. Move the aggregation before the opener or after the closer. "
+                "Inside the region, use a scoped expansion with a collector that emits one summary per group.",
                 component_id=agg_name,
                 component_type="aggregation",
             )

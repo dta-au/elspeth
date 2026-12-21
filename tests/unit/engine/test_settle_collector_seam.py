@@ -21,13 +21,14 @@ import pytest
 
 from elspeth.contracts import RowResult, TokenInfo
 from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, GroupSettlementReason, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import OrchestrationInvariantError, SchedulerLeaseLostError
+from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, SchedulerLeaseLostError
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.types import CoalesceName, CollectorName, NodeID
 from elspeth.core.dag.group_bindings import GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.group_settlement import FailedGroup
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.engine._error_hash import compute_error_hash
@@ -219,6 +220,9 @@ class _LossReplayExecutor:
     def has_pending_group_closes(self) -> bool:
         return False
 
+    def require_group_owner(self, collector_name: str, group_id: str) -> None:
+        assert (collector_name, group_id) == ("stitch", "eg-1")
+
     def has_replayed_member_loss(self, collector_name: str, group_id: str, member_key: str) -> bool:
         return (collector_name, group_id, member_key) in self.replayed
 
@@ -281,6 +285,8 @@ def _coordinator(
     recorder: _Recorder,
     data_flow: _RecordingDataFlow,
     resume_checkpoint_id: str | None = None,
+    policy: str = "require_all",
+    outer: GroupBinding | None = None,
 ) -> BarrierIntakeCoordinator:
     nav = FakeNav(transform=_batch_aware_transform())
     setup = make_recorder_with_run(run_id="run-1", leader_worker_id="leader-1")
@@ -292,6 +298,9 @@ def _coordinator(
     for loss in scheduler.losses:
         member_tokens[loss.group_id][loss.member_key] = loss.token_id
 
+    collector = collector_binding(
+        opener_node_id=NodeID("explode"), closer_node_id=NodeID("collector-node"), closer_name="stitch", policy=policy
+    )
     return BarrierIntakeCoordinator(
         run_id="run-1",
         scheduler=scheduler,
@@ -308,7 +317,7 @@ def _coordinator(
         work_items=WorkItemFactory(nav),
         clock=MockClock(start=100.0),
         aggregation_settings={},
-        coalesce_node_ids={},
+        coalesce_node_ids={} if outer is None else {CoalesceName(outer.closer_name): outer.closer_node_id},
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
         scheduler_lease_owner="leader-1",
         live_barrier_holds={},
@@ -321,13 +330,7 @@ def _coordinator(
         settle_failed_coalesce_group=lambda consumed_tokens, **kwargs: [],
         record_group_member_terminals=recorder.record_group_member_terminals,
         take_pending_group_losses=recorder.take_pending_group_losses,
-        group_bindings=GroupBindingRegistry(
-            bindings=(
-                collector_binding(
-                    opener_node_id=NodeID("explode"), closer_node_id=NodeID("collector-node"), closer_name="stitch", policy="require_all"
-                ),
-            )
-        ),
+        group_bindings=GroupBindingRegistry(bindings=(collector,) if outer is None else (collector, outer)),
         collector_executor=executor,  # type: ignore[arg-type]
         collector_node_ids={CollectorName("stitch"): NodeID("collector-node")},
         complete_collector_fire=recorder.complete_collector_fire,
@@ -583,7 +586,9 @@ class TestDispatchFailure:
             ("tok-a", TerminalOutcome.FAILURE, TerminalPath.UNROUTED),
             ("tok-b", TerminalOutcome.FAILURE, TerminalPath.UNROUTED),
         ]
-        assert coordinator._failed_group_notes == {("stitch", "eg-1"): "collector_missing_members"}
+        assert {key: note.failure_reason for key, note in coordinator._failed_group_notes.items()} == {
+            ("stitch", "eg-1"): "collector_missing_members"
+        }
         assert disposition is not None
         assert disposition.kind is BarrierIntakeDispositionKind.TERMINAL
         assert [(r.token.token_id, r.outcome, r.path, r.error.exception_type if r.error else None) for r in disposition.results] == [
@@ -620,11 +625,104 @@ class TestDispatchFailure:
     def test_plugin_free_close_with_nothing_consumed_moves_no_rows(self) -> None:
         recorder = _Recorder(release=CollectorRelease(items=(), sink_results=()))
         scheduler = RecordingScheduler(pending=[])
-        coordinator = _coordinator(scheduler=scheduler, executor=object(), recorder=recorder, data_flow=_RecordingDataFlow())
+        coordinator = _coordinator(
+            scheduler=scheduler, executor=object(), recorder=recorder, data_flow=_RecordingDataFlow(), policy="best_effort"
+        )
         outcome = CollectorOutcome(held=False, collector_name="stitch", group_id="eg-1", closed_without_plugin="all_members_lost")
         assert coordinator._dispose_collector_outcome(outcome, scope_row_id="row-1") is None
         assert scheduler.calls == []
         assert recorder.seam_calls == []
+
+
+class TestCollectorEnclosingLoss:
+    def _nested_coordinator(self) -> BarrierIntakeCoordinator:
+        return _coordinator(
+            scheduler=RecordingScheduler(pending=[]),
+            executor=object(),
+            recorder=_Recorder(release=CollectorRelease(items=(), sink_results=())),
+            data_flow=_RecordingDataFlow(),
+            policy="best_effort",
+            outer=coalesce_binding("merge_outer", member_key="left"),
+        )
+
+    @pytest.mark.parametrize("source", ["live", "restored", "both"])
+    def test_all_lost_parks_one_distinct_enclosing_loss(self, source: str) -> None:
+        coordinator = self._nested_coordinator()
+        group = FailedGroup(
+            closer_name="stitch", group_id="eg-1", enclosing=OUTER_FORK, enclosing_closer_name="merge_outer", all_members_lost=True
+        )
+        outcome = CollectorOutcome(held=False, collector_name="stitch", group_id="eg-1", closed_without_plugin="all_members_lost")
+        with (
+            patch.object(coordinator._settlement, "failed_groups", return_value=(group,)),
+            patch.object(coordinator._settlement, "roster_settled", return_value=True),
+            patch.object(coordinator._settlement, "enclosing_frame", return_value=(OUTER_FORK, "merge_outer")),
+            patch.object(coordinator._settlement, "escalated_member_token", return_value="opener"),
+            patch.object(coordinator, "_stage_escalation_loss") as stage,
+        ):
+            if source != "live":
+                coordinator._repark_restored_group_failures()
+            if source != "restored":
+                assert coordinator._dispose_collector_outcome(outcome, scope_row_id="row-1") is None
+            assert coordinator.count_parked_group_failures() == 1
+            assert coordinator.owes_escalation()
+            coordinator._stage_pending_escalations()
+            stage.assert_called_once()
+            assert stage.call_args.args == (
+                GroupLossSpec(
+                    closer_name="merge_outer", group_id="fg_outer", member_key="left", token_id="opener", reason="all_members_lost"
+                ),
+            )
+            assert not coordinator.owes_escalation()
+
+    @pytest.mark.parametrize("failure_first", [False, True])
+    def test_failure_and_all_lost_notes_cannot_replace_each_other(self, failure_first: bool) -> None:
+        coordinator = self._nested_coordinator()
+        outcome = CollectorOutcome(held=False, collector_name="stitch", group_id="eg-1", closed_without_plugin="all_members_lost")
+
+        def fail() -> None:
+            coordinator.note_group_failed(closer_name="stitch", group_id="eg-1", reason="collector_missing_members")
+
+        def close() -> None:
+            coordinator._dispose_collector_outcome(outcome, scope_row_id="row-1")
+
+        first, second = (fail, close) if failure_first else (close, fail)
+        first()
+        parked = coordinator._failed_group_notes.copy()
+        with pytest.raises(AuditIntegrityError, match="conflicting"):
+            second()
+        assert coordinator._failed_group_notes == parked
+
+    def test_all_lost_cannot_also_claim_a_collector_failure(self) -> None:
+        coordinator = self._nested_coordinator()
+        outcome = CollectorOutcome(
+            held=False,
+            collector_name="stitch",
+            group_id="eg-1",
+            closed_without_plugin="all_members_lost",
+            failure_reason=CollectorGroupFailureReason.COLLECTOR_MISSING_MEMBERS,
+        )
+        with pytest.raises(OrchestrationInvariantError, match="all_members_lost"):
+            coordinator._dispose_collector_outcome(outcome, scope_row_id="row-1")
+        assert coordinator._failed_group_notes == {}
+
+    def test_empty_expansion_does_not_owe_an_enclosing_loss(self) -> None:
+        coordinator = self._nested_coordinator()
+        outcome = CollectorOutcome(held=False, collector_name="stitch", group_id="eg-1", closed_without_plugin="empty_expansion")
+        assert coordinator._dispose_collector_outcome(outcome, scope_row_id="row-1") is None
+        assert coordinator._failed_group_notes == {}
+
+    def test_unadopted_all_lost_waits_for_scheduled_sibling(self) -> None:
+        coordinator = self._nested_coordinator()
+        loss = SimpleNamespace(closer_name="merge_outer", reason="all_members_lost", loss_id="outer-loss")
+        scheduler = Mock()
+        scheduler.adopt_group_losses.side_effect = AssertionError("adopted before scheduled sibling")
+        scheduler.list_unadopted_group_losses.return_value = [loss]
+        scheduler.group_losses.has_pending_coalesce_sibling.return_value = True
+        coordinator._scheduler = scheduler
+
+        assert coordinator._replay_group_losses(PluginContext(run_id="run-1", config={}, landscape=None)) == []
+        scheduler.group_losses.has_pending_coalesce_sibling.assert_called_once_with(loss, node_id=NodeID("coalesce::merge_outer"))
+        scheduler.adopt_group_losses.assert_not_called()
 
 
 class TestLossReplayArm:
@@ -976,7 +1074,7 @@ class TestCoalesceFailVerdictKeyMeta38:
 
         coordinator._note_coalesce_group_failed_from_token(closer_name="merge", token=token, reason="group_failed")
 
-        assert coordinator._failed_group_notes == {("merge", "fg-1"): "group_failed"}
+        assert {key: note.failure_reason for key, note in coordinator._failed_group_notes.items()} == {("merge", "fg-1"): "group_failed"}
 
     def test_a_path_with_no_fork_frame_fails_closed(self) -> None:
         coordinator = self._coordinator()

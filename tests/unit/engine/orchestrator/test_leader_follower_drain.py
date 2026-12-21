@@ -111,6 +111,22 @@ def test_wait_returns_immediately_when_no_peer_leases() -> None:
     assert proc.reap_count == 0
 
 
+def test_successive_peer_claims_share_the_first_wait_deadline() -> None:
+    proc = _FakeProcessor(peer_active=True, wait_budget=5.0)
+    sleeps: list[float] = []
+    drain = _make(proc, monotonic=_FakeClock([0.0, 5.0, 6.0, 100.0]), sleeps=sleeps)
+
+    def finished(peer: _FakeProcessor) -> None:
+        peer.peer_active = False
+
+    proc.on_reap = finished
+    assert drain.wait_for_peer_leases()
+    proc.on_reap = None
+    proc.peer_active = True
+    assert not drain.wait_for_peer_leases()
+    assert sleeps == []
+
+
 def test_wait_times_out_warns_and_returns_with_half_second_cadence() -> None:
     proc = _FakeProcessor(peer_active=True, wait_budget=5.0)  # never clears
     sleeps: list[float] = []

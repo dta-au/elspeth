@@ -34,7 +34,7 @@ def test_innermost_bound_scope_wins(branch: str, entry: str) -> None:
         if entry == "completion":
             with (
                 patch.object(processor, "_complete_coalesce_fire"),
-                patch.object(processor, "_drain_work_queue", side_effect=lambda item, ctx: captured.append(item) or []),
+                patch.object(processor, "drain_released_continuations", return_value=[]) as drain,
             ):
                 processor.complete_coalesce_merge(
                     coalesce_name=CoalesceName("merge"),
@@ -44,6 +44,8 @@ def test_innermost_bound_scope_wins(branch: str, entry: str) -> None:
                     coalesce_node_id=NodeID("coalesce::merge"),
                     ctx=make_context(),
                 )
+            drain.assert_called_once()
+            captured.extend(drain.call_args.args[0])
         elif entry == "intake":
             _persist_token_for_scheduler(factory, merged)
             with patch.object(processor._scheduler, "complete_barrier", return_value=0):
@@ -74,6 +76,7 @@ def test_innermost_bound_scope_wins(branch: str, entry: str) -> None:
         assert len(captured) == 1
         item = captured[0]
         assert item.join_group_id == "joined"
+        assert item.published_by_barrier is (entry == "loss")
         assert (item.coalesce_name, item.row_union_name, item.collector_name) == (None, None, CollectorName("outer_stitch"))
     finally:
         db.close()

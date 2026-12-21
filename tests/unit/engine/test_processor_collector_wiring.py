@@ -722,10 +722,9 @@ class TestNestedReleaseCursor:
         _db, factory = _make_factory()
         processor = self._processor(factory)
         merged = make_token_info(data={"v": 1}, lineage_path=(self.OUTER_EXPAND,) if in_scope else ())
-        captured: list[WorkItem] = []
         with (
             patch.object(processor, "_complete_coalesce_fire"),
-            patch.object(processor, "_drain_work_queue", side_effect=lambda item, ctx: captured.append(item) or []),
+            patch.object(processor, "drain_released_continuations", return_value=[]) as drain,
         ):
             processor.complete_coalesce_merge(
                 coalesce_name=CoalesceName("merge"),
@@ -737,7 +736,8 @@ class TestNestedReleaseCursor:
                     run_id="test-run", landscape=factory.data_flow, coordination_token=leader_coordination_token(factory, "test-run")
                 ),
             )
-        [item] = captured
+        drain.assert_called_once()
+        [item] = drain.call_args.args[0]
         if in_scope:
             assert (item.collector_name, item.coalesce_name, item.coalesce_node_id) == (CollectorName("outer_stitch"), None, None)
         else:

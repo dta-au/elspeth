@@ -92,6 +92,7 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "collector_has_trigger_invalid",
         "collector_missing_plugin",
         "collector_missing_scope",
+        "collector_nested_output_invalid",
         "collector_on_success_dangling",
         "collector_plugin_not_batch_aware",
         "collector_scope_policy_invalid",

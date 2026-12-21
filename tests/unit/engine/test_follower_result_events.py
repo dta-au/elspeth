@@ -1,0 +1,345 @@
+"""Follower facts travel atomically with the owned disposition event."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import replace
+from typing import Any
+
+import pytest
+from sqlalchemy import select
+
+from elspeth.contracts import RowResult, TokenInfo
+from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import TerminalOutcome, TerminalPath
+from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
+from elspeth.contracts.scheduler import BarrierEmission, FollowerResultFact, TokenWorkItem
+from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.landscape.schema import scheduler_events_table, token_work_items_table
+from elspeth.engine.scheduler_drain import follower_result_fact
+from tests.fixtures.landscape import RecorderSetup, leader_coordination_token, make_recorder_with_run, register_test_node
+from tests.unit.core.landscape.test_scheduler_repository_group_losses import _capture_sqlite_reads, _replay_sqlite_read
+
+
+def _claim(*, leader: bool = False) -> tuple[RecorderSetup, WorkerMembershipToken, TokenWorkItem, TokenInfo]:
+    setup = make_recorder_with_run()
+    register_test_node(setup.data_flow, setup.run_id, "normalize")
+    run = setup.run_lifecycle.get_run(setup.run_id)
+    assert run is not None
+    seat = leader_coordination_token(setup.factory, setup.run_id)
+    member = (
+        seat.membership
+        if leader
+        else setup.factory.run_coordination.admit_follower(
+            run_id=setup.run_id, worker_id="peer", config_hash=run.config_hash, window_seconds=80
+        )
+    )
+    row, token = setup.data_flow.create_row_with_token(
+        coordination_token=seat, source_node_id=setup.source_node_id, row_index=0, source_row_index=0, ingest_sequence=0, data={"id": 1}
+    )
+    data = PipelineRow({"id": 1}, SchemaContract(mode="OBSERVED", fields=(), locked=True))
+    scheduler = setup.factory.scheduler
+    scheduler.enqueue_ready(
+        member_token=seat.membership,
+        token_id=token.token_id,
+        row_id=row.row_id,
+        node_id="normalize",
+        step_index=1,
+        ingest_sequence=0,
+        row_payload_json=scheduler.serialize_row_payload(data),
+    )
+    claimed = scheduler.claim_ready(member_token=member, lease_owner=member.worker_id, lease_seconds=30)
+    assert claimed is not None
+    return setup, member, claimed, TokenInfo(row_id=row.row_id, token_id=token.token_id, row_data=data)
+
+
+def _events(setup: RecorderSetup) -> list[tuple[str, str, dict[str, str]]]:
+    e = scheduler_events_table.c
+    with setup.db.connection() as conn:
+        rows = conn.execute(select(e.work_item_id, e.event_type, e.context_json).order_by(e.seq))
+        return [(item, kind, json.loads(raw)) for item, kind, raw in rows]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "path"),
+    [
+        (TerminalOutcome.SUCCESS, TerminalPath.GATE_DISCARDED),
+        (TerminalOutcome.SUCCESS, TerminalPath.FILTER_DROPPED),
+        (TerminalOutcome.FAILURE, TerminalPath.UNROUTED),
+        (TerminalOutcome.FAILURE, TerminalPath.GATE_ERROR_DISCARDED),
+        (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE),
+        (TerminalOutcome.TRANSIENT, TerminalPath.FORK_PARENT),
+        (TerminalOutcome.TRANSIENT, TerminalPath.EXPAND_PARENT),
+    ],
+)
+def test_follower_fact_records_only_the_returned_pair(outcome: TerminalOutcome, path: TerminalPath) -> None:
+    setup, member, claimed, token = _claim()
+    result = RowResult(token=token, final_data=token.row_data, outcome=outcome, path=path)
+    fact = follower_result_fact(result, claimed)
+    assert fact == FollowerResultFact(outcome, path)
+    scheduler = setup.factory.scheduler
+    failed = outcome is TerminalOutcome.FAILURE
+    write = scheduler.mark_failed if failed else scheduler.mark_terminal
+    write(member_token=member, work_item_id=claimed.work_item_id, expected_lease_owner=member.worker_id, follower_result=fact)
+    assert _events(setup)[-1] == (
+        claimed.work_item_id,
+        "mark_failed" if failed else "mark_terminal",
+        {"follower_outcome": outcome.value, "follower_path": path.value},
+    )
+
+
+def _child_emission(setup: RecorderSetup, claimed: TokenWorkItem) -> BarrierEmission:
+    row, token = setup.data_flow.create_row_with_token(
+        coordination_token=leader_coordination_token(setup.factory, setup.run_id),
+        source_node_id=setup.source_node_id,
+        row_index=1,
+        source_row_index=1,
+        ingest_sequence=1,
+        data={"id": 2},
+    )
+    return BarrierEmission(
+        token_id=token.token_id,
+        row_id=row.row_id,
+        node_id="normalize",
+        step_index=1,
+        ingest_sequence=1,
+        row_payload_json=claimed.row_payload_json,
+    )
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_parent_fact_does_not_propagate_to_ready_children(failed: bool) -> None:
+    setup, member, claimed, _ = _claim()
+    scheduler = setup.factory.scheduler
+    emission = _child_emission(setup, claimed)
+    write = scheduler.mark_failed_with_ready_children if failed else scheduler.mark_terminal_with_ready_children
+    fact = (
+        FollowerResultFact(TerminalOutcome.FAILURE, TerminalPath.UNROUTED)
+        if failed
+        else FollowerResultFact(TerminalOutcome.TRANSIENT, TerminalPath.FORK_PARENT)
+    )
+    _, children = write(
+        member_token=member,
+        work_item_id=claimed.work_item_id,
+        expected_lease_owner=member.worker_id,
+        emitted_ready=(emission,),
+        follower_result=fact,
+    )
+    assert _events(setup)[-2:] == [
+        (children[0].work_item_id, "enqueue", {}),
+        (claimed.work_item_id, "mark_failed" if failed else "mark_terminal", fact.event_context()),
+    ]
+
+
+def test_rejected_parent_fact_rolls_back_child_work_and_events() -> None:
+    setup, member, claimed, _ = _claim(leader=True)
+    before = _events(setup)
+    emission = _child_emission(setup, claimed)
+    with pytest.raises(AuditIntegrityError, match="affected 0 rows"):
+        setup.factory.scheduler.mark_terminal_with_ready_children(
+            member_token=member,
+            work_item_id=claimed.work_item_id,
+            expected_lease_owner=member.worker_id,
+            emitted_ready=(emission,),
+            follower_result=FollowerResultFact(TerminalOutcome.TRANSIENT, TerminalPath.FORK_PARENT),
+        )
+    assert _events(setup) == before
+    work = token_work_items_table.c
+    with setup.db.connection() as conn:
+        assert conn.execute(select(work.work_item_id, work.status)).one() == (claimed.work_item_id, "leased")
+
+
+@pytest.mark.parametrize("leader", [True, False])
+def test_no_live_fact_for_processing_exception_or_leader(leader: bool) -> None:
+    setup, member, claimed, _ = _claim(leader=leader)
+    setup.factory.scheduler.mark_failed(member_token=member, work_item_id=claimed.work_item_id, expected_lease_owner=member.worker_id)
+    assert _events(setup)[-1] == (claimed.work_item_id, "mark_failed", {})
+    assert tuple(setup.factory.scheduler.reads.follower_results(run_id=setup.run_id)) == ()
+
+
+def test_follower_proof_does_not_rescan_the_rest_of_a_token_for_each_retry() -> None:
+    def measure(count: int) -> int:
+        setup, member, claim, token = _claim()
+        scheduler = setup.factory.scheduler
+        seat = leader_coordination_token(setup.factory, setup.run_id)
+        for _ in range(count):
+            scheduler.mark_failed(member_token=member, work_item_id=claim.work_item_id, expected_lease_owner=member.worker_id)
+            assert scheduler.leases.requeue_undecided_failed_work(coordination_token=seat) == 1
+            retry = scheduler.claim_ready(member_token=member, lease_owner=member.worker_id, lease_seconds=30)
+            assert retry is not None and retry.attempt == claim.attempt + 1
+            claim = retry
+
+        fact = FollowerResultFact(TerminalOutcome.SUCCESS, TerminalPath.FILTER_DROPPED)
+        setup.data_flow.record_token_outcome(
+            TokenRef(token_id=token.token_id, run_id=setup.run_id), fact.outcome, fact.path, member_token=member, work_item=claim
+        )
+        scheduler.mark_terminal(
+            member_token=member, work_item_id=claim.work_item_id, expected_lease_owner=member.worker_id, follower_result=fact
+        )
+        with _capture_sqlite_reads(setup.db) as reads:
+            assert tuple(scheduler.reads.follower_results(run_id=setup.run_id)) == (fact,)
+        with setup.db.connection() as conn:
+            [proof] = reads
+            driver = conn.connection.driver_connection
+            assert isinstance(driver, sqlite3.Connection)
+            rows, steps = _replay_sqlite_read(driver, proof)
+        assert len(rows) == count + 1
+        return steps
+
+    small, large = measure(8), measure(64)
+    assert large <= 2 * 8 * small, (small, large)
+
+
+@pytest.mark.parametrize("defect", [None, "missing", "predecessor", "successor", "attempt", "owner", "duplicate"])
+def test_follower_exception_superseded_only_by_proven_resume_requeue(defect: str | None) -> None:
+    setup, member, claimed, token = _claim()
+    scheduler = setup.factory.scheduler
+    scheduler.mark_failed(member_token=member, work_item_id=claimed.work_item_id, expected_lease_owner=member.worker_id)
+    seat = leader_coordination_token(setup.factory, setup.run_id)
+    assert scheduler.leases.requeue_undecided_failed_work(coordination_token=seat) == 1
+    retry = scheduler.claim_ready(member_token=member, lease_owner=member.worker_id, lease_seconds=30)
+    assert retry is not None and retry.attempt == claimed.attempt + 1
+    fact = FollowerResultFact(TerminalOutcome.SUCCESS, TerminalPath.FILTER_DROPPED)
+    setup.data_flow.record_token_outcome(
+        TokenRef(token_id=token.token_id, run_id=setup.run_id), fact.outcome, fact.path, member_token=member, work_item=retry
+    )
+    scheduler.mark_terminal(
+        member_token=member, work_item_id=retry.work_item_id, expected_lease_owner=member.worker_id, follower_result=fact
+    )
+    if defect is None:
+        assert tuple(scheduler.reads.follower_results(run_id=setup.run_id)) == (fact,)
+        return
+    events = scheduler_events_table
+    rotation = events.c.event_type == "resume_requeue_failed"
+    with setup.db.write_connection() as conn:
+        if defect == "missing":
+            assert conn.execute(events.delete().where(rotation)).rowcount == 1
+        elif defect == "duplicate":
+            image = dict(conn.execute(select(events).where(rotation)).mappings().one())
+            del image["seq"]
+            conn.execute(events.insert().values(**image))
+        else:
+            mutations: dict[str, dict[str, object]] = {
+                "predecessor": {"context_json": '{"previous_work_item_id":"other"}'},
+                "successor": {"work_item_id": "other"},
+                "attempt": {"to_attempt": claimed.attempt},
+                "owner": {"caller_owner": member.worker_id},
+            }
+            assert conn.execute(events.update().where(rotation).values(**mutations[defect])).rowcount == 1
+    with pytest.raises(AuditIntegrityError, match="follower"):
+        tuple(scheduler.reads.follower_results(run_id=setup.run_id))
+
+
+@pytest.mark.parametrize("leader", [False, True])
+def test_live_follower_results_only_count_owned_dispositions(leader: bool) -> None:
+    setup, member, claimed, token = _claim(leader=leader)
+    fact = FollowerResultFact(TerminalOutcome.SUCCESS, TerminalPath.FILTER_DROPPED)
+    setup.data_flow.record_token_outcome(
+        TokenRef(token_id=token.token_id, run_id=setup.run_id), fact.outcome, fact.path, member_token=member, work_item=claimed
+    )
+    scheduler = setup.factory.scheduler
+    scheduler.mark_terminal(
+        member_token=member,
+        work_item_id=claimed.work_item_id,
+        expected_lease_owner=member.worker_id,
+        follower_result=None if leader else fact,
+    )
+    assert tuple(scheduler.reads.follower_results(run_id=setup.run_id)) == (() if leader else (fact,))
+    assert tuple(scheduler.reads.follower_results(run_id="other")) == ()
+
+
+@pytest.mark.parametrize(
+    "defect", ["missing", "extra", "malformed", "wrong_path", "foreign", "attempt", "duplicate", "claim", "claim_token", "decision"]
+)
+def test_follower_results_refuse_inconsistent_disposition_evidence(defect: str) -> None:
+    setup, member, claimed, token = _claim()
+    fact = FollowerResultFact(TerminalOutcome.SUCCESS, TerminalPath.FILTER_DROPPED)
+    if defect != "decision":
+        setup.data_flow.record_token_outcome(
+            TokenRef(token_id=token.token_id, run_id=setup.run_id), fact.outcome, fact.path, member_token=member, work_item=claimed
+        )
+    scheduler = setup.factory.scheduler
+    scheduler.mark_terminal(
+        member_token=member, work_item_id=claimed.work_item_id, expected_lease_owner=member.worker_id, follower_result=fact
+    )
+    events = scheduler_events_table
+    disposition = events.c.event_type == "mark_terminal"
+    if defect == "claim_token":
+        _, other = setup.data_flow.create_row_with_token(
+            coordination_token=leader_coordination_token(setup.factory, setup.run_id),
+            source_node_id=setup.source_node_id,
+            row_index=1,
+            source_row_index=1,
+            ingest_sequence=1,
+            data={"id": 2},
+        )
+        with setup.db.write_connection() as conn:
+            assert conn.execute(events.update().where(events.c.event_type == "claim_ready").values(token_id=other.token_id)).rowcount == 1
+    elif defect != "decision":
+        with setup.db.write_connection() as conn:
+            if defect == "duplicate":
+                image = dict(conn.execute(select(events).where(disposition)).mappings().one())
+                del image["seq"]
+                conn.execute(events.insert().values(**image))
+            elif defect == "claim":
+                assert conn.execute(events.delete().where(events.c.event_type == "claim_ready")).rowcount == 1
+            else:
+                mutations: dict[str, dict[str, object]] = {
+                    "missing": {"context_json": "{}"},
+                    "extra": {"context_json": json.dumps({**fact.event_context(), "extra": True})},
+                    "malformed": {"context_json": "[]"},
+                    "wrong_path": {"context_json": '{"follower_outcome":"success","follower_path":"gate_discarded"}'},
+                    "foreign": {"caller_owner": "unknown"},
+                    "attempt": {"to_attempt": claimed.attempt + 1},
+                }
+                assert conn.execute(events.update().where(disposition).values(**mutations[defect])).rowcount == 1
+    with pytest.raises(AuditIntegrityError, match="follower"):
+        tuple(scheduler.reads.follower_results(run_id=setup.run_id))
+
+
+@pytest.mark.parametrize("leader", [True, False])
+def test_refuse_leader_fact_or_status_mismatch(leader: bool) -> None:
+    setup, member, claimed, _ = _claim(leader=leader)
+    scheduler = setup.factory.scheduler
+    before = _events(setup)
+    fact = FollowerResultFact(TerminalOutcome.FAILURE, TerminalPath.UNROUTED)
+    write = scheduler.mark_failed if leader else scheduler.mark_terminal
+    with pytest.raises(AuditIntegrityError):
+        write(member_token=member, work_item_id=claimed.work_item_id, expected_lease_owner=member.worker_id, follower_result=fact)
+    assert _events(setup) == before
+
+
+def test_follower_refuses_missing_duplicate_foreign_or_unsupported_results() -> None:
+    _, _, claimed, token = _claim()
+    result = RowResult(token=token, final_data=token.row_data, outcome=TerminalOutcome.FAILURE, path=TerminalPath.UNROUTED)
+    sink = replace(result, outcome=TerminalOutcome.SUCCESS, path=TerminalPath.DEFAULT_FLOW, sink_name="out")
+    assert follower_result_fact(sink, claimed) is None
+    assert follower_result_fact((result,), claimed) == FollowerResultFact(TerminalOutcome.FAILURE, TerminalPath.UNROUTED)
+    for invalid in (
+        None,
+        (),
+        (result, result),
+        (sink, result),
+        replace(result, token=replace(token, token_id="other")),
+        replace(result, token=replace(token, row_id="other")),
+        replace(result, counts_failed_barrier=True),
+        replace(result, sink_name="out"),
+        replace(result, outcome=TerminalOutcome.TRANSIENT, path=TerminalPath.BATCH_CONSUMED),
+    ):
+        with pytest.raises(OrchestrationInvariantError):
+            follower_result_fact(invalid, claimed)
+
+
+def test_fact_rejects_untyped_or_unsupported_axes() -> None:
+    outcome: Any = "failure"
+    path: Any = "unrouted"
+    with pytest.raises(TypeError):
+        FollowerResultFact(outcome, TerminalPath.UNROUTED)
+    with pytest.raises(TypeError):
+        FollowerResultFact(TerminalOutcome.FAILURE, path)
+    with pytest.raises(ValueError):
+        FollowerResultFact(TerminalOutcome.SUCCESS, TerminalPath.UNROUTED)
+    with pytest.raises(ValueError):
+        FollowerResultFact(TerminalOutcome.SUCCESS, TerminalPath.DEFAULT_FLOW)

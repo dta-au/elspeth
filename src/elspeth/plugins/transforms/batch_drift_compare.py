@@ -157,12 +157,13 @@ class BatchDriftCompare(BaseTransform):
     name = "batch_drift_compare"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:04ff6dd1e539b73f"
+    source_file_hash: str | None = "sha256:57734ce096e79fe1"
     config_model = BatchDriftCompareConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
     flush_emits_one_row_per_buffered_row = False
+    flush_may_emit_multiple_rows = True
     usage_when_to_use: str = (
         "Use to compare baseline and comparison cohorts that coexist in the same flushed window, producing "
         "numeric or categorical distribution-difference summaries."

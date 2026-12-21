@@ -103,7 +103,7 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
                 "contracts.hashing.stable_hash": (29, 15),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 75 13
+BEGIN <expression> 76 13
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -130,7 +130,7 @@ INSERT tokens 0 1
 PRAGMA foreign_keys 3 0
 PRAGMA journal_mode 3 0
 PRAGMA query_only 56 10
-SELECT <expression> 129 11
+SELECT <expression> 127 11
 SELECT artifacts 1 0
 SELECT calls 3 0
 SELECT checkpoints 1 1
@@ -144,6 +144,7 @@ SELECT rows 0 2
 SELECT run_sources 3 0
 SELECT run_workers 1 0
 SELECT runs 4 0
+SELECT scheduler_events 1 0
 SELECT sink_effect_attempts 26 0
 SELECT sink_effect_members 10 0
 SELECT sink_effect_streams 11 0
@@ -169,7 +170,7 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (629, 337),
+                "statements": (627, 337),
                 "commits": (71, 45),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (20, 20),
@@ -209,7 +210,7 @@ INSERT tokens 0 3
 PRAGMA foreign_keys 3 0
 PRAGMA journal_mode 3 0
 PRAGMA query_only 56 48
-SELECT <expression> 138 40
+SELECT <expression> 136 40
 SELECT artifacts 1 0
 SELECT calls 3 0
 SELECT checkpoints 1 1
@@ -226,6 +227,7 @@ SELECT rows 0 8
 SELECT run_sources 3 0
 SELECT run_workers 1 2
 SELECT runs 4 0
+SELECT scheduler_events 1 0
 SELECT sink_effect_attempts 26 0
 SELECT sink_effect_members 10 0
 SELECT sink_effect_streams 11 0
@@ -233,7 +235,7 @@ SELECT sink_effects 51 0
 SELECT token_lineage_frames 4 17
 SELECT token_outcomes 4 4
 SELECT token_parents 1 4
-SELECT token_work_items 9 24
+SELECT token_work_items 8 24
 SELECT tokens 2 17
 UPDATE coalesce_effects 0 1
 UPDATE node_states 1 3
@@ -254,7 +256,7 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (504, 79),
+                "statements": (503, 79),
                 "commits": (68, 13),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (16, 13),
@@ -285,7 +287,7 @@ UPDATE token_work_items 1 11
                 "INSERT token_outcomes": (1, 0),
                 "INSERT token_work_items": (0, 1),
                 "INSERT tokens": (0, 1),
-                "SELECT <expression>": (148, 12),
+                "SELECT <expression>": (146, 12),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
                 "SELECT checkpoints": (1, 1),
@@ -299,6 +301,7 @@ UPDATE token_work_items 1 11
                 "SELECT run_sources": (3, 0),
                 "SELECT run_workers": (1, 0),
                 "SELECT runs": (4, 0),
+                "SELECT scheduler_events": (1, 0),
                 "SELECT sink_effect_attempts": (26, 0),
                 "SELECT sink_effect_members": (10, 0),
                 "SELECT sink_effect_streams": (11, 0),
@@ -325,7 +328,7 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (533, 262),
+                "statements": (531, 262),
                 "commits": (71, 45),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (20, 20),
@@ -361,7 +364,7 @@ UPDATE token_work_items 1 11
                 "INSERT token_parents": (0, 2),
                 "INSERT token_work_items": (0, 3),
                 "INSERT tokens": (0, 3),
-                "SELECT <expression>": (157, 41),
+                "SELECT <expression>": (155, 41),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
                 "SELECT checkpoints": (1, 1),
@@ -378,6 +381,7 @@ UPDATE token_work_items 1 11
                 "SELECT run_sources": (3, 0),
                 "SELECT run_workers": (1, 2),
                 "SELECT runs": (4, 0),
+                "SELECT scheduler_events": (1, 0),
                 "SELECT sink_effect_attempts": (26, 0),
                 "SELECT sink_effect_members": (10, 0),
                 "SELECT sink_effect_streams": (11, 0),
@@ -385,7 +389,7 @@ UPDATE token_work_items 1 11
                 "SELECT token_lineage_frames": (4, 17),
                 "SELECT token_outcomes": (4, 4),
                 "SELECT token_parents": (1, 4),
-                "SELECT token_work_items": (9, 24),
+                "SELECT token_work_items": (8, 24),
                 "SELECT tokens": (3, 20),
                 "SET <expression>": (29, 24),
                 "UPDATE coalesce_effects": (0, 1),

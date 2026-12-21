@@ -38,7 +38,7 @@ from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import CoalesceSettings
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
-from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.core.landscape.execution_repository import ExecutionRepository, GroupRecord
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.engine.clock import MockClock
@@ -3340,6 +3340,46 @@ class TestRestoreFromJournal:
         )
         assert outcome.held is False
         assert outcome.merged_token is not None
+
+    @pytest.mark.parametrize(("release_frame", "parent"), [(False, "parent"), (True, "other"), (True, "parent")])
+    def test_loss_only_restore_uses_only_the_group_whose_opener_was_escalated(
+        self, monkeypatch: pytest.MonkeyPatch, release_frame: bool, parent: str
+    ) -> None:
+        executor, execution, data_flow, *_ = _make_executor(max_completed_keys=1)
+        monkeypatch.setattr(_TokenManagerDouble, "is_release_group", lambda self, run_id, group_id: release_frame and group_id == "release")
+        executor.register_coalesce(_settings(branches=["a", "b", "c"], policy="best_effort", timeout_seconds=60), NodeID("co-1"))
+        outer = LineageFrame(kind=FrameKind.FORK, group_id="outer", member_key="left")
+        release = LineageFrame(kind=FrameKind.EXPAND, group_id="release", member_key="opener")
+        data_flow.load_lineage_paths.return_value = {"opener": (outer, release)}
+        execution.resolve_group_member_token.return_value = "opener"
+        execution.get_group_record.side_effect = lambda *, run_id, group_id: GroupRecord(
+            kind=FrameKind.FORK, opener_token_id="opener" if group_id == "closed" else "other", member_count=3, closes_group_id=None
+        )
+
+        def restore() -> None:
+            executor.restore_from_journal(
+                items=[],
+                scalars={("merge", group): CoalescePendingScalars(lost_branches={"a": "error_routed"}) for group in ("open", "closed")},
+                state_ids={},
+                attempt_offsets={},
+                resume_checkpoint_id="cp-0",
+                now=_JOURNAL_T0,
+                escalated_members={"opener": (parent, outer)},
+                closer_for_frame=lambda frame: "parent",
+            )
+
+        if not release_frame or parent != "parent":
+            with pytest.raises(AuditIntegrityError, match="Enclosing loss disagrees" if not release_frame else "wrong closer"):
+                restore()
+            assert executor.pending_group_keys() == ()
+            return
+        restore()
+        assert executor.pending_group_keys() == (("merge", "open"),)
+        executor.notify_branch_lost("merge", "closed", "b", "quarantined", coordination_token=_COORDINATION_TOKEN)
+        outcome = executor.accept(_make_token(fork_group_id="closed", branch_name="c"), "merge", coordination_token=_COORDINATION_TOKEN)
+        assert outcome.late_arrival and outcome.first_failure_evidence
+        assert outcome.failure_reason == "scope_group_failed"
+        assert not executor._failed_without_member_state
 
     def test_restore_from_journal_groups_items_per_pending_key(self) -> None:
         """Items group by (coalesce_name, fork_group_id) — keys restore independently."""

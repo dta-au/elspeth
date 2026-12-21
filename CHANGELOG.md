@@ -27,6 +27,16 @@ or an image.
 
 ### Upgrade notes
 
+- **Check nested collectors.** A successful collector inside another scope
+  or a branch ending at a coalesce or row union must return exactly one row
+  per enclosing member. Use a single summary such as `batch_stats` without
+  `group_by` and move replication after the merge. Configurations that
+  declare multiple outputs are rejected during validation. The runtime
+  checks the actual row count before releasing the result. Top-level
+  collectors can still return multiple rows.
+  Custom transforms that do not inherit from `BaseTransform` must declare
+  `flush_may_emit_multiple_rows` on the configured plugin. Set it to
+  `True` if a batch flush can produce more than one row and `False` otherwise.
 - **Recheck `web_scrape` selectors and Markdown output.** Extraction and
   pagination now parse HTML with lxml. Omitted end tags can change which
   sibling a selector matches, and a fragment can now match `body > p`.
@@ -45,6 +55,9 @@ or an image.
 - **Preserve the old Landscape store and provision a new epoch-52 Landscape store.**
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
   Adding indexes cannot supply the new run policy and call timing evidence.
+  Preserve and replace earlier development stores missing either the group
+  release index (`ix_group_records_closed`) or the retry index
+  (`ix_scheduler_events_requeue`), even if the epoch number matches.
   This authorizes no migration, reset, restamping or downgrade.
 - **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
   notes first.**

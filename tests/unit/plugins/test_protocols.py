@@ -200,6 +200,7 @@ class TestTransformProtocol:
             requires_complete_source_batch = False
             max_batch_rows: int | None = None  # Largest flush accepted (None: uncapped)
             flush_emits_one_row_per_buffered_row = False  # One output row per buffered row (passthrough-capable)
+            flush_may_emit_multiple_rows = False
             requires_runtime_preflight = False  # Optional engine-time readiness check
             creates_tokens = False  # Deaggregation (multi-row output)
             passes_through_input = False  # ADR-007: pass-through contract flag

@@ -61,6 +61,7 @@ from elspeth.core.landscape.schema import (
     run_sources_table,
     runs_table,
     token_lineage_frames_table,
+    token_outcomes_table,
     token_work_items_table,
     tokens_table,
 )
@@ -1620,12 +1621,16 @@ def test_binding_view_preserves_the_configured_closer_frame_kind(tmp_path: Path,
         env["db"].close()
 
 
-@pytest.mark.parametrize("history", ["partial-releases", "empty-verdicts"])
+@pytest.mark.parametrize("history", ["partial-releases", "empty-verdicts", "best-effort-deliveries"])
 def test_owed_failure_reads_are_flat_for_settled_histories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: str) -> None:
-    shape = _install_partial_inner_merge(monkeypatch) if history == "partial-releases" else _install_empty_require_all(monkeypatch)
+    if history == "best-effort-deliveries":
+        shape = _install_best_effort_scope(monkeypatch, late_sibling=False, loses=_both_collector_items)
+    else:
+        shape = _install_partial_inner_merge(monkeypatch) if history == "partial-releases" else _install_empty_require_all(monkeypatch)
 
     def measure(size: int) -> tuple[bool, int, int]:
-        docs = [dict(_DOCS[0], id=index, items=[]) for index in range(1, size + 1)]
+        items = [1, 2] if history == "best-effort-deliveries" else []
+        docs = [dict(_DOCS[0], id=index, items=items) for index in range(1, size + 1)]
         env = _cut_at_last_read(tmp_path / str(size), shape, docs=docs)
         db: LandscapeDB = env["db"]
         try:
@@ -1634,7 +1639,13 @@ def test_owed_failure_reads_are_flat_for_settled_histories(tmp_path: Path, monke
             reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
             with db.connection() as conn:
                 run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
-                if history == "partial-releases":
+                if history == "best-effort-deliveries":
+                    groups = (
+                        conn.execute(select(group_losses_table.c.group_id).where(group_losses_table.c.reason == "all_members_lost"))
+                        .scalars()
+                        .all()
+                    )
+                elif history == "partial-releases":
                     groups = (
                         conn.execute(
                             select(group_losses_table.c.group_id).where(group_losses_table.c.closer_name == "merge_inner").distinct()
@@ -1663,6 +1674,47 @@ def test_owed_failure_reads_are_flat_for_settled_histories(tmp_path: Path, monke
     large = measure(70)
     assert not small[0] and not large[0]
     assert (large[1], large[2]) == (small[1], small[2]), {"statements": (small[1], large[1]), "rows": (small[2], large[2])}
+
+
+def test_mixed_collector_history_uses_bounded_activity_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unrelated successful attempt must not be scanned per settled failure."""
+    shape = _install_best_effort_scope(monkeypatch, late_sibling=False, loses=_both_collector_items)
+
+    def measure(size: int) -> tuple[int, int]:
+        root = tmp_path / str(size)
+        docs = [dict(_DOCS[0], id=i, items=[3, 4] if i % 2 else [1, 2]) for i in range(size)]
+        env = _build(root, shape, docs=docs)
+        db: LandscapeDB = env["db"]
+        try:
+            _run(env, threading.Event())
+            assert _status(env) == "completed_with_failures"
+            assert not _undecided_tokens(env)
+            bindings = group_binding_view_from_graph(env["graph"])
+            node = bindings.collector_closer_nodes["stitch"]
+            factory = RecorderFactory(db)
+            restore = factory.barrier_restore
+            settlement = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+            losses, groups = group_losses_table.c, group_records_table.c
+            with db.connection() as conn:
+                run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+                lost = conn.execute(select(losses.group_id).where(losses.closer_name == "stitch").distinct()).scalars().all()
+                released = conn.execute(select(groups.closes_group_id).where(groups.closes_group_id.is_not(None))).scalars().all()
+                assert len(lost) == len(released) == size // 2
+                assert set(lost).isdisjoint(released)
+                opener = conn.execute(select(groups.opener_token_id).where(groups.group_id == lost[0])).scalar_one()
+            with _capture_sqlite_reads(db) as reads:
+                assert not settlement.has_owed_group_failure(run_id=run_id, bindings=bindings, restore=restore)
+                assert not restore.has_collector_activity(run_id=run_id, group_id=lost[0], node_id=node, opener_token_id=opener)
+            page, point = reads
+            with closing(sqlite3.connect(root / "audit.db")) as snapshot:
+                return _replay_sqlite_read(snapshot, page)[1], _replay_sqlite_read(snapshot, point)[1]
+        finally:
+            db.close()
+
+    small, large = measure(8), measure(48)
+    # Allow plan and bytecode variation but no repeated run-wide miss.
+    assert large[0] <= 2 * 6 * small[0], (small, large)
+    assert large[1] <= 2 * small[1], (small, large)
 
 
 @pytest.mark.parametrize("history", ["partial-release", "empty-verdict"])
@@ -1824,23 +1876,156 @@ def test_an_inner_group_that_merged_does_not_vouch_for_its_enclosing_member(tmp_
     assert f"group {group!r} member 'outer_a'" in check.reason
 
 
-def test_a_collector_that_merges_what_it_has_does_not_fail_when_every_member_is_lost(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A best_effort collector closes without a failure when every member is lost, so it never vouches for outer_a."""
-    shape = "collector-in-coalesce-best-effort-scope-losing-all"
-    settings = _nested_scope(late_sibling=False) + _OUTER_COALESCE_OVER_SCOPE
+def _install_best_effort_scope(monkeypatch: pytest.MonkeyPatch, *, late_sibling: bool, loses: Loses) -> str:
+    shape = "best-effort-collector-in-coalesce"
+    settings = _nested_scope(late_sibling=late_sibling) + _OUTER_COALESCE_OVER_SCOPE
     settings = settings.replace(_INNER_SCOPE_DECLARED, _INNER_SCOPE_DECLARED.replace("require_all", "best_effort"))
-    monkeypatch.setitem(_SHAPES, shape, (settings, _both_collector_items))
-    monkeypatch.setattr(ValueTransform, "process", _lose(_both_collector_items, ValueTransform.process))
+    monkeypatch.setitem(_SHAPES, shape, (settings, loses))
+    monkeypatch.setattr(ValueTransform, "process", _lose(loses, ValueTransform.process))
+    return shape
+
+
+@pytest.mark.parametrize("lost", [1, 2])
+def test_best_effort_collector_releases_the_survivor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost: int) -> None:
+    shape = _install_best_effort_scope(monkeypatch, late_sibling=False, loses=_loses_item(lost))
     env = _build(tmp_path, shape)
-    with pytest.raises(OrchestrationInvariantError, match="never settled"):
+    try:
         _run(env, threading.Event())
+        assert _status(env) == "completed_with_failures"
+        assert _undecided_tokens(env) == []
+        (written,) = (tmp_path / "out.jsonl").read_text().splitlines()
+        assert json.loads(written)["outer_a"]["sum"] == (3 - lost) * 10
+        with env["db"].connection() as conn:
+            assert conn.execute(select(group_losses_table.c.closer_name)).scalars().all() == ["stitch"]
+            assert conn.execute(select(collector_group_failures_table)).first() is None
+    finally:
+        env["db"].close()
 
-    check = _entry_check(env)
 
-    assert check.cause is ResumeRefusalCause.GROUP_UNSATISFIABLE
-    assert "member 'outer_a' at closer 'merge_outer'" in check.reason
+def _assert_best_effort_outer_loss(env: dict[str, Any], root: Path, shape: str, *, late_sibling: bool) -> None:
+    assert _status(env) == "completed_with_failures"
+    assert _undecided_tokens(env) == []
+    stitch = group_binding_view_from_graph(env["graph"]).collector_closer_nodes["stitch"]
+    with env["db"].connection() as conn:
+        run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+        terminal = conn.execute(select(token_outcomes_table.c.token_id).where(token_outcomes_table.c.completed == 1)).scalars().all()
+        assert len(terminal) == len(set(terminal))
+        assert conn.execute(select(collector_group_failures_table)).first() is None
+        losses = conn.execute(select(group_losses_table)).all()
+        assert all(loss.adopted_epoch is not None for loss in losses)
+        assert Counter((loss.closer_name, loss.reason) for loss in losses) == {
+            ("stitch", "quarantined"): 2,
+            ("merge_outer", "all_members_lost"): 1,
+        }
+        (inner,) = {loss.group_id for loss in losses if loss.closer_name == "stitch"}
+        (outer,) = (loss for loss in losses if loss.closer_name == "merge_outer")
+        assert outer.member_key == "outer_a"
+        opener = conn.execute(select(group_records_table.c.opener_token_id).where(group_records_table.c.group_id == inner)).scalar_one()
+        assert outer.token_id == opener
+        # A collector flush attempt would leave a node state on the opener.
+        attempts = select(node_states_table).where(node_states_table.c.token_id == opener, node_states_table.c.node_id == stitch)
+        assert conn.execute(attempts).first() is None
+    assert _failed_groups(env, run_id) == ()
+    # A sibling that arrives after the require_all failure records the straggler disposition.
+    cause = ("scope_group_failed", ()) if late_sibling else ("branch_lost:outer_a", ("outer_b",))
+    assert _record(env, root, shape)[-1] == ((cause, 1),)
+
+
+@pytest.mark.parametrize("late_sibling", [False, True], ids=["prompt", "late"])
+def test_best_effort_collector_losing_every_item_settles_only_its_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_sibling: bool
+) -> None:
+    shape = _install_best_effort_scope(monkeypatch, late_sibling=late_sibling, loses=_both_collector_items)
+    env = _build(tmp_path, shape, docs=_TWO_DOCS)
+    try:
+        _run(env, threading.Event())
+        _assert_best_effort_outer_loss(env, tmp_path, shape, late_sibling=late_sibling)
+        (written,) = (tmp_path / "out.jsonl").read_text().splitlines()
+        row = json.loads(written)
+        assert row["outer_a"]["sum"] == 70
+        assert row["outer_b"]["sum"] == 190 if late_sibling else row["outer_b"]["id"] == 2
+    finally:
+        env["db"].close()
+
+
+@pytest.mark.parametrize("cut", ["before-first", "after-first", "before-final", "after-final", "staged", "outer-adopted"])
+def test_best_effort_collector_recovers_enclosing_loss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: str) -> None:
+    _recover_best_effort_collector(tmp_path, monkeypatch, cut, database_url=None)
+
+
+@pytest.mark.testcontainer
+def test_postgres_recovers_best_effort_collector_after_final_adoption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with postgres_test_target(driver="psycopg") as url:
+        _recover_best_effort_collector(tmp_path, monkeypatch, "after-final", database_url=url)
+
+
+def _recover_best_effort_collector(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: str, *, database_url: str | None) -> None:
+    late_sibling = cut == "staged"
+    shape = _install_best_effort_scope(monkeypatch, late_sibling=late_sibling, loses=_both_collector_items)
+    adopt = TokenSchedulerRepository.adopt_group_losses
+    stage = TokenSchedulerRepository.stage_escalation_loss
+
+    def cut_at_adoption(scheduler: TokenSchedulerRepository, *, loss_ids: Sequence[str], coordination_token: CoordinationToken) -> int:
+        losses = scheduler.list_group_losses(run_id=coordination_token.run_id, closer_names=frozenset({"stitch", "merge_outer"}))
+        (loss,) = (item for item in losses if item.loss_id in loss_ids)
+        point = "first" if len(losses) == 1 else "final"
+        if loss.closer_name == "stitch" and cut == f"before-{point}":
+            raise _ProcessFault(cut)
+        marked = adopt(scheduler, loss_ids=loss_ids, coordination_token=coordination_token)
+        if cut == ("outer-adopted" if loss.closer_name == "merge_outer" else f"after-{point}"):
+            raise _ProcessFault(cut)
+        return marked
+
+    def cut_after_stage(scheduler: TokenSchedulerRepository, **kwargs: Any) -> bool:
+        assert stage(scheduler, **kwargs)
+        raise _ProcessFault(cut)
+
+    env = _build(tmp_path, shape, database_url=database_url)
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(TokenSchedulerRepository, "adopt_group_losses", cut_at_adoption)
+            if cut == "staged":
+                fault.setattr(TokenSchedulerRepository, "stage_escalation_loss", cut_after_stage)
+            with pytest.raises(_ProcessFault, match=cut):
+                _run(env, threading.Event())
+        assert _status(env) == "failed"
+        with env["db"].connection() as conn:
+            losses = conn.execute(select(group_losses_table)).all()
+            children = [loss for loss in losses if loss.closer_name == "stitch"]
+            assert len(children) == (1 if cut.endswith("first") else 2)
+            assert sum(loss.adopted_epoch is None for loss in children) == int(cut.startswith("before"))
+            assert [loss.adopted_epoch is not None for loss in losses if loss.closer_name == "merge_outer"] == (
+                [cut == "outer-adopted"] if cut in {"staged", "outer-adopted"} else []
+            )
+    finally:
+        env["db"].close()
+
+    fresh = _build(tmp_path, shape, purpose=SinkEffectExecutionPurpose.RESUME, database_url=database_url)
+    try:
+        assert _resume(fresh) is None
+        _assert_best_effort_outer_loss(fresh, tmp_path, shape, late_sibling=late_sibling)
+    finally:
+        fresh["db"].close()
+
+
+def test_best_effort_collector_does_not_redeliver_a_settled_loss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shape = _install_best_effort_scope(monkeypatch, late_sibling=False, loses=_both_collector_items)
+    root = tmp_path / "cut"
+    env = _cut_at_last_read(tmp_path, shape)
+    try:
+        before = _record(env, root, shape)
+        assert before[-1] == ((("branch_lost:outer_a", ("outer_b",)), 1),)
+        assert _undecided_tokens(env) == []
+    finally:
+        env["db"].close()
+
+    fresh = _build(root, shape, purpose=SinkEffectExecutionPurpose.RESUME)
+    try:
+        assert _resume(fresh) is None
+        _assert_best_effort_outer_loss(fresh, root, shape, late_sibling=False)
+        assert _record(fresh, root, shape)[1:] == before[1:]
+    finally:
+        fresh["db"].close()
 
 
 @pytest.mark.parametrize(

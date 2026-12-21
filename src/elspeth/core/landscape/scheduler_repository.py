@@ -38,6 +38,7 @@ from elspeth.contracts.scheduler import (
     BatchMembershipSpec,
     BlockedPendingSinkHandoff,
     BufferedOutcomeSpec,
+    FollowerResultFact,
     GroupLossSpec,
     SchedulerEventType,
     SourceIngestSpec,
@@ -426,9 +427,11 @@ class TokenSchedulerRepository:
         work_item_id: str,
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> TokenWorkItem:
         """Mark a leased work item terminal."""
         return self.dispositions.mark_terminal(
+            follower_result=follower_result,
             member_token=member_token,
             work_item_id=work_item_id,
             expected_lease_owner=expected_lease_owner,
@@ -443,9 +446,11 @@ class TokenSchedulerRepository:
         emitted_ready: Sequence[BarrierEmission],
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> tuple[TokenWorkItem, tuple[TokenWorkItem, ...]]:
         """Atomically enqueue child continuations and terminalize their parent."""
         return self.dispositions.mark_terminal_with_ready_children(
+            follower_result=follower_result,
             member_token=member_token,
             work_item_id=work_item_id,
             emitted_ready=emitted_ready,
@@ -460,9 +465,11 @@ class TokenSchedulerRepository:
         work_item_id: str,
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> TokenWorkItem:
         """Mark a leased work item failed after retries are exhausted."""
         return self.dispositions.mark_failed(
+            follower_result=follower_result,
             member_token=member_token,
             work_item_id=work_item_id,
             expected_lease_owner=expected_lease_owner,
@@ -477,9 +484,11 @@ class TokenSchedulerRepository:
         emitted_ready: Sequence[BarrierEmission],
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> tuple[TokenWorkItem, tuple[TokenWorkItem, ...]]:
         """Atomically enqueue child continuations and fail their parent."""
         return self.dispositions.mark_failed_with_ready_children(
+            follower_result=follower_result,
             member_token=member_token,
             work_item_id=work_item_id,
             emitted_ready=emitted_ready,

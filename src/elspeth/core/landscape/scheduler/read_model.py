@@ -8,13 +8,211 @@ events. Extracted from ``TokenSchedulerRepository``
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from itertools import groupby
+from operator import itemgetter
+from types import MappingProxyType
 
-from sqlalchemy import ColumnElement, and_, func, or_, select
+from sqlalchemy import ColumnElement, and_, case, func, or_, select
+from sqlalchemy.engine import RowMapping
 
-from elspeth.contracts.scheduler import TokenWorkStatus
+from elspeth.contracts.enums import TerminalOutcome
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.scheduler import FOLLOWER_RESULT_PAIRS, FollowerResultFact, SchedulerEventType, TokenWorkStatus
+from elspeth.core.canonical import canonical_json
+from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
-from elspeth.core.landscape.schema import token_work_items_table
+from elspeth.core.landscape.scheduler.work_items import work_item_id
+from elspeth.core.landscape.schema import (
+    pending_sink_bundle_clause,
+    run_workers_table,
+    scheduler_events_table,
+    token_outcomes_table,
+    token_work_items_table,
+)
+
+# Only exact canonical encodings written by a follower are admissible.
+# The vocabulary is fixed. Build it once for all runs and retry snapshots.
+_FOLLOWER_FACTS = tuple(FollowerResultFact(outcome, path) for outcome, path in FOLLOWER_RESULT_PAIRS)
+_FOLLOWER_BY_CONTEXT = MappingProxyType({canonical_json(fact.event_context()): fact for fact in _FOLLOWER_FACTS})
+
+
+def _sink_handoff(park: RowMapping, suffix: Sequence[RowMapping]) -> bool:
+    """Follow a parked item through optional leader claim and durable sink completion.
+
+    A leader may deliver its own park directly. A follower's park first
+    changes hands through CLAIM_PENDING_SINK. Each new owner must have its
+    own registration in this run, including a replacement leader.
+    """
+    owner = park["to_lease_owner"]
+    if (
+        park["to_status"] != TokenWorkStatus.PENDING_SINK
+        or not owner
+        or owner != park["registered_worker"]
+        or park["registered_role"] not in ("leader", "follower")
+        or park["to_lease_expires_at"] is not None
+        or not park["complete_bundle"]
+    ):
+        return False
+    if not suffix:
+        return park["status"] == TokenWorkStatus.PENDING_SINK and park["lease_owner"] == owner and park["lease_expires_at"] is None
+
+    delivery = park
+    if suffix[0]["event_type"] == SchedulerEventType.CLAIM_PENDING_SINK:
+        delivery = suffix[0]
+        if (
+            delivery["from_status"] != TokenWorkStatus.PENDING_SINK
+            or delivery["from_lease_owner"] != owner
+            or delivery["from_lease_expires_at"] is not None
+            or delivery["to_status"] != TokenWorkStatus.LEASED
+            or not delivery["to_lease_owner"]
+            or delivery["to_lease_owner"] != delivery["registered_worker"]
+            or delivery["caller_owner"] != delivery["to_lease_owner"]
+            or delivery["registered_role"] != "leader"
+            or delivery["to_lease_expires_at"] is None
+        ):
+            return False
+        owner = delivery["to_lease_owner"]
+        suffix = suffix[1:]
+        if not suffix:
+            return (
+                delivery["status"] == TokenWorkStatus.LEASED
+                and delivery["lease_owner"] == owner
+                and delivery["lease_expires_at"] is not None
+            )
+
+    if len(suffix) != 1 or delivery["registered_role"] != "leader":
+        return False
+    terminal = suffix[0]
+    return (
+        terminal["event_type"] == SchedulerEventType.MARK_PENDING_SINK_TERMINAL
+        and terminal["from_status"] == delivery["to_status"]
+        and terminal["from_lease_owner"] == terminal["caller_owner"] == owner
+        and (terminal["from_lease_expires_at"] is None) == (delivery["to_lease_expires_at"] is None)
+        and terminal["to_status"] == terminal["status"] == TokenWorkStatus.TERMINAL
+        and terminal["to_lease_owner"] is None
+        and terminal["lease_owner"] is None
+        and terminal["to_lease_expires_at"] is None
+        and terminal["lease_expires_at"] is None
+        and bool(terminal["decided_sink"])
+    )
+
+
+def _peer_handoff(history: Sequence[RowMapping], caller_owner: str, expected: tuple[str, str, str | None]) -> bool:
+    """Follow the peer's original claim through any leader-fenced retry to its current disposition."""
+    initial = history[0]
+    if initial["to_lease_owner"] == caller_owner or (initial["token_id"], initial["row_id"], initial["node_id"]) != expected:
+        return False
+    current_id = initial["pending_id"]
+    attempt = initial["to_attempt"]
+    if current_id != work_item_id(initial["run_id"], expected[0], expected[2], attempt):
+        return False
+    offset = 0
+    while True:
+        claim = history[offset]
+        peer = claim["to_lease_owner"]
+        if (
+            not peer
+            or peer != claim["registered_worker"]
+            or claim["event_work"] != current_id
+            or claim["event_type"] != SchedulerEventType.CLAIM_READY
+            or claim["from_status"] != TokenWorkStatus.READY
+            or claim["to_status"] != TokenWorkStatus.LEASED
+            or claim["from_lease_owner"] is not None
+            or claim["caller_owner"] != peer
+            or claim["from_attempt"] != attempt
+            or claim["to_attempt"] != attempt
+        ):
+            return False
+        if current_id == claim["work_item_id"]:
+            break
+        # The original producer can still hold the old ID when the leader
+        # reaps a peer and even finishes processing the retry itself.
+        if offset + 2 >= len(history):
+            return False
+        recovery = history[offset + 1]
+        successor = work_item_id(claim["run_id"], expected[0], expected[2], attempt + 1)
+        if (
+            recovery["event_type"] != SchedulerEventType.RECOVER_EXPIRED_LEASE
+            or recovery["event_work"] != successor
+            or recovery["context_json"] != canonical_json({"previous_work_item_id": current_id})
+            or recovery["from_status"] != TokenWorkStatus.LEASED
+            or recovery["to_status"] != TokenWorkStatus.READY
+            or recovery["from_lease_owner"] != peer
+            or recovery["to_lease_owner"] is not None
+            or recovery["to_lease_expires_at"] is not None
+            or recovery["caller_owner"] == peer
+            or recovery["registered_role"] != "leader"
+            or recovery["from_attempt"] != attempt
+            or recovery["to_attempt"] != attempt + 1
+        ):
+            return False
+        current_id = successor
+        attempt += 1
+        offset += 2
+    return _claim_disposition(history[offset:], caller_owner)
+
+
+def _claim_disposition(history: Sequence[RowMapping], caller_owner: str) -> bool:
+    """Check the final claim against its live lease or the disposition it committed."""
+    claim = history[0]
+    if any(
+        event["event_work"] != claim["work_item_id"] or event["from_attempt"] != claim["attempt"] or event["to_attempt"] != claim["attempt"]
+        for event in history
+    ):
+        return False
+    peer = claim["to_lease_owner"]
+    status = claim["status"]
+    owner = claim["lease_owner"]
+    if len(history) == 1:
+        return status == TokenWorkStatus.LEASED and owner == peer and owner != caller_owner and claim["pending_sink_name"] is None
+    disposition = history[1]
+    if (
+        disposition["from_status"] != TokenWorkStatus.LEASED
+        or disposition["from_lease_owner"] != peer
+        or disposition["caller_owner"] != peer
+    ):
+        return False
+    if disposition["event_type"] == SchedulerEventType.MARK_PENDING_SINK:
+        return disposition["to_lease_owner"] == peer and _sink_handoff(disposition, history[2:])
+    if len(history) >= 3:
+        release = history[2]
+        if (
+            disposition["event_type"] != SchedulerEventType.MARK_BLOCKED
+            or disposition["to_status"] != TokenWorkStatus.BLOCKED
+            or disposition["to_lease_owner"] is not None
+            or release["from_status"] != TokenWorkStatus.BLOCKED
+            or release["from_lease_owner"] is not None
+            or release["caller_owner"] is not None
+            or disposition["to_lease_expires_at"] is not None
+            or release["from_lease_expires_at"] is not None
+        ):
+            return False
+        if release["event_type"] == SchedulerEventType.MARK_BLOCKED_BARRIER_TERMINAL:
+            return (
+                len(history) == 3
+                and release["to_status"] == status == TokenWorkStatus.TERMINAL
+                and release["to_lease_owner"] is None
+                and owner is None
+            )
+        # A passthrough flush parks this same work item under the leader.
+        # Its original producer may itself be a follower awaiting handoff.
+        return (
+            release["event_type"] == SchedulerEventType.MARK_PENDING_SINK
+            and release["registered_role"] == "leader"
+            and bool(claim["barrier_key"])
+            and _sink_handoff(release, history[3:])
+        )
+    if len(history) != 2 or disposition["to_status"] != status or disposition["to_lease_owner"] != owner:
+        return False
+    kind = disposition["event_type"]
+    if owner is not None:
+        return False
+    if status == TokenWorkStatus.BLOCKED:
+        return kind == SchedulerEventType.MARK_BLOCKED and (claim["queue_key"] is not None or claim["barrier_key"] is not None)
+    if status == TokenWorkStatus.FAILED:
+        return kind == SchedulerEventType.MARK_FAILED and bool(claim["decided_failure"])
+    return (status, kind) == (TokenWorkStatus.TERMINAL, SchedulerEventType.MARK_TERMINAL)
 
 
 def unresolved_work_predicate() -> ColumnElement[bool]:
@@ -69,6 +267,224 @@ class SchedulerReadModel:
     def __init__(self, engine: Tier1Engine) -> None:
         self._engine = engine
 
+    def follower_results(self, *, run_id: str) -> Iterator[FollowerResultFact]:
+        """Return committed sinkless follower results across all attempts.
+
+        The disposition carries what the follower actually returned. Its
+        prior claim proves ownership. A completed token outcome is independent
+        evidence to check, never the source of an increment. Leader-handled
+        sinks and barrier holds use different transition types.
+        """
+        events = scheduler_events_table
+        e = events.c
+        claims = events.alias("follower_claim")
+        c = claims.c
+        retries = events.alias("follower_requeue")
+        r = retries.c
+        leaders = run_workers_table.alias("requeue_leader")
+        workers = run_workers_table.c
+        outcomes = token_outcomes_table.c
+        query = (
+            select(
+                e.seq,
+                e.token_id,
+                e.node_id,
+                e.work_item_id,
+                e.to_attempt,
+                e.event_type,
+                e.to_status,
+                e.context_json,
+                workers.role,
+                c.token_id.label("claim_token"),
+                r.work_item_id.label("retry_id"),
+                r.context_json.label("retry_context"),
+                leaders.c.role.label("retry_role"),
+                outcomes.outcome,
+                outcomes.path,
+            )
+            .select_from(events)
+            .outerjoin(run_workers_table, and_(workers.run_id == e.run_id, workers.worker_id == e.from_lease_owner))
+            .outerjoin(
+                claims,
+                and_(
+                    c.run_id == e.run_id,
+                    # One work ID names exactly one attempt. Check its token
+                    # below so the join cannot scan every prior token event.
+                    c.work_item_id == e.work_item_id,
+                    c.node_id.is_not_distinct_from(e.node_id),
+                    c.seq < e.seq,
+                    c.event_type == SchedulerEventType.CLAIM_READY.value,
+                    c.from_status == TokenWorkStatus.READY.value,
+                    c.from_lease_owner.is_(None),
+                    c.to_status == TokenWorkStatus.LEASED.value,
+                    c.to_lease_owner == e.from_lease_owner,
+                    c.caller_owner == e.caller_owner,
+                    e.caller_owner == e.from_lease_owner,
+                    e.from_status == TokenWorkStatus.LEASED.value,
+                    e.to_lease_owner.is_(None),
+                    c.from_attempt == c.to_attempt,
+                    c.to_attempt == e.from_attempt,
+                    e.from_attempt == e.to_attempt,
+                ),
+            )
+            .outerjoin(
+                token_outcomes_table,
+                and_(outcomes.run_id == e.run_id, outcomes.token_id == e.token_id, outcomes.completed == 1),
+            )
+            .outerjoin(
+                retries,
+                and_(
+                    e.event_type == SchedulerEventType.MARK_FAILED.value,
+                    e.context_json == "{}",
+                    r.run_id == e.run_id,
+                    r.token_id == e.token_id,
+                    r.node_id.is_not_distinct_from(e.node_id),
+                    r.seq > e.seq,
+                    r.event_type == SchedulerEventType.RESUME_REQUEUE_FAILED.value,
+                    r.from_status == TokenWorkStatus.FAILED.value,
+                    r.to_status == TokenWorkStatus.READY.value,
+                    r.from_attempt == e.to_attempt,
+                    r.to_attempt == e.to_attempt + 1,
+                    r.from_lease_owner.is_(None),
+                    r.to_lease_owner.is_(None),
+                    r.from_lease_expires_at.is_(None),
+                    r.to_lease_expires_at.is_(None),
+                ),
+            )
+            .outerjoin(leaders, and_(leaders.c.run_id == r.run_id, leaders.c.worker_id == r.caller_owner))
+            .where(
+                e.run_id == run_id,
+                e.event_type.in_((SchedulerEventType.MARK_FAILED.value, SchedulerEventType.MARK_TERMINAL.value)),
+                or_(workers.role == "follower", e.context_json != "{}"),
+            )
+            .order_by(e.token_id, e.seq)
+            .execution_options(yield_per=256)
+        )
+        previous = None
+        previous_seq = None
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn, conn.execute(query) as rows:
+            for row in rows:
+                if row.role != "follower" or row.claim_token != row.token_id or row.seq == previous_seq or row.token_id == previous:
+                    raise AuditIntegrityError(f"Unproven follower disposition for token {row.token_id!r} in run {run_id!r}.")
+                previous_seq = row.seq
+                if row.context_json == "{}" and row.event_type == SchedulerEventType.MARK_FAILED:
+                    # An exception decided nothing. A later outcome belongs to
+                    # a different attempt only after a proven leader requeue.
+                    if row.to_status != TokenWorkStatus.FAILED:
+                        raise AuditIntegrityError(f"Inconsistent follower failure for token {row.token_id!r} in run {run_id!r}.")
+                    if row.outcome is None and row.retry_id is None:
+                        continue
+                    if (
+                        row.retry_role != "leader"
+                        or row.work_item_id != work_item_id(run_id, row.token_id, row.node_id, row.to_attempt)
+                        or row.retry_context != canonical_json({"previous_work_item_id": row.work_item_id})
+                        or row.retry_id != work_item_id(run_id, row.token_id, row.node_id, row.to_attempt + 1)
+                    ):
+                        raise AuditIntegrityError(f"Unproven follower retry for token {row.token_id!r} in run {run_id!r}.")
+                    continue
+                if row.context_json not in _FOLLOWER_BY_CONTEXT:
+                    raise AuditIntegrityError(f"Unproven follower disposition for token {row.token_id!r} in run {run_id!r}.")
+                fact = _FOLLOWER_BY_CONTEXT[row.context_json]
+                expected = (
+                    (SchedulerEventType.MARK_FAILED, TokenWorkStatus.FAILED)
+                    if fact.outcome is TerminalOutcome.FAILURE
+                    else (SchedulerEventType.MARK_TERMINAL, TokenWorkStatus.TERMINAL)
+                )
+                if (row.event_type, row.to_status) != expected or (row.outcome, row.path) != (fact.outcome, fact.path):
+                    raise AuditIntegrityError(f"Inconsistent follower result for token {row.token_id!r} in run {run_id!r}.")
+                previous = row.token_id
+                yield fact
+
+    def can_relinquish_pending(self, *, run_id: str, caller_owner: str, pending: Mapping[str, tuple[str, str, str | None]]) -> bool:
+        """Prove peer custody for every work ID and its (token, row, node) identity.
+
+        A disposition clears the lease on BLOCKED, TERMINAL and FAILED. Read
+        each item's events, current state and failure evidence in one statement
+        so a concurrently finishing peer cannot split the observation.
+        """
+        if not pending or not caller_owner:
+            return False
+        w = token_work_items_table.c
+        e = scheduler_events_table.c
+        workers = run_workers_table.c
+        outcomes = token_outcomes_table.c
+        start = scheduler_events_table.alias("pending_claim")
+        origin = start.c
+        registered = case((e.event_type == SchedulerEventType.RECOVER_EXPIRED_LEASE.value, e.caller_owner), else_=e.to_lease_owner)
+        completed = select(outcomes.outcome_id).where(
+            outcomes.run_id == w.run_id,
+            outcomes.token_id == w.token_id,
+            outcomes.completed == 1,
+        )
+        query = (
+            select(
+                origin.work_item_id.label("pending_id"),
+                w.run_id,
+                w.work_item_id,
+                w.token_id,
+                w.row_id,
+                w.node_id,
+                w.attempt,
+                w.status,
+                w.lease_owner,
+                w.lease_expires_at,
+                w.queue_key,
+                w.barrier_key,
+                w.pending_sink_name,
+                e.work_item_id.label("event_work"),
+                e.context_json,
+                e.event_type,
+                e.from_status,
+                e.to_status,
+                e.from_attempt,
+                e.to_attempt,
+                e.from_lease_owner,
+                e.to_lease_owner,
+                e.from_lease_expires_at,
+                e.to_lease_expires_at,
+                e.caller_owner,
+                workers.worker_id.label("registered_worker"),
+                workers.role.label("registered_role"),
+                completed.where(outcomes.outcome == TerminalOutcome.FAILURE.value).exists().label("decided_failure"),
+                completed.exists().label("decided_sink"),
+                pending_sink_bundle_clause().label("complete_bundle"),
+            )
+            .select_from(start)
+            .join(
+                token_work_items_table,
+                and_(w.run_id == origin.run_id, w.token_id == origin.token_id, w.node_id.is_not_distinct_from(origin.node_id)),
+            )
+            .join(
+                scheduler_events_table,
+                and_(
+                    e.run_id == origin.run_id,
+                    e.token_id == origin.token_id,
+                    e.node_id.is_not_distinct_from(origin.node_id),
+                    e.seq >= origin.seq,
+                ),
+            )
+            .outerjoin(run_workers_table, and_(workers.run_id == w.run_id, workers.worker_id == registered))
+            .where(
+                origin.run_id == run_id,
+                origin.event_type == SchedulerEventType.CLAIM_READY.value,
+                # A failed heartbeat observes the work after recovery without
+                # changing it. Its old owner may notice after the retry ends.
+                e.event_type != SchedulerEventType.LEASE_LOST.value,
+            )
+            .order_by(origin.work_item_id, e.seq)
+        )
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            for chunk in bind_budget_chunks(sorted(pending)):
+                rows = conn.execute(query.where(origin.work_item_id.in_(chunk))).mappings()
+                seen = 0
+                for item_id, history in groupby(rows, itemgetter("pending_id")):
+                    if not _peer_handoff(tuple(history), caller_owner, pending[item_id]):
+                        return False
+                    seen += 1
+                if seen != len(chunk):
+                    return False
+        return True
+
     def count_ready_in_set(self, *, run_id: str, work_item_ids: Sequence[str]) -> int:
         """Count how many of the given work item IDs are in READY status.
 
@@ -105,16 +521,9 @@ class SchedulerReadModel:
     def count_failed_in_set(self, *, run_id: str, work_item_ids: Sequence[str]) -> int:
         """Count how many of the given work item IDs are in FAILED status.
 
-        Companion to :meth:`count_ready_in_set` for the ADR-030 M1 relinquish
-        discriminator. FAILED is absent from the run-level backstop
-        (:meth:`count_active_work` → ``has_unresolved_scheduler_work``) and from
-        ``complete_run``'s residual-work arm (both cover READY/LEASED/BLOCKED/
-        PENDING_SINK); ``complete_run``'s second arm refuses a success only over a
-        FAILED item whose token has no outcome. The leader uses this verb to
-        REFUSE to relinquish whenever ANY pending row is FAILED — keeping every
-        self-FAILED stray loud at the drain, whatever its outcome. Scoped to
-        ``run_id`` like every sibling verb; chunked for
-        ``SQLITE_MAX_VARIABLE_NUMBER``. An empty input returns 0.
+        This status count includes both decided row failures and failed
+        claims awaiting resume. Use :meth:`can_relinquish_pending` to
+        distinguish them when releasing in-memory continuations.
         """
         if not work_item_ids:
             return 0
@@ -143,21 +552,9 @@ class SchedulerReadModel:
     ) -> bool:
         """Return True if any non-terminal row is owned by a DIFFERENT worker.
 
-        ADR-030 M1 relinquish discriminator, arm (3): proves a PEER (some
-        ``lease_owner`` other than ``caller_owner``) is/was carrying work on this
-        run. A row counts if it is LEASED or PENDING_SINK with a non-empty
-        ``lease_owner`` that differs from ``caller_owner``. PENDING_SINK is
-        included deliberately: ``mark_pending_sink`` KEEPS the claimant's
-        ``lease_owner`` (unlike mark_terminal/mark_failed/mark_blocked, which NULL
-        it), so a follower that has already parked all its claims as PENDING_SINK
-        and dropped its active LEASES is STILL detectable here — the in-claim drain
-        must see that the work was legitimately taken by a peer even after the
-        peer's leases lapse. An N=1 leader's own rows carry the leader's owner (and
-        BLOCKED rows carry no owner), so this returns False for a solo leader,
-        keeping its self-stranded continuations loud. Scoped to ``run_id`` like
-        every sibling verb. When ``work_item_ids`` is supplied, only those
-        exact continuations can establish peer authority; unrelated peer work
-        elsewhere in the run cannot authorize RM-05 relinquishment.
+        This observes current LEASED and PENDING_SINK owners only. It
+        cannot establish a previous peer handoff after a disposition clears
+        the owner. Use :meth:`can_relinquish_pending` for that decision.
         """
         if work_item_ids is not None and not work_item_ids:
             return False
@@ -321,3 +718,21 @@ class SchedulerReadModel:
         return tuple(
             f"status={status}, queue={queue_key}, barrier={barrier_key}, count={count}" for status, queue_key, barrier_key, count in rows
         )
+
+    def peer_producer_owners(self, *, run_id: str, caller_owner: str) -> tuple[str, ...]:
+        """Owners still able to publish work, including expired but unreaped claims.
+
+        A live member may revive an expired item within its stall budget.
+        Maintenance decides when ownership ends. Sink claims cannot publish
+        producer work and are handled separately after the leader writes.
+        """
+        work = token_work_items_table.c
+        query = (
+            select(work.lease_owner)
+            .distinct()
+            .where(work.run_id == run_id, work.status == TokenWorkStatus.LEASED.value)
+            .where(work.pending_sink_name.is_(None), work.lease_owner != caller_owner)
+            .order_by(work.lease_owner)
+        )
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            return tuple(conn.execute(query).scalars())

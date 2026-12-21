@@ -654,18 +654,21 @@ def group_binding_view_from_bindings(bindings: Iterable[GroupBinding], *, region
             collector_closer_nodes[binding.closer_name] = str(binding.closer_node_id)
             if binding.policy == "require_all":
                 require_all_collectors.add(binding.closer_name)
-    enclosing_fork_closers = None
+    enclosing_fork_closers: dict[str, str] | None = None
+    enclosing_expand_closers: dict[str, str] | None = None
     if regions is not None:
         enclosing_by_node = {
             node: region.binding for region in sorted(regions, key=lambda region: region.depth) for node in region.member_node_ids
         }
-        enclosing_fork_closers = {
-            region.binding.closer_name: enclosing.closer_name
-            for region in regions
-            if region.binding.closer_kind in (CloserKind.COALESCE, CloserKind.COLLECTOR)
-            and (enclosing := enclosing_by_node.get(region.binding.opener_node_id)) is not None
-            and enclosing.kind is FrameKind.FORK
-        }
+        enclosing_fork_closers = {}
+        enclosing_expand_closers = {}
+        for region in regions:
+            if region.binding.closer_kind not in (CloserKind.COALESCE, CloserKind.COLLECTOR):
+                continue
+            enclosing = enclosing_by_node.get(region.binding.opener_node_id)
+            if enclosing is not None:
+                parents = enclosing_fork_closers if enclosing.kind is FrameKind.FORK else enclosing_expand_closers
+                parents[region.binding.closer_name] = enclosing.closer_name
     return GroupBindingView(
         fork_branch_closers=fork_branch_closers,
         fork_branch_rosters=fork_branch_rosters,
@@ -674,6 +677,7 @@ def group_binding_view_from_bindings(bindings: Iterable[GroupBinding], *, region
         collector_closer_nodes=collector_closer_nodes,
         require_all_collectors=frozenset(require_all_collectors),
         enclosing_fork_closers=enclosing_fork_closers,
+        enclosing_expand_closers=enclosing_expand_closers,
     )
 
 

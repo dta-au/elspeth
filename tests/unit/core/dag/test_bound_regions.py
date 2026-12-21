@@ -185,6 +185,8 @@ class _BoundRegionCollectorPlugin:
     on_success: str | None = None
     creates_tokens = False
     is_batch_aware = True
+    flush_emits_one_row_per_buffered_row = False
+    flush_may_emit_multiple_rows = False
     declared_output_fields: ClassVar[frozenset[str]] = frozenset()
     declared_input_fields: ClassVar[frozenset[str]] = frozenset()
     declared_string_input_fields: ClassVar[frozenset[str]] = frozenset()

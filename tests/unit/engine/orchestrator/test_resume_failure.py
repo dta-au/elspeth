@@ -1029,6 +1029,7 @@ class TestResumeFinalizesAsFailed:
         processor = _mock_processor()
         processor.run_id = "run-with-blocked-work"
         processor.has_scheduled_work.return_value = True
+        processor.count_unquiesced_scheduler_work.return_value = 0  # BLOCKED only, no READY or leased producers.
         processor.has_unresolved_scheduler_work.return_value = True
         processor.drain_scheduled_work.return_value = []
         processor.summarize_unresolved_scheduler_work.return_value = ("BLOCKED count=1 node=join-results",)
@@ -1150,6 +1151,8 @@ class TestResumeFinalizesAsFailed:
         )
         processor = _mock_processor()
         processor.run_id = "run-resume-clean-boundary"
+        processor.has_peer_active_leases.return_value = False
+        processor.has_scheduled_work.return_value = False
         artifacts = SimpleNamespace(
             source_id_map={"source": NodeID("source")},
             edge_map={},

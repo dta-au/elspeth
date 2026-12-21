@@ -114,11 +114,15 @@ def test_an_intake_release_advances_both_continuations_in_one_drain() -> None:
 
     results = processor.run_barrier_intake(ctx)
 
-    # Both continuations crossed the transform and are held at the second aggregation.
-    assert sorted((result.token.token_id, result.outcome, result.path) for result in results) == [
-        ("tok-1", None, TerminalPath.BUFFERED),
-        ("tok-2", None, TerminalPath.BUFFERED),
+    # Each token is accepted once at each aggregation. Only the second
+    # acceptance carries the intervening transform's output.
+    assert sorted((r.token.token_id, "tagged" in r.final_data, r.outcome, r.path) for r in results) == [
+        ("tok-1", False, None, TerminalPath.BUFFERED),
+        ("tok-1", True, None, TerminalPath.BUFFERED),
+        ("tok-2", False, None, TerminalPath.BUFFERED),
+        ("tok-2", True, None, TerminalPath.BUFFERED),
     ]
+    assert processor.run_barrier_intake(ctx) == []
     assert processor.get_aggregation_buffer_count(_SECOND_AGG) == 2
     with db.connection() as conn:
         tag_rows = conn.execute(

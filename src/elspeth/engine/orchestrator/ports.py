@@ -173,6 +173,11 @@ class LateWorkDrainPort(SchedulerDrainPort, WorkPreventedSource, Protocol):
 class BarrierIntakePort(RunIdentityPort, Protocol):
     """Processor surface for journal-first barrier intake and quiescence."""
 
+    @property
+    def scheduler_drain_generation(self) -> int: ...
+
+    def drain_ready_continuations(self, ctx: PluginContext) -> list[RowResult]: ...
+
     def run_barrier_intake(self, ctx: PluginContext) -> list[RowResult]:
         """Run one journal-first barrier intake pass."""
         ...

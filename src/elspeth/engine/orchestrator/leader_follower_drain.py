@@ -93,18 +93,20 @@ class LeaderFollowerDrain:
         self._monotonic = monotonic if monotonic is not None else time.monotonic
         self._sleep = sleep if sleep is not None else time.sleep
         self._poll_interval = poll_interval
+        self._peer_wait_deadline: float | None = None
 
-    def wait_for_peer_leases(self) -> None:
+    def wait_for_peer_leases(self) -> bool:
         """Wait (bounded) for peer followers to finish in-flight LEASED items.
 
         Bounded by ``peer_lease_wait_budget_seconds()``. Each iteration honours
         shutdown (SIGINT) and the coordination latch (epoch deposition), and
         reaps a dead peer's expired lease to READY within the liveness window.
-        On timeout it warns and returns — the caller's unresolved-work invariant
-        raise (which names the still-leased peers) is the fall-through.
+        Return False on timeout. All rounds share the deadline set on the
+        first wait so each newly released continuation cannot renew the budget.
         """
         peer_wait_seconds = self._processor.peer_lease_wait_budget_seconds()
-        peer_wait_deadline = self._monotonic() + peer_wait_seconds
+        if self._peer_wait_deadline is None:
+            self._peer_wait_deadline = self._monotonic() + peer_wait_seconds
         while self._processor.has_peer_active_leases():
             # SIGINT during the wait: surface the graceful-shutdown path
             # rather than spinning.
@@ -120,7 +122,7 @@ class LeaderFollowerDrain:
             self._processor.reap_expired_peer_leases()
             if not self._processor.has_peer_active_leases():
                 break
-            if self._monotonic() >= peer_wait_deadline:
+            if self._monotonic() >= self._peer_wait_deadline:
                 still_leased = self._processor.peer_active_lease_owners()
                 slog.warning(
                     "Bounded peer-lease wait timed out; falling through to the unresolved-work invariant",
@@ -128,8 +130,9 @@ class LeaderFollowerDrain:
                     still_leased_peers=list(still_leased),
                     waited_seconds=peer_wait_seconds,
                 )
-                break
+                return False
             self._sleep(self._poll_interval)
+        return True
 
     def drain_pending_sink_work(self, drain_and_flush: Callable[[], bool]) -> None:
         """Re-drain follower PENDING_SINK rows until both conditions are false.

@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from elspeth.contracts import TransformProtocol
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.results import RowResult
+    from elspeth.engine.orchestrator.ports import EndOfInputBarrierProcessorPort
     from elspeth.engine.work_items import WorkItem
 
 
@@ -195,7 +196,7 @@ def check_aggregation_timeouts(
 
 def flush_remaining_aggregation_buffers(
     config: PipelineConfig,
-    processor: AggregationProcessorPort,
+    processor: EndOfInputBarrierProcessorPort,
     ctx: PluginContext,
     pending_tokens: PendingTokenMap,
 ) -> AggregationFlushResult:
@@ -232,9 +233,22 @@ def flush_remaining_aggregation_buffers(
     """
     counters = ExecutionCounters()
 
+    released = False
     for agg_node_id_str, agg_settings in config.aggregation_settings.items():
         if shutdown_requested(ctx.shutdown_event):
             break
+        if released:
+            # A peer can claim the previous node's output and feed this
+            # buffer. If it is still producing, return to the EOF wait.
+            # Otherwise adopt its durable arrivals before forcing the
+            # next batch. Independent nodes can still flush in one pass.
+            if processor.count_unquiesced_scheduler_work():
+                break
+            generation = processor.scheduler_drain_generation
+            accumulate_row_outcomes(processor.run_barrier_intake(ctx), counters, pending_tokens)
+            if shutdown_requested(ctx.shutdown_event) or generation != processor.scheduler_drain_generation:
+                break
+            released = False
         agg_node_id = NodeID(agg_node_id_str)
 
         # Use public facade (not private member)
@@ -262,5 +276,6 @@ def flush_remaining_aggregation_buffers(
             counters,
             pending_tokens,
         )
+        released = bool(work_items)
 
     return counters.to_flush_result()

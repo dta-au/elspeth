@@ -177,6 +177,7 @@ class CollectorExecutor:
         max_completed_keys: int = 10000,
         barrier_restore_reads: BarrierRestoreReadModel | None = None,
         declared_input_proof: Mapping[NodeID, frozenset[str]] = MappingProxyType({}),
+        nested_closer_ids: frozenset[NodeID] = frozenset(),
     ) -> None:
         if max_completed_keys <= 0:
             raise OrchestrationInvariantError(f"max_completed_keys must be > 0, got {max_completed_keys}")
@@ -187,6 +188,7 @@ class CollectorExecutor:
         # The build's declared-input proof (ADR-013 Amendment 2026-09-27): the
         # flush's input check classifies a required-field miss by this node's entry.
         self._declared_input_proof = declared_input_proof
+        self._nested_closer_ids = nested_closer_ids
         self._data_flow = data_flow
         self._token_manager = token_manager
         self._run_id = run_id
@@ -196,6 +198,10 @@ class CollectorExecutor:
         self._scopes: dict[str, ScopeSettings] = {}
         self._node_ids: dict[str, NodeID] = {}
         self._transforms: dict[str, BatchTransformProtocol] = {}
+        self._closers_by_opener: dict[str, str] = {}
+        # Adoption and notification can both check the same immutable binding,
+        # even after the first notification closes an all-lost group.
+        self._last_verified_owner: tuple[str, str] | None = None
         # (collector_name, group_id) -> _PendingGroup
         self._pending: dict[tuple[str, str], _PendingGroup] = {}
         # Live closure and journal restore record settled member token IDs so
@@ -220,13 +226,32 @@ class CollectorExecutor:
         scope: ScopeSettings,
         node_id: NodeID,
         transform: BatchTransformProtocol,
+        *,
+        opener_node_id: NodeID,
     ) -> None:
         if scope.closer != settings.name:
             raise OrchestrationInvariantError(f"Scope {scope.name!r} closer {scope.closer!r} does not name collector {settings.name!r}")
+        self._closers_by_opener[str(opener_node_id)] = settings.name
+        self._last_verified_owner = None
         self._settings[settings.name] = settings
         self._scopes[settings.name] = scope
         self._node_ids[settings.name] = node_id
         self._transforms[settings.name] = transform
+
+    def require_group_owner(self, collector_name: str, group_id: str) -> None:
+        """Verify the durable expansion against the graph before adoption or opening."""
+        key = (collector_name, group_id)
+        if key in self._pending or key == self._last_verified_owner:
+            return
+        opener = self._barrier_restore_reads.expand_group_opener_node(
+            run_id=self._run_id, group_id=group_id, opener_node_ids=tuple(self._closers_by_opener)
+        )
+        owner = self._closers_by_opener[opener] if opener is not None else None
+        if owner != collector_name:
+            raise AuditIntegrityError(
+                f"Collector {collector_name!r} cannot close group {group_id!r}: its durable opener {opener!r} binds to {owner!r}."
+            )
+        self._last_verified_owner = key
 
     def get_registered_names(self) -> list[str]:
         return list(self._settings.keys())
@@ -418,6 +443,7 @@ class CollectorExecutor:
                 f"collector only closes EXPAND groups (spec §4.3); the scope/binding registry "
                 f"has misassigned this collector to a {record.kind!r} group."
             )
+        self.require_group_owner(collector_name, group_id)
         roster = self._barrier_restore_reads.get_group_member_keys(run_id=self._run_id, group_id=group_id)
         if len(roster) != record.member_count:
             raise AuditIntegrityError(
@@ -576,6 +602,7 @@ class CollectorExecutor:
                 f"notify_empty_group for {group_id!r} at '{collector_name}': group_records says "
                 f"{'absent' if record is None else record.member_count} — not an empty group."
             )
+        self.require_group_owner(collector_name, group_id)
         key = (collector_name, group_id)
         # M-1 (fix round 2): pop defensively alongside _mark_completed, same
         # as the other three close paths (_close_group, _fail_group,
@@ -701,6 +728,7 @@ class CollectorExecutor:
         restored = CollectorJournalRestorer(
             settings=self._settings,
             node_ids=self._node_ids,
+            collector_nodes_by_opener={opener: str(self._node_ids[name]) for opener, name in self._closers_by_opener.items()},
             barrier_restore_reads=self._barrier_restore_reads,
             run_id=self._run_id,
             is_release_group=self.is_release_group,
@@ -1232,6 +1260,13 @@ class CollectorExecutor:
                     # Postflight, before the rows are released downstream — the
                     # other half of the aggregation parity restored here.
                     validate_success_outputs(transform, result, node_kind="Collector")
+                    if node_id in self._nested_closer_ids:
+                        count = 1 if result.row is not None else len(result.rows or ())
+                        if count != 1:
+                            raise PluginContractViolation(
+                                f"Nested collector '{collector_name}' emitted {count} rows. "
+                                "Each enclosing member requires exactly one output row. Move replication after the merge."
+                            )
                     # The released rows must canonicalize, as the aggregation
                     # flush and the per-row seam require of theirs: an emitted
                     # value outside canonical JSON (an int beyond 2**53, a

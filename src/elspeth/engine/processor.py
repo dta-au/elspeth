@@ -50,7 +50,6 @@ from elspeth.engine.aggregation_result import (
     validated_quarantined_indices as _validated_quarantined_indices,
 )
 from elspeth.engine.barrier_coordination import (
-    GROUP_FAILED_REASON,
     BarrierIntakeCoordinator,
     BarrierJournalRestoreContext,
     BarrierRecoveryCoordinator,
@@ -151,6 +150,7 @@ from elspeth.contracts.generation import MalformedGenerationError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
 from elspeth.contracts.scheduler import (
+    GROUP_FAILED_REASON,
     BarrierEmission,
     BarrierTerminalOutcomeSpec,
     GroupLossSpec,
@@ -868,6 +868,7 @@ class RowProcessor:
             aggregation_settings=self._aggregation_settings,
             coalesce_node_ids=self._coalesce_node_ids,
             group_bindings=self._group_bindings,
+            rederive_expand_binding=self._rederive_expand_binding,
             coordination_token=coordination_token,
             settlement_bindings=settlement_bindings,
             scheduler_lease_owner=self._scheduler_lease_owner,
@@ -899,6 +900,7 @@ class RowProcessor:
         # processor at call time (the traversal engine is component 4 of the
         # same split).
         self._work_prevented = WorkPrevented()
+        self._scheduler_drain_generation = 0
         self._scheduler_drain = SchedulerDrainCoordinator(
             processor=self,
             mode=mode,
@@ -950,6 +952,7 @@ class RowProcessor:
                 prepare_recorded_aggregation_failure=self._prepare_recorded_aggregation_failure,
                 complete_recorded_aggregation_failure=self._dispose_failed_flush,
                 complete_committed_coalesce_residual=self._complete_committed_coalesce_residual,
+                closer_for_frame=self._barrier_intake.registered_closer_for_frame,
                 collector_executor=self._collector_executor,
                 collector_node_ids=self._collector_node_ids,
             ).restore_from_journal(barrier_restore)
@@ -3233,21 +3236,9 @@ class RowProcessor:
         node-id/config drift (full topology hash) — so reaching it means
         the audit store or the config it is read under is wrong.
 
-        META-22.1 cross-check, MEMBERSHIP over COLLECTOR-SCOPED evidence
-        (META-35): ``resolve_group_collector_node`` is ANY-node completion
-        evidence — a member completing an ordinary transform between the
-        opener and the collector puts that node in the set, so checking
-        against the raw set raised on the realistic
-        opener → transform → collector shape. The shared
-        ``collector_scoped_completion_conflict`` predicate (also the
-        restore cross-check's, ``CollectorJournalRestorer.restore``)
-        intersects the durable set with this config's collector closer
-        nodes first, then tests membership — never equality, since nesting
-        legitimately adds an inner collector's node to an outer group's
-        set. Durable is authoritative: a config closer absent from
-        non-empty SCOPED evidence is a node-id mismatch and fails closed.
-        Empty scoped evidence — no completion yet, or completion only at
-        non-collector nodes — leaves nothing to check.
+        Cross-check the opener's binding against this group's completed
+        collector holds just as CollectorJournalRestorer.restore does.
+        A pending outer group may have only descendant completions so far.
         """
         if not self._expand_opener_binding_by_node_id or frame.group_id in self._inert_expand_groups:
             return None
@@ -3313,10 +3304,13 @@ class RowProcessor:
                 f"({sorted(str(b.opener_node_id) for b in candidates)}); an opener token visits exactly one."
             )
         binding = candidates[0]
-        durable_closer_nodes = reads.resolve_group_collector_node(run_id=self._run_id, group_id=frame.group_id)
+        durable_closer_nodes = reads.collector_member_completions(
+            run_id=self._run_id,
+            group_id=frame.group_id,
+            collector_nodes_by_opener={str(node): str(b.closer_node_id) for node, b in self._expand_opener_binding_by_node_id.items()},
+        )
         conflicting = collector_scoped_completion_conflict(
             durable_node_ids=durable_closer_nodes,
-            configured_collector_node_ids=[str(b.closer_node_id) for b in self._expand_opener_binding_by_node_id.values()],
             config_node_id=str(binding.closer_node_id),
         )
         if conflicting is not None:
@@ -3766,16 +3760,15 @@ class RowProcessor:
         losses are drained and committed in the SAME transaction as this
         release (Rulings 39/43).
 
-        An empty ``consumed_tokens`` (a zero-arrival failure) has nothing to
-        terminalize or surface and returns before touching the staged-loss
-        list, so an out-of-claim caller never drains a loss it would not
-        commit.
+        A zero-arrival sweep parks its verdict for intake once the roster
+        settles. It has no terminal to write and leaves staged losses alone.
 
         A restored verdict may already have written some member terminals
         before its journal release. Verify those outcomes against the verdict
         and retain those members in the common lineage and escalation checks.
         """
         if not consumed_tokens:
+            self._barrier_intake.note_group_failed(closer_name=str(coalesce_name), group_id=group_id, reason=failure_reason)
             return []
         recorded: set[str] = set()
         if resume_recorded_terminals:
@@ -4032,7 +4025,7 @@ class RowProcessor:
                 scope_row_id=current_token.row_id,
                 merged_item=merged_item,
             )
-            child_items.append(merged_item)
+            child_items.append(replace(merged_item, published_by_barrier=True))
             return []
 
         if outcome.failure_reason:
@@ -4120,7 +4113,7 @@ class RowProcessor:
         return self._scheduler.count_active_work(run_id=self._run_id) > 0
 
     def has_peer_active_leases(self) -> bool:
-        """Return True if any peer worker holds an unexpired LEASED item.
+        """Return True while a peer owns a producer claim, even during stall grace.
 
         ADR-030 multi-worker: the leader polls this after its source loop to
         detect follower workers that are still processing items (LEASED).  The
@@ -4128,24 +4121,19 @@ class RowProcessor:
         because those items will become PENDING_SINK and block the quiescence
         predicate in complete_run.
         """
-        return bool(
-            self._scheduler.peer_active_leases(
-                run_id=self._run_id,
-                caller_owner=self._scheduler_lease_owner,
-            )
-        )
+        return bool(self.peer_active_lease_owners())
 
     def peer_lease_wait_budget_seconds(self) -> float:
         """Return the bounded wait budget for peer-held active item leases."""
         return float(self._scheduler_lease_seconds) + DEFAULT_ITEM_STALL_BUDGET_SECONDS
 
     def peer_active_lease_owners(self) -> tuple[str, ...]:
-        """Return the distinct peer lease_owners holding unexpired LEASED rows.
+        """Return the distinct owners of peer producer claims.
 
         Diagnostic surface for the leader's bounded peer-wait: names the peers
         still blocking finalization when the wait times out.
         """
-        return self._scheduler.peer_active_leases(
+        return self._scheduler.reads.peer_producer_owners(
             run_id=self._run_id,
             caller_owner=self._scheduler_lease_owner,
         )
@@ -4754,12 +4742,8 @@ class RowProcessor:
             barrier_key=str(node_id),
             consumed_token_ids=consumed_token_ids,
             emitted_pending_sink=tuple(emissions),
-            # These same WorkItems are advanced after the commit: in a claim by
-            # the drain's intake enqueue, outside one by
-            # drain_released_continuations. Either enqueue reconciles against
-            # the rows inserted here by deterministic work_item_id and strict
-            # field equality; a crash before that leaves durable READY work
-            # for resume instead of losing the continuation.
+            # Publish the continuation once. Either drain can retain its live
+            # payload by ID and a crash leaves durable work for resume.
             emitted_ready=tuple(self._work_codec.ready_emission(item) for item in child_items),
             # §E.3 per-firing-group snapshot: this batch's adopted members.
             intake_snapshot_token_ids=frozenset(token.token_id for token in buffered_tokens),
@@ -4842,11 +4826,8 @@ class RowProcessor:
             barrier_key=str(coalesce_name),
             consumed_token_ids=consumed_token_ids,
             emitted_pending_sink=() if merged_sink_result is None else (self._sink_emission_from_result(merged_sink_result),),
-            # READY continuation fields come from the shared work codec: the
-            # drain loop (or ``_drain_work_queue``'s initial claim) later runs
-            # the idempotent enqueue for the same WorkItem, which reconciles
-            # against the row inserted here by deterministic ``work_item_id``
-            # and strict field equality.
+            # Publish once. A peer may advance the child as soon as this
+            # transaction commits, before the caller finishes its own claim.
             emitted_ready=() if merged_item is None else (self._work_codec.ready_emission(merged_item),),
             # §E.3 per-firing-group snapshot: the fired group's adopted branches.
             intake_snapshot_token_ids=frozenset(consumed_token_ids),
@@ -5121,9 +5102,8 @@ class RowProcessor:
         Orchestrator-facing verb for timeout/EOF coalesce fires (outcomes.py):
         the consumed branches' BLOCKED rows and the merged child's READY row
         transition in ONE ``complete_barrier`` call, then the merged token is
-        processed from the coalesce node. The drain's initial enqueue
-        reconciles idempotently against the READY row inserted here (same
-        deterministic work_item_id and field derivation).
+        processed from the coalesce node. The drain retains the published
+        identity even if a peer has already advanced the continuation.
 
         A terminal coalesce (``on_success`` names a sink) has no node to
         continue at: its sink-bound result is emitted in the same completion,
@@ -5174,7 +5154,7 @@ class RowProcessor:
             scope_row_id=merged_token.row_id,
             merged_item=merged_item,
         )
-        return self._drain_work_queue(merged_item, ctx)
+        return self.drain_released_continuations((merged_item,), ctx)
 
     def _drain_durable_work_queue(
         self,
@@ -5284,9 +5264,9 @@ class RowProcessor:
         claim: a timeout or end-of-source aggregation flush
         (``orchestrator/aggregation.py``) and the orchestrator's end-of-input
         intake (:meth:`run_barrier_intake`). The release already inserted every
-        continuation READY in its own ``complete_barrier`` transaction, so each
-        enqueue here only reconciles against that row and registers the live
-        item; nothing is claimed early. One claim loop then advances all of
+        continuation READY in its own ``complete_barrier`` transaction. Keep
+        the published identities without submitting those rows again, since
+        a peer might already have acted. One claim loop then advances all of
         them, exactly as the in-claim drain does for its intake children.
 
         Driving each continuation through its own drain is wrong because a
@@ -5303,7 +5283,7 @@ class RowProcessor:
             return []
         pending_items: dict[str, WorkItem] = {}
         for continuation in continuations:
-            self._enqueue_scheduler_work_item(continuation, pending_items)
+            self._scheduler_drain.retain_barrier_child(continuation, pending_items)
         return self._drain_scheduler_claims(
             ctx=ctx,
             pending_items=pending_items,
@@ -5321,6 +5301,15 @@ class RowProcessor:
     def count_unquiesced_scheduler_work(self) -> int:
         """§D step-2 journal quiescence: READY + LEASED (non-pending-sink) rows."""
         return self._scheduler.count_unquiesced_work(run_id=self._run_id)
+
+    @property
+    def scheduler_drain_generation(self) -> int:
+        """Detect drains that can publish new peer work after a quiescent snapshot."""
+        return self._scheduler_drain_generation
+
+    def drain_ready_continuations(self, ctx: PluginContext) -> list[RowResult]:
+        """Claim work left READY by a peer without re-emitting the leader's pending sinks."""
+        return self._drain_scheduler_claims(ctx=ctx, pending_items={}, recover_pending_sinks=False, drain_all_ready=True)
 
     def summarize_unquiesced_scheduler_work(self) -> tuple[str, ...]:
         """Grouped §D step-2 unquiesced work for invariant diagnostics."""
@@ -5364,6 +5353,7 @@ class RowProcessor:
         ctx: PluginContext,
         pending_items: dict[str, WorkItem],
         recover_pending_sinks: bool,
+        drain_all_ready: bool = False,
         preclaimed_items: list[TokenWorkItem] | None = None,
         before_claim: Callable[[], None] | None = None,
     ) -> list[RowResult]:
@@ -5377,7 +5367,9 @@ class RowProcessor:
         name. (orchestrator/follower.py now enters via the public
         :meth:`drain_follower_ready_work` surface instead.)
         """
+        self._scheduler_drain_generation += 1
         return self._scheduler_drain.drain_claims(
+            drain_all_ready=drain_all_ready,
             ctx=ctx,
             pending_items=pending_items,
             recover_pending_sinks=recover_pending_sinks,

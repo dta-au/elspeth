@@ -32,7 +32,7 @@ from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
-from elspeth.core.landscape.schema import group_losses_table, token_lineage_frames_table, token_work_items_table
+from elspeth.core.landscape.schema import group_losses_table, group_records_table, token_lineage_frames_table, token_work_items_table
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,51 @@ def group_loss_has_frame(losses: FromClause = group_losses_table, *, kind: Frame
     else:
         query = query.where(false())
     return query.correlate(losses).exists()
+
+
+def is_own_group_frame(member: FromClause) -> ColumnElement[bool]:
+    """Only proven collector release frames may follow this frame on the same token."""
+    deeper = token_lineage_frames_table.alias("deeper_frame")
+    record = group_records_table.alias("suffix_record")
+    # A bounded scalar probe keeps the suffix lookup local to this carrier
+    # even before PostgreSQL has statistics on the newly populated frames.
+    unclosed = (
+        select(1)
+        .select_from(deeper.outerjoin(record, and_(record.c.run_id == deeper.c.run_id, record.c.group_id == deeper.c.group_id)))
+        .where(
+            deeper.c.token_id == member.c.token_id,
+            deeper.c.run_id == member.c.run_id,
+            deeper.c.depth > member.c.depth,
+            or_(deeper.c.kind != FrameKind.EXPAND.value, record.c.kind != FrameKind.EXPAND.value, record.c.closes_group_id.is_(None)),
+        )
+        .correlate(member)
+        .limit(1)
+        .scalar_subquery()
+    )
+    return unclosed.is_(None)
+
+
+def group_member_candidates(
+    *, run_id: str, kind: FrameKind, group_id: str | ColumnElement[str], member_key: str | ColumnElement[str]
+) -> Select[tuple[str]]:
+    """Tokens at this member, allowing only collector release provenance below it.
+
+    A further fork or real expansion still owns its descendants. A missing
+    group record cannot certify a release. The caller must resolve ancestry
+    if a closer minted a successor to a previous carrier.
+    """
+    member = token_lineage_frames_table.alias("member_frame")
+    return (
+        select(member.c.token_id)
+        .where(
+            member.c.run_id == run_id,
+            member.c.kind == kind.value,
+            member.c.group_id == group_id,
+            member.c.member_key == member_key,
+            is_own_group_frame(member),
+        )
+        .correlate_except(member)
+    )
 
 
 def group_member_witness_query(*, run_id: str, group_id: str | ColumnElement[str]) -> Select[Any]:

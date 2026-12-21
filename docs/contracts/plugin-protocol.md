@@ -706,6 +706,22 @@ class SummaryTransform(BaseTransform):
 - The engine decides when to batch based on pipeline configuration
 - `declared_input_fields` is a single-row precondition surface; batch-aware transforms must leave it empty. A batch transform states the columns every buffered row must carry through `schema.required_fields` (`schema_required_input_fields()`), and the flush's input check classifies a miss with the per-row rule (ADR-013 Amendment 2026-09-27): a field the build never proved present and the row does not carry fails the batch through `on_error` (`missing_field`); a proven field missing, or one the payload carries while the contract lost it, aborts (Tier 1)
 
+#### Collector output counts
+
+Set `flush_may_emit_multiple_rows` on the configured transform when a
+successful batch flush can produce more than one row. For example, a
+summary that groups by a column can emit one row per distinct group.
+`BaseTransform` defaults this flag to `False`. Plugins implementing the
+protocol directly must supply it. Use `flush_emits_one_row_per_buffered_row`
+for a flush that always returns one row per input in order.
+
+A collector inside another scope or a branch that ends at a coalesce or
+row union must return exactly one row for its enclosing member on success.
+Validation rejects either declaration above in that position. The engine
+also checks the actual count before releasing any rows. To keep a single
+summary, leave `group_by` unset on `batch_stats` and move replication after
+the merge. A top-level collector can emit multiple rows.
+
 #### Error Routing (`on_error`)
 
 ```yaml

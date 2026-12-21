@@ -295,30 +295,20 @@ derive_resume_terminal_status_from_audit = derive_terminal_status_from_audit
 # first consumed token's result when the group failure consumed arrived
 # members, or on the first straggler's late-arrival result when the group
 # failed with none (``counts_failed_barrier``; ``first_failure_evidence`` on the
-# executors' late-arrival outcomes). The corner: a straggler into a group that
-# failed with no arrived member counts only when THIS executor instance
-# recorded that zero-arrival failure (its in-memory
-# ``_failed_without_member_state``). Otherwise it cannot tell whether its state
-# is the group's first, so it never counts — the audit MAY EXCEED live. Four
-# ways to get there: the key was evicted from the bounded completed-key FIFO and
-# is rediscovered through the Landscape fallback; the coalesce end-of-input
-# ``flush_pending`` cleared the set (with the completed keys) before the
-# straggler arrived — the executor assumes nothing follows a flush, but
-# leader_drain's flush loop runs intake again after one, so the loop does not
-# enforce that; a row_union straggler closes the group through accept()'s
-# durable ``has_group_loss`` fallback (a loss recorded by another worker and not
-# yet replayed here); or the zero-arrival failure was recorded in another
-# process — before a resume, or by the leader a takeover replaced — so this
-# instance never held the fact (the journal does not carry it; the coalesce
-# restore also clears the set). The row_union executor never clears its set
-# wholesale. A second corner — the derive keyed on (barrier node, row_id),
+# executors' late-arrival outcomes). A straggler counts only when the
+# executor knows its state is the group's first. Coalesce retains outstanding
+# zero-arrival failures across FIFO eviction and flush and can reconstruct
+# them from an escalation against the group's opener. The audit may still
+# exceed live, for example when a row_union straggler closes the group through
+# accept()'s durable ``has_group_loss`` fallback before local replay.
+# A second corner — the derive keyed on (barrier node, row_id),
 # collapsing the failed fork groups of one exploded row that live counted
 # separately — is closed: the derive keys on the executors' own (barrier node,
 # fork group). Nothing lets live exceed audit: every live count rides a result
 # whose FAILED barrier state the derive sees, and each group carries at most one
 # marker (``failed_barrier_group_results`` marks the first consumed token; a
-# straggler's ``first_failure_evidence`` is discarded from the set as it is
-# read). So live > audit is a broken bookkeeper and raises.
+# straggler consumes the group's ``first_failure_evidence`` marker).
+# So live > audit is a broken bookkeeper and raises.
 # The audit value is the terminal record either way.
 #
 # collector_groups_failed is audit-only: live row accumulation has no

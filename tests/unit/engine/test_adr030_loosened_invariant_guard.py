@@ -1,72 +1,38 @@
-"""Pin the ADR-030 loosened OrchestrationInvariantError (M1 remediation).
+"""Guard the ADR-030 relinquishment decision against a real scheduler journal.
 
-The leader's drain loop (``RowProcessor._drain_scheduler_claims``) used to raise
-``OrchestrationInvariantError`` whenever ``claim_ready`` returned None while
-in-memory ``pending_items`` remained. The multi-worker change loosened this so a
-leader can relinquish continuations a PEER follower has already claimed.
-
-The M1 remediation tightened the discriminator. A leader relinquishes its
-non-READY pending set ONLY when ALL THREE hold:
-
-  (1) ``count_ready_in_set == 0`` — no pending item is still READY (a still-READY
-      item is a genuine stranded continuation → raise);
-  (2) ``count_failed_in_set == 0`` — no pending item is FAILED. FAILED is the
-      ONLY status absent from BOTH backstops (``count_active_work`` /
-      ``has_unresolved_scheduler_work`` AND ``complete_run``'s quiescence CAS,
-      which cover READY/LEASED/BLOCKED/PENDING_SINK but NOT FAILED), so a silently
-      relinquished self-FAILED stray would be lost with no backstop; and
-  (3) a peer is/was carrying work — ``has_peer_owned_work()`` is True: some OTHER
-      lease_owner holds a LEASED or PENDING_SINK row on this run. PENDING_SINK is
-      included because mark_pending_sink KEEPS the claimant's lease_owner, so a
-      follower that parked all its claims and let its active leases lapse is still
-      detectable (the in-claim drain races against exactly that).
-
-This closes the N=1 holes the bare loosening opened:
-
-  - N=1 stranded-READY STILL raises — arm (1) fails (ready_count > 0);
-  - N=1 self-FAILED (own pending item FAILED, NO peer) STILL raises — arms (2)
-    AND (3) both fail; FAILED is the unbacked-stopped status, so this is the
-    decisive M1 fix and it lands at N=1;
-  - a MIXED set (one peer-carried continuation + one self-FAILED stray) STILL
-    raises — arm (2) fails even though a peer IS present (the residual the coarse
-    run-level "ready==0 AND some peer" interim gate left open);
-  - N=1 self-BLOCKED STILL raises — arm (3) fails (own rows carry the leader's
-    owner, BLOCKED carries none → no peer-owned work); BLOCKED is additionally
-    caught by the run-level backstop;
-  - an omitted lease owner derives from the registered leader and preserves
-    the same refusal for FAILED pending continuations.
-
-The HAPPY path (N>=2 peer handoff) clears+breaks WITHOUT raising AND emits a
-Relinquishing log line: ready==0, no FAILED pending, and a peer holds a lease —
-the relinquish set is exactly "non-READY/non-FAILED continuations a peer is
-carrying", every one covered by the run-level + quiescence backstops.
-
-These tests drive the REAL ``_drain_scheduler_claims`` over a real scheduler DB
-with a pre-populated ``pending_items`` dict, controlling the claim outcome by
-shaping the durable rows. The self-FAILED and mixed cases FAIL under both the
-bare pre-M1 loosening AND the coarse run-level interim gate.
+After an empty claim, every pending item needs evidence of its own peer
+handoff. A peer may still hold the lease or have finished the item, including
+a row-level failure with a durable outcome. Missing work, a leader's own
+strays and failed claims without a decision must stay loud.
 """
 
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import insert, update
 
 from elspeth.contracts import TokenInfo
+from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.coordination import mint_worker_id
+from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.plugin_context import PluginContext
-from elspeth.contracts.scheduler import TokenWorkStatus
+from elspeth.contracts.scheduler import BarrierEmission, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
 from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import token_work_items_table
+from elspeth.core.landscape.schema import scheduler_events_table, token_outcomes_table, token_work_items_table
 from elspeth.engine.clock import MockClock
 from elspeth.engine.processor import DAGTraversalContext, RowProcessor
 from elspeth.engine.spans import SpanFactory
 from elspeth.engine.work_items import WorkItem
+from tests.fixtures.audit_hashing import fake_error_hash
 from tests.fixtures.landscape import (
     RecorderSetup,
+    expire_leader_seat,
+    expire_lease,
+    landscape_database_now,
     leader_coordination_token,
     make_recorder_with_run,
     member_token_for,
@@ -162,17 +128,58 @@ def _seed_peer_leased_row(setup: RecorderSetup, scheduler: TokenSchedulerReposit
     assert claimed is not None and claimed.work_item_id == work_item_id
 
 
-def test_n1_stranded_ready_still_raises() -> None:
-    """Test 1: a registered solo leader with a genuinely-stranded READY pending
-    item (count_ready_in_set > 0) STILL raises — the loosening is a no-op while
-    items remain READY.
+@pytest.mark.parametrize(
+    "scenario", ["leader", "twice", "peer", "wrong_previous", "wrong_owner", "wrong_reaper", "wrong_attempt", "failed"]
+)
+def test_peer_reaped_while_child_is_pending(scenario: str) -> None:
+    """A busy producer may still hold the original ID when its child is retried."""
+    processor, scheduler, setup, clock = _build_processor(scheduler_lease_owner=LEADER_OWNER)
+    leader = leader_coordination_token(setup.factory, setup.run_id)
+    peer = member_token_for(setup.db.engine, worker_id=PEER_OWNER, run_id=setup.run_id)
+    original, token = _enqueue_ready(setup, scheduler, clock, sequence=0)
+    pending = _pending_work_item(original, token)
+    previous = original
+    for step in range(2 if scenario == "twice" else 1):
+        claimed = scheduler.claim_ready(member_token=peer, lease_owner=PEER_OWNER, lease_seconds=300)
+        assert claimed is not None
+        assert (claimed.work_item_id == previous) is (step == 0)
+        previous = claimed.work_item_id
+        expire_lease(setup.db.engine, previous, seconds_ago=900)
+        assert scheduler.recover_expired_leases(coordination_token=leader, stall_budget_seconds=60) == 1
+    owner = peer if scenario == "peer" else leader.membership
+    retry = scheduler.claim_ready(member_token=owner, lease_owner=owner.worker_id, lease_seconds=300)
+    assert retry is not None and retry.work_item_id not in {original, previous}
+    if scenario == "failed":
+        scheduler.mark_failed(member_token=owner, work_item_id=retry.work_item_id, expected_lease_owner=owner.worker_id)
+    elif scenario != "peer":
+        scheduler.mark_terminal(member_token=owner, work_item_id=retry.work_item_id, expected_lease_owner=owner.worker_id)
+    mutations: dict[str, dict[str, str | int]] = {
+        "wrong_previous": {"context_json": '{"previous_work_item_id":"unrelated"}'},
+        "wrong_owner": {"from_lease_owner": LEADER_OWNER},
+        "wrong_reaper": {"caller_owner": PEER_OWNER},
+        "wrong_attempt": {"from_attempt": retry.attempt},
+    }
+    if scenario in mutations:
+        events = scheduler_events_table.c
+        with setup.db.engine.begin() as conn:
+            changed = conn.execute(
+                update(scheduler_events_table)
+                .where(events.work_item_id == retry.work_item_id, events.event_type == "recover_expired_lease")
+                .values(mutations[scenario])
+            )
+            assert changed.rowcount == 1
+    ctx = PluginContext(run_id=setup.run_id, config={}, landscape=None, coordination_token=leader)
+    if scenario in {"leader", "twice", "peer"}:
+        assert processor._drain_scheduler_claims(ctx=ctx, pending_items=pending, recover_pending_sinks=False) == []
+        assert not pending
+    else:
+        with pytest.raises(OrchestrationInvariantError, match="Stranded"):
+            processor._drain_scheduler_claims(ctx=ctx, pending_items=pending, recover_pending_sinks=False)
+        assert original in pending
 
-    NOTE: this is a defensive positive-contract pin, not the M1-specific
-    regression. It also raises under the PRE-M1 bare loosening (which only checked
-    count_ready_in_set==0) because ready_count > 0 here (arm 1 fails). The
-    M1-specific regression (the added FAILED arm + peer-existence arm) is pinned by
-    ``test_n1_self_failed_still_raises`` and ``test_mixed_self_failed_and_peer_still_raises``.
-    """
+
+def test_n1_stranded_ready_still_raises() -> None:
+    """A READY item with a future availability time must stay visible."""
     processor, scheduler, setup, clock = _build_processor(scheduler_lease_owner=LEADER_OWNER)
     # READY but available_at in the future → claim_ready returns None, row stays READY.
     work_item_id, token = _enqueue_ready(setup, scheduler, clock, sequence=0, available_at_offset=3600.0)
@@ -190,14 +197,7 @@ def test_n1_stranded_ready_still_raises() -> None:
 
 
 def test_n1_self_failed_still_raises() -> None:
-    """Test 2 (the M1 residual): a registered solo leader whose OWN pending item
-    is FAILED, with NO peer holding a lease, STILL raises.
-
-    count_failed_in_set==1 (arm 2 fails) AND has_peer_owned_work() is False (arm 3
-    fails) → the discriminator refuses to clear+break → raise. This is the case
-    the bare loosening (pre-M1) silently cleared, losing a continuation that
-    FAILED is absent from complete_run's quiescence predicate cannot catch.
-    """
+    """The leader cannot clear an undecided failure it owns."""
     processor, scheduler, setup, clock = _build_processor(scheduler_lease_owner=LEADER_OWNER)
     work_item_id, token = _enqueue_ready(setup, scheduler, clock, sequence=0)
     # Claim under the leader, then mark FAILED under the leader's OWN owner.
@@ -227,18 +227,7 @@ def test_n1_self_failed_still_raises() -> None:
 
 
 def test_n1_self_blocked_still_raises_and_backstop_counts_blocked() -> None:
-    """Test 6: a registered solo leader whose OWN pending item is BLOCKED (a
-    barrier hold) with NO peer STILL raises (the peer-existence gate refuses to
-    relinquish a self-held BLOCKED row). And the run-level backstop
-    has_unresolved_scheduler_work() counts BLOCKED — so even if it WERE
-    relinquished to a peer, the BLOCKED row would not silently complete.
-
-    NOTE: like test 1, this is a defensive positive-contract pin. Under the M1
-    discriminator the self-BLOCKED-with-no-peer case raises because arm (3) fails
-    (no peer). BLOCKED additionally has the run-level has_unresolved_scheduler_work
-    backstop, making it less discriminating than the self-FAILED case, which has
-    NO backstop and is the sharpest M1 pin.
-    """
+    """The leader's own hold must raise and still count as unresolved work."""
     processor, scheduler, setup, clock = _build_processor(scheduler_lease_owner=LEADER_OWNER)
     work_item_id, token = _enqueue_ready(setup, scheduler, clock, sequence=0)
     claimed = scheduler.claim_ready(
@@ -355,21 +344,7 @@ def test_n2_peer_claim_handoff_clears_and_breaks_without_raising(caplog: pytest.
 
 
 def test_mixed_self_failed_and_peer_still_raises() -> None:
-    """The concurrency residual: a MIXED pending set — one item genuinely
-    peer-claimed (LEASED under PEER_OWNER) AND one the leader's OWN self-FAILED
-    stray — with a live peer present must STILL raise.
-
-    The coarse run-level interim gate (ready_count==0 over ALL pending keys AND
-    any peer holds a lease) would relinquish BOTH — including the self-FAILED
-    stray, which is absent from complete_run's quiescence predicate and therefore
-    has NO backstop. The shipped M1 discriminator adds the count_failed_in_set==0
-    arm, so a single FAILED pending row keeps the leader raising:
-    count_failed_in_set==1 here even though ready_count==0 and a peer is present.
-
-    If this test FAILS (clears+breaks instead of raising), the FAILED arm has
-    regressed and a self-FAILED leader continuation would be silently relinquished
-    with no backstop — the exact lost-work hole the FAILED arm closes.
-    """
+    """A valid peer lease cannot excuse a leader's stray undecided failure."""
     processor, scheduler, setup, clock = _build_processor(scheduler_lease_owner=LEADER_OWNER)
 
     # Item A: a genuine peer-claimed continuation (LEASED under PEER_OWNER).
@@ -396,10 +371,7 @@ def test_mixed_self_failed_and_peer_still_raises() -> None:
         peer_item_id: WorkItem(token=peer_token, current_node_id=NodeID(NODE_ID)),
         self_item_id: WorkItem(token=self_token, current_node_id=NodeID(NODE_ID)),
     }
-    # ready_count==0 over the whole set (A is LEASED, B is FAILED) and a peer DOES
-    # own work (A) — so arms (1) and (3) would BOTH pass. The FAILED arm (2) is the
-    # only thing keeping this loud: count_failed_in_set==1 (B). The SAFE contract:
-    # the self-FAILED stray (B) must keep the leader raising.
+    # The aggregate counts match a valid peer handoff with one decided failure.
     assert scheduler.count_ready_in_set(run_id=setup.run_id, work_item_ids=list(pending.keys())) == 0
     assert scheduler.count_failed_in_set(run_id=setup.run_id, work_item_ids=list(pending.keys())) == 1
     assert scheduler.has_peer_owned_work(run_id=setup.run_id, caller_owner=LEADER_OWNER) is True
@@ -412,3 +384,245 @@ def test_mixed_self_failed_and_peer_still_raises() -> None:
             pending_items=pending,
             recover_pending_sinks=False,
         )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "release"),
+    [
+        ("peer_failed_decided", True),
+        ("peer_failed_undecided", False),
+        ("peer_failed_success", False),
+        ("self_failed_decided", False),
+        ("peer_blocked", True),
+        ("peer_terminal", True),
+        ("self_blocked", False),
+        ("self_leased", False),
+        ("self_terminal", False),
+        ("missing", False),
+        ("wrong_token", False),
+        ("wrong_node", False),
+        ("wrong_claim_owner", False),
+        ("unregistered_owner", False),
+        ("wrong_claim_attempt", False),
+        ("wrong_disposition_owner", False),
+    ],
+)
+def test_every_pending_item_needs_its_own_peer_handoff(scenario: str, release: bool) -> None:
+    """Even a genuine peer lease must not vouch for a second continuation."""
+    processor, scheduler, setup, clock = _build_processor(scheduler_lease_owner=LEADER_OWNER)
+    leader = leader_coordination_token(setup.factory, setup.run_id)
+    peer = member_token_for(setup.db.engine, worker_id=PEER_OWNER, run_id=setup.run_id)
+    active_id, active = _enqueue_ready(setup, scheduler, clock, sequence=0)
+    first = scheduler.claim_ready(member_token=peer, lease_owner=PEER_OWNER, lease_seconds=300)
+    assert first is not None and first.work_item_id == active_id
+    pending = _pending_work_item(active_id, active)
+
+    item_id, token = _enqueue_ready(setup, scheduler, clock, sequence=1)
+    member = leader.membership if scenario.startswith("self_") else peer
+    owner = member.worker_id
+    claimed = scheduler.claim_ready(member_token=member, lease_owner=owner, lease_seconds=300)
+    assert claimed is not None and claimed.work_item_id == item_id
+    if "failed" in scenario:
+        if scenario.endswith("_decided"):
+            setup.data_flow.record_token_outcome(
+                ref=TokenRef(token_id=token.token_id, run_id=setup.run_id),
+                outcome=TerminalOutcome.FAILURE,
+                path=TerminalPath.QUARANTINED_AT_SOURCE,
+                error_hash=fake_error_hash("quarantine"),
+                member_token=member,
+                work_item=claimed,
+            )
+        elif scenario.endswith("_success"):
+            setup.data_flow.record_token_outcome(
+                ref=TokenRef(token_id=token.token_id, run_id=setup.run_id),
+                outcome=TerminalOutcome.SUCCESS,
+                path=TerminalPath.FILTER_DROPPED,
+                member_token=member,
+                work_item=claimed,
+            )
+        scheduler.mark_failed(member_token=member, work_item_id=item_id, expected_lease_owner=owner)
+    elif scenario.endswith("_blocked"):
+        scheduler.mark_blocked(
+            member_token=member,
+            work_item_id=item_id,
+            queue_key=None,
+            barrier_key="barrier-1",
+            row_payload_json=claimed.row_payload_json,
+            expected_lease_owner=owner,
+        )
+    elif scenario.endswith("_terminal") or scenario == "wrong_disposition_owner":
+        scheduler.mark_terminal(member_token=member, work_item_id=item_id, expected_lease_owner=owner)
+    if scenario == "unregistered_owner":
+        events = scheduler_events_table.c
+        with setup.db.engine.begin() as conn:
+            conn.execute(
+                update(token_work_items_table).where(token_work_items_table.c.work_item_id == item_id).values(lease_owner="unknown")
+            )
+            conn.execute(
+                update(scheduler_events_table)
+                .where(events.work_item_id == item_id, events.event_type == "claim_ready")
+                .values(to_lease_owner="unknown", caller_owner="unknown")
+            )
+    if scenario in {"wrong_claim_owner", "wrong_claim_attempt", "wrong_disposition_owner"}:
+        events = scheduler_events_table.c
+        mutation = update(scheduler_events_table).where(events.work_item_id == item_id)
+        if scenario == "wrong_disposition_owner":
+            mutation = mutation.where(events.event_type == "mark_terminal").values(from_lease_owner=LEADER_OWNER)
+        elif scenario == "wrong_claim_attempt":
+            mutation = mutation.where(events.event_type == "claim_ready").values(to_attempt=claimed.attempt + 1)
+        else:
+            mutation = mutation.where(events.event_type == "claim_ready").values(caller_owner=LEADER_OWNER)
+        with setup.db.engine.begin() as conn:
+            assert conn.execute(mutation).rowcount == 1
+    pending["missing" if scenario == "missing" else item_id] = WorkItem(
+        token=active if scenario == "wrong_token" else token,
+        current_node_id=NodeID("other" if scenario == "wrong_node" else NODE_ID),
+    )
+    ctx = PluginContext(run_id=setup.run_id, config={}, landscape=None, coordination_token=leader)
+    if release:
+        assert processor._drain_scheduler_claims(ctx=ctx, pending_items=pending, recover_pending_sinks=False) == []
+        assert not pending
+    else:
+        with pytest.raises(OrchestrationInvariantError, match="Stranded"):
+            processor._drain_scheduler_claims(ctx=ctx, pending_items=pending, recover_pending_sinks=False)
+        assert len(pending) == 2
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "leader_waiting",
+        "follower_waiting",
+        "self",
+        "missing_owner",
+        "unknown_owner",
+        "follower_park",
+        "wrong_event_owner",
+        "incomplete_bundle",
+        "reclaimed",
+        "reclaimed_by_follower",
+        "wrong_reclaim_origin",
+        "wrong_reclaim_actor",
+        "delivered",
+        "replacement_leader",
+    ],
+)
+def test_peer_blocked_passthrough_before_empty_claim(scenario: str) -> None:
+    """The leader can fire a passthrough barrier before either producer relinquishes its child."""
+    processor, scheduler, setup, clock = _build_processor(scheduler_lease_owner=LEADER_OWNER)
+    leader = leader_coordination_token(setup.factory, setup.run_id)
+    peer = member_token_for(setup.db.engine, worker_id=PEER_OWNER, run_id=setup.run_id)
+    item_id, token = _enqueue_ready(setup, scheduler, clock, sequence=0)
+    member = leader.membership if scenario == "self" else peer
+    claimed = scheduler.claim_ready(member_token=member, lease_owner=member.worker_id, lease_seconds=300)
+    assert claimed is not None and claimed.work_item_id == item_id
+    scheduler.mark_blocked(
+        member_token=member,
+        work_item_id=item_id,
+        expected_lease_owner=member.worker_id,
+        row_payload_json=claimed.row_payload_json,
+        queue_key=None,
+        barrier_key="aggregate",
+    )
+    owner: str | None = LEADER_OWNER
+    if scenario == "missing_owner":
+        owner = None
+    elif scenario == "unknown_owner":
+        owner = "absent"
+    elif scenario == "follower_park":
+        owner = PEER_OWNER
+    scheduler.complete_barrier(
+        coordination_token=leader,
+        barrier_key="aggregate",
+        consumed_token_ids=(),
+        emitted_ready=(),
+        emitted_pending_sink=(
+            BarrierEmission(
+                token_id=token.token_id,
+                row_payload_json=claimed.row_payload_json,
+                sink_name="out",
+                outcome=TerminalOutcome.SUCCESS.value,
+                path=TerminalPath.DEFAULT_FLOW.value,
+            ),
+        ),
+        pending_sink_lease_owner=owner,
+    )
+    if scenario == "follower_waiting":
+        run = setup.run_lifecycle.get_run(setup.run_id)
+        assert run is not None
+        other = setup.factory.run_coordination.admit_follower(
+            run_id=setup.run_id, worker_id="follower-c", config_hash=run.config_hash, window_seconds=80
+        )
+        assert scheduler.reads.can_relinquish_pending(
+            run_id=setup.run_id, caller_owner=other.worker_id, pending={item_id: (token.token_id, token.row_id, NODE_ID)}
+        )
+        return
+    if scenario in {"delivered", "replacement_leader"}:
+        if scenario == "replacement_leader":
+            expire_leader_seat(setup.db, setup.run_id)
+            leader = setup.factory.run_coordination.acquire_run_leadership(
+                run_id=setup.run_id, worker_id=mint_worker_id(setup.run_id), window_seconds=80, entry_point="resume"
+            )
+            assert scheduler.claim_pending_sink(coordination_token=leader, lease_owner=leader.worker_id, lease_seconds=300) is not None
+        now = landscape_database_now(setup.db.engine)
+        with setup.db.engine.begin() as conn:
+            conn.execute(
+                insert(token_outcomes_table).values(
+                    outcome_id="sink-decision",
+                    run_id=setup.run_id,
+                    token_id=token.token_id,
+                    outcome="success",
+                    path="default_flow",
+                    completed=1,
+                    recorded_at=now,
+                    sink_name="out",
+                )
+            )
+        assert (
+            scheduler.mark_pending_sink_terminal(token_id=token.token_id, expected_lease_owner=leader.worker_id, coordination_token=leader)
+            == 1
+        )
+        assert scheduler.reads.can_relinquish_pending(
+            run_id=setup.run_id, caller_owner=leader.worker_id, pending={item_id: (token.token_id, token.row_id, NODE_ID)}
+        )
+        return
+    if scenario in {"reclaimed", "reclaimed_by_follower", "wrong_reclaim_origin", "wrong_reclaim_actor"}:
+        assert scheduler.claim_pending_sink(coordination_token=leader, lease_owner=LEADER_OWNER, lease_seconds=300) is not None
+        events = scheduler_events_table.c
+        reclaim = update(scheduler_events_table).where(events.work_item_id == item_id, events.event_type == "claim_pending_sink")
+        with setup.db.engine.begin() as conn:
+            if scenario == "wrong_reclaim_origin":
+                assert conn.execute(reclaim.values(from_lease_owner=PEER_OWNER)).rowcount == 1
+            if scenario == "wrong_reclaim_actor":
+                assert conn.execute(reclaim.values(caller_owner=PEER_OWNER)).rowcount == 1
+            if scenario == "reclaimed_by_follower":
+                assert conn.execute(reclaim.values(to_lease_owner=PEER_OWNER, caller_owner=PEER_OWNER)).rowcount == 1
+                assert (
+                    conn.execute(
+                        update(token_work_items_table)
+                        .where(token_work_items_table.c.work_item_id == item_id)
+                        .values(lease_owner=PEER_OWNER)
+                    ).rowcount
+                    == 1
+                )
+    if scenario in {"wrong_event_owner", "incomplete_bundle"}:
+        events = scheduler_events_table.c
+        if scenario == "wrong_event_owner":
+            mutation = (
+                update(scheduler_events_table)
+                .where(events.work_item_id == item_id, events.event_type == "mark_pending_sink")
+                .values(to_lease_owner=PEER_OWNER)
+            )
+        else:
+            mutation = update(token_work_items_table).where(token_work_items_table.c.work_item_id == item_id).values(pending_sink_name="")
+        with setup.db.engine.begin() as conn:
+            assert conn.execute(mutation).rowcount == 1
+    pending = _pending_work_item(item_id, token)
+    ctx = PluginContext(run_id=setup.run_id, config={}, landscape=None, coordination_token=leader)
+    if scenario in {"leader_waiting", "reclaimed"}:
+        assert processor._drain_scheduler_claims(ctx=ctx, pending_items=pending, recover_pending_sinks=False) == []
+        assert not pending
+    else:
+        with pytest.raises(OrchestrationInvariantError, match="Stranded"):
+            processor._drain_scheduler_claims(ctx=ctx, pending_items=pending, recover_pending_sinks=False)
+        assert item_id in pending

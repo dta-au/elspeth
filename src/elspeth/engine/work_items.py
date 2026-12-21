@@ -53,6 +53,9 @@ class WorkItem:
     collector_name: CollectorName | None = None
     on_success_sink: str | None = None
     join_group_id: str | None = None
+    # A loss during traversal can fire a barrier before the claim commits.
+    # This flag belongs only to the live handoff to that claim's drain.
+    published_by_barrier: bool = False
 
     def __post_init__(self) -> None:
         has_id = self.coalesce_node_id is not None

@@ -117,7 +117,7 @@ class BatchDataQualityReport(BaseTransform):
     name = "batch_data_quality_report"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:3cab49032dc91b93"
+    source_file_hash: str | None = "sha256:c7247d7bbedfdc6e"
     config_model = BatchDataQualityReportConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -179,6 +179,7 @@ class BatchDataQualityReport(BaseTransform):
         cfg = BatchDataQualityReportConfig.from_dict(config, plugin_name=self.name)
         self._initialize_declared_input_fields(cfg)
         self._inspect_fields = tuple(cfg.inspect_fields)
+        self.flush_may_emit_multiple_rows = len(self._inspect_fields) > 1
         self.declared_output_fields = _QUALITY_OUTPUT_FIELDS
 
         base_required = set(cfg.schema_config.required_fields or ())
