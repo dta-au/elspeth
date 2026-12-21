@@ -47,8 +47,15 @@ from elspeth.web.execution.validation import validate_pipeline as _real_validate
 from elspeth.web.execution.validation_memo import BlobReadLog
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, prompt_review_anchor_hash_from_options
 from elspeth.web.plugin_policy.models import PluginAvailability, PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
+from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.converters import state_from_record
-from elspeth.web.sessions.protocol import LEGAL_RUN_TRANSITIONS, IllegalRunTransitionError, RunAlreadyActiveError, SessionRunStatus
+from elspeth.web.sessions.protocol import (
+    LEGAL_RUN_TRANSITIONS,
+    IllegalRunTransitionError,
+    RunAlreadyActiveError,
+    RunNotFoundError,
+    SessionRunStatus,
+)
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
 from tests.helpers.execution_custody import ExecutionTestCustody
@@ -1493,8 +1500,113 @@ class TestCancelMechanism:
         mock_session_service.update_run_status.side_effect = IllegalRunTransitionError("completed", "running", frozenset())
         mock_session_service.get_run.return_value = _run_record_stub(status="completed")
 
-        with _admitted_runtime_setup(), pytest.raises(ValueError, match="completed"):
+        with _admitted_runtime_setup(), pytest.raises(IllegalRunTransitionError, match="completed"):
             service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+
+    @patch("elspeth.web.execution.service.open_landscape_db")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
+    def test_running_transition_refusal_is_diagnosed_once_before_its_probe(
+        self,
+        mock_payload: MagicMock,
+        mock_landscape: MagicMock,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+    ) -> None:
+        """The full diagnostic precedes the arm's first guarded step and is not repeated by the broad handler."""
+        order: list[str] = []
+        original = IllegalRunTransitionError("completed", "running", frozenset())
+        mock_session_service.update_run_status.side_effect = original
+
+        async def probe_run(*_args: Any, **_kwargs: Any) -> Any:
+            order.append("probe")
+            return _run_record_stub(status="completed")
+
+        mock_session_service.get_run.side_effect = probe_run
+
+        def record_error(event: str, **fields: Any) -> None:
+            order.append(event)
+            if event == "run_status_transition_refused":
+                assert fields["exc_class"] == "IllegalRunTransitionError"
+                assert fields["traceback_frames"]
+
+        with _admitted_runtime_setup(), patch("elspeth.web.execution.service.slog") as mock_slog:
+            mock_slog.error.side_effect = record_error
+            with pytest.raises(IllegalRunTransitionError) as raised:
+                service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        assert order.count("run_status_transition_refused") == 1, order
+        assert order.index("run_status_transition_refused") < order.index("probe")
+        assert "run_pipeline_failed" not in order
+
+    @patch("elspeth.web.execution.service.open_landscape_db")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
+    @pytest.mark.parametrize("recovers", [False, True])
+    def test_running_transition_refusal_leaves_alone_when_drain_refuses_its_probe(
+        self,
+        mock_payload: MagicMock,
+        mock_landscape: MagicMock,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        recovers: bool,
+    ) -> None:
+        """On the drain refusal path the diagnostic still comes first and the original leaves unchanged."""
+        order: list[str] = []
+        original = IllegalRunTransitionError("completed", "running", frozenset())
+        mock_session_service.update_run_status.side_effect = original
+
+        async def refused_probe(*_args: Any, **_kwargs: Any) -> Any:
+            order.append("probe")
+            if recovers and order.count("probe") > 1:
+                return _run_record_stub(status="completed")
+            raise RequiredGenerationUnavailable("generation draining")
+
+        mock_session_service.get_run.side_effect = refused_probe
+
+        with _admitted_runtime_setup(), patch("elspeth.web.execution.service.slog") as mock_slog:
+            mock_slog.error.side_effect = lambda event, **_fields: order.append(event)
+            mock_slog.warning.side_effect = lambda event, **_fields: order.append(event)
+            with pytest.raises(IllegalRunTransitionError) as raised:
+                service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        assert not isinstance(raised.value, BaseExceptionGroup)
+        assert order.count("run_status_transition_refused") == 1, order
+        assert order.index("run_status_transition_refused") < order.index("probe") < order.index("run_recording_deferred_during_drain")
+        assert order.count("probe") == order.count("run_recording_deferred_during_drain") == 1, order
+        mock_session_service.update_run_status.assert_awaited_once()
+        assert "run_pipeline_failed" not in order
+
+    @patch("elspeth.web.execution.service.open_landscape_db")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
+    def test_stored_absence_is_diagnosed_and_leaves_unchanged(
+        self,
+        mock_payload: MagicMock,
+        mock_landscape: MagicMock,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+    ) -> None:
+        """The named absence arm writes the full diagnostic, then re-raises the same object."""
+        run_id = uuid4()
+        original = RunNotFoundError(f"Run not found: {run_id}")
+        mock_session_service.update_run_status.side_effect = original
+        diagnostics: list[dict[str, Any]] = []
+
+        def record_error(event: str, **fields: Any) -> None:
+            if event == "run_pipeline_failed":
+                diagnostics.append(fields)
+
+        with _admitted_runtime_setup(), patch("elspeth.web.execution.service.slog") as mock_slog:
+            mock_slog.error.side_effect = record_error
+            with pytest.raises(RunNotFoundError) as raised:
+                service._run_pipeline(str(run_id), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        assert not isinstance(raised.value, BaseExceptionGroup)
+        assert len(diagnostics) == 1
+        assert diagnostics[0]["exc_class"] == "RunNotFoundError"
+        assert diagnostics[0]["exc_class_chain"][0] == "RunNotFoundError"
+        assert diagnostics[0]["traceback_frames"]
 
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
@@ -1867,8 +1979,123 @@ class TestCompletionPathExternalCancellation:
         # DB says "completed" (not "cancelled") — this should re-raise
         mock_session_service.get_run.return_value = _run_record_stub(status="completed")
 
-        with pytest.raises(ValueError, match="completed"):
+        with pytest.raises(IllegalRunTransitionError, match="completed"):
             service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+
+    @patch("elspeth.web.execution.service.Orchestrator")
+    @patch("elspeth.web.execution.preflight.ExecutionGraph")
+    @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
+    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.open_landscape_db")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
+    def test_completion_transition_refusal_is_diagnosed_once_before_its_probe(
+        self,
+        mock_payload: MagicMock,
+        mock_landscape: MagicMock,
+        mock_load: MagicMock,
+        mock_instantiate: MagicMock,
+        mock_graph_cls: MagicMock,
+        mock_orch_cls: MagicMock,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+    ) -> None:
+        """The completion arm diagnoses first, once, and its re-raise leaves the original unchanged."""
+        _configure_runtime_success(
+            mock_load=mock_load,
+            mock_instantiate=mock_instantiate,
+            mock_graph_cls=mock_graph_cls,
+            mock_orch_cls=mock_orch_cls,
+            result=_orchestrator_result_stub(run_id="landscape-run-789"),
+        )
+        order: list[str] = []
+        original = IllegalRunTransitionError("completed", "completed", frozenset())
+        call_count = 0
+
+        async def status_side_effect(*args: Any, **kwargs: Any) -> None:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise original
+
+        async def probe_run(*_args: Any, **_kwargs: Any) -> Any:
+            order.append("probe")
+            return _run_record_stub(status="completed")
+
+        mock_session_service.update_run_status.side_effect = status_side_effect
+        mock_session_service.get_run.side_effect = probe_run
+
+        def record_error(event: str, **_fields: Any) -> None:
+            order.append(event)
+
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
+            mock_slog.error.side_effect = record_error
+            with pytest.raises(IllegalRunTransitionError) as raised:
+                service._run_pipeline(str(uuid4()), "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        assert order.count("run_status_transition_refused") == 1, order
+        assert order.index("run_status_transition_refused") < order.index("probe")
+        assert "run_pipeline_failed" not in order
+
+    @patch("elspeth.web.execution.service.Orchestrator")
+    @patch("elspeth.web.execution.preflight.ExecutionGraph")
+    @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
+    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.open_landscape_db")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
+    @pytest.mark.parametrize("recovers", [False, True])
+    def test_completion_transition_refusal_leaves_alone_when_drain_refuses_its_probe(
+        self,
+        mock_payload: MagicMock,
+        mock_landscape: MagicMock,
+        mock_load: MagicMock,
+        mock_instantiate: MagicMock,
+        mock_graph_cls: MagicMock,
+        mock_orch_cls: MagicMock,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        recovers: bool,
+    ) -> None:
+        """On the drain refusal path the completion arm still diagnoses first and the original leaves unchanged."""
+        _configure_runtime_success(
+            mock_load=mock_load,
+            mock_instantiate=mock_instantiate,
+            mock_graph_cls=mock_graph_cls,
+            mock_orch_cls=mock_orch_cls,
+            result=_orchestrator_result_stub(run_id="landscape-run-790"),
+        )
+        order: list[str] = []
+        original = IllegalRunTransitionError("completed", "completed", frozenset())
+        call_count = 0
+
+        async def status_side_effect(*args: Any, **kwargs: Any) -> None:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise original
+
+        async def refused_probe(*_args: Any, **_kwargs: Any) -> Any:
+            order.append("probe")
+            if recovers and order.count("probe") > 1:
+                return _run_record_stub(status="completed")
+            raise RequiredGenerationUnavailable("generation draining")
+
+        mock_session_service.update_run_status.side_effect = status_side_effect
+        mock_session_service.get_run.side_effect = refused_probe
+
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
+            mock_slog.error.side_effect = lambda event, **_fields: order.append(event)
+            mock_slog.warning.side_effect = lambda event, **_fields: order.append(event)
+            with pytest.raises(IllegalRunTransitionError) as raised:
+                service._run_pipeline(str(uuid4()), "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        assert not isinstance(raised.value, BaseExceptionGroup)
+        assert order.count("run_status_transition_refused") == 1, order
+        assert order.index("run_status_transition_refused") < order.index("probe") < order.index("run_recording_deferred_during_drain")
+        assert order.count("probe") == order.count("run_recording_deferred_during_drain") == 1, order
+        assert call_count == 2
+        assert "run_pipeline_failed" not in order
 
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
@@ -2435,10 +2662,10 @@ class TestPostCompletionExceptionRecovery:
             result=self._make_completed_orchestrator(RunStatus.COMPLETED).run.return_value,
         )
 
-        # Probe raises ValueError — the canonical Tier 1 signal from get_run
-        # ("Run not found", malformed UUID, or non-UTC datetime).  All three
-        # share this exception class and must surface, not be absorbed.
-        mock_session_service.get_run.side_effect = ValueError("Run not found: simulated Tier 1 corruption")
+        # Probe raises ValueError from simulated stored-row hydration.
+        # Absence has its own owned exception class; this unrelated
+        # construction failure must surface, not be absorbed.
+        mock_session_service.get_run.side_effect = ValueError("stored run hydration failure")
 
         self._wrap_broadcaster_to_raise(
             service,
@@ -2447,8 +2674,8 @@ class TestPostCompletionExceptionRecovery:
         )
 
         run_id = str(uuid4())
-        # The visible exception MUST be the probe's ValueError (Tier 1
-        # corruption surfaces as itself).  The original RuntimeError is
+        # The visible exception MUST be the probe's ValueError (stored-row
+        # corruption surfaces as itself). The original RuntimeError is
         # preserved on ``__context__`` by Python's normal exception chaining.
         with (
             patch("elspeth.web.execution.service.slog") as mock_slog,
@@ -2456,7 +2683,7 @@ class TestPostCompletionExceptionRecovery:
                 "elspeth.web.execution.service.load_run_accounting_from_db",
                 return_value=_run_accounting_for_status(RunStatus.COMPLETED),
             ),
-            pytest.raises(ValueError, match="Run not found") as exc_info,
+            pytest.raises(ValueError, match="stored run hydration") as exc_info,
         ):
             service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
 

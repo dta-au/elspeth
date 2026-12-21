@@ -74,7 +74,7 @@ from elspeth.plugins.infrastructure.validation import (
     get_source_config_model,
     get_transform_config_model,
 )
-from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.catalog.policy_view import PluginNotEnabledError, PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService, PluginKind
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 from elspeth.web.composer._producer_resolver import published_success_connection
@@ -2312,6 +2312,10 @@ def _plugin_selection_violation(
     return None
 
 
+class ComposerCatalogInternalError(RuntimeError):
+    """A policy-admitted plugin failed its catalog schema probe."""
+
+
 def _validate_plugin_name(
     context: ToolContext,
     plugin_type: PluginKind,
@@ -2324,11 +2328,13 @@ def _validate_plugin_name(
     assert type(name) is str
     try:
         context.catalog.get_schema(plugin_type, name)
-    except (ValueError, KeyError):
+    except PluginNotEnabledError:
         return PluginPolicyViolation(
             error_code=PluginUnavailableReason.LOCAL_REQUIREMENT_MISSING,
             message=_plugin_unavailable_message(plugin_type, PluginUnavailableReason.LOCAL_REQUIREMENT_MISSING),
         )
+    except (ValueError, KeyError) as exc:
+        raise ComposerCatalogInternalError("plugin catalog schema probe failed") from exc
     return None
 
 

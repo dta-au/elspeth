@@ -1010,7 +1010,7 @@ def register_session_routes(router: APIRouter) -> None:
         or while a fork or revert operation on the session is in progress.
         """
         session = await _verify_session_ownership(session_id, user, request)
-        service = request.app.state.session_service
+        service: SessionServiceProtocol = request.app.state.session_service
         execution_service = request.app.state.execution_service
         session_key = str(session.id)
         execution_lock = execution_service.get_session_lock(session_key)
@@ -1023,11 +1023,11 @@ def register_session_routes(router: APIRouter) -> None:
                     detail="Cannot delete session while a pipeline run is active. Cancel the run first.",
                 )
 
-            archive_error: BaseException | None = None
+            archive_error: BaseExceptionGroup[BaseException] | None = None
             try:
                 try:
                     await service.archive_session(session.id)
-                except BaseException as error:
+                except BaseExceptionGroup as error:
                     archive_error = error
                 if archive_error is not None:
                     with preserve_http_exception_context(archive_error):

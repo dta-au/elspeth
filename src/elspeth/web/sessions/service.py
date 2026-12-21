@@ -8465,8 +8465,8 @@ class SessionServiceImpl:
         Enforces LEGAL_RUN_TRANSITIONS (D3). Enforces landscape_run_id
         write-once semantics (D4). Sets finished_at for terminal states
         (completed, failed, cancelled). Optional parameters only update
-        the column when not None. Raises ValueError if run not found or
-        transition is illegal.
+        the column when not None. Raises RunNotFoundError for an absent
+        run and IllegalRunTransitionError for an invalid transition.
         """
         try:
             await self._run_sync(
@@ -8486,7 +8486,7 @@ class SessionServiceImpl:
                 ),
             )
         except SessionDerivedCustodyError:
-            raise ValueError(f"Run not found: {run_id}") from None
+            raise RunNotFoundError(f"Run not found: {run_id}") from None
 
     async def record_blob_inline_resolutions(
         self,

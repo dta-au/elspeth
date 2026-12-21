@@ -472,6 +472,39 @@ async def test_seed_close_presents_integrity_leaf(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["archive", "telemetry"])
+async def test_library_fork_never_reduces_a_cleanup_group(operation_store, group_route_app, tmp_path, origin):
+    _, _, _, service, sid = operation_store
+    group_route_app.state.settings = _settings(tmp_path, workflow_governance="on")
+    group_route_app.state.scoped_secret_resolver = None
+    group_route_app.state.sessions_telemetry = build_sessions_telemetry()
+    source = await _save_test_composition_state(service, sid, group_http._restorable_state(), provenance="session_seed")
+    path = _library_fork_path(group_route_app, operation_store, tmp_path, state_from_record(source))
+    cleanup = BaseExceptionGroup("cleanup interrupted", [asyncio.CancelledError(), OSError("cleanup failed")])
+
+    async def fail_seed(**_kwargs):
+        raise ExceptionGroup("seed failed", [AuditIntegrityError("seed integrity")])
+
+    async def fail_archive(_session_id):
+        if origin == "archive":
+            raise cleanup
+        raise OSError("archive failed")
+
+    group_route_app.state.library_state_seeder = fail_seed
+    with (
+        patch.object(service, "archive_session", new=fail_archive),
+        patch.object(library_routes, "record_import_archive_failed", side_effect=cleanup) as record,
+        patch.object(library_routes, "reduce_for_http", wraps=reduce_for_http) as reduce_group,
+    ):
+        async with group_http._client(group_route_app, raise_app_exceptions=True) as client:
+            with pytest.raises(BaseExceptionGroup) as raised:
+                await client.post(path)
+    assert raised.value is cleanup
+    assert record.call_count == int(origin == "telemetry")
+    reduce_group.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_shared_import_keeps_primary_error_and_types_archive_cause(operation_store, group_route_app, tmp_path, review_store):
     _, _, _, service, sid = operation_store
     await _save_test_composition_state(service, sid, group_http._restorable_state(), provenance="session_seed")
@@ -1232,6 +1265,25 @@ async def test_fork_cleanup_records_original_nonintegrity_group_before_reduction
     assert recorded == [original]
     assert presented.value is refusal
     assert refusal.__context__ is None
+
+
+@pytest.mark.asyncio
+async def test_delete_propagates_single_archive_fault_without_group_reduction(operation_store, group_route_app):
+    _, _, _, service, sid = operation_store
+    execution = _execution_service()
+    execution.get_session_lock.return_value = asyncio.Lock()
+    group_route_app.state.execution_service = execution
+    fault = LookupError("archive failed")
+    with (
+        patch.object(service, "archive_session", side_effect=fault),
+        patch.object(session_routes, "reduce_for_http", wraps=reduce_for_http) as reduce_group,
+    ):
+        async with group_http._client(group_route_app, raise_app_exceptions=True) as client:
+            with pytest.raises(LookupError) as raised:
+                await client.delete(f"/api/sessions/{sid}")
+    assert raised.value is fault
+    reduce_group.assert_not_called()
+    execution.cleanup_session_lock.assert_not_called()
 
 
 @pytest.mark.asyncio

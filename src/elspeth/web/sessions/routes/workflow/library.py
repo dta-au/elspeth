@@ -514,20 +514,22 @@ def create_library_router() -> APIRouter:
             # Preserve the original failure even if cleanup also fails. A
             # cancellation or exit raised while archiving propagates unchanged.
             try:
-                await service.archive_session(session.id)
-            except Exception as archive_exc:
-                archive_failure = ImportArchiveFailed(archive_exc)
-                record_import_archive_failed(
-                    request.app.state.sessions_telemetry,
-                    route=http_route_template(request),
-                    archive_error=archive_failure.archive_error,
-                )
-                if not isinstance(seed_exc, BaseExceptionGroup):
+                try:
+                    await service.archive_session(session.id)
+                except Exception as archive_exc:
+                    archive_failure = ImportArchiveFailed(archive_exc)
+                    record_import_archive_failed(
+                        request.app.state.sessions_telemetry,
+                        route=http_route_template(request),
+                        archive_error=archive_failure.archive_error,
+                    )
                     raise seed_exc from archive_failure
-                seed_exc.__cause__ = archive_failure
-            if not isinstance(seed_exc, BaseExceptionGroup):
                 raise
-            seed_group = seed_exc
+            except BaseExceptionGroup as group:
+                # Only the seeder's group belongs to this presentation step.
+                if group is not seed_exc:
+                    raise
+                seed_group = group
         else:
             _uncacheable(response)
             return LibraryForkResponse(session_id=session.id, state_id=seeded.id)
