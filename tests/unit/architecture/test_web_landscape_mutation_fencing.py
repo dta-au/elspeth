@@ -18846,7 +18846,7 @@ _FINALIZATION_PAYLOAD_MODULES = {
     # verified publication seals, and same-seat prior-epoch invalidation.
     f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "a83f53853ec25e2b4fd8301a014371b670f5be02a4ad820590ae4e2ca36f6efa",
     f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "865bc9e56ddbfd414d0ddf36166c4c1a62bf508362d83983903eb6f2e9d9c79d",
-    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "de781c7d2ff72c0fbf91f9f034f84be8b75d816848790563439b1e1571bebe30",
+    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "8972d6006d52ba46a954f4d661c3bb85e5044fcf5a822af0d1106ac61757acda",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
@@ -18906,8 +18906,19 @@ def _payload_manifest_constraint(unit: SourceUnit, node: ast.AST) -> bool:
 
 
 def _payload_contract_argument(unit, resolver, node, argument_name):
-    """Bind each class passed as a value to the reviewed consumer of that exact argument."""
+    """Bind each protected value to the reviewed consumer of that exact argument."""
     callee = resolver.qualified_name(node.func, use=node)
+    if unit.path == f"{_LANDSCAPE_PREFIX}execution/result_payloads.py":
+        # The separately pinned publication module defines this exact integer.
+        return (
+            argument_name == "elspeth.core.payload_ledger.publication.PUBLICATION_RECEIPT_PAGE_SIZE"
+            and _symbol(node) == "require_sink_members_on"
+            and ast.unparse(node)
+            in {
+                "query.order_by(m.ordinal).execution_options(yield_per=PUBLICATION_RECEIPT_PAGE_SIZE)",
+                "rows.partitions(PUBLICATION_RECEIPT_PAGE_SIZE)",
+            }
+        )
     if unit.path == f"{_PAYLOAD_LEDGER_PREFIX}attempts.py":
         return (
             callee == "elspeth.core.payload_ledger.attempts._ordered"
@@ -19010,6 +19021,7 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
             "elspeth.contracts.payload_admission.VerifiedMember",
             "elspeth.contracts.payload_admission.SealedAttempt",
             "elspeth.core.payload_ledger.publication.PayloadObligation",
+            "elspeth.core.payload_ledger.publication.PublicationReceipt",
         } or not isinstance(node, ast.Tuple):
             return False
         parent = next(_ancestors(node), None)
@@ -19018,8 +19030,22 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
         declaration = next(_ancestors(parent), None)
         # An iterator can yield the annotated tuple. Follow only enclosing
         # type arguments, then require the same deferred declaration below.
-        while isinstance(declaration, ast.Subscript) and declaration.slice is parent:
-            parent = declaration
+        while True:
+            if isinstance(declaration, ast.Tuple) and parent in declaration.elts:
+                # Only cross a tuple of type arguments in a tuple[...] slice.
+                outer = next(_ancestors(declaration), None)
+                if not (
+                    isinstance(outer, ast.Subscript)
+                    and outer.slice is declaration
+                    and isinstance(outer.value, ast.Name)
+                    and outer.value.id == "tuple"
+                ):
+                    return False
+                parent = outer
+            elif isinstance(declaration, ast.Subscript) and declaration.slice is parent:
+                parent = declaration
+            else:
+                break
             declaration = next(_ancestors(parent), None)
         if (
             isinstance(declaration, ast.BinOp)
@@ -20450,6 +20476,8 @@ def test_finalization_binds_admission_publication_and_displaced_epoch(finalizati
         ("authority", "expire_unadmitted=kind is PayloadHolderKind.RUN and permit is None,", "expire_unadmitted=True,"),
         ("publication", "admission.require_staging_on(conn, binding, authority, seals)", "pass"),
         ("publication", "not matches_publication_on(conn, receipt)", "False"),
+        ("publication", "not _same_header(recorded[receipt.publication_id], receipt)", "False"),
+        ("publication", "PUBLICATION_RECEIPT_PAGE_SIZE = 100", "PUBLICATION_RECEIPT_PAGE_SIZE = 101"),
         ("seat", "a.seat_epoch == receipt.epoch", "True"),
         ("seat", "if namespace != binding.namespace:", "if False:"),
         ("seat", "h.state == PayloadHolderState.ACTIVE,", "True,"),
@@ -20500,6 +20528,12 @@ def test_finalization_binds_the_portable_contracts_at_their_definitions(finaliza
         (False, "x: tuple[PayloadObligation, ...]", False),
         (True, "x = tuple[PayloadObligation, ...]", False),
         (True, "x = (PayloadObligation, ...)", False),
+        (True, "def f(page: tuple[tuple[str, tuple[PayloadAssociation, ...]], ...]) -> tuple[PublicationReceipt, ...]: pass", True),
+        (False, "def f(page: tuple[tuple[str, tuple[PayloadAssociation, ...]], ...]): pass", False),
+        (False, "def f() -> tuple[PublicationReceipt, ...]: pass", False),
+        (True, "def f(page=tuple[tuple[str, tuple[PayloadAssociation, ...]], ...]): pass", False),
+        (True, "x = tuple[PublicationReceipt, ...]", False),
+        (True, "x = tuple[tuple[str, tuple[PayloadAssociation, ...]], ...]", False),
         (True, "def f() -> Iterator[tuple[PayloadBinding, str, datetime]]: pass", True),
         (False, "def f() -> Iterator[tuple[PayloadBinding, str, datetime]]: pass", False),
         (True, "def f(x=Iterator[tuple[PayloadBinding, str, datetime]]): pass", False),
@@ -20511,10 +20545,10 @@ def test_only_postponed_payload_association_annotations_are_inert(future, statem
     source = "from __future__ import annotations\n" if future else ""
     source += "from collections.abc import Iterator\n"
     source += "from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding\n"
-    source += "from elspeth.core.payload_ledger.publication import PayloadObligation\n" + statement
+    source += "from elspeth.core.payload_ledger.publication import PayloadObligation, PublicationReceipt\n" + statement
     unit = _parse_source("src/elspeth/consumer.py", source)
     identity = _parse_source("src/elspeth/contracts/payload_identity.py", "class PayloadAssociation: pass\nclass PayloadBinding: pass")
-    publication = _parse_source(f"{_PAYLOAD_LEDGER_PREFIX}publication.py", "class PayloadObligation: pass")
+    publication = _parse_source(f"{_PAYLOAD_LEDGER_PREFIX}publication.py", "class PayloadObligation: pass\nclass PublicationReceipt: pass")
     problems = _deadline_dependency_mutation_violations((unit, identity, publication), _DEADLINE_FINALIZATION_DEPENDENCIES)
     assert (not problems) is allowed, problems
 
@@ -20524,6 +20558,11 @@ def test_portable_payload_classes_require_the_reviewed_consumers() -> None:
     root = _repo_root()
     contracts = tuple(_read_source(root / path, anchor=root) for path in _FINALIZATION_PAYLOAD_MODULES)
     cases = {
+        f"{_LANDSCAPE_PREFIX}execution/result_payloads.py": (
+            ("yield_per=PUBLICATION_RECEIPT_PAGE_SIZE", "yield_per=PublicationReceipt"),
+            ("rows.partitions(PUBLICATION_RECEIPT_PAGE_SIZE)", "rows.partitions(matches_publication_page_on)"),
+            ("rows.partitions(PUBLICATION_RECEIPT_PAGE_SIZE)", "other(PUBLICATION_RECEIPT_PAGE_SIZE)"),
+        ),
         f"{_PAYLOAD_LEDGER_PREFIX}attempts.py": (
             ("_ordered(members, ClaimRequest)", "_ordered(members, VerifiedMember)"),
             ("_ordered(verified, VerifiedMember)", "other(verified, VerifiedMember)"),
