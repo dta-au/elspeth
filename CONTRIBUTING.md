@@ -613,6 +613,19 @@ than by re-running the id:
 An arrived row is re-derived, a departed row is a code change to read, and a
 moved fingerprint is a call whose arguments changed.
 
+### Gate: Web reserve proof
+
+**Pins:** digests of the reviewed method bodies in `tests/helpers/web_reserve_*.py`,
+and, for the same methods, a readable outline in
+`tests/helpers/web_reserve_reviewed_outlines.py`: the guards, writes and exits
+that must keep their content and order. A digest records that a body was
+reviewed; the outline still refuses after the digest is updated.
+
+When a reviewed method changes, read the change first, then update every
+digest that binds it. If the outline also fails, a guard, write or exit moved:
+change the outline only when that move is intended, and keep a mutation for the
+method in `tests/unit/architecture/test_web_reserve_reviewed_outlines.py`.
+
 ### Gate: Sessions database mutation authority
 
 **Pins:** the reviewed production writer manifest for the Sessions database
