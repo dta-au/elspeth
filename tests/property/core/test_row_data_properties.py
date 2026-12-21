@@ -27,7 +27,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from elspeth.core.landscape.row_data import RowDataResult, RowDataState
+from elspeth.contracts.row_data import RowDataResult, RowDataState
 
 # =============================================================================
 # Strategies for generating row data

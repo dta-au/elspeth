@@ -20,6 +20,8 @@ from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
 runner = CliRunner()
 
@@ -98,7 +100,6 @@ def _make_landscape_db_with_run(
     export_status: str | None = "failed",
     export_error: str | None = "publication response lost",
 ) -> None:
-    from elspeth.core.landscape.database import LandscapeDB
     from elspeth.core.landscape.schema import runs_table
 
     db = LandscapeDB(f"sqlite:///{db_path}")
@@ -211,8 +212,8 @@ class TestExportResumeCommand:
         _make_landscape_db_with_run(db_path)
         settings_file = _write_settings(tmp_path, db_path, signed=signed)
         payload_dir = tmp_path / ".elspeth" / "payloads"
-        payload_dir.mkdir(parents=True)
-        payload_dir.chmod(0o700)
+        with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db:
+            binding = provision_payload_root(db, payload_dir)
 
         with patch("elspeth.engine.orchestrator.export.resume_audit_export") as resume:
             result = runner.invoke(
@@ -226,6 +227,7 @@ class TestExportResumeCommand:
         call = resume.call_args
         assert call.args[1] == "run-export"
         assert call.kwargs["worker_id"].startswith("worker:run-export:")
+        assert call.kwargs["payload_binding"] == binding
         assert call.kwargs["audit_export_content_store"].content_store_id == "audit-store-v1"
         assert call.args[2].landscape.export.exporter_version == "landscape-exporter-auth-v2"
         assert call.args[2].landscape.export.compartment_id == "test-compartment"
@@ -276,8 +278,8 @@ class TestExportResumeCommand:
         _make_landscape_db_with_run(db_path)
         settings_file = _write_settings(tmp_path, db_path)
         payload_dir = tmp_path / ".elspeth" / "payloads"
-        payload_dir.mkdir(parents=True)
-        payload_dir.chmod(0o700)
+        with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db:
+            provision_payload_root(db, payload_dir)
 
         with patch(
             "elspeth.engine.orchestrator.export.resume_audit_export",

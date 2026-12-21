@@ -258,6 +258,24 @@ _TABLE_POLICIES: tuple[TablePolicy, ...] = (
         ),
     ),
     TablePolicy("sessions_cleanup_claims", "global", "SessionCleanupClaimAuthority"),
+    # Recipient custody survives deletion of the session. CREATE attaches
+    # the provisional row and the first COMPOSE seed consumes it in place.
+    TablePolicy(
+        "shared_import_attempts",
+        "session",
+        "SessionOperationAuthority",
+        operation_authorities=(
+            ("SessionMutationAuthority", frozenset({"delete"})),
+            ("SharedImportAuthority", frozenset({"update"})),
+        ),
+    ),
+    TablePolicy("shared_import_files", "global", "SharedImportAuthority"),
+    TablePolicy(
+        "shared_imports",
+        "global",
+        "SharedImportAuthority",
+        operation_authorities=(("SessionMutationAuthority", frozenset({"update"})),),
+    ),
     TablePolicy("skill_markdown_history", "global", "SkillMarkdownHistoryAuthority"),
     TablePolicy("user_preferences", "global", "UserPreferenceAuthority"),
     TablePolicy("user_secrets", "global", "UserSecretAuthority"),
@@ -276,7 +294,16 @@ _PROTECTED_LOGICAL_TABLES = {
     "web_instances": "web_instances",
 }
 
+_SHARED_IMPORT_PATH = "src/elspeth/web/sessions/shared_imports.py"
+
 _NAMED_AUTHORITY_SYMBOLS: tuple[AuthoritySymbol, ...] = (
+    AuthoritySymbol(_SHARED_IMPORT_PATH, "attach_import_on", "SessionOperationAuthority"),
+    AuthoritySymbol(_SHARED_IMPORT_PATH, "publish_import_on", "SessionMutationAuthority"),
+    AuthoritySymbol(_SHARED_IMPORT_PATH, "_delete_files_on", "SharedImportAuthority"),
+    *(
+        AuthoritySymbol(_SHARED_IMPORT_PATH, f"SessionImportRepository.{method}", "SharedImportAuthority")
+        for method in ("prepare", "accept", "resolve", "_discard_on", "discard_unclaimed", "abandon", "orphans")
+    ),
     AuthoritySymbol(
         "src/elspeth/web/sessions/composer_effect_receipts.py",
         "insert_composer_effect_receipt",
@@ -1155,6 +1182,10 @@ _NAMED_AUTHORITY_SYMBOLS: tuple[AuthoritySymbol, ...] = (
 # Entries here are exact (not prefixes) and may only contain the acquisition;
 # returned, yielded, or forwarded raw connections remain violations.
 _CONTAINED_CONNECTION_AUTHORITIES: tuple[AuthoritySymbol, ...] = (
+    *(
+        AuthoritySymbol(_SHARED_IMPORT_PATH, f"SessionImportRepository.{method}", "SharedImportAuthority")
+        for method in ("prepare", "accept", "resolve", "discard_unclaimed", "abandon", "orphans")
+    ),
     AuthoritySymbol(
         "src/elspeth/web/coordination/auth_session_authority.py",
         "RepositoryAuthSessionAuthority.create",
@@ -1531,6 +1562,117 @@ _CONTAINED_CONNECTION_AUTHORITIES: tuple[AuthoritySymbol, ...] = (
 # This manifest grows only after routing a site through its table-specific
 # typed authority.
 _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
+    # Only the original CREATE and seed transactions may attach and publish.
+    WriterIdentity(
+        _SHARED_IMPORT_PATH, "attach_import_on", "shared_import_attempts", "insert", "24cd5352e4df475d", 1, "SessionOperationAuthority"
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH, "publish_import_on", "shared_import_attempts", "delete", "6e95e472bcad6539", 1, "SessionMutationAuthority"
+    ),
+    WriterIdentity(_SHARED_IMPORT_PATH, "publish_import_on", "shared_imports", "update", "8ecc1bc9e384fd36", 1, "SessionMutationAuthority"),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH, "_delete_files_on", "shared_import_files", "delete", "a070e1c0b34c6ff9", 1, "SharedImportAuthority"
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository._discard_on",
+        "shared_imports",
+        "update",
+        "a09cf3d73887e8dc",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.abandon",
+        "shared_import_attempts",
+        "update",
+        "aeb745c918d3fa21",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH, "SessionImportRepository.accept", "shared_imports", "update", "61947da5b3ab29af", 1, "SharedImportAuthority"
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.orphans",
+        "shared_import_attempts",
+        "update",
+        "832b6cca706281ed",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.prepare",
+        "shared_import_files",
+        "insert",
+        "17164e4392c727f2",
+        1,
+        "SharedImportAuthority",
+    ),
+    # The two dialect constructors feed the same conflict-safe statement.
+    WriterIdentity(
+        _SHARED_IMPORT_PATH, "SessionImportRepository.prepare", "shared_imports", "upsert", "99ddccc85521b080", 1, "SharedImportAuthority"
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH, "SessionImportRepository.prepare", "shared_imports", "upsert", "99ddccc85521b080", 2, "SharedImportAuthority"
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.abandon",
+        "<sessions-write-connection>",
+        "write_connection",
+        "183164e6b348972b",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.accept",
+        "<sessions-write-connection>",
+        "write_connection",
+        "9ff357435b3485d7",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.discard_unclaimed",
+        "<sessions-write-connection>",
+        "write_connection",
+        "9c5d12db1826338a",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.orphans",
+        "<sessions-write-connection>",
+        "write_connection",
+        "3b9c87bf3d682282",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.prepare",
+        "<sessions-write-connection>",
+        "write_connection",
+        "e5ed14bf55cc3e52",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.resolve",
+        "<sessions-write-connection>",
+        "write_connection",
+        "6a1d894e5d4554db",
+        1,
+        "SharedImportAuthority",
+    ),
     # Prompt review snapshots are appended with interpretation events by the
     # same fenced transaction facet. Approval evidence is appended by the
     # dedicated helper invoked from the card/save session authority flow.
@@ -3502,7 +3644,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_RepositoryComposerCompletionMutations.mark_ready_for_review",
         table="composer_completion_events",
         operation="insert",
-        fingerprint="b0eb63d6e0d9027b",
+        fingerprint="45214a89d1381aa7",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -3872,7 +4014,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionOperationAuthorityRepository.create_session_with_initial_fence",
         table="session_operation_fences",
         operation="insert",
-        fingerprint="0bc7f0fc2442fe51",
+        fingerprint="357b09ec6028268b",
         ordinal=1,
         authority="SessionOperationAuthority",
         connection_escape=False,
@@ -3882,7 +4024,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionOperationAuthorityRepository.create_session_with_initial_fence",
         table="session_operation_fences",
         operation="update",
-        fingerprint="0bc7f0fc2442fe51",
+        fingerprint="357b09ec6028268b",
         ordinal=1,
         authority="SessionOperationAuthority",
         connection_escape=False,
@@ -3892,7 +4034,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionOperationAuthorityRepository.create_session_with_initial_fence",
         table="sessions",
         operation="insert",
-        fingerprint="0bc7f0fc2442fe51",
+        fingerprint="357b09ec6028268b",
         ordinal=1,
         authority="SessionOperationAuthority",
         connection_escape=False,
@@ -4745,6 +4887,33 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
 # drift reopens review, and any DML added beside them is independently caught.
 _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
     WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.lookup",
+        "<sessions-write-connection>",
+        "write_connection",
+        "b058d0d9b24f3bbd",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.read_copy",
+        "<sessions-write-connection>",
+        "write_connection",
+        "dff2735fa17abc4c",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.reconcile",
+        "<sessions-write-connection>",
+        "write_connection",
+        "93f069bce62887fb",
+        1,
+        None,
+    ),
+    WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
         symbol="SessionServiceImpl._read_composer_effect_receipts.read",
         table="<sessions-write-connection>",
@@ -4774,6 +4943,17 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         authority=None,
         connection_escape=False,
     ),
+    # Cold enrollment checks PostgreSQL durability and catalog occupancy
+    # on the prospective Sessions or Landscape target before schema creation.
+    WriterIdentity(
+        "src/elspeth/core/payload_ledger/activation.py",
+        "_require_fresh_database",
+        "<sessions-write-connection>",
+        "write_connection",
+        "7c1e20d58492d04b",
+        1,
+        None,
+    ),
     # Occupancy and epoch probes execute catalog/header reads only. Their
     # connection-specific helpers return scalars and retain no capability.
     WriterIdentity(
@@ -4791,7 +4971,17 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="probe_schema_shape",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="701a4d03f32ac0d4",
+        fingerprint="202aed5dd18d0414",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/core/landscape/database.py",
+        symbol="probe_schema_shape",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="7acb007111b8cb7e",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5458,7 +5648,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         # Filename checks precede startup. The connection still stays in its with block for PRAGMA readback.
-        fingerprint="174b92689871b056",
+        fingerprint="03901c733128cdd2",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5608,7 +5798,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_session._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="3082b284dcdde398",
+        fingerprint="7ff2f884cd4a5cbe",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5618,7 +5808,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_session_for_stream",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="d6a0fbd187f898c4",
+        fingerprint="5d84a797ded023e3",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5766,7 +5956,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.list_sessions._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="f21d3063ecae59cf",
+        fingerprint="a17f35989e07f11a",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5790,6 +5980,77 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
 # other identities below moved by line only. Connection acquisition expressions, database
 # domains, escape flags, authority and multiplicity remain unchanged.
 _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
+    # SQLite write intent bounds BEGIN IMMEDIATE on the connection
+    # supplied by the Landscape begin_write factory.
+    WriterIdentity(
+        "src/elspeth/core/landscape/database.py",
+        "_begin_sqlite_write",
+        "<sessions-write-connection>",
+        "write_connection",
+        "47120fd437622389",
+        1,
+        None,
+    ),
+    # The engine-only coordination path checks the reserved handle belongs
+    # to that engine and confirms on an independent read-only transaction.
+    WriterIdentity(
+        "src/elspeth/core/payload_ledger/durability.py",
+        "_reserved_transaction",
+        "<sessions-write-connection>",
+        "write_connection",
+        "4a3f98cdecc39d66",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/payload_ledger/durability.py",
+        "durable_engine_transaction.reader",
+        "<sessions-write-connection>",
+        "write_connection",
+        "1d4f91bcbeca0563",
+        1,
+        None,
+        connection_escape=True,
+    ),
+    # Export acquires distinct snapshot and heartbeat capacity from the run
+    # database. Resume checks the same database for rows already ingested.
+    WriterIdentity(
+        "src/elspeth/engine/orchestrator/export_renewal.py",
+        "ExportRenewal._run",
+        "<non-session-write-connection>",
+        "write_connection",
+        "ee7ec2dfcd95af75",
+        1,
+        None,
+        connection_escape=True,
+    ),
+    WriterIdentity(
+        "src/elspeth/engine/orchestrator/export_renewal.py",
+        "ExportRenewal.reserve",
+        "<non-session-write-connection>",
+        "write_connection",
+        "2825cc5027ed9976",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/engine/orchestrator/resume.py",
+        "pending_source_snapshot_rows",
+        "<non-session-write-connection>",
+        "write_connection",
+        "1b88581d903d77c9",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/engine/orchestrator/resume.py",
+        "pending_source_snapshot_rows",
+        "<non-session-write-connection>",
+        "write_connection",
+        "a7bb7df0354d182a",
+        1,
+        None,
+    ),
     # This initializer holds the Landscape target lock and stamps only its
     # proven empty Landscape store, never the separate Sessions database.
     # Table creation now uses the shared constraint-rule restoration helper;
@@ -5804,43 +6065,23 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         authority=None,
         connection_escape=False,
     ),
-    # Permit retry observations stay on the Landscape database and pass the
-    # connection only to the reviewed immutable-baseline readers. Both
-    # permit observations now compare the recorded rate-limit policy.
+    # Delivery receipts and cancellation readback use the attached Landscape
+    # store. Initial admission now uses LandscapeDB.read_only_connection().
     WriterIdentity(
-        "src/elspeth/core/landscape/run_lifecycle_repository.py",
-        "RunLifecycleRepository.begin_run",
-        "<non-session-write-connection>",
+        "src/elspeth/core/landscape/journal.py",
+        "LandscapeJournal.resolve",
+        "<sessions-write-connection>",
         "write_connection",
-        # X2 (5c0c9cada) made the rejected-write error value-free, and
-        # perf fix 7 moved the frozen manifest cache into
-        # contracts.runtime_val_manifest; 81cfb29b8 records the run's prompt
-        # inputs (run_prompt_inputs) inside begin_run's transaction. The
-        # acquisition, domain and escape are unchanged.
-        "2ae429d16e0aa56e",
+        "7d545055529bef6e",
         1,
         None,
-        # The refusal-cause import: +1 line above; POSITION only.
-        connection_escape=True,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/run_lifecycle_repository.py",
         "RunLifecycleRepository.materialize_cancelled_permit",
         "<non-session-write-connection>",
         "write_connection",
-        # 73d844a2c: the cancelled-permit header now keeps the run's prompt
-        # evidence (run_prompt_inputs); acquisition, domain and escape unchanged.
-        # 9e9509309: its seat read is renamed live_leader -> seat_holder (body
-        # text only); 407d144e… -> 4ed1cfc1…, line unchanged.
-        # A run that ends on its own before the cancel's takeover is returned
-        # as it ended (body text only); 4ed1cfc1… -> the value below, and the
-        # refusal-cause import above moves it +1 line. Acquisition, domain and
-        # escape unchanged.
-        # A run revived before the cancel's re-read re-raises the refusal (a
-        # missing run alone fails closed); body text only, cc91630c… -> the
-        # value below, line unchanged.
-        # Merged after a sibling change that adds a line above: POSITION only.
-        "f1a8d6451f3589ba",
+        "10f12de40104431b",
         1,
         None,
         connection_escape=True,
@@ -5970,7 +6211,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB._validate_schema",
         "<non-session-write-connection>",
         "write_connection",
-        "70f06aaa665508a6",
+        # Schema diagnostics use the configured descriptor. The shared trigger check reads the same Landscape connection.
+        "d372970c8d2739c8",
         1,
         None,
     ),
@@ -5989,31 +6231,22 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB.write_connection",
         "<non-session-write-connection>",
         "write_connection",
-        "222b5f4b0d258dbe",
+        "2020ff28b5b01dfa",
         1,
         None,
         connection_escape=True,
     ),
+    # The connection context includes the PostgreSQL isolation setting and
+    # yields the read model on this same handle, so the escape stays pinned.
     WriterIdentity(
         "src/elspeth/core/landscape/export_read_model.py",
         "open_export_read_transaction",
         "<sessions-write-connection>",
         "write_connection",
-        "ffdb0616b1c68213",
+        "abdee2d7dae584d4",
         1,
         None,
         connection_escape=True,
-    ),
-    # open_export_read_transaction acquires twice: engine.connect()
-    # (yielded, so an escape) and the REPEATABLE READ rebinding.
-    WriterIdentity(
-        "src/elspeth/core/landscape/export_read_model.py",
-        "open_export_read_transaction",
-        "<sessions-write-connection>",
-        "write_connection",
-        "9d39978e72854dca",
-        1,
-        None,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/leases.py",
@@ -6082,7 +6315,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "_connect_owner_only_database",
         "<non-session-write-connection>",
         "write_connection",
-        "82779932950e9c49",
+        "76dda56f1ada9f59",
         1,
         None,
         connection_escape=True,
@@ -6092,7 +6325,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "_connect_owner_only_database",
         "<non-session-write-connection>",
         "write_connection",
-        "82779932950e9c49",
+        "76dda56f1ada9f59",
         2,
         None,
         connection_escape=True,
@@ -6264,9 +6497,10 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "BarrierJournalRepository.list_blocked_barrier_items",
         "<non-session-write-connection>",
         "write_connection",
-        "82702490a6fe2a82",
+        "4822ce839682d971",
         1,
         None,
+        connection_escape=True,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/barrier.py",
@@ -6282,9 +6516,10 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "BarrierJournalRepository.list_pending_blocked_barrier_items",
         "<non-session-write-connection>",
         "write_connection",
-        "16f69926e90cddae",
+        "63bab8fbd7ee24ca",
         1,
         None,
+        connection_escape=True,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
@@ -6501,6 +6736,8 @@ _NON_SESSION_ENGINE_FACTORIES = frozenset(
         # One leader-fenced begin_write on a Tier1Engine (ADR-030); yields the
         # Landscape connection it opened.
         "elspeth.core.landscape.run_coordination_repository.fenced_leader_transaction",
+        "elspeth.core.landscape.run_coordination_repository.fenced_member_transaction",
+        "elspeth.core.landscape.item_fencing.fenced_item_transaction",
         # The scheduler's two named transaction factories over a Tier1Engine:
         # ``fenced_write`` returns ``fenced_leader_transaction(engine, ...)``
         # after refusing a missing token, ``legacy_unfenced_recover_expired_
@@ -6519,6 +6756,7 @@ _NON_SESSION_ENGINE_FACTORIES = frozenset(
 # so the Landscape repositories keep their statement-level classification
 # (package premise) rather than acquiring a manifest row per site.
 _LANDSCAPE_CONNECTION_VERBS = frozenset({"connection", "write_connection", "read_only_connection"})
+_ARBITRATION_SCOPE = "elspeth.core.payload_ledger.arbitration.ArbitrationScope"
 _NON_SESSION_ENGINE_TYPES = frozenset(
     {
         "elspeth.core.landscape.database.LandscapeDB",
@@ -6539,6 +6777,7 @@ _NON_SESSION_ENGINE_TYPES = frozenset(
 _DECLARED_NON_SESSION_PACKAGES = (
     "src/elspeth/core/landscape/",
     "src/elspeth/core/checkpoint/",
+    "src/elspeth/core/payload_ledger/",
     "src/elspeth/core/retention/",
 )
 _SESSION_SHAPED_IMPORT_ROOT = "elspeth.web"
@@ -6671,13 +6910,16 @@ _EXPLICIT_NON_SQL_EXECUTE_RECEIVER_TYPES = frozenset(
 )
 _TRANSPARENT_SQLALCHEMY_STATEMENT_METHODS = frozenset(
     {
+        "add_columns",
         "cte",
         "distinct",
         "execution_options",
+        "filter_by",
         "from_select",
         "group_by",
         "inline",
         "join",
+        "join_from",
         "limit",
         "on_conflict_do_nothing",
         "on_conflict_do_update",
@@ -7311,12 +7553,111 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             return False
         if self._qualified_database_domain(self._declared_factory_qualified_name(expression.func, use=use)) == "non_sessions":
             return True
+        if self._landscape_payload_context(expression, use=use, depth=depth):
+            return True
         if self._enclosing_declared_engine_type(use) is not None:
             return True
         callee = self._local_callable_definition(expression)
         if callee is not None and depth <= 3 and self._returns_only_module_rooted_contexts(callee, depth=depth + 1):
             return True
         return self._call_roots_in_module(expression, use=use, depth=depth)
+
+    def _landscape_payload_context(self, call: ast.Call, *, use: ast.AST, depth: int) -> bool:
+        """Keep the payload ledger's context proof inside the package premise.
+
+        The generic Engine variant needs positive engine provenance. The
+        LandscapeDB-only variants also admit the unshadowed repository's own
+        handle. A deadline, confirm callback or worker token is not a handle.
+        """
+        if not self.declared_non_session_module or depth > 3:
+            return False
+        qualified = self._declared_factory_qualified_name(call.func, use=use)
+        if (
+            qualified
+            in {
+                "elspeth.core.payload_ledger.durability.durable_transaction",
+                "elspeth.core.payload_ledger.durability.durable_engine_transaction",
+                "elspeth.core.payload_ledger.arbitration._transaction",
+            }
+            and call.args
+        ):
+            db = call.args[0]
+            if self._expression_database_domain(db, use=use) == "non_sessions":
+                return True
+            return (
+                qualified != "elspeth.core.payload_ledger.durability.durable_engine_transaction"
+                and isinstance(db, ast.Attribute)
+                and (
+                    (isinstance(db.value, ast.Name) and self._self_binding_method(use, db.value.id) is not None)
+                    or (
+                        db.attr == "db"
+                        and self._payload_handle_owner(db.value, use=use)
+                        in {
+                            _ARBITRATION_SCOPE,
+                            "elspeth.core.payload_ledger.store.LedgerStore",
+                        }
+                    )
+                )
+            )
+        if not isinstance(call.func, ast.Attribute):
+            return False
+        receiver = call.func.value
+        if call.func.attr in _LANDSCAPE_CONNECTION_VERBS:
+            return self._expression_database_domain(receiver, use=use) == "non_sessions"
+        if call.func.attr not in {"transaction", "coordination_transaction", "_decision"}:
+            return False
+        owner = self._payload_handle_owner(receiver, use=use)
+        if owner == _ARBITRATION_SCOPE:
+            return call.func.attr == "transaction" or (
+                call.func.attr == "coordination_transaction"
+                and len(call.args) == 1
+                and self._expression_database_domain(call.args[0], use=use) == "non_sessions"
+            )
+        if owner == "elspeth.core.payload_ledger.grants.ShareGrants" and call.func.attr == "_decision":
+            # HeldShare borrows the grant service's transaction. Verify its
+            # factory still returns only Landscape contexts.
+            methods = [
+                method
+                for method in self.class_methods.values()
+                if method is not None
+                and _symbol(method) == "ShareGrants._decision"
+                and self._module_qualified_name() == "elspeth.core.payload_ledger.grants"
+            ]
+            return len(methods) == 1 and self._returns_only_module_rooted_contexts(methods[0], depth=depth + 1)
+        return False
+
+    def _payload_handle_owner(self, receiver: ast.expr, *, use: ast.AST) -> str | None:
+        """One nominal parameter, an owned field, or a unique local alias of that field."""
+        if isinstance(receiver, ast.Name):
+            reaching, complete, _ = self._visible_reaching_bindings(use, receiver.id)
+            if not complete or len(reaching) != 1:
+                return None
+            binding = reaching[0]
+            if isinstance(binding.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                args = binding.node.args
+                for parameter in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                    if parameter.arg == receiver.id:
+                        names = self._annotation_type_qualified_names(parameter.annotation)
+                        return next(iter(names)) if names and len(names) == 1 else None
+            if not isinstance(binding.value, ast.Attribute):
+                return None
+            receiver = binding.value
+        if not isinstance(receiver, ast.Attribute) or not isinstance(receiver.value, ast.Name):
+            return None
+        method = self._self_binding_method(use, receiver.value.id)
+        if method is None:
+            return None
+        # Dataclass fields are declared on the class, ordinary instance
+        # fields have a single constructor assignment.
+        fields = [
+            node.annotation
+            for node in self.method_owners[id(method)].body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == receiver.attr
+        ]
+        if not fields:
+            return self._self_attribute_class(use, receiver)
+        names = self._annotation_type_qualified_names(fields[0]) if len(fields) == 1 else None
+        return next(iter(names)) if names and len(names) == 1 else None
 
     def _returns_only_module_rooted_contexts(self, callee: ast.FunctionDef | ast.AsyncFunctionDef, *, depth: int) -> bool:
         """A same-module factory whose every return is a module-rooted transaction context, judged in ITS scope.
@@ -7557,6 +7898,21 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         return _PRAGMA_ASSIGNMENT.fullmatch(text) is not None
 
     def _is_reviewed_sqlite_connection_control(self, execution: ast.Call) -> bool:
+        if self.path == "src/elspeth/core/landscape/database.py" and _symbol(execution) == "sqlite_busy_timeout":
+            # All three raw PRAGMAs, the checked wait, the prior value and
+            # the restore-or-invalidate path belong to this one helper.
+            owner = self._enclosing_function(execution)
+            return (
+                owner is not None
+                and self.declared_non_session_module
+                and _statement_fingerprint(owner) == "432e1c3fb67f1350"
+                and ast.unparse(execution)
+                in {
+                    "raw.execute('PRAGMA busy_timeout')",
+                    "raw.execute(f'PRAGMA busy_timeout={wait}')",
+                    "raw.execute(f'PRAGMA busy_timeout={previous}')",
+                }
+            )
         reviewed = _REVIEWED_SQLITE_CONNECTION_CONTROLS.get(self.path)
         if reviewed is None:
             return False
@@ -8537,6 +8893,34 @@ class _ProductionWriterCollector(ast.NodeVisitor):
     def _has_explicit_non_sql_execute_receiver(self, execution: ast.Call) -> bool:
         if not (isinstance(execution.func, ast.Attribute) and execution.func.attr == "execute"):
             return False
+        if (
+            self._module_qualified_name() == "elspeth.core.payload_ledger.executor"
+            and self.declared_non_session_module
+            and not execution.args
+            and not execution.keywords
+        ):
+            # The purge executor's private _batch(...).execute() dispatches
+            # work. Require the single return to construct that exact local type.
+            constructor: ast.expr | None = execution.func.value
+            if isinstance(constructor, ast.Name):
+                bindings, complete, _ = self._visible_reaching_bindings(execution, constructor.id)
+                if not complete or len(bindings) != 1:
+                    return False
+                constructor = bindings[0].value
+            if not isinstance(constructor, ast.Call):
+                return False
+            factory = self._local_callable_definition(constructor)
+            if factory is None or factory.name != "_batch" or factory.decorator_list:
+                return False
+            batch = "elspeth.core.payload_ledger.executor._Batch"
+            returns = self._direct_returns(factory)
+            if self._annotation_type_qualified_names(factory.returns) != {batch} or len(returns) != 1:
+                return False
+            value = returns[0].value
+            if not isinstance(value, ast.Call) or not isinstance(value.func, ast.Name) or value.func.id != "_Batch":
+                return False
+            reaching, complete, scope = self._visible_reaching_bindings(value, value.func.id)
+            return complete and scope is self.tree and len(reaching) == 1 and isinstance(reaching[0].node, ast.ClassDef)
         if isinstance(execution.func.value, ast.Attribute):
             annotation = self._self_attribute_annotation(execution, execution.func.value)
             declared = self._annotation_type_qualified_names(annotation)
@@ -10365,6 +10749,31 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         collector, and from there on the walk is strict.
         """
 
+        if (
+            self.path == "src/elspeth/core/payload_ledger/activation.py"
+            and _symbol(call) == "_require_fresh_database"
+            and isinstance(call.func, ast.Name)
+            and call.func.id in {"_require_local", "database_target_is_empty"}
+        ):
+            # The durability check reads raw driver state and a module SQL
+            # constant. The catalog helper also accepts an Engine, but here
+            # receives the existing Connection. Neither returns a capability.
+            # Bind the imports and both modules, including SQL and helpers.
+            imported = self._resolvable_imported_callee(call)
+            if imported is None or call.args != [argument] or call.keywords or argument.id != "conn":
+                return False
+            peer, definition = imported
+            if definition.name == "_require_local":
+                return (
+                    peer.path == "src/elspeth/core/payload_ledger/durability.py"
+                    and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
+                    == "945a1fb153f233bd9d362c51ec7c195a6cd9ff940f7a7d5f0a068b60452a61a7"
+                )
+            return (
+                peer.path == "src/elspeth/core/schema_shape.py"
+                and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
+                == "71d2f183c1b379bd49f3bb908851d48de42923eb353d690ff9bcb20aebb49c1f"
+            )
         if self._forward_is_own_wrapper_acquisition(call, argument, depth=depth, active=active, strict=strict):
             return True
         owner: _ProductionWriterCollector = self
@@ -11427,6 +11836,7 @@ class _CallerSideProof:
         self._collectors = [collector for collector, _ in collected]
         self._calls_by_name: dict[str, list[tuple[_ProductionWriterCollector, ast.Call]]] = {}
         self._references_by_name: dict[str, list[tuple[_ProductionWriterCollector, ast.AST]]] = {}
+        self._from_imports: list[tuple[_ProductionWriterCollector, ast.ImportFrom]] = []
         self._classes: dict[str, tuple[_ProductionWriterCollector, ast.ClassDef]] = {}
         self._functions: dict[
             str,
@@ -11442,7 +11852,9 @@ class _CallerSideProof:
         self._alias_package_reexports()
         for collector in self._collectors:
             for node in ast.walk(collector.tree):
-                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                if isinstance(node, ast.ImportFrom):
+                    self._from_imports.append((collector, node))
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                     self._references_by_name.setdefault(node.id, []).append((collector, node))
                 elif isinstance(node, ast.Attribute):
                     self._references_by_name.setdefault(node.attr, []).append((collector, node))
@@ -11457,10 +11869,21 @@ class _CallerSideProof:
         self._memo: dict[tuple[int, str], bool | None] = {}
         self._unreferenced: dict[int, bool] = {}
         self._cutoffs = 0
+        self._credential_initializer = self._reviewed_credential_initializer()
 
     def proven_site_indexes(self) -> dict[int, set[int]]:
         proven: dict[int, set[int]] = {}
         for collector in self._collectors:
+            # Only the BEGIN itself is local. CREATE still needs the separate
+            # schema and all-callers proof for its received connection.
+            if self._credential_initializer is not None and collector.path == "src/elspeth/web/auth/local.py":
+                for index, node in enumerate(collector.site_nodes):
+                    if (
+                        collector._enclosing_function(node) is self._credential_initializer
+                        and isinstance(node, ast.Call)
+                        and ast.unparse(node) == "conn.execute('BEGIN IMMEDIATE')"
+                    ):
+                        proven.setdefault(id(collector), set()).add(index)
             for index, definition, parameter in collector.parameter_received:
                 if self._parameter_proves_non_session(collector, definition, parameter, depth=0, active=frozenset()) is True:
                     proven.setdefault(id(collector), set()).add(index)
@@ -11616,9 +12039,90 @@ class _CallerSideProof:
         kwonly = [candidate.arg for candidate in definition.args.kwonlyargs]
         sites: list[tuple[_ProductionWriterCollector, ast.Call, ast.expr]] = []
         for passer, call in self._callback_passings(collector, definition):
+            arbitration = self._arbitration_callback(passer, call, definition, parameter)
+            if arbitration is not None:
+                sites.append(arbitration)
+                continue
             if not self._follow_callback(passer, call, definition, names, kwonly, parameter, sites, depth=0):
                 return None
         return sites
+
+    def _arbitration_callback(
+        self,
+        caller: _ProductionWriterCollector,
+        call: ast.Call,
+        definition: ast.FunctionDef | ast.AsyncFunctionDef,
+        parameter: str,
+    ) -> tuple[_ProductionWriterCollector, ast.Call, ast.expr] | None:
+        """Resolve the one partially bound preflight to its real invocation.
+
+        LedgerStore only binds the admission flag. The transaction must
+        supply the first argument in ArbitrationScope.transaction, which the
+        normal all-call-sites proof checks in that method's own scope.
+        """
+        if (
+            caller._module_qualified_name() != "elspeth.core.payload_ledger.store"
+            or _symbol(definition) != "LedgerStore._authorize"
+            or parameter != "conn"
+            or caller._imported_qualified_name(call.func) != "functools.partial"
+        ):
+            return None
+        if len(call.args) == 1 and _names_callback(call.args[0], definition):
+            if len(call.keywords) != 1 or call.keywords[0].arg != "admitting":
+                return None
+            binding = _parent_node(call)
+            if not isinstance(binding, ast.keyword) or binding.arg != "before_binding":
+                return None
+            outer = _parent_node(binding)
+            if not isinstance(outer, ast.Call) or caller._imported_qualified_name(outer.func) != "functools.partial":
+                return None
+            call = outer
+        if len(call.args) != 1 or len(call.keywords) != 1 or call.keywords[0].arg != "before_binding":
+            return None
+        opener = call.args[0]
+        if (
+            not isinstance(opener, ast.Attribute)
+            or opener.attr != "transaction"
+            or caller._payload_handle_owner(opener.value, use=call) != _ARBITRATION_SCOPE
+        ):
+            return None
+        option = _parent_node(call)
+        if not isinstance(option, ast.keyword) or option.arg != "transaction":
+            return None
+        transaction = _parent_node(option)
+        if (
+            not isinstance(transaction, ast.Call)
+            or caller._imported_qualified_name(transaction.func) != "elspeth.core.payload_ledger.durability.durable_transaction"
+            or not caller._landscape_payload_context(transaction, use=transaction, depth=0)
+            or _ARBITRATION_SCOPE not in self._classes
+        ):
+            return None
+        owner, klass = self._classes[_ARBITRATION_SCOPE]
+        method = owner.class_methods.get((id(klass), "transaction"))
+        if (
+            method is None
+            or len(method.decorator_list) != 1
+            or not owner.declared_non_session_module
+            or not owner._is_contextmanager_definition(method)
+        ):
+            return None
+        # Only a null check and one direct single-argument call. Storing or
+        # forwarding this callback would leave an unexamined call site.
+        uses = [_parent_node(n) for n in ast.walk(method) if isinstance(n, ast.Name) and n.id == "before_binding"]
+        if len(uses) != 2:
+            return None
+        guard, invocation = uses
+        if (
+            not isinstance(guard, ast.Compare)
+            or ast.unparse(guard) != "before_binding is not None"
+            or not isinstance(invocation, ast.Call)
+            or not isinstance(invocation.func, ast.Name)
+            or invocation.func.id != "before_binding"
+            or len(invocation.args) != 1
+            or invocation.keywords
+        ):
+            return None
+        return owner, invocation, invocation.args[0]
 
     def _callback_passings(
         self,
@@ -11907,6 +12411,71 @@ class _CallerSideProof:
             return argument.id
         return caller._parameter_behind_name(call, argument.id)
 
+    def _only_credential_import(self, name: str, module: str, path: str) -> bool:
+        """Require a single direct import and refuse wildcard exports of either credential module."""
+        imports = [
+            (collector.path, collector._relative_import_module(statement), alias.name, alias.asname)
+            for collector, statement in self._from_imports
+            for alias in statement.names
+            if alias.name == name
+            or (alias.name == "*" and collector._relative_import_module(statement) in {module, "elspeth.web.auth.local"})
+        ]
+        return imports == [(path, module, name, None)]
+
+    def _reviewed_credential_initializer(self) -> ast.FunctionDef | None:
+        """Bind the direct transaction to the owner-only opener and the two credential paths."""
+        name = "initialize_local_auth_store"
+        module = "elspeth.web.auth.local"
+        entry = self._functions.get(f"{module}.{name}")
+        if entry is None:
+            return None
+        local, definition = entry
+        if (
+            local.path != "src/elspeth/web/auth/local.py"
+            or not isinstance(definition, ast.FunctionDef)
+            or len(local.definition_bindings.get((id(local.tree), name), ())) != 1
+            or hashlib.sha256(stable_ast_dump(definition).encode()).hexdigest()
+            != "488ed16237760c9a2f045545783f5e8ac9366da97b900fd9c8fef30d68016944"
+        ):
+            return None
+        for node in ast.walk(definition):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id == "closing" and local._imported_qualified_name(node.func) != "contextlib.closing":
+                return None
+            if node.func.id == "_connect_owner_only_database":
+                opener = local._local_callable_definition(node)
+                if (
+                    opener is None
+                    or hashlib.sha256(stable_ast_dump(opener).encode()).hexdigest()
+                    != "9fb563dea77e6ab415df2cf3483b08c067b5cb8bb6d08231c0b04ea5cec921cb"
+                ):
+                    return None
+        enroll = "src/elspeth/web/enroll.py"
+        if not self._only_credential_import(name, module, enroll):
+            return None
+        expected = {
+            (local.path, "LocalAuthProvider.__init__"): ("db_path", "initialize_local_auth_store(db_path)"),
+            (enroll, "enroll"): ("settings", "initialize_local_auth_store(settings.data_dir / 'auth.db')"),
+        }
+        calls = self._calls_by_name.get(name, [])
+        for caller, call in calls:
+            shape = expected.pop((caller.path, _symbol(call)), None)
+            owner = caller._enclosing_function(call)
+            if (
+                shape is None
+                or owner is None
+                or ast.unparse(call) != shape[1]
+                or not any(arg.arg == shape[0] for arg in owner.args.args)
+                or caller._name_reassigned_in(owner, shape[0])
+                or caller._call_targets_definition(call, definition, local.path) is not True
+            ):
+                return None
+        functions = {id(call.func) for _, call in calls}
+        if expected or any(id(node) not in functions for _, node in self._references_by_name.get(name, [])):
+            return None
+        return definition
+
     def _fresh_credential_schema_argument(self, caller: _ProductionWriterCollector, call: ast.AST, argument: ast.expr) -> bool:
         """The exact reviewed fresh-auth bootstrap, never an arbitrary SQLite connection.
 
@@ -11919,66 +12488,32 @@ class _CallerSideProof:
         helper = "create_local_auth_schema"
         if (
             caller.path != local_path
-            or _symbol(call) != "LocalAuthProvider._ensure_schema"
+            or self._credential_initializer is None
+            or caller._enclosing_function(call) is not self._credential_initializer
             or not isinstance(argument, ast.Name)
             or argument.id != "conn"
             or not isinstance(call, ast.Call)
             or caller._imported_qualified_name(call.func) != f"elspeth.web.auth.local_schema.{helper}"
         ):
             return False
-        expected = {
-            (local_path, "_ensure_schema"): "284f1553301ba2cce25a9a7bb498eb680241e217410794162fa9949412db1f03",
-            # 6f8ac51139..e9c13618ff adds full sync on the private reference connection.
-            # Admission, canonical schema SQL and both create_local_auth_schema callers are unchanged.
-            (schema_path, "<module>"): "6c42f727ab1fb43fa67965b287a2965891d516d96fdaca20a3e9e1a5cb3cf6c1",
-        }
-        observed: dict[tuple[str, str], str] = {}
-        for collector in self._collectors:
-            if collector.path == schema_path:
-                observed[(schema_path, "<module>")] = hashlib.sha256(stable_ast_dump(collector.tree).encode()).hexdigest()
-            for node in ast.walk(collector.tree):
-                name = ""
-                if isinstance(node, ast.FunctionDef):
-                    name = node.name
-                elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                    name = node.targets[0].id
-                key = (collector.path, name)
-                if key in expected:
-                    if key in observed:
-                        return False
-                    observed[key] = hashlib.sha256(stable_ast_dump(node).encode()).hexdigest()
-                    guards = [
-                        candidate
-                        for candidate in ast.walk(node)
-                        if isinstance(candidate, ast.Call)
-                        and isinstance(candidate.func, ast.Name)
-                        and candidate.func.id == "admit_local_auth_schema"
-                    ]
-                    if len(guards) != 1 or collector._imported_qualified_name(guards[0].func) != (
-                        "elspeth.web.auth.local_schema.admit_local_auth_schema"
-                    ):
-                        return False
-                if isinstance(node, ast.ImportFrom) and any(
-                    (
-                        alias.name == "*"
-                        and collector._relative_import_module(node) in {"elspeth.web.auth.local_schema", "elspeth.web.auth.local"}
-                    )
-                    or (
-                        alias.name == helper
-                        and (
-                            collector.path != local_path
-                            or alias.asname
-                            or collector._relative_import_module(node) != "elspeth.web.auth.local_schema"
-                        )
-                    )
-                    for alias in node.names
-                ):
-                    return False
-        if observed != expected:
+        schema = caller.peers.get(schema_path)
+        if (
+            schema is None
+            or hashlib.sha256(stable_ast_dump(schema.tree).encode()).hexdigest()
+            != "6c42f727ab1fb43fa67965b287a2965891d516d96fdaca20a3e9e1a5cb3cf6c1"
+            or not self._only_credential_import(helper, "elspeth.web.auth.local_schema", local_path)
+        ):
+            return False
+        guards = [
+            candidate
+            for candidate in ast.walk(self._credential_initializer)
+            if isinstance(candidate, ast.Call) and isinstance(candidate.func, ast.Name) and candidate.func.id == "admit_local_auth_schema"
+        ]
+        if len(guards) != 1 or caller._imported_qualified_name(guards[0].func) != "elspeth.web.auth.local_schema.admit_local_auth_schema":
             return False
         calls = self._calls_by_name.get(helper, [])
         if len(calls) != 2 or {(collector.path, _symbol(node)) for collector, node in calls} != {
-            (local_path, "LocalAuthProvider._ensure_schema"),
+            (local_path, "initialize_local_auth_store"),
             (schema_path, "admit_local_auth_schema"),
         }:
             return False
@@ -12542,6 +13077,100 @@ def test_sessions_metadata_table_policy_is_exact_and_protected() -> None:
     for logical_name, table in _PROTECTED_LOGICAL_TABLES.items():
         assert table in policies, f"protected Sessions table {logical_name!r} ({table!r}) is unclassified"
         assert policies[table].authority, f"protected Sessions table {logical_name!r} has no named authority"
+
+
+def test_shared_import_authorities_are_exact_and_contained(tmp_path: Path) -> None:
+    root = _repo_root()
+    path = root / _SHARED_IMPORT_PATH
+    reviewed = [site for site in _REVIEWED_WRITERS if site.path == _SHARED_IMPORT_PATH]
+    reads = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == _SHARED_IMPORT_PATH]
+    live, stale = subtract_reviewed_read_identities(scan_production_writers([path], anchor=root), reads)
+    assert len(reads) == 3 and not stale
+    assert inventory_drift(live, reviewed) == ([], [])
+    assert authority_policy_violations(live, _TABLE_POLICIES) == ([], [])
+    assert connection_authority_violations(live) == []
+    assert Counter((site.authority, site.table, site.operation) for site in live) == Counter(
+        {
+            ("SessionOperationAuthority", "shared_import_attempts", "insert"): 1,
+            ("SessionMutationAuthority", "shared_import_attempts", "delete"): 1,
+            ("SessionMutationAuthority", "shared_imports", "update"): 1,
+            ("SharedImportAuthority", "shared_imports", "upsert"): 2,
+            ("SharedImportAuthority", "shared_imports", "update"): 2,
+            ("SharedImportAuthority", "shared_import_files", "insert"): 1,
+            ("SharedImportAuthority", "shared_import_files", "delete"): 1,
+            ("SharedImportAuthority", "shared_import_attempts", "update"): 2,
+            ("SharedImportAuthority", "<sessions-write-connection>", "write_connection"): 6,
+        }
+    )
+    # Publication consumes exactly the live attempt. An edited predicate
+    # must invalidate the identity even with the same authority and count.
+    [deletion] = [site for site in live if site.table == "shared_import_attempts" and site.operation == "delete"]
+    wrong = replace(deletion, authority="SharedImportAuthority")
+    assert [site for site, _ in authority_policy_violations([wrong], _TABLE_POLICIES)[1]] == [wrong]
+    mutant = tmp_path / _SHARED_IMPORT_PATH
+    mutant.parent.mkdir(parents=True)
+    # Keep the same external helper visibility on both sides of the edit.
+    source = path.read_text()
+    mutant.write_text(source)
+    baseline = scan_production_writers([mutant], anchor=tmp_path)
+    assert deletion in baseline
+    mutant.write_text(source.replace("a.import_id == identifier, a.abandoned_at.is_(None)", "a.import_id == identifier"))
+    changed = scan_production_writers([mutant], anchor=tmp_path)
+    unexpected, removed = inventory_drift(changed, baseline)
+    assert removed == [deletion]
+    assert len(unexpected) == 1 and replace(unexpected[0], fingerprint=deletion.fingerprint) == deletion
+
+
+@pytest.mark.parametrize(
+    ("path", "helper", "symbol", "transaction_pin", "helper_pin", "guard"),
+    [
+        (
+            "src/elspeth/web/coordination/repository.py",
+            "attach_import_on",
+            "_SessionOperationAuthorityRepository.create_session_with_initial_fence",
+            "357b09ec6028268b",
+            "5f3c2bda5aa2ae6c",
+            "_require_draft_on",
+        ),
+        (
+            "src/elspeth/web/sessions/service.py",
+            "publish_import_on",
+            "SessionServiceImpl.save_composition_state_with_interpretations._sync",
+            "6b02beeba512f390",
+            "3ab91d222adb87fb",
+            "_verify_seed_on",
+        ),
+    ],
+)
+def test_shared_import_transaction_and_callee_are_reviewed_together(
+    path: str,
+    helper: str,
+    symbol: str,
+    transaction_pin: str,
+    helper_pin: str,
+    guard: str,
+) -> None:
+    """Bind provisional attachment to CREATE and one-time publication to the seed transaction."""
+    root = _repo_root()
+    tree = ast.parse((root / path).read_text())
+    _attach_parents(tree)
+    collector = _ProductionWriterCollector(path, tree, anchor=root)
+    [call] = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == helper]
+    assert _symbol(call) == symbol
+    imported = collector._resolvable_imported_callee(call)
+    assert imported is not None
+    target, definition = imported
+    assert target.path == _SHARED_IMPORT_PATH
+    assert _statement_fingerprint(call) == transaction_pin
+    assert target._connection_reach_fingerprint(definition) == helper_pin
+    # An unrelated connection, or a different validation helper with the
+    # same write, must independently invalidate its side of the transfer.
+    assert isinstance(call.args[0], ast.Name) and call.args[0].id == "conn"
+    call.args[0].id = "other"
+    assert _statement_fingerprint(call) != transaction_pin
+    [check] = [node for node in ast.walk(definition) if isinstance(node, ast.Name) and node.id == guard]
+    check.id = "other"
+    assert target._connection_reach_fingerprint(definition) != helper_pin
 
 
 def test_skill_markdown_history_authority_is_exact_contained_and_complete() -> None:
@@ -17099,12 +17728,14 @@ def _package_premise_findings(tmp_path: Path, relative: str, *, imports: str = "
     return Counter((site.symbol, site.table, site.operation) for site in scan_production_writers([source], anchor=tmp_path))
 
 
+@pytest.mark.parametrize("package", ["landscape", "payload_ledger"])
 def test_package_premise_classifies_module_bound_executions_in_a_declared_landscape_module(
     tmp_path: Path,
+    package: str,
 ) -> None:
     """Rule 1 acceptance: a declared module with no elspeth.web import executes on the connection it bound."""
 
-    assert _package_premise_findings(tmp_path, "src/elspeth/core/landscape/repo.py") == Counter(
+    assert _package_premise_findings(tmp_path, f"src/elspeth/core/{package}/repo.py") == Counter(
         {
             # The parameter-received helper stays fail-closed (merge writer's default).
             ("parameter_received", "<unresolved-session-write>", "unknown_execute"): 1,
@@ -17129,7 +17760,8 @@ def test_package_premise_does_not_apply_outside_the_declared_packages(
     )
 
 
-def test_package_premise_is_revoked_by_a_session_shaped_import(tmp_path: Path) -> None:
+@pytest.mark.parametrize("package", ["landscape", "payload_ledger"])
+def test_package_premise_is_revoked_by_a_session_shaped_import(tmp_path: Path, package: str) -> None:
     """Rule 1 tripwire: one elspeth.web import in a declared module re-opens every execution it classified."""
 
     for imports in (
@@ -17137,7 +17769,7 @@ def test_package_premise_is_revoked_by_a_session_shaped_import(tmp_path: Path) -
         "from elspeth.web.sessions.engine import create_session_engine\n",
         "import elspeth.web.sessions.models\n",
     ):
-        assert _package_premise_findings(tmp_path, "src/elspeth/core/landscape/repo.py", imports=imports) == Counter(
+        assert _package_premise_findings(tmp_path, f"src/elspeth/core/{package}/repo.py", imports=imports) == Counter(
             {
                 (
                     "Repo.module_bound",
@@ -17202,6 +17834,183 @@ def _caller_side_findings(tmp_path: Path, extra: dict[str, str] | None = None) -
         for site in scan_production_writers(files, anchor=tmp_path)
         if site.table == "<unresolved-session-write>"
     )
+
+
+def test_transition_digest_requires_proven_landscape_callers(tmp_path: Path) -> None:
+    """The real three digest statements stay visible without a caller or with one unproven caller."""
+    path = "src/elspeth/core/payload_ledger/transitions.py"
+    transitions = (_repo_root() / path).read_text()
+    caller = """\
+        from elspeth.core.landscape.database import LandscapeDB
+        from elspeth.core.payload_ledger.durability import durable_transaction
+        from elspeth.core.payload_ledger.transitions import transition_digest
+
+        def decide(db: LandscapeDB, confirm, binding, request):
+            with durable_transaction(db, confirm=confirm) as conn:
+                transition_digest(conn, binding, sha256=request.sha256, expected=None, state=request.state,
+                                  byte_receipt=None, protection_hint=0, operation_id=request.operation_id, actor_id=request.actor_id)
+    """
+    unproven = Counter({(path, "transition_digest", "<unresolved-session-write>"): 3})
+    assert _caller_side_findings(tmp_path, {path: transitions}) == unproven
+    files = {path: transitions, "src/elspeth/core/payload_ledger/store.py": caller}
+    assert _caller_side_findings(tmp_path, files) == Counter()
+    foreign = caller.replace("elspeth.core.payload_ledger.durability", "another.store").replace("db: LandscapeDB", "db")
+    assert _caller_side_findings(tmp_path, files | {"src/elspeth/web/other.py": foreign}) == unproven
+
+
+def test_payload_cleanup_requires_the_real_reap_caller(tmp_path: Path) -> None:
+    attempts = "src/elspeth/core/payload_ledger/attempts.py"
+    cleanup = "src/elspeth/core/payload_ledger/cleanup.py"
+    root = _repo_root()
+    modules = {path: (root / path).read_text() for path in (attempts, cleanup)}
+    key = (attempts, "reap_on", "<unresolved-session-write>")
+    assert _caller_side_findings(tmp_path, {attempts: modules[attempts]})[key] == 1
+    assert _caller_side_findings(tmp_path, modules)[key] == 0
+    replacement = modules[cleanup].replace("reap_on(conn, scope.binding", "reap_on(other, scope.binding")
+    assert _caller_side_findings(tmp_path, modules | {cleanup: replacement})[key] == 1
+
+
+def test_payload_contexts_require_real_ownership(tmp_path: Path) -> None:
+    source = """\
+        from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
+        from elspeth.core.payload_ledger.durability import durable_engine_transaction
+        from elspeth.core.payload_ledger.arbitration import ArbitrationScope, _transaction
+
+        def proven(db: LandscapeDB, engine: Tier1Engine, scope: ArbitrationScope, limits, deadline, confirm, stmt):
+            with db.read_only_connection() as conn:
+                conn.execute(stmt)
+            with _transaction(db, limits, deadline) as conn:
+                conn.execute(stmt)
+            with durable_engine_transaction(engine, confirm=confirm) as conn:
+                conn.execute(stmt)
+            with scope.coordination_transaction(engine) as conn:
+                conn.execute(stmt)
+    """
+    path = "src/elspeth/core/payload_ledger/subject.py"
+    assert _caller_side_findings(tmp_path, {path: source}) == Counter()
+    unknown = source.replace("db: LandscapeDB, engine: Tier1Engine, scope: ArbitrationScope", "db, engine, scope")
+    assert _caller_side_findings(tmp_path, {path: unknown}) == Counter({(path, "proven", "<unresolved-session-write>"): 4})
+
+
+def test_payload_contexts_require_a_unique_scope_alias(tmp_path: Path) -> None:
+    source = """\
+        from elspeth.core.payload_ledger.arbitration import ArbitrationScope
+
+        class Worker:
+            scope: ArbitrationScope
+
+            def decide(self, other, stmt):
+                scope = self.scope
+                with scope.transaction() as conn:
+                    conn.execute(stmt)
+    """
+    path = "src/elspeth/core/payload_ledger/subject.py"
+    assert _caller_side_findings(tmp_path, {path: source}) == Counter()
+    for changed in (
+        source.replace("scope = self.scope", "scope = other"),
+        source.replace("scope = self.scope", "scope = self.scope if other is None else other"),
+        source.replace("elspeth.core.payload_ledger.arbitration", "another"),
+    ):
+        assert _caller_side_findings(tmp_path, {path: changed}) == Counter({(path, "Worker.decide", "<unresolved-session-write>"): 1})
+
+
+def test_enrollment_read_requires_both_reviewed_helpers(tmp_path: Path) -> None:
+    root = _repo_root()
+    activation = "src/elspeth/core/payload_ledger/activation.py"
+    durability = "src/elspeth/core/payload_ledger/durability.py"
+    schema = "src/elspeth/core/schema_shape.py"
+    for path in (activation, durability, schema):
+        _s_module(tmp_path, path, (root / path).read_text())
+    source = tmp_path / activation
+    reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == activation]
+    live = scan_production_writers([source], anchor=tmp_path)
+    assert len(live) == len(reviewed) == 1
+    assert subtract_reviewed_read_identities(live, reviewed) == ([], [])
+    assert live[0].authority is None and not live[0].connection_escape
+
+    for path, marker, replacement in (
+        (durability, "SELECT current_setting('fsync')", "DELETE FROM sessions RETURNING current_setting('fsync')"),
+        (durability, "if driver.autocommit is not False:", "if store(driver):"),
+        (schema, "return _connection_target_is_empty(bind)", "return store(bind)"),
+        (schema, "SELECT 1 FROM pg_catalog.pg_namespace", "DELETE FROM sessions"),
+        (activation, "from elspeth.core.payload_ledger.durability import _require_local", "from other import _require_local"),
+        (activation, "from elspeth.core.schema_shape import database_target_is_empty", "from other import database_target_is_empty"),
+    ):
+        original = (root / path).read_text()
+        assert original.count(marker) == 1
+        (tmp_path / path).write_text(original.replace(marker, replacement))
+        changed = scan_production_writers([source], anchor=tmp_path)
+        assert changed == [replace(live[0], connection_escape=True)]
+        assert subtract_reviewed_read_identities(changed, reviewed) == (changed, reviewed)
+        (tmp_path / path).write_text(original)
+
+
+def test_payload_batch_execute_requires_the_local_batch_factory(tmp_path: Path) -> None:
+    path = "src/elspeth/core/payload_ledger/executor.py"
+    source = """\
+        class _Batch:
+            def __init__(self, db):
+                self.db = db
+
+            def execute(self):
+                return 1
+
+        def _batch(db) -> _Batch:
+            return _Batch(db)
+
+        def invoke(db):
+            return _batch(db).execute()
+    """
+    assert _caller_side_findings(tmp_path, {path: source}) == Counter()
+    alias = source.replace("return _batch(db).execute()", "batch = _batch(db)\n            return batch.execute()")
+    assert _caller_side_findings(tmp_path, {path: alias}) == Counter()
+    for changed in (
+        source.replace("return _Batch(db)", "return db"),
+        alias.replace("batch = _batch(db)", "batch = db"),
+        source.replace("return _Batch(db)", "_Batch = db\n            return _Batch(db)"),
+        source.replace("execute()", "execute(statement)"),
+        source.replace("_batch(db).execute()", "db.execute()"),
+    ):
+        assert _caller_side_findings(tmp_path, {path: changed}) == Counter({(path, "invoke", "<unresolved-session-write>"): 1})
+
+
+def test_payload_arbitration_callback_proves_the_actual_invocation(tmp_path: Path) -> None:
+    path = "src/elspeth/core/payload_ledger/store.py"
+    arbitration = "src/elspeth/core/payload_ledger/arbitration.py"
+    scope = (_repo_root() / arbitration).read_text()
+    caller = """\
+        from functools import partial
+        from elspeth.core.payload_ledger.durability import durable_transaction
+        from elspeth.core.payload_ledger.arbitration import ArbitrationScope
+
+        class LedgerStore:
+            def _authorize(self, conn, *, admitting=False):
+                conn.execute(opaque_statement)
+
+            def _claim(self, scope: ArbitrationScope, confirm):
+                with durable_transaction(
+                    self.db, transaction=partial(scope.transaction, before_binding=partial(self._authorize, admitting=True)), confirm=confirm
+                ) as conn:
+                    return None
+    """
+
+    def findings(body: str, invoker: str) -> int:
+        sites = _caller_side_findings(tmp_path, {path: body, arbitration: invoker})
+        return sites[path, "LedgerStore._authorize", "<unresolved-session-write>"]
+
+    assert findings(caller, scope) == 0
+    direct = caller.replace("partial(self._authorize, admitting=True)", "self._authorize")
+    assert findings(direct, scope) == 0
+    for changed in (
+        caller.replace("from functools", "from another"),
+        caller.replace("scope: ArbitrationScope", "scope"),
+        caller.replace("scope.transaction", "scope.unverified"),
+        caller.replace("admitting=True", "conn=another"),
+        caller.replace("transaction=partial", "confirm=partial").replace("confirm=confirm", "transaction=confirm"),
+    ):
+        assert findings(changed, scope) == 1
+    assert findings(caller, scope.replace("before_binding(conn)", "before_binding(other)")) == 1
+    assert findings(caller, scope.replace("before_binding(conn)", "save(before_binding)")) == 1
 
 
 def test_caller_side_proof_clears_a_helper_every_caller_binds_to_a_module_bound_connection(
@@ -17407,11 +18216,10 @@ def test_caller_side_proof_binds_the_parameter_of_an_imported_method_after_self(
 def test_scheduler_fencing_factories_are_declared_landscape_acquisitions(
     tmp_path: Path,
 ) -> None:
-    """``fenced_write`` and ``legacy_unfenced_recover_expired_leases_write`` return the declared factories' transactions.
+    """The scheduler's leader, worker and item fences use Landscape transactions.
 
     Placed outside the declared packages so the package premise cannot
-    classify anything: the two factories alone make the acquisition a
-    Landscape one, and an undeclared wrapper of the same shape does not.
+    classify anything. Only declared factories establish the provenance.
     """
 
     source = tmp_path / "src/elspeth/engine/scheduler_client.py"
@@ -17420,6 +18228,8 @@ def test_scheduler_fencing_factories_are_declared_landscape_acquisitions(
         textwrap.dedent(
             """\
             from sqlalchemy import update
+            from elspeth.core.landscape.item_fencing import fenced_item_transaction
+            from elspeth.core.landscape.run_coordination_repository import fenced_member_transaction
             from elspeth.core.landscape.scheduler.fencing import fenced_write, legacy_unfenced_recover_expired_leases_write
             from elspeth.core.landscape.scheduler.other import undeclared_write
             from elspeth.core.landscape.schema import token_work_items_table
@@ -17436,6 +18246,14 @@ def test_scheduler_fencing_factories_are_declared_landscape_acquisitions(
                     with legacy_unfenced_recover_expired_leases_write(self._engine) as conn:
                         conn.execute(update(token_work_items_table).values(status="ready"))
 
+                def rotate_member(self, member):
+                    with fenced_member_transaction(self._engine, member_token=member, verb="rotate") as conn:
+                        conn.execute(update(token_work_items_table).values(status="ready"))
+
+                def rotate_item(self, member, item):
+                    with fenced_item_transaction(self._engine, member_token=member, work_item=item, verb="rotate") as conn:
+                        conn.execute(update(token_work_items_table).values(status="ready"))
+
                 def rotate_undeclared(self):
                     with undeclared_write(self._engine) as conn:
                         conn.execute(update(token_work_items_table).values(status="ready"))
@@ -17445,7 +18263,7 @@ def test_scheduler_fencing_factories_are_declared_landscape_acquisitions(
     sites = scan_production_writers([source], anchor=tmp_path)
     # A proven non-Sessions execution leaves no row anywhere; an undeclared
     # wrapper of the same shape is not an acquisition and its execution is
-    # unresolved. Reverting the two factory declarations adds two such rows.
+    # unresolved. Removing a factory declaration adds a row for that method.
     assert Counter((site.symbol, site.table, site.operation) for site in sites) == Counter(
         {
             (
@@ -19184,6 +20002,30 @@ def test_self_attribute_with_a_declared_non_sql_type_is_not_a_database_execute(
     )
 
 
+def test_landscape_sqlite_busy_timeout_is_exactly_scoped(tmp_path: Path) -> None:
+    """Only the reviewed check, set and restore on one raw SQLite handle are connection controls."""
+    path = "src/elspeth/core/landscape/database.py"
+    source = (_repo_root() / path).read_text()
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+
+    def unresolved(body: str) -> int:
+        target.write_text(body)
+        return sum(
+            site.symbol == "sqlite_busy_timeout" and site.operation == "unknown_execute"
+            for site in scan_production_writers([target], anchor=tmp_path)
+        )
+
+    assert unresolved(source) == 0
+    for original, changed in (
+        ("raw = conn.connection.driver_connection", "raw = other.connection.driver_connection"),
+        ("PRAGMA busy_timeout={wait}", "PRAGMA busy_timeout={previous}"),
+        ("type(wait) is not int", "type(wait) is not float"),
+    ):
+        assert original in source
+        assert unresolved(source.replace(original, changed)) == 3
+
+
 def test_rate_limiter_transaction_controls_require_the_reviewed_connection(tmp_path: Path) -> None:
     """Changing the bucket's connection or transaction statements reopens review."""
     relative = "src/elspeth/core/rate_limit/limiter.py"
@@ -20015,6 +20857,9 @@ def test_read_only_detection_rejects_arbitrary_wrappers_but_accepts_closed_fluen
                     conn.execute(
                         sa.select(runs_table)
                         .select_from(runs_table)
+                        .join_from(runs_table, other_table)
+                        .add_columns(other_table.c.name)
+                        .filter_by(name="source")
                         .where(runs_table.c.run_id == "run-1")
                         .order_by(runs_table.c.run_id)
                         .limit(1)
@@ -20659,6 +21504,17 @@ def test_writer_manifest_is_bidirectional_and_multiplicity_aware(
         "reexport_alias",
         "reexport_star",
         "alias_reference",
+        "begin",
+        "opener_binding",
+        "opener_destination",
+        "closing_binding",
+        "provider_path",
+        "enroll_path",
+        "enroll_binding",
+        "missing_enroll",
+        "initializer_alias",
+        "initializer_reference",
+        "extra_initializer",
     ],
 )
 def test_credential_schema_premise_is_exact_and_rejects_changed_inputs(tmp_path: Path, mutation: str) -> None:
@@ -20667,6 +21523,8 @@ def test_credential_schema_premise_is_exact_and_rejects_changed_inputs(tmp_path:
     schema_path = Path("src/elspeth/web/auth/local_schema.py")
     local_source = (root / local_path).read_text()
     schema_source = (root / schema_path).read_text()
+    enroll_path = Path("src/elspeth/web/enroll.py")
+    enroll_source = (root / enroll_path).read_text()
     extra_source = ""
     if mutation == "sql":
         original = "password_hash TEXT NOT NULL"
@@ -20707,10 +21565,41 @@ def test_credential_schema_premise_is_exact_and_rejects_changed_inputs(tmp_path:
         extra_source = "from elspeth.web.auth.local import create_local_auth_schema as alias\ndef extra(conn):\n    alias(conn)\n"
     elif mutation == "reexport_star":
         extra_source = "from elspeth.web.auth.local import *\ndef extra(conn):\n    create_local_auth_schema(conn)\n"
+    elif mutation == "begin":
+        original = 'conn.execute("BEGIN IMMEDIATE")\n        if admit_local_auth_schema(conn):'
+        assert local_source.count(original) == 1
+        local_source = local_source.replace(original, original.replace("BEGIN IMMEDIATE", "BEGIN"))
+    elif mutation == "opener_binding":
+        local_source += "\n_connect_owner_only_database = lambda path: other_connection\n"
+    elif mutation == "opener_destination":
+        original = "conn = sqlite3.connect(connection_path)"
+        assert local_source.count(original) == 1
+        local_source = local_source.replace(original, "conn = sqlite3.connect(other_path)")
+    elif mutation == "closing_binding":
+        local_source += "\nclosing = lambda connection: other_connection\n"
+    elif mutation == "provider_path":
+        original = "initialize_local_auth_store(db_path)"
+        assert local_source.count(original) == 1
+        local_source = local_source.replace(original, "initialize_local_auth_store(other_path)")
+    elif mutation == "enroll_path":
+        original = 'initialize_local_auth_store(settings.data_dir / "auth.db")'
+        assert enroll_source.count(original) == 1
+        enroll_source = enroll_source.replace(original, original.replace("auth.db", "sessions.db"))
+    elif mutation == "enroll_binding":
+        enroll_source += "\ninitialize_local_auth_store = other\n"
+    elif mutation == "missing_enroll":
+        enroll_source = ""
+    elif mutation == "initializer_alias":
+        extra_source = "from elspeth.web.auth.local import initialize_local_auth_store as init\ninit(other_path)\n"
+    elif mutation == "initializer_reference":
+        extra_source = "import elspeth.web.auth.local as local\nalias = local.initialize_local_auth_store\n"
+    elif mutation == "extra_initializer":
+        local_source += "\ndef extra(path):\n    initialize_local_auth_store(path)\n"
     (tmp_path / local_path).parent.mkdir(parents=True)
     (tmp_path / local_path).write_text(local_source)
     (tmp_path / schema_path).write_text(schema_source)
-    paths = [tmp_path / local_path, tmp_path / schema_path]
+    (tmp_path / enroll_path).write_text(enroll_source)
+    paths = [tmp_path / local_path, tmp_path / schema_path, tmp_path / enroll_path]
     if extra_source:
         extra_path = tmp_path / "src/elspeth/extra.py"
         extra_path.write_text(extra_source)
@@ -20718,6 +21607,23 @@ def test_credential_schema_premise_is_exact_and_rejects_changed_inputs(tmp_path:
     sites = scan_production_writers(paths, anchor=tmp_path)
     schema_writes = [site for site in sites if site.path == schema_path.as_posix() and site.operation != "write_connection"]
     assert bool(schema_writes) is (mutation != "none")
+    transactions = [site.operation for site in sites if site.path == local_path.as_posix() and site.symbol == "initialize_local_auth_store"]
+    shared_premise_changed = mutation in {
+        "begin",
+        "guard",
+        "opener_binding",
+        "opener_destination",
+        "closing_binding",
+        "provider_path",
+        "enroll_path",
+        "enroll_binding",
+        "missing_enroll",
+        "initializer_alias",
+        "initializer_reference",
+        "extra_initializer",
+        "reexport_star",
+    }
+    assert transactions == (["unknown_execute"] if shared_premise_changed else [])
 
 
 def test_non_session_connection_manifest_is_bidirectional_and_exact() -> None:
@@ -20750,12 +21656,12 @@ def test_live_connection_domain_classification_is_exact() -> None:
         "open_export_read_transaction",
         "<sessions-write-connection>",
         "write_connection",
-        "ffdb0616b1c68213",
+        "abdee2d7dae584d4",
         1,
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 57
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 63
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(
@@ -20920,6 +21826,15 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "SessionSchemaAuthority",
         ),
         WriterIdentity(
+            "src/elspeth/core/payload_ledger/activation.py",
+            "_require_fresh_database",
+            "<sessions-write-connection>",
+            "write_connection",
+            "7c1e20d58492d04b",
+            1,
+            None,
+        ),
+        WriterIdentity(
             "src/elspeth/core/schema_shape.py",
             "database_target_is_empty",
             "<sessions-write-connection>",
@@ -20933,7 +21848,16 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "probe_schema_shape",
             "<sessions-write-connection>",
             "write_connection",
-            "701a4d03f32ac0d4",
+            "202aed5dd18d0414",
+            1,
+            None,
+        ),
+        WriterIdentity(
+            "src/elspeth/core/landscape/database.py",
+            "probe_schema_shape",
+            "<sessions-write-connection>",
+            "write_connection",
+            "7acb007111b8cb7e",
             1,
             None,
         ),
@@ -21216,14 +22140,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     ),
     KnownDrift(
         "uncontained_connection",
-        "src/elspeth/engine/orchestrator/resume.py",
-        "pending_source_snapshot_rows",
-        "<non-session-write-connection>",
-        "write_connection",
-        1,
-    ),
-    KnownDrift(
-        "uncontained_connection",
         "src/elspeth/plugins/infrastructure/clients/deadline.py",
         "DeadlineNetworkBackend.connect_tcp",
         "<sessions-write-connection>",
@@ -21423,14 +22339,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unexpected_writer",
         "src/elspeth/core/landscape/_database_ops.py",
-        "DatabaseOps.execute_insert_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/_database_ops.py",
         "ReadSnapshot.select_all",
         "<unresolved-session-write>",
         "unknown_execute",
@@ -21446,138 +22354,10 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     ),
     KnownDrift(
         "unexpected_writer",
-        "src/elspeth/core/landscape/data_flow/graph.py",
-        "GraphAuditRepository.update_node_output_contract",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/data_flow/outcomes.py",
-        "TokenOutcomeRepository._execute_fetchone",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/data_flow/outcomes.py",
-        "TokenOutcomeRepository._execute_lock_query",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/data_flow/outcomes.py",
-        "TokenOutcomeRepository.record_token_outcome_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/data_flow/outcomes.py",
-        "TokenOutcomeRepository.record_token_outcomes_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/data_flow/tokens.py",
-        "RowTokenRepository._insert_child_tokens_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        2,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/data_flow/tokens.py",
-        "RowTokenRepository._insert_lineage_frames_many",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/data_flow/tokens.py",
-        "RowTokenRepository.expand_token",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        3,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/data_flow/tokens.py",
-        "RowTokenRepository.fork_token",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        2,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/data_flow/tokens.py",
-        "RowTokenRepository.record_empty_expansion",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
         "src/elspeth/core/landscape/database.py",
         "LandscapeDB._set_sqlite_schema_epoch",
         "<sessions-write-connection>",
         "write_connection",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/execution/calls.py",
-        "CallAuditRepository._insert_allocated_call",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/execution/calls.py",
-        "CallAuditRepository._update_call_refs_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/execution/node_states.py",
-        "NodeStateRepository._insert_routing_events_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        2,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/execution/node_states.py",
-        "NodeStateRepository.complete_node_state_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/item_fencing.py",
-        "fenced_item_transaction",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/run_coordination_repository.py",
-        "RunCoordinationRepository.depart_worker",
-        "<unresolved-session-write>",
-        "unknown_execute",
         1,
     ),
     KnownDrift(
@@ -21590,22 +22370,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     ),
     KnownDrift(
         "unexpected_writer",
-        "src/elspeth/core/landscape/run_coordination_repository.py",
-        "record_coordination_event",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/run_lifecycle_repository.py",
-        "RunLifecycleRepository.record_readiness_check",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
         "src/elspeth/core/landscape/run_start_admission.py",
         "RunStartAdmissionRepository.observe",
         "<non-session-write-connection>",
@@ -21614,59 +22378,11 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     ),
     KnownDrift(
         "unexpected_writer",
-        "src/elspeth/core/landscape/scheduler/dispositions.py",
-        "SchedulerDispositionRepository._transition_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        4,
-    ),
-    KnownDrift(
-        "unexpected_writer",
         "src/elspeth/core/landscape/scheduler/events.py",
         "SchedulerEventStore.record",
         "<unresolved-session-write>",
         "unknown_execute",
         1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/scheduler/events.py",
-        "SchedulerEventStore.record_many",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/scheduler/group_losses.py",
-        "record_group_losses",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        2,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/scheduler/leases.py",
-        "SchedulerLeaseRepository.claim_ready_row",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/scheduler/leases.py",
-        "SchedulerLeaseRepository.heartbeat_lease",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/core/landscape/scheduler/work_items.py",
-        "insert_work_items_idempotent",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        2,
     ),
     KnownDrift(
         "unexpected_writer",
@@ -21728,14 +22444,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
         "unexpected_writer",
         "src/elspeth/engine/orchestrator/abandon.py",
         "abandon_leaderless_run",
-        "<non-session-write-connection>",
-        "write_connection",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/engine/orchestrator/resume.py",
-        "pending_source_snapshot_rows",
         "<non-session-write-connection>",
         "write_connection",
         1,
@@ -22088,14 +22796,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unresolved_write",
         "src/elspeth/core/landscape/_database_ops.py",
-        "DatabaseOps.execute_insert_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/_database_ops.py",
         "ReadSnapshot.select_all",
         "<unresolved-session-write>",
         "unknown_execute",
@@ -22111,134 +22811,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     ),
     KnownDrift(
         "unresolved_write",
-        "src/elspeth/core/landscape/data_flow/graph.py",
-        "GraphAuditRepository.update_node_output_contract",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/data_flow/outcomes.py",
-        "TokenOutcomeRepository._execute_fetchone",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/data_flow/outcomes.py",
-        "TokenOutcomeRepository._execute_lock_query",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/data_flow/outcomes.py",
-        "TokenOutcomeRepository.record_token_outcome_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/data_flow/outcomes.py",
-        "TokenOutcomeRepository.record_token_outcomes_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/data_flow/tokens.py",
-        "RowTokenRepository._insert_child_tokens_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        2,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/data_flow/tokens.py",
-        "RowTokenRepository._insert_lineage_frames_many",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/data_flow/tokens.py",
-        "RowTokenRepository.expand_token",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        3,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/data_flow/tokens.py",
-        "RowTokenRepository.fork_token",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        2,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/data_flow/tokens.py",
-        "RowTokenRepository.record_empty_expansion",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/execution/calls.py",
-        "CallAuditRepository._insert_allocated_call",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/execution/calls.py",
-        "CallAuditRepository._update_call_refs_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/execution/node_states.py",
-        "NodeStateRepository._insert_routing_events_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        2,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/execution/node_states.py",
-        "NodeStateRepository.complete_node_state_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/item_fencing.py",
-        "fenced_item_transaction",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/run_coordination_repository.py",
-        "RunCoordinationRepository.depart_worker",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
         "src/elspeth/core/landscape/run_coordination_repository.py",
         "RunCoordinationRepository.worker_heartbeat",
         "<unresolved-session-write>",
@@ -22247,75 +22819,11 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     ),
     KnownDrift(
         "unresolved_write",
-        "src/elspeth/core/landscape/run_coordination_repository.py",
-        "record_coordination_event",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/run_lifecycle_repository.py",
-        "RunLifecycleRepository.record_readiness_check",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/scheduler/dispositions.py",
-        "SchedulerDispositionRepository._transition_on",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        4,
-    ),
-    KnownDrift(
-        "unresolved_write",
         "src/elspeth/core/landscape/scheduler/events.py",
         "SchedulerEventStore.record",
         "<unresolved-session-write>",
         "unknown_execute",
         1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/scheduler/events.py",
-        "SchedulerEventStore.record_many",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/scheduler/group_losses.py",
-        "record_group_losses",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        2,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/scheduler/leases.py",
-        "SchedulerLeaseRepository.claim_ready_row",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/scheduler/leases.py",
-        "SchedulerLeaseRepository.heartbeat_lease",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        1,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/core/landscape/scheduler/work_items.py",
-        "insert_work_items_idempotent",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        2,
     ),
     KnownDrift(
         "unresolved_write",

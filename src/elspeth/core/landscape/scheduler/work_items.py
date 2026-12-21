@@ -22,6 +22,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame, lineage_path_from_json, lineage_path_to_json
 from elspeth.contracts.scheduler import BarrierEmission, SchedulerEventType, TokenWorkItem, TokenWorkStatus
+from elspeth.contracts.types import CollectorName
+from elspeth.core.config import validate_runtime_node_name
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord
@@ -52,6 +54,23 @@ def collector_barrier_key(collector_name: str, group_id: str) -> str:
     no longer evade it the way a naive scan could.
     """
     return f"collector:{collector_name}:{group_id}"
+
+
+def parse_collector_barrier_key(key: str) -> tuple[CollectorName, str]:
+    """Read the exact collector address without interpreting the opaque group ID."""
+    if type(key) is not str:
+        raise AuditIntegrityError("Expected a collector barrier key")
+    _, _, body = key.partition(":")
+    name, _, group_id = body.partition(":")
+    if not group_id:
+        raise AuditIntegrityError("Incomplete collector barrier key")
+    try:
+        name = validate_runtime_node_name(name, field_label="Collector name")
+    except ValueError as exc:
+        raise AuditIntegrityError("Invalid collector barrier name") from exc
+    if key != collector_barrier_key(name, group_id):
+        raise AuditIntegrityError("Collector barrier key does not match its canonical address")
+    return CollectorName(name), group_id
 
 
 def work_item_identity(values: dict[str, object]) -> str:

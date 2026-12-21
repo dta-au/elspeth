@@ -208,16 +208,10 @@ def _surface_opt_out_row(*, row_id: str, session_id: str, state_id: str) -> dict
 def test_current_session_schema_epoch() -> None:
     """Tripwire, not a truth check — this test deliberately restates the constant.
 
-    Bumping ``SESSION_SCHEMA_EPOCH`` delete-and-recreates every deployed
-    sessions.db on next boot, so the bump must be a TWO-site change: this
-    failing test forces whoever bumps the constant to stop here and record
-    why. It is also a merge-collision detector: two branches independently
-    bumping N -> N+1 for different schema changes merge the constant cleanly
-    (both say N+1, one epoch number claiming two schemas), but both must
-    rename/edit this same test, which surfaces as a conflict a human has to
-    resolve — the honest outcome is N+2. Update the epoch note below when
-    bumping; do not replace this with a derived check unless it stays a
-    forced second touch.
+    Startup preserves and refuses earlier Sessions stores. Keep this
+    independent pin and explain each change below. If two branches assign
+    the same epoch to different contracts, give the combined contract a
+    fresh epoch so it refuses stores written by either predecessor.
     """
     # 51: the multi-replica session-operation substrate landed on top of
     # mainline's 50 (elspeth-4d6c0dd0f5).
@@ -248,7 +242,8 @@ def test_current_session_schema_epoch() -> None:
     # 69: freeform message ingress receipts bind retry UUIDs to accepted user rows.
     # 71: ordinary fork/revert receipts move to a mode-neutral durable ledger.
     # Epoch 76 makes atomic terminal graph-review facts part of read semantics.
-    assert SESSION_SCHEMA_EPOCH == 81
+    # Epoch 83 stores tool requirements for post-call hints and omits hints from source and sink inventories.
+    assert SESSION_SCHEMA_EPOCH == 83
 
 
 def test_composition_proposal_composer_provenance_is_all_or_none(engine) -> None:

@@ -31,6 +31,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.engine._error_hash import compute_error_hash
 
 if TYPE_CHECKING:
+    from elspeth.contracts.engine import CollectorSuccessVerdict
     from elspeth.contracts.errors import QuarantineSubstitution
     from elspeth.core.landscape.execution_repository import ExecutionRepository
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
@@ -97,7 +98,7 @@ def ingest_source_quarantine(
         quarantine_edge_id,
         RoutingMode.DIVERT,
         source_quarantine_reason(quarantine_error, substitutions),
-        run_id=coordination_token.run_id,
+        coordination_token=coordination_token,
         owner="ingest_source_quarantine",
     )
     scheduler.ingest_quarantine_row_with_pending_sink(
@@ -347,6 +348,8 @@ class TokenManager:
             work_item=work_item,
             row_id=parent_token.row_id,
             branches=branches,
+            node_id=node_id,
+            row_data=data,
             step_in_pipeline=step,
             parent_lineage_path=parent_token.lineage_path,
         )
@@ -496,6 +499,7 @@ class TokenManager:
         group_id: str,
         *,
         coordination_token: CoordinationToken,
+        verdict: CollectorSuccessVerdict | None = None,
     ) -> tuple[TokenInfo, ...]:
         """Close a bound EXPAND group: strict-pop the closer's frame, mint outputs.
 
@@ -557,6 +561,7 @@ class TokenManager:
             output_contracts=[row.contract for row in output_rows],
             step_in_pipeline=step,
             member_lineage_paths={m.token_id: m.lineage_path for m in members},
+            verdict=verdict,
         )
         release_frames = tuple(
             (*base_path, LineageFrame(kind=FrameKind.EXPAND, group_id=committed.release_group_id, member_key=child.token_id))
@@ -583,6 +588,7 @@ class TokenManager:
         aggregation_parent_dispositions: Sequence[AggregationParentDisposition] = (),
         *,
         member_token: WorkerMembershipToken,
+        work_item: TokenWorkItem | None = None,
     ) -> tuple[list[TokenInfo], str]:
         """Create child tokens for deaggregation (1 input -> N outputs).
 
@@ -600,6 +606,7 @@ class TokenManager:
             node_id: NodeID of the transform performing the expansion (resolved to
                 audit step position internally via step_resolver)
             member_token: Registered worker authorizing the expansion.
+            work_item: Current claim for a scheduled row. Batch flushes have no single claim.
             parent_path: EXPAND_PARENT for ordinary deaggregation or
                 BATCH_CONSUMED for transform-mode aggregation.
             parent_batch_id: Required for BATCH_CONSUMED and forbidden for
@@ -647,8 +654,10 @@ class TokenManager:
         db_children, expand_group_id = self._data_flow.expand_token(
             parent_ref=TokenRef(token_id=parent_token.token_id, run_id=member_token.run_id),
             member_token=member_token,
+            work_item=work_item,
             row_id=parent_token.row_id,
             child_payloads=expanded_rows,
+            node_id=node_id,
             output_contract=output_contract,
             step_in_pipeline=step,
             parent_path=parent_path,

@@ -65,10 +65,11 @@ from typing import Any, ClassVar, NewType, Self
 import pytest
 from sqlalchemy import func, select, update
 
-from elspeth.contracts import Determinism, PipelineRow, PluginSchema, RunStatus
+from elspeth.contracts import Determinism, NodeType, PipelineRow, PluginSchema, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
-from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.errors import GracefulShutdownError
+from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.scheduler import SchedulerEventType
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
@@ -96,13 +97,17 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.results import TransformResult
 from tests.fixtures.base_classes import _TestSourceBase, as_sink, as_source, as_transform
-from tests.fixtures.landscape import expire_lease, leader_token_for
+from tests.fixtures.landscape import expire_leader_seat, expire_lease, leader_token_for, member_token_for
 from tests.fixtures.plugins import CollectSink
 from tests.helpers.process_diagnostics import ProcessDiagnostics, trace_child_process
 
@@ -655,6 +660,33 @@ class _CrashedRun:
     journal_step_index: int
     crashed_token_ids: dict[int, str]  # ingest_sequence -> token_id
 
+    @property
+    def binding(self) -> PayloadBinding:
+        return require_ready_payload_root(self.db, self.payload_store.base_path)
+
+    def leader_factory(self, token: CoordinationToken) -> RecorderFactory:
+        """Use the instant's real seat for the leader's source and recovery work."""
+        store = RunPayloadStore.resume(
+            self.db, binding=self.binding, token=token, dependencies=PayloadDependencyPlan.from_graph(self.graph)
+        )
+        return RecorderFactory(self.db, payload_store=store)
+
+    def scheduler_for(self, worker_id: str, *, barrier_key: str | None = None) -> TokenSchedulerRepository:
+        """Bind a worker's scheduler to its own current run membership."""
+        member = member_token_for(self.db.engine, run_id=self.run_id, worker_id=worker_id)
+        graph = self.graph
+        if barrier_key is not None:
+            # The direct barrier tests add a hold after the passthrough cursor.
+            # Give their hand-driven scheduler the corresponding graph edge.
+            graph = ExecutionGraph()
+            graph.add_node(self.journal_node_id, node_type=NodeType.TRANSFORM, plugin_name="passthrough")
+            graph.add_node(barrier_key, node_type=NodeType.AGGREGATION, plugin_name="aggregate")
+            graph.add_edge(self.journal_node_id, barrier_key, label="on_success")
+        store = member_payload_store(
+            self.db, binding=self.binding, member_token=member, dependencies=PayloadDependencyPlan.from_graph(graph)
+        )
+        return TokenSchedulerRepository(self.db.engine, payload_store=store)
+
     def resume_orchestrator(self) -> Orchestrator:
         return Orchestrator(
             self.db,
@@ -798,9 +830,12 @@ def _craft_crashed_lease(
         worker_id=lease_owner,
         config_hash=run.config_hash,
         window_seconds=300,
+        payload_binding=crashed.binding,
     )
+    factory = crashed.leader_factory(leader)
+    scheduler = crashed.scheduler_for(lease_owner)
     data = {"id": ingest_sequence, "value": ingest_sequence * 10}
-    row, token = crashed.factory.data_flow.create_row_with_token(
+    row, token = factory.data_flow.create_row_with_token(
         coordination_token=leader,
         source_node_id=crashed.source_node_id,
         row_index=ingest_sequence,
@@ -808,7 +843,7 @@ def _craft_crashed_lease(
         source_row_index=ingest_sequence,
         ingest_sequence=ingest_sequence,
     )
-    crashed.factory.execution.record_completed_node_state(
+    factory.execution.record_completed_node_state(
         token_id=token.token_id,
         node_id=crashed.source_node_id,
         coordination_token=leader,
@@ -817,7 +852,7 @@ def _craft_crashed_lease(
         output_data=data,
         duration_ms=0,
     )
-    crashed.repo.enqueue_ready(
+    scheduler.enqueue_ready(
         member_token=member,
         token_id=token.token_id,
         row_id=row.row_id,
@@ -836,7 +871,7 @@ def _craft_crashed_lease(
         conn.execute(
             run_workers_table.update().where(run_workers_table.c.worker_id == member.worker_id).values(heartbeat_expires_at=stale_heartbeat)
         )
-    claimed = crashed.repo.claim_ready(
+    claimed = scheduler.claim_ready(
         member_token=member,
         lease_owner=lease_owner,
         lease_seconds=lease_seconds,
@@ -971,7 +1006,7 @@ def _usurp_seat(
     usurper: str,
     now: datetime,
 ) -> int:
-    """The in-DB image of takeover (design §H): bump ``leader_epoch`` directly.
+    """Replace the incumbent through the seat CAS, including the successor's membership.
 
     Writes with the slice-1 write-intent discipline (``begin_write``). The
     usurped seat's expiry is stamped at ``now`` — fence admissibility is
@@ -982,21 +1017,17 @@ def _usurp_seat(
 
     Returns the post-usurpation ``leader_epoch``.
     """
+    expire_leader_seat(db, run_id)
+    successor = RunCoordinationRepository(db.engine).acquire_run_leadership(
+        run_id=run_id, worker_id=usurper, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, entry_point="resume"
+    )
     with begin_write(db.engine) as conn:
         conn.execute(
             update(run_coordination_table)
-            .where(run_coordination_table.c.run_id == run_id)
-            .values(
-                leader_worker_id=usurper,
-                leader_epoch=run_coordination_table.c.leader_epoch + 1,
-                leader_heartbeat_expires_at=now,
-                updated_at=now,
-            )
+            .where(run_coordination_table.c.run_id == run_id, run_coordination_table.c.leader_epoch == successor.leader_epoch)
+            .values(leader_heartbeat_expires_at=now, updated_at=now)
         )
-    with db.engine.connect() as conn:
-        return int(
-            conn.execute(select(run_coordination_table.c.leader_epoch).where(run_coordination_table.c.run_id == run_id)).scalar_one()
-        )
+    return successor.leader_epoch
 
 
 def _coordination_row(db: LandscapeDB, run_id: str) -> dict[str, Any]:

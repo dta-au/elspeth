@@ -34,7 +34,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.call_data import RawCallPayload
-from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
 from elspeth.contracts.declaration_contracts import (
     DeclarationContract,
     DeclarationContractViolation,
@@ -65,6 +65,19 @@ def _make_repo(*, run_id: str = "run-1") -> tuple[LandscapeDB, RunLifecycleRepos
     repo = RunLifecycleRepository(db, ops, RunLoader())
     repo.begin_run(config={"key": "value"}, canonical_version="v1", run_id=run_id)
     return db, repo
+
+
+def _resume(db: LandscapeDB, token: CoordinationToken) -> CoordinationToken:
+    coordination = RunCoordinationRepository(db.engine)
+    coordination.release_seat(token=token)
+    acquired = coordination.acquire_run_leadership(
+        run_id=token.run_id,
+        worker_id=mint_worker_id(token.run_id),
+        window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+        entry_point="resume",
+    )
+    assert acquired.leader_epoch == token.leader_epoch + 1
+    return acquired
 
 
 def _ghost_token(run_id: str = "ghost-run") -> CoordinationToken:
@@ -1346,7 +1359,7 @@ class TestCompleteRunCrashPath:
             repo.complete_run(RunStatus.COMPLETED, coordination_token=leader_token_for(db, "run-1"))
 
     def test_interrupted_then_resume_then_complete_allowed(self) -> None:
-        """Resume path: INTERRUPTED → RUNNING (via update_run_status) → COMPLETED.
+        """Resume path: INTERRUPTED → RUNNING (via takeover) → COMPLETED.
 
         The resume path transitions out of terminal state first, then
         complete_run sees RUNNING and succeeds.
@@ -1354,9 +1367,9 @@ class TestCompleteRunCrashPath:
         db, repo = _make_repo()
         repo.complete_run(RunStatus.INTERRUPTED, coordination_token=leader_token_for(db, "run-1"))
         # Resume: transition back to RUNNING first
-        repo.update_run_status(RunStatus.RUNNING, coordination_token=leader_token_for(db, "run-1"))
+        resumed = _resume(db, leader_token_for(db, "run-1"))
         # Now complete_run should succeed
-        run = repo.complete_run(RunStatus.COMPLETED, coordination_token=leader_token_for(db, "run-1"))
+        run = repo.complete_run(RunStatus.COMPLETED, coordination_token=resumed)
         assert run.status == RunStatus.COMPLETED
 
 
@@ -1379,7 +1392,7 @@ class TestUpdateRunStatus:
         )
         assert completed.reproducibility_grade is ReproducibilityGrade.FULL_REPRODUCIBLE
         assert completed.completed_at is not None
-        repo.update_run_status(RunStatus.RUNNING, coordination_token=authority)
+        _resume(db, authority)
         resumed = repo.get_run("run-1")
         assert resumed.status is RunStatus.RUNNING
         assert resumed.reproducibility_grade is None
@@ -1387,10 +1400,13 @@ class TestUpdateRunStatus:
         with db.read_only_connection() as conn:
             assert conn.execute(select(runs_table.c.reproducibility_grade).where(runs_table.c.run_id == "run-1")).scalar_one() is None
 
-    def test_running_to_running_accepted(self) -> None:
-        """Non-terminal to non-terminal transition is valid."""
+    def test_running_to_running_requires_takeover(self) -> None:
+        """Only the leadership transaction revives a run."""
         db, repo = _make_repo()
-        repo.update_run_status(RunStatus.RUNNING, coordination_token=leader_token_for(db, "run-1"))
+        original = leader_token_for(db, "run-1")
+        with pytest.raises(AuditIntegrityError, match="leadership"):
+            repo.update_run_status(RunStatus.RUNNING, coordination_token=original)
+        _resume(db, original)
         run = repo.get_run("run-1")
         assert run is not None
         assert run.status == RunStatus.RUNNING
@@ -1398,14 +1414,16 @@ class TestUpdateRunStatus:
     def test_nonexistent_run_is_refused_by_the_fence(self) -> None:
         _, repo = _make_repo()
         with pytest.raises(RunLeadershipLostError):
-            repo.update_run_status(RunStatus.RUNNING, coordination_token=_ghost_token())
+            repo.update_run_status(RunStatus.FAILED, coordination_token=_ghost_token())
 
     def test_completed_to_running_rejected(self) -> None:
         """COMPLETED runs are immutable — cannot be transitioned."""
         db, repo = _make_repo()
         repo.complete_run(RunStatus.COMPLETED, coordination_token=leader_token_for(db, "run-1"))
-        with pytest.raises(AuditIntegrityError, match="COMPLETED"):
+        with pytest.raises(AuditIntegrityError, match="leadership"):
             repo.update_run_status(RunStatus.RUNNING, coordination_token=leader_token_for(db, "run-1"))
+        with pytest.raises(AuditIntegrityError, match="COMPLETED"):
+            repo.update_run_status(RunStatus.FAILED, coordination_token=leader_token_for(db, "run-1"))
 
     def test_completed_status_rejected(self) -> None:
         """COMPLETED must go through complete_run() so completed_at is recorded."""
@@ -1429,8 +1447,10 @@ class TestUpdateRunStatus:
         assert completed is not None
         assert completed.completed_at is not None
 
-        with pytest.raises(AuditIntegrityError, match=status.value):
+        with pytest.raises(AuditIntegrityError, match="leadership"):
             repo.update_run_status(RunStatus.RUNNING, coordination_token=leader_token_for(db, "run-1"))
+        with pytest.raises(AuditIntegrityError, match=status.value):
+            repo.update_run_status(RunStatus.FAILED, coordination_token=leader_token_for(db, "run-1"))
 
         reread = repo.get_run("run-1")
         assert reread is not None
@@ -1442,7 +1462,7 @@ class TestUpdateRunStatus:
         db, repo = _make_repo()
         repo.complete_run(RunStatus.FAILED, coordination_token=leader_token_for(db, "run-1"))
         # Resume path: set back to RUNNING
-        repo.update_run_status(RunStatus.RUNNING, coordination_token=leader_token_for(db, "run-1"))
+        _resume(db, leader_token_for(db, "run-1"))
         run = repo.get_run("run-1")
         assert run is not None
         assert run.status == RunStatus.RUNNING
@@ -1451,7 +1471,7 @@ class TestUpdateRunStatus:
         """INTERRUPTED→RUNNING is the resume path — must be allowed."""
         db, repo = _make_repo()
         repo.complete_run(RunStatus.INTERRUPTED, coordination_token=leader_token_for(db, "run-1"))
-        repo.update_run_status(RunStatus.RUNNING, coordination_token=leader_token_for(db, "run-1"))
+        _resume(db, leader_token_for(db, "run-1"))
         run = repo.get_run("run-1")
         assert run is not None
         assert run.status == RunStatus.RUNNING
@@ -1471,7 +1491,7 @@ class TestUpdateRunStatus:
         assert run.completed_at is not None
 
         # Resume: FAILED → RUNNING
-        repo.update_run_status(RunStatus.RUNNING, coordination_token=leader_token_for(db, "run-1"))
+        _resume(db, leader_token_for(db, "run-1"))
         run = repo.get_run("run-1")
         assert run is not None
         assert run.status == RunStatus.RUNNING
@@ -1485,7 +1505,7 @@ class TestUpdateRunStatus:
         assert run is not None
         assert run.completed_at is not None
 
-        repo.update_run_status(RunStatus.RUNNING, coordination_token=leader_token_for(db, "run-1"))
+        _resume(db, leader_token_for(db, "run-1"))
         run = repo.get_run("run-1")
         assert run is not None
         assert run.status == RunStatus.RUNNING
@@ -1767,6 +1787,8 @@ class TestImmutabilityBackstopBeneathEpochFence:
         # seat), so the fence passes — the refusal below is the immutability
         # guard, not the fence.
         with pytest.raises(AuditIntegrityError, match=r"from COMPLETED .*immutable"):
+            repo.update_run_status(RunStatus.FAILED, coordination_token=token)
+        with pytest.raises(AuditIntegrityError, match="leadership"):
             repo.update_run_status(RunStatus.RUNNING, coordination_token=token)
 
         run = repo.get_run("run-immut-fenced")

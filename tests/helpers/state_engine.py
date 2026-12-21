@@ -16,10 +16,11 @@ from decimal import Decimal
 from enum import Enum
 from uuid import UUID
 
-from sqlalchemy import exists, or_, select
+from sqlalchemy import Table, and_, exists, or_, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql.elements import ColumnElement
 
+from elspeth.contracts.payload_identity import PayloadHolderKind
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.export_read_model import open_export_read_transaction
 from elspeth.core.landscape.factory import RecorderFactory
@@ -33,6 +34,9 @@ from elspeth.core.landscape.schema import (
     metadata,
     node_states_table,
     operations_table,
+    payload_attempts_table,
+    payload_pins_table,
+    payload_publications_table,
     sink_effect_attempts_table,
     sink_effect_export_snapshots_table,
     sink_effects_table,
@@ -47,7 +51,34 @@ type CanonicalRow = dict[str, CanonicalValue]
 EXCLUDED_STATE_ENGINE_TABLES: tuple[str, ...] = (
     "auth_events",
     "elspeth_schema_identity",
+    # Ledger identities and evidence belong to the store or namespace across runs.
+    "payload_audit_events",
+    "payload_digests",
+    "payload_namespaces",
+    "payload_purge_intents",
+    "payload_quarantine",
+    "payload_store_identity",
+    # Purge epochs belong to namespace executors. The topology revision and
+    # adjacency merge edges from publications owned by different runs and shares.
+    "payload_epochs",
+    "payload_topology",
+    "payload_adjacency",
+    # One purge or reconciliation job may process shared digest incarnations.
+    # Members, reservations and permits follow that job. Per-holder retirement
+    # decisions remain visible in payload_retirements.
+    "payload_work",
+    "payload_members",
+    "payload_reservations",
+    "payload_permits",
+    # A reconciliation follows the permit for a shared digest incarnation.
+    "payload_reconciliation",
+    # Grants belong exclusively to SHARE holders. Imports acknowledge a
+    # destination copy accepted under a SHARE pin, independent of any run.
+    "payload_grants",
+    "payload_imports",
     "sidecar_journal_outbox",
+    # A receipt acknowledges an entire journal batch at one destination.
+    "sidecar_journal_receipts",
 )
 
 # Explicit inventory: adding a run-owned table is a deliberate test-harness
@@ -76,6 +107,20 @@ STATE_ENGINE_TABLES: tuple[str, ...] = (
     "node_states",
     "nodes",
     "operations",
+    "payload_acquisition_quarantines",
+    "payload_acquisitions",
+    "payload_associations",
+    "payload_attempts",
+    "payload_claims",
+    "payload_declarations",
+    "payload_edges",
+    "payload_holders",
+    "payload_manifest_members",
+    "payload_obligations",
+    "payload_pin_members",
+    "payload_pins",
+    "payload_publications",
+    "payload_retirements",
     "preflight_results",
     "routing_events",
     "rows",
@@ -104,11 +149,28 @@ STATE_ENGINE_TABLES: tuple[str, ...] = (
     "validation_errors",
 )
 
+_HOLDER_TABLES = frozenset(
+    {
+        "payload_attempts",
+        "payload_claims",
+        "payload_holders",
+        "payload_obligations",
+        "payload_pins",
+        "payload_publications",
+        "payload_retirements",
+    }
+)
+_ATTEMPT_CHILDREN = frozenset({"payload_acquisition_quarantines", "payload_acquisitions", "payload_manifest_members"})
+_PUBLICATION_CHILDREN = frozenset({"payload_associations", "payload_declarations", "payload_edges"})
+
 _INDIRECT_TABLES = frozenset(
     {
+        *_ATTEMPT_CHILDREN,
+        *_PUBLICATION_CHILDREN,
         "audit_export_snapshot_chunks",
         "batch_outputs",
         "calls",
+        "payload_pin_members",
         "sink_effect_attempts",
         "sink_effect_export_snapshots",
     }
@@ -204,8 +266,24 @@ class StateEngineImage:
         return StateEngineImageDiff(changed_tables=set(changed_columns), changed_columns=changed_columns)
 
 
+def _run_holder(table: Table, run_id: str) -> ColumnElement[bool]:
+    # Keep retired and staging generations. SHARE uses an independent ID space.
+    return and_(table.c.kind == PayloadHolderKind.RUN, table.c.holder_id == run_id)
+
+
 def _run_predicate(table_name: str, run_id: str) -> ColumnElement[bool]:
     table = metadata.tables[table_name]
+    if table_name in _HOLDER_TABLES:
+        return _run_holder(table, run_id)
+    if table_name in _ATTEMPT_CHILDREN:
+        # Attempt IDs are globally unique. A digest or discrepancy can be shared.
+        return table.c.attempt_id.in_(select(payload_attempts_table.c.attempt_id).where(_run_holder(payload_attempts_table, run_id)))
+    if table_name in _PUBLICATION_CHILDREN:
+        publications = select(payload_publications_table.c.publication_id).where(_run_holder(payload_publications_table, run_id))
+        return table.c.publication_id.in_(publications)
+    if table_name == "payload_pin_members":
+        pins = select(payload_pins_table.c.pin_id).where(_run_holder(payload_pins_table, run_id))
+        return table.c.pin_id.in_(pins)
     if table_name == "call_verifications":
         return call_verifications_table.c.current_run_id == run_id
     if table_name == "audit_export_snapshots":

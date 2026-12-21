@@ -1,390 +1,134 @@
-# tests/property/core/test_retention_monotonicity.py
-"""Property-based tests for retention age monotonicity.
+"""Retention properties over enrolled runs, published rows and durable purge outcomes."""
 
-These tests verify that ELSPETH's retention/purge system maintains
-monotonicity invariants:
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-Age Monotonicity Properties:
-- Increasing retention_days produces equal or fewer expired refs
-- Zero retention days produces a superset of any positive retention days
-- Sufficiently large retention days produces empty expired list
-
-Cutoff Monotonicity Properties:
-- Moving the cutoff earlier (as_of further in the past) reduces expired refs
-- Moving the cutoff later (as_of further in the future) increases expired refs
-
-PurgeResult Invariants:
-- deleted_count + skipped_count + len(failed_refs) == total refs processed
-- deleted_count is non-negative
-- skipped_count is non-negative
-- duration_seconds is non-negative
-
-These properties ensure the retention system behaves predictably:
-longer retention periods always preserve more data, and the purge
-operation correctly accounts for all refs.
-"""
-
-from __future__ import annotations
-
-from datetime import UTC, datetime, timedelta
-from itertools import count
-
+import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
-from elspeth.contracts.enums import Determinism, NodeType, RunStatus
 from elspeth.core.canonical import stable_hash
-from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.reproducibility import ReproducibilityGrade
-from elspeth.core.landscape.schema import nodes_table, rows_table, runs_table
-from elspeth.core.retention.purge import PurgeManager, PurgeResult
-from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.schema import PayloadPermitState
+from elspeth.core.payload_ledger.discovery import PurgeCursor, preview_purge
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from tests.fixtures.retention import RetentionLandscape, enrolled_landscape
 
-# =============================================================================
-# Strategies for retention testing
-# =============================================================================
-
-# Retention days (positive)
-retention_days_strategy = st.integers(min_value=1, max_value=365)
-
-# Number of rows to create
+retention_days = st.integers(min_value=1, max_value=365)
 row_counts = st.integers(min_value=1, max_value=10)
 
 
-# =============================================================================
-# Helpers for DB-backed tests
-# =============================================================================
+@contextmanager
+def _completed(
+    tmp_path_factory: pytest.TempPathFactory, num_rows: int, age: timedelta
+) -> Iterator[tuple[RetentionLandscape, tuple[str, ...]]]:
+    # Each generated example owns a new store, database and activation record.
+    with (
+        TemporaryDirectory(dir=tmp_path_factory.getbasetemp()) as root,
+        enrolled_landscape(Path(root)) as deployment,
+    ):
+        run = deployment.start("completed")
+        refs = tuple(run.row(i, {"row": i}) for i in range(num_rows))
+        assert refs == tuple(stable_hash({"row": i}) for i in range(num_rows))
+        run.finish()
+        deployment.age("completed", age)
+        yield deployment, refs
 
 
-SOURCE_NODE_ID = "source_node"
-_REFERENCE_TIME = datetime(2025, 1, 1, tzinfo=UTC)
-_RUN_COUNTER = count()
-_ROW_COUNTER = count()
-_REF_COUNTER = count()
-
-
-class _PayloadStoreDouble:
-    def __init__(self, *, delete_result: bool = False) -> None:
-        self.delete_result = delete_result
-
-    def delete(self, _ref: str) -> bool:
-        return self.delete_result
-
-
-def _create_completed_run(
-    db: LandscapeDB,
-    completed_at: datetime,
-) -> str:
-    """Create a completed run with a source node in the database."""
-    run_id = f"run-{next(_RUN_COUNTER):06d}"
-    now = _REFERENCE_TIME
-    config = {"node_id": SOURCE_NODE_ID}
-    factory = make_factory(db)
-    factory.run_lifecycle.begin_run(run_id=run_id, config={"run_id": run_id}, canonical_version="sha256-rfc8785-v1")
-    factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader_token_for(db, run_id))
-    with db.write_connection() as conn:
-        conn.execute(
-            runs_table.update()
-            .where(runs_table.c.run_id == run_id)
-            .values(
-                started_at=now,
-                completed_at=completed_at,
-            )
-        )
-        # Create a source node (required FK for rows.source_node_id)
-        conn.execute(
-            nodes_table.insert().values(
-                node_id=SOURCE_NODE_ID,
-                run_id=run_id,
-                plugin_name="test_source",
-                node_type=NodeType.SOURCE,
-                plugin_version="1.0",
-                determinism=Determinism.DETERMINISTIC,
-                config_hash=stable_hash(config),
-                config_json="{}",
-                registered_at=now,
-            )
-        )
-    # Set reproducibility grade (required by purge_payloads -> update_grade_after_purge)
-    with db.write_connection() as conn:
-        conn.execute(
-            runs_table.update()
-            .where(runs_table.c.run_id == run_id)
-            .values(
-                reproducibility_grade=ReproducibilityGrade.FULL_REPRODUCIBLE.value,
-            )
-        )
-    factory.run_coordination.release_seat(token=leader_token_for(db, run_id))
-    return run_id
-
-
-def _insert_rows_with_refs(
-    db: LandscapeDB,
-    run_id: str,
-    num_rows: int,
-) -> list[str]:
-    """Insert rows with source_data_ref into the database. Returns refs."""
-    refs = []
-    with db.write_connection() as conn:
-        for i in range(num_rows):
-            row_id = f"row-{next(_ROW_COUNTER):06d}"
-            ref = f"sha256-{next(_REF_COUNTER):064x}"
-            refs.append(ref)
-            conn.execute(
-                rows_table.insert().values(
-                    row_id=row_id,
-                    run_id=run_id,
-                    source_node_id=SOURCE_NODE_ID,
-                    row_index=i,
-                    source_row_index=i,
-                    ingest_sequence=i,
-                    source_data_ref=ref,
-                    source_data_hash=stable_hash({"row": i}),
-                    created_at=_REFERENCE_TIME,
-                )
-            )
-    return refs
-
-
-# =============================================================================
-# Age Monotonicity Property Tests
-# =============================================================================
+def _expired(deployment: RetentionLandscape, days: int) -> set[str]:
+    preview = deployment.preview(days)
+    assert not preview.has_more
+    assert not preview.due_run and not preview.due_share and not preview.recovery
+    assert all(item.holder.holder_id == "completed" for item in preview.retirements)
+    return {item.sha256 for item in preview.retirements}
 
 
 class TestRetentionAgeMonotonicityProperties:
-    """Property tests for retention age monotonicity.
-
-    Core property: increasing retention_days should produce
-    equal or fewer expired refs. More retention = less purging.
-    """
-
-    @given(
-        days_short=retention_days_strategy,
-        days_long=retention_days_strategy,
-        num_rows=row_counts,
-    )
+    @given(days_short=retention_days, days_long=retention_days, num_rows=row_counts)
     @settings(max_examples=50)
     def test_longer_retention_fewer_expired(
-        self,
-        days_short: int,
-        days_long: int,
-        num_rows: int,
+        self, tmp_path_factory: pytest.TempPathFactory, days_short: int, days_long: int, num_rows: int
     ) -> None:
-        """Property: Longer retention produces equal or fewer expired refs.
-
-        If we keep data for 30 days instead of 7, we should never
-        expire MORE refs - only the same or fewer.
-        """
+        """Straddle the cutoff so an empty or constant projection cannot pass."""
         assume(days_short < days_long)
-
-        with make_landscape_db() as db:
-            # Create a run that completed 20 days ago
-            completed_at = _REFERENCE_TIME - timedelta(days=20)
-            run_id = _create_completed_run(db, completed_at)
-            _insert_rows_with_refs(db, run_id, num_rows)
-
-            store = _PayloadStoreDouble()
-            manager = PurgeManager(db, store)
-
-            refs_short = manager.find_expired_payload_refs(days_short)
-            refs_long = manager.find_expired_payload_refs(days_long)
-
-            assert len(refs_long) <= len(refs_short), (
-                f"Longer retention ({days_long}d) expired MORE refs ({len(refs_long)}) "
-                f"than shorter retention ({days_short}d) ({len(refs_short)})"
-            )
+        with _completed(tmp_path_factory, num_rows, timedelta(days=days_short, hours=12)) as (deployment, refs):
+            short = _expired(deployment, days_short)
+            long = _expired(deployment, days_long)
+            assert long < short
+            assert short == set(refs)
+            assert long == set()
 
     @given(num_rows=row_counts)
     @settings(max_examples=20)
-    def test_very_large_retention_no_expiry(self, num_rows: int) -> None:
-        """Property: Sufficiently large retention days produces no expired refs.
+    def test_very_large_retention_no_expiry(self, tmp_path_factory: pytest.TempPathFactory, num_rows: int) -> None:
+        with _completed(tmp_path_factory, num_rows, timedelta(days=2)) as (deployment, refs):
+            assert _expired(deployment, 9999) == set()
+            assert _expired(deployment, 1) == set(refs)
 
-        If we retain for 9999 days, a run completed yesterday should
-        never have expired refs.
-        """
-        with make_landscape_db() as db:
-            completed_at = _REFERENCE_TIME - timedelta(days=1)
-            run_id = _create_completed_run(db, completed_at)
-            _insert_rows_with_refs(db, run_id, num_rows)
-
-            store = _PayloadStoreDouble()
-            manager = PurgeManager(db, store)
-
-            refs = manager.find_expired_payload_refs(retention_days=9999)
-
-            assert len(refs) == 0, f"Expected 0 expired refs with 9999-day retention, got {len(refs)}"
-
-    @given(num_rows=row_counts)
+    @given(num_rows=row_counts, days=retention_days)
     @settings(max_examples=20)
-    def test_zero_retention_expires_completed(self, num_rows: int) -> None:
-        """Property: Zero-day retention expires all completed runs.
-
-        With 0-day retention, any completed run should have its
-        payloads eligible for purge.
-        """
-        with make_landscape_db() as db:
-            # Run completed 1 second ago
-            completed_at = _REFERENCE_TIME - timedelta(seconds=1)
-            run_id = _create_completed_run(db, completed_at)
-            refs = _insert_rows_with_refs(db, run_id, num_rows)
-
-            store = _PayloadStoreDouble()
-            manager = PurgeManager(db, store)
-
-            expired = manager.find_expired_payload_refs(retention_days=0)
-
-            assert set(expired) == set(refs), f"Zero-day retention should expire all {len(refs)} refs, but expired {len(expired)}"
-
-
-# =============================================================================
-# Cutoff Monotonicity Property Tests
-# =============================================================================
+    def test_current_cutoff_includes_recent_runs_but_positive_retention_keeps_them(
+        self, tmp_path_factory: pytest.TempPathFactory, num_rows: int, days: int
+    ) -> None:
+        with _completed(tmp_path_factory, num_rows, timedelta(seconds=1)) as (deployment, refs):
+            binding = require_ready_payload_root(deployment.db, deployment.store.base_path)
+            with deployment.db.read_only_connection() as conn:
+                now = read_landscape_decision_time(conn)
+            projection = preview_purge(deployment.db, binding, cutoff=now, cursor=PurgeCursor(), limit=100)
+            assert not projection.has_more
+            assert {candidate.sha256 for candidate in projection.retirements} == set(refs)
+            assert _expired(deployment, days) == set()
+            assert all(deployment.store.exists(ref) for ref in refs)
 
 
 class TestCutoffMonotonicityProperties:
-    """Property tests for cutoff time monotonicity.
-
-    Core property: moving as_of forward in time should produce
-    equal or more expired refs.
-    """
-
-    @given(
-        days_offset_early=st.integers(min_value=1, max_value=30),
-        days_offset_late=st.integers(min_value=31, max_value=60),
-        num_rows=row_counts,
-    )
+    @given(earlier=st.integers(31, 60), later=st.integers(1, 30), num_rows=row_counts)
     @settings(max_examples=30)
-    def test_later_cutoff_more_expired(
-        self,
-        days_offset_early: int,
-        days_offset_late: int,
-        num_rows: int,
+    def test_later_cutoff_more_expired(self, tmp_path_factory: pytest.TempPathFactory, earlier: int, later: int, num_rows: int) -> None:
+        """Vary only the cutoff via the read-only projection, with both times in the past."""
+        with _completed(tmp_path_factory, num_rows, timedelta(days=30, hours=12)) as (deployment, refs):
+            db = deployment.db
+            binding = require_ready_payload_root(db, deployment.store.base_path)
+            with db.read_only_connection() as conn:
+                now = read_landscape_decision_time(conn)
+
+            def expired(days_ago: int) -> set[str]:
+                projection = preview_purge(db, binding, cutoff=now - timedelta(days=days_ago), cursor=PurgeCursor(), limit=100)
+                assert not projection.has_more
+                return {candidate.sha256 for candidate in projection.retirements}
+
+            assert expired(earlier) == set()
+            assert expired(later) == set(refs)
+
+
+class TestPurgeAccountingProperties:
+    @pytest.mark.parametrize("presence", ["present", "absent", "mixed"])
+    @given(num_rows=row_counts, mask=st.integers(min_value=0, max_value=1023))
+    @settings(max_examples=20)
+    def test_purge_accounts_for_each_digest(
+        self, tmp_path_factory: pytest.TempPathFactory, presence: str, num_rows: int, mask: int
     ) -> None:
-        """Property: Later as_of produces equal or more expired refs.
-
-        If we check "what expired as of 30 days from now" vs "as of 60
-        days from now", the later check should find at least as many.
-        """
-        with make_landscape_db() as db:
-            # Create a run completed 15 days ago
-            completed_at = _REFERENCE_TIME - timedelta(days=15)
-            run_id = _create_completed_run(db, completed_at)
-            _insert_rows_with_refs(db, run_id, num_rows)
-
-            store = _PayloadStoreDouble()
-            manager = PurgeManager(db, store)
-
-            now = _REFERENCE_TIME
-            as_of_early = now + timedelta(days=days_offset_early)
-            as_of_late = now + timedelta(days=days_offset_late)
-
-            retention = 10  # 10-day retention
-
-            refs_early = manager.find_expired_payload_refs(retention, as_of=as_of_early)
-            refs_late = manager.find_expired_payload_refs(retention, as_of=as_of_late)
-
-            assert len(refs_late) >= len(refs_early), (
-                f"Later as_of ({as_of_late}) found fewer refs ({len(refs_late)}) than earlier as_of ({as_of_early}) ({len(refs_early)})"
-            )
-
-
-# =============================================================================
-# PurgeResult Invariant Property Tests
-# =============================================================================
-
-
-class TestPurgeResultInvariantProperties:
-    """Property tests for PurgeResult accounting invariants."""
-
-    @given(
-        deleted=st.integers(min_value=0, max_value=100),
-        skipped=st.integers(min_value=0, max_value=100),
-        num_failed=st.integers(min_value=0, max_value=10),
-        duration=st.floats(min_value=0.0, max_value=1000.0, allow_nan=False),
-    )
-    @settings(max_examples=100)
-    def test_purge_result_fields_non_negative(
-        self,
-        deleted: int,
-        skipped: int,
-        num_failed: int,
-        duration: float,
-    ) -> None:
-        """Property: PurgeResult fields are non-negative."""
-        failed_refs = tuple(f"ref_{i}" for i in range(num_failed))
-
-        result = PurgeResult(
-            deleted_count=deleted,
-            skipped_count=skipped,
-            failed_refs=failed_refs,
-            grade_update_failures=(),
-            duration_seconds=duration,
-        )
-
-        assert result.deleted_count >= 0
-        assert result.skipped_count >= 0
-        assert result.duration_seconds >= 0
-        assert len(result.failed_refs) >= 0
-
-    @given(num_rows=row_counts)
-    @settings(max_examples=20)
-    def test_purge_accounting_complete(self, num_rows: int) -> None:
-        """Property: Purge accounts for every ref (deleted + skipped + failed = total).
-
-        No refs should be silently dropped during purging.
-        """
-        # PayloadStore.delete(False) means the ref was not found (skipped).
-        store = _PayloadStoreDouble(delete_result=False)
-
-        with make_landscape_db() as db:
-            completed_at = _REFERENCE_TIME - timedelta(days=30)
-            run_id = _create_completed_run(db, completed_at)
-            refs = _insert_rows_with_refs(db, run_id, num_rows)
-
-            manager = PurgeManager(db, store)
-            result = manager._purge_payloads_body(refs)
-
-            total_accounted = result.deleted_count + result.skipped_count + len(result.failed_refs)
-            assert total_accounted == len(refs), (
-                f"Purge lost track of refs: {total_accounted} accounted vs {len(refs)} total "
-                f"(deleted={result.deleted_count}, skipped={result.skipped_count}, "
-                f"failed={len(result.failed_refs)})"
-            )
-
-    @given(num_rows=row_counts)
-    @settings(max_examples=20)
-    def test_purge_nonexistent_all_skipped(self, num_rows: int) -> None:
-        """Property: Purging refs that don't exist in store counts as skipped."""
-        store = _PayloadStoreDouble(delete_result=False)
-
-        with make_landscape_db() as db:
-            completed_at = _REFERENCE_TIME - timedelta(days=30)
-            run_id = _create_completed_run(db, completed_at)
-            refs = _insert_rows_with_refs(db, run_id, num_rows)
-
-            manager = PurgeManager(db, store)
-            result = manager._purge_payloads_body(refs)
-
-            assert result.skipped_count == len(refs), (
-                f"Expected all {len(refs)} refs to be skipped (non-existent), got {result.skipped_count} skipped"
-            )
-            assert result.deleted_count == 0
-            assert len(result.failed_refs) == 0
-
-    @given(num_rows=row_counts)
-    @settings(max_examples=20)
-    def test_purge_existing_all_deleted(self, num_rows: int) -> None:
-        """Property: Purging refs that exist and succeed counts as deleted."""
-        store = _PayloadStoreDouble(delete_result=True)
-
-        with make_landscape_db() as db:
-            completed_at = _REFERENCE_TIME - timedelta(days=30)
-            run_id = _create_completed_run(db, completed_at)
-            refs = _insert_rows_with_refs(db, run_id, num_rows)
-
-            manager = PurgeManager(db, store)
-            result = manager._purge_payloads_body(refs)
-
-            assert result.deleted_count == len(refs), f"Expected all {len(refs)} refs to be deleted, got {result.deleted_count} deleted"
-            assert result.skipped_count == 0
-            assert len(result.failed_refs) == 0
+        """Independently compare every receipt, count and byte total to the original files."""
+        with _completed(tmp_path_factory, num_rows, timedelta(days=30)) as (deployment, refs):
+            files = {ref: deployment.store.base_path / ref[:2] / ref for ref in refs}
+            sizes = {ref: path.stat().st_size for ref, path in files.items()}
+            absent = {ref for i, ref in enumerate(refs) if presence == "absent" or (presence == "mixed" and mask & (1 << i))}
+            for ref in absent:
+                files[ref].unlink()
+            result = deployment.purge(1)
+            assert result.complete
+            assert result.exit_code == 0
+            dispositions = [item for batch in result.batches for item in batch.dispositions]
+            actual = {item.issuance.reservation.member.sha256: item.state for item in dispositions}
+            assert len(dispositions) == len(refs)
+            assert actual == {ref: PayloadPermitState.ABSENT if ref in absent else PayloadPermitState.REMOVED for ref in refs}
+            assert result.physical_removals == num_rows - len(absent)
+            assert result.absent == len(absent)
+            assert result.logical_completions == 0
+            assert result.removed_bytes == sum(size for ref, size in sizes.items() if ref not in absent)
+            assert all(batch.advisory_seconds >= 0 and batch.pages >= 0 for batch in result.batches)
+            assert all(not path.exists() for path in files.values())
+            assert _expired(deployment, 1) == set()

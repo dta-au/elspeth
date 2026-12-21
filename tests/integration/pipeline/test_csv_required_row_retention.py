@@ -9,9 +9,9 @@ import pytest
 
 from elspeth.contracts import NodeType, PendingOutcome, RoutingMode, TerminalOutcome, TerminalPath, TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.row_data import RowDataState
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.sink_effects import SinkEffectRole, SinkEffectState
-from elspeth.core.landscape.row_data import RowDataState
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.executors.sink import SinkExecutor
 from elspeth.engine.spans import SpanFactory

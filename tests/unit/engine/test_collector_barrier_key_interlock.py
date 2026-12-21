@@ -43,6 +43,7 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.types import CollectorName, NodeID
 from elspeth.core.dag.group_bindings import GroupBindingRegistry
+from elspeth.core.landscape.scheduler import work_items
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.engine.barrier_coordination import BarrierIntakeCoordinator, BarrierIntakeDispositionKind
 from elspeth.engine.clock import MockClock
@@ -78,6 +79,8 @@ EXPECTED_HELPER_CALL_SITES = frozenset(
         # arrived limb matches collector journal rows by the compound
         # address — through the helper, never a re-derived format.
         ("src/elspeth/core/checkpoint/recovery.py", "_group_member_is_settled_or_live"),
+        # Reading a held envelope must address the same collector as intake.
+        ("src/elspeth/core/landscape/scheduler/work_items.py", "parse_collector_barrier_key"),
     }
 )
 
@@ -161,6 +164,30 @@ def test_every_production_collector_barrier_key_goes_through_the_helper() -> Non
         f"removed={sorted(EXPECTED_HELPER_CALL_SITES - helper_calls)!r}. "
         "Update EXPECTED_HELPER_CALL_SITES deliberately."
     )
+
+
+@pytest.mark.parametrize(("name", "group"), [("stitch", "g1"), ("pages_2", "source:group-2")])
+def test_collector_reader_roundtrips_exact_compound_address(name: str, group: str) -> None:
+    key = collector_barrier_key(name, group)
+    assert work_items.parse_collector_barrier_key(key) == (name, group)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "",
+        "stitch",
+        "other:stitch:g",
+        "collector:stitch",
+        "collector::g",
+        "collector:stitch:",
+        "collector: stitch:g",
+        "collector:bad name:g",
+    ],
+)
+def test_collector_reader_rejects_ambiguous_or_incomplete_addresses(key: str) -> None:
+    with pytest.raises(AuditIntegrityError):
+        work_items.parse_collector_barrier_key(key)
 
 
 class RecordingCollectorExecutor:

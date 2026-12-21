@@ -38,6 +38,7 @@ from elspeth.engine.orchestrator.run_mode_policy import configured_run_mode
 
 if TYPE_CHECKING:
     from elspeth.contracts.audit import Run
+    from elspeth.contracts.payload_identity import PayloadBinding
     from elspeth.contracts.rate_limit import RateLimitPolicy
     from elspeth.core.config import ElspethSettings
     from elspeth.core.dag import ExecutionGraph
@@ -182,6 +183,7 @@ class JoinAdmissionService:
         config: PipelineConfig,
         graph: ExecutionGraph,
         window_seconds: float | None = None,
+        payload_binding: PayloadBinding | None = None,
     ) -> WorkerMembershipToken:
         """§B.1: atomic follower admission — new public entry point (ADR-030).
 
@@ -282,6 +284,7 @@ class JoinAdmissionService:
             config_hash=joiner_config_hash,
             rate_limit_policy=self._rate_limit_policy,
             window_seconds=_window,
+            payload_binding=payload_binding,
         )
         try:
             current_factory = RecorderFactory.read_only(self._db)

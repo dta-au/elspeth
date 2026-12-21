@@ -1,0 +1,17 @@
+[Unit]
+Description=Offline enrollment of a fresh ELSPETH Web installation
+
+[Service]
+Type=oneshot
+User=elspeth-enroll
+Group=elspeth-managed
+WorkingDirectory=/opt/elspeth
+EnvironmentFile=/etc/elspeth/managed-web.env
+EnvironmentFile=/etc/elspeth/activation.env
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/elspeth-managed /var/lib/elspeth-control
+ExecStart=/opt/elspeth/.venv/bin/python -m elspeth.web.enroll

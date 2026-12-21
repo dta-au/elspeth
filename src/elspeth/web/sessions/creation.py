@@ -7,6 +7,7 @@ import asyncio
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.web.coordination.lifecycle import _join_shielded_task_after_cancellation
 from elspeth.web.sessions.protocol import SessionRecord, SessionServiceProtocol
+from elspeth.web.sessions.shared_imports import ImportRecord
 
 
 async def _archive_created_session_after_cancellation(
@@ -25,10 +26,20 @@ async def _archive_created_session_after_cancellation(
 
 
 async def create_session_with_cancellation_cleanup(
-    service: SessionServiceProtocol, user_id: str, title: str, auth_provider_type: AuthProviderType
+    service: SessionServiceProtocol,
+    user_id: str,
+    title: str,
+    auth_provider_type: AuthProviderType,
+    *,
+    shared_import: ImportRecord | None = None,
 ) -> SessionRecord:
     """Archive a session created after its caller was cancelled."""
-    creation_task = asyncio.create_task(service.create_session(user_id, title, auth_provider_type), name="session-create")
+    creation = (
+        service.create_session(user_id, title, auth_provider_type)
+        if shared_import is None
+        else service.create_session(user_id, title, auth_provider_type, shared_import=shared_import)
+    )
+    creation_task = asyncio.create_task(creation, name="session-create")
     try:
         await asyncio.wait({creation_task})
         return creation_task.result()

@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from enum import Enum, auto
 from functools import partial
 from uuid import UUID
 
@@ -307,6 +308,10 @@ def _combine_operation_failures(original: BaseException, additional: tuple[BaseE
     return original if len(errors) == 1 else BaseExceptionGroup("Composer operation retained original outcomes", errors)
 
 
+class _PollExit(Enum):
+    DRAINED = auto()
+
+
 class ComposerAsyncWorker:
     def __init__(
         self,
@@ -338,7 +343,8 @@ class ComposerAsyncWorker:
         self._adoption_recovery_cancellations: dict[tuple[UUID, str], list[asyncio.CancelledError]] = {}
         self._stopping = False
         self._wake = asyncio.Event()
-        self._loop_task: asyncio.Task[None] | None = None
+        self._loop_task: asyncio.Task[_PollExit] | None = None
+        self._loop_cancel_requested = False
         self._jobs: dict[tuple[UUID, str], asyncio.Task[_AdoptionSettlementHandoff | None]] = {}
         self._local_cancels: dict[tuple[UUID, str], asyncio.Event] = {}
         # Operations whose owner Task ended in THIS process without writing a
@@ -356,20 +362,28 @@ class ComposerAsyncWorker:
         self._loop_task = asyncio.create_task(self._loop(), name="composer-async-worker")
         self._loop_task.add_done_callback(self._loop_finished)
 
-    def _loop_finished(self, task: asyncio.Task[None]) -> None:
-        if self._stopping:
+    def _loop_finished(self, task: asyncio.Task[_PollExit]) -> None:
+        # Drain may precede stop(), and stop() can race an already queued
+        # callback. A second cancellation request belongs to another caller.
+        own_cancel = self._loop_cancel_requested and task.cancelling() == 1
+        cancelled = task.cancelled()
+        if cancelled and own_cancel:
             return
         # Consume the exception without logging provider/request content.
-        failure = None if task.cancelled() else task.exception()
+        failure = None if cancelled else task.exception()
+        # An owned database operation may have joined through cancellation.
+        drained = not cancelled and failure is None and task.result() is _PollExit.DRAINED
+        if drained and (not task.cancelling() or own_cancel):
+            return
         cause = None if failure is None else failure.__cause__
         slog.error(
             "composer_operation.worker_loop_lost",
-            exc_class=type(failure).__name__,
+            exc_class="CancelledError" if cancelled else type(failure).__name__,
             cause_class=None if cause is None else type(cause).__name__,
         )
         self._process_recovery.request_shutdown()
 
-    async def _loop(self) -> None:
+    async def _loop(self) -> _PollExit:
         # Logging only; it holds no custody and ends with this loop.
         probe = asyncio.create_task(_probe_event_loop_lag(), name="composer-event-loop-probe")
         consecutive_failures = 0
@@ -417,6 +431,7 @@ class ComposerAsyncWorker:
                         await asyncio.wait_for(self._wake.wait(), timeout=self._scan_interval)
         finally:
             probe.cancel()
+        return _PollExit.DRAINED
 
     async def _claim_once(self) -> int:
         capacity = self._concurrency - len(self._jobs)
@@ -513,11 +528,13 @@ class ComposerAsyncWorker:
     async def stop(self) -> None:
         self._stopping = True
         self._wake.set()
-        tasks = tuple(self._jobs.values())
-        if self._loop_task is not None:
-            tasks = (*tasks, self._loop_task)
+        tasks: tuple[asyncio.Task[object], ...] = tuple(self._jobs.values())
         for task in tasks:
             task.cancel(COMPOSER_SHUTDOWN)
+        if self._loop_task is not None:
+            tasks = (*tasks, self._loop_task)
+            if not self._loop_cancel_requested:
+                self._loop_cancel_requested = self._loop_task.cancel(COMPOSER_SHUTDOWN)
         if tasks:
             # asyncio.wait does not cancel unfinished children on timeout.
             await _owned(asyncio.wait(tasks, timeout=self._drain_seconds))

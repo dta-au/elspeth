@@ -32,6 +32,7 @@ from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.lease_deadlines import DeadlineKey, DeadlineKind, record_issued_deadline
+from elspeth.core.landscape.payload_fencing import leader_payload_preparation
 from elspeth.core.landscape.run_coordination_repository import (
     CoordinationEventRow,
     fenced_member_transaction,
@@ -44,6 +45,7 @@ from elspeth.core.landscape.scheduler.fencing import (
     require_coordination_token,
 )
 from elspeth.core.landscape.scheduler.payload_codec import scrubbed_row_payload_json
+from elspeth.core.landscape.scheduler.payloads import PreparedRotation, SchedulerPayloads
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping, work_item_id
 from elspeth.core.landscape.schema import (
     active_worker_fence_clause,
@@ -57,6 +59,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
     undecided_failed_work_clause,
 )
+from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
 
 def lock_worker_membership_row(conn: Connection, *, worker_id: str, run_id: str) -> None:
@@ -107,9 +110,38 @@ def _incomplete_pending_sink_bundle_error(*, run_id: str, work_item_id: str) -> 
 class SchedulerLeaseRepository:
     """Claiming, heartbeating and recovering leases on token work items."""
 
-    def __init__(self, engine: Tier1Engine, *, events: SchedulerEventStore) -> None:
+    def __init__(self, engine: Tier1Engine, *, events: SchedulerEventStore, payloads: SchedulerPayloads | None = None) -> None:
         self._engine = engine
         self._events = events
+        self._payloads = payloads if payloads is not None else SchedulerPayloads()
+
+    @staticmethod
+    def _candidate_on(conn: Connection, *, run_id: str, status: TokenWorkStatus) -> RowMapping | None:
+        """Discovery only. Both claims lock and re-read the actual candidate before their CAS."""
+        items = token_work_items_table.c
+        query = select(token_work_items_table).where(items.run_id == run_id, items.status == status.value)
+        if status is TokenWorkStatus.READY:
+            query = query.where(items.available_at <= read_landscape_decision_time(conn))
+        else:
+            query = query.add_columns(pending_sink_bundle_clause().label("_pending_sink_bundle_complete"))
+        # Stable last-resort tiebreaker for cross-source same-tick collisions (G3, M1).
+        return (
+            conn.execute(query.order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id).limit(1))
+            .mappings()
+            .first()
+        )
+
+    def _prepare_candidate(
+        self, payloads: SchedulerPayloads, *, run_id: str, status: TokenWorkStatus
+    ) -> tuple[RowMapping | None, RunPayloadPublication | None]:
+        if not isinstance(payloads.store, RunPayloadStore):
+            return None, None
+        with payloads.store.db.read_only_connection() as conn:
+            row = self._candidate_on(conn, run_id=run_id, status=status)
+            if row is None:
+                return None, None
+            (image,) = payloads.existing_on(conn, (row,))
+        return row, image.prepare(payloads.store)
 
     def claim_ready(
         self,
@@ -128,45 +160,33 @@ class SchedulerLeaseRepository:
         run_id = member_token.run_id
         if lease_owner != member_token.worker_id:
             raise ValueError("lease owner must match authority token")
-        with fenced_member_transaction(self._engine, member_token=member_token, verb="claim_ready") as conn:
-            database_now = read_landscape_decision_time(conn)
-            row = (
-                conn.execute(
-                    select(token_work_items_table)
-                    .where(token_work_items_table.c.run_id == run_id)
-                    .where(token_work_items_table.c.status == TokenWorkStatus.READY.value)
-                    .where(token_work_items_table.c.available_at <= database_now)
-                    .order_by(
-                        token_work_items_table.c.ingest_sequence,
-                        token_work_items_table.c.step_index,
-                        token_work_items_table.c.created_at,
-                        # Stable last-resort tiebreaker for cross-source same-tick
-                        # collisions where ingest_sequence/step_index/created_at
-                        # are not jointly disambiguating (archived issue elspeth-6cb89db535,
-                        # G3 determinism-reviewer M1).
-                        token_work_items_table.c.work_item_id,
-                    )
-                    .limit(1)
+        scoped = self._payloads.for_member(member_token)
+        while True:
+            row, prepared = self._prepare_candidate(scoped, run_id=run_id, status=TokenWorkStatus.READY)
+            with fenced_member_transaction(self._engine, member_token=member_token, verb="claim_ready") as conn:
+                if not isinstance(scoped.store, RunPayloadStore):
+                    row = self._candidate_on(conn, run_id=run_id, status=TokenWorkStatus.READY)
+                if row is None:
+                    return None
+                claimed = self.claim_ready_row(
+                    conn,
+                    row=row,
+                    run_id=run_id,
+                    lease_owner=lease_owner,
+                    lease_seconds=lease_seconds,
+                    membership_fenced=True,
                 )
-                .mappings()
-                .first()
-            )
-            if row is None:
-                return None
-            claimed = self.claim_ready_row(
-                conn,
-                row=row,
-                run_id=run_id,
-                lease_owner=lease_owner,
-                lease_seconds=lease_seconds,
-                # Membership fence: the public claim_ready verb applies the
-                # claim_verb_fence_clause so an evicted/departed claimant
-                # is refused with RunWorkerEvictedError (ADR-030 §G, slice 4).
-                membership_fenced=True,
-            )
-            if claimed is None:
-                return None
-        return item_from_mapping(claimed)
+                if claimed is None:
+                    # A peer can take this candidate while its siblings remain
+                    # READY. Retry outside the writer with a fresh payload proof
+                    # only if the selected ID actually left the READY set.
+                    items = token_work_items_table.c
+                    status = conn.scalar(select(items.status).where(items.run_id == run_id, items.work_item_id == row["work_item_id"]))
+                    if status == TokenWorkStatus.READY:
+                        return None
+                    continue
+                scoped.publish_on(conn, prepared, work_item=claimed, replay=True)
+            return item_from_mapping(claimed)
 
     def claim_ready_row(
         self,
@@ -356,43 +376,33 @@ class SchedulerLeaseRepository:
         run_id = coordination_token.run_id
         if lease_owner != coordination_token.worker_id:
             raise ValueError("lease owner must match authority token")
+        row, prepared = self._prepare_candidate(self._payloads, run_id=run_id, status=TokenWorkStatus.PENDING_SINK)
         with fenced_write(self._engine, coordination_token=coordination_token, verb="claim_pending_sink") as conn:
-            row = (
-                conn.execute(
-                    select(token_work_items_table, complete_bundle.label("_pending_sink_bundle_complete"))
-                    .where(token_work_items_table.c.run_id == coordination_token.run_id)
-                    .where(token_work_items_table.c.status == TokenWorkStatus.PENDING_SINK.value)
-                    .order_by(
-                        token_work_items_table.c.ingest_sequence,
-                        token_work_items_table.c.step_index,
-                        token_work_items_table.c.created_at,
-                        # Stable last-resort tiebreaker for cross-source same-tick
-                        # collisions (archived issue elspeth-6cb89db535, G3 M1).
-                        token_work_items_table.c.work_item_id,
-                    )
-                    .limit(1)
-                )
-                .mappings()
-                .first()
-            )
+            if not isinstance(self._payloads.store, RunPayloadStore):
+                row = self._candidate_on(conn, run_id=run_id, status=TokenWorkStatus.PENDING_SINK)
             if row is None:
                 return None
             if not row["_pending_sink_bundle_complete"]:
                 raise _incomplete_pending_sink_bundle_error(run_id=coordination_token.run_id, work_item_id=row["work_item_id"])
+            candidate_id = row["work_item_id"]
             # Serialize the membership fence with worker eviction before the
             # CAS UPDATE (elspeth-6903f82511) — same seam as claim_ready_row.
             lock_worker_membership_row(conn, worker_id=lease_owner, run_id=coordination_token.run_id)
             locked_row = (
                 conn.execute(
                     select(token_work_items_table, complete_bundle.label("_pending_sink_bundle_complete"))
-                    .where(token_work_items_table.c.work_item_id == row["work_item_id"], token_work_items_table.c.run_id == run_id)
+                    .where(token_work_items_table.c.work_item_id == candidate_id, token_work_items_table.c.run_id == run_id)
                     .with_for_update(of=token_work_items_table)
                 )
                 .mappings()
                 .one_or_none()
             )
             if locked_row is None:
-                return None
+                # Sink claims and redrives change status in place. A competing
+                # claim during preparation leaves the same ID for the CAS below.
+                raise AuditIntegrityError(
+                    f"Scheduler claim_pending_sink: candidate disappeared before locking run_id={run_id!r} work_item_id={candidate_id!r}."
+                )
             row = locked_row
             database_now = read_landscape_decision_time(conn)
             lease_expires_at = database_now + timedelta(seconds=lease_seconds)
@@ -400,7 +410,7 @@ class SchedulerLeaseRepository:
                 update(token_work_items_table)
                 .where(
                     and_(
-                        token_work_items_table.c.work_item_id == row["work_item_id"],
+                        token_work_items_table.c.work_item_id == candidate_id,
                         token_work_items_table.c.run_id == coordination_token.run_id,
                         token_work_items_table.c.status == TokenWorkStatus.PENDING_SINK.value,
                         # Admission is repeated inside the CAS.  A peer that
@@ -431,7 +441,7 @@ class SchedulerLeaseRepository:
                 still_pending = (
                     conn.execute(
                         select(token_work_items_table, complete_bundle.label("_pending_sink_bundle_complete"))
-                        .where(token_work_items_table.c.work_item_id == row["work_item_id"])
+                        .where(token_work_items_table.c.work_item_id == candidate_id)
                         .where(token_work_items_table.c.run_id == coordination_token.run_id)
                         .where(token_work_items_table.c.status == TokenWorkStatus.PENDING_SINK.value)
                     )
@@ -456,7 +466,7 @@ class SchedulerLeaseRepository:
                 )
             record_issued_deadline(
                 conn,
-                key=DeadlineKey(DeadlineKind.ITEM, (row["work_item_id"],)),
+                key=DeadlineKey(DeadlineKind.ITEM, (candidate_id,)),
                 expires_at=lease_expires_at,
                 window_seconds=lease_seconds,
             )
@@ -465,7 +475,7 @@ class SchedulerLeaseRepository:
                 event_type=SchedulerEventType.CLAIM_PENDING_SINK,
                 run_id=coordination_token.run_id,
                 token_id=row["token_id"],
-                work_item_id=row["work_item_id"],
+                work_item_id=candidate_id,
                 node_id=row["node_id"],
                 from_status=TokenWorkStatus.PENDING_SINK,
                 to_status=TokenWorkStatus.LEASED,
@@ -481,7 +491,7 @@ class SchedulerLeaseRepository:
             claimed = (
                 conn.execute(
                     select(token_work_items_table)
-                    .where(token_work_items_table.c.work_item_id == row["work_item_id"])
+                    .where(token_work_items_table.c.work_item_id == candidate_id)
                     .where(token_work_items_table.c.run_id == coordination_token.run_id)
                     .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
                     .where(token_work_items_table.c.lease_owner == lease_owner)
@@ -494,6 +504,7 @@ class SchedulerLeaseRepository:
                     f"Scheduler pending-sink claim invariant violated for work_item_id={row['work_item_id']!r}: "
                     "leased row was not owned by the claimant"
                 )
+            self._payloads.publish_on(conn, prepared, work_item=claimed, replay=True)
         return item_from_mapping(claimed)
 
     def recover_expired_leases(
@@ -558,9 +569,12 @@ class SchedulerLeaseRepository:
         archived issue elspeth-941f1508f5.
         """
         require_coordination_token(coordination_token, verb="recover_expired_leases")
+        with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="recover_expired_leases"):
+            prepared = self._payloads.prepare_rotations(run_id=coordination_token.run_id, expired_peer_of=coordination_token.worker_id)
         with fenced_write(self._engine, coordination_token=coordination_token, verb="recover_expired_leases") as conn:
             return self._rotate_expired_leases(
                 conn,
+                prepared=prepared,
                 coordination_token=coordination_token,
                 grace_seconds=grace_seconds,
                 stall_budget_seconds=stall_budget_seconds,
@@ -570,6 +584,7 @@ class SchedulerLeaseRepository:
         self,
         conn: Connection,
         *,
+        prepared: dict[str, PreparedRotation] | None,
         coordination_token: CoordinationToken,
         grace_seconds: float,
         stall_budget_seconds: float,
@@ -702,6 +717,10 @@ class SchedulerLeaseRepository:
             key=lambda row: (row["ingest_sequence"], row["step_index"], row["work_item_id"]),
         )
 
+        if prepared is not None:
+            # Items expiring after payload discovery belong to the next sweep.
+            # Sink redrives retain the same item and never need a new publication.
+            expired = [row for row in expired if row["_sink_redrive_shaped"] or row["work_item_id"] in prepared]
         if not expired:
             return 0
         next_ids: dict[str, str] = {}
@@ -833,6 +852,7 @@ class SchedulerLeaseRepository:
             ):
                 raise _incomplete_pending_sink_bundle_error(run_id=coordination_token.run_id, work_item_id=prior_id)
         recovered_rows = [row for row in expired if next_ids[row["work_item_id"]] in changed_ids]
+        self._payloads.publish_rotations_on(conn, run_id=run_id, rows=recovered_rows, next_ids=next_ids, prepared=prepared)
         self._events.record_many(
             conn,
             records=[
@@ -906,6 +926,8 @@ class SchedulerLeaseRepository:
         """
         require_coordination_token(coordination_token, verb="requeue_undecided_failed_work")
         run_id = coordination_token.run_id
+        with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="requeue_undecided_failed_work"):
+            prepared = self._payloads.prepare_rotations(run_id=run_id)
         with fenced_write(self._engine, coordination_token=coordination_token, verb="requeue_undecided_failed_work") as conn:
             undecided = (
                 conn.execute(
@@ -981,6 +1003,7 @@ class SchedulerLeaseRepository:
                     f"Resume re-drive of FAILED scheduler work for run {run_id!r} rotated {changed} of "
                     f"{len(next_ids)} locked items; the leader-fenced transaction held every row it selected."
                 )
+            self._payloads.publish_rotations_on(conn, run_id=run_id, rows=undecided, next_ids=next_ids, prepared=prepared)
             self._events.record_many(
                 conn,
                 records=[

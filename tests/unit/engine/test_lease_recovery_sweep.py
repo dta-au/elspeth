@@ -46,6 +46,7 @@ from elspeth.contracts.coordination import (
     CoordinationToken,
     WorkerMembershipToken,
 )
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -94,6 +95,7 @@ def _insert_run_and_nodes(engine: Tier1Engine, *, now: datetime, leader_worker_i
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",
             )

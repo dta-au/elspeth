@@ -3975,10 +3975,14 @@ class _RuntimeSettingsFake:
     data_dir: str
     payload_store_path: Path
     deployment_target: str = "local"
+    deployment_state_mode: str = "sqlite-single"
     landscape_passphrase: str | None = None
     # Secret wiring is deny-by-default (elspeth-f3c1aafd25); these tests
     # exercise blob custody, not wired secrets.
     secret_wiring_allowlist: tuple[Any, ...] = ()
+
+    def get_session_db_url(self) -> str:
+        return "sqlite:///:memory:"
 
     def get_landscape_url(self) -> str:
         return "sqlite:///:memory:"
@@ -4436,7 +4440,7 @@ sinks:
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_runtime_fails_closed_on_hash_mismatch_before_settings_load(
         self,
         mock_payload_cls: Any,
@@ -4478,7 +4482,7 @@ sinks:
 
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_runtime_records_audit_hash_and_delivers_uploaded_prompt_to_provider_stub(
         self, mock_payload_cls: Any, mock_landscape_cls: Any, mock_load: Any, tmp_path: Path, execution_fixture: ExecutionTestCustody
     ) -> None:

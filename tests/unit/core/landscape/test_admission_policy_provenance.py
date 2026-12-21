@@ -1,6 +1,7 @@
 """Immutable final policy decisions survive storage, export and recovery."""
 
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from sqlalchemy import update
@@ -21,6 +22,7 @@ from elspeth.web.execution.envelope import (
 )
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY, SecretWiringPolicy, SecretWiringRule
+from tests.fixtures.run_payload_admission import reserve_run_payload
 from tests.unit.core.landscape.test_run_lifecycle_repository import _make_repo, _web_policy_evidence
 from tests.unit.web.execution.test_execution_envelope import SecretStore, snapshot
 
@@ -115,16 +117,19 @@ def test_extended_evidence_survives_envelope_projection() -> None:
     assert restored.web_plugin_policy_evidence == evidence
 
 
-def test_permit_retry_cannot_replace_frozen_wiring_decision() -> None:
-    _db, repo = _make_repo()
+def test_permit_retry_cannot_replace_frozen_wiring_decision(tmp_path: Path) -> None:
+    db, repo = _make_repo()
     binding = RunStartPermitBinding("policy", "permit", 1, "a" * 64)
+    payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
     decision = _decision()
     evidence = replace(_web_policy_evidence(), admission_decision=decision)
-    first = repo.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, web_plugin_policy_evidence=evidence)
-    assert (
-        repo.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, web_plugin_policy_evidence=evidence).run_id
-        == first.run_id
+    first = repo.begin_run(
+        {}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload, web_plugin_policy_evidence=evidence
     )
+    retry = repo.begin_run(
+        {}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload, web_plugin_policy_evidence=evidence
+    )
+    assert retry.run_id == first.run_id
     changed = ChargeableAdmissionDecision(
         evidence=AdmissionPolicyEvidence(quota_disposition=QuotaDisposition.NOT_CONFIGURED, secret_wiring_hash="e" * 64),
         refusal_reason=None,
@@ -135,6 +140,7 @@ def test_permit_retry_cannot_replace_frozen_wiring_decision() -> None:
             "v1",
             run_id=binding.run_id,
             run_start_permit=binding,
+            payload_admission=payload,
             web_plugin_policy_evidence=replace(evidence, admission_decision=changed),
         )
     assert repo.get_web_plugin_policy_evidence(binding.run_id) == evidence

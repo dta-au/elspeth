@@ -645,13 +645,9 @@ class WebSettings(BaseModel):
         default=_DEFAULT_PAYLOAD_STORE_RETENTION_DAYS,
         ge=1,
         description=(
-            "Payload retention in days. Accepted, but has no effect in "
-            "this release: payload purge is not available, so stored "
-            "payloads are kept, and the audit-readiness panel says so "
-            "rather than quoting this value. The default mirrors "
-            "src/elspeth/core/config.py:PayloadStoreSettings.retention_days "
-            "via _DEFAULT_PAYLOAD_STORE_RETENTION_DAYS (mechanical link, "
-            "not a hand-copied literal)."
+            "Web does not schedule payload cleanup. This Web setting does not control the purge cutoff. "
+            "On an enrolled deployment, elspeth --managed purge uses payload_store.retention_days "
+            "from the settings YAML unless overridden with --retention-days. Purge is disabled for shared stores."
         ),
     )
 

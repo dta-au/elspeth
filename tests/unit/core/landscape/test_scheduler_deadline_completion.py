@@ -97,21 +97,13 @@ def test_ingest_snapshot_and_event_match_exact_persisted_deadline(setup: Recorde
 def test_connection_enqueue_helper_cannot_publish_after_outer_delay(setup: RecorderSetup) -> None:
     authority = leader_coordination_token(setup.factory, setup.run_id)
     source = _source(setup)
+    prepared = setup.factory.data_flow.prepare_source_row(coordination_token=authority, source=source)
     snapshots: list[TokenWorkItem] = []
     with pytest.raises(LeaseDeadlineExpiredError), setup.db.engine.begin() as conn:
-        setup.factory.data_flow.insert_row_with_token_on(
-            conn,
-            coordination_token=authority,
-            source_node_id=source.source_node_id,
-            row_index=source.row_index,
-            data=source.data,
-            source_row_index=source.source_row_index,
-            ingest_sequence=source.ingest_sequence,
-            row_id=source.row_id,
-            token_id=source.token_id,
-        )
+        setup.factory.data_flow.insert_row_with_token_on(conn, coordination_token=authority, prepared=prepared)
         row = setup.factory.scheduler.queue.enqueue_ready_claimed_on(
             conn,
+            prepared_scheduler=None,
             run_id=setup.run_id,
             token_id=source.token_id,
             row_id=source.row_id,

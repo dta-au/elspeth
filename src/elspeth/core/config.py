@@ -2001,13 +2001,16 @@ class PayloadStoreSettings(BaseModel):
         default=Path(".elspeth/payloads"),
         description="Base path for filesystem backend",
     )
+    shared: bool = Field(
+        default=False,
+        strict=True,
+        description="Use bounded shared-filesystem retries for CLI payload reads and treat unresolved visibility as transient.",
+    )
     retention_days: int = Field(
         default=90,
         gt=0,
-        description=(
-            "Payload retention in days. Accepted, but has no effect in this release: "
-            "payload purge is not available, so stored payloads are kept."
-        ),
+        strict=True,
+        description="Default age in days for explicit managed payload purge. No automatic cleanup is scheduled.",
     )
 
 

@@ -17,6 +17,7 @@ from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import NodeType, RoutingMode
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.config import SourceSettings
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
@@ -2139,6 +2140,7 @@ def _insert_scheduler_owner_records(
                     rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="running",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
                     openrouter_catalog_sha256="0" * 64,
                     openrouter_catalog_source="bundled",
                 )

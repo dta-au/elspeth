@@ -146,8 +146,9 @@ class TestMidClaimCrashResume:
 
         # Recreate the pre-fix crash image by omitting its later source-state
         # write, while the real typed ingest atomically commits row/token/claim.
-        with patch.object(crashed.factory.execution, "record_completed_node_state_on", return_value=None) as source_completion:
-            _row, _token, admitted = crashed.repo.ingest_row_with_initial_claim(
+        factory = crashed.leader_factory(old_token)
+        with patch.object(factory.execution, "record_completed_node_state_on", return_value=None) as source_completion:
+            _row, _token, admitted = factory.scheduler.ingest_row_with_initial_claim(
                 coordination_token=old_token,
                 source=SourceIngestSpec(
                     source_node_id=crashed.source_node_id,
@@ -158,8 +159,8 @@ class TestMidClaimCrashResume:
                     row_id=row_id,
                     token_id=token_id,
                 ),
-                data_flow=crashed.factory.data_flow,
-                execution=crashed.factory.execution,
+                data_flow=factory.data_flow,
+                execution=factory.execution,
                 node_id=crashed.journal_node_id,
                 step_index=crashed.journal_step_index,
                 row_payload_json=crashed.repo.serialize_row_payload(PipelineRow(data, _observed_contract(data))),
@@ -482,9 +483,9 @@ class TestExpiredLeaseReclaimUnderContention:
             window_seconds=300,
             entry_point="resume",
         )
-        assert crashed.repo.recover_expired_leases(coordination_token=sweep_authority) == 1
+        assert crashed.leader_factory(sweep_authority).scheduler.recover_expired_leases(coordination_token=sweep_authority) == 1
         crashed.factory.run_coordination.release_seat(token=sweep_authority)
-        reclaimed = crashed.repo.claim_ready(
+        reclaimed = crashed.scheduler_for("crashed-worker-b").claim_ready(
             lease_owner="crashed-worker-b",
             lease_seconds=7200,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id="crashed-worker-b"),
@@ -688,13 +689,14 @@ class TestTwoResumesSameRunId:
         assert sorted(_node_state_identities(crashed.db, crashed.run_id)) == identities_before
 
         # ---- the winner completes normally under its token ----
+        scheduler = crashed.leader_factory(winner_token).scheduler
         assert (
-            crashed.repo.recover_expired_leases(
+            scheduler.recover_expired_leases(
                 coordination_token=winner_token,
             )
             == 1
         )
-        claimed = crashed.repo.claim_ready(
+        claimed = scheduler.claim_ready(
             lease_owner=winner_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=winner_id),
@@ -1180,6 +1182,7 @@ class TestTwoResumesSameRunId:
                 config=follower_config,
                 graph=follower_graph,
                 window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
+                payload_binding=crashed.binding,
             )
             follower_id = follower_token.worker_id
 
@@ -1220,7 +1223,7 @@ class TestTwoResumesSameRunId:
         # ── A2: follower claims the READY row under its own worker_id ─────
         # Simulate the follower claiming via claim_ready (the production verb).
         # The follower is ACTIVE in run_workers, so the membership fence admits it.
-        follower_claimed = crashed.repo.claim_ready(
+        follower_claimed = crashed.scheduler_for(follower_id).claim_ready(
             lease_owner=follower_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -1264,13 +1267,13 @@ class TestTwoResumesSameRunId:
         # The leader recovers the crashed lease (expired, registry dead) then
         # finalizes.  The D quiescence predicate (no READY/LEASED/PENDING_SINK
         # rows except the crashed one recovered first) must be satisfied.
-        recovered = crashed.repo.recover_expired_leases(
+        recovered = crashed.leader_factory(leader_token).scheduler.recover_expired_leases(
             coordination_token=leader_token,
         )
         assert recovered == 1, "exactly one expired lease recovered (crashed-worker-1)"
 
         # Claim + drive the recovered item to TERMINAL.
-        recovered_claim = crashed.repo.claim_ready(
+        recovered_claim = crashed.scheduler_for(leader_id).claim_ready(
             lease_owner=leader_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=leader_id),

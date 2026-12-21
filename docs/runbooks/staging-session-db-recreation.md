@@ -9,16 +9,20 @@ The current guidance below supersedes every legacy reset procedure later in
 this document. Those procedures are historical reference only and do not
 apply to the current candidate. They do not authorize a deployment or a reset.
 
-## Current Cutover: 0.8.21 candidate (session epoch 81, Landscape epoch 52)
+## Current Cutover: 0.8.21 candidate (session epoch 83, Landscape epoch 53)
 
-Sessions epoch 81 adds two indexed keys for replaying private Composer
-evidence. It retains the Composer tool effect receipt table introduced in
-epoch 80. ELSPETH refuses Sessions stores from earlier releases on open. It
-also refuses epoch-80 stores from earlier 0.8.21 builds. Preserve the old store
-and its compatible application. Provision a new epoch-81 Sessions store.
-There is no migration. Preserve epoch-51 Landscape stores and finish pending
-exports with the earlier application. Use a separate epoch-52 Landscape target
-for staging. Drain and isolate old and new deployments.
+Sessions epoch 83 records the tools required by each post-call hint and
+omits hints from source and sink inventories. Epoch 82 records shared pipeline
+imports, their files and publication attempts. It retains the Composer tool
+effect receipts from epoch 80 and the private replay indexes from epoch 81.
+ELSPETH refuses Sessions stores from earlier releases and epoch-80,
+epoch-81 and epoch-82 stores from earlier 0.8.21 builds. Preserve each old store
+with its compatible application. Provision a new epoch-83 Sessions store.
+There is no migration. Preserve epoch-51 and epoch-52 Landscape stores and
+finish pending exports with the earlier application. Use a separate epoch-53
+Landscape target and an empty payload directory for staging. Keep each
+previous payload store with its original database. Drain and isolate old
+and new deployments.
 They must not share either store, and compatibility keys do not automatically
 evict existing replicas.
 A run interrupted before upgrading cannot be resumed after it.
@@ -34,6 +38,11 @@ existing session, Landscape, authentication, blob, and payload data intact.
 Creation is allowed only for an object-free, unstamped target. PostgreSQL
 requires an empty, supported target namespace. This is not an upgrade of the
 preserved store, and it does not make predecessor rows readable by this code.
+
+Stop every worker and reader before a restore. Restore the database, matching
+payload store and grant state from one verified backup set. Keep all replicas
+offline until the entire set has been restored and verified. A matching store
+identity alone cannot establish that the components come from the same backup.
 
 SQLite read-only admission preserves committed database content while using
 normal WAL coordination. A reader can create an empty WAL and create or update
@@ -66,12 +75,12 @@ store automatically.
    create a database:
 
 ```bash
-sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 81 (== SESSION_SCHEMA_EPOCH)
-sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 52 (== SQLITE_SCHEMA_EPOCH)
+sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 83 (== SESSION_SCHEMA_EPOCH)
+sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 53 (== SQLITE_SCHEMA_EPOCH)
 ```
 
 These epoch probes supplement exact shape admission; they do not replace it.
-Record the session-epoch-81/Landscape-epoch-52 result for the candidate. On a
+Record the session-epoch-83/Landscape-epoch-53 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
 After separately authorized startup, a fresh test session can complete the
 freeform Build step, run the pipeline, and inspect its recorded audit story.

@@ -32,6 +32,7 @@ from sqlalchemy.engine.interfaces import DBAPIConnection
 
 from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.url import require_sqlite_filename
+from elspeth.core.sqlite_inspection import static_sqlite_read
 
 _SESSION_WRITE_INTENT_OPTION = "elspeth_session_write_intent"
 
@@ -101,9 +102,12 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
         assert parsed.database is not None
         if parsed.database.startswith("file:") or parsed.query:
             raise ValueError("read_only session admission requires a plain SQLite file URL")
+        query = {"mode": "ro", "uri": "true"}
+        if static_sqlite_read(Path(parsed.database)):
+            query["immutable"] = "1"
         parsed = parsed.set(
             database=f"file:{quote(str(Path(parsed.database).absolute()), safe='/')}",
-            query={"mode": "ro", "uri": "true"},
+            query=query,
         )
     if not read_only and parsed.get_backend_name() == "sqlite" and parsed.database not in (None, ":memory:"):
         assert parsed.database is not None

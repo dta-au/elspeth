@@ -24,7 +24,7 @@ from sqlalchemy import select, update
 from elspeth.contracts import NodeType, RunStatus
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.checkpoint import CheckpointDraft
-from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.sink_effects import SinkEffectMemberCandidate
@@ -207,10 +207,15 @@ class TestAbandonmentSweepFires:
         setup.factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=_leader_token(setup))
         assert len(_abandoned_rows(setup)) == len(token_ids)
 
-        setup.factory.run_lifecycle.update_run_status(
-            RunStatus.RUNNING, coordination_token=leader_coordination_token(setup.factory, setup.run_id)
+        setup.factory.run_coordination.release_seat(token=_leader_token(setup))
+        resumed = setup.factory.run_coordination.acquire_run_leadership(
+            run_id=setup.run_id,
+            worker_id=mint_worker_id(setup.run_id),
+            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+            entry_point="resume",
         )
-        setup.factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=_leader_token(setup))
+        assert resumed.leader_epoch == _leader_token(setup).leader_epoch + 1
+        setup.factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=resumed)
 
         assert len(_abandoned_rows(setup)) == len(token_ids)
 

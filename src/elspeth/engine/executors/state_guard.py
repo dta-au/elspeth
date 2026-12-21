@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from elspeth.contracts import ExecutionError, NodeStateOpen
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
+from elspeth.contracts.engine import CollectorSuccessVerdict
 from elspeth.contracts.enums import CollectorGroupFailureReason, NodeStateStatus, OutputMode, TriggerType
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -33,6 +34,7 @@ from elspeth.contracts.errors import (
     SchedulerLeaseLostError,
 )
 from elspeth.contracts.secret_scrub import scrub_payload_for_audit
+from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
@@ -42,11 +44,13 @@ from elspeth.core.operations import _render_exception
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from elspeth.contracts import AggregationResultMember, PipelineRow
+    from elspeth.contracts import AggregationResultMember, PipelineRow, TokenInfo
     from elspeth.contracts.audit import TokenRef
     from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+    from elspeth.contracts.engine import CollectorArrival
     from elspeth.contracts.errors import CoalesceFailureReason, TransformErrorReason, TransformSuccessReason
     from elspeth.contracts.node_state_context import NodeStateContext, SerializedCompletionMetadata
+    from elspeth.engine.tokens import TokenManager
 
 logger = logging.getLogger(__name__)
 
@@ -443,6 +447,37 @@ class NodeStateGuard:
 
         self._terminal_persisted = True
         self._completed = True
+
+    def complete_collector_success(
+        self,
+        *,
+        token_manager: TokenManager,
+        members: tuple[TokenInfo, ...],
+        output_rows: tuple[PipelineRow, ...],
+        coordination_token: CoordinationToken,
+        group_id: str,
+        arrivals: tuple[CollectorArrival, ...],
+        duration_ms: float,
+        serialized_metadata: SerializedCompletionMetadata,
+    ) -> tuple[TokenInfo, ...]:
+        """Acknowledge this flush only after the entire release transaction commits."""
+        released = token_manager.collect_tokens(
+            members=members,
+            output_rows=output_rows,
+            node_id=NodeID(self._node_id),
+            coordination_token=coordination_token,
+            group_id=group_id,
+            verdict=CollectorSuccessVerdict(
+                opener_token_id=self._token_id,
+                flush_state_id=self.state_id,
+                arrivals=arrivals,
+                duration_ms=duration_ms,
+                metadata=serialized_metadata,
+            ),
+        )
+        self._terminal_persisted = True
+        self._completed = True
+        return released
 
     def complete_aggregation_result(
         self,

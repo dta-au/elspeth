@@ -25,6 +25,12 @@ describe("auditCharacteristics metadata", () => {
     expect(meta?.tooltip).toMatch(/external|network/i);
   });
 
+  it("distinguishes plugin retention settings from operator purge", () => {
+    const tooltip = lookupAuditCharacteristic("retention")?.tooltip;
+    expect(tooltip).toContain("Web does not schedule");
+    expect(tooltip).toContain("elspeth --managed purge");
+  });
+
   it("exposes provenance / retention / quarantine / coerce / signed", () => {
     expect(lookupAuditCharacteristic("provenance")).not.toBeNull();
     expect(lookupAuditCharacteristic("retention")).not.toBeNull();

@@ -134,6 +134,7 @@ def _seed(
                 worker_id=leader_id,
                 run_id=run_id,
                 role="leader",
+                entry_point="run",
                 status="active",
                 registered_at=now,
                 heartbeat_expires_at=now + timedelta(seconds=leader_window_seconds),
@@ -146,6 +147,7 @@ def _seed(
                     worker_id=worker_id,
                     run_id=run_id,
                     role="follower",
+                    entry_point="join",
                     status="active",
                     registered_at=now,
                     heartbeat_expires_at=worker_heartbeat_expires_at,
@@ -291,7 +293,7 @@ def _run_two_contenders(
             thread.start()
             started.append(thread)
             if leader_serialized and thread is threads[0]:
-                assert reached_update["first"].wait(timeout=10), "leader claimant never reached its CAS"
+                assert reached_update["first"].wait(timeout=10), f"leader claimant never reached its CAS: {outcomes!r}"
 
         if leader_serialized:
             state = _await_done_or_lock_wait(first_db, done=second_done, pid_holder=pids, pid_key="second", timeout=4)

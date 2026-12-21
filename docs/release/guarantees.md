@@ -106,7 +106,10 @@ This is not optional. This is not best-effort. This is the reason ELSPETH exists
 
 **Promise:** Hashes survive payload deletion.
 
-Payload purge is not available in this release, so stored payloads are kept.
+[Manual purge](../runbooks/database-maintenance.md#payload-retention) requires
+an enrolled local deployment. Marking a run prevents resume, copying payloads
+for replay or verification, and restarting its audit export. Other holders
+can still protect the same bytes.
 When a payload is no longer in the payload store:
 - Metadata remains (who, what, when)
 - Hashes remain (integrity verification)

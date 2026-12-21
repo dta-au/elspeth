@@ -957,6 +957,7 @@ def test_expansion_restart_reuses_children_and_delivers_each_once() -> None:
         payloads = ({"item": 1}, {"item": 2})
         children, _expand_group_id = setup.data_flow.expand_token(
             member_token=kwargs["ctx"].require_member_token(),
+            work_item=kwargs["ctx"].require_work_item(),
             parent_ref=TokenRef(token_id=token.token_id, run_id=setup.run_id),
             row_id=token.row_id,
             child_payloads=payloads,

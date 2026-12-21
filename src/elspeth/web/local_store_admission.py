@@ -30,7 +30,7 @@ def _sqlite_path(url: str) -> Path | None:
     return path.resolve()
 
 
-def admit_local_stores(settings: WebSettings) -> None:
+def admit_local_stores(settings: WebSettings, *, require_current: bool = False) -> None:
     """Refuse unsupported targets before creating or modifying another store.
 
     This is a startup admission phase, not an atomic transaction across stores.
@@ -41,6 +41,16 @@ def admit_local_stores(settings: WebSettings) -> None:
     session_path = _sqlite_path(session_url)
     landscape_path = _sqlite_path(landscape_url)
     auth_path = settings.data_dir / "auth.db" if settings.auth_provider == "local" else None
+    if require_current:
+        root = settings.get_payload_store_path()
+        for directory in (settings.data_dir, settings.data_dir / "blobs", root, root / "library"):
+            if directory.is_symlink() or not directory.is_dir():
+                raise ValueError("Managed Web requires all enrolled storage directories")
+        for database in (session_path, landscape_path):
+            if database is None or not database.is_file():
+                raise ValueError("Managed Web requires existing Sessions and Landscape databases")
+        if auth_path is not None and (auth_path.is_symlink() or not auth_path.is_file()):
+            raise ValueError("Managed Web requires the enrolled credential database")
     paths = [path for path in (session_path, landscape_path, auth_path) if path is not None]
     for index, path in enumerate(paths):
         for other in paths[index + 1 :]:
@@ -49,11 +59,14 @@ def admit_local_stores(settings: WebSettings) -> None:
     if session_path is not None and session_path.exists():
         engine = create_session_engine(session_url, read_only=True)
         try:
-            if probe_session_schema(engine) not in (SchemaState.MISSING, SchemaState.CURRENT):
+            state = probe_session_schema(engine)
+            if require_current and state is not SchemaState.CURRENT:
+                raise ValueError("Managed Web requires a current Sessions database")
+            if state not in (SchemaState.MISSING, SchemaState.CURRENT):
                 explain_non_current_schema(engine)
         finally:
             engine.dispose()
     if landscape_path is not None and landscape_path.exists():
         LandscapeDB.admit_existing_sqlite_store(landscape_url, passphrase=settings.landscape_passphrase)
     if auth_path is not None and (auth_path.exists() or auth_path.is_symlink()):
-        validate_existing_local_auth_store(auth_path)
+        validate_existing_local_auth_store(auth_path, require_current=require_current)

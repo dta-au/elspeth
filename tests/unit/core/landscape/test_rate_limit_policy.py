@@ -1,6 +1,7 @@
 """Run-start rate limit evidence stays independent of pipeline identity."""
 
 import json
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
@@ -14,6 +15,7 @@ from elspeth.core.config import RateLimitSettings, ServiceRateLimit
 from elspeth.core.landscape.schema import runs_table
 from elspeth.core.rate_limit import NoOpLimiter, RateLimitRegistry
 from tests.fixtures.landscape import make_factory, make_landscape_db
+from tests.fixtures.run_payload_admission import reserve_run_payload
 
 
 def _registry(settings: RateLimitSettings) -> RateLimitRegistry:
@@ -56,7 +58,7 @@ def test_run_policy_defaults_disabled_and_absent_preserve_pipeline_hash() -> Non
             assert loaded.rate_limit_policy_json == run.rate_limit_policy_json
 
 
-def test_configured_policy_records_sources_before_bucket_allocation() -> None:
+def test_configured_policy_records_sources_before_bucket_allocation(tmp_path: Path) -> None:
     registry = _registry(
         RateLimitSettings(
             default_requests_per_minute=273,
@@ -73,11 +75,13 @@ def test_configured_policy_records_sources_before_bucket_allocation() -> None:
     with make_landscape_db() as db:
         lifecycle = make_factory(db).run_lifecycle
         binding = RunStartPermitBinding("policy-run", "permit-1", 1, "a" * 64)
+        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
         run = lifecycle.begin_run(
             {},
             "v1",
             run_id=binding.run_id,
             run_start_permit=binding,
+            payload_admission=payload,
             openrouter_catalog_sha256="0" * 64,
             openrouter_catalog_source="bundled",
             rate_limit_policy=policy,
@@ -88,6 +92,7 @@ def test_configured_policy_records_sources_before_bucket_allocation() -> None:
                 "v1",
                 run_id=binding.run_id,
                 run_start_permit=binding,
+                payload_admission=payload,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",
                 rate_limit_policy=_registry(RateLimitSettings()).policy(),

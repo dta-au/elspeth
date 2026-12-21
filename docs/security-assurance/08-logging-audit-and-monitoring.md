@@ -659,7 +659,7 @@ Product retention behaviour at the reviewed commit is evidenced by [EV-325].
 | Store | Product behaviour at the reviewed commit | Deployment retention |
 |---|---|---|
 | Landscape rows (metadata, hashes, lineage, security events) | Kept indefinitely. No product command deletes audit rows; the runbook forbids hand deletion and sets out a controlled retention procedure ([Database maintenance § Audit Database Retention](../runbooks/database-maintenance.md#audit-database-retention)) | DEPLOYMENT-TODO: |
-| Payload store (row and call payloads) | Kept. Payload purge is not available in this release (§ 4.2), so payloads are retained. Default retention period 90 days (`PayloadStoreSettings.retention_days`), which has no effect in this release; the web setting `payload_store_retention_days` also has no effect, and the audit-readiness panel states that payload purge is not available and stored payloads are kept | DEPLOYMENT-TODO: payload storage capacity |
+| Payload store (row and call payloads) | An operator can retire eligible local payloads on enrolled deployments (§ 4.2). The default age is 90 days (`payload_store.retention_days`). Web schedules no cleanup and `payload_store_retention_days` does not set the cutoff | DEPLOYMENT-TODO: payload storage capacity |
 | Sessions database (transcripts, proposals, decisions) | Kept. A user's session delete is a soft archive when the session has durable history, otherwise a deletion (§ 1.4) | DEPLOYMENT-TODO: |
 | Sealed export snapshots | Immutable in the Landscape; content-store `retention_days` never authorises deletion of a referenced snapshot | DEPLOYMENT-TODO: |
 | Operational logs and telemetry | Held by the platform, not ELSPETH (§ 1.7) | DEPLOYMENT-TODO: |
@@ -669,11 +669,11 @@ Record deployment-specific residual-risk acceptance in
 
 ### 4.2 Payload purge
 
-Payload purge is not available in this release. `elspeth purge`
-(`src/elspeth/cli.py`) prints an error, exits non-zero and changes nothing on
-disk or in any database, whatever options are given.
-Payload-store blobs are therefore retained, and the configured retention
-period has no effect. Landscape audit data is unaffected [EV-326].
+Follow the [operator procedure](../runbooks/database-maintenance.md#payload-retention)
+for `elspeth --managed purge` [EV-326]. Only the enrolled Landscape parent
+store is in scope. Keep the audit and review partial progress before retrying.
+Retirement can prevent replay while another run still protects the bytes.
+Finish exports first. A marked run cannot restart its audit export.
 
 ### 4.3 Audit export and export resume
 

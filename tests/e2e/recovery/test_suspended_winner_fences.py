@@ -113,6 +113,7 @@ def _takeover_image(tmp_path: Path) -> tuple[_CrashedRun, CoordinationToken]:
         window_seconds=80.0,
         entry_point="resume",
     )
+    crashed.factory = crashed.leader_factory(token_old)
     return crashed, token_old
 
 
@@ -137,7 +138,7 @@ def _seed_journal_row(crashed: _CrashedRun, *, ingest_sequence: int) -> tuple[st
         ingest_sequence=ingest_sequence,
         coordination_token=leader_token_for(crashed.db, crashed.run_id),
     )
-    crashed.repo.enqueue_ready(
+    crashed.factory.scheduler.enqueue_ready(
         token_id=token.token_id,
         row_id=row.row_id,
         node_id=crashed.journal_node_id,
@@ -146,7 +147,7 @@ def _seed_journal_row(crashed: _CrashedRun, *, ingest_sequence: int) -> tuple[st
         row_payload_json=TokenSchedulerRepository.serialize_row_payload(PipelineRow(data, _observed_contract(data))),
         member_token=leader_token_for(crashed.db, crashed.run_id).membership,
     )
-    claimed = crashed.repo.claim_ready(
+    claimed = crashed.factory.scheduler.claim_ready(
         lease_owner=WORKER_OLD,
         lease_seconds=_DEFAULT_LEASE_SECONDS,
         member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=WORKER_OLD),
@@ -158,7 +159,7 @@ def _seed_journal_row(crashed: _CrashedRun, *, ingest_sequence: int) -> tuple[st
 def _parked_pending_sink(crashed: _CrashedRun, *, ingest_sequence: int, claim_back: bool) -> str:
     """PENDING_SINK handoff owned by worker-old; optionally claimed-LEASED back."""
     token_id, _row_id, work_item_id = _seed_journal_row(crashed, ingest_sequence=ingest_sequence)
-    crashed.repo.mark_pending_sink(
+    crashed.factory.scheduler.mark_pending_sink(
         work_item_id=work_item_id,
         row_payload_json=TokenSchedulerRepository.serialize_row_payload(
             PipelineRow({"id": ingest_sequence}, _observed_contract({"id": ingest_sequence}))
@@ -172,7 +173,7 @@ def _parked_pending_sink(crashed: _CrashedRun, *, ingest_sequence: int, claim_ba
         member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=WORKER_OLD),
     )
     if claim_back:
-        reclaimed = crashed.repo.claim_pending_sink(
+        reclaimed = crashed.factory.scheduler.claim_pending_sink(
             lease_owner=WORKER_OLD,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             coordination_token=leader_token_for(crashed.db, crashed.run_id),
@@ -350,7 +351,7 @@ class TestSuspendedWinnerFences:
         can never be what fires — the refusal is the fence."""
         crashed, token_old = _takeover_image(tmp_path)
         token_id, _row_id, work_item_id = _seed_journal_row(crashed, ingest_sequence=3)
-        crashed.repo.mark_blocked(
+        crashed.scheduler_for(WORKER_OLD, barrier_key="barrier-1").mark_blocked(
             work_item_id=work_item_id,
             row_payload_json=str(_work_item(crashed.db, token_id)["row_payload_json"]),
             queue_key=None,
@@ -405,7 +406,8 @@ class TestSuspendedWinnerFences:
         duplicate-acceptance regression."""
         crashed, token_old = _takeover_image(tmp_path)
         token_id, _row_id, work_item_id = _seed_journal_row(crashed, ingest_sequence=3)
-        crashed.repo.mark_blocked(
+        old_scheduler = crashed.scheduler_for(WORKER_OLD, barrier_key="agg-1")
+        old_scheduler.mark_blocked(
             work_item_id=work_item_id,
             row_payload_json=str(_work_item(crashed.db, token_id)["row_payload_json"]),
             queue_key=None,
@@ -424,8 +426,8 @@ class TestSuspendedWinnerFences:
         members_before = _table_count(crashed.db, batch_members_table, crashed.run_id)
         outcomes_before = _table_count(crashed.db, token_outcomes_table, crashed.run_id)
 
-        def _adopt(coordination_token: CoordinationToken) -> Any:
-            return crashed.repo.adopt_blocked_barrier_item(
+        def _adopt(scheduler: TokenSchedulerRepository, coordination_token: CoordinationToken) -> Any:
+            return scheduler.adopt_blocked_barrier_item(
                 work_item_id=work_item_id,
                 token_id=token_id,
                 barrier_key="agg-1",
@@ -435,7 +437,7 @@ class TestSuspendedWinnerFences:
             )
 
         with pytest.raises(RunLeadershipLostError) as exc_info:
-            _adopt(token_old)
+            _adopt(old_scheduler, token_old)
         assert not isinstance(exc_info.value, AuditIntegrityError)
 
         item_after = _work_item(crashed.db, token_id)
@@ -445,7 +447,8 @@ class TestSuspendedWinnerFences:
         _assert_refusal_contract(crashed, verb="adopt_blocked_barrier_item", stale_epoch=token_old.leader_epoch, seat_before=seat_before)
 
         # Positive control: the current leader adopts the same hold.
-        result = _adopt(current)
+        current_scheduler = crashed.scheduler_for(current.worker_id, barrier_key="agg-1")
+        result = _adopt(current_scheduler, current)
         assert result.adopted is True
         assert result.barrier_adopted_epoch == current.leader_epoch
         adopted_item = _work_item(crashed.db, token_id)
@@ -458,7 +461,7 @@ class TestSuspendedWinnerFences:
         # Idempotency: a second current-token call on the already-adopted row
         # is a success-SKIP — no second batch_members row, NO second BUFFERED
         # outcome (the adoption CAS is the ONLY double-BUFFERED guard).
-        readopt = _adopt(current)
+        readopt = _adopt(current_scheduler, current)
         assert readopt.adopted is False
         assert readopt.barrier_adopted_epoch == current.leader_epoch
         assert _table_count(crashed.db, batch_members_table, crashed.run_id) == members_before + 1
@@ -611,7 +614,7 @@ class TestSuspendedWinnerFences:
             )
 
         with pytest.raises(RunLeadershipLostError):
-            crashed.repo.ingest_row_with_initial_claim(
+            crashed.factory.scheduler.ingest_row_with_initial_claim(
                 coordination_token=token_old,
                 source=source_for("row-stale", "token-stale"),
                 data_flow=crashed.factory.data_flow,
@@ -634,11 +637,12 @@ class TestSuspendedWinnerFences:
         _assert_refusal_contract(crashed, verb="ingest_row_with_initial_claim", stale_epoch=token_old.leader_epoch, seat_before=seat_before)
 
         # Positive control: the current leader ingests at the SAME slot.
-        _row, _token, work_item = crashed.repo.ingest_row_with_initial_claim(
+        current_factory = crashed.leader_factory(current)
+        _row, _token, work_item = current_factory.scheduler.ingest_row_with_initial_claim(
             coordination_token=current,
             source=source_for("row-current", "token-current"),
-            data_flow=crashed.factory.data_flow,
-            execution=crashed.factory.execution,
+            data_flow=current_factory.data_flow,
+            execution=current_factory.execution,
             node_id=crashed.journal_node_id,
             step_index=crashed.journal_step_index,
             row_payload_json=payload,
@@ -687,7 +691,7 @@ class TestSuspendedWinnerFences:
 
         # Positive control: the current leader's sweep recovers it.
         assert (
-            crashed.repo.recover_expired_leases(
+            crashed.leader_factory(current).scheduler.recover_expired_leases(
                 coordination_token=current,
             )
             == 1
@@ -893,8 +897,9 @@ class TestSuspendedWinnerFences:
         ACTIVE worker claims it successfully.
         """
         clock = MockClock(start=_T0)
-        crashed = _run_to_interrupted_checkpoint(tmp_path, clock)
+        crashed, _leader = _takeover_image(tmp_path)
         token_id, evicted_id = self._seed_ready_item_for_fence(crashed, ingest_sequence=5)
+        scheduler = crashed.scheduler_for(evicted_id)
         # Mark the temp owner as EVICTED so the fence fires.
         with crashed.db.engine.begin() as conn:
             conn.execute(
@@ -908,7 +913,7 @@ class TestSuspendedWinnerFences:
 
         # EVICTED worker refused.
         with pytest.raises(RunMembershipLostError) as exc_info:
-            crashed.repo.claim_ready(
+            scheduler.claim_ready(
                 lease_owner=evicted_id,
                 lease_seconds=_DEFAULT_LEASE_SECONDS,
                 member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=evicted_id),
@@ -923,7 +928,7 @@ class TestSuspendedWinnerFences:
 
         # Positive control: an ACTIVE worker claims it successfully.
         _seed_active_follower(crashed, worker_id=USURPER)
-        claimed = crashed.repo.claim_ready(
+        claimed = crashed.scheduler_for(USURPER).claim_ready(
             lease_owner=USURPER,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=USURPER),
@@ -975,10 +980,11 @@ class TestSuspendedWinnerFences:
         assert item_after == item_before, "claim_pending_sink with evicted worker mutated the row"
 
         # Positive control: USURPER (now the active leader) claims it.
-        claimed = crashed2.repo.claim_pending_sink(
+        current = leader_token_for(crashed2.db, crashed2.run_id)
+        claimed = crashed2.leader_factory(current).scheduler.claim_pending_sink(
             lease_owner=USURPER,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
-            coordination_token=leader_token_for(crashed2.db, crashed2.run_id),
+            coordination_token=current,
         )
         assert claimed is not None and claimed.token_id == token_id
         crashed2.db.close()
@@ -994,23 +1000,17 @@ class TestSuspendedWinnerFences:
         clock = MockClock(start=_T0)
         crashed, _leader = _takeover_image(tmp_path)
 
-        # Seed an evicted worker row explicitly.
-        evicted_id = "worker-evicted-enq-slice4"
+        # Keep the original, active worker's writer across each loss of membership.
+        evicted_id = _seed_active_follower(crashed, worker_id="worker-evicted-enq-slice4")
+        evicted_scheduler = crashed.scheduler_for(evicted_id)
         with crashed.db.engine.begin() as conn:
             conn.execute(
-                insert(run_workers_table).values(
-                    worker_id=evicted_id,
-                    run_id=crashed.run_id,
-                    role="leader",
-                    status="evicted",
-                    registered_at=clock.now_utc(),
-                    heartbeat_expires_at=clock.now_utc(),
-                    entry_point="resume",
-                    evicted_at=clock.now_utc(),
-                )
+                update(run_workers_table)
+                .where(run_workers_table.c.worker_id == evicted_id)
+                .values(status="evicted", evicted_at=clock.now_utc())
             )
 
-        def _try_enqueue(member_token: WorkerMembershipToken, seq: int) -> None:
+        def _try_enqueue(scheduler: TokenSchedulerRepository, member_token: WorkerMembershipToken, seq: int) -> None:
             data = {"id": seq}
             row, token = crashed.factory.data_flow.create_row_with_token(
                 source_node_id=crashed.source_node_id,
@@ -1020,7 +1020,7 @@ class TestSuspendedWinnerFences:
                 ingest_sequence=seq,
                 coordination_token=leader_token_for(crashed.db, crashed.run_id),
             )
-            crashed.repo.enqueue_ready(
+            scheduler.enqueue_ready(
                 token_id=token.token_id,
                 row_id=row.row_id,
                 node_id=crashed.journal_node_id,
@@ -1032,19 +1032,20 @@ class TestSuspendedWinnerFences:
 
         # Evicted worker refused.
         with pytest.raises(RunMembershipLostError) as exc_info:
-            _try_enqueue(member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=evicted_id), seq=20)
+            _try_enqueue(evicted_scheduler, member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=evicted_id), seq=20)
         assert not isinstance(exc_info.value, AuditIntegrityError)
         assert exc_info.value.worker_id == evicted_id
 
         # Losing a previously admitted identity from the permanent ledger is corruption.
         _seed_active_follower(crashed, worker_id="worker-phantom")
         missing_member = member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id="worker-phantom")
+        missing_scheduler = crashed.scheduler_for(missing_member.worker_id)
         with crashed.db.engine.begin() as conn:
             conn.execute(run_workers_table.delete().where(run_workers_table.c.worker_id == missing_member.worker_id))
         with pytest.raises(AuditIntegrityError, match="unregistered"):
-            _try_enqueue(missing_member, seq=21)
+            _try_enqueue(missing_scheduler, missing_member, seq=21)
 
         # Positive control: USURPER (active) enqueues successfully.
         _seed_active_follower(crashed, worker_id=USURPER)
-        _try_enqueue(member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=USURPER), seq=22)
+        _try_enqueue(crashed.scheduler_for(USURPER), member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=USURPER), seq=22)
         crashed.db.close()

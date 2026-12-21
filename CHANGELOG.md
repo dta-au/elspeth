@@ -17,8 +17,8 @@ store, Composer conversations with tool calls recorded by an earlier release
 cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
-Payload purge is not available in this release. The session epoch moves to 81
-and the Landscape epoch moves to 52. Preserve both old stores with the
+Payload purge requires explicit enrollment. The session epoch moves to 83
+and the Landscape epoch moves to 53. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
 across a release is not supported; finish or abandon interrupted runs before
@@ -37,6 +37,12 @@ or an image.
   Custom transforms that do not inherit from `BaseTransform` must declare
   `flush_may_emit_multiple_rows` on the configured plugin. Set it to
   `True` if a batch flush can produce more than one row and `False` otherwise.
+- **Finish interrupted collector runs before upgrading.** A successful flush
+  now records a hash of the ordered child IDs and payload references along
+  with the member and output counts. Earlier count-only records cannot prove
+  the original output order. Use the build that recorded the run to finish
+  it. This build refuses to resume a pending release or replay a flush from
+  those records.
 - **Recheck `web_scrape` selectors and Markdown output.** Extraction and
   pagination now parse HTML with lxml. Omitted end tags can change which
   sibling a selector matches, and a fragment can now match `body > p`.
@@ -45,20 +51,40 @@ or an image.
   formatting. It keeps destinations even for links inside code.
   Pages exceeding the tree or conversion limits produce a row error. Request
   a smaller page, or choose text output for a Markdown conversion limit.
-- **Sessions epoch 81 and Landscape epoch 52.** Sessions epoch 81 adds two
-  indexed keys for replaying private Composer evidence. It retains the Composer
-  tool effect receipt table (`composer_tool_effect_receipts`) introduced in
-  epoch 80. ELSPETH refuses Sessions stores from earlier releases on open.
-  It also refuses epoch-80 stores from earlier 0.8.21 builds. Preserve the
-  old store with the application that recorded it and provision a new epoch-81
-  Sessions store. There is no migration.
-- **Preserve the old Landscape store and provision a new epoch-52 Landscape store.**
-  ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
-  Adding indexes cannot supply the new run policy and call timing evidence.
+- **Sessions epoch 83 and Landscape epoch 53.** Sessions epoch 83 records
+  the tools required by each post-call hint and omits hints from stored
+  source and sink inventories. Epoch 82 records shared pipeline imports,
+  their files and publication attempts in `shared_imports`,
+  `shared_import_files` and `shared_import_attempts`. The current schema
+  retains the Composer tool effect receipt table
+  (`composer_tool_effect_receipts`) introduced in epoch 80 and the two
+  indexed keys for replaying private Composer evidence introduced in epoch 81.
+  ELSPETH refuses Sessions stores from earlier releases on open. It also
+  refuses epoch-80, epoch-81 and epoch-82 stores from earlier 0.8.21 builds.
+  Preserve the old store with the application that recorded it and provision
+  a new epoch-83 Sessions store. There is no migration. Start new conversations
+  in the new store.
+- **Update Composer clients and custom plugins.** The `list_sources` and
+  `list_sinks` tools omit `composer_hints`. Request hints for the chosen
+  plugin with `get_plugin_schema` or `get_plugin_assistance`. Custom plugins
+  must supply `ComposerHint` objects for static and post-call hints and
+  declare the tools each hint requires. Model and MCP clients continue to
+  receive applicable hints as text.
+- **Preserve the old Landscape store and provision a new epoch-53 Landscape store.**
+  ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
+  and epoch-52 stores from earlier 0.8.21 builds. Adding indexes cannot
+  supply the run policy, call timing, payload records or journal offsets.
   Preserve and replace earlier development stores missing either the group
   release index (`ix_group_records_closed`) or the retry index
   (`ix_scheduler_events_requeue`), even if the epoch number matches.
   This authorizes no migration, reset, restamping or downgrade.
+- **Provision a matching payload store.** Stop all users of the old store.
+  Preserve it alongside its original databases and application. Move it
+  aside before provisioning a new store, including when you use the default
+  `.elspeth/payloads` path. A nonempty directory without a matching store
+  identity cannot be used. Restore matching components together from a
+  verified backup. Old share links stop working at upgrade and library
+  entries do not carry over.
 - **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
   notes first.**
 - **Finish or abandon interrupted runs before upgrading.** Resuming a run across
@@ -182,7 +208,25 @@ or an image.
 - If a pipeline in an admitted Sessions store contains a review of a control that an earlier Composer version added automatically, operations on that pipeline return HTTP 409 (`session_conversation_earlier_release`). This affects messages, review decisions, proposal acceptance, validation, execution, approval requests, prompt file saves, YAML export, library publication, marking the session ready for review and the audit-readiness view. Forking, reverting and attesting a review return HTTP 409 when the selected version holds such a review. Sending a message and reverting are also refused while such a review awaits a decision. Start a new session to continue. This release does not migrate those reviews.
 - SQLite databases ELSPETH writes now use full synchronous commits, so SQLite writes may be slower on slow disks. A sessions database that cannot be set to full sync refuses to start, naming the setting. The Azure Container Apps acceptance checks accept PostgreSQL database URLs only. Full sync changes no stored data.
 - This release does not migrate or clean up records stored by earlier releases. These upgrade notes list the stored records it refuses.
-- Payload purge is not available in this release. `elspeth purge` prints an error, exits 1 and changes nothing, whatever options are given; its earlier options are no longer listed. Remove or disable scheduled purge jobs. Stored payloads are kept: `payload_store.retention_days` and the web setting `payload_store_retention_days` are still accepted but have no effect, so plan payload storage accordingly. The audit-readiness Retention row and the Explain narrative state that payload purge is not available instead of showing a retention period. Library callers: `PurgeManager.purge_payloads` raises `PurgeUnavailableError`, and `elspeth.core.retention` no longer re-exports `PurgeManager` or `PurgeResult`.
+- **Replace directory-based purge jobs.** Disable old jobs before upgrading.
+  [Enroll a fresh deployment](docs/runbooks/database-maintenance.md#payload-retention)
+  before its first run if you need purge. Shared storage is excluded. Use
+  `elspeth --managed purge --settings settings.yaml --dry-run` to preview.
+  Both retention settings require positive days. Only the pipeline's
+  `payload_store.retention_days` sets the default cutoff. Use a positive YAML
+  integer such as `90`. Replace quoted numbers, floats and booleans before
+  running with these settings. Cleanup is manual.
+  Library callers must use the deployment-bound API in `elspeth.core.retention.purge`.
+- **Check configured JSONL journal paths before recovery.** Confirmed purge
+  and `resume`, `export-resume` and `abandon` with `--execute` now recover
+  and write the configured journal. If a `--database` override would direct
+  two different databases to the same journal, use settings for the intended
+  database and its own journal. Keep [matching journals with each backup](docs/runbooks/backup-and-recovery.md#cli-change-journal-backup-and-restore).
+- **Finish exports before retiring payloads.** Once purge marks an expired
+  run, ELSPETH refuses resume, copying payloads for replay or verification,
+  and restarting the audit export. Another holder can keep the same bytes.
+  An interrupted export may require a new run from the original source.
+  Check partial progress before retrying. Pending work keeps its original cutoff.
 - A Dataverse write already recorded as UNKNOWN before upgrading stays UNKNOWN when its run is resumed. Start a new run of the affected pipeline to perform the write.
 - A sink that declares `FreshMemberReconcileCapability` must implement `reconcile_fresh_member_effect`. Preflight refuses a sink that does not, before the run starts.
 - CI no longer runs on pushes to `release/**`. A release pull request into main runs CI when it is marked ready for review or labelled `ci:run-release`. The required `CI Success` check fails unless every gating job succeeded, and required checks test the exact head commit they report on. Runtime behaviour does not change.

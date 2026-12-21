@@ -21,13 +21,12 @@ import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import BatchTransformProtocol, PipelineRow, TokenInfo
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.engine import CollectorArrival
 from elspeth.contracts.enums import (
     CollectorGroupFailureReason,
     FrameKind,
     GroupSettlementReason,
     NodeStateStatus,
-    TerminalOutcome,
-    TerminalPath,
 )
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -263,6 +262,9 @@ class CollectorExecutor:
     def has_pending_group_closes(self) -> bool:
         """Whether complete groups or undelivered outcomes still need a sweep."""
         return bool(self._restored_complete_keys or self._undelivered_sweep_outcomes)
+
+    def is_nested_closer(self, node_id: NodeID) -> bool:
+        return node_id in self._nested_closer_ids
 
     def is_release_group(self, group_id: str) -> bool:
         """META-38: the written release fact for ``group_id``, through this
@@ -1180,9 +1182,8 @@ class CollectorExecutor:
         # parent_completions / the except-arm's explicit loop); the collector
         # keeps ONE extra guarded state for the batch-level transform
         # invocation itself, distinct from any member's own hold, so it needs
-        # an identity that cannot already be open. Per-member completion
-        # below (the entries loop) is the actual "member-hold completion in
-        # the style of coalesce's _execute_merge" the plan calls for.
+        # an identity that cannot already be open. The release transaction
+        # completes both this attempt and every member's arrival hold.
         #
         # Fix round 3 (I-1): this invocation CONSUMES its attempt before the
         # guard opens. On success or a failure RESULT the group leaves
@@ -1260,7 +1261,7 @@ class CollectorExecutor:
                     # Postflight, before the rows are released downstream — the
                     # other half of the aggregation parity restored here.
                     validate_success_outputs(transform, result, node_kind="Collector")
-                    if node_id in self._nested_closer_ids:
+                    if self.is_nested_closer(node_id):
                         count = 1 if result.row is not None else len(result.rows or ())
                         if count != 1:
                             raise PluginContractViolation(
@@ -1400,63 +1401,24 @@ class CollectorExecutor:
                     f"close the release with."
                 )
 
-            released = self._token_manager.collect_tokens(
+            # Quarantine positions index the compact plugin input, even when
+            # losses left gaps in the original expansion ordinals.
+            released = guard.complete_collector_success(
+                token_manager=self._token_manager,
                 members=tuple(entry.token for entry in surviving),
                 output_rows=output_rows,
-                node_id=node_id,
                 coordination_token=ctx.require_coordination_token(),
                 group_id=group_id,
-            )
-
-            duration_ms = (self._clock.monotonic() - now) * 1000
-            for index, entry in enumerate(entries):
-                if index in quarantined:
-                    # DIRECT terminal write for a quarantined ARRIVED member — an
-                    # executor-owned disposition kept permanently by the same
-                    # precedent as CoalesceExecutor's `_execute_merge` crash-cleanup
-                    # write (Ruling 36, `coalesce_executor.py:~1264`): the collector
-                    # has no aggregation_results/batch member-action table to route
-                    # a quarantine disposition through, and a quarantined-but-present
-                    # member is not a `GroupLossSpec` case (it never went missing —
-                    # the plugin excluded it from output on the group's SUCCESS
-                    # path), so there is nothing for the WS3 settlement seam to
-                    # stage here. This write does NOT get "retired into the seam" —
-                    # it is the executor's own permanent responsibility, same class
-                    # as Ruling 36's kept exceptions.
-                    self._execution.complete_node_state(
-                        member_token=ctx.require_member_token(),
-                        state_id=entry.state_id,
-                        status=NodeStateStatus.FAILED,
-                        error=ExecutionError(
-                            exception=f"quarantined_in_group:{group_id}:{index}",
-                            exception_type="CollectorMemberQuarantine",
-                            phase="collector_flush",
-                        ),
-                        duration_ms=duration_ms,
-                    )
-                    self._data_flow.record_token_outcome_leader(
-                        coordination_token=ctx.require_coordination_token(),
+                arrivals=tuple(
+                    CollectorArrival(
                         ref=TokenRef(token_id=entry.token.token_id, run_id=self._run_id),
-                        outcome=TerminalOutcome.FAILURE,
-                        path=TerminalPath.QUARANTINED_AT_SOURCE,
-                        error_hash=compute_error_hash(f"quarantined_in_group:{group_id}:{index}"),
-                    )
-                else:
-                    self._execution.complete_node_state(
-                        member_token=ctx.require_member_token(),
                         state_id=entry.state_id,
-                        status=NodeStateStatus.COMPLETED,
-                        output_data={},
-                        duration_ms=duration_ms,
+                        lineage_path=entry.token.lineage_path,
+                        quarantine_hash=compute_error_hash(f"quarantined_in_group:{group_id}:{index}") if index in quarantined else None,
                     )
-            # COMPLETED requires non-None output_data (output_hash would
-            # otherwise be NULL — audit integrity violation); the flush
-            # summary, not the released rows themselves (those are audited
-            # via each child token's own token_data_ref through collect_tokens).
-            guard.complete(
-                NodeStateStatus.COMPLETED,
-                output_data={"released_count": len(released), "member_count": len(members)},
-                duration_ms=duration_ms,
+                    for index, entry in enumerate(entries)
+                ),
+                duration_ms=(self._clock.monotonic() - now) * 1000,
                 serialized_metadata=flush_metadata,
             )
 
@@ -1479,13 +1441,6 @@ class CollectorExecutor:
     #    AggregationExecutor.execute_flush receives it — this executor NEVER
     #    constructs its own context. notify_empty_group takes none (it can
     #    never reach the plugin).
-    # 2. Surviving members' TERMINAL outcomes are NOT written here — under the
-    #    unified system the member terminals ride the WS3 settlement seam
-    #    consuming CollectorOutcome.consumed_tokens. Quarantined-member
-    #    FAILURE outcomes ARE written here — see the comment beside that write
-    #    above (Ruling 36 kept-exception precedent, not a seam retirement).
-    #    META-17: there is no `outcomes_recorded` flag to consult for this —
-    #    it was deleted (I-7) because a single boolean cannot describe a
-    #    mixed path (quarantined members terminalized here, survivors not).
-    #    The seam must record whatever it finds unterminalized among
-    #    `consumed_tokens`, unconditionally, on every `CollectorOutcome`.
+    # 2. The release transaction records the quarantine FAILURE outcomes.
+    #    Settlement still owns the surviving members' terminal outcomes.
+    #    Keep both partitions explicit for callers that resume after commit.

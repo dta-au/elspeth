@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from elspeth.core.landscape.row_data import CallDataResult, CallDataState, RowDataResult, RowDataState
+from elspeth.contracts.row_data import CallDataResult, CallDataState, RowDataResult, RowDataState
 
 
 def test_row_data_state_values() -> None:

@@ -1,7 +1,5 @@
 # Runbook: Database Maintenance
 
-Current as of 2026-05-20.
-
 Maintain the Landscape audit database and payload store without damaging
 ELSPETH's audit evidence.
 
@@ -16,7 +14,8 @@ ELSPETH's audit evidence.
 ## Before Any Maintenance
 
 1. Stop active writers or confirm the target database is a restored copy.
-2. Back up the database and payload store.
+2. Back up the database and payload store. For enrolled deployments stop
+   every client and preserve the full matched recovery set.
 3. Confirm legal/compliance retention requirements.
 4. Record any accepted audit limitation before deleting evidence.
 
@@ -72,17 +71,113 @@ psql -d elspeth -c "
 
 ## Payload Retention
 
-Payload purge is not available in this release. `elspeth purge` prints an
-error, exits non-zero and changes nothing, including with `--dry-run`.
-Payload-store blobs are retained, and the configured retention period
-(`payload_store.retention_days`) has no effect. Plan payload storage
-accordingly. Landscape audit data is unaffected.
+Purge runs only on request. **Finish pending exports first.** Once purge marks
+an expired run, you cannot resume it, copy payloads for replay or verification,
+or restart its audit export. You may need to rerun from the original source.
+The mark persists even if another run protects the same bytes. Purge covers
+only the registered Landscape parent store, including expired staging work.
+It excludes separate share grants and library storage. Never delete files by
+hand or target the `shares/` or `library/` directories separately.
 
-Do not delete payload files by hand, for example with `find -delete`.
-The web app stores new share snapshots and frozen files under the payload
-store's `shares/` subtree and published library YAML under `library/`.
-Pre-change library entries must be republished because their parent-store
-payloads are not read by the library authority.
+### Enroll before first use
+
+Use one Linux host with persistent local ext4, XFS or Btrfs storage.
+Shared storage is excluded. Use a fresh file-backed SQLite database
+(`synchronous=FULL`) or, for CLI only, an empty PostgreSQL database with
+locally durable commits (primary with `fsync` and `full_page_writes` on,
+`synchronous_commit=on` and empty `synchronous_standby_names` is one example).
+Require release validation on both databases
+before deployment. This procedure does not cover standby promotion.
+
+Stop all clients and schedules. Preserve old databases and payloads with
+their original application. Enrollment cannot adopt an existing installation.
+For Web, follow the [managed systemd procedure](../../deploy/linux-systemd/README.md)
+instead of running CLI enrollment. For a CLI-only installation, follow these steps.
+
+1. Prepare pipeline settings with an explicit `landscape.url`. For PostgreSQL
+   also set `landscape.backend: postgresql`. Use a separate empty or absent
+   `payload_store.base_path` with `payload_store.backend: filesystem` and
+   `shared: false`. SQLite files and sidecars must be absent. Ensure the
+   operator can read and sync each ancestor directory.
+2. Create a permanent, private operator-controlled directory outside the data
+   and backup trees. In the launch environment set `ELSPETH_ACTIVATION_RECORD`
+   to an absolute path for a new record there, `ELSPETH_ACTIVATION_DEPLOYMENT`
+   to a unique ID (1–64 ASCII letters, digits, underscores or hyphens) and
+   `ELSPETH_ACTIVATION_GENERATION` to `1`. Managed commands skip dotenv files.
+3. Run `python -m elspeth.enroll --settings settings.yaml` once, offline.
+   If interrupted or refused, preserve everything offline for inspection.
+   Never edit the record or retry against partial state. After success use
+   the same environment and working directory for all clients, including
+   `elspeth --managed run --settings settings.yaml --execute`.
+
+### Preview and confirm
+
+Use the enrolled environment and pipeline settings matching the exact
+Landscape and payload root. The shell commands below are for CLI installations.
+For Web use the [service-account commands](../../deploy/linux-systemd/README.md#payload-maintenance)
+for both preview and execution.
+**Stop all managed clients before SQLite preview**, including Web. Inspection
+requires a clean shutdown of every enrolled SQLite database. A journal, a
+nonempty WAL or an incomplete WAL/SHM pair prevents preview. Preserve all
+sidecars. If preview reports a busy deployment, wait for a clean shutdown
+and repeat the same command. If it still refuses, investigate the database
+state before proceeding. PostgreSQL-only previews and confirmed purge
+can run with other clients connected.
+
+```bash
+elspeth --managed purge --settings settings.yaml --dry-run
+```
+
+Preview reports one page of eligible associations and unfinished work.
+It neither changes data nor predicts physical removals. Each invocation
+uses database time minus [`payload_store.retention_days`](../reference/configuration.md#payload-store-settings)
+(default 90). Eligible runs must have finished strictly before that cutoff.
+To override it, supply the same positive `--retention-days N` on preview
+and execution. Pending work keeps its original cutoff.
+
+```bash
+elspeth --managed purge --settings settings.yaml
+```
+
+Confirm at the prompt or add `--yes` for preapproved execution. Do not combine
+`--yes` with `--dry-run`.
+
+### Interpret progress and retry
+
+Compare retirements with physical removals, already absent files and logical
+completions. Advisory waits (120 ms for writers, 300 ms for purge) can lead
+to database arbitration. Purge preference lasts up to 10 seconds with a 5-second
+cooldown. A pass allows up to 10 batches. Each batch has a 10-second work
+budget and up to 10 removal attempts, or 2 during fallback. Finalizing a
+request can take longer. Advisory fallback alone does not mean failure.
+
+- If the JSONL change journal is enabled, a confirmed purge uses the
+  configured recovery policy. Preview leaves pending journal entries
+  untouched. A database change can commit before its journal entry is
+  delivered. Restore journal access and check the audit before retrying.
+  With strict delivery enabled, pending entries must be recovered before
+  the next purge can retire more payloads.
+- Partial progress exits 1. Save the output and check the audit. Pending
+  members can defer writers of the same bytes even after a clean close.
+  For ordinary deferrals or a budget stop, resolve holds and repeat the
+  preview and purge. Ctrl-C requests a stop at a safe boundary.
+- For repeated PostgreSQL contention, check the blocking session in
+  `pg_stat_activity`. A server waiting to send results to a stalled client
+  (`ClientWrite`) can retain its lock beyond the statement and idle
+  timeouts. Coordinate recovery with the client owner and database operator.
+  Verify that the lock has cleared and inspect the recorded progress before
+  retrying. A timeout alone says nothing about a prior removal.
+- For quarantine or unconfirmed closure or transfer, check the exact records
+  in the audit before proceeding. For an unresolved issuance, keep the
+  affected work blocked. Record the root, group, epoch, executor and issuance
+  IDs. Recovery requires proof that the executor exited and proof of the
+  request's disposition. Waiting or retrying cannot establish either.
+- Before a [managed restore](backup-and-recovery.md#restore-an-enrolled-sqlite-deployment),
+  verify that every purge epoch closed. An earlier executor can leave an
+  OPEN epoch even without an issuance ID. Keep the deployment offline for
+  operator investigation if this blocks restore. A successful later purge,
+  another executor's close or elapsed time cannot establish that the earlier
+  executor stopped.
 
 ## Audit Database Retention
 
@@ -189,9 +284,8 @@ response procedure.
 
 1. Stop active writers.
 2. Take a backup if possible.
-3. Do not delete payload files by hand; payload purge is not available in this
-   release.
-4. Move backups/payloads to larger storage.
+3. Do not delete payload files by hand. Review [payload retention](#payload-retention).
+4. Extend storage or move backups. Keep enrolled paths and store identities intact.
 5. Vacuum only after supported deletion.
 
 ## See Also

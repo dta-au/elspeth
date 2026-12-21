@@ -9,14 +9,10 @@ Layer: L3 (application).
 from __future__ import annotations
 
 from elspeth.web.audit_readiness.models import PluginPolicyReadinessSnapshot
-from elspeth.web.audit_readiness.service import PLUGIN_HOSTING_NODE_TYPES
+from elspeth.web.audit_readiness.service import PLUGIN_HOSTING_NODE_TYPES, RETENTION_ROW_DETAIL, RETENTION_ROW_SUMMARY
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec
 
-# Payload purge is not available in this release, so the narrative states
-# that stored payloads are kept rather than quoting a retention period.
-RETENTION_NARRATIVE_LINE = (
-    "Retention: payload purge is not available in this release, so stored payloads are kept. Row-level hashes are retained indefinitely."
-)
+RETENTION_NARRATIVE_LINE = f"Retention: {RETENTION_ROW_SUMMARY}. {RETENTION_ROW_DETAIL}"
 
 
 def build_narrative(
@@ -55,9 +51,8 @@ def build_narrative(
             "",
             "Run metadata: when, who (you), and which plugin versions were in use at run time.",
             "",
-            "This evidence is sufficient to answer questions about any output "
-            "row of this pipeline, including which plugin produced it and "
-            "from what input.",
+            "This evidence identifies which plugin produced each output row "
+            "and links it to its inputs. Purged payload contents may no longer be available.",
         ]
     )
     return "\n".join(lines)
@@ -111,8 +106,8 @@ def _describe_plugin_node(node: NodeSpec) -> str:
     if plugin == "web_scrape":
         return (
             f"- {name} (web scrape) — for each URL: HTTP status, "
-            f"response time, and response body hash. Bytes are kept "
-            f"in the payload store."
+            f"response time, and response body hash. ELSPETH writes the response body "
+            f"to the payload store."
         )
     if plugin == "azure_ai_search":
         return (

@@ -713,10 +713,12 @@ def _seed_running_run(
     """Seed the landscape DB with a run row and (optionally) a live coordination seat."""
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.landscape.schema import run_coordination_table, run_workers_table, runs_table
+    from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
     db_path = tmp_path / "landscape.db"
     db = LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=True)
     try:
+        provision_payload_root(db, tmp_path / "payloads")
         with db.engine.begin() as conn:
             conn.execute(
                 insert(runs_table).values(
@@ -983,7 +985,7 @@ class TestJoinCommand:
     @pytest.mark.parametrize(
         ("failure_site", "expected_exit", "diagnostic"),
         [
-            ("payloads", 1, "Payload directory not found"),
+            ("payloads", 1, "cannot open payload root"),
             ("journal", 4, "worker journal unavailable"),
             ("processor", 4, "AuditIntegrityError"),
         ],
@@ -996,7 +998,18 @@ class TestJoinCommand:
 
         settings_path, run_id = _seed_joinable_completed_pipeline_run(tmp_path, dump_to_jsonl=failure_site == "journal")
         if failure_site == "payloads":
-            (tmp_path / "payloads").rename(tmp_path / "offline-payloads")
+            # The CLI checks the root before admission. Lose it *after* the
+            # actual join to exercise the departure path under partial setup.
+            from elspeth.engine import Orchestrator
+
+            join = Orchestrator.join_run
+
+            def join_then_move(orchestrator: Orchestrator, *args: Any, **kwargs: Any):
+                member = join(orchestrator, *args, **kwargs)
+                (tmp_path / "payloads").rename(tmp_path / "offline-payloads")
+                return member
+
+            monkeypatch.setattr(Orchestrator, "join_run", join_then_move)
         elif failure_site == "journal":
             monkeypatch.setattr("elspeth.core.landscape.database.LandscapeJournal", _CallRecorder(side_effect=OSError(diagnostic)))
         else:
@@ -1020,60 +1033,14 @@ class TestJoinCommand:
 
         from sqlalchemy import select
 
-        from elspeth.cli import app
+        from elspeth.cli import _build_resume_graph, _instantiate_plugins_for_runtime_preflight, app
         from elspeth.config_loading import load_settings
-        from elspeth.core.canonical import stable_hash
-        from elspeth.core.config import resolve_config
         from elspeth.core.landscape import LandscapeDB
-        from elspeth.core.landscape.schema import run_coordination_table, run_workers_table, runs_table
+        from elspeth.core.landscape.schema import run_workers_table
 
-        run_id = "run-startup-failure-departs-005"
-        settings_path = _make_minimal_settings(tmp_path)
+        settings_path, run_id = _seed_joinable_completed_pipeline_run(tmp_path)
         settings_config = load_settings(settings_path)
-        real_hash = stable_hash(resolve_config(settings_config))
-
-        policy = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings_config.rate_limit)).policy()
-        real_now = datetime.now(UTC)
         db_path = tmp_path / "landscape.db"
-        db = LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=True)
-        try:
-            with db.engine.begin() as conn:
-                conn.execute(
-                    insert(runs_table).values(
-                        run_id=run_id,
-                        started_at=real_now.replace(tzinfo=None),
-                        config_hash=real_hash,
-                        settings_json="{}",
-                        rate_limit_policy_json=policy.to_json(),
-                        canonical_version=CANONICAL_VERSION,
-                        status="running",
-                        openrouter_catalog_sha256="0" * 64,
-                        openrouter_catalog_source="bundled",
-                    )
-                )
-                leader_wid = f"worker:{run_id}:leaderabc123"
-                expires = (real_now + timedelta(hours=1)).replace(tzinfo=None)
-                conn.execute(
-                    insert(run_coordination_table).values(
-                        run_id=run_id,
-                        leader_worker_id=leader_wid,
-                        leader_epoch=1,
-                        leader_heartbeat_expires_at=expires,
-                        updated_at=real_now.replace(tzinfo=None),
-                    )
-                )
-                conn.execute(
-                    insert(run_workers_table).values(
-                        worker_id=leader_wid,
-                        run_id=run_id,
-                        role="leader",
-                        status="active",
-                        registered_at=real_now.replace(tzinfo=None),
-                        heartbeat_expires_at=expires,
-                    )
-                )
-        finally:
-            db.close()
 
         from elspeth.contracts.hashing import stable_hash as effect_stable_hash
         from elspeth.engine.orchestrator.preflight import (
@@ -1116,15 +1083,16 @@ class TestJoinCommand:
                 )
             },
         )
-        execution_graph = SimpleNamespace(get_aggregation_id_map=_CallRecorder({}), escalation_fixpoint_bound=1_000)
+        execution_graph = _build_resume_graph(
+            settings_config, _instantiate_plugins_for_runtime_preflight(settings_config, purpose=SinkEffectExecutionPurpose.FOLLOWER)
+        )
 
         with (
             patch("elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config", return_value=plugins),
             patch("elspeth.cli._build_resume_graph", return_value=execution_graph),
             patch("elspeth.engine.orchestrator.follower.build_follower_processor") as mock_build_follower,
-            # The plugins and graph above are stand-ins and the seeded run has no
-            # registered graph, so join's compatibility check is bypassed here; it is
-            # covered by test_follower_join_and_drain.py and test_refusal_causes.py.
+            # Only the lifecycle probes differ from the registered graph.
+            # Compatibility has dedicated coverage in test_follower_join_and_drain.py.
             patch("elspeth.engine.orchestrator.join_admission.JoinAdmissionService._check_join_compatibility", return_value=None),
         ):
             result = runner.invoke(
@@ -1133,6 +1101,7 @@ class TestJoinCommand:
             )
 
         assert result.exit_code == 4, (result.output, result.exception)
+        assert "sink startup failed" in result.output
         mock_build_follower.assert_called_once()
         started_transform.on_start.assert_called_once()
         started_transform.on_complete.assert_called_once()
@@ -1303,10 +1272,11 @@ class TestRunResumeEviction:
         # Seed the landscape DB so LandscapeDB.from_url succeeds and the
         # schema-inspection guard passes.
         from elspeth.core.landscape import LandscapeDB
+        from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
         db_path = tmp_path / "landscape.db"
-        seed_db = LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=True)
-        seed_db.close()
+        with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=True) as seed_db:
+            provision_payload_root(seed_db, tmp_path / "payloads")
 
         eviction_exc = RunWorkerEvictedError(worker_id="worker:resume-x:xyz", run_id=run_id)
 

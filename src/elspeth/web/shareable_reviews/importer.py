@@ -5,24 +5,14 @@ files its graph uses, each frozen into the payload store under its sha256.
 Importing it (``POST /api/sessions/shared/{token}/import``) gives the
 recipient a new session holding a copy of the graph and of those files.
 
-Library-fork parity: the new session is live from the start, there is no
-staging and no server-side idempotency, and any failure after the session
-exists archives it. Order:
+Hold the signed grant through a verified, private Sessions copy and a
+Landscape acceptance decision. After acceptance the recipient can finish
+seeding from that copy even when the original grant has closed. A supplied
+Idempotency-Key identifies one operation for this recipient and exact link.
 
-1. Verify the token and read everything first — the snapshot, the import
-   opt-in and the bytes of every frozen file. Nothing is created until all
-   reads succeed.
-2. Resolve the YAML seeder (503 when unwired), then create the session.
-3. Copy each distinct frozen file into it as an ordinary blob under a CREATE
-   lease; the blob service enforces the session and identity quotas. Each
-   copy's content hash must equal the manifest's sha256.
-4. Seed the graph from the snapshot's public YAML through the ordinary YAML
-   importer, re-binding every manifest binding to the recipient's copies,
-   re-authoring each recorded sink path under the recipient's own session
-   folder, and recording ``shared_import`` provenance in the seeded state's
-   ``composer_meta``. The recorded sink paths are checked in step 1: one that
-   could leave the recipient's folder is an integrity error and no session is
-   created.
+Normal blob quotas and YAML import checks apply to the provisional session.
+Its first seed publishes the session and consumes the accepted copy in one
+transaction. Only an unpublished attempt can be archived on failure.
 
 The server authors no pipeline structure: the graph is the sharer's own,
 regenerated from the content-addressed snapshot, and the seeder runs every
@@ -35,7 +25,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import TYPE_CHECKING, Final, Literal, TypedDict, cast
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request
 from pydantic import ValidationError
@@ -51,16 +43,19 @@ from elspeth.contracts.blobs_inline import ContentEncoding
 from elspeth.contracts.composer_effect_receipts import SnapshotImport
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.payload_identity import PayloadPinError
+from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.session_operation import SessionOperationKind
-from elspeth.web.async_workers import run_sync_in_worker
+from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.state import CompositionMetadataNameError, CompositionRestoreError, CompositionState
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.paths import normalise_session_relative_path
 from elspeth.web.sessions.creation import create_session_with_cancellation_cleanup
-from elspeth.web.sessions.protocol import SessionRecord, SessionServiceProtocol
+from elspeth.web.sessions.protocol import SessionNotFoundError, SessionRecord, SessionServiceProtocol
 from elspeth.web.sessions.routes.composer.state import (
     ImportStateYamlRequest,
     InlineBlobBindingRequest,
@@ -68,9 +63,20 @@ from elspeth.web.sessions.routes.composer.state import (
     SinkPathBindingRequest,
     SourceBlobRowsBindingRequest,
 )
+from elspeth.web.sessions.shared_imports import (
+    CopyManifest,
+    ImportCapacityExceeded,
+    ImportConflict,
+    ImportGone,
+    ImportRecord,
+    ImportRequest,
+    ImportStatus,
+    PreparedImport,
+    SessionImportRepository,
+)
 from elspeth.web.shareable_reviews.file_manifest import SinkPathEntry, file_binding_from_json
 from elspeth.web.shareable_reviews.models import SharedImportResponse
-from elspeth.web.shareable_reviews.service import ShareableReviewService, ShareFileEntry
+from elspeth.web.shareable_reviews.service import ParsedSnapshot, ShareableReviewService, ShareFileEntry, run_pinned_worker
 
 if TYPE_CHECKING:
     from elspeth.web.sessions.routes.workflow.library import LibraryStateSeeder
@@ -78,6 +84,10 @@ if TYPE_CHECKING:
 __all__ = ["ImportArchiveFailed", "ImportNotAllowedError", "import_shared_snapshot"]
 
 _FALLBACK_TITLE = "Copy of shared pipeline"
+_CLEANUP_PAGE = 10
+# Allow a full maximum session operation lease in addition to the live
+# fence check. A paused worker must win the same attempt row to publish.
+_ORPHAN_AFTER_SECONDS = 3600
 
 SHARED_IMPORT_DESCRIPTION_PREFIX: Final = "imported from a shared link ("
 """Start of the ``source_description`` of every file copied in by a shared-link import."""
@@ -317,34 +327,16 @@ def unreadable_shared_composition(exc: CompositionRestoreError) -> HTTPException
     return HTTPException(status_code=422, detail=detail)
 
 
-async def import_shared_snapshot(*, token: str, request: Request, user: UserIdentity) -> SharedImportResponse:
-    """Import the shared graph behind ``token`` into a new session owned by ``user``.
+@dataclass(frozen=True, slots=True)
+class _SeedPlan:
+    bindings: _BindingPlan
+    public_yaml: str
+    title: str
 
-    Raises:
-        InvalidToken: the token is tampered, expired or malformed, or its
-            snapshot is unreadable.
-        ImportNotAllowedError: the link is view-only.
-        PayloadNotFoundError: the snapshot or a frozen file is gone.
-        IntegrityError: a frozen file's bytes no longer match its sha256.
-        AuditIntegrityError: the snapshot's file or sink path manifest is
-            inconsistent (raised before any session exists).
-        HTTPException: 422 for an oversized pipeline, a saved name that is
-            not text or any other composition the reader refuses, 503 when
-            seeding is unwired, the quota refusals of the upload route, and
-            every refusal the YAML seeder raises.
 
-    Everything up to the session's creation only reads. Any failure after
-    it archives the new session and re-raises the original failure, even
-    if the archive also fails.
-    """
-    service: ShareableReviewService = request.app.state.shareable_review_service
-    payload, snapshot = await service.load_snapshot(token=token)
+def _plan_seed(snapshot: ParsedSnapshot) -> _SeedPlan:
     if not snapshot.import_allowed:
         raise ImportNotAllowedError("this share link does not allow import")
-    copies = [
-        _FrozenCopy(entry=entry, content=await run_sync_in_worker(service.retrieve_share_payload, entry["sha256"]))
-        for entry in snapshot.files
-    ]
     plan = _plan_bindings(snapshot.files, snapshot.sink_paths)
     try:
         composition = CompositionState.from_dict(snapshot.blob["composition_snapshot"])
@@ -363,8 +355,158 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
         ) from None
     name = composition.metadata.name.strip()
     title = f"Copy of {name}" if name else _FALLBACK_TITLE
-    # Resolve the seeder before creating a session, so incomplete wiring
-    # cannot strand one (library-fork precedent).
+    return _SeedPlan(plan, public_yaml, title)
+
+
+def _operation_id(request: Request) -> UUID | None:
+    values = request.headers.getlist("idempotency-key")
+    if not values:
+        return None
+    try:
+        identifier = UUID(values[0])
+    except ValueError:
+        identifier = None
+    if len(values) != 1 or identifier is None or values[0] != str(identifier):
+        raise HTTPException(status_code=422, detail="Idempotency-Key must be one canonical UUID")
+    return identifier
+
+
+def _published(record: ImportRecord) -> SharedImportResponse:
+    if record.status is not ImportStatus.PUBLISHED or record.session_id is None or record.state_id is None:
+        raise AuditIntegrityError("Expected a published shared import")
+    return SharedImportResponse(session_id=record.session_id, state_id=str(record.state_id))
+
+
+async def _archive_orphans(repository: SessionImportRepository, session_service: SessionServiceProtocol) -> None:
+    """Withdraw inactive drafts before admitting more private storage."""
+    for orphan in await run_pinned_worker(repository.orphans, limit=_CLEANUP_PAGE, idle_seconds=_ORPHAN_AFTER_SECONDS):
+        try:
+            await session_service.archive_session(orphan)
+        except (SessionNotFoundError, SessionOperationConflictError):
+            # A concurrent cleanup has already removed or claimed this draft.
+            continue
+
+
+async def _prepare(
+    *,
+    token: str,
+    key: ImportRequest,
+    repository: SessionImportRepository,
+    service: ShareableReviewService,
+    settings: WebSettings,
+    session_service: SessionServiceProtocol,
+) -> ImportRecord:
+    """Commit the exact transfer decision while the original grant is held."""
+    async with service.hold_snapshot(token=token) as (payload, snapshot, held):
+        # Reject an unreadable graph before allocating durable storage.
+        await run_pinned_worker(_plan_seed, snapshot)
+        size = sum(entry["size_bytes"] for entry in snapshot.files)
+        if size > settings.max_blob_storage_per_session_bytes:
+            raise HTTPException(status_code=413, detail="Shared files exceed this session's storage limit")
+        await run_pinned_worker(service.grants.cleanup, limit=_CLEANUP_PAGE)
+        await run_pinned_worker(repository.reconcile, service.grants, limit=_CLEANUP_PAGE)
+        await _archive_orphans(repository, session_service)
+        await run_pinned_worker(repository.discard_unclaimed, limit=_CLEANUP_PAGE, idle_seconds=_ORPHAN_AFTER_SECONDS)
+        manifest = CopyManifest(
+            key,
+            held.pin_id,
+            uuid4(),
+            payload.grant,
+            payload.session_id,
+            payload.state_id,
+            len(snapshot.files),
+            len(snapshot.canonical_bytes) + size,
+        )
+        files: list[bytes] = []
+        for entry in snapshot.files:
+            try:
+                files.append(await run_pinned_worker(held.retrieve, entry["sha256"]))
+            except MissingPayloadError as exc:
+                raise PayloadNotFoundError(entry["sha256"]) from exc
+        copy = await run_pinned_worker(PreparedImport, manifest, snapshot.canonical_bytes, tuple(files))
+        await run_pinned_worker(repository.prepare, copy)
+        receipt = await run_pinned_worker(
+            held.accept_import,
+            import_id=manifest.import_id,
+            destination_id=str(manifest.destination_id),
+            manifest_hash=manifest.manifest_hash,
+        )
+        return await run_pinned_worker(repository.accept, manifest, receipt)
+
+
+async def _consume(
+    *,
+    record: ImportRecord,
+    repository: SessionImportRepository,
+    request: Request,
+    user: UserIdentity,
+    seed: LibraryStateSeeder,
+) -> SharedImportResponse:
+    if record.status is ImportStatus.PUBLISHED:
+        # Concurrent consumption can settle the receipt after the initial
+        # lookup. Check that it still belongs to this live destination.
+        if await run_pinned_worker(repository.lookup, record.manifest.request) != record:
+            raise AuditIntegrityError("Conflicting shared import publication")
+        return _published(record)
+    if record.status is not ImportStatus.ACCEPTED:
+        raise AuditIntegrityError("Expected a committed import acceptance")
+    manifest = record.manifest
+    copy = await run_pinned_worker(repository.read_copy, manifest)
+    snapshot = await run_pinned_worker(ShareableReviewService.parse_snapshot, copy.snapshot)
+    plan = await run_pinned_worker(_plan_seed, snapshot)
+    copies = tuple(_FrozenCopy(entry, content) for entry, content in zip(snapshot.files, copy.files, strict=True))
+    payload_digest = f"sha256:{manifest.grant.grant_hash}"
+    session_service: SessionServiceProtocol = request.app.state.session_service
+    session = await create_session_with_cancellation_cleanup(
+        session_service, user.user_id, plan.title, manifest.request.auth_provider_type, shared_import=record
+    )
+    try:
+        blob_ids = await _copy_files(
+            request=request,
+            session=session,
+            session_service=session_service,
+            copies=copies,
+            payload_digest=payload_digest,
+        )
+        files: list[SharedImportFile] = [{"sha256": item.entry["sha256"], "blob_id": blob_ids[item.entry["sha256"]]} for item in copies]
+        seeded = await seed(
+            session=session,
+            body=plan.bindings.import_request(public_yaml=plan.public_yaml, blob_ids=blob_ids),
+            request=request,
+            user=user,
+            composer_meta_updates={
+                "shared_import": {
+                    "payload_digest": payload_digest,
+                    "shared_by_user_id": snapshot.blob["created_by_user_id"],
+                    "shared_by_username": snapshot.blob["created_by_username"],
+                    "shared_from_session_id": str(manifest.source_session_id),
+                    "shared_from_state_id": str(manifest.source_state_id),
+                    "files": files,
+                }
+            },
+        )
+        committed = await run_pinned_worker(repository.lookup, manifest.request)
+        if committed is None or committed.session_id != session.id or str(committed.state_id) != seeded.id:
+            raise AuditIntegrityError("The seeded session differs from its accepted import")
+        return _published(committed)
+    except BaseException as import_exc:
+        # A lost acknowledgement after commit must preserve the published
+        # result. Only a successful withdrawal permits archival.
+        try:
+            if await run_pinned_worker(repository.abandon, record, session.id):
+                await session_service.archive_session(session.id)
+        except Exception as archive_exc:
+            raise import_exc from ImportArchiveFailed(archive_exc)
+        raise
+
+
+async def _import(
+    *, token: str, request: Request, user: UserIdentity, key: ImportRequest, repository: SessionImportRepository
+) -> SharedImportResponse:
+    service: ShareableReviewService = request.app.state.shareable_review_service
+    prior = await run_pinned_worker(repository.lookup, key) if key.keyed else None
+    if prior is not None and prior.status is ImportStatus.PUBLISHED:
+        return _published(prior)
     try:
         seed: LibraryStateSeeder = request.app.state.library_state_seeder
     except AttributeError as exc:
@@ -373,41 +515,52 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
             "detail": "Importing a shared pipeline is unavailable",
         }
         raise HTTPException(status_code=503, detail=unavailable) from exc
-    settings: WebSettings = request.app.state.settings
     session_service: SessionServiceProtocol = request.app.state.session_service
-    session = await create_session_with_cancellation_cleanup(session_service, user.user_id, title, settings.auth_provider)
     try:
-        blob_ids = await _copy_files(
-            request=request,
-            session=session,
-            session_service=session_service,
-            copies=copies,
-            payload_digest=payload.payload_digest,
-        )
-        files: list[SharedImportFile] = [{"sha256": copy.entry["sha256"], "blob_id": blob_ids[copy.entry["sha256"]]} for copy in copies]
-        seeded = await seed(
-            session=session,
-            body=plan.import_request(public_yaml=public_yaml, blob_ids=blob_ids),
-            request=request,
-            user=user,
-            composer_meta_updates={
-                "shared_import": {
-                    "payload_digest": payload.payload_digest,
-                    "shared_by_user_id": snapshot.blob["created_by_user_id"],
-                    "shared_by_username": snapshot.blob["created_by_username"],
-                    "shared_from_session_id": str(payload.session_id),
-                    "shared_from_state_id": str(payload.state_id),
-                    "files": files,
-                }
-            },
-        )
-    except BaseException as import_exc:
-        # A failed import must not leave a live, half-built session behind.
-        # Preserve the original failure even if cleanup also fails. A
-        # cancellation or exit raised while archiving propagates unchanged.
-        try:
-            await session_service.archive_session(session.id)
-        except Exception as archive_exc:
-            raise import_exc from ImportArchiveFailed(archive_exc)
+        if prior is None:
+            record = await _prepare(
+                token=token,
+                key=key,
+                repository=repository,
+                service=service,
+                settings=request.app.state.settings,
+                session_service=session_service,
+            )
+        else:
+            await _archive_orphans(repository, session_service)
+            if prior.status is ImportStatus.PREPARED:
+                resolved = await run_pinned_worker(repository.resolve, prior.manifest, service.grants)
+                if resolved is None:
+                    raise ImportGone("The prior shared import was never accepted")
+                record = resolved
+            else:
+                record = prior
+        return await _consume(record=record, repository=repository, request=request, user=user, seed=seed)
+    except (ImportConflict, ImportCapacityExceeded) as exc:
+        if key.keyed and not isinstance(exc.__cause__, ImportArchiveFailed):
+            winner = await run_pinned_worker(repository.lookup, key)
+            if winner is not None and winner.status is ImportStatus.PUBLISHED:
+                return _published(winner)
         raise
-    return SharedImportResponse(session_id=session.id, state_id=seeded.id)
+
+
+async def import_shared_snapshot(*, token: str, request: Request, user: UserIdentity) -> SharedImportResponse:
+    """Start a fresh import, or replay this recipient's exact keyed operation."""
+    settings: WebSettings = request.app.state.settings
+    supplied = _operation_id(request)
+    key = ImportRequest(
+        user.user_id,
+        settings.auth_provider,
+        supplied if supplied is not None else uuid4(),
+        sha256(token.encode()).hexdigest(),
+        keyed=supplied is not None,
+    )
+    repository = SessionImportRepository(request.app.state.session_engine, private_file_limit=settings.max_blob_storage_per_session_bytes)
+    try:
+        return await _import(token=token, request=request, user=user, key=key, repository=repository)
+    except ImportGone:
+        raise HTTPException(status_code=410, detail="The shared import is no longer available") from None
+    except ImportCapacityExceeded:
+        raise HTTPException(status_code=413, detail="Outstanding shared imports exceed this account's private copy limit") from None
+    except (ImportConflict, PayloadPinError):
+        raise HTTPException(status_code=409, detail="The shared import conflicts with another request or is still pending") from None

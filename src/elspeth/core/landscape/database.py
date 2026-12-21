@@ -6,9 +6,10 @@ with appropriate settings for each.
 
 import os
 import re
+import sqlite3
 import threading
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
@@ -29,6 +30,7 @@ from elspeth.contracts.url import SQLITE_CONNECT_PARAMS, SQLiteArguments, _scrub
 from elspeth.core.landscape.journal import LandscapeJournal
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table
+from elspeth.core.landscape.transaction_ownership import install_transaction_ownership
 from elspeth.core.schema_identity import (
     SCHEMA_IDENTITY_TABLE_NAME,
     SchemaIdentityMismatch,
@@ -37,6 +39,7 @@ from elspeth.core.schema_identity import (
     schema_identity_mismatch,
 )
 from elspeth.core.schema_shape import SchemaShapeIssue, collect_metadata_shape_issues, database_target_is_empty
+from elspeth.core.sqlite_inspection import static_sqlite_read
 
 # Tier-1 branded Engine type.
 #
@@ -63,10 +66,9 @@ Tier1Engine = NewType("Tier1Engine", Engine)
 # reader and later upgrades to a writer aborts with the non-retryable
 # ``SQLITE_BUSY_SNAPSHOT`` (ADR-030 §D5; option-c design F10).
 #
-# Only engine-side write verbs set this option (via
-# :func:`begin_write` / :meth:`LandscapeDB.write_connection`); read and
-# dashboard connections never carry it, so they never contend for the write
-# lock at BEGIN.
+# Fresh writers declare intent in begin_write. A reserved coordination
+# connection also sets and restores it around each transaction on that handle.
+# Read and dashboard transactions never take the write lock at BEGIN.
 WRITE_INTENT_OPTION = "elspeth_write_intent"
 
 # Every Landscape engine withholds bound parameters from SQLAlchemy's error
@@ -131,6 +133,15 @@ _SQLITE_PRAGMA_INVARIANTS_MEMORY: tuple[tuple[str, str], ...] = (
     ("foreign_keys", "1"),
     ("busy_timeout", "5000"),
 )
+
+
+def _install_commit_guards(engine: Engine) -> None:
+    # Ledger operations import the Landscape write boundary. Install after
+    # journal setup, with the payload COMMIT exemption strictly last.
+    from elspeth.core.payload_ledger.durability import install_durability_guard
+
+    install_deadline_guard(engine)
+    install_durability_guard(engine)
 
 
 def verify_sqlite_tier1_pragmas(engine: Engine, *, owner: str) -> None:
@@ -274,8 +285,59 @@ def _maybe_serialize_shared_connection(engine: Engine) -> Iterator[None]:
         yield
 
 
+class SQLiteBeginBusy(RuntimeError):
+    """A bounded SQLite BEGIN failed to acquire the write lock."""
+
+
 @contextmanager
-def begin_write(engine: Engine) -> Iterator[Connection]:
+def sqlite_busy_timeout(conn: Connection, timeout_ms: Callable[[], int]) -> Iterator[None]:
+    """Temporarily bound a SQLite lock wait on this one checkout, without autobegin."""
+    if conn.dialect.name != "sqlite":
+        raise ValueError("busy_timeout requires a SQLite connection")
+    raw = conn.connection.driver_connection
+    if raw is None:
+        raise RuntimeError("Missing SQLite driver connection")
+    previous = raw.execute("PRAGMA busy_timeout").fetchone()[0]
+    wait = timeout_ms()
+    if type(wait) is not int or not 1 <= wait <= 2**31 - 1:
+        raise ValueError("busy_timeout must be a positive 32-bit integer")
+    try:
+        raw.execute(f"PRAGMA busy_timeout={wait}")
+        yield
+    finally:
+        if not conn.invalidated:
+            try:
+                raw.execute(f"PRAGMA busy_timeout={previous}")
+            except BaseException:
+                # A changed connection policy must never reach the next borrower.
+                conn.invalidate()
+                raise
+
+
+@contextmanager
+def _begin_sqlite_write(conn: Connection, timeout_ms: Callable[[], int]) -> Iterator[None]:
+    """Bound BEGIN IMMEDIATE itself. Only a busy BEGIN is safe to defer here."""
+    with sqlite_busy_timeout(conn, timeout_ms):
+        # The optional SQLCipher creator supplies a different DBAPI whose
+        # exceptions pass through the pysqlite dialect without wrapping.
+        if isinstance(conn.connection.driver_connection, sqlite3.Connection):
+            driver_error = sqlite3.OperationalError
+        else:
+            import sqlcipher3
+
+            driver_error = sqlcipher3.OperationalError
+        try:
+            transaction = conn.begin()
+        except driver_error as exc:
+            if exc.args not in (("database is locked",), ("database table is locked",)):
+                raise
+            raise SQLiteBeginBusy("SQLite write lock contention") from exc
+        with transaction:
+            yield
+
+
+@contextmanager
+def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | None = None) -> Iterator[Connection]:
     """Drop-in replacement for ``engine.begin()`` that carries write intent.
 
     On writable Landscape SQLite engines the transaction begins with
@@ -284,7 +346,9 @@ def begin_write(engine: Engine) -> Iterator[Connection]:
     ``SQLITE_BUSY_SNAPSHOT`` (the lock is held from transaction start, so the
     snapshot can never go stale under a concurrent writer).  Under contention
     the BEGIN itself polls for up to ``busy_timeout`` (5000 ms) before raising
-    a retryable ``OperationalError`` ("database is locked").
+    a retryable ``OperationalError`` ("database is locked"). A bounded SQLite
+    writer can supply its remaining lock budget after checkout. The driver
+    timeout is restored after commit, rollback or a failed BEGIN.
 
     Commit/rollback semantics are identical to ``engine.begin()``: commit on
     successful block exit, rollback on exception.  On non-SQLite engines the
@@ -297,7 +361,7 @@ def begin_write(engine: Engine) -> Iterator[Connection]:
     """
     with _maybe_serialize_shared_connection(engine), engine.connect() as conn:
         conn.execution_options(**{WRITE_INTENT_OPTION: True})
-        with conn.begin():
+        with conn.begin() if sqlite_busy_timeout_ms is None else _begin_sqlite_write(conn, sqlite_busy_timeout_ms):
             yield conn
 
 
@@ -377,6 +441,11 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     # serialized as canonical JSON on the runs row.
     ("runs", "runtime_val_manifest_json"),
     ("runs", "rate_limit_policy_json"),
+    ("runs", "payload_holder_kind"),
+    ("runs", "payload_generation"),
+    ("runs", "payload_mode"),
+    ("runs", "payload_admission_hash"),
+    ("runs", "payloads_purged_at"),
     # Quarantine lineage exactness - links validation errors to persisted rows
     ("validation_errors", "row_id"),
     # Batch membership run ownership - enables composite FK enforcement to both
@@ -584,11 +653,63 @@ _REQUIRED_COLUMNS += (
     *(("run_prompt_inputs", column.name) for column in metadata.tables["run_prompt_inputs"].columns),
 )
 
+_PAYLOAD_LEDGER_TABLES = (
+    "payload_store_identity",
+    "payload_namespaces",
+    "payload_digests",
+    "payload_adjacency",
+    "payload_associations",
+    "payload_declarations",
+    "payload_edges",
+    "payload_obligations",
+    "payload_publications",
+    "payload_retirements",
+    "payload_topology",
+    "payload_work",
+    "payload_members",
+    "payload_reservations",
+    "payload_permits",
+    "payload_grants",
+    "payload_pins",
+    "payload_pin_members",
+    "payload_imports",
+    "payload_reconciliation",
+    "payload_epochs",
+    "payload_purge_intents",
+    "payload_audit_events",
+    "payload_quarantine",
+    "payload_holders",
+    "payload_attempts",
+    "payload_manifest_members",
+    "payload_acquisitions",
+    "payload_acquisition_quarantines",
+    "payload_claims",
+    "sidecar_journal_receipts",
+)
+_REQUIRED_COLUMNS += tuple((name, column.name) for name in _PAYLOAD_LEDGER_TABLES for column in metadata.tables[name].columns)
+
 # Required foreign keys for audit integrity (Tier 1 trust).
 # Format: (table_name, column_name, referenced_table)
 # Use this only for exact single-column contracts. Run-scoped contracts belong in
 # _REQUIRED_COMPOSITE_FOREIGN_KEYS so stale single-column FKs cannot satisfy them.
 _REQUIRED_FOREIGN_KEYS: tuple[tuple[str, str, str], ...] = (
+    ("payload_namespaces", "store_id", "payload_store_identity"),
+    ("payload_digests", "namespace", "payload_namespaces"),
+    ("payload_adjacency", "namespace", "payload_namespaces"),
+    ("payload_adjacency", "retired_by", "payload_work"),
+    ("payload_retirements", "work_id", "payload_work"),
+    ("payload_obligations", "settled_by", "payload_work"),
+    ("payload_edges", "settled_by", "payload_work"),
+    ("payload_edges", "retirement_id", "payload_retirements"),
+    ("payload_topology", "namespace", "payload_namespaces"),
+    ("payload_work", "namespace", "payload_namespaces"),
+    ("payload_imports", "pin_id", "payload_pins"),
+    ("payload_reconciliation", "reconciled_by", "payload_work"),
+    ("payload_epochs", "namespace", "payload_namespaces"),
+    ("payload_purge_intents", "namespace", "payload_namespaces"),
+    ("payload_audit_events", "namespace", "payload_namespaces"),
+    ("payload_holders", "namespace", "payload_namespaces"),
+    ("payload_manifest_members", "attempt_id", "payload_attempts"),
     ("run_web_plugin_policy", "run_id", "runs"),
     ("validation_errors", "row_id", "rows"),
     ("preflight_results", "run_id", "runs"),
@@ -609,6 +730,159 @@ _REQUIRED_FOREIGN_KEYS: tuple[tuple[str, str, str], ...] = (
 # Required composite foreign keys for run-scoped audit integrity.
 # Format: (table_name, constrained_columns, referenced_table, referenced_columns)
 _REQUIRED_COMPOSITE_FOREIGN_KEYS: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...]], ...] = (
+    ("runs", ("payload_holder_kind", "run_id", "payload_generation"), "payload_holders", ("kind", "holder_id", "generation")),
+    (
+        "payload_associations",
+        ("publication_id", "namespace", "sha256", "incarnation"),
+        "payload_obligations",
+        ("publication_id", "namespace", "sha256", "incarnation"),
+    ),
+    (
+        "payload_associations",
+        ("retirement_id", "namespace", "sha256", "incarnation"),
+        "payload_retirements",
+        ("retirement_id", "namespace", "sha256", "incarnation"),
+    ),
+    ("payload_declarations", ("publication_id", "metadata_sha256"), "payload_obligations", ("publication_id", "sha256")),
+    ("payload_declarations", ("publication_id", "snapshot_child_sha256"), "payload_obligations", ("publication_id", "sha256")),
+    ("payload_declarations", ("publication_id", "classification_input_sha256"), "payload_obligations", ("publication_id", "sha256")),
+    ("payload_declarations", ("publication_id", "operation_id"), "payload_publications", ("publication_id", "operation_id")),
+    ("payload_edges", ("publication_id", "left_sha256"), "payload_declarations", ("publication_id", "metadata_sha256")),
+    (
+        "payload_edges",
+        ("publication_id", "namespace", "left_sha256", "left_incarnation"),
+        "payload_obligations",
+        ("publication_id", "namespace", "sha256", "incarnation"),
+    ),
+    (
+        "payload_edges",
+        ("publication_id", "namespace", "right_sha256", "right_incarnation"),
+        "payload_obligations",
+        ("publication_id", "namespace", "sha256", "incarnation"),
+    ),
+    (
+        "payload_obligations",
+        ("namespace", "sha256", "kind", "holder_id", "generation", "attempt_id", "incarnation"),
+        "payload_claims",
+        ("namespace", "sha256", "kind", "holder_id", "generation", "attempt_id", "incarnation"),
+    ),
+    (
+        "payload_obligations",
+        ("publication_id", "namespace", "kind", "holder_id", "generation"),
+        "payload_publications",
+        ("publication_id", "namespace", "kind", "holder_id", "generation"),
+    ),
+    (
+        "payload_obligations",
+        ("retirement_id", "kind", "holder_id", "generation"),
+        "payload_retirements",
+        ("retirement_id", "kind", "holder_id", "generation"),
+    ),
+    (
+        "payload_obligations",
+        ("retirement_id", "namespace", "sha256", "incarnation"),
+        "payload_retirements",
+        ("retirement_id", "namespace", "sha256", "incarnation"),
+    ),
+    (
+        "payload_publications",
+        ("namespace", "kind", "holder_id", "generation"),
+        "payload_holders",
+        ("namespace", "kind", "holder_id", "generation"),
+    ),
+    (
+        "payload_retirements",
+        ("namespace", "kind", "holder_id", "generation"),
+        "payload_holders",
+        ("namespace", "kind", "holder_id", "generation"),
+    ),
+    ("payload_members", ("namespace", "work_id"), "payload_work", ("namespace", "work_id")),
+    ("payload_members", ("work_id", "parent_sha256"), "payload_members", ("work_id", "sha256")),
+    ("payload_reservations", ("namespace", "epoch_id"), "payload_epochs", ("namespace", "epoch_id")),
+    (
+        "payload_reservations",
+        ("namespace", "work_id", "sha256", "incarnation"),
+        "payload_members",
+        ("namespace", "work_id", "sha256", "incarnation"),
+    ),
+    ("payload_permits", ("namespace", "epoch_id", "executor_id"), "payload_epochs", ("namespace", "epoch_id", "executor_id")),
+    (
+        "payload_permits",
+        ("namespace", "work_id", "sha256", "incarnation"),
+        "payload_reservations",
+        ("namespace", "work_id", "sha256", "incarnation"),
+    ),
+    (
+        "payload_grants",
+        ("namespace", "kind", "holder_id", "generation"),
+        "payload_holders",
+        ("namespace", "kind", "holder_id", "generation"),
+    ),
+    ("payload_pins", ("namespace", "kind", "holder_id", "generation"), "payload_holders", ("namespace", "kind", "holder_id", "generation")),
+    (
+        "payload_pin_members",
+        ("namespace", "sha256", "incarnation", "attempt_id"),
+        "payload_acquisitions",
+        ("namespace", "sha256", "incarnation", "attempt_id"),
+    ),
+    ("payload_pin_members", ("pin_id", "namespace"), "payload_pins", ("pin_id", "namespace")),
+    (
+        "payload_reconciliation",
+        ("issuance_id", "namespace", "sha256", "incarnation"),
+        "payload_permits",
+        ("issuance_id", "namespace", "sha256", "incarnation"),
+    ),
+    ("payload_digests", ("namespace", "purge_epoch"), "payload_epochs", ("namespace", "epoch_id")),
+    (
+        "payload_attempts",
+        ("namespace", "kind", "holder_id", "generation"),
+        "payload_holders",
+        ("namespace", "kind", "holder_id", "generation"),
+    ),
+    ("payload_acquisitions", ("attempt_id", "sha256", "supplied"), "payload_manifest_members", ("attempt_id", "sha256", "supplied")),
+    ("payload_acquisitions", ("namespace", "attempt_id"), "payload_attempts", ("namespace", "attempt_id")),
+    ("payload_acquisitions", ("namespace", "sha256"), "payload_digests", ("namespace", "sha256")),
+    ("payload_acquisition_quarantines", ("attempt_id", "sha256"), "payload_acquisitions", ("attempt_id", "sha256")),
+    ("payload_acquisition_quarantines", ("namespace", "attempt_id"), "payload_attempts", ("namespace", "attempt_id")),
+    (
+        "payload_acquisition_quarantines",
+        ("namespace", "sha256", "original_event_id"),
+        "payload_quarantine",
+        ("namespace", "sha256", "original_event_id"),
+    ),
+    (
+        "payload_claims",
+        ("retirement_id", "namespace", "sha256", "incarnation"),
+        "payload_retirements",
+        ("retirement_id", "namespace", "sha256", "incarnation"),
+    ),
+    (
+        "payload_claims",
+        ("retirement_id", "kind", "holder_id", "generation"),
+        "payload_retirements",
+        ("retirement_id", "kind", "holder_id", "generation"),
+    ),
+    (
+        "payload_claims",
+        ("kind", "holder_id", "generation", "attempt_id"),
+        "payload_attempts",
+        ("kind", "holder_id", "generation", "attempt_id"),
+    ),
+    (
+        "payload_claims",
+        ("namespace", "sha256", "incarnation", "attempt_id"),
+        "payload_acquisitions",
+        ("namespace", "sha256", "incarnation", "attempt_id"),
+    ),
+    *(
+        (
+            "payload_quarantine",
+            ("namespace", "sha256", f"{role}_kind", f"{role}_event_id"),
+            "payload_audit_events",
+            ("namespace", "sha256", "event_kind", "event_id"),
+        )
+        for role in ("original", "repair", "clearance")
+    ),
     # Epoch 24: a token's run is derived from, and must match, its row.
     _EPOCH_24_TOKEN_ROW_RUN_FK,
     ("token_parents", ("token_id", "run_id"), "tokens", ("token_id", "run_id")),
@@ -723,6 +997,111 @@ _FORBIDDEN_FOREIGN_KEYS: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...],
 # Required check constraints for audit integrity.
 # Format: (table_name, constraint_name)
 _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
+    ("payload_store_identity", "ck_payload_store_singleton"),
+    ("runs", "ck_runs_payload_kind"),
+    ("runs", "ck_runs_payload_mode"),
+    ("runs", "ck_runs_payload_admission"),
+    ("runs", "ck_runs_payload_hash"),
+    ("payload_adjacency", "ck_payload_adjacency_left_sha256_hex"),
+    ("payload_adjacency", "ck_payload_adjacency_order"),
+    ("payload_adjacency", "ck_payload_adjacency_right_sha256_hex"),
+    ("payload_adjacency", "ck_payload_adjacency_version"),
+    ("payload_associations", "ck_payload_associations_sha256_hex"),
+    ("payload_declarations", "ck_payload_declaration_edges"),
+    ("payload_declarations", "ck_payload_declaration_roles"),
+    ("payload_declarations", "ck_payload_declarations_snapshot_child_sha256_hex"),
+    ("payload_declarations", "ck_payload_declarations_classification_input_sha256_hex"),
+    ("payload_obligations", "ck_payload_obligation_settlement"),
+    ("payload_declarations", "ck_payload_declaration_kind"),
+    ("payload_declarations", "ck_payload_declaration_metadata"),
+    ("payload_declarations", "ck_payload_declarations_metadata_sha256_hex"),
+    ("payload_edges", "ck_payload_edge_role"),
+    ("payload_edges", "ck_payload_edge_settlement"),
+    ("payload_edges", "ck_payload_edges_left_sha256_hex"),
+    ("payload_edges", "ck_payload_edges_right_sha256_hex"),
+    ("payload_obligations", "ck_payload_obligations_sha256_hex"),
+    ("payload_publications", "ck_payload_publication_size"),
+    ("payload_publications", "ck_payload_publications_manifest_hash_hex"),
+    ("payload_retirements", "ck_payload_retirement_result"),
+    ("payload_retirements", "ck_payload_retirement_state"),
+    ("payload_retirements", "ck_payload_retirement_version"),
+    ("payload_retirements", "ck_payload_retirements_decision_hash_hex"),
+    ("payload_retirements", "ck_payload_retirements_sha256_hex"),
+    ("payload_topology", "ck_payload_topology_revision"),
+    ("payload_work", "ck_payload_work_completion"),
+    ("payload_work", "ck_payload_work_kind"),
+    ("payload_work", "ck_payload_work_seed_sha256_hex"),
+    ("payload_work", "ck_payload_work_state"),
+    ("payload_work", "ck_payload_work_version"),
+    ("payload_members", "ck_payload_member_settlement"),
+    ("payload_members", "ck_payload_member_parent"),
+    ("payload_work", "ck_payload_work_verified"),
+    ("payload_epochs", "ck_payload_epoch_storage"),
+    ("payload_reservations", "ck_payload_reservation_origin_kind"),
+    ("payload_members", "ck_payload_member_state"),
+    ("payload_members", "ck_payload_member_version"),
+    ("payload_members", "ck_payload_members_cursor_sha256_hex"),
+    ("payload_members", "ck_payload_members_sha256_hex"),
+    ("payload_reservations", "ck_payload_reservation_disposition"),
+    ("payload_reservations", "ck_payload_reservation_hint"),
+    ("payload_reservations", "ck_payload_reservation_origin"),
+    ("payload_reservations", "ck_payload_reservation_state"),
+    ("payload_reservations", "ck_payload_reservations_sha256_hex"),
+    ("payload_permits", "ck_payload_permit_outcome"),
+    ("payload_permits", "ck_payload_permit_proof"),
+    ("payload_permits", "ck_payload_permit_state"),
+    ("payload_permits", "ck_payload_permits_sha256_hex"),
+    ("payload_grants", "ck_payload_grant_kind"),
+    ("payload_grants", "ck_payload_grant_window"),
+    ("payload_grants", "ck_payload_grants_grant_hash_hex"),
+    ("payload_pins", "ck_payload_pin_size"),
+    ("payload_pins", "ck_payload_pin_window"),
+    ("payload_pins", "ck_payload_pins_manifest_hash_hex"),
+    ("payload_pin_members", "ck_payload_pin_members_sha256_hex"),
+    ("payload_imports", "ck_payload_imports_manifest_hash_hex"),
+    ("payload_reconciliation", "ck_payload_reconciliation_result"),
+    ("payload_reconciliation", "ck_payload_reconciliation_sha256_hex"),
+    ("payload_epochs", "ck_payload_epoch_state"),
+    ("payload_epochs", "ck_payload_epoch_close"),
+    ("payload_digests", "ck_payload_digest_epoch"),
+    ("payload_namespaces", "ck_payload_namespace_state"),
+    ("payload_namespaces", "ck_payload_namespace_epoch"),
+    ("payload_digests", "ck_payload_digest_sha256"),
+    ("payload_digests", "ck_payload_digest_state"),
+    ("payload_digests", "ck_payload_digest_incarnation"),
+    ("payload_digests", "ck_payload_digest_hint"),
+    ("payload_digests", "ck_payload_deleted_receipt"),
+    ("payload_purge_intents", "ck_payload_intent_ticket"),
+    ("payload_purge_intents", "ck_payload_intent_cooldown"),
+    ("payload_audit_events", "ck_payload_event_kind"),
+    ("payload_quarantine", "ck_payload_quarantine_repair"),
+    ("payload_holders", "ck_payload_holder_kind"),
+    ("payload_holders", "ck_payload_holder_state"),
+    ("payload_holders", "ck_payload_holder_expiry_scope"),
+    ("payload_holders", "ck_payload_holder_generation"),
+    ("payload_holders", "ck_payload_holder_reservation"),
+    ("payload_holders", "ck_payload_holder_deadline"),
+    ("payload_holders", "ck_payload_holder_disposition"),
+    ("payload_attempts", "ck_payload_attempt_state"),
+    ("payload_attempts", "ck_payload_attempt_id"),
+    ("payload_attempts", "ck_payload_attempt_hash"),
+    ("payload_attempts", "ck_payload_attempt_size"),
+    ("payload_attempts", "ck_payload_attempt_worker"),
+    ("payload_attempts", "ck_payload_attempt_outcome"),
+    ("payload_attempts", "ck_payload_attempt_disposition"),
+    ("payload_manifest_members", "ck_payload_member_digest"),
+    ("payload_acquisitions", "ck_payload_acquisition_incarnation"),
+    ("payload_acquisitions", "ck_payload_acquisition_digest"),
+    ("payload_acquisitions", "ck_payload_acquisition_mode"),
+    ("payload_acquisition_quarantines", "ck_payload_link_digest"),
+    ("payload_acquisitions", "ck_payload_acquisition_temp"),
+    ("payload_acquisitions", "ck_payload_acquisition_receipt"),
+    ("payload_claims", "ck_payload_claim_state"),
+    ("payload_claims", "ck_payload_claim_digest"),
+    ("sidecar_journal_receipts", "ck_sidecar_receipt_sequence"),
+    ("sidecar_journal_receipts", "ck_sidecar_receipt_offsets"),
+    ("sidecar_journal_receipts", "ck_sidecar_receipt_owner"),
+    ("sidecar_journal_receipts", "ck_sidecar_receipt_digest"),
     ("auth_events", "ck_auth_events_event_type"),
     ("auth_events", "ck_auth_events_outcome"),
     ("auth_events", "ck_auth_events_provider"),
@@ -816,6 +1195,49 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
 # Required indexes (including partial unique indexes) for audit integrity.
 # Format: (table_name, index_name)
 _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
+    ("payload_quarantine", "ix_payload_quarantine_unresolved"),
+    ("payload_holders", "uq_payload_holder_live"),
+    ("payload_adjacency", "ix_payload_adjacency_forward"),
+    ("payload_adjacency", "ix_payload_adjacency_reverse"),
+    ("payload_associations", "ix_payload_association_current"),
+    ("payload_edges", "ix_payload_edges_forward"),
+    ("payload_edges", "ix_payload_edges_reverse"),
+    ("payload_obligations", "ix_payload_obligation_current"),
+    ("payload_obligations", "ix_payload_obligation_provenance"),
+    ("payload_retirements", "ix_payload_retirement_work"),
+    ("payload_members", "ix_payload_member_settled"),
+    ("payload_obligations", "ix_payload_obligation_owner"),
+    ("payload_publications", "uq_payload_share_publication"),
+    ("payload_retirements", "ix_payload_retirement_due"),
+    ("payload_retirements", "ix_payload_retirement_key"),
+    ("payload_work", "ix_payload_work_pending"),
+    ("payload_work", "uq_payload_work_seed"),
+    ("payload_members", "ix_payload_members_frontier"),
+    ("payload_members", "ix_payload_members_ordinal"),
+    ("payload_members", "uq_payload_member_frozen"),
+    ("payload_reservations", "ix_payload_reservation_epoch"),
+    ("payload_reservations", "uq_payload_reservation_live"),
+    ("payload_permits", "ix_payload_permit_history"),
+    ("payload_permits", "uq_payload_permit_digest"),
+    ("payload_permits", "uq_payload_permit_executor"),
+    ("payload_permits", "uq_payload_permit_member"),
+    ("payload_grants", "ix_payload_grant_expiry"),
+    ("payload_holders", "ix_payload_holder_staging"),
+    ("payload_holders", "ix_payload_holder_direct_expiry"),
+    ("payload_pins", "ix_payload_pin_expiry"),
+    ("payload_pins", "ix_payload_pin_holder"),
+    ("payload_pin_members", "ix_payload_pin_member_open"),
+    ("payload_claims", "ix_payload_claim_open"),
+    ("payload_acquisitions", "ix_payload_acquisition_open"),
+    ("payload_reconciliation", "ix_payload_reconciliation_pending"),
+    ("payload_epochs", "uq_payload_epoch_open"),
+    ("payload_attempts", "ix_payload_attempts_holder_state"),
+    ("payload_attempts", "ix_payload_attempts_live"),
+    ("payload_attempts", "ix_payload_attempts_invalidated"),
+    ("payload_claims", "ix_payload_claims_attempt"),
+    ("payload_claims", "ix_payload_claim_current"),
+    ("payload_claims", "ix_payload_claim_owner"),
+    ("payload_associations", "ix_payload_association_evidence"),
     ("auth_events", "ix_auth_events_occurred_at"),
     ("auth_events", "ix_auth_events_type_outcome"),
     ("auth_events", "ix_auth_events_user"),
@@ -855,6 +1277,15 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("audit_export_snapshot_chunks", "uq_audit_export_snapshot_chunks_terminal"),
     ("aggregation_results", "ix_aggregation_results_run"),
     ("aggregation_result_outputs", "ix_aggregation_result_outputs_ref"),
+    ("rows", "ix_rows_source_data_ref"),
+    ("tokens", "ix_tokens_token_data_ref"),
+    ("operations", "ix_operations_input_data_ref"),
+    ("operations", "ix_operations_output_data_ref"),
+    ("calls", "ix_calls_request_ref"),
+    ("calls", "ix_calls_response_ref"),
+    ("routing_events", "ix_routing_events_reason_ref"),
+    ("coalesce_effects", "ix_coalesce_effects_expected_token_data_ref"),
+    ("sink_effect_members", "ix_sink_effect_members_payload_hash"),
 )
 
 # PostgreSQL tgtype bits: ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16.
@@ -867,9 +1298,20 @@ _REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyTy
         "trg_audit_export_chunk_immutable": ("audit_export_snapshot_chunks", "fn_audit_export_chunk_immutable", 19),
         "trg_audit_export_chunk_immutable_delete": ("audit_export_snapshot_chunks", "fn_audit_export_chunk_immutable", 11),
         "trg_run_prompt_inputs_no_update": ("run_prompt_inputs", "elspeth_run_prompt_inputs_no_update", 19),
+        "trg_run_payload_update": ("runs", "fn_run_payload_guard", 19),
+        **{
+            f"trg_{table}_open": (table, f"fn_{table}_guard", 7)
+            for table in ("payload_claims", "payload_acquisitions", "payload_pin_members")
+        },
+        **{
+            f"trg_{table}_{action}": (table, f"fn_{table}_guard", bits)
+            for table in _PAYLOAD_LEDGER_TABLES
+            for action, bits in (("update", 19), ("delete", 11))
+        },
     }
 )
 _REQUIRED_TRIGGERS: tuple[str, ...] = tuple(_REQUIRED_POSTGRES_TRIGGERS)
+_REQUIRED_SQLITE_TRIGGERS = (*_REQUIRED_TRIGGERS, "trg_run_payload_insert", *(f"trg_{table}_insert" for table in _PAYLOAD_LEDGER_TABLES))
 
 _POSTGRES_TRIGGER_CATALOG_SQL = (
     "SELECT trigger.tgname, relation.relname, function.proname, trigger.tgtype "
@@ -959,6 +1401,7 @@ def _collect_missing_triggers(connection: Connection) -> list[str]:
     """Check the required physical integrity objects outside table reflection."""
     if connection.dialect.name == "sqlite":
         trigger_names = set(connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'trigger'").scalars())
+        return sorted(set(_REQUIRED_SQLITE_TRIGGERS) - trigger_names)
     else:
         # Catalog inspection also binds triggers for SELECT-only nonowners to
         # their actual relation, function, event, and origin-enabled mode.
@@ -1117,6 +1560,15 @@ def probe_schema_shape(bind: Engine | Connection) -> LandscapeSchemaShape:
 
     if missing_tables or _missing_additive_indexes(inspector, present):
         return LandscapeSchemaShape.INCOMPLETE
+
+    if isinstance(bind, Engine):
+        with bind.connect() as connection:
+            missing_triggers = _collect_missing_triggers(connection)
+    else:
+        missing_triggers = _collect_missing_triggers(bind)
+    if missing_triggers:
+        return LandscapeSchemaShape.DIVERGENT
+
     return LandscapeSchemaShape.MATCHES
 
 
@@ -1241,7 +1693,6 @@ class LandscapeDB:
             if engine_kwargs:
                 raise ValueError("SQLCipher construction does not accept SQLAlchemy engine kwargs")
             self._engine = self._create_sqlcipher_engine(self.connection_string, self._passphrase)
-            LandscapeDB._configure_sqlite(self._engine)
         else:
             self._engine = create_engine(
                 parse_database_url(self.connection_string),
@@ -1249,12 +1700,12 @@ class LandscapeDB:
                 hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS,
                 **engine_kwargs,
             )
-            # SQLite-specific configuration
-            if self.connection_string.startswith("sqlite"):
-                LandscapeDB._configure_sqlite(self._engine)
+        install_transaction_ownership(self._engine)
+        if self._passphrase is not None or self.connection_string.startswith("sqlite"):
+            LandscapeDB._configure_sqlite(self._engine)
         if self._journal is not None:
             self._journal.attach(self._engine)
-        install_deadline_guard(self._engine)
+        _install_commit_guards(self._engine)
         # Tier-1: probe the SQLite PRAGMAs we just configured — if any
         # didn't take effect, the audit DB does not meet the durability /
         # concurrency contract and we MUST refuse to open it.  Skipped for
@@ -1542,6 +1993,8 @@ class LandscapeDB:
         if read_only:
             uri_params["mode"] = "ro"
             uri_params.pop("immutable", None)
+            if static_sqlite_read(Path(resolved_path)):
+                uri_params["immutable"] = "1"
 
         # When URI params are present, build a file: URI and enable uri=True
         # so that SQLite interprets them via the URI interface.
@@ -1884,17 +2337,7 @@ class LandscapeDB:
         if should_validate_triggers:
             with self.engine.connect() as connection:
                 dialect = connection.dialect
-                if dialect.name == "sqlite":
-                    trigger_names = set(connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'trigger'").scalars())
-                else:
-                    trigger_rows = connection.exec_driver_sql(_POSTGRES_TRIGGER_CATALOG_SQL)
-                    trigger_names = {
-                        row.tgname
-                        for row in trigger_rows
-                        if row.tgname in _REQUIRED_POSTGRES_TRIGGERS
-                        and (row.relname, row.proname, row.tgtype) == _REQUIRED_POSTGRES_TRIGGERS[row.tgname]
-                    }
-                missing_triggers = sorted(set(_REQUIRED_TRIGGERS) - trigger_names)
+                missing_triggers = _collect_missing_triggers(connection)
                 if shape_issues and not (has_named_schema_issues or missing_triggers):
                     # Reflect on the trigger-check connection already held here.
                     guidance_inspector = inspect(connection)
@@ -2004,6 +2447,11 @@ class LandscapeDB:
             )
 
     @property
+    def journal(self) -> LandscapeJournal | None:
+        """Return the configured journal for pre-transaction payload preparation."""
+        return self._journal
+
+    @property
     def engine(self) -> "Tier1Engine":
         """Return the SQLAlchemy engine, branded as Tier1Engine.
 
@@ -2082,7 +2530,9 @@ class LandscapeDB:
             hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS,
         )
         try:
+            install_transaction_ownership(engine)
             cls._configure_sqlite(engine)
+            _install_commit_guards(engine)
             cls._verify_sqlite_pragmas(engine, "sqlite:///:memory:")
             instance = cls._from_parts("sqlite:///:memory:", engine)
             instance._sync_sqlite_schema_epoch()
@@ -2098,8 +2548,8 @@ class LandscapeDB:
     def _sqlite_read_only_url(url: str) -> str:
         """Return a SQLite URI URL that opens the existing file read-only.
 
-        SQLite ``immutable=1`` is only safe for static, read-only-directory
-        snapshots with no WAL sidecar. Live WAL-mode audit databases may have
+        SQLite ``immutable=1`` requires a read-only directory or the exclusive
+        deployment lock and no WAL sidecar. Live WAL-mode audit databases may have
         committed schema or rows in the ``-wal`` file that immutable
         connections intentionally ignore.
         """
@@ -2116,7 +2566,7 @@ class LandscapeDB:
         db_path = Path(database)
         if not db_path.is_absolute():
             db_path = Path.cwd() / db_path
-        immutable = not Path(f"{db_path}-wal").exists() and not os.access(db_path.parent, os.W_OK)
+        immutable = static_sqlite_read(db_path) or (not Path(f"{db_path}-wal").exists() and not os.access(db_path.parent, os.W_OK))
         uri_path = quote(str(db_path), safe="/:")
         if immutable:
             return f"{parsed.drivername}:///file:{uri_path}?mode=ro&immutable=1&uri=true"
@@ -2197,6 +2647,36 @@ class LandscapeDB:
             ) from exc
 
     @classmethod
+    @contextmanager
+    def checked_existing_or_empty(cls, url: str, *, passphrase: str | None = None) -> Iterator[Self | None]:
+        """Inspect a proposed writer target before live dependency preflight.
+
+        A missing SQLite file or an object-free target needs a fresh binding.
+        Inspection must not create that file, bootstrap tables, or attach a
+        journal. Ordinary read-only callers still require a current schema.
+        """
+        parsed = parse_database_url(url)
+        with ExitStack() as stack:
+            if parsed.get_backend_name() == "sqlite":
+                cls._admit_sqlite_target(url, passphrase=passphrase)
+                if parsed.database is None or parsed.database == ":memory:" or not Path(parsed.database).exists():
+                    yield None
+                    return
+                engine = stack.enter_context(cls.sqlite_inspection_engine(url, passphrase=passphrase))
+            elif parsed.get_backend_name() == "postgresql" and passphrase is None:
+                engine = create_engine(parsed, echo=False, hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS)
+                stack.callback(engine.dispose)
+            else:
+                raise ValueError("Expected a SQLite or PostgreSQL Landscape. SQLCipher requires SQLite.")
+            if database_target_is_empty(engine):
+                yield None
+                return
+            install_transaction_ownership(engine)
+            instance = cls._from_parts(url, engine, passphrase=passphrase, require_existing_schema=True, read_only=True)
+            instance._validate_schema()
+            yield instance
+
+    @classmethod
     def from_url(
         cls,
         url: str,
@@ -2259,6 +2739,7 @@ class LandscapeDB:
             engine = create_engine(parsed, echo=False, hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS, **engine_kwargs)
 
         try:
+            install_transaction_ownership(engine)
             # SQLite-specific configuration
             if passphrase is not None or parsed.get_backend_name() == "sqlite":
                 cls._configure_sqlite(engine, read_only=read_only)
@@ -2281,7 +2762,7 @@ class LandscapeDB:
                 )
                 journal.attach(engine)
 
-            install_deadline_guard(engine)
+            _install_commit_guards(engine)
 
             instance = cls._from_parts(
                 url,
@@ -2313,6 +2794,33 @@ class LandscapeDB:
             except BaseException as cleanup_exc:
                 exc.add_note(f"Landscape engine disposal also failed: {type(cleanup_exc).__name__}")
             raise
+
+    @classmethod
+    def validate_journal_override(cls, configured_url: str, selected_url: str, *, explicit_path: str | None) -> None:
+        """A SQLite --database override must not share a journal across independent outboxes."""
+
+        def same_destination(left: Path, right: Path) -> bool:
+            if left.resolve() == right.resolve():
+                return True
+            try:
+                return left.samefile(right)
+            except FileNotFoundError:
+                # A journal need not exist before the first transaction.
+                return False
+
+        configured = parse_database_url(configured_url)
+        selected = cls._journal_sqlite_db_path(parse_database_url(selected_url))
+        if configured.get_backend_name() == "sqlite":
+            original = cls._journal_sqlite_db_path(configured)
+            if same_destination(original, selected):
+                return
+
+        original_journal = Path(cls._resolve_journal_path(configured_url, explicit_path=explicit_path))
+        selected_journal = Path(cls._resolve_journal_path(selected_url, explicit_path=explicit_path))
+        if same_destination(original_journal, selected_journal):
+            raise ValueError(
+                "The --database override would share a journal with another Landscape. Use settings for the selected database."
+            )
 
     @staticmethod
     def _resolve_journal_path(
@@ -2417,7 +2925,7 @@ class LandscapeDB:
             yield conn
 
     @contextmanager
-    def write_connection(self) -> Iterator[Connection]:
+    def write_connection(self, *, sqlite_busy_timeout_ms: Callable[[], int] | None = None) -> Iterator[Connection]:
         """Transaction-scoped connection carrying WRITE INTENT.
 
         Sibling of :meth:`connection` for write transactions.  On SQLite the
@@ -2435,7 +2943,7 @@ class LandscapeDB:
         if self._read_only:
             raise RuntimeError("write_connection() is not available on a read-only LandscapeDB handle")
 
-        with begin_write(self.engine) as conn:
+        with begin_write(self.engine, sqlite_busy_timeout_ms=sqlite_busy_timeout_ms) as conn:
             yield conn
 
     @contextmanager

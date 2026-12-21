@@ -440,11 +440,16 @@ class TestWebSettingsValidation:
                 shareable_link_signing_key=b"\x00" * 32,
             )
 
+    def test_payload_store_retention_days_describes_cli_settings(self) -> None:
+        description = WebSettings.model_fields["payload_store_retention_days"].description
+        assert description is not None
+        assert "Web does not schedule" in description
+        assert "elspeth --managed purge" in description
+        assert "payload_store.retention_days" in description
+        assert "--retention-days" in description
+
     def test_payload_store_retention_days_zero_rejected(self) -> None:
-        """The setting stays accepted in this release (it has no effect while
-        payload purge is not available), and a zero-day retention period is
-        not a meaningful value for it. The ``ge=1`` floor stays.
-        """
+        """Web still requires a positive retention interval."""
         with pytest.raises(ValidationError):
             WebSettings(
                 payload_store_retention_days=0,

@@ -58,6 +58,7 @@ class ResumeRefusalCause(StrEnum):
     NON_LIVE_RUN = "non_live_run"
     LEADER_LIVE = "leader_live"
     RUN_NOT_FINALIZED = "run_not_finalized"
+    PAYLOADS_PURGED = "payloads_purged"
     CHECKPOINT_MISSING = "checkpoint_missing"
     CHECKPOINT_NOT_LATEST = "checkpoint_not_latest"
     CHECKPOINT_FORMAT_MISSING = "checkpoint_format_missing"
