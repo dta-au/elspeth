@@ -15,7 +15,6 @@ import pytest
 from sqlalchemy import func, select, update
 from tests.e2e.recovery.harness import spawn_database_process_at_seam, spawn_database_process_with_pause
 from tests.fixtures.landscape import expire_leader_seat
-from tests.fixtures.run_payload_admission import reserve_run_payload
 from tests.testcontainer.web.test_cross_process_run_control_postgres import _prepare
 from tests.testcontainer.web.test_cross_process_run_reconciliation_postgres import recovery_databases as recovery_databases
 from tests.testcontainer.web.test_global_run_recovery_postgres import _expire_fence, _expire_instance, _register_live_instance
@@ -42,6 +41,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
 )
 from elspeth.core.payload_ledger.admission import matches_admission_on
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.executors.sink import SinkExecutor
 from elspeth.engine.orchestrator import Orchestrator
@@ -227,7 +227,7 @@ def _initialize(landscape_url: str, base: Path) -> tuple[RunStartPermitBinding, 
     (base / "input.jsonl").write_text('{"id":1}\n{"id":2}\n{"id":3}\n')
     binding = RunStartPermitBinding(str(uuid4()), str(uuid4()), 1, "a" * 64)
     with LandscapeDB.from_url(landscape_url) as db:
-        return binding, reserve_run_payload(db, base / "payloads", binding.run_id)
+        return binding, stage_for_permit(db, root=base / "payloads", permit=binding).admission
 
 
 def _effect_snapshot(db: LandscapeDB, run_id: str):

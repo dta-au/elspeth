@@ -16,12 +16,14 @@ import pytest
 from openai import APIConnectionError, OpenAIError
 from pydantic import SecretStr, ValidationError
 
-from elspeth.contracts import CallStatus, CallType
+from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.events import ExternalCallCompleted, TelemetryEvent
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.session_operation import SessionOperationKind
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
@@ -40,8 +42,9 @@ from elspeth.web.required_work import (
     RequiredWorkRole,
 )
 from tests.fixtures.factories import accept_http_response
-from tests.fixtures.landscape import make_recorder_with_run
+from tests.fixtures.landscape import leader_coordination_token, register_test_node
 from tests.fixtures.quota_service import _quota_service
+from tests.fixtures.run_payload_admission import active_run_payload
 
 pytestmark = pytest.mark.usefixtures("clean_provider_environment")
 
@@ -63,19 +66,22 @@ def test_audited_header_refusal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         pytest.fail("Unexpected dispatch")
 
     monkeypatch.setattr(DeadlineBoundTransport, "handle_request", unexpected)
-    store = FilesystemPayloadStore(tmp_path / "payloads")
-    setup = make_recorder_with_run(payload_store=store)
+    root = tmp_path / "payloads"
     events: list[TelemetryEvent] = []
-    try:
-        execution = setup.factory.execution
-        operation = execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        store = active_run_payload(db, root, "header-run")
+        factory = RecorderFactory(db, payload_store=store)
+        leader = leader_coordination_token(factory, store.run_id)
+        source = register_test_node(factory.data_flow, store.run_id, "source", node_type=NodeType.SOURCE, plugin_name="source")
+        execution = factory.execution
+        operation = execution.begin_operation(source, "source_load", coordination_token=leader)
         client = AuditedHTTPClient(
             execution=execution,
             state_id=None,
             operation_id=operation.operation_id,
-            run_id=setup.run_id,
+            run_id=store.run_id,
             telemetry_emit=events.append,
-            coordination_token=setup.coordination_token,
+            coordination_token=leader,
             headers={"api-key" if pinned else "X-Test": marker + suffix},
         )
         try:
@@ -104,14 +110,12 @@ def test_audited_header_refusal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             "message": "Outbound HTTP header value rejected.",
             "request_sent": False,
         }
-        payload = store.retrieve(call.request_ref)
+        payload = DiagnosticPayloadStore(db, root, run_id=store.run_id).retrieve(call.request_ref)
         assert payload and events
         if pinned:
             (event,) = events
             assert isinstance(event, ExternalCallCompleted) and event.provider == request.host_header
         assert marker not in repr((dataclasses.asdict(call), payload, events))
-    finally:
-        setup.db.close()
 
 
 def _settings(tmp_path: Path, **overrides: object) -> WebSettings:

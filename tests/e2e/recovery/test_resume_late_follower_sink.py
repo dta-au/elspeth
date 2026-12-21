@@ -26,6 +26,10 @@ from elspeth.core.config import resolve_config
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import runs_table, scheduler_events_table, token_outcomes_table, token_work_items_table
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.admission import AdmissionPermit
 from elspeth.engine.orchestrator.follower import build_follower_processor
 from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
@@ -36,10 +40,17 @@ from tests.integration.pipeline.test_nested_loss_stop_and_crash import _HEAD, _S
 from tests.integration.pipeline.test_stop_probe_sweep import _lose, _run, _writes
 
 
+def _join_peer(peer: dict[str, Any], run_id: str) -> tuple[WorkerMembershipToken, RunPayloadStore]:
+    config, settings, graph = peer["config"], peer["settings"], peer["graph"]
+    binding = require_ready_payload_root(peer["db"], peer["payload_store"].base_path)
+    member = peer["orchestrator"].join_run(run_id, settings, config=config, graph=graph, payload_binding=binding)
+    store = member_payload_store(peer["db"], binding=binding, member_token=member, dependencies=PayloadDependencyPlan.from_graph(graph))
+    return member, store
+
+
 def _park_remaining_row(peer: dict[str, Any], run_id: str) -> str:
     config, settings, graph = peer["config"], peer["settings"], peer["graph"]
-    member = peer["orchestrator"].join_run(run_id, settings, config=config, graph=graph)
-    store = peer["payload_store"]
+    member, store = _join_peer(peer, run_id)
     factory = RecorderFactory(peer["db"], payload_store=store)
     follower = build_follower_processor(
         factory=factory,
@@ -184,7 +195,6 @@ def test_stop_counts_only_this_attempts_follower_decisions(tmp_path: Path, monke
     offered = False
     held: TokenWorkItem | None = None
     member: WorkerMembershipToken | None = None
-    factory = RecorderFactory(peer["db"], payload_store=peer["payload_store"])
 
     def offer_rows(drain: SchedulerDrainCoordinator, permit: AdmissionPermit) -> TokenWorkItem | None:
         nonlocal offered, held, member
@@ -202,7 +212,8 @@ def test_stop_counts_only_this_attempts_follower_decisions(tmp_path: Path, monke
                     return claim(drain, permit)
                 if schedule != "resume-local":
                     _park_remaining_row(peer, run_id)
-                member = peer["orchestrator"].join_run(run_id, peer["settings"], config=peer["config"], graph=peer["graph"])
+                member, store = _join_peer(peer, run_id)
+                factory = RecorderFactory(peer["db"], payload_store=store)
                 held = factory.scheduler.claim_ready(member_token=member, lease_owner=member.worker_id, lease_seconds=60)
                 assert held is not None
         return claim(drain, permit)

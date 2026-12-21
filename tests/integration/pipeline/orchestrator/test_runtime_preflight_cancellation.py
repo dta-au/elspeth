@@ -21,6 +21,7 @@ from elspeth.core.config import CheckpointSettings, ElspethSettings, RetrySettin
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import operations_table, rows_table, run_sources_table, runs_table, token_outcomes_table
 from elspeth.core.operations import track_operation
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
@@ -30,9 +31,10 @@ from elspeth.plugins.infrastructure.clients.llm import RateLimitError
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
-from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import RecorderSetup, register_test_node
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink, ListSource, PassTransform
+from tests.fixtures.provider_runs import make_provider_run
 
 
 class _Readiness(PassTransform):
@@ -214,10 +216,12 @@ class _StopDuringWait(threading.Event):
 
 def _readiness_boundary(
     tmp_path: Path, request: pytest.FixtureRequest, event: threading.Event, mode: str = "normal"
-) -> tuple[RecorderSetup, FilesystemPayloadStore, _Readiness, PipelineConfig, PluginContext]:
-    payloads = FilesystemPayloadStore(tmp_path / "payloads")
-    setup = make_recorder_with_run(payload_store=payloads)
+) -> tuple[RecorderSetup, RunPayloadStore, _Readiness, PipelineConfig, PluginContext]:
+    setup = make_provider_run(tmp_path / "payloads")
     request.addfinalizer(setup.db.close)
+    request.addfinalizer(lambda: setup.factory.run_coordination.release_seat(token=setup.coordination_token))
+    payloads = setup.factory.payload_store
+    assert isinstance(payloads, RunPayloadStore)
     transform = _Readiness(event, mode)
     transform.node_id = register_test_node(setup.data_flow, setup.run_id, "readiness", plugin_name=transform.name)
     config = PipelineConfig(
@@ -230,6 +234,7 @@ def _readiness_boundary(
         node_id=setup.source_node_id,
         config={},
         landscape=setup.factory.plugin_audit_writer(),
+        payload_store=payloads,
         coordination_token=setup.coordination_token,
     )
     return setup, payloads, transform, config, ctx

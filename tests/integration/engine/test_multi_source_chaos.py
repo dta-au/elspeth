@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, ClassVar
@@ -56,7 +57,6 @@ from elspeth.cli_helpers import instantiate_plugins_from_config
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import Determinism, PluginSchema, RunStatus
 from elspeth.contracts.config import RuntimeRetryConfig
-from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow
@@ -70,7 +70,6 @@ from elspeth.core.dag import ExecutionGraph
 from elspeth.core.dag.wiring import WiredTransform
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
-from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     node_states_table,
     nodes_table,
@@ -238,7 +237,7 @@ class _LeaseBusterTransform(BaseTransform):
         clock: MockClock,
         db: LandscapeDB,
         *,
-        coordination_token: CoordinationToken,
+        recover_expired: Callable[[], int],
         bust_key: tuple[str, int],
         input_connection: str,
         on_success: str,
@@ -249,7 +248,7 @@ class _LeaseBusterTransform(BaseTransform):
         self.on_error = "discard"
         self._clock = clock
         self._db = db
-        self._coordination_token = coordination_token
+        self._recover_expired = recover_expired
         self._bust_key = bust_key
         self.peer_recovered_count: int | None = None
         self._fired = False
@@ -273,11 +272,7 @@ class _LeaseBusterTransform(BaseTransform):
                     .values(lease_expires_at=read_landscape_transaction_time(conn) - timedelta(seconds=1))
                 )
                 assert aged.rowcount == 1, f"expected exactly the in-flight lease to be LEASED, matched {aged.rowcount}"
-            peer_repo = TokenSchedulerRepository(self._db.engine)
-            self.peer_recovered_count = peer_repo.recover_expired_leases(
-                coordination_token=self._coordination_token,
-                stall_budget_seconds=0,
-            )
+            self.peer_recovered_count = self._recover_expired()
         return TransformResult.success(row, success_reason={"action": "lease_buster"})
 
 
@@ -663,22 +658,23 @@ def test_lease_expiry_mid_transform_peer_reclaim_bumps_attempt_and_fences_stale_
 
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.core.canonical import stable_hash
+    from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+    from elspeth.core.payload_ledger.member import member_payload_store
     from elspeth.engine.orchestrator.follower import build_follower_processor
     from elspeth.engine.orchestrator.graph_wiring import build_source_id_map
     from tests.fixtures.base_classes import create_observed_contract
     from tests.fixtures.landscape import leader_coordination_token, make_factory, register_test_node
+    from tests.fixtures.run_payload_admission import active_run_payload
 
-    payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-    factory = make_factory(db, payload_store=payload_store)
-    run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1", leader_worker_id=peer_owner)
-    leader = leader_coordination_token(factory, run.run_id)
+    def recover_expired() -> int:
+        return factory.scheduler.recover_expired_leases(coordination_token=leader, stall_budget_seconds=0)
 
     orders = ListSource([{"src": "orders", "value": i} for i in range(2)], name="orders_source", on_success="inbound")
     refunds = ListSource([{"src": "refunds", "value": i} for i in range(2)], name="refunds_source", on_success="inbound")
     buster = _LeaseBusterTransform(
         clock,
         db,
-        coordination_token=leader,
+        recover_expired=recover_expired,
         bust_key=("orders", 1),
         input_connection="inbound",
         on_success="mid",
@@ -687,8 +683,14 @@ def test_lease_expiry_mid_transform_peer_reclaim_bumps_attempt_and_fences_stale_
     sink = CollectSink("output")
     config, graph = _build_two_source_pipeline({"orders": orders, "refunds": refunds}, [buster, passthrough], {"output": sink})
 
+    run_id = "chaos-peer-reclaim"
+    store = active_run_payload(
+        db, tmp_path / "payloads", run_id, leader_worker_id=peer_owner, dependencies=PayloadDependencyPlan.from_graph(graph)
+    )
+    factory = make_factory(db, payload_store=store)
+    leader = leader_coordination_token(factory, run_id)
     for node in graph.get_nodes():
-        register_test_node(factory.data_flow, run.run_id, node.node_id, node_type=node.node_type, plugin_name=node.plugin_name)
+        register_test_node(factory.data_flow, run_id, node.node_id, node_type=node.node_type, plugin_name=node.plugin_name)
     for edge in graph.get_edges():
         factory.data_flow.register_edge(edge.from_node, edge.to_node, edge.label, edge.mode, coordination_token=leader)
     source_ids = build_source_id_map(graph)
@@ -702,10 +704,12 @@ def test_lease_expiry_mid_transform_peer_reclaim_bumps_attempt_and_fences_stale_
             coordination_token=leader,
         )
     member = factory.run_coordination.admit_follower(
-        run_id=run.run_id, worker_id="worker:chaos-follower", config_hash=stable_hash({}), window_seconds=80
+        run_id=run_id, worker_id="worker:chaos-follower", config_hash=stable_hash({}), window_seconds=80, payload_binding=store.binding
     )
+    payload_store = member_payload_store(db, binding=store.binding, member_token=member, dependencies=store.dependencies)
+    follower_factory = make_factory(db, payload_store=payload_store)
     follower = build_follower_processor(
-        factory=factory,
+        factory=follower_factory,
         member_token=member,
         graph=graph,
         config=config,
@@ -714,7 +718,7 @@ def test_lease_expiry_mid_transform_peer_reclaim_bumps_attempt_and_fences_stale_
         retry_config=RuntimeRetryConfig(max_attempts=3, base_delay=0.01, max_delay=0.1, jitter=0.0, exponential_base=2.0),
     )
     ctx = PluginContext(
-        run_id=run.run_id, config={}, landscape=factory.plugin_audit_writer(), payload_store=payload_store, member_token=member
+        run_id=run_id, config={}, landscape=follower_factory.plugin_audit_writer(), payload_store=payload_store, member_token=member
     )
     buster.on_start(ctx)
     passthrough.on_start(ctx)
